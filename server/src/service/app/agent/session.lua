@@ -62,7 +62,7 @@ end
 
 ---@param owner agent.Chat
 ---@param model_id string
-function AgentSession:ctor(owner, model_id, target, existing_id, cloud_project, workspace)
+function AgentSession:ctor(owner, model_id, target, existing_id, cloud_project)
     self.owner = owner
     self.id = existing_id or make_id("session")
     self.sequence = 0
@@ -83,17 +83,29 @@ function AgentSession:ctor(owner, model_id, target, existing_id, cloud_project, 
     self.pending_runs = owner.pending_runs
     self.agent = nil
     self.execution_target = target
-    if not existing_id then self:open_agent(workspace) end
+    if not existing_id then self:open_agent() end
 end
 
-function AgentSession:open_agent(workspace)
+function AgentSession:open_agent()
+    local workspace
     local target, owner, model_id = self.execution_target, self.owner, self.model_id
-    local directories = require("agent.workspace")
-    workspace = workspace or (target and target.directory) or directories.existing(
-        config.tools.workspace_root, owner.app.identity.user_id, self.cloud_project)
+    local item, container_project
+    if target then
+        workspace = target.directory
+    else
+        workspace, item = require("agent.projects").cloud(owner.app, self.cloud_project, self.project_id)
+        self.project_id = item.id
+        if config.tools.project_containers then
+            container_project = require("agent.workspace").binding(config.tools.workspace_root,
+                owner.app.identity.user_id, item)
+            workspace = "/workspace"
+        end
+    end
     self.agent = Agent:new(models.resolve(config, model_id), owner.prompt_templates, {
         execution_target = target,
         workspace = workspace,
+        container_project = container_project,
+        project_name = item and (item.display_name or item.cloud_project),
         tools = config.tools,
         tool_registry = owner.app.tool_registry,
         project_instructions_max_bytes = config.project_instructions_max_bytes,
@@ -102,7 +114,13 @@ function AgentSession:open_agent(workspace)
         owner = self,
         session_id = self.id,
     })
-    self.agent.project_instructions = self.saved_project
+    local previous = self.saved_project
+    if container_project and previous and previous.workspace ~= workspace then
+        -- 已有会话的规则快照使用旧的物理目录，继续会话时按当前挂载点比较来源。
+        local source = previous.path and previous.path:match("([^/]+)$")
+        previous = { workspace = workspace, path = source and workspace .. "/" .. source, text = previous.text }
+    end
+    self.agent.project_instructions = previous
     for _, item in ipairs(self.saved_context) do self.agent.messages[#self.agent.messages + 1] = item end
 end
 
@@ -213,8 +231,8 @@ end
 function AgentSession:send_message(args, connection)
     if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
     if self.sequence > 0 and self.cloud_project then
-        self.needs_workspace = not pcall(require("agent.workspace").existing, config.tools.workspace_root,
-            self.owner.app.identity.user_id, self.cloud_project)
+        self.needs_workspace = not pcall(require("agent.projects").cloud, self.owner.app, self.cloud_project,
+            self.project_id)
     end
     if self.needs_workspace or not self.agent and not pcall(self.open_agent, self) then
         return failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
@@ -278,6 +296,7 @@ function AgentSession:send_message(args, connection)
         model_id = self.model_id,
         target = self.execution_target,
         cloud_project = self.cloud_project,
+        project_id = self.project_id,
         title = self.title,
         retry = run.retry
     })

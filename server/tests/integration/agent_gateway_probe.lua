@@ -197,6 +197,7 @@ local function project_flow(login)
     assert(not cloud(mac))
     mac:cloud_project()
     assert(cloud(mac).id ~= project.id)
+    support.equal(mac:request("AgentChatReq", { cloud_project = name, project_id = project.id, text = "旧项目" }).ret, 12)
     assert(phone:request("AgentProjectDeleteReq", remove).ret ~= 1)
     local target = { device_id = "mac", workspace_id = "one", directory = "/local/demo", platform = "macos" }
     local registration = { device_id = "mac", name = "Mac", authorization_id = "token", workspaces = { target } }
@@ -256,6 +257,17 @@ function M.run(config)
         return client, snapshot, name
     end
     local ok, failure = xpcall(function()
+        if config.mode == "enable_agent" or config.mode == "disable_agent" then
+            local admin = connect()
+            support.equal(admin:request("LoginReq", { username = "fixture-reviewer" }).ret, 1)
+            support.equal(
+                admin:request("AppCenterUnlockReq", { token = assert(os.getenv("APP_CENTER_ADMIN_TOKEN")) }).ret, 1)
+            local enabled = config.mode == "enable_agent"
+            support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = enabled }).ret, 1)
+            support.equal(admin:request("AgentSnapshotReq").ret == 1, enabled)
+            print(enabled and "Agent 已启用，Gateway 可读取快照" or "Agent 已停用，Gateway 已撤下路由")
+            return
+        end
         if config.mode == "approve_agent" then
             local admin = connect()
             support.equal(admin:request("LoginReq", { username = "fixture-reviewer" }).ret, 1)

@@ -35,7 +35,9 @@ function Store.append(session, kind, data)
     }
     if kind == "ask" then
         doc.summary = json.encode({ title = data.title, time = data.time })
-        doc.binding = json.encode({ target = data.target, cloud_project = data.cloud_project })
+        doc.binding = json.encode({
+            target = data.target, cloud_project = data.cloud_project, project_id = data.project_id
+        })
     end
     if kind == "ask" or kind == "finish" then doc.updated_at = data.time end
     session.sequence = seq
@@ -113,6 +115,7 @@ local function apply(s, state, kind, d)
         if d.cloud_project ~= nil then
             assert(require("agent.workspace").valid_name(d.cloud_project))
             s.cloud_project, s.execution_target = d.cloud_project, nil
+            s.project_id = d.project_id or s.project_id
         else
             assert(valid_target(d.target))
             s.execution_target, s.cloud_project = d.target, nil
@@ -311,8 +314,7 @@ local function restore_session(chat, id, rows)
     close_question(s, state)
     if not state.message then warn(s, "当前版本无法完整读取", true) end
     if s.cloud_project then
-        s.needs_workspace = not pcall(require("agent.workspace").existing, config.tools.workspace_root,
-            chat.app.identity.user_id, s.cloud_project)
+        s.needs_workspace = not pcall(require("agent.projects").cloud, chat.app, s.cloud_project, s.project_id)
     elseif not s.execution_target then
         warn(s, "当前版本无法完整读取", true)
     end
@@ -402,6 +404,7 @@ function Store.restore(app)
                 and valid_target(binding.target) and binding.target or nil
             if (cloud_project ~= nil) ~= (target ~= nil) then
                 local session = Session:new(app.chat, config.default_model_id, target, id, cloud_project)
+                session.project_id = binding.project_id
                 local ok, ask = pcall(json.decode, row.question)
                 if not ok or type(ask) ~= "table" then ask = {} end
                 session.title = type(ask.title) == "string" and ask.title

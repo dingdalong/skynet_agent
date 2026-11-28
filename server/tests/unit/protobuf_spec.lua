@@ -89,12 +89,14 @@ describe("protobuf", function()
             text = "你好",
             retry_run_id = "",
             model_id = "",
+            project_id = "",
             cloud_project = "",
         }, {
             session_id = "session-1",
             text = "你好",
             retry_run_id = "",
             model_id = "",
+            project_id = "",
             cloud_project = "",
         })
 
@@ -120,6 +122,7 @@ describe("protobuf", function()
             text = "你好",
             retry_run_id = "",
             model_id = "",
+            project_id = "",
             cloud_project = "",
         })
         local kind, message_id, app, body = require("network.frame").unpack(frame)
@@ -140,6 +143,7 @@ describe("protobuf", function()
             text = "你好",
             retry_run_id = "",
             model_id = "",
+            project_id = "",
             cloud_project = "",
         }, args)
     end)

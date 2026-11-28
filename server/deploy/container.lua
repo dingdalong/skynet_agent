@@ -1,39 +1,19 @@
 #!./3rd/skynet/3rd/lua/lua
 package.cpath = "./luaclib/?.so;" .. package.cpath
+package.path = "./src/lualib/?.lua;" .. package.path
+local engine = require("docker.engine")
+local compose = require("docker.compose")
 local json = require("cjson")
+-- Compose 使用 YAML 读取 JSON 覆盖，保留 URL 中的斜杠。
+json.encode_escape_forward_slash(false)
 local action, app, image = table.unpack(arg)
 local project = assert(os.getenv("APP_PROJECT"))
 assert(project:match("^[a-z0-9][a-z0-9_-]*$") and app:match("^[a-z][a-z0-9-]*$") and #app <= 63, "项目或应用 ID 无效")
 local name = project .. "-app-" .. app
 local labels = { ["io.skynet.project"] = project, ["io.skynet.app"] = app }
-local curl = "curl -q --silent --show-error --noproxy '*' --max-time 20 --unix-socket /var/run/docker.sock"
-
-local function escape(value)
-    return (value:gsub("[^%w._~-]", function(byte) return string.format("%%%02X", byte:byte()) end))
-end
-
-local function request(method, path, missing)
-    local pipe = assert(io.popen(curl .. " -X " .. method .. " -w '%{http_code}' 'http://localhost" .. path .. "'"))
-    local output = pipe:read("a")
-    assert(pipe:close(), "Docker 请求失败 " .. method .. " " .. path)
-    local status = tonumber(output:sub(-3))
-    if missing and status == 404 then return nil end
-    assert(status == 200 or status == 201 or status == 204 or status == 304,
-        string.format("Docker %s %s HTTP %s", method, path, status))
-    if #output > 3 then return json.decode(output:sub(1, -4)) end
-end
-
-local function image_id()
-    return assert(request("GET", "/images/" .. escape(image) .. "/json").Id)
-end
-
 local function inspect()
-    local record = request("GET", "/containers/" .. name .. "/json", true)
-    if record then
-        for key, value in pairs(labels) do
-            assert(record.Config.Labels[key] == value, "容器名已被其他应用占用")
-        end
-    end
+    local record = engine.inspect(name, true)
+    assert(not record or engine.matches(record.Config.Labels, labels), "容器名已被其他应用占用")
     return record
 end
 
@@ -53,6 +33,21 @@ local function registration_key()
     return (bytes:gsub(".", function(byte) return string.format("%02x", byte:byte()) end))
 end
 
+-- Compose 读取受信任的 Agent 部署清单。应用凭据通过标准输入覆盖，只交给主服务。
+local manifest = "deploy/agent/compose.yaml"
+
+local function start_agent(id, env)
+    engine.request("POST", "/volumes/create", { Name = project .. "_agent-work" })
+    local overlay = {}
+    for key, value in pairs(env) do
+        -- Compose 也会对 JSON 字符串做变量插值。
+        overlay[key] = value:gsub("%$", "$$")
+    end
+    local input = json.encode({ services = { agent = { image = id, environment = overlay } } })
+    assert(compose.run(name, manifest, { "up", "-d", "--no-build", "--pull", "never", "--wait", "agent" }, input),
+        "启动 Agent 应用组失败")
+end
+
 local function start(record)
     local database = json.decode(io.read("a"))
     local env = {
@@ -66,12 +61,12 @@ local function start(record)
         for _, key in ipairs({ "APP_INSTANCES", "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL", "AGENT_TOOL_TCP_PORTS" }) do
             env[key] = os.getenv(key)
         end
-        host.Mounts = { { Type = "volume", Source = project .. "_agent-work", Target = "/work" } }
     end
-    local id = image_id()
+    local id = engine.image_id(image)
     if record then
         local current = environment(record)
-        local same = record.Image == id
+        local same = record.Image == id and
+            (app ~= "agent" or record.Config.Labels["com.docker.compose.project"] == name)
         for key, value in pairs(env) do same = same and current[key] == value end
         -- JSON 对象的键顺序独立于数据库配置是否变更。
         local ok, previous = pcall(json.decode, current.APP_DATABASE_CONFIG or "")
@@ -80,30 +75,34 @@ local function start(record)
             for key, value in pairs(database) do same = same and previous[key] == value end
             for key in pairs(previous) do same = same and database[key] ~= nil end
         end
-        if not same then
+        if same then
+            env.APP_DATABASE_CONFIG = current.APP_DATABASE_CONFIG
+            env.APP_REGISTRATION_KEY = current.APP_REGISTRATION_KEY
+        else
             if record.State.Running then return 3 end
-            request("DELETE", "/containers/" .. escape(record.Id))
+            engine.remove(record.Id, false, false)
             record = nil
         end
     end
+    env.APP_REGISTRATION_KEY = env.APP_REGISTRATION_KEY or registration_key()
+    env.APP_DATABASE_CONFIG = env.APP_DATABASE_CONFIG or json.encode(database)
+    if app == "agent" then
+        start_agent(id, env)
+        return 0
+    end
     if not record then
-        env.APP_REGISTRATION_KEY = registration_key()
-        env.APP_DATABASE_CONFIG = json.encode(database)
         local entries = {}
         for key, value in pairs(env) do entries[#entries + 1] = key .. "=" .. value end
-        -- Docker 的创建请求包含凭据，只通过 curl 的标准输入发送。
-        local pipe = assert(io.popen(curl .. " --fail -o /dev/null -H 'Content-Type: application/json' "
-            .. "--data-binary @- 'http://localhost/containers/create?name=" .. name .. "'", "w"))
-        assert(pipe:write(json.encode({ Image = image, Labels = labels, Env = entries, HostConfig = host })))
-        assert(pipe:close(), "创建应用容器失败 " .. name)
+        engine.request("POST", "/containers/create?name=" .. name,
+            { Image = id, Labels = labels, Env = entries, HostConfig = host })
         record = assert(inspect())
     end
-    if not record.State.Running then request("POST", "/containers/" .. escape(record.Id) .. "/start") end
+    if not record.State.Running then engine.start(record.Id) end
     return 0
 end
 
 local function operate()
-    if action == "resolve" then return { image_id = image_id() } end
+    if action == "resolve" then return { image_id = engine.image_id(image) } end
     local record = inspect()
     if action == "start" then os.exit(start(record)) end
     if action == "inspect" then
@@ -118,14 +117,18 @@ local function operate()
     end
     assert(action == "wait" or action == "stop" or action == "remove", "未知容器操作")
     if record then
-        local path = "/containers/" .. escape(record.Id)
-        if action == "stop" and record.State.Running then request("POST", path .. "/stop") end
+        local path = "/containers/" .. record.Id
+        if action == "stop" and record.State.Running then engine.request("POST", path .. "/stop") end
         if action == "wait" then
-            local status = request("POST", path .. "/wait").StatusCode
+            local status = engine.request("POST", path .. "/wait").StatusCode
             assert(status == 0, "应用退出码 " .. tostring(status))
         end
-        assert(not request("GET", path .. "/json").State.Running, "应用仍在运行")
-        if action == "remove" then request("DELETE", path) end
+        assert(not engine.inspect(record.Id).State.Running, "应用仍在运行")
+        if action == "remove" then engine.remove(record.Id, false, false) end
+    end
+    if app == "agent" then
+        local command = action == "remove" and { "down", "--volumes" } or { "stop" }
+        assert(compose.run(name, manifest, command), "停止 Agent 应用组失败")
     end
     return { exit_code = 0 }
 end

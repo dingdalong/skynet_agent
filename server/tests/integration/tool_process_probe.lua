@@ -9,6 +9,46 @@ local Run = require("agent.run")
 
 skynet.start(function()
     local ok, failure = xpcall(function()
+        if os.getenv("SKYNET_TEST_PROJECT_CONTAINER") then
+            local bash = require("agent.tools.buildin.exec_command")
+            local config = { project_containers = true, max_processes = 8, timeout_ms = 10000, max_output_bytes = 1048576 }
+            local processes = Runtime.new({
+                workspace = "/workspace",
+                tools = config,
+                session_id = "cloud-probe",
+                container_project = { directory = "aa/projects/测试呀", project_id = "cloud/测试呀", project_name = "测试呀" }
+            })
+            for _, mode in ipairs({ "use_default", "require_escalated" }) do
+                local run = Run:new()
+                local action = {
+                    name = "exec_command",
+                    mode = mode,
+                    args = { cmd = "pwd && cat marker" },
+                    timeout = 10000,
+                    wait_ms = 10000,
+                    max_tokens = 2000
+                }
+                local record = { output = "" }
+                processes:prepare(bash, action, run)
+                assert(action.cwd == "/workspace")
+                local result = processes:execute(bash, action, run, record)
+                assert(result.exit_code == 0 and result.output == "/workspace\naa\n", result.output)
+            end
+            local function terminal(script)
+                return processes:start({ "/bin/bash", "-c", script }, "/workspace", true, "use_default", 10000,
+                    Run:new(), { output = "" })
+            end
+            local echo = terminal("read line; echo got-$line")
+            local reply = processes:collect(echo, 10000, 1024, "hello\n")
+            assert(reply.exit_code == 0 and reply.output:find("got-hello", 1, true), reply.output)
+            local cancel = terminal("echo ready; sleep 4; touch late")
+            local started = processes:collect(cancel, 1500, 1024)
+            assert(started.session_id and started.output:find("ready"), started.output)
+            processes:terminate(cancel.id)
+            processes:close()
+            skynet.sleep(420)
+            return
+        end
         local root = filesystem.temporary_file("")
         os.remove(root)
         workspace.mkdir(root)

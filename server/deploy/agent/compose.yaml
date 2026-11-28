@@ -1,0 +1,67 @@
+name: ${APP_PROJECT:-skynet-agent}-app-agent
+services:
+  agent:
+    image: ${AGENT_BUILD_IMAGE:-skynet-agent-app:local}
+    container_name: ${APP_PROJECT:-skynet-agent}-app-agent
+    network_mode: host
+    depends_on:
+      project-executor: { condition: service_healthy }
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels:
+      io.skynet.project: ${APP_PROJECT:-skynet-agent}
+      io.skynet.app: agent
+    volumes:
+      - agent-work:/work
+      - project-control:/run/skynet-project:ro
+  project-executor:
+    image: ${APP_PROJECT:-skynet-agent}-project-executor:local
+    build: { context: ../../.., dockerfile: server/Dockerfile, target: project-executor }
+    restart: unless-stopped
+    networks: [execution]
+    environment:
+      APP_PROJECT: ${APP_PROJECT:-skynet-agent}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - project-control:/run/skynet-project
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/skynet-project/broker.sock"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  workspace:
+    profiles: [workspace]
+    image: ${AGENT_BUILD_IMAGE:-skynet-agent-app:local}
+    pull_policy: never
+    user: "65532:65532"
+    working_dir: /workspace
+    entrypoint: ["/usr/bin/sleep"]
+    command: ["infinity"]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [execution]
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777"]
+    labels:
+      io.skynet.project-executor: ${APP_PROJECT:-skynet-agent}
+      io.skynet.workspace: ${WORKSPACE_KEY:-unassigned}
+      io.skynet.project-name: ${WORKSPACE_PROJECT_NAME:-unassigned}
+    volumes:
+      - type: volume
+        source: agent-work
+        target: /workspace
+        volume:
+          nocopy: true
+          # 未选定项目时，默认值指向账号目录之外的保留名称。
+          subpath: ${WORKSPACE_SUBPATH:-.unassigned-workspace}
+networks:
+  execution:
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+volumes:
+  project-control: {}
+  agent-work:
+    external: true
+    name: ${APP_PROJECT:-skynet-agent}_agent-work

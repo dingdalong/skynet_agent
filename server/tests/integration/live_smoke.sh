@@ -17,7 +17,8 @@ cleanup() {
     result=$?
     if [ "$result" -ne 0 ]; then compose logs --tail 30 gateway app-center >&2; fi
     if [ "$ready" -eq 1 ]; then "$server_root/control.sh" stop || true; fi
-    docker rm -f "$COMPOSE_PROJECT_NAME-app-agent" >/dev/null 2>&1 || true
+    APP_PROJECT="$COMPOSE_PROJECT_NAME" docker compose -p "$COMPOSE_PROJECT_NAME-app-agent" -f server/deploy/agent/compose.yaml down --volumes
+    docker image rm "$COMPOSE_PROJECT_NAME-project-executor:local" >/dev/null 2>&1 || true
     docker volume rm "${COMPOSE_PROJECT_NAME}_agent-work" >/dev/null 2>&1 || true
     compose down --volumes --rmi local
     docker image rm "$AGENT_BUILD_IMAGE" >/dev/null 2>&1 || true

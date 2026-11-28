@@ -47,7 +47,7 @@ function Chat:chat(args, connection)
     if args.session_id and args.session_id ~= "" then
         local session = self.sessions[args.session_id]
         if not session then return failure(error_code.fail, "会话不存在或已经失效") end
-        if args.execution_target or (args.cloud_project or "") ~= "" then
+        if args.execution_target or (args.cloud_project or "") ~= "" or (args.project_id or "") ~= "" then
             return failure(error_code.invalid_param, "已有会话的项目已固定")
         end
         return session:send_message(args, connection)
@@ -73,15 +73,11 @@ function Chat:chat(args, connection)
     if (project ~= nil) == (target ~= nil) or args.execution_target and not target then
         return failure(error_code.invalid_param, "请选择一个工作项目")
     end
-    local workspace
     if project then
-        local found
-        found, workspace = pcall(require("agent.workspace").existing, config.tools.workspace_root,
-            self.app.identity.user_id,
-            project)
+        local found = pcall(require("agent.projects").cloud, self.app, project, args.project_id)
         if not found then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
     end
-    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, target, nil, project, workspace)
+    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, target, nil, project)
     if not ok then
         log.failure("agent.chat", "chat 创建 Agent 失败", session)
         return failure(error_code.call_fail, "创建 Agent 失败", true)

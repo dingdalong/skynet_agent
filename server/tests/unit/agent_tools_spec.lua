@@ -136,6 +136,23 @@ describe("Agent 工作区与内置工具", function()
         assert.is_false(workspace.inside(a .. "-other", a))
     end)
 
+    it("已登记的项目按账号和存储键持久化，显示名不参与目录定位", function()
+        local storage = string.rep("a", 32)
+        local item = { id = "project/" .. storage, cloud_project = "测试呀", storage_key = storage }
+        local a = workspace.create(root, "A", item.cloud_project, storage)
+        local b = workspace.create(root, "B", item.cloud_project, storage)
+        assert.are_not.equal(a, b)
+        assert.are.equal("测试呀", workspace.binding(root, "A", item).project_name)
+        item.display_name = "侧栏新名"
+        local binding = workspace.binding(root, "A", item)
+        assert.are.equal("侧栏新名", binding.project_name)
+        assert.are.equal("41/projects-by-id/" .. storage, binding.directory)
+        filesystem.atomic_write(a .. "/marker", "A", true)
+        assert.are.equal(a, workspace.existing(root, "A", "改名后", storage))
+        workspace.remove(root, "B", item.cloud_project, storage)
+        assert.are.equal("A", filesystem.read_file(a .. "/marker", 20))
+    end)
+
     it("原生落盘拒绝符号链接且新增不会覆盖", function()
         filesystem.atomic_write(root .. "/a", "original", true)
         assert(lfs.link(root .. "/a", root .. "/link", true))

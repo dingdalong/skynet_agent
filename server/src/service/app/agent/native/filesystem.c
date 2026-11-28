@@ -79,6 +79,14 @@ static int sandbox(lua_State *L) {
     ar_argv_free(result);
     return 1;
 }
+static int apply_patch(lua_State *L) {
+    char *result = ar_patch(luaL_checkstring(L, 1), luaL_checkstring(L, 2), 0);
+    if (!result)
+        return luaL_error(L, "patch: %s", strerror(errno));
+    lua_pushstring(L, result);
+    ar_free(result);
+    return 1;
+}
 static int prepare_patch(lua_State *L) {
     char *result = ar_prepare_patch(luaL_checkstring(L, 1), luaL_checkstring(L, 2), lua_toboolean(L, 3));
     if (!result)
@@ -91,7 +99,7 @@ int luaopen_agent_filesystem(lua_State *L) {
     const luaL_Reg functions[] = {{"realpath", real_path},          {"temporary_file", temporary_file},
                                   {"read_file", read_file},         {"atomic_write", atomic_write},
                                   {"remove_file", remove_file},     {"sandbox", sandbox},
-                                  {"prepare_patch", prepare_patch}, {NULL, NULL}};
+                                  {"prepare_patch", prepare_patch}, {"apply_patch", apply_patch}, {NULL, NULL}};
     luaL_newlib(L, functions);
     return 1;
 }

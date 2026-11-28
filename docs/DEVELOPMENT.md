@@ -16,6 +16,7 @@
 | Lua 5.5、LuaRocks、Busted | 服务端单元测试 |
 | 项目内置 Lua、VS Code 的 `sumneko.lua` 扩展、clang-format 16 或以上 | 格式化自有 Lua 和 proto 文件 |
 | netcat（nc） | 服务端控制脚本 |
+| jq | Docker 项目容器集成测试生成任务请求、校验容器配置 |
 
 已有仓库补齐子模块：`git submodule update --init --recursive`。
 macOS 可通过 Homebrew 安装 OpenSSL；服务端默认从 Homebrew 查找，其他位置可指定
@@ -119,7 +120,7 @@ docker build -f server/Dockerfile --target echo-fixture -t skynet-echo:local .
 ./server/appctl submit --app-id echo --name Echo --image skynet-echo:local
 ```
 
-命令返回申请编号。打开「应用中心 → 服务管理」，用管理令牌解锁，核对镜像及其 ID 后批准或拒绝。首次批准会分配专属库和账号，默认启用。已批准应用的更新也要提交，审批期间原版本继续服务，批准后沿用原库和之前的启停选择。下架结束在途任务，移除容器并撤销账号，旧库和工作卷保留。相同应用再次获批时从新的空库开始。仅 App Center 挂载 Docker socket。
+命令返回申请编号。打开「应用中心 → 服务管理」，用管理令牌解锁，核对镜像及其 ID 后批准或拒绝。首次批准会分配专属库和账号，默认启用。已批准应用的更新也要提交，审批期间原版本继续服务，批准后沿用原库和之前的启停选择。下架结束在途任务，移除容器并撤销账号，旧库和工作卷保留。相同应用再次获批时从新的空库开始。在 Docker 中展开 `<平台项目名>-app-agent` 可以查看 Agent 和项目执行服务。执行云端命令时，同一组内会出现一个临时的 `workspace` 容器，项目空闲 60 秒后自动回收。应用中心负责整组启停，待执行服务就绪后启动 Agent。App Center 和项目执行服务持有 Docker socket，Agent 通过组内专用 Unix socket 调用执行服务。
 
 App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册凭据。应用加载协议与 Actor 后在本机回环地址监听随机端口，向 App Center 的 Cluster 端口报到。握手通过后 Gateway 安装路由。已在运行的应用直接与 Gateway 通信。
 

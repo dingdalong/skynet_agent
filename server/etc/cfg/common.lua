@@ -64,6 +64,7 @@ return {
     agent = {
         project_instructions_max_bytes = 32768,
         tools = {
+            project_containers = true,
             sandbox_backend = os.getenv("AGENT_SANDBOX_BACKEND") or "native",
             tcp_ports = os.getenv("AGENT_TOOL_TCP_PORTS"),
             workspace_root = os.getenv("AGENT_WORKSPACE_ROOT") or "./work_dir",

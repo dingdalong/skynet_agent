@@ -60,6 +60,10 @@ function Agent:ctor(llm_config, templates, options)
         tool_config = options.tools
     } or nil
     self.messages = prompts.initial_messages(templates, facts)
+    if options and options.project_name then
+        self.project_label = { role = "user", source = "app", content = "当前云端项目: " .. options.project_name }
+        self.messages[#self.messages + 1] = self.project_label
+    end
 end
 
 ---@param llm_config llm.Config

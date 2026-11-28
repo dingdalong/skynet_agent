@@ -58,13 +58,11 @@ function REQUEST:AgentCloudProjectCreateReq(args)
     if not workspace.valid_name(args.name) then
         return { ret = error_code.invalid_param, error = { message = "请输入有效的单个项目名称" } }
     end
-    local ok, err = pcall(workspace.create, require("etc.cfg").agent.tools.workspace_root, self.identity.user_id,
-        args.name)
+    local ok, err = pcall(require("agent.projects").create_cloud, self, args.name)
     if not ok then
         log.failure("agent.workspace", "create", err)
         return { ret = error_code.call_fail, error = { message = "云端项目目录创建失败" } }
     end
-    require("agent.projects").created(self, args.name)
     self:publish("AgentCloudProjectCreatedNtf", { name = args.name })
     return { ret = error_code.succ, name = args.name }
 end

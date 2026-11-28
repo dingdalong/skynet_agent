@@ -70,15 +70,39 @@ function Projects.register(app, targets, connection)
     end
 end
 
-function Projects.created(app, name)
+-- 已有命名目录原地使用；新项目先持久化存储键，重试沿用同一位置。
+function Projects.cloud(app, name, expected)
     local key = project_key(name)
-    local old = app.project_catalog.records[key]
-    if old and old.removed then
+    local item = app.project_catalog.records[key] or { id = key, cloud_project = name }
+    assert(not item.removed and (not expected or expected == "" or expected == item.id), "项目已变更，请重新选择")
+    local path = workspace.existing(config.tools.workspace_root, app.identity.user_id, name, item.storage_key)
+    return path, item
+end
+
+function Projects.create_cloud(app, name)
+    local key = project_key(name)
+    local item = app.project_catalog.records[key]
+    if not item or item.removed then
+        local legacy = not item and pcall(workspace.existing, config.tools.workspace_root, app.identity.user_id, name)
+        local storage = not legacy and crypt.hexencode(crypt.randomkey() .. crypt.randomkey()) or nil
+        item = { id = storage and "project/" .. storage or key, cloud_project = name, storage_key = storage }
         local catalog = table.deep_copy(app.project_catalog)
-        catalog.records[key] = { id = "project/" .. crypt.hexencode(crypt.randomkey()), cloud_project = name }
+        catalog.records[key] = item
         save(app, catalog)
     end
+    workspace.create(config.tools.workspace_root, app.identity.user_id, name, item.storage_key)
     changed(app)
+end
+
+function Projects.names(app)
+    local names = workspace.list(config.tools.workspace_root, app.identity.user_id)
+    for _, item in pairs(app.project_catalog.records) do
+        if not item.removed and item.storage_key and pcall(Projects.cloud, app, item.cloud_project, item.id) then
+            names[#names + 1] = item.cloud_project
+        end
+    end
+    table.sort(names)
+    return names
 end
 
 function Projects.update(app, args)
@@ -94,8 +118,40 @@ function Projects.update(app, args)
     local catalog = table.deep_copy(app.project_catalog)
     catalog.records[project_key(item.cloud_project, item.target)] = item
     save(app, catalog)
+    if item.cloud_project and item.display_name then
+        for _, session in pairs(app.chat.sessions) do
+            local agent = session.agent
+            if session.project_id == item.id and agent then
+                if agent.project_label then agent.project_label.content = "当前云端项目: " .. item.display_name end
+                local binding = agent.options.container_project
+                if binding then binding.project_name = item.display_name end
+            end
+        end
+    end
     changed(app)
     return { ret = error_code.succ }
+end
+
+local function release_container(app, item)
+    if not config.tools.project_containers then return end
+    local fs = require("agent_filesystem")
+    local args = workspace.binding(config.tools.workspace_root, app.identity.user_id, item)
+    args.release = true
+    local input = fs.temporary_file(json.encode(args))
+    local ok, process = pcall(require("agent_process").spawn, assert(fs.realpath("bin/process_launcher")), "/",
+        { "/opt/skynet/server/bin/lua", "/opt/skynet/server/deploy/project/client.lua", input }, {}, false)
+    if not ok then
+        os.remove(input); error(process, 0)
+    end
+    local skynet = require("skynet")
+    local deadline = skynet.now() + 6000
+    local code = process:poll()
+    while code == nil and skynet.now() < deadline do
+        skynet.sleep(1); code = process:poll()
+    end
+    process:close()
+    os.remove(input)
+    assert(code == 0, "无法确认项目容器已释放，请重试")
 end
 
 function Projects.finish(app)
@@ -113,8 +169,9 @@ function Projects.finish(app)
     local project = pending.project
     if project then
         if project.cloud_project then
+            release_container(app, project)
             workspace.remove(config.tools.workspace_root, app.identity.user_id,
-                project.cloud_project)
+                project.cloud_project, project.storage_key)
         end
         project = table.copy(project)
         project.removed, project.pinned, project.display_name = true, nil, nil

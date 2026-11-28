@@ -45,7 +45,7 @@ macos-test-app:
 	@DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/macos.mjs test-app
 
 build: client-preflight
-	@docker build -f server/Dockerfile --target agent -t skynet-agent-app:local .
+	@./server/deploy/build-agent.sh
 	@docker compose build
 	@$(MAKE) client-build
 

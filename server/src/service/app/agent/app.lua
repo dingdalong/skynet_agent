@@ -36,7 +36,7 @@ function App:ctor(identity, router, templates, tool_registry)
 end
 
 function App:snapshot()
-    local projects = require("agent.workspace").list(config.tools.workspace_root, self.identity.user_id)
+    local projects = require("agent.projects").names(self)
     local available = {}
     for _, name in ipairs(projects) do available[name] = true end
     for _, session in pairs(self.chat.sessions) do

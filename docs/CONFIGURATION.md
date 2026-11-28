@@ -52,7 +52,7 @@ Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例�
 | `agent_gateway.instance.websocket`  | 1–32 的整数                          |
 | `agent_gateway.login_timeout_ticks` | 正整数；未完成登录连接的存活时间     |
 
-Agent 的工作目录 `/work` 使用项目专属的 `<项目名>_agent-work` 卷。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和环境文件。`cluster-key` 卷供 App Center 和 Gateway 使用。
+平台 Compose 项目运行 MongoDB、App Center 和 Gateway。应用中心按 Agent 自己的 [Compose 清单](../server/deploy/agent/compose.yaml) 启停 `<平台项目名>-app-agent` 分组中的 `agent` 和 `project-executor`。执行器按项目在同一分组内启动临时 `workspace` 容器，空闲 60 秒后自动回收。Agent 控制进程的 `/work` 使用持久卷 `<平台项目名>_agent-work`，移除应用组后仍可复用。项目执行服务要求 Docker Engine API 1.47 或以上，通过 `project-control` 卷内的 Unix socket 接收请求。云端 Shell 只挂载账号当前项目为 `/workspace`。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和环境文件。`cluster-key` 卷供 App Center 和 Gateway 使用。
 
 首次批准时，App Center 创建专属账号，核对权限，再用该账号登录并在目标库创建空集合 `_app_center`。成功后，App Center 在同一次写入中确认审批，并将库名、用户名、密码和状态保存到 `skynet_agent.app_center` 的顶层 `database` 字段。创建失败时申请保持待审。创建期间的私有字段 `database_request` 用于重试，成功后清除。
 

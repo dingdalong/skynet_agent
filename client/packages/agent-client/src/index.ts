@@ -1219,7 +1219,14 @@ export function reduceAgent(
                         retry_run_id: retry ? last!.run_id : "",
                         model_id: modelId,
                         ...(!session && choice.location === "cloud"
-                            ? { cloud_project: choice.id }
+                            ? {
+                                  cloud_project: choice.id,
+                                  project_id: state.projects.find(
+                                      (item) =>
+                                          !item.removed &&
+                                          item.cloud_project === choice.id,
+                                  )?.id,
+                              }
                             : {}),
                         ...(!session && target
                             ? { execution_target: target }

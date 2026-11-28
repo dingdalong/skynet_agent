@@ -1,4 +1,5 @@
 local class = require("class")
+local json = require("cjson")
 local native = require("agent_process")
 local filesystem = require("agent_filesystem")
 local skynet = require("skynet")
@@ -20,6 +21,8 @@ local Server = class()
 
 function Server:ctor(options)
     self.root, self.config = options.workspace, options.tools
+    self.container_project = options.container_project
+    assert(not self.config.project_containers or self.container_project, "云端执行缺少项目绑定")
     self.owner, self.session_id = options.owner, options.session_id
     self.processes, self.sequence, self.closed = {}, 0, false
     self.launcher = assert(filesystem.realpath("bin/process_launcher"))
@@ -27,21 +30,46 @@ function Server:ctor(options)
         self.session_id, sandbox.platform(), self.config.max_processes, self.config.timeout_ms)
 end
 
-function Server:project(_, max_bytes)
+-- 准备和执行在同一容器解析路径；控制进程只持有项目定位信息。
+function Server:project_result(task, run)
+    local record = { output = "", internal = true }
+    local process = self:start({}, self.root, false, "use_default", self.config.timeout_ms, run, record, nil, nil, task)
+    while not process.done do skynet.sleep(1) end
+    assert(not run.cancelled, "任务已取消")
+    assert(process.exit_code == 0 and not process.truncated, "项目执行环境不可用")
+    local result = json.decode(process.pending)
+    assert(result.ok ~= false, result.error)
+    return result
+end
+
+function Server:project(run, max_bytes)
+    if self.container_project then return self:project_result({ kind = "project", max_bytes = max_bytes }, run) end
     return project.load(self.root, max_bytes)
 end
 
-function Server:prepare(tool, action)
-    tool.prepare(action, self)
+function Server:prepare(tool, action, run)
+    if self.container_project and action.name == "exec_command" then
+        assert(action.args.cmd:match("%S") and #action.args.cmd <= 65536, "命令为空或过长")
+        action.cwd = self:project_result({ kind = "cwd", cwd = action.args.workdir or "." }, run).cwd
+    elseif self.container_project and action.name == "apply_patch" then
+        action.paths = self:project_result({ kind = "prepare_patch", patch = action.args.patch }, run).changed_files
+    else
+        tool.prepare(action, self)
+    end
     return action
 end
 
 function Server:execute(tool, action, run, record)
+    if self.container_project and action.name == "apply_patch" then
+        local result = self:project_result({ kind = "patch", patch = action.args.patch }, run)
+        record.changed_files, record.status = result.changed_files, "completed"
+        return result
+    end
     return tool.execute(action, self, run, record)
 end
 
 function Server:publish(process)
-    if self.owner then self.owner:_on_tool_update(process.message_id, process.record) end
+    if self.owner and not process.record.internal then self.owner:_on_tool_update(process.message_id, process.record) end
 end
 
 local function text_bytes(bytes, final)
@@ -121,7 +149,40 @@ function Server:_watch(process)
     self:publish(process)
 end
 
-function Server:start(argv, cwd, tty, mode, timeout, run, record, dependencies, extra_env)
+function Server:spawn(argv, cwd, tty, mode, timeout, dependencies, extra_env, task)
+    if self.container_project then
+        task = task or {
+            kind = "shell",
+            argv = argv,
+            cwd = cwd,
+            mode = mode,
+            tty = tty,
+            ports = self.config.tcp_ports or "53,80,443"
+        }
+        task.timeout = timeout
+        local input = filesystem.temporary_file(json.encode({
+            directory = self.container_project.directory,
+            project_id = self.container_project.project_id,
+            project_name = self.container_project.project_name,
+            task = task
+        }))
+        local ok, handle = pcall(native.spawn, self.launcher, "/", {
+            "/opt/skynet/server/bin/lua", "/opt/skynet/server/deploy/project/client.lua", input
+        }, { "PATH=/usr/bin:/bin" }, tty)
+        if not ok then
+            os.remove(input); error(handle, 0)
+        end
+        return handle, input
+    end
+    local env = sandbox.environment(self.root)
+    for _, value in ipairs(extra_env or {}) do env[#env + 1] = value end
+    if mode ~= "require_escalated" then
+        argv = sandbox.command(argv, self.root, dependencies, self.config)
+    end
+    return native.spawn(self.launcher, cwd, argv, env, tty)
+end
+
+function Server:start(argv, cwd, tty, mode, timeout, run, record, dependencies, extra_env, task)
     assert(not self.closed, "工具执行器已经关闭")
     local active, count = 0, 0
     for id, process in pairs(self.processes) do
@@ -129,18 +190,14 @@ function Server:start(argv, cwd, tty, mode, timeout, run, record, dependencies, 
         if not process.done then active = active + 1 elseif count > 64 then self.processes[id] = nil end
     end
     assert(active < self.config.max_processes, "会话运行进程数量已达上限")
-    local env = sandbox.environment(self.root)
-    for _, value in ipairs(extra_env or {}) do env[#env + 1] = value end
-    if mode ~= "require_escalated" then
-        argv = sandbox.command(argv, self.root, dependencies, self.config)
-    end
-    local handle = native.spawn(self.launcher, cwd, argv, env, tty)
+    local handle, input = self:spawn(argv, cwd, tty, mode, timeout, dependencies, extra_env, task)
     self.sequence = self.sequence + 1
     local id = self.session_id .. ":" .. self.sequence
     local output, errors = handle:fds()
     local process = {
         id = id,
         handle = handle,
+        cleanup_path = input,
         tty = tty,
         mode = mode,
         argv = argv,

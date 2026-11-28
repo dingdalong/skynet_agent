@@ -15,6 +15,8 @@ return {
         },
     },
     agent = {
+        -- 原生回归直接驱动进程工具，打包的测试节点仍使用项目容器。
+        tools = { project_containers = os.getenv("AGENT_PROJECT_CONTAINERS") == "1" },
         default_model_id = "e2e-test-model",
         models = {
             { id = "e2e-test-model", name = "测试 Flash", model = "e2e-test-model" },

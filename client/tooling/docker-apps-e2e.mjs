@@ -60,6 +60,25 @@ const compose = (...args) =>
     );
 const docker = (...args) => run("docker", args, options);
 const container = (id) => `${project}-app-${id}`;
+const agentStack = (...args) =>
+    run(
+        "docker",
+        [
+            "compose",
+            "-p",
+            container("agent"),
+            "-f",
+            "server/deploy/agent/compose.yaml",
+            ...args,
+        ],
+        { ...options, env: { ...environment, APP_PROJECT: project } },
+    );
+const agentServices = async (...args) =>
+    (await agentStack("ps", ...args, "--services")).stdout
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .sort();
 const mongo = async (script) =>
     (
         await compose(
@@ -155,21 +174,25 @@ async function until(check, label) {
 let socket;
 try {
     await compose("build");
-    for (const [id, target] of [
-        ["agent", "agent"],
-        ["echo", "echo-fixture"],
-    ]) {
-        await docker(
-            "build",
-            "-f",
-            "server/Dockerfile",
-            "--target",
-            target,
-            "-t",
-            `${project}-${id}:test`,
-            ".",
-        );
-    }
+    await run("./server/deploy/build-agent.sh", [], {
+        ...options,
+        env: { ...environment, AGENT_BUILD_IMAGE: `${project}-agent:test` },
+    });
+    await docker(
+        "build",
+        "-f",
+        "server/Dockerfile",
+        "--target",
+        "echo-fixture",
+        "-t",
+        `${project}-echo:test`,
+        ".",
+    );
+    await run(
+        "./server/tests/integration/project_containers.sh",
+        [`${project}-agent:test`],
+        options,
+    );
     await compose("up", "-d", "--wait", "mongodb");
     const agentImage = (
         await docker(
@@ -331,6 +354,7 @@ try {
             `name=^/${container("agent")}$`,
         );
         assert.equal(result.stdout.trim(), "");
+        assert.deepEqual(await agentServices("-a"), []);
         assert.equal((await request("AgentSnapshotReq")).name, "RoutingError");
     };
     await mongo(`
@@ -379,6 +403,7 @@ try {
     const agentReady = async () =>
         (await request("AgentSnapshotReq")).body.ret === 1;
     await until(agentReady, "Agent 批准后就绪");
+    assert.deepEqual(await agentServices(), ["agent", "project-executor"]);
     await compose("restart", "--no-deps", "gateway");
     await listen();
     await loginAdmin();
@@ -400,11 +425,15 @@ try {
     assert.ok(
         createdProjects.every((packet) => packet.body.name === projectName),
     );
+    const createdProject = (
+        await request("AgentSnapshotReq", {})
+    ).body.snapshot.projects.find((item) => item.cloud_project === projectName);
+    assert.match(createdProject.id, /^project\/[a-f0-9]{32}$/);
     const projectFile = [
         "/work",
         Buffer.from(loginId).toString("hex"),
-        "projects",
-        projectName,
+        "projects-by-id",
+        createdProject.id.slice("project/".length),
         "resume.txt",
     ].join("/");
     await docker(
@@ -960,7 +989,9 @@ try {
     );
     assert.equal((await request("AgentSnapshotReq")).name, "RoutingError");
     assert.equal(await appRunning("agent"), false);
+    assert.deepEqual(await agentServices(), []);
     await set("agent", true);
+    assert.deepEqual(await agentServices(), ["agent", "project-executor"]);
     assert.equal((await request("AgentSnapshotReq")).body.ret, 1);
     await docker(
         "exec",
@@ -1156,10 +1187,14 @@ try {
     throw error;
 } finally {
     socket?.terminate();
+    await agentStack("down", "--volumes");
     await compose("down", "--volumes", "--rmi", "local");
     for (const id of ["agent", "echo"]) {
         await docker("rm", "-f", container(id)).catch(() => {});
         await docker("image", "rm", `${project}-${id}:test`).catch(() => {});
     }
     await docker("volume", "rm", `${project}_agent-work`).catch(() => {});
+    await docker("image", "rm", `${project}-project-executor:local`).catch(
+        () => {},
+    );
 }
