@@ -19,6 +19,7 @@
 | jq | Docker 项目容器集成测试生成任务请求、校验容器配置 |
 
 已有仓库补齐子模块：`git submodule update --init --recursive`。
+应用中心、项目执行器和 Agent 使用 `server/3rd/luaposix` 子模块。Docker 在禁网构建步骤中用仓库的 Lua 5.5 头文件编译所需的原生模块，并逐个验证加载。这个步骤只用本地源码和 Debian 构建镜像中的工具链。
 macOS 可通过 Homebrew 安装 OpenSSL；服务端默认从 Homebrew 查找，其他位置可指定
 `OPENSSL_PREFIX`，或 `OPENSSL_INCLUDE_DIR`、`OPENSSL_LIB_DIR`。
 使用 `luarocks install busted` 安装测试入口，并确认其使用 Lua 5.5。

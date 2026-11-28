@@ -46,6 +46,7 @@ jq -n --arg fixture "$PWD/server/tests/integration/" \
     '{services:{agent:{entrypoint:["sleep","infinity"],volumes:[("tool_process.config","tool_process_probe.lua") as $f | $fixture+$f+":/opt/skynet/server/tests/integration/"+$f+":ro"]}}}' \
     >"$tmp/fixture.json"
 compose -f "$tmp/fixture.json" up -d --wait --no-build
+compose exec -T project-executor timeout 20 ./bin/lua - <server/tests/integration/docker_command_probe.lua
 docker exec "$app" mkdir -p /work/aa/projects/测试呀 /work/bb/projects/测试呀
 shell_task aa 'pwd && echo aa > marker' >"$tmp/a" & a=$!
 shell_task bb 'pwd && echo bb > marker' >"$tmp/b" & b=$!

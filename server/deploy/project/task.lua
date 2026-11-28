@@ -1,7 +1,7 @@
 package.path = "/opt/skynet/server/?.lua;" .. package.path
 package.cpath = "/opt/skynet/server/luaclib/?.so;" .. package.cpath
 -- 在项目容器内监督一次任务，控制连接关闭时由 launcher 结束整个进程组。
-local stream = require("project_stream")
+local stream = require("deploy.project.stream")
 local process = require("agent_process")
 local fs = require("agent_filesystem")
 local json = require("cjson")

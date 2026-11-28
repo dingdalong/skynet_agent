@@ -1,4 +1,4 @@
-local stream = require("project_stream")
+local stream = require("deploy.project.stream")
 local M = { socket = "/run/skynet-project/broker.sock", limit = 2 * 1024 * 1024 }
 
 function M.exact(fd, size)

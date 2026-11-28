@@ -1,4 +1,10 @@
-local stream = require("project_stream")
+local errno = require("posix.errno")
+local unistd = require("posix.unistd")
+local wait = require("posix.sys.wait")
+local socket = require("posix.sys.socket")
+local stat = require("posix.sys.stat")
+local signal = require("posix.signal")
+local stream = require("deploy.project.stream")
 local json = require("cjson")
 local engine = require("docker.engine")
 local compose = require("docker.compose")
@@ -125,7 +131,7 @@ local function execute(client, cid, task)
                 end
                 error("项目进程退出状态未确认")
             elseif data == "" then
-                stream.shutdown_write(remote)
+                socket.shutdown(remote, socket.SHUT_WR)
                 fds[2] = nil
             elseif data then
                 -- Docker 自带八字节帧头，原样转发 stdout/stderr。
@@ -152,8 +158,9 @@ local function dispatch(listener, fd, header)
         return
     end
     local cid = acquire(header, key)
-    local pid = stream.fork()
+    local pid = assert(unistd.fork())
     if pid == 0 then
+        assert(signal.signal(signal.SIGTERM, signal.SIG_DFL))
         stream.close(listener)
         for other in pairs(pending) do if other ~= fd then stream.close(other) end end
         local ok, code = pcall(execute, fd, cid, header.task)
@@ -166,8 +173,9 @@ end
 
 local function reap()
     while true do
-        local pid = stream.finished()
-        if not pid then break end
+        local pid, err, code = wait.wait(-1, wait.WNOHANG)
+        if pid == 0 or code == errno.ECHILD or code == errno.EINTR then break end
+        assert(pid, err)
         local lease = leases[handlers[pid]]
         handlers[pid] = nil
         if lease then lease.active, lease.last_used = lease.active - 1, stream.now() end
@@ -203,11 +211,21 @@ local function remove_all()
 end
 
 json.encode_escape_forward_slash(false)
-stream.on_term()
+local stopping = false
+assert(signal.signal(signal.SIGTERM, function() stopping = true end))
 remove_all()
-local listener = stream.listen(wire.socket)
+local previous = stat.lstat(wire.socket)
+if previous and stat.S_ISSOCK(previous.st_mode) ~= 0 then assert(unistd.unlink(wire.socket)) end
+local listener = stream.configure(assert(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0)))
+-- 绑定时就限制为 0600，再交给 Agent 容器的运行用户。
+local old_mask = stat.umask(0x7f)
+local bound, failure = socket.bind(listener, { family = socket.AF_UNIX, path = wire.socket })
+stat.umask(old_mask)
+assert(bound, failure)
+assert(unistd.chown(wire.socket, 65532, 65532))
+assert(socket.listen(listener, 64))
 local ok, err = xpcall(function()
-    while not stream.stopping() do
+    while not stopping do
         local fds = { listener }
         for fd, state in pairs(pending) do
             if stream.now() >= state.deadline then
@@ -219,8 +237,13 @@ local ok, err = xpcall(function()
         end
         for _, fd in ipairs(stream.poll(fds, 250)) do
             if fd == listener then
-                local client = stream.accept(listener)
-                if client then pending[client] = { parts = {}, remaining = 4, deadline = stream.now() + 30 } end
+                local client, message, code = socket.accept(listener)
+                if client then
+                    stream.configure(client)
+                    pending[client] = { parts = {}, remaining = 4, deadline = stream.now() + 30 }
+                elseif code ~= errno.EAGAIN and code ~= errno.EINTR then
+                    error(message)
+                end
             else
                 local success, done = pcall(receive, listener, fd, pending[fd])
                 if not success then fail(fd, done) end

@@ -54,7 +54,7 @@ flowchart LR
 首次批准时，App Center 在 `database_request` 保存私有重试种子和审批上下文。本机 `.database` 创建并验证专属账号，用该账号在目标库创建空集合。成功后，App Center 一次写入 `database` 和批准版本，同时清除重试信息。若写回前重启，同一申请会复用原账号完成审批。启动时 App Center 通过标准输入将凭据交给部署脚本，业务节点从 `config.database` 获取连接参数。
 App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。Agent 在独立的 Compose 项目中运行。应用中心先启动受信任的项目执行服务，再启动获批的 Agent 镜像。停用时先排空 Agent，再停止执行服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录协议，由 `app_routes` 接收应用目录并建立本机代理。
 
-应用中心和项目执行服务都从 `server/src/lualib/docker/` 调用 Docker Engine 和 Compose。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。
+应用中心和项目执行服务都从 `server/src/lualib/docker/` 调用 Docker Engine 和 Compose。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 正常关服时，App Center 冻结应用变更并等最后的通知和工具回执交付，然后关闭各应用。Gateway 的连接保持到排空结束。
 应用注册和网关获取目录有就绪期限，失败的应用按退避间隔重试。正常关闭保留服务 VM 至进程结束。清理成功退出 0，清理失败退出 1；
 显式强制关闭跳过清理并退出 1。进程重启由外部管理器负责。

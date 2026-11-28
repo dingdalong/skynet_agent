@@ -9,7 +9,9 @@ RUN make linux MALLOC_STATICLIB= SKYNET_DEFINES=-DNOUSE_JEMALLOC
 COPY server/deploy/workspace_sandbox.c /tmp/workspace_sandbox.c
 RUN cc -O2 -Wall -Wextra -Werror /tmp/workspace_sandbox.c -o /tmp/workspace-sandbox
 
-RUN cc -O2 -Wall -Wextra -Werror -fPIC -shared -I3rd/skynet/3rd/lua src/service/app/agent/native/stream.c -o luaclib/project_stream.so
+FROM build AS luaposix
+RUN --network=none --mount=type=bind,source=server/deploy/build-luaposix.sh,target=/tmp/build-luaposix.sh \
+    sh /tmp/build-luaposix.sh
 
 FROM debian:13 AS project-executor
 RUN apt-get update && apt-get install -y --no-install-recommends curl icu-devtools && rm -rf /var/lib/apt/lists/*
@@ -17,12 +19,14 @@ COPY --from=docker:28.5.2-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:28.5.2-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 WORKDIR /opt/skynet/server
 COPY --from=build /opt/skynet/server/3rd/skynet/3rd/lua/lua ./bin/lua
-COPY --from=build /opt/skynet/server/luaclib/cjson.so /opt/skynet/server/luaclib/project_stream.so ./luaclib/
+COPY --from=build /opt/skynet/server/luaclib/cjson.so ./luaclib/
+COPY --from=luaposix /opt/posix ./luaclib
 COPY server/src/lualib/docker ./src/lualib/docker
 COPY server/deploy/agent/compose.yaml server/deploy/agent/broker.lua ./deploy/agent/
-COPY server/deploy/project/wire.lua ./deploy/project/
+COPY server/deploy/project/wire.lua server/deploy/project/stream.lua ./deploy/project/
 ENV LUA_PATH="./?.lua;./src/lualib/?.lua;;" LUA_CPATH="./luaclib/?.so;;"
 ENTRYPOINT ["./bin/lua", "deploy/agent/broker.lua"]
+COPY server/3rd/luaposix/LICENSE /usr/share/doc/luaposix/copyright
 
 FROM debian:13 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 ca-certificates netcat-openbsd && rm -rf /var/lib/apt/lists/*
@@ -49,6 +53,8 @@ COPY common/proto/app_center ../common/proto/app_center
 RUN --mount=type=bind,from=build,source=/opt/skynet/server/3rd/skynet/3rd/lua/lua,target=/tmp/lua \
     --mount=type=bind,source=server/deploy/check_protocol.lua,target=/tmp/check_protocol.lua \
     /tmp/lua /tmp/check_protocol.lua app-center app_center/schema.proto
+COPY --from=luaposix /opt/posix ./luaclib
+COPY server/3rd/luaposix/LICENSE /usr/share/doc/luaposix/copyright
 COPY server/src/center_main.lua server/src/submit_app.lua ./src/
 COPY server/src/service/app/app_center ./src/service/app/app_center
 COPY --from=build /opt/skynet/server/3rd/skynet/3rd/lua/lua ./3rd/skynet/3rd/lua/lua
@@ -81,6 +87,7 @@ COPY server/deploy/check_protocol.lua ./deploy/check_protocol.lua
 CMD ["etc/config.app"]
 
 FROM app AS agent
+COPY --from=luaposix /opt/posix ./luaclib
 ENV APP_SCHEMA=agent/schema.proto AGENT_WORKSPACE_ROOT=/work AGENT_SANDBOX_BACKEND=landlock AGENT_PROJECT_CONTAINERS=1
 RUN apt-get update && apt-get install -y --no-install-recommends git python3 && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /work
@@ -96,6 +103,7 @@ RUN bin/lua deploy/check_protocol.lua agent agent/schema.proto
 RUN --mount=type=bind,source=server/deploy/stamp-version.sh,target=/tmp/stamp-version.sh \
     sh /tmp/stamp-version.sh src/service/app/agent/VERSION
 USER 65532:65532
+COPY server/3rd/luaposix/LICENSE /usr/share/doc/luaposix/copyright
 
 FROM app AS echo-fixture
 ENV APP_SCHEMA=echo.proto APP_INSTANCES=1
