@@ -12,6 +12,7 @@ local log = require("log")
 local Database = class()
 
 Database.commands = {
+    delete_session = "delete_session",
     aggregate = "aggregate",
     find = "find",
     find_one = "find_one",
@@ -179,6 +180,12 @@ local function write(db, command, collection, field, entry)
     -- MongoDB 的错误详情可能含有文档原文，日志只记录错误码。
     assert(reply.ok == 1 and not failure, "数据库写入失败 code=" .. tostring((failure or reply).code))
     return reply.n
+end
+
+function Database:delete_session(_, collection, user, session)
+    assert(collection == "history" and type(user) == "string" and user ~= "" and type(session) == "string"
+        and session ~= "", "会话归属无效")
+    return write(self.db, "delete", collection, "deletes", { q = { user_id = user, session_id = session }, limit = 0 })
 end
 
 function Database:insert(_, collection, document)

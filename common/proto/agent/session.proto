@@ -90,3 +90,31 @@ message AgentToolUpdatedNtf {
   ToolCall tool = 3;
   uint32 revision = 4;
 }
+
+message AgentProjectUpdateReq {
+  string project_id = 1;
+  oneof change {
+    string display_name = 2;
+    bool pinned = 3;
+  }
+}
+message AgentProjectUpdateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+message AgentProjectDeleteReq {
+  string project_id = 1;
+  uint32 session_count = 2;
+}
+message AgentProjectDeleteRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+message AgentSessionDeleteReq {
+  string session_id = 1;
+}
+message AgentSessionDeleteRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+message AgentProjectsChangedNtf {}

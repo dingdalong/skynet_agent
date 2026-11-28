@@ -41,7 +41,12 @@
                     "authorization_id": { "id": 4, "type": "string" },
                     "device_id": { "id": 1, "type": "string" },
                     "name": { "id": 2, "type": "string" },
-                    "remote_enabled": { "id": 3, "type": "bool" }
+                    "remote_enabled": { "id": 3, "type": "bool" },
+                    "workspaces": {
+                      "id": 5,
+                      "rule": "repeated",
+                      "type": "ExecutionTarget"
+                    }
                   }
                 },
                 "AgentDesktopRegisterRes": {
@@ -109,6 +114,45 @@
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
+                "AgentProject": {
+                  "fields": {
+                    "cloud_project": { "id": 2, "type": "string" },
+                    "display_name": { "id": 4, "type": "string" },
+                    "id": { "id": 1, "type": "string" },
+                    "pinned": { "id": 5, "type": "bool" },
+                    "removed": { "id": 6, "type": "bool" },
+                    "target": { "id": 3, "type": "ExecutionTarget" }
+                  }
+                },
+                "AgentProjectDeleteReq": {
+                  "fields": {
+                    "project_id": { "id": 1, "type": "string" },
+                    "session_count": { "id": 2, "type": "uint32" }
+                  }
+                },
+                "AgentProjectDeleteRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentProjectUpdateReq": {
+                  "fields": {
+                    "display_name": { "id": 2, "type": "string" },
+                    "pinned": { "id": 3, "type": "bool" },
+                    "project_id": { "id": 1, "type": "string" }
+                  },
+                  "oneofs": {
+                    "change": { "oneof": ["display_name", "pinned"] }
+                  }
+                },
+                "AgentProjectUpdateRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentProjectsChangedNtf": { "fields": {} },
                 "AgentReasoningDeltaNtf": {
                   "fields": {
                     "block": { "id": 4, "type": "ReasoningBlock" },
@@ -116,6 +160,15 @@
                     "revision": { "id": 5, "type": "uint32" },
                     "session_id": { "id": 1, "type": "string" },
                     "tool_call_id": { "id": 3, "type": "string" }
+                  }
+                },
+                "AgentSessionDeleteReq": {
+                  "fields": { "session_id": { "id": 1, "type": "string" } }
+                },
+                "AgentSessionDeleteRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
                   }
                 },
                 "AgentSessionHistoryReq": {
@@ -173,6 +226,11 @@
                       "type": "ModelOption"
                     },
                     "permission_model_id": { "id": 6, "type": "string" },
+                    "projects": {
+                      "id": 9,
+                      "rule": "repeated",
+                      "type": "AgentProject"
+                    },
                     "user_id": { "id": 1, "type": "string" },
                     "username": { "id": 2, "type": "string" }
                   }

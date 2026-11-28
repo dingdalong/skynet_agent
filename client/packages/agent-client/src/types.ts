@@ -67,7 +67,16 @@ export interface ModelOption {
     name: string;
     model: string;
 }
+export interface AgentProject {
+    id: string;
+    display_name?: string;
+    pinned?: boolean;
+    removed?: boolean;
+    cloud_project?: string;
+    target?: ExecutionTarget | null;
+}
 export interface AgentSnapshot {
+    projects?: AgentProject[];
     cloud_projects?: string[];
     user_id: string;
     username: string;
@@ -78,6 +87,7 @@ export interface AgentSnapshot {
     desktops?: DesktopDevice[];
 }
 export interface ExecutionTarget {
+    unavailable?: boolean;
     device_id: string;
     workspace_id: string;
     directory: string;
@@ -158,6 +168,8 @@ export interface AgentState {
     localRequest: string;
     localEffects: Record<string, { epoch: number; requestId: string }>;
     cloudProjects: string[];
+    projects: AgentProject[];
+    revocationRequest: string;
     projectPreferences: Record<string, ProjectPreference>;
     desktops: DesktopDevice[];
 }

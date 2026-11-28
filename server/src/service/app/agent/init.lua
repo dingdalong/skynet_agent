@@ -70,6 +70,7 @@ function AgentService:_handle(context, identity, id, name, args, draining)
         end
         self.users[identity.username] = app
     end
+    if app.project_catalog.pending then require("agent.projects").finish(app) end
     local session = app.chat.sessions[args.session_id]
     if session and (session.unloaded or session.storage_failed and not session.run) then
         if not pcall(Store.reload, app, session) then

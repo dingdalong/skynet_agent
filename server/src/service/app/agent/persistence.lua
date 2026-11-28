@@ -320,6 +320,10 @@ local function restore_session(chat, id, rows)
     return s
 end
 
+function Store.delete_session(app, id)
+    database("delete_session", "history", app.identity.user_id, id)
+end
+
 function Store.settings(app, key, fields)
     assert(not app.blocked_settings[key], "当前版本无法修改该设置")
     local id = app.identity.user_id
@@ -368,11 +372,14 @@ function Store.restore(app)
         if doc.user_id == user and type(doc._id) == "string" and doc._id:sub(1, #user + 1) == user .. "/" then
             local key = doc._id:sub(#user + 2)
             local device = key:match("^device/([%w_-]+)$")
-            local known = key == "model" and type(doc.model_id) == "string"
+            local known = key == "projects" and type(doc.catalog) == "string" or
+                key == "model" and type(doc.model_id) == "string"
                 or device and type(doc.name) == "string"
             if known and doc.schema_version == nil then app.legacy_settings[key] = true end
             if not known or doc.schema_version ~= 1 and not app.legacy_settings[key] then
                 app.blocked_settings[key] = true
+            elseif key == "projects" then
+                app.project_catalog = json.decode(doc.catalog)
             elseif key == "model" and type(doc.model_id) == "string" then
                 app.default_model = doc.model_id
             elseif key:sub(1, 7) == "device/" and type(doc.name) == "string" then

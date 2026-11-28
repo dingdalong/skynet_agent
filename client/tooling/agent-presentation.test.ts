@@ -130,6 +130,37 @@ describe("agent UI presentation helpers", () => {
         expect(groups("demo")).toHaveLength(2);
         expect(groups("会话 b")[0].sessions).toEqual([b]);
         expect(groups("缺失")).toEqual([]);
+        const projects = [
+            {
+                id: "cloud-instance",
+                cloud_project: "demo",
+                display_name: "重命名",
+                pinned: true,
+            },
+        ];
+        const renamed = groupSessionsByProject(
+            [a, b, c],
+            ["demo"],
+            [dir],
+            "重命名",
+            "mac",
+            [],
+            projects,
+        );
+        expect(renamed.map((g) => [g.name, g.project?.id])).toEqual([
+            ["重命名", "demo"],
+        ]);
+        const filtered = groupSessionsByProject(
+            [a, b, c],
+            ["demo"],
+            [dir],
+            "会话 b",
+            "mac",
+            [],
+            projects,
+        );
+        expect(filtered[0].sessionCount).toBe(2);
+        expect(filtered[0].sessions).toEqual([b]);
         expect(sortSessions([b, c, a])).toEqual([a, c, b]);
     });
     it("distinguishes local, remote, and cloud groups without leaking raw device ids", () => {

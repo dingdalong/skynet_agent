@@ -25,6 +25,18 @@ describe("Agent 工作区与内置工具", function()
         remove(root)
     end)
 
+    it("移除云端项目时仅删除当前账号的目录和其中的链接", function()
+        local path = workspace.create(root, "a", "demo")
+        local other = workspace.create(root, "b", "demo")
+        local marker = other .. "/keep"
+        filesystem.atomic_write(marker, "keep", true)
+        assert(lfs.link(other, path .. "/link", true))
+        workspace.remove(root, "a", "demo")
+        workspace.remove(root, "a", "demo")
+        assert.is_nil(lfs.attributes(path))
+        assert.equal("keep", filesystem.read_file(marker, 8))
+    end)
+
     describe("从服务目录自动注册工具", function()
         local scope, old_path, directory, Tools
         local fixture = [[

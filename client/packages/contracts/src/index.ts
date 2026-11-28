@@ -108,6 +108,7 @@ export interface Effect {
         | "timer.wait"
         | "agent.context"
         | "agent.execute"
+        | "agent.directories.revoke"
         | "apps.call";
     input: Record<string, Json>;
 }

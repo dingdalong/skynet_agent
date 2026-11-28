@@ -86,7 +86,17 @@ message ChatSession {
   string permission_model_id = 3;
 }
 
+message AgentProject {
+  string id = 1;
+  string cloud_project = 2;
+  ExecutionTarget target = 3;
+  string display_name = 4;
+  bool pinned = 5;
+  bool removed = 6;
+}
+
 message AgentSnapshot {
+  repeated AgentProject projects = 9;
   repeated string cloud_projects = 8;
   repeated DesktopDevice desktops = 7;
   string user_id = 1;

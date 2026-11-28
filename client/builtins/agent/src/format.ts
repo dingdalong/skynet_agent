@@ -1,4 +1,5 @@
 import type {
+    AgentProject,
     AgentState,
     ChatMessage,
     ChatSession,
@@ -161,6 +162,9 @@ export interface ProjectGroup {
     name: string;
     detail: string;
     selectable: boolean;
+    metadata?: AgentProject;
+    sessionCount: number;
+    displayName: string;
     project?: { location: "local" | "cloud"; id: string };
     sessions: ChatSession[];
 }
@@ -241,6 +245,7 @@ export function groupSessionsByProject(
     query: string,
     localDeviceId?: string,
     desktops?: DesktopDevice[],
+    projects: AgentProject[] = [],
 ): ProjectGroup[] {
     type InternalGroup = ProjectGroup & {
         directory?: string;
@@ -249,6 +254,12 @@ export function groupSessionsByProject(
     const groups = new Map<string, InternalGroup>();
     const localDevice = localDeviceId || localWorkspaces[0]?.device_id;
     const cloudSet = new Set(cloudProjects);
+    const metadata = new Map(
+        projects.map((item) => [
+            projectGroupKey(item.target ?? null, item.cloud_project),
+            item,
+        ]),
+    );
     function group(target: ExecutionTarget | null, cloud?: string) {
         const key = projectGroupKey(target, cloud);
         let item = groups.get(key);
@@ -259,10 +270,15 @@ export function groupSessionsByProject(
                     ? "local"
                     : "remote"
                 : "cloud";
+            const project = metadata.get(key);
+            const displayName =
+                project?.display_name ||
+                (target ? directoryBasename(target.directory) : cloud!);
             const selectable =
                 kind === "local"
                     ? localWorkspaces.some(
                           (workspace) =>
+                              !workspace.unavailable &&
                               workspace.device_id === target!.device_id &&
                               workspace.workspace_id === target!.workspace_id &&
                               workspace.directory === target!.directory,
@@ -275,7 +291,10 @@ export function groupSessionsByProject(
             item = {
                 key,
                 kind,
-                name: target ? directoryBasename(target.directory) : cloud!,
+                metadata: project,
+                sessionCount: 0,
+                displayName,
+                name: displayName,
                 detail: target
                     ? isLocal
                         ? target.directory
@@ -294,6 +313,10 @@ export function groupSessionsByProject(
             groups.set(key, item);
         }
         return item;
+    }
+    for (const project of projects) {
+        if (!project.removed)
+            group(project.target ?? null, project.cloud_project);
     }
     for (const target of localWorkspaces) group(target);
     for (const name of cloudProjects) group(null, name);
@@ -336,8 +359,11 @@ export function groupSessionsByProject(
     }
     const keyword = query.trim().toLowerCase();
     return [...groups.values()]
+        .filter((item) => !item.metadata?.removed)
         .sort(
             (left, right) =>
+                Number(Boolean(right.metadata?.pinned)) -
+                    Number(Boolean(left.metadata?.pinned)) ||
                 (right.sessions[0]?.session.updated_at ?? -1) -
                     (left.sessions[0]?.session.updated_at ?? -1) ||
                 left.name.localeCompare(right.name),
@@ -350,6 +376,9 @@ export function groupSessionsByProject(
                 kind: item.kind,
                 name,
                 detail: item.detail,
+                metadata: item.metadata,
+                sessionCount: item.sessions.length,
+                displayName: item.displayName,
                 selectable: item.selectable,
                 project: item.project,
                 sessions: item.sessions,
@@ -417,20 +446,38 @@ export function directoryBasename(directory: string): string {
     return parts[parts.length - 1] || trimmed;
 }
 
+export function projectDisplayName(
+    projects: AgentProject[] | undefined,
+    target: ExecutionTarget | null,
+    cloud?: string,
+) {
+    const project = projects?.find((item) =>
+        target
+            ? item.target?.device_id === target.device_id &&
+              item.target.workspace_id === target.workspace_id
+            : item.cloud_project === cloud,
+    );
+    return (
+        project?.display_name ||
+        (target ? directoryBasename(target.directory) : cloud || "")
+    );
+}
+
 export function formatWorkspaceLabel(
     chat: ChatSession,
     localDevice?: string,
     desktops?: DesktopDevice[],
+    projects?: AgentProject[],
 ): string {
     const target = chat.execution_target;
-    if (!target)
-        return chat.cloud_project ? "云端 · " + chat.cloud_project : "";
+    const name = projectDisplayName(projects, target, chat.cloud_project);
+    if (!target) return name ? "云端 · " + name : "";
     return (
         (target.device_id === localDevice
             ? "此计算机"
             : remoteDeviceLabel(target.device_id, desktops)) +
         " · " +
-        directoryBasename(target.directory)
+        name
     );
 }
 

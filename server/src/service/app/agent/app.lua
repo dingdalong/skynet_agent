@@ -25,6 +25,7 @@ function App:ctor(identity, router, templates, tool_registry)
     self.identity = identity
     self.router = router
     self.connections = {}
+    self.project_catalog = { records = {} }
     self.default_model = config.default_model_id
     self.blocked_settings = {}
     self.legacy_settings = {}
@@ -46,6 +47,7 @@ function App:snapshot()
         username = self.identity.username,
         desktops = self.desktop_connections:snapshot(),
         cloud_projects = projects,
+        projects = require("agent.projects").list(self, projects),
         chat_sessions = self.chat:snapshot(),
         models = models.public(config),
         default_model_id = self.default_model,
@@ -77,6 +79,7 @@ function App:register_desktop(args, connection)
             end
         end
     end
+    require("agent.projects").register(self, args.workspaces or {}, connection)
     self.desktop_connections:publish(device)
     return { ret = error_code.succ }
 end

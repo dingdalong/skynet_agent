@@ -169,6 +169,49 @@ const nativeContext = {
 };
 
 describe("native Agent development", () => {
+    it("revokes a removed workspace before registering and clears deleted session drafts", () => {
+        const client = new Client();
+        client.state.supportsLocal = true;
+        client.connect();
+        client.resource(
+            "LoginRes",
+            {
+                ret: 1,
+                max_message_bytes: 2000000,
+                identity: { user_id: "u1", username: "alice" },
+            },
+            client.pending("LoginReq"),
+        );
+        client.state.selectedId = "deleted";
+        client.state.drafts = { deleted: "private", "": "keep" };
+        const response = client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    ...client.snapshot(),
+                    projects: [
+                        {
+                            id: "old",
+                            target: nativeContext.workspaces[0],
+                            removed: true,
+                        },
+                    ],
+                },
+            },
+            client.pending("AgentSnapshotReq"),
+        );
+        const revoke = response.effects!.find(
+            (e) => e.kind === "agent.directories.revoke",
+        )!;
+        expect(revoke.input).toEqual({ ids: ["work-1"] });
+        expect(client.state.connection.status).toBe("restoring");
+        expect(client.state.drafts).toEqual({ "": "keep" });
+        expect(client.state.selectedId).toBe("");
+        expect(client.pending("AgentDesktopRegisterReq")).toBeNaN();
+        client.effect(revoke.id, { ...nativeContext, workspaces: [] });
+        expect(client.pending("AgentDesktopRegisterReq")).toBeGreaterThan(0);
+    });
     it("keeps the connection through service retirement and registers the desktop with the new pool", () => {
         const client = new Client();
         client.state = startAgent(client.state, true).state;

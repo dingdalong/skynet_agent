@@ -167,6 +167,55 @@ local function protocol_flow(connect)
     support.equal(ordered:wait_for_close(), 1008)
 end
 
+local function project_flow(login)
+    local mac, _, username = login()
+    local phone = login(username)
+    local name = mac:cloud_project()
+    local function cloud(client)
+        for _, project in ipairs(client:request("AgentSnapshotReq").snapshot.projects) do
+            if project.cloud_project == name and not project.removed then return project end
+        end
+    end
+    local project = assert(cloud(mac))
+    support.equal(mac:request("AgentProjectUpdateReq", { project_id = project.id, display_name = "展示名" }).ret, 1)
+    support.equal(phone:request("AgentProjectUpdateReq", { project_id = project.id, pinned = true }).ret, 1)
+    support.equal(cloud(mac).display_name, "展示名")
+    assert(cloud(mac).pinned)
+    support.equal(phone:request("AgentProjectUpdateReq", { project_id = project.id, pinned = false }).ret, 1)
+    assert(not cloud(mac).pinned)
+    local started = mac:request("AgentChatReq", { cloud_project = name, text = "[e2e:slow]" }).chat_session.session
+    local remove = { project_id = project.id, session_count = 1 }
+    assert(phone:request("AgentProjectDeleteReq", remove).ret ~= 1)
+    assert(phone:request("AgentSessionDeleteReq", { session_id = started.id }).ret ~= 1)
+    mac:wait_run(started.run_id)
+    support.equal(phone:request("AgentSessionDeleteReq", { session_id = started.id }).ret, 1)
+    support.equal(#mac:request("AgentSnapshotReq").snapshot.chat_sessions, 0)
+    support.equal(cloud(mac).id, project.id)
+    mac:send_message(nil, "[e2e:success]")
+    assert(phone:request("AgentProjectDeleteReq", { project_id = project.id, session_count = 0 }).ret ~= 1)
+    support.equal(phone:request("AgentProjectDeleteReq", remove).ret, 1)
+    assert(not cloud(mac))
+    mac:cloud_project()
+    assert(cloud(mac).id ~= project.id)
+    assert(phone:request("AgentProjectDeleteReq", remove).ret ~= 1)
+    local target = { device_id = "mac", workspace_id = "one", directory = "/local/demo", platform = "macos" }
+    local registration = { device_id = "mac", name = "Mac", authorization_id = "token", workspaces = { target } }
+    support.equal(mac:request("AgentDesktopRegisterReq", registration).ret, 1)
+    local catalog = phone:request("AgentSnapshotReq").snapshot.projects
+    local local_id
+    for _, item in ipairs(catalog) do if item.target then local_id = item.id end end
+    mac:close()
+    support.equal(phone:request("AgentProjectDeleteReq", { project_id = assert(local_id) }).ret, 1)
+    local reconnect = login(username)
+    support.equal(reconnect:request("AgentDesktopRegisterReq", registration).ret, 1)
+    for _, item in ipairs(reconnect:request("AgentSnapshotReq").snapshot.projects) do
+        if item.id == local_id then assert(item.removed) end
+    end
+    assert(reconnect:request("AgentChatReq", { execution_target = target, text = "已撤销" }).ret ~= 1)
+    reconnect:close()
+    phone:close()
+end
+
 local function desktop_flow(login)
     local desktop, _, username = login()
     local phone = login(username)
@@ -302,6 +351,7 @@ function M.run(config)
         protocol_flow(connect)
         chat_flow(login)
         multi_user_flow(login)
+        project_flow(login)
         desktop_flow(login)
         app_center_flow(login, config)
         print("网关测试通过：用户路由、离线恢复、多端同步、并发、" ..

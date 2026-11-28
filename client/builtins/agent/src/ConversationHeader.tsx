@@ -35,7 +35,12 @@ export function ConversationHeader({
     const modelName =
         state.models.find((model) => model.id === modelId)?.name || "";
     const workspaceLabel = session
-        ? formatWorkspaceLabel(session, state.local?.deviceId, state.desktops)
+        ? formatWorkspaceLabel(
+              session,
+              state.local?.deviceId,
+              state.desktops,
+              state.projects,
+          )
         : "";
     const subtitleParts = [workspaceLabel, modelName].filter(Boolean);
     const directoryUnavailable =

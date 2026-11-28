@@ -64,8 +64,21 @@ function REQUEST:AgentCloudProjectCreateReq(args)
         log.failure("agent.workspace", "create", err)
         return { ret = error_code.call_fail, error = { message = "云端项目目录创建失败" } }
     end
+    require("agent.projects").created(self, args.name)
     self:publish("AgentCloudProjectCreatedNtf", { name = args.name })
     return { ret = error_code.succ, name = args.name }
+end
+
+function REQUEST:AgentProjectUpdateReq(args)
+    return attempt(require("agent.projects").update, self, args)
+end
+
+function REQUEST:AgentProjectDeleteReq(args)
+    return attempt(require("agent.projects").delete, self, args)
+end
+
+function REQUEST:AgentSessionDeleteReq(args)
+    return attempt(require("agent.projects").delete_session, self, args)
 end
 
 return { REQUEST = REQUEST }

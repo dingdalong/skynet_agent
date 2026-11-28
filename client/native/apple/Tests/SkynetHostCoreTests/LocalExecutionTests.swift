@@ -32,6 +32,22 @@ final class LocalExecutionTests: XCTestCase {
         service = nil
         try? FileManager.default.removeItem(at: root)
     }
+    func testRevokeDirectoryPreservesFilesAndRequiresNewGrant() throws {
+        let marker = project.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: marker)
+        let revoked = expectation(description: "directory grant removed")
+        service.revokeDirectories([try XCTUnwrap(target["workspace_id"])]) { result in
+            XCTAssertEqual((try? result.get()["workspaces"] as? [[String: Any]])?.count, 0)
+            revoked.fulfill()
+        }
+        wait(for: [revoked], timeout: 3)
+        service.endAccount()
+        try service.beginAccount(root: project)
+        XCTAssertEqual(try Data(contentsOf: marker), Data("keep".utf8))
+        let grantedAgain = try service.addDirectory(project)
+        XCTAssertNotEqual(grantedAgain["workspace_id"], target["workspace_id"])
+    }
+
     func testLocalAccessFollowsAccountAndDeviceIdentityStaysStable() throws {
         let other = root.appendingPathComponent("second")
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)

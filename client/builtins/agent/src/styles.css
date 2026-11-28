@@ -52,23 +52,3 @@
         display: none;
     }
 }
-@media (hover: hover) and (pointer: fine) {
-    span:has(.agent-project-action) {
-        max-width: 0;
-        margin-inline-start: calc(-1 * var(--spacing-2, 8px));
-        opacity: 0;
-        overflow: hidden;
-        pointer-events: none;
-        transition:
-            max-width 140ms ease,
-            margin-inline-start 140ms ease,
-            opacity 120ms ease;
-    }
-    div:is(:hover, :focus-within) > span:has(.agent-project-action) {
-        max-width: 32px;
-        margin-inline-start: 0;
-        opacity: 1;
-        overflow: visible;
-        pointer-events: auto;
-    }
-}

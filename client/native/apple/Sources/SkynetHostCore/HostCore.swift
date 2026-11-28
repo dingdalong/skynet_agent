@@ -225,6 +225,14 @@ public final class HostCore {
                         "app-center.remove": "AppCenterRemoveReq",
                     ]
                     self.gateway.request(messages[kind]!, input: input, completion: reply)
+                case "agent.directory.open":
+                    try self.requireBuiltinAgent(appId)
+                    #if os(macOS)
+                        guard let id = input["id"] as? String else { throw failure("directory", "目录编号无效") }
+                        self.agentServices.openDirectory(id) { result in self.queue.async { reply(result) } }
+                    #else
+                        throw failure("directory", "请在所属 Mac 打开目录")
+                    #endif
                 case "agent.directory.choose", "agent.remote.set":
                     try self.requireBuiltinAgent(appId)
                     let completed: Reply = { result in
@@ -583,6 +591,14 @@ public final class HostCore {
                         appId: appId, generation: actor.generation, kind: kind, input: input,
                         origins: actor.entry.manifest.networkOrigins, completion: complete)
                 }
+            case "agent.directories.revoke":
+                try requireBuiltinAgent(appId)
+                #if os(macOS)
+                    guard let ids = input["ids"] as? [String] else { throw failure("directory", "目录编号无效") }
+                    agentServices.revokeDirectories(ids) { result in self.queue.async { complete(result) } }
+                #else
+                    throw failure("directory", "本机没有目录授权")
+                #endif
             case "agent.context", "agent.execute":
                 try requireBuiltinAgent(appId)
                 let reply: Reply = { result in self.queue.async { complete(result) } }

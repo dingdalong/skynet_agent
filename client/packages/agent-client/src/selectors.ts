@@ -40,7 +40,7 @@ export function draftProject(state: AgentState): ProjectSelection {
     if (state.supportsLocal) {
         const localId = selection?.localId ?? "";
         const available = state.local?.workspaces.find(
-            (item) => item.workspace_id === localId,
+            (item) => !item.unavailable && item.workspace_id === localId,
         );
         return { location: "local", id: available?.workspace_id ?? "" };
     }
@@ -66,6 +66,7 @@ export function isLocalDirectoryUnavailable(
         return false;
     return !state.local.workspaces.some(
         (item) =>
+            !item.unavailable &&
             item.workspace_id === target.workspace_id &&
             item.directory === target.directory,
     );

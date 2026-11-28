@@ -80,6 +80,7 @@ function DesktopConnections:validate_target(target, connection)
     assert(type(target.directory) == "string" and target.directory:sub(1, 1) == "/"
         and #target.directory <= 4096 and not target.directory:find("%z"), "工作目录无效")
     assert(target.platform == "macos" or target.platform == "linux", "不支持本地执行的平台")
+    assert(not require("agent.projects").removed(self.app, target), "项目授权已撤销")
     return table.copy(target)
 end
 

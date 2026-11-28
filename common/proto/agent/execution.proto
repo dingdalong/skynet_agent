@@ -7,6 +7,7 @@ message AgentDesktopRegisterReq {
   string name = 2;
   bool remote_enabled = 3;
   string authorization_id = 4;
+  repeated ExecutionTarget workspaces = 5;
 }
 message AgentDesktopRegisterRes {
   int32 ret = 1;

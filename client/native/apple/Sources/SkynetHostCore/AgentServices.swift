@@ -81,7 +81,7 @@
         private var pending: [String: (Data, [HostCore.Reply])] = [:]
         private var completed: [String: (Data, [String: Any])] = [:]
         private var executed: Set<String> = []
-        private var scopes: [URL] = []
+        private var scopes: [String: URL] = [:]
         private let logger = Logger(subsystem: "app.skynet.agent", category: "LocalExecutor")
 
         init(root: URL, launcher: URL) throws {
@@ -111,7 +111,7 @@
                         relativeTo: nil, bookmarkDataIsStale: &stale),
                         url.startAccessingSecurityScopedResource()
                     {
-                        scopes.append(url)
+                        scopes[entry.id] = url
                     }
                 }
             }
@@ -120,7 +120,7 @@
         func endAccount() {
             queue.sync {
                 reset()
-                for url in scopes { url.stopAccessingSecurityScopedResource() }
+                for url in scopes.values { url.stopAccessingSecurityScopedResource() }
                 scopes.removeAll()
                 accountFile = nil
                 accountToken = UUID()
@@ -137,14 +137,27 @@
             try JSONEncoder().encode(candidate).write(to: accountFile, options: .atomic)
             access = candidate
         }
+        private func availableURL(_ entry: Directory) -> URL? {
+            var stale = false
+            guard
+                let url = try? URL(
+                    resolvingBookmarkData: entry.bookmark, options: .withSecurityScope,
+                    relativeTo: nil, bookmarkDataIsStale: &stale),
+                (try? resolved(url.path, base: "/")) == entry.path,
+                (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            else { return nil }
+            return url
+        }
+
         private func context() -> [String: Any] {
             [
                 "deviceId": device.deviceId, "name": Host.current().localizedName ?? "Mac",
                 "authorizationId": authorization, "remoteEnabled": access.remoteEnabled,
-                "workspaces": access.directories.map {
+                "workspaces": access.directories.map { entry -> [String: Any] in
                     [
-                        "device_id": device.deviceId, "workspace_id": $0.id,
-                        "directory": $0.path, "platform": "macos",
+                        "device_id": device.deviceId, "workspace_id": entry.id,
+                        "directory": entry.path, "platform": "macos",
+                        "unavailable": availableURL(entry) == nil,
                     ]
                 },
             ]
@@ -155,6 +168,34 @@
                 completion(.success(self.context()))
             }
         }
+        func openDirectory(_ id: String, completion: @escaping HostCore.Reply) {
+            queue.async {
+                guard let directory = self.access.directories.first(where: { $0.id == id }),
+                    let url = self.availableURL(directory), NSWorkspace.shared.open(url)
+                else {
+                    completion(.failure(failure("directory", "原目录不可用")))
+                    return
+                }
+                completion(.success([:]))
+            }
+        }
+
+        func revokeDirectories(_ ids: [String], completion: @escaping HostCore.Reply) {
+            queue.async {
+                do {
+                    let revoked = Set(ids)
+                    var candidate = self.access
+                    candidate.directories.removeAll { revoked.contains($0.id) }
+                    try self.save(candidate)
+                    for job in self.jobs.values where revoked.contains(job.workspace) { self.cancel(job) }
+                    for id in revoked {
+                        self.scopes.removeValue(forKey: id)?.stopAccessingSecurityScopedResource()
+                    }
+                    completion(.success(self.context()))
+                } catch { completion(.failure(error)) }
+            }
+        }
+
         func setRemote(_ enabled: Bool, completion: @escaping HostCore.Reply) {
             queue.async {
                 do {
@@ -251,7 +292,7 @@
                 var candidate = access
                 candidate.directories.append(entry)
                 try save(candidate)
-                if url.startAccessingSecurityScopedResource() { scopes.append(url) }
+                if url.startAccessingSecurityScopedResource() { scopes[entry.id] = url }
             }
             return [
                 "device_id": device.deviceId, "workspace_id": entry.id, "directory": entry.path,
@@ -277,13 +318,15 @@
                     guard input["authorization_id"] as? String == self.authorization,
                         input["remote"] as? Bool != true || self.access.remoteEnabled,
                         let workspace = input["workspace_id"] as? String,
-                        let root = self.access.directories.first(where: { $0.id == workspace })?.path,
+                        let directory = self.access.directories.first(where: { $0.id == workspace }),
+                        self.availableURL(directory) != nil,
                         let session = input["session_id"] as? String, !session.isEmpty, session.count <= 128,
                         let run = input["run_id"] as? String, !run.isEmpty, run.count <= 128,
                         let request = input["request_id"] as? String, !request.isEmpty, request.count <= 128,
                         let operation = input["operation"] as? String,
                         let raw = input["arguments"] as? String, raw.utf8.count <= 131_072
                     else { throw failure("permission", "本地执行授权无效、已过期或工作目录未授权") }
+                    let root = directory.path
                     guard try self.resolved(root, base: "/") == root else {
                         throw failure("path", "授权目录已移动或被替换，请重新选择")
                     }

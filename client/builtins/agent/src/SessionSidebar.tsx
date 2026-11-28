@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
     Button,
     ClickableCard,
@@ -25,7 +25,6 @@ import {
     ComputerDesktopIcon,
     FolderIcon,
     PencilSquareIcon,
-    PlusIcon,
     SignalIcon,
     SparklesIcon,
 } from "@heroicons/react/24/outline";
@@ -39,6 +38,8 @@ import {
     sessionStatusKind,
     type ProjectGroupKind,
 } from "./format";
+
+import { ProjectActions, SessionActions } from "./SidebarActions";
 
 const VISIBLE_SESSIONS_LIMIT = 5;
 
@@ -134,8 +135,16 @@ function SessionGroups({
                 query,
                 state.local?.deviceId,
                 state.desktops,
+                state.projects,
             ),
-        [sessions, state.cloudProjects, state.local, state.desktops, query],
+        [
+            sessions,
+            state.cloudProjects,
+            state.local,
+            state.desktops,
+            state.projects,
+            query,
+        ],
     );
     const searching = query.trim().length > 0;
     const activeGroupKey = groups.find((group) =>
@@ -272,7 +281,6 @@ function SessionGroups({
                         key={group.key}
                         label={group.name}
                         isSelected={isDraftSelected || isCollapsedActive}
-                        isDisabled={!hasSessions && !groupProject}
                         icon={projectGroupIcon(group.kind)}
                         endContent={
                             hasSessions && !isGroupExpanded
@@ -283,18 +291,14 @@ function SessionGroups({
                                 : undefined
                         }
                         actions={
-                            hasSessions && groupProject && !isCollapsed ? (
-                                <IconButton
-                                    className="agent-project-action"
-                                    label={`在 ${group.name} 中新建会话`}
-                                    tooltip="在此项目新建会话"
-                                    variant="ghost"
-                                    size="sm"
-                                    icon={<Icon icon={PlusIcon} size="sm" />}
-                                    onClick={(event) => {
-                                        event.stopPropagation();
-                                        onCreateSessionInProject(groupProject);
-                                    }}
+                            !isCollapsed ? (
+                                <ProjectActions
+                                    group={group}
+                                    online={
+                                        state.connection.status === "online" &&
+                                        !state.syncing
+                                    }
+                                    onCreate={onCreateSessionInProject}
                                 />
                             ) : undefined
                         }
@@ -334,6 +338,19 @@ function SessionGroups({
                                           label={chat.session.title || "新会话"}
                                           isSelected={
                                               chat.session.id === selectedId
+                                          }
+                                          actions={
+                                              !isCollapsed ? (
+                                                  <SessionActions
+                                                      chat={chat}
+                                                      online={
+                                                          state.connection
+                                                              .status ===
+                                                              "online" &&
+                                                          !state.syncing
+                                                      }
+                                                  />
+                                              ) : undefined
                                           }
                                           endContent={sessionEndIndicator(
                                               chat,
@@ -478,6 +495,9 @@ export function SessionSideNav({
                             onClick={onCreateSession}
                         />
                         {(sessions.length > 0 ||
+                            state.projects?.some(
+                                (project) => !project.removed,
+                            ) ||
                             state.cloudProjects.length > 0 ||
                             !!state.local?.workspaces.length) && (
                             <TextInput
@@ -558,8 +578,10 @@ export function SessionDrawer({
 }) {
     const [searchQuery, setSearchQuery] = useState("");
 
+    const drawerRef = useRef<HTMLDialogElement>(null);
     return (
         <Drawer
+            ref={drawerRef}
             isOpen={isOpen}
             onOpenChange={onOpenChange}
             side="start"
@@ -599,6 +621,9 @@ export function SessionDrawer({
                                     }}
                                 />
                                 {(sessions.length > 0 ||
+                                    state.projects?.some(
+                                        (project) => !project.removed,
+                                    ) ||
                                     state.cloudProjects.length > 0 ||
                                     !!state.local?.workspaces.length) && (
                                     <TextInput
@@ -627,8 +652,20 @@ export function SessionDrawer({
                                         onOpenChange(false);
                                     }}
                                     onCreateSessionInProject={(project) => {
-                                        onCreateSessionInProject(project);
-                                        onOpenChange(false);
+                                        const drawer = drawerRef.current;
+                                        if (drawer?.open) {
+                                            // The rest of the page stays inert until the drawer finishes closing.
+                                            drawer.addEventListener(
+                                                "close",
+                                                () =>
+                                                    onCreateSessionInProject(
+                                                        project,
+                                                    ),
+                                                { once: true },
+                                            );
+                                            onOpenChange(false);
+                                        } else
+                                            onCreateSessionInProject(project);
                                     }}
                                     isCollapsed={false}
                                 />

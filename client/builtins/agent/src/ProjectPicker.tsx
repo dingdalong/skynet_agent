@@ -24,7 +24,7 @@ import { app, request } from "@skynet/app-sdk";
 import { creatingProject, draftProject } from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
 import type { Send } from "./Composer";
-import { directoryBasename, validateCloudProjectName } from "./format";
+import { projectDisplayName, validateCloudProjectName } from "./format";
 
 export function ProjectPicker({
     state,
@@ -53,15 +53,20 @@ export function ProjectPicker({
     const local = location === "local";
     const workspaces = state.local?.workspaces ?? [];
     const options = local
-        ? workspaces.map((item) => ({
-              id: item.workspace_id,
-              label: directoryBasename(item.directory),
-              description: item.directory,
-          }))
+        ? workspaces
+              .filter((item) => !item.unavailable)
+              .map((item) => ({
+                  id: item.workspace_id,
+                  label: projectDisplayName(state.projects, item),
+                  description: item.directory,
+              }))
         : state.cloudProjects
               .slice()
               .sort((left, right) => left.localeCompare(right))
-              .map((projectName) => ({ id: projectName, label: projectName }));
+              .map((projectName) => ({
+                  id: projectName,
+                  label: projectDisplayName(state.projects, null, projectName),
+              }));
     const draftVersion = state.draftVersion;
     function resetDialogState() {
         setName("");

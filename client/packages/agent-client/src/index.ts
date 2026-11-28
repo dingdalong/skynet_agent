@@ -61,6 +61,8 @@ export function initialAgentState(): AgentState {
         localRequest: "",
         localEffects: {},
         cloudProjects: [],
+        projects: [],
+        revocationRequest: "",
         projectPreferences: {},
         desktops: [],
     };
@@ -112,6 +114,7 @@ class Turn {
         this.state.buffered = [];
         this.state.syncing = false;
         this.state.error = "";
+        this.state.revocationRequest = "";
         this.state.localEffects = {};
         if (this.state.supportsLocal) {
             this.state.localRequest = this.emit("agent.context", {});
@@ -145,6 +148,7 @@ class Turn {
         this.state.localRequest = "";
         this.state.syncing = false;
         this.state.buffered = [];
+        this.state.revocationRequest = "";
         this.state.localEffects = {};
         this.state.error = message;
         if (retry && this.state.configuration.enabled) {
@@ -296,6 +300,40 @@ class Turn {
         this.state.sessions = {};
         for (const chat of snapshot.chat_sessions)
             this.updateSession(chat, false);
+        const previousProjects = this.state.projects;
+        this.state.projects = snapshot.projects ?? [];
+        const prefs =
+            this.state.projectPreferences[projectPreferenceKey(this.state)];
+        if (prefs) {
+            for (const project of this.state.projects) {
+                const replaced =
+                    project.cloud_project &&
+                    previousProjects.some(
+                        (old) =>
+                            old.cloud_project === project.cloud_project &&
+                            old.id !== project.id,
+                    );
+                if (!project.removed && !replaced) continue;
+                if (
+                    project.cloud_project &&
+                    prefs.cloudId === project.cloud_project
+                ) {
+                    if (prefs.location === "cloud") this.state.drafts[""] = "";
+                    prefs.cloudId = "";
+                }
+                if (
+                    project.target &&
+                    project.target.device_id === this.state.local?.deviceId &&
+                    project.target.workspace_id === prefs.localId
+                ) {
+                    if (prefs.location === "local") this.state.drafts[""] = "";
+                    prefs.localId = "";
+                }
+            }
+        }
+        for (const id of Object.keys(this.state.drafts)) {
+            if (id && !this.state.sessions[id]) delete this.state.drafts[id];
+        }
         this.state.cloudProjects = snapshot.cloud_projects ?? [];
         this.state.models = snapshot.models;
         this.state.defaultModelId = snapshot.default_model_id;
@@ -312,7 +350,27 @@ class Turn {
                     : "online";
             this.state.connection.attempt = 0;
             this.state.error = "";
-            if (this.state.local) this.register();
+        }
+        if (this.state.local?.canExecute !== false && this.state.local) {
+            const local = this.state.local;
+            const ids = this.state.projects
+                .filter(
+                    (p) =>
+                        p.removed &&
+                        p.target?.device_id === local.deviceId &&
+                        local.workspaces.some(
+                            (w) => w.workspace_id === p.target?.workspace_id,
+                        ),
+                )
+                .map((p) => p.target!.workspace_id);
+            if (ids.length) {
+                this.state.connection.status = "restoring";
+                if (!this.state.revocationRequest)
+                    this.state.revocationRequest = this.emit(
+                        "agent.directories.revoke",
+                        { ids },
+                    );
+            } else if (login) this.register();
         }
         this.state.syncing = false;
         if (this.state.selectedId) this.history();
@@ -328,6 +386,7 @@ class Turn {
             name: local.name,
             remote_enabled: local.remoteEnabled,
             authorization_id: local.authorizationId,
+            workspaces: local.workspaces,
         });
     }
     unavailable() {
@@ -337,6 +396,7 @@ class Turn {
         this.state.selectedId = "";
         this.state.desktops = [];
         this.state.cloudProjects = [];
+        this.state.projects = [];
         this.state.buffered = [];
         this.state.syncing = false;
         this.state.error = "";
@@ -354,6 +414,7 @@ class Turn {
             if (!packet.body.enabled) this.unavailable();
             else if (connection.status === "unavailable") {
                 connection.status = "restoring";
+                this.state.revocationRequest = "";
                 this.state.localEffects = {};
                 this.request(
                     "AgentSnapshotReq",
@@ -390,6 +451,10 @@ class Turn {
             if (this.state.buffered.length >= 128)
                 this.lost("会话更新积压，正在重连");
             else this.state.buffered.push(packet);
+            return;
+        }
+        if (packet.name === "AgentProjectsChangedNtf") {
+            this.request("AgentSnapshotReq", {});
             return;
         }
         if (packet.name === "AgentSessionUpdatedNtf") {
@@ -672,6 +737,15 @@ class Turn {
     effect(payload: Record<string, unknown>) {
         const connection = this.state.connection;
         const id = String(payload.id);
+        if (id === this.state.revocationRequest) {
+            this.state.revocationRequest = "";
+            if (payload.error) this.lost(String(payload.error));
+            else {
+                this.state.local = payload.value as LocalContext;
+                this.register();
+            }
+            return;
+        }
         if (id === this.state.localRequest) {
             this.state.localRequest = "";
             if (payload.error) {
@@ -839,11 +913,26 @@ export function reduceAgent(
                     state.selectedId = "";
                     state.drafts = { "": "" };
                     state.cloudProjects = [];
+                    state.projects = [];
                     state.draftVersion++;
                     state.notice = "";
                 }
                 state.connection.attempt = 0;
                 turn.connect();
+                break;
+            }
+            case "project.update":
+            case "project.delete":
+            case "session.delete": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const name =
+                    command.type === "project.update"
+                        ? "AgentProjectUpdateReq"
+                        : command.type === "project.delete"
+                          ? "AgentProjectDeleteReq"
+                          : "AgentSessionDeleteReq";
+                turn.request(name, body);
                 break;
             }
             case "project.select":
@@ -887,7 +976,8 @@ export function reduceAgent(
                         location === "local" &&
                         id &&
                         !state.local?.workspaces.some(
-                            (item) => item.workspace_id === id,
+                            (item) =>
+                                !item.unavailable && item.workspace_id === id,
                         )
                     )
                         throw Error("此本地目录尚未授权");
@@ -950,7 +1040,8 @@ export function reduceAgent(
                         explicitLocation === "local" &&
                         id &&
                         !state.local?.workspaces.some(
-                            (item) => item.workspace_id === id,
+                            (item) =>
+                                !item.unavailable && item.workspace_id === id,
                         )
                     )
                         throw Error("此本地目录尚未授权");

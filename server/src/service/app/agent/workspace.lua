@@ -80,4 +80,29 @@ function Workspace.create(root, user_id, name)
     return path
 end
 
+local function remove_tree(path)
+    local mode = lfs.symlinkattributes(path, "mode")
+    if mode == "directory" then
+        for name in lfs.dir(path) do
+            if name ~= "." and name ~= ".." then remove_tree(path .. "/" .. name) end
+        end
+        assert(lfs.rmdir(path))
+    elseif mode then
+        assert(os.remove(path))
+    end
+end
+
+function Workspace.remove(root, user_id, name)
+    assert(Workspace.valid_name(name), "项目名称无效")
+    local projects = projects_root(root, user_id)
+    local path = projects .. "/" .. name
+    -- 先移出可访问的项目目录。按账号串行执行，未完成的移除会先于下一次创建恢复。
+    local detached = projects:match("^(.*)/projects$") .. "/removing-project"
+    if lfs.symlinkattributes(path) then
+        assert(not lfs.symlinkattributes(detached), "项目清理尚未完成")
+        assert(os.rename(path, detached))
+    end
+    remove_tree(detached)
+end
+
 return Workspace
