@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@astryxdesign/core':
-        specifier: 0.7.16
-        version: 0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+        specifier: 0.7.17
+        version: 0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
       '@astryxdesign/theme-neutral':
-        specifier: 0.7.16
-        version: 0.7.16(@astryxdesign/core@0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))(@types/react@19.3.0)(react@19.2.0)
+        specifier: 0.7.17
+        version: 0.7.17(@astryxdesign/core@0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))(@types/react@19.3.0)(react@19.2.0)
       '@heroicons/react':
         specifier: 2.2.0
         version: 2.2.0(react@19.2.0)
@@ -34,8 +34,8 @@ importers:
         version: 19.2.0(react@19.2.0)
     devDependencies:
       '@astryxdesign/cli':
-        specifier: 0.7.16
-        version: 0.7.16(@astryxdesign/core@0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))
+        specifier: 0.7.17
+        version: 0.7.17(@astryxdesign/core@0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))
       '@types/node':
         specifier: 26.0.0
         version: 26.0.0
@@ -71,8 +71,8 @@ importers:
 
 packages:
 
-  '@astryxdesign/cli@0.7.16':
-    resolution: {integrity: sha512-lksV0SdKjlE+Mi12VD1loDN3KE65NYnO7RqhLZ+tXaxQuUi+ccND2vLcLTZex3X/6j1FOH1cdZlhQc+LJIo73g==}
+  '@astryxdesign/cli@0.7.17':
+    resolution: {integrity: sha512-zb4mzQVIUfFdkbYM93sEofEY5VQtlxoz73r3p5TOq1RF/A9QJfPXzjzrdDjsEZazC8DG9v8aTwlAxu8dMvLT8A==}
     engines: {node: '>=22.13.0'}
     hasBin: true
     peerDependencies:
@@ -81,17 +81,17 @@ packages:
       '@astryxdesign/core':
         optional: true
 
-  '@astryxdesign/core@0.7.16':
-    resolution: {integrity: sha512-3FFQGIOiRVczlrBtRH/Pm4TQwl6FVTCkMhGfljVcxjGBY1AJ4yhx6fRFnP7Nw/Wjaic1vne2TbJ7HW00d3vK2Q==}
+  '@astryxdesign/core@0.7.17':
+    resolution: {integrity: sha512-MZ4A9a5pVqNeUbKRBAifk7PrGN80cKnghO+H+YXb2Rg0FG2PHwaXhlMkgLtlxqhP1N8us3USmRHNk/Re3dYv9A==}
     peerDependencies:
       '@stylexjs/stylex': ^0.19.0
       react: '>=19.0.0'
       react-dom: '>=19.0.0'
 
-  '@astryxdesign/theme-neutral@0.7.16':
-    resolution: {integrity: sha512-4tjVvrL9VM2jpfTceORnYWnR9fiSj93ssAUo786YmODlOHoZIs1b/aCcmClxr0VUdGVha4y33DpCqoutmwF8DQ==}
+  '@astryxdesign/theme-neutral@0.7.17':
+    resolution: {integrity: sha512-me7cPMuSx6dx9FxMoThW0qyBe7CQI/H+79Dh7ScTN4BFd3C+xiabD5elzi9udZj0AVtNrmHzxJUY/tsDJWPW2w==}
     peerDependencies:
-      '@astryxdesign/core': 0.7.16
+      '@astryxdesign/core': 0.7.17
       react: '>=19'
 
   '@babel/code-frame@7.29.7':
@@ -240,6 +240,12 @@ packages:
 
   '@babel/plugin-transform-private-methods@7.29.7':
     resolution: {integrity: sha512-/6Rz4DK1ETDEM/bWHsPHcaEe7ZaT1EqSXjtSP/L0DijOYuaUhiRiOKcwpZ8P7zR4xXEHc2ITdiCgBm9Tpyv9ug==}
+    engines: {node: '>=6.9.0'}
+    peerDependencies:
+      '@babel/core': ^7.0.0-0
+
+  '@babel/plugin-transform-react-jsx@7.29.7':
+    resolution: {integrity: sha512-WsZulLVBUHXVj2cUcPVx6UE21TpalB6bHbSFErKT0Ib++ax24jjXe73FqlWvdylFOjiuPHYi6VCcgRad1ItN+A==}
     engines: {node: '>=6.9.0'}
     peerDependencies:
       '@babel/core': ^7.0.0-0
@@ -986,6 +992,10 @@ packages:
     resolution: {integrity: sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg==}
     engines: {node: '>=6.9.0'}
 
+  globals@17.14.0:
+    resolution: {integrity: sha512-UtdkTVyAJePQv0J2M9Xe4L0ruNSDV314XiIJsADI2Zf40bcdAonE/D/OhAU8AT99oij9mhLByb+NvA3QWZYgCg==}
+    engines: {node: '>=18'}
+
   graceful-fs@4.2.11:
     resolution: {integrity: sha512-RbJ5/jmFcNNCcDV5o9eTnBLJ/HszWV0P73bc+Ff4nS/rJj+YaS6IGyiOL0VoBYX+l1Wrl3k63h/KrH+nhJ0XvQ==}
 
@@ -1458,10 +1468,11 @@ packages:
 
 snapshots:
 
-  '@astryxdesign/cli@0.7.16(@astryxdesign/core@0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))':
+  '@astryxdesign/cli@0.7.17(@astryxdesign/core@0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))':
     dependencies:
       '@babel/core': 7.29.7
       '@babel/parser': 7.29.8
+      '@babel/plugin-transform-react-jsx': 7.29.7(@babel/core@7.29.7)
       '@babel/plugin-transform-typescript': 7.29.7(@babel/core@7.29.7)
       '@babel/types': 7.29.8
       '@csstools/css-syntax-patches-for-csstree': 1.1.6(css-tree@3.2.1)
@@ -1469,6 +1480,8 @@ snapshots:
       ast-types: 0.16.3
       commander: 12.1.0
       css-tree: 3.2.1
+      esbuild: 0.28.2
+      globals: 17.14.0
       ignore: 7.0.16
       jiti: 2.7.0
       jscodeshift: 17.4.0
@@ -1479,22 +1492,22 @@ snapshots:
       recast: 0.23.21
       zod: 4.6.7
     optionalDependencies:
-      '@astryxdesign/core': 0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+      '@astryxdesign/core': 0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
     transitivePeerDependencies:
       - '@babel/preset-env'
       - canvas
       - supports-color
 
-  '@astryxdesign/core@0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)':
+  '@astryxdesign/core@0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)':
     dependencies:
       '@stylexjs/stylex': 0.19.2
       intl-messageformat: 11.2.15
       react: 19.2.0
       react-dom: 19.2.0(react@19.2.0)
 
-  '@astryxdesign/theme-neutral@0.7.16(@astryxdesign/core@0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))(@types/react@19.3.0)(react@19.2.0)':
+  '@astryxdesign/theme-neutral@0.7.17(@astryxdesign/core@0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0))(@types/react@19.3.0)(react@19.2.0)':
     dependencies:
-      '@astryxdesign/core': 0.7.16(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+      '@astryxdesign/core': 0.7.17(@stylexjs/stylex@0.19.2)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
       lucide-react: 1.72.0(@types/react@19.3.0)(react@19.2.0)
       react: 19.2.0
     transitivePeerDependencies:
@@ -1689,6 +1702,11 @@ snapshots:
       '@babel/core': 7.29.13
       '@babel/helper-plugin-utils': 7.29.7
 
+  '@babel/plugin-syntax-jsx@7.29.7(@babel/core@7.29.7)':
+    dependencies:
+      '@babel/core': 7.29.7
+      '@babel/helper-plugin-utils': 7.29.7
+
   '@babel/plugin-syntax-typescript@7.29.7(@babel/core@7.29.13)':
     dependencies:
       '@babel/core': 7.29.13
@@ -1739,6 +1757,17 @@ snapshots:
       '@babel/core': 7.29.13
       '@babel/helper-create-class-features-plugin': 7.29.13(@babel/core@7.29.13)
       '@babel/helper-plugin-utils': 7.29.7
+    transitivePeerDependencies:
+      - supports-color
+
+  '@babel/plugin-transform-react-jsx@7.29.7(@babel/core@7.29.7)':
+    dependencies:
+      '@babel/core': 7.29.7
+      '@babel/helper-annotate-as-pure': 7.29.7
+      '@babel/helper-module-imports': 7.29.7
+      '@babel/helper-plugin-utils': 7.29.7
+      '@babel/plugin-syntax-jsx': 7.29.7(@babel/core@7.29.7)
+      '@babel/types': 7.29.14
     transitivePeerDependencies:
       - supports-color
 
@@ -2318,6 +2347,8 @@ snapshots:
     optional: true
 
   gensync@1.0.0-beta.2: {}
+
+  globals@17.14.0: {}
 
   graceful-fs@4.2.11: {}
 

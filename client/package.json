@@ -19,8 +19,8 @@
     "doctor": "node tooling/build.mjs doctor"
   },
   "dependencies": {
-    "@astryxdesign/core": "0.7.16",
-    "@astryxdesign/theme-neutral": "0.7.16",
+    "@astryxdesign/core": "0.7.17",
+    "@astryxdesign/theme-neutral": "0.7.17",
     "@heroicons/react": "2.2.0",
     "@kayahr/text-encoding": "2.2.0",
     "@stylexjs/stylex": "^0.19.2",
@@ -29,7 +29,7 @@
     "react-dom": "19.2.0"
   },
   "devDependencies": {
-    "@astryxdesign/cli": "0.7.16",
+    "@astryxdesign/cli": "0.7.17",
     "@types/node": "26.0.0",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",

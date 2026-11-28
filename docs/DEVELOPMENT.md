@@ -71,7 +71,7 @@ iPhone/iPad 使用 `make install PLATFORM=ios`、`make dev PLATFORM=ios`；
 Lua 静态诊断配置见 `.luarc.json`。
 
 Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立运行。
-客户端使用项目内的 Astryx 官方技能，项目 MCP 可查官方组件、布局与主题。分屏和多平台交互见[客户端设计规范](design/CLIENT_DESIGN.md)。
+客户端使用 `client/AGENTS.md` 中的 Astryx 托管规范与锁定 CLI，项目 MCP 复用同版本查询官方组件、布局与主题。分屏和多平台交互见[客户端设计规范](design/CLIENT_DESIGN.md)。
 完整 Xcode 的路径由 `XCODE_DEVELOPER_DIR` 覆盖。
 
 ## 查看和发布版本
