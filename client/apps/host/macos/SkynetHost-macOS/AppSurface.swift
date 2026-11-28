@@ -247,7 +247,8 @@ final class AppSurface: NSView, WKNavigationDelegate {
                                 return
                             }
                             self.core.install(
-                                source: url, approvedPermissions: manifest.permissions, completion: reply)
+                                source: url, approvedPermissions: manifest.permissions, lease: lease,
+                                completion: reply)
                         } catch { reply(.failure(error)) }
                     }
                 }

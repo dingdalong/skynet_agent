@@ -1,7 +1,10 @@
+import CryptoKit
 import Foundation
 import HostCoreNative
 
 public struct Workspace: Codable {
+    private enum CodingKeys: String, CodingKey { case dockOrder, desktopOrder }
+
     public var mode = "desktop"
     public var panes: [String?] = []
     public var ratio = 0.5
@@ -82,12 +85,74 @@ public struct Workspace: Codable {
     }
 }
 
-struct HostDocument: Codable {
+struct AccountPreferences: Codable {
     var workspace = Workspace()
     var appearance = "system"
     var wallpaper = "coast"
     var reduceMotion = false
-    var grants: [String: [String]] = [:]
+}
+
+/// One instance per login, including repeat logins to the same account.
+final class AccountSession {
+    let root: URL
+    let store: DocumentStore
+    var pages: [String: [String: Any]] = [:]
+    private let preferencesURL: URL
+    var preferences: AccountPreferences
+
+    static func key(gateway: String, identity: String) -> String {
+        SHA256.hash(data: Data((gateway + "\u{0}" + identity).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    init(dataRoot: URL, user: [String: Any], knownApps: Set<String>) throws {
+        guard let url = user["url"] as? String, let id = user["userId"] as? String,
+            let username = user["username"] as? String
+        else { throw failure("login", "登录身份无效") }
+        root = dataRoot.appendingPathComponent("accounts").appendingPathComponent(
+            Self.key(gateway: url, identity: id))
+        store = try DocumentStore(root: root.appendingPathComponent("state"))
+        preferencesURL = root.appendingPathComponent("preferences.json")
+        preferences =
+            FileManager.default.fileExists(atPath: preferencesURL.path)
+            ? try JSONDecoder().decode(AccountPreferences.self, from: Data(contentsOf: preferencesURL))
+            : AccountPreferences()
+        preferences.workspace.reconcileLaunchers(knownApps: knownApps)
+        let oldKey = "agent-" + Self.key(gateway: url, identity: username)
+        let oldFile = dataRoot.appendingPathComponent("state").appendingPathComponent(oldKey + ".json")
+        if FileManager.default.fileExists(atPath: oldFile.path) {
+            var record = try jsonObject(Data(contentsOf: oldFile))
+            var state = dictionary(record["state"])
+            let identity = dictionary(state["configuration"])
+            if identity["url"] as? String == url, identity["username"] as? String == username,
+                identity["userId"] as? String == id
+            {
+                if try store.read("agent") == nil {
+                    state.removeValue(forKey: "selectedId")
+                    record["state"] = state
+                    try store.write("agent", record, maximum: Int.max)
+                }
+                try FileManager.default.removeItem(at: oldFile)
+            }
+        }
+    }
+
+    func save(_ candidate: AccountPreferences) throws {
+        try JSONEncoder().encode(candidate).write(to: preferencesURL, options: .atomic)
+        preferences = candidate
+    }
+
+    func apply(_ command: String, _ input: [String: Any], knownApps: Set<String>) throws {
+        var candidate = preferences
+        try candidate.workspace.apply(command, input, knownApps: knownApps)
+        if candidate.workspace.dock != preferences.workspace.dock
+            || candidate.workspace.desktop != preferences.workspace.desktop
+        {
+            try save(candidate)
+        } else {
+            preferences = candidate
+        }
+    }
 }
 
 final class DocumentStore {

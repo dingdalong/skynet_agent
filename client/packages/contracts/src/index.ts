@@ -135,6 +135,7 @@ export interface Manifest {
     schemaVersion: 1;
     minimumHostVersion: 1;
     stateVersion: 1;
+    sessionDefaults?: Record<string, Json>;
     id: string;
     name: string;
     version: string;

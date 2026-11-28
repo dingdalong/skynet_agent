@@ -2,9 +2,10 @@
   "schemaVersion": 1,
   "minimumHostVersion": 1,
   "stateVersion": 1,
+  "sessionDefaults": { "section": "appearance" },
   "id": "settings",
   "name": "设置",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "permissions": ["host.preferences", "host.apps"],
   "networkOrigins": [],
   "actions": {

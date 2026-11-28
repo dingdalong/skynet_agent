@@ -18,6 +18,7 @@ final class LocalExecutionTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent()
         service = try AgentServices(
             root: root, launcher: native.appendingPathComponent(".build/c-core/process_launcher"))
+        try service.beginAccount(root: project)
         target = try service.addDirectory(project)
         let ready = expectation(description: "native local context")
         service.context(reset: false) { result in
@@ -27,10 +28,63 @@ final class LocalExecutionTests: XCTestCase {
         wait(for: [ready], timeout: 3)
     }
     override func tearDownWithError() throws {
-        service.close()
+        service.endAccount()
         service = nil
         try? FileManager.default.removeItem(at: root)
     }
+    func testLocalAccessFollowsAccountAndDeviceIdentityStaysStable() throws {
+        let other = root.appendingPathComponent("second")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let permitted = expectation(description: "remote enabled")
+        service.setRemote(true) { _ in permitted.fulfill() }
+        wait(for: [permitted], timeout: 3)
+        for (folder, hasAccess) in [(other, false), (project!, true)] {
+            service.endAccount()
+            try service.beginAccount(root: folder)
+            let ready = expectation(description: "current account permissions")
+            service.context(reset: false) { result in
+                let value = try? result.get()
+                XCTAssertEqual(value?["deviceId"] as? String, self.context["deviceId"] as? String)
+                XCTAssertEqual(value?["remoteEnabled"] as? Bool, hasAccess)
+                XCTAssertEqual((value?["workspaces"] as? [[String: Any]])?.count, hasAccess ? 1 : 0)
+                ready.fulfill()
+            }
+            wait(for: [ready], timeout: 3)
+        }
+    }
+
+    func testDirectoryPickerCannotGrantAccessAfterAccountSwitch() throws {
+        let other = root.appendingPathComponent("other-account")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let opened = expectation(description: "directory picker opened for first account")
+        let rejected = expectation(description: "expired selection rejected")
+        var finish: ((URL?) -> Void)?
+        service.chooseDirectory(
+            present: { choose in
+                finish = choose
+                opened.fulfill()
+            },
+            completion: { result in
+                if case .failure(let error) = result {
+                    XCTAssertEqual((error as? HostError)?.code, "lease")
+                } else {
+                    XCTFail("Previous account's directory selection was accepted")
+                }
+                rejected.fulfill()
+            })
+        wait(for: [opened], timeout: 3)
+        service.endAccount()
+        try service.beginAccount(root: other)
+        try XCTUnwrap(finish)(project)
+        wait(for: [rejected], timeout: 3)
+        let checked = expectation(description: "new account has no directory grants")
+        service.context(reset: false) { result in
+            XCTAssertEqual((try? result.get()["workspaces"] as? [[String: Any]])?.count, 0)
+            checked.fulfill()
+        }
+        wait(for: [checked], timeout: 3)
+    }
+
     private func action(
         _ operation: String, _ args: [String: Any], id: String = UUID().uuidString,
         override: [String: Any] = [:], timeout: TimeInterval = 8

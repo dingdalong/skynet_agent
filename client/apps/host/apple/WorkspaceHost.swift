@@ -218,8 +218,11 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
         addSubview(web)
         observation = core.observe { [weak self] value in
             DispatchQueue.main.async {
-                self?.snapshot = value
-                self?.send("workspace:snapshot", value)
+                guard let self else { return }
+                let leftAccount = self.snapshot?["user"] is [String: Any] && value["user"] is NSNull
+                self.snapshot = value
+                if leftAccount { self.layoutSurfaces([:], body: [:]) }
+                self.send("workspace:snapshot", value)
             }
         }
         reload()

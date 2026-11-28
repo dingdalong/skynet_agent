@@ -99,6 +99,10 @@ server.on("connection", (socket, upgrade) => {
             .decode(data.subarray(10 + data[5]));
         if (name === "LoginReq") {
             snapshot.username = request.username;
+            snapshot.user_id =
+                request.username === "native-agent"
+                    ? "native"
+                    : "user-" + request.username;
             if (request.username === "fragment-history") {
                 snapshot.chat_sessions.push({
                     model_id: "fixture",

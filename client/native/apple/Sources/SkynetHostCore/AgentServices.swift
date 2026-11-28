@@ -14,9 +14,11 @@
             let path: String
             let bookmark: Data
         }
-        private struct Access: Codable {
+        private struct Device: Codable {
             var deviceId = UUID().uuidString
             var origins: [String] = []
+        }
+        private struct Access: Codable {
             var directories: [Directory] = []
             var remoteEnabled = false
         }
@@ -70,7 +72,10 @@
         private let file: URL
         private let launcher: URL
         private let worker: URL
-        private var access: Access
+        private var device: Device
+        private var accountFile: URL?
+        private var accountToken = UUID()
+        private var access = Access()
         private var authorization = UUID().uuidString
         private var jobs: [String: Job] = [:]
         private var pending: [String: (Data, [HostCore.Reply])] = [:]
@@ -83,20 +88,44 @@
             self.file = root.appendingPathComponent("agent-access.json")
             self.launcher = launcher
             self.worker = launcher.deletingLastPathComponent().appendingPathComponent("agent_worker")
-            self.access =
+            self.device =
                 FileManager.default.fileExists(atPath: file.path)
-                ? try JSONDecoder().decode(Access.self, from: Data(contentsOf: file)) : Access()
-            try JSONEncoder().encode(access).write(to: file, options: .atomic)
-            for entry in access.directories {
-                var stale = false
-                if let url = try? URL(
-                    resolvingBookmarkData: entry.bookmark, options: .withSecurityScope,
-                    relativeTo: nil, bookmarkDataIsStale: &stale), url.startAccessingSecurityScopedResource()
-                {
-                    scopes.append(url)
+                ? try JSONDecoder().decode(Device.self, from: Data(contentsOf: file)) : Device()
+            try JSONEncoder().encode(device).write(to: file, options: .atomic)
+            logger.info("Local executor initialized")
+        }
+
+        func beginAccount(root: URL) throws {
+            try queue.sync {
+                let url = root.appendingPathComponent("agent-access.json")
+                let next =
+                    FileManager.default.fileExists(atPath: url.path)
+                    ? try JSONDecoder().decode(Access.self, from: Data(contentsOf: url)) : Access()
+                accountFile = url
+                accountToken = UUID()
+                access = next
+                for entry in access.directories {
+                    var stale = false
+                    if let url = try? URL(
+                        resolvingBookmarkData: entry.bookmark, options: .withSecurityScope,
+                        relativeTo: nil, bookmarkDataIsStale: &stale),
+                        url.startAccessingSecurityScopedResource()
+                    {
+                        scopes.append(url)
+                    }
                 }
             }
-            logger.info("Local executor initialized; directories=\(self.access.directories.count)")
+        }
+
+        func endAccount() {
+            queue.sync {
+                reset()
+                for url in scopes { url.stopAccessingSecurityScopedResource() }
+                scopes.removeAll()
+                accountFile = nil
+                accountToken = UUID()
+                access = Access()
+            }
         }
 
         static func origin(_ raw: String) throws -> String {
@@ -104,16 +133,17 @@
         }
 
         private func save(_ candidate: Access) throws {
-            try JSONEncoder().encode(candidate).write(to: file, options: .atomic)
+            guard let accountFile else { throw failure("login", "本地授权需要登录") }
+            try JSONEncoder().encode(candidate).write(to: accountFile, options: .atomic)
             access = candidate
         }
         private func context() -> [String: Any] {
             [
-                "deviceId": access.deviceId, "name": Host.current().localizedName ?? "Mac",
+                "deviceId": device.deviceId, "name": Host.current().localizedName ?? "Mac",
                 "authorizationId": authorization, "remoteEnabled": access.remoteEnabled,
                 "workspaces": access.directories.map {
                     [
-                        "device_id": access.deviceId, "workspace_id": $0.id,
+                        "device_id": device.deviceId, "workspace_id": $0.id,
                         "directory": $0.path, "platform": "macos",
                     ]
                 },
@@ -142,7 +172,7 @@
             queue.async {
                 do {
                     let origin = try Self.origin(raw)
-                    if self.access.origins.contains(origin) {
+                    if self.device.origins.contains(origin) {
                         completion(.success(self.context()))
                         return
                     }
@@ -156,12 +186,13 @@
                         self.queue.async {
                             do {
                                 guard allowed else { throw failure("permission", "已取消服务器授权") }
-                                guard self.access.origins.count < 32 else {
+                                guard self.device.origins.count < 32 else {
                                     throw failure("permission", "服务器授权已达上限")
                                 }
-                                var candidate = self.access
+                                var candidate = self.device
                                 candidate.origins.append(origin)
-                                try self.save(candidate)
+                                try JSONEncoder().encode(candidate).write(to: self.file, options: .atomic)
+                                self.device = candidate
                                 completion(.success(self.context()))
                             } catch { completion(.failure(error)) }
                         }
@@ -169,22 +200,31 @@
                 } catch { completion(.failure(error)) }
             }
         }
-        func chooseDirectory(completion: @escaping HostCore.Reply) {
+        private static func presentDirectoryPicker(_ selected: @escaping (URL?) -> Void) {
+            let panel = NSOpenPanel()
+            panel.title = "选择 Agent 本地工作目录"
+            panel.prompt = "授权此目录"
+            panel.message = "Agent 可在此目录内执行命令和修改文件。项目规则与工具结果会发送到已连接的服务器。"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.begin { selected($0 == .OK ? panel.url : nil) }
+        }
+
+        func chooseDirectory(
+            present: @escaping (@escaping (URL?) -> Void) -> Void = AgentServices.presentDirectoryPicker,
+            completion: @escaping HostCore.Reply
+        ) {
+            let token = queue.sync { accountToken }
             DispatchQueue.main.async {
-                let panel = NSOpenPanel()
-                panel.title = "选择 Agent 本地工作目录"
-                panel.prompt = "授权此目录"
-                panel.message = "Agent 可在此目录内执行命令和修改文件。项目规则与工具结果会发送到已连接的服务器。"
-                panel.canChooseDirectories = true
-                panel.canChooseFiles = false
-                panel.allowsMultipleSelection = false
-                panel.begin { response in
-                    guard response == .OK, let url = panel.url else {
+                present { url in
+                    guard let url else {
                         completion(.success(["cancelled": true]))
                         return
                     }
                     self.queue.async {
                         do {
+                            guard self.accountToken == token else { throw failure("lease", "目录授权请求已过期") }
                             let target = try self.addDirectory(url)
                             completion(.success(["context": self.context(), "target": target]))
                         } catch { completion(.failure(error)) }
@@ -214,7 +254,7 @@
                 if url.startAccessingSecurityScopedResource() { scopes.append(url) }
             }
             return [
-                "device_id": access.deviceId, "workspace_id": entry.id, "directory": entry.path,
+                "device_id": device.deviceId, "workspace_id": entry.id, "directory": entry.path,
                 "platform": "macos",
             ]
         }

@@ -33,6 +33,40 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(workspace.recent.isEmpty)
     }
 
+    func testColdLaunchLoadsOnlyLauncherOrderAndVerifiedAgentData() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gateway = "ws://localhost:18787"
+        let user = ["url": gateway, "username": "alice", "userId": "id-a"]
+        let legacy = try DocumentStore(root: root.appendingPathComponent("state"))
+        let key = "agent-" + AccountSession.key(gateway: gateway, identity: "alice")
+        try legacy.write(
+            key, ["state": ["configuration": user, "selectedId": "s", "drafts": ["s": "draft"]]])
+        let apps: Set<String> = ["settings", "agent"]
+        let other = try AccountSession(
+            dataRoot: root, user: user.merging(["userId": "id-b"]) { _, b in b }, knownApps: apps)
+        XCTAssertNil(try other.store.read("agent"))
+        let login = try AccountSession(dataRoot: root, user: user, knownApps: apps)
+        try login.apply("dock", ["appId": "settings"], knownApps: apps)
+        try login.apply("open", ["appId": "agent"], knownApps: apps)
+        try login.apply("split", ["appId": "agent", "edge": "right"], knownApps: apps)
+        try login.apply("resize", ["ratio": 0.6], knownApps: apps)
+        var preferences = login.preferences
+        preferences.wallpaper = "forest"
+        try login.save(preferences)
+        let relaunched = try AccountSession(dataRoot: root, user: user, knownApps: apps)
+        XCTAssertEqual(relaunched.preferences.wallpaper, "forest")
+        XCTAssertEqual(relaunched.preferences.workspace.dock, login.preferences.workspace.dock)
+        XCTAssertEqual(relaunched.preferences.workspace.mode, "desktop")
+        XCTAssertEqual(relaunched.preferences.workspace.ratio, 0.5)
+        XCTAssertTrue(relaunched.preferences.workspace.recent.isEmpty)
+        XCTAssertTrue(relaunched.preferences.workspace.panes.isEmpty)
+        XCTAssertEqual(
+            dictionary(try relaunched.store.read("agent")?["state"])["drafts"] as? [String: String],
+            ["s": "draft"])
+        XCTAssertNil(try legacy.read(key))
+    }
+
     func testSplitDesktopLaunchAndRestore() throws {
         var workspace = Workspace()
         let apps: Set<String> = ["settings", "agent"]

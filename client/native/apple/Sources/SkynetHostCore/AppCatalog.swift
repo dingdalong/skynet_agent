@@ -14,6 +14,7 @@ public struct AppManifest: Codable {
     public let name: String
     public let version: String
     public private(set) var build: String?
+    let sessionDefaults: [String: JSONValue]?
     public let stateVersion: Int
     public let minimumHostVersion: Int
     public let permissions: [String]

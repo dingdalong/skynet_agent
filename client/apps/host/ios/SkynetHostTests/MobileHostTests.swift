@@ -442,20 +442,20 @@ final class MobileHostTests: XCTestCase {
                             """
                             (() => {
                                 const input = document.querySelector('#agent-message [contenteditable]');
-                                const form = input.closest('form');
+                                const composer = input.closest('.astryx-chat-composer');
                                 const pane = document.querySelector('.agent-chat');
                                 const empty = Array.from(pane.querySelectorAll('h1,h2,h3,h4')).find(heading => heading.textContent.includes('Agent'));
                                 const event = new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true});
                                 input.dispatchEvent(event);
                                 pane.scrollTop = pane.scrollHeight;
-                                const formRect = form.getBoundingClientRect();
+                                const composerRect = composer.getBoundingClientRect();
                                 return {
                                     coarse: matchMedia('(pointer:coarse)').matches,
                                     enterPrevented: event.defaultPrevented,
-                                    separate: empty.getBoundingClientRect().bottom <= formRect.top + 1,
+                                    separate: empty.getBoundingClientRect().bottom <= composerRect.top + 1,
                                     scrollable: getComputedStyle(pane).overflowY === 'auto',
                                     overflow: document.documentElement.scrollWidth > innerWidth,
-                                    inputReachable: formRect.bottom <= innerHeight + 1
+                                    inputReachable: composerRect.bottom <= innerHeight + 1
                                 };
                             })()
                             """) as? [String: Any]

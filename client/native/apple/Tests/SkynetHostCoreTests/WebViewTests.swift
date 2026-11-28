@@ -541,10 +541,16 @@ final class WebViewTests: XCTestCase {
         )
         try await harness.activateToolbar("connection")
         try await harness.until(
-            "document.body.innerText.includes('服务器连接') && document.body.innerText.includes('webkit-agent')"
+            """
+            (() => {
+                const dialog = document.querySelector('dialog[open]');
+                return dialog?.innerText.includes('服务器连接') && dialog.innerText.includes('webkit-agent')
+                    && Array.from(dialog.querySelectorAll('button')).some(b => b.textContent.trim() === '完成' && b.getClientRects().length);
+            })()
+            """
         )
         try await harness.click("完成")
-        try await harness.until("!document.body.innerText.includes('服务器连接')")
+        try await harness.until("!document.querySelector('dialog[open]')")
         _ = try await harness.web.evaluateJavaScript(
             """
             (()=>{const e=document.querySelector('.agent-chat');

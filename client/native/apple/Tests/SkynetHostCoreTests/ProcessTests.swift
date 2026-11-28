@@ -622,6 +622,77 @@ final class ProcessTests: XCTestCase {
         wait(for: [login], timeout: 5)
     }
 
+    func testLoginSessionOwnsWorkspacePagesAndPrivateAppData() throws {
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        let appId = "test.personal"
+        let source = try package(
+            appId,
+            code: """
+                globalThis.SkynetApp = {
+                    initialState(){ return {page:"home", draft:""} },
+                    reduce(state, command){return {state:command.payload ?? state, result:state}}
+                };
+                """)
+        let manifestURL = source.appendingPathComponent("manifest.json")
+        var manifest = try jsonObject(Data(contentsOf: manifestURL))
+        manifest["sessionDefaults"] = ["page": "home"]
+        try jsonData(manifest).write(to: manifestURL)
+        install(source)
+        func response(_ operation: (@escaping HostCore.Reply) -> Void) throws -> [String: Any] {
+            let done = expectation(description: "host response")
+            var answer: Result<[String: Any], Error>?
+            operation {
+                answer = $0
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 6)
+            return try XCTUnwrap(answer).get()
+        }
+        func command(_ name: String, _ input: [String: Any] = [:]) throws -> [String: Any] {
+            try response { host.workspace(name, input: input, completion: $0) }
+        }
+        func previousState(_ input: [String: Any]? = nil) throws -> [String: Any] {
+            let lease = host.attach(appId: appId) { _ in }
+            defer { host.detach(lease) }
+            var message: [String: Any] = ["name": "edit"]
+            message["payload"] = input
+            return dictionary(
+                try response {
+                    host.request(lease: lease, kind: "command", input: message, completion: $0)
+                }["result"])
+        }
+        _ = try command("dock", ["appId": appId])
+        _ = try command("open", ["appId": appId])
+        _ = try previousState(["page": "detail", "draft": "account A"])
+        let key = AccountSession.key(gateway: url, identity: "native")
+        let file = directory.appendingPathComponent("data/accounts/\(key)/state/\(appId).json")
+        let saved = dictionary(try jsonObject(Data(contentsOf: file))["state"])
+        XCTAssertEqual(saved as? [String: String], ["draft": "account A"])
+        for background in [true, false] {
+            let ready = expectation(description: "suspension transition")
+            host.setBackgrounded(background) { ready.fulfill() }
+            wait(for: [ready], timeout: 5)
+        }
+        XCTAssertEqual(try previousState()["page"] as? String, "detail")
+        let expired = host.attach(appId: appId) { _ in }
+        _ = try command("logout")
+        XCTAssertThrowsError(try command("login", ["url": url, "username": " "]))
+        let second = try command("login", ["url": url, "username": "another-user"])
+        XCTAssertThrowsError(
+            try response {
+                host.install(source: source, approvedPermissions: [], lease: expired, completion: $0)
+            }
+        ) { XCTAssertEqual(($0 as? HostError)?.code, "lease") }
+        XCTAssertEqual(dictionary(second["workspace"])["mode"] as? String, "desktop")
+        XCTAssertEqual(dictionary(second["workspace"])["recent"] as? [String], [])
+        XCTAssertEqual(try previousState(["page": "other", "draft": "account B"])["draft"] as? String, "")
+        _ = try command("logout")
+        let first = try command("login", ["url": url, "username": "native-agent"])
+        XCTAssertEqual(dictionary(first["workspace"])["dock"] as? [String], [appId])
+        XCTAssertEqual(dictionary(first["workspace"])["panes"] as? [String], [])
+        XCTAssertEqual(try previousState() as? [String: String], ["page": "home", "draft": "account A"])
+    }
+
     func testProcessCrashAndRestartPreserveCommittedState() throws {
         install(try package("test.crash", code: counter))
         let ready = expectation(description: "committed before crash")
@@ -686,13 +757,18 @@ final class ProcessTests: XCTestCase {
         let ready = expectation(description: "initial state persisted")
         var fulfilled = false
         let lease = host.attach(appId: "test.storage") { snapshot in
-            if dictionary(snapshot["state"])["count"] as? Int == 0, !fulfilled {
+            // Both load and start commit state. Inject the write failure after startup finishes.
+            if dictionary(snapshot["state"])["count"] as? Int == 0, (snapshot["revision"] as? Int ?? 0) >= 2,
+                !fulfilled
+            {
                 fulfilled = true
                 ready.fulfill()
             }
         }
         wait(for: [ready], timeout: 4)
-        let file = directory.appendingPathComponent("data/state/test.storage.json")
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        let account = AccountSession.key(gateway: gateway, identity: "native")
+        let file = directory.appendingPathComponent("data/accounts/\(account)/state/test.storage.json")
         try FileManager.default.removeItem(at: file)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         let rejected = expectation(description: "failed state write rejects command")
