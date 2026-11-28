@@ -217,8 +217,8 @@ final class AppSurface: NSView, WKNavigationDelegate {
                         return
                     }
                     let panel = NSOpenPanel()
-                    panel.title = "安装 Skynet 应用"
-                    panel.prompt = "选择应用"
+                    panel.title = String(localized: "install.directory.title", table: "DirectoryPicker")
+                    panel.prompt = String(localized: "install.directory.choose", table: "DirectoryPicker")
                     panel.canChooseDirectories = true
                     panel.canChooseFiles = false
                     panel.treatsFilePackagesAsDirectories = true

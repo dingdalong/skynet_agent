@@ -243,9 +243,12 @@
         }
         private static func presentDirectoryPicker(_ selected: @escaping (URL?) -> Void) {
             let panel = NSOpenPanel()
-            panel.title = "选择 Agent 本地工作目录"
-            panel.prompt = "授权此目录"
-            panel.message = "Agent 可在此目录内执行命令和修改文件。项目规则与工具结果会发送到已连接的服务器。"
+            panel.title = String(localized: "agent.directory.title", table: "DirectoryPicker")
+            panel.prompt = String(localized: "agent.directory.authorize", table: "DirectoryPicker")
+            panel.message = String(
+                localized: "agent.directory.disclosure",
+                table: "DirectoryPicker"
+            )
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
             panel.allowsMultipleSelection = false
