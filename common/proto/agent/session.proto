@@ -38,9 +38,10 @@ message AgentSessionModelSetRes {
 }
 
 message AgentReasoningDeltaNtf {
+  reserved 3;
+  reserved "tool_call_id";
   string session_id = 1;
   string message_id = 2;
-  string tool_call_id = 3;
   // block.text contains only new text; terminal updates may carry an empty
   // string.
   ReasoningBlock block = 4;

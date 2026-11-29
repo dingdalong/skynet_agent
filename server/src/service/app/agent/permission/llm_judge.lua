@@ -80,12 +80,12 @@ end
 ---@param run agent.Run
 ---@return boolean
 ---@return string
-function Judge:decide(action, context, run, record)
+function Judge:decide(action, context, run)
     if run.cancelled then return false, "任务已停止" end
     local input = permission_input(action, context)
     local ok, result, err = pcall(function()
         return self.llm:stream(Prompts.permission_messages(self.templates, input),
-            function() end, run, nil, record)
+            function() end, run)
     end)
     if run.cancelled then return false, "任务已停止" end
     if not ok or not result then

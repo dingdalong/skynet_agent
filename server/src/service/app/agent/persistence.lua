@@ -237,10 +237,9 @@ local function apply(s, state, kind, d)
             })
         elseif kind == "block" then
             assert(type(d.text) == "string" and type(d.id) == "string")
+            if d.tool then return end
             if d.reasoning then
-                local target = d.tool and assert(state.seen[d.tool]) or msg
-                target.reasoning = target.reasoning or {}
-                table.insert(target.reasoning, {
+                table.insert(msg.reasoning, {
                     id = d.id,
                     run_id = d.run,
                     model_id = type(d.model_id) == "string" and d.model_id or s.model_id,

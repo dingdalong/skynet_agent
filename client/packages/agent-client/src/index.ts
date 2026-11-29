@@ -532,16 +532,7 @@ class Turn {
                     this.resync(packet);
                     return;
                 }
-                const tool = body.tool_call_id
-                    ? message.tool_calls.find(
-                          (tool) => tool.id === body.tool_call_id,
-                      )
-                    : undefined;
-                if (body.tool_call_id && !tool) {
-                    this.resync(packet);
-                    return;
-                }
-                const blocks = tool ? tool.reasoning : message.reasoning;
+                const blocks = message.reasoning;
                 const existing = blocks.find((value) => value.id === block.id);
                 if (existing) {
                     existing.text += block.text;

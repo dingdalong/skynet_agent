@@ -323,7 +323,6 @@ server.on("connection", (socket, upgrade) => {
             status: "streaming",
             text: "",
         };
-        const permission = { ...reasoning, id: "check-directory" };
         const tool = {
             id: "background",
             name: "exec_command",
@@ -332,23 +331,22 @@ server.on("connection", (socket, upgrade) => {
             run_id: "run",
             output: "",
             working_directory: "/workspace",
-            reasoning: [],
         };
-        function updateTool() {
-            message.tool_calls = [tool];
+        function updateTool(updated = tool) {
+            if (!message.tool_calls.includes(updated))
+                message.tool_calls.push(updated);
             send(socket, "AgentToolUpdatedNtf", 0, {
                 session_id: "session",
                 message_id: "assistant",
                 revision: ++session.session.revision,
-                tool,
+                tool: updated,
             });
         }
-        function reasoningDelta(block, text, toolId) {
+        function reasoningDelta(block, text) {
             block.text += text;
             send(socket, "AgentReasoningDeltaNtf", 0, {
                 session_id: "session",
                 message_id: "assistant",
-                tool_call_id: toolId,
                 block: { ...block, text },
                 revision: ++session.session.revision,
             });
@@ -357,9 +355,20 @@ server.on("connection", (socket, upgrade) => {
             message.reasoning.push(reasoning);
             reasoningDelta(reasoning, "先检查");
             reasoningDelta(reasoning, "会话目录。");
+            updateTool({
+                ...tool,
+                id: "denied",
+                arguments: JSON.stringify({ cmd: "printf denied" }),
+                status: "denied",
+                permission_reason: "没有本次操作的授权",
+            });
             updateTool();
-            tool.reasoning.push(permission);
-            reasoningDelta(permission, "确认当前工作目录。", tool.id);
+            setTimeout(() => {
+                if (socket.readyState !== socket.OPEN) return;
+                tool.status = "running";
+                tool.permission_reason = "符合当前工作目录的操作范围";
+                updateTool();
+            }, 1000);
         }
         send(socket, "AgentMessageDeltaNtf", 0, {
             session_id: "session",
@@ -383,8 +392,6 @@ server.on("connection", (socket, upgrade) => {
                 if (webkit) {
                     reasoning.status = "completed";
                     reasoningDelta(reasoning, "");
-                    permission.status = "completed";
-                    reasoningDelta(permission, "", tool.id);
                 }
                 message.status = 2;
                 session.session.run_id = "";
@@ -396,7 +403,7 @@ server.on("connection", (socket, upgrade) => {
                 tool.output = "background✓";
                 updateTool();
             },
-            webkit ? 1600 : 600,
+            webkit ? 2300 : 600,
         );
     });
 });

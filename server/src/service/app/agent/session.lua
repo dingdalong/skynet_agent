@@ -128,10 +128,6 @@ function AgentSession:record(kind, data)
     if type(data.tool) == "table" then
         -- 执行器仍会更新同一条工具记录，先冻结本次已完成的部分。
         local tool = table.copy(data.tool)
-        tool.reasoning = {}
-        for _, block in ipairs(data.tool.reasoning or {}) do
-            if block.status == "completed" then table.insert(tool.reasoning, table.copy(block)) end
-        end
         data.tool = tool
         if kind == "result" and tool.status == "running" then self.background_tools[tool.id] = true end
     end
@@ -213,14 +209,13 @@ function AgentSession:set_model(model_id)
     return { ret = error_code.succ, chat_session = self:snapshot() }
 end
 
-function AgentSession:_on_reasoning(run, block, delta, tool_id)
+function AgentSession:_on_reasoning(run, block, delta)
     self.revision = self.revision + 1
     local update = table.copy(block)
     update.text = delta
     self.owner:publish("AgentReasoningDeltaNtf", {
         session_id = self.id,
         message_id = run.message_id,
-        tool_call_id = tool_id or "",
         block = update,
         revision = self.revision
     })

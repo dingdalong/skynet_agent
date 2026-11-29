@@ -560,11 +560,12 @@ describe("agent.llm.base", function()
         assert.are.equal(0, #fake.requests)
     end)
 
-    it("权限思考归属工具，取消保留部分内容，重试生成独立思考块", function()
+    it("权限请求支持取消和重试，重试后返回最终判定", function()
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.reasoning_text.delta", delta = "核对权限" }),
-                event({ type = "response.output_text.delta", delta = "允许" }), completed_event(),
+                event({ type = "response.output_text.delta", delta = '{"decision":"allow","reason":"符合目标"}' }),
+                completed_event(),
             }
         })
         local model = llm:new({ api_key = "secret", base_url = "https://llm.example.com", model = "judge" },
@@ -572,31 +573,28 @@ describe("agent.llm.base", function()
         current_httpc = fake:as_httpc()
         local run = require("agent.run"):new()
         run.id = "permission-run"
-        local tool = { id = "tool-1", reasoning = {} }
         local notifications, saved = {}, {}
         run.owner = {
             record = function(_, _, block) saved[#saved + 1] = block end,
-            _on_reasoning = function(_, _, block, delta, tool_id)
-                assert.are.equal("tool-1", tool_id)
-                assert.are.equal("judge", block.model_id)
-                notifications[#notifications + 1] = delta
-            end
+            _on_reasoning = function(_, _, block) notifications[#notifications + 1] = block end
         }
-        local text = model:stream({}, function() run:cancel() end, run, nil, tool)
+        local interrupted_request
+        local text = model:stream({}, function()
+            interrupted_request = assert(run.permission_request)
+            run:cancel()
+        end, run)
         assert.is_nil(text)
-        assert.are.equal("核对权限", tool.reasoning[1].text)
-        assert.are.equal("cancelled", tool.reasoning[1].status)
-        assert.are.same({}, run.assistant.reasoning)
+        assert.is_true(interrupted_request.cancelled)
         assert.is_nil(run.permission_request)
         assert.is_nil(run.llm_request)
         run.cancelled = false
-        text = model:stream({}, function() end, run, nil, tool)
-        assert.are.equal("允许", text)
-        assert.are.equal("completed", tool.reasoning[2].status)
-        assert.are_not.equal(tool.reasoning[1].id, tool.reasoning[2].id)
-        assert.are.same({ "核对权限", "", "核对权限", "" }, notifications)
-        assert.equal(1, #saved)
-        assert.equal(tool.reasoning[2].id, saved[1].id)
-        assert.equal("tool-1", saved[1].tool)
+        text = model:stream({}, function()
+            assert.are_not.equal(interrupted_request, run.permission_request)
+        end, run)
+        assert.are.same({ decision = "allow", reason = "符合目标" }, require("cjson").decode(text))
+        assert.are.same({}, run.assistant.reasoning)
+        assert.are.same({}, notifications)
+        assert.are.same({}, saved)
+        assert.is_nil(run.permission_request)
     end)
 end)

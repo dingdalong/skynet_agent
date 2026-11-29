@@ -76,13 +76,35 @@ function makeToolCall(overrides: Partial<ToolCall> = {}): ToolCall {
         process_id: "",
         run_id: "run-1",
         working_directory: "",
-        reasoning: [],
         ...overrides,
     };
 }
 
 describe("agent UI presentation helpers", () => {
     const now = new Date(2026, 10, 26, 14, 30, 0).getTime();
+
+    it.each([
+        ["未获得本次授权", "", "权限拒绝 · 未获得本次授权"],
+        ["未获得本次授权", "历史错误", "权限拒绝 · 未获得本次授权"],
+        ["", "历史错误", "权限拒绝 · 历史错误"],
+    ])(
+        "presents a denial as a tool failure (%s / %s)",
+        (reason, error, failureReason) => {
+            const denied = presentToolCall(
+                makeToolCall({
+                    status: "denied",
+                    permission_reason: reason,
+                    error,
+                }),
+            );
+            expect(denied).toMatchObject({
+                status: "error",
+                statusLabel: "执行失败",
+                errorMessage: failureReason,
+                failureReason,
+            });
+        },
+    );
 
     it("maps connection states and gives syncing priority", () => {
         expect(connectionStatusMeta("online", false)).toMatchObject({
@@ -543,8 +565,8 @@ describe("agent UI presentation helpers", () => {
         );
         expect(malformed).toMatchObject({
             status: "error",
-            statusLabel: "权限拒绝",
-            errorMessage: "权限拒绝",
+            statusLabel: "执行失败",
+            failureReason: "权限拒绝",
             target: "/repo",
             detailCode: {
                 title: "调用参数",

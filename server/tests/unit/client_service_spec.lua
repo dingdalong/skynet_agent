@@ -679,9 +679,76 @@ describe("用户与客户端服务", function()
         assert.are.equal(current, session.run)
         record.output = "终态"
         assert.are.equal("初始", update.tool.output)
-        run:on_reasoning({ id = "thinking", text = "全部", status = "completed" }, "新增", "tool")
+        run:on_reasoning({ id = "thinking", text = "全部", status = "completed" }, "新增")
         assert.are.equal("AgentReasoningDeltaNtf", events[#events].args[3])
         assert.are.equal("新增", events[#events].args[4].block.text)
+    end)
+
+    it("旧权限思考事件保留历史序号，恢复助手思考、工具判定和回答", function()
+        open("a", 100, "alice")
+        local created = first()
+        local app = apps.alice
+        local session = app.chat.sessions[created.id]
+        local run = session.run.id
+        local call = { type = "function_call", call_id = "tool", name = "exec_command", arguments = "{}" }
+        local rows = {}
+        local function append(kind, payload)
+            local seq = #rows + 1
+            payload.run = run
+            rows[seq] = {
+                _id = app.identity.user_id .. "/" .. session.id .. "/" .. seq,
+                user_id = app.identity.user_id,
+                session_id = session.id,
+                seq = seq,
+                schema_version = 1,
+                kind = kind,
+                payload = cjson.encode(payload)
+            }
+        end
+
+        append("ask", {
+            text = "问题",
+            user_message = "question",
+            message = "answer",
+            model_id = "test",
+            cloud_project = "项目"
+        })
+        append("block", { id = "main", reasoning = true, text = "主助手分析" })
+        append("response", { items = { { role = "user", content = "问题" }, call }, calls = { call }, text = "" })
+        append("block", { id = "permission", tool = "tool", reasoning = true, text = "权限分析" })
+        append("result", {
+            id = "tool",
+            result = { ok = false, error = "未授权" },
+            tool = {
+                id = "tool",
+                name = call.name,
+                arguments = call.arguments,
+                status = "denied",
+                run_id = run,
+                permission_reason = "未授权",
+                reasoning = { { id = "permission", text = "权限分析" } }
+            }
+        })
+        append("finish", { status = enum.message_status.completed, content = "答复" })
+        require("rpc").call_timeout = function(_, _, command)
+            assert.are.equal("find_page", command)
+            return error_code.succ, { rows = rows }
+        end
+        require("helper.protobuf").load("../common/proto", "agent/schema.proto")
+        local schema = Scope.new({ ["helper.protobuf"] = { attach = function() end } })
+        require("agent.persistence").reload(app, session)
+        schema:restore()
+        local restored = app.chat.sessions[session.id]
+        local answer = restored.messages[2]
+        assert.are.equal(#rows, restored.sequence)
+        assert.is_false(restored.read_only)
+        assert.are.equal("问题", restored.messages[1].content)
+        assert.are.equal("答复", answer.content)
+        assert.are.equal("主助手分析", answer.reasoning[1].text)
+        assert.are.equal("denied", answer.tool_calls[1].status)
+        assert.are.equal("未授权", answer.tool_calls[1].permission_reason)
+        assert.are.equal("未授权", answer.tool_calls[1].error)
+        assert.matches("未授权", restored.saved_context[3].output)
     end)
 
     it("取消已结束任务幂等，空ID无效，不存在会话失败", function()

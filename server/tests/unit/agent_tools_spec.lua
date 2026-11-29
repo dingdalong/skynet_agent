@@ -168,6 +168,57 @@ describe("Agent 权限判断", function()
         templates = require("agent.prompts").load_templates()
     end)
 
+    it("权限状态在执行器接管前发布，拒绝和取消不进入执行器", function()
+        local scope = Scope.new({
+            ["agent.tools"] = false,
+            ["agent.tools.runtime"] = { new = function() return {} end },
+            ["agent.permission.llm_judge"] = { new = function() return {} end },
+            log = { info = function() end, failure = function() end }
+        })
+        local Tools = require("agent.tools")
+        for _, decision in ipairs({ "allow", "deny", "cancel" }) do
+            local updates, executions = {}, 0
+            local tools = Tools:new({
+                tool_registry = Tools.discover(),
+                workspace = "/",
+                tools = { timeout_ms = 300000 },
+                permission = { rules_enabled = false },
+                prompt_templates = templates,
+                owner = { _on_tool_update = function(_, _, record) updates[#updates + 1] = record.status end }
+            }, {})
+            tools.judge = {
+                decide = function(_, _, _, run)
+                    assert.are.same({ "judging" }, updates)
+                    if decision == "cancel" then run.cancelled = true end
+                    return decision == "allow", "本次判定理由"
+                end
+            }
+            tools.runtime = {
+                prepare = function(_, _, action) return action end,
+                execute = function(_, _, _, _, record)
+                    executions = executions + 1
+                    assert.are.same({ "judging", "running" }, updates)
+                    record.status = "completed"
+                    return { ok = true }
+                end
+            }
+            local record = { output = "" }
+            local result = tools:execute({ name = "exec_command", arguments = '{"cmd":"printf hello"}' },
+                {}, { cancelled = false }, record)
+            assert.are.equal("本次判定理由", record.permission_reason)
+            if decision == "allow" then
+                assert.is_true(result.ok)
+                assert.are.equal(1, executions)
+                assert.are.same({ "judging", "running", "completed" }, updates)
+            else
+                assert.is_false(result.ok)
+                assert.are.equal(0, executions)
+                assert.are.same({ "judging", decision == "deny" and "denied" or "cancelled" }, updates)
+            end
+        end
+        scope:restore()
+    end)
+
     for _, enabled in ipairs({ true, false }) do
         it("规则通过后一律调用 LLM，rules_enabled=" .. tostring(enabled), function()
             local calls = 0

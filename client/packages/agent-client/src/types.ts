@@ -24,7 +24,6 @@ export interface ToolCall {
     process_id: string;
     run_id: string;
     working_directory: string;
-    reasoning: ReasoningBlock[];
 }
 export interface ChatMessage {
     id: string;

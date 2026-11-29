@@ -159,9 +159,9 @@
                     "block": { "id": 4, "type": "ReasoningBlock" },
                     "message_id": { "id": 2, "type": "string" },
                     "revision": { "id": 5, "type": "uint32" },
-                    "session_id": { "id": 1, "type": "string" },
-                    "tool_call_id": { "id": 3, "type": "string" }
-                  }
+                    "session_id": { "id": 1, "type": "string" }
+                  },
+                  "reserved": [[3, 3], "tool_call_id"]
                 },
                 "AgentSessionDeleteReq": {
                   "fields": { "session_id": { "id": 1, "type": "string" } }
@@ -377,17 +377,13 @@
                     "permission_mode": { "id": 6, "type": "string" },
                     "permission_reason": { "id": 5, "type": "string" },
                     "process_id": { "id": 12, "type": "string" },
-                    "reasoning": {
-                      "id": 15,
-                      "rule": "repeated",
-                      "type": "ReasoningBlock"
-                    },
                     "run_id": { "id": 13, "type": "string" },
                     "status": { "id": 4, "type": "string" },
                     "truncated": { "id": 9, "type": "bool" },
                     "working_directory": { "id": 14, "type": "string" }
                   },
-                  "oneofs": { "_exit_code": { "oneof": ["exit_code"] } }
+                  "oneofs": { "_exit_code": { "oneof": ["exit_code"] } },
+                  "reserved": [[15, 15], "reasoning"]
                 }
               }
             }

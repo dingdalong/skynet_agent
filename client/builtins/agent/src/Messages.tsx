@@ -43,13 +43,7 @@ const safeContent: Partial<MarkdownComponents> = {
     image: ({ alt }) => <Text>{alt || "图片"}</Text>,
 };
 
-function Reasoning({
-    block,
-    toolName,
-}: {
-    block: ReasoningBlock;
-    toolName?: string;
-}) {
+function Reasoning({ block }: { block: ReasoningBlock }) {
     const [open, setOpen] = useState<boolean>();
     const streaming = block.status === "streaming";
     const label =
@@ -60,7 +54,6 @@ function Reasoning({
             failed: "思考中断",
         }[block.status] ?? "思考记录";
     if (!block.text) return null;
-    const triggerText = toolName ? `${toolName} · ${label}` : label;
     return (
         <Collapsible
             isOpen={open ?? streaming}
@@ -70,7 +63,7 @@ function Reasoning({
                 <HStack gap={1.5} vAlign="center">
                     {streaming && <Spinner size="sm" />}
                     <Text type="supporting" weight="medium">
-                        {triggerText}
+                        {label}
                     </Text>
                 </HStack>
             }
@@ -101,6 +94,11 @@ function ToolDetails({
                 <MetadataListItem label="执行状态">
                     {presentation.statusLabel}
                 </MetadataListItem>
+                {presentation.failureReason && (
+                    <MetadataListItem label="失败原因">
+                        {presentation.failureReason}
+                    </MetadataListItem>
+                )}
                 {tool.working_directory && (
                     <MetadataListItem label="工作目录">
                         {tool.working_directory}
@@ -116,9 +114,9 @@ function ToolDetails({
                         {presentation.justification}
                     </MetadataListItem>
                 )}
-                {tool.permission_reason && (
+                {presentation.permissionReason && (
                     <MetadataListItem label="权限判定">
-                        {tool.permission_reason}
+                        {presentation.permissionReason}
                     </MetadataListItem>
                 )}
                 {tool.exit_code !== undefined && (
@@ -167,13 +165,6 @@ function ToolDetails({
                 />
             )}
             {tool.truncated && <Banner status="warning" title="输出已截断" />}
-            {tool.error && (
-                <Banner
-                    title="执行失败"
-                    status="error"
-                    description={tool.error}
-                />
-            )}
         </VStack>
     );
 }
@@ -273,10 +264,20 @@ export function MessageRow({
                 <ChatToolCalls
                     calls={message.tool_calls.map((tool) => {
                         const presentation = presentToolCall(tool);
+                        const target =
+                            tool.status === "judging" ||
+                            tool.status === "running"
+                                ? [
+                                      presentation.statusLabel,
+                                      presentation.target,
+                                  ]
+                                      .filter(Boolean)
+                                      .join(" · ")
+                                : presentation.target;
                         return {
                             key: tool.id,
                             name: tool.name,
-                            target: presentation.target,
+                            target,
                             node: presentation.node,
                             additions: presentation.additions,
                             deletions: presentation.deletions,
@@ -291,15 +292,6 @@ export function MessageRow({
                         };
                     })}
                 />
-            )}
-            {message.tool_calls.flatMap((tool) =>
-                tool.reasoning.map((block) => (
-                    <Reasoning
-                        key={`${tool.id}/${block.id}`}
-                        block={block}
-                        toolName={tool.name}
-                    />
-                )),
             )}
             {message.content && (
                 <ChatMessageBubble

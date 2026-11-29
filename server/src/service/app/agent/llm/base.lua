@@ -212,7 +212,7 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         end
     end
     local function reasoning_text(text, key, complete)
-        if finished[key] or type(text) ~= "string" or text == "" then return end
+        if not on_reasoning or finished[key] or type(text) ~= "string" or text == "" then return end
         local previous = reasoning[key] or ""
         local delta = text
         if complete then
@@ -221,7 +221,7 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         end
         reasoning[key] = previous .. delta
         if complete then finished[key] = true end
-        if on_reasoning and (delta ~= "" or complete) then on_reasoning(delta, key, complete) end
+        if delta ~= "" or complete then on_reasoning(delta, key, complete) end
     end
 
     ---@param event agent.llm.openai.sse.Event
@@ -333,9 +333,8 @@ end
 ---@param on_text llm.OnTextDelta
 ---@param run agent.Run
 ---@param options table?
----@param tool agent.ToolCall?
 ---@return string|nil, string|nil, llm.Response|nil
-function Base:stream(input, on_text, run, options, tool)
+function Base:stream(input, on_text, run, options)
     if run.cancelled then return nil, "用户已取消生成" end
     local config = self.config
     local client = self.client
@@ -348,13 +347,15 @@ function Base:stream(input, on_text, run, options, tool)
     self.sequence = self.sequence + 1
     local trace = (run.id or "standalone") .. ":" .. self.purpose .. ":" .. self.sequence
     local request = self.Request:new()
-    local field = self.purpose == "permission" and "permission_request" or "llm_request"
+    local permission = self.purpose == "permission"
+    local field = permission and "permission_request" or "llm_request"
     run[field] = request
-    local target = tool or run.assistant
-    target.reasoning = target.reasoning or {}
     local blocks = {}
-    local ok, text, err, response = pcall(stream_responses, client, input, on_text, request, options,
-        function(delta, key, complete)
+    local on_reasoning, on_block
+    if not permission then
+        local assistant = run.assistant
+        assistant.reasoning = assistant.reasoning or {}
+        on_reasoning = function(delta, key, complete)
             local block = blocks[key]
             if not block then
                 block = {
@@ -365,7 +366,7 @@ function Base:stream(input, on_text, run, options, tool)
                     status = "streaming"
                 }
                 blocks[key] = block
-                target.reasoning[#target.reasoning + 1] = block
+                assistant.reasoning[#assistant.reasoning + 1] = block
             end
             block.text = block.text .. delta
             if complete and run.owner then
@@ -375,16 +376,19 @@ function Base:stream(input, on_text, run, options, tool)
                     id = block.id,
                     model_id = block.model_id,
                     reasoning = true,
-                    text = block.text,
-                    tool = tool and tool.id
+                    text = block.text
                 })
             end
-            run:on_reasoning(block, delta, tool and tool.id)
-        end, function(value, key)
-            if run.owner and not tool then
+            run:on_reasoning(block, delta)
+        end
+        on_block = function(value, key)
+            if run.owner then
                 run.owner:record("block", { run = run.id, id = trace .. ":" .. key, text = value })
             end
-        end)
+        end
+    end
+    local ok, text, err, response = pcall(stream_responses, client, input, on_text, request, options,
+        on_reasoning, on_block)
     if run[field] == request then run[field] = nil end
     for _, block in pairs(blocks) do
         if block.status ~= "completed" then
@@ -395,12 +399,11 @@ function Base:stream(input, on_text, run, options, tool)
                     id = block.id,
                     model_id = block.model_id,
                     reasoning = true,
-                    text = block.text,
-                    tool = tool and tool.id
+                    text = block.text
                 })
             end
         end
-        run:on_reasoning(block, "", tool and tool.id)
+        run:on_reasoning(block, "")
     end
     if response and response.usage then
         local usage = response.usage

@@ -29,8 +29,8 @@ function Run:ctor()
     self.source_device = nil
 end
 
-function Run:on_reasoning(block, delta, tool_id)
-    if self.owner then self.owner:_on_reasoning(self, block, delta, tool_id) end
+function Run:on_reasoning(block, delta)
+    if self.owner then self.owner:_on_reasoning(self, block, delta) end
 end
 
 function Run:cancel()

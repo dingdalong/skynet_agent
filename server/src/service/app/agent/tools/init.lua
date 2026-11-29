@@ -37,7 +37,6 @@ local log = require("log")
 ---@field truncated boolean?
 ---@field changed_files string[]?
 ---@field error string?
----@field reasoning llm.ReasoningBlock[]?
 
 ---@class agent.ToolRegistry
 ---@field specs table[] 按模块文件名排序的模型描述
@@ -118,7 +117,7 @@ function Tools:execute(call, context, run, record)
         record.status = "judging"
         self:publish(run, record)
         local allowed, reason = rules.check(action, self.permission)
-        if allowed then allowed, reason = self.judge:decide(action, context, run, record) end
+        if allowed then allowed, reason = self.judge:decide(action, context, run) end
         record.permission_reason = reason
         if not allowed or run.cancelled then
             record.status = run.cancelled and "cancelled" or "denied"
@@ -127,6 +126,8 @@ function Tools:execute(call, context, run, record)
             return { ok = false, error = reason }
         end
         record.permission_mode = action.mode
+        record.status = "running"
+        self:publish(run, record)
         return self.runtime:execute(tool, action, run, record)
     end, debug.traceback)
     if not ok then

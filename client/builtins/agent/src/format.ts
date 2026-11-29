@@ -536,6 +536,8 @@ export interface ToolCallPresentation {
     additions?: number;
     deletions?: number;
     errorMessage?: string;
+    failureReason?: string;
+    permissionReason?: string;
     detailCode?: {
         title: string;
         language: string;
@@ -604,7 +606,6 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
     running: "执行中",
     completed: "已完成",
     failed: "执行失败",
-    denied: "权限拒绝",
     cancelled: "已取消",
 };
 
@@ -631,16 +632,17 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                 ? "running"
                 : "complete";
 
-    const statusLabel = TOOL_STATUS_LABELS[tool.status] ?? tool.status;
-    const errorMessage =
-        tool.error ||
-        (tool.status === "cancelled"
-            ? "已取消"
-            : tool.status === "denied"
-              ? "权限拒绝"
-              : tool.status === "interrupted"
-                ? "执行中断"
-                : undefined);
+    const denied = tool.status === "denied";
+    const cancelled = tool.status === "cancelled";
+    const displayedStatus = denied ? "failed" : tool.status;
+    const statusLabel = TOOL_STATUS_LABELS[displayedStatus] ?? displayedStatus;
+    const failureReason = denied
+        ? ["权限拒绝", tool.permission_reason?.trim() || tool.error?.trim()]
+              .filter(Boolean)
+              .join(" · ")
+        : cancelled
+          ? undefined
+          : tool.error || undefined;
 
     const justification =
         typeof parsed?.justification === "string" && parsed.justification.trim()
@@ -656,15 +658,24 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             : directoryLabel && directoryLabel !== "/"
               ? directoryLabel
               : undefined;
+    const presentation: ToolCallPresentation = {
+        status,
+        statusLabel,
+        node,
+        errorMessage:
+            failureReason ||
+            (cancelled || tool.status === "interrupted"
+                ? tool.error || statusLabel
+                : undefined),
+        failureReason,
+        permissionReason: denied ? undefined : tool.permission_reason,
+    };
 
     if (tool.name === "exec_command" && typeof parsed?.cmd === "string") {
         return {
-            status,
-            statusLabel,
+            ...presentation,
             target:
                 truncateLine(parsed.cmd) || tool.working_directory || undefined,
-            node,
-            errorMessage,
             justification,
             detailCode: {
                 title: "执行命令",
@@ -685,13 +696,10 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                   ? `${directoryBasename(files[0])} 等 ${files.length} 个文件`
                   : tool.working_directory || undefined;
         return {
-            status,
-            statusLabel,
+            ...presentation,
             target,
-            node,
             additions: summary.additions > 0 ? summary.additions : undefined,
             deletions: summary.deletions > 0 ? summary.deletions : undefined,
-            errorMessage,
             justification,
             detailCode: {
                 title: "补丁内容",
@@ -711,13 +719,10 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         const chars = typeof parsed.chars === "string" ? parsed.chars : "";
         const preview = chars ? truncateLine(chars, 48) : "";
         return {
-            status,
-            statusLabel,
+            ...presentation,
             target: preview
                 ? `输入 → 会话 ${sessionId} · ${preview}`
                 : `读取输出 · 会话 ${sessionId}`,
-            node,
-            errorMessage,
             terminalSessionId: sessionId,
             detailCode: chars
                 ? {
@@ -741,11 +746,8 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         : tool.arguments;
 
     return {
-        status,
-        statusLabel,
+        ...presentation,
         target: fallbackTarget,
-        node,
-        errorMessage,
         justification,
         detailCode: prettyArguments
             ? {

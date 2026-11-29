@@ -507,10 +507,9 @@ final class WebViewTests: XCTestCase {
             "(\(thoughtButton))('正在思考')?.getAttribute('aria-expanded') === 'true' && document.body.innerText.includes('先检查会话目录。')"
         )
         try await harness.until(
-            "(\(thoughtButton))('exec_command · 正在思考')?.getAttribute('aria-expanded') === 'true' && document.body.innerText.includes('确认当前工作目录。')"
+            "document.body.innerText.includes('检查权限 · pwd')"
         )
-        try await harness.click("exec_command · 正在思考")
-        try await harness.click("exec_command · 正在思考")
+        try await harness.until("document.body.innerText.includes('执行中 · pwd')")
         try await harness.until("document.body.textContent.includes('binary✓')")
         try await harness.until("!document.body.textContent.includes('正在生成')")
         try await harness.until("(\(thoughtButton))('思考记录')?.getAttribute('aria-expanded') === 'false'")
@@ -519,17 +518,41 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('nav[aria-label=\"会话列表\"]')?.textContent?.includes('Native Agent') === true"
         )
+        let toolGroup =
+            "document.querySelector('[data-history-message=\"assistant\"] [role=button][aria-controls]')"
+        try await harness.until("\(toolGroup)?.getAttribute('aria-expanded') === 'false'")
+        _ = try await harness.web.evaluateJavaScript("\(toolGroup).click()")
+        let toolRows = "document.getElementById(\(toolGroup).getAttribute('aria-controls'))"
+        try await harness.until(
+            "\(toolGroup)?.getAttribute('aria-expanded') === 'true' && !\(toolRows).inert"
+        )
+        let deniedRow =
+            "Array.from(\(toolRows).querySelectorAll('[role=button]')).find(row=>row.textContent.includes('printf denied'))"
+        _ = try await harness.web.evaluateJavaScript("\(deniedRow).click()")
+        let deniedDetails = "document.getElementById(\(deniedRow).getAttribute('aria-controls'))"
+        try await harness.until(
+            """
+            (() => {
+                const details = \(deniedDetails);
+                if (!details) return false;
+                const metadata = new Map(Array.from(details.querySelectorAll('dt'), label => [
+                    label.textContent, label.nextElementSibling?.textContent
+                ]));
+                return metadata.get('执行状态') === '执行失败' &&
+                    metadata.get('失败原因') === '权限拒绝 · 没有本次操作的授权';
+            })()
+            """
+        )
+        _ = try await harness.web.evaluateJavaScript("\(deniedRow).click()")
         let callRow =
-            "Array.from(document.querySelectorAll('[role=button]')).find(row=>row.textContent.includes('exec_command') && row.textContent.includes('pwd'))"
-        try await harness.until("\(callRow)?.getAttribute('aria-expanded') === 'false'")
-        try await harness.until(
-            "(\(thoughtButton))('exec_command · 思考记录')?.getAttribute('aria-expanded') === 'true'")
-        try await harness.until("document.body.innerText.includes('确认当前工作目录。')")
+            "Array.from(\(toolRows).querySelectorAll('[role=button]')).find(row=>row.textContent.includes('exec_command') && row.textContent.includes('pwd'))"
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
+        let callDetails = "document.getElementById(\(callRow).getAttribute('aria-controls'))"
         try await harness.until(
-            "document.body.innerText.includes('background✓') && document.body.innerText.includes('/workspace')"
+            "\(callDetails)?.textContent.includes('background✓') && \(callDetails)?.textContent.includes('/workspace') && \(callDetails)?.textContent.includes('符合当前工作目录的操作范围')"
         )
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
+        _ = try await harness.web.evaluateJavaScript("\(toolGroup).click()")
         try await harness.until("document.querySelector('button[aria-label=\"复制消息\"]') !== null")
         try await harness.activateToolbar("sidebar")
         try await harness.until(

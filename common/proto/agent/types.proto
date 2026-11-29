@@ -46,6 +46,8 @@ message ModelOption {
 }
 
 message ToolCall {
+  reserved 15;
+  reserved "reasoning";
   string id = 1;
   string name = 2;
   string arguments = 3;
@@ -60,7 +62,6 @@ message ToolCall {
   string process_id = 12;
   string run_id = 13;
   string working_directory = 14;
-  repeated ReasoningBlock reasoning = 15;
 }
 
 message SessionState {

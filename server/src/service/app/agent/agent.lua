@@ -162,7 +162,7 @@ function Agent:_chat(user_input, on_text_delta, run)
                     id = call.call_id,
                     name = call.name,
                     arguments = call.arguments,
-                    status = "judging",
+                    status = "pending",
                     output = "",
                     run_id = run.id,
                     changed_files = {}
