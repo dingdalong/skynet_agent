@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import {
     Avatar,
     Banner,
@@ -48,20 +48,18 @@ const safeContent: Partial<MarkdownComponents> = {
 };
 
 function Reasoning({ block }: { block: ReasoningBlock }) {
-    const [open, setOpen] = useState<boolean>();
     const streaming = block.status === "streaming";
     const label =
         {
             streaming: "正在思考",
-            completed: "思考记录",
+            completed: "思考",
             cancelled: "思考已取消",
             failed: "思考中断",
-        }[block.status] ?? "思考记录";
+        }[block.status] ?? "思考";
     if (!block.text) return null;
     return (
         <Collapsible
-            isOpen={open ?? streaming}
-            onOpenChange={setOpen}
+            defaultIsOpen={false}
             chevronPosition="start"
             trigger={
                 <HStack gap={1.5} vAlign="center">

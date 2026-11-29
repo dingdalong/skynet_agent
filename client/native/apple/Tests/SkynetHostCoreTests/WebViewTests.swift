@@ -504,7 +504,7 @@ final class WebViewTests: XCTestCase {
         let thoughtButton =
             "label => Array.from(document.querySelectorAll('button[aria-expanded]')).find(button => button.textContent.trim() === label)"
         try await harness.until(
-            "(\(thoughtButton))('正在思考')?.getAttribute('aria-expanded') === 'true' && document.body.innerText.includes('先检查会话目录。')"
+            "(\(thoughtButton))('正在思考')?.getAttribute('aria-expanded') === 'false'"
         )
         try await harness.until(
             "document.body.innerText.includes('检查权限 · pwd')"
@@ -518,17 +518,19 @@ final class WebViewTests: XCTestCase {
                 const message = document.querySelector('[data-history-message="assistant"]');
                 const selector = '.astryx-chat-tool-calls, .astryx-chat-message-bubble';
                 const parts = [...message.querySelectorAll(selector + ', button[aria-expanded]')]
-                    .filter(part => part.matches(selector) || part.textContent.trim() === '思考记录');
-                return parts.length === 5 && parts[0].textContent.trim() === '思考记录' &&
+                    .filter(part => part.matches(selector) || part.textContent.trim() === '思考');
+                return parts.length === 5 && parts[0].textContent.trim() === '思考' &&
                     parts[1].textContent.includes('printf denied') &&
-                    parts[1].textContent.includes('pwd') && parts[2].textContent.trim() === '思考记录' &&
+                    parts[1].textContent.includes('pwd') && parts[2].textContent.trim() === '思考' &&
                     parts[3].textContent.includes('printf verify') && parts[4].textContent.includes('binary✓');
             })()
             """
         )
-        try await harness.until("(\(thoughtButton))('思考记录')?.getAttribute('aria-expanded') === 'false'")
-        try await harness.click("思考记录")
-        try await harness.until("document.body.innerText.includes('先检查会话目录。')")
+        try await harness.until("(\(thoughtButton))('思考')?.getAttribute('aria-expanded') === 'false'")
+        try await harness.click("思考")
+        try await harness.until(
+            "(\(thoughtButton))('思考')?.getAttribute('aria-expanded') === 'true' && document.body.innerText.includes('先检查会话目录。')"
+        )
         try await harness.until(
             "document.querySelector('nav[aria-label=\"会话列表\"]')?.textContent?.includes('Native Agent') === true"
         )
