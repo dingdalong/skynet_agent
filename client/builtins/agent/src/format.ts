@@ -528,7 +528,7 @@ export function parsePatchSummary(patchText: string): PatchSummary {
     return { files, additions, deletions };
 }
 
-type AssistantPart =
+export type AssistantPart =
     | {
           kind: "reasoning";
           position: number;
@@ -569,6 +569,32 @@ export function assistantParts(message: ChatMessage): AssistantPart[] {
         });
     }
     return parts.sort((left, right) => left.position - right.position);
+}
+
+const STEP_PART_ORDER: Record<AssistantPart["kind"], number> = {
+    reasoning: 0,
+    reply: 1,
+    tools: 2,
+};
+
+// 模型每一步按「思考 → 说明 → 调用工具」推进；某部分不晚于上一部分时，说明已开始下一步。
+// 同一步的内容排得紧凑、步与步之间留白，读者才能看出哪段说明对应哪次工具调用。
+export function assistantSteps(parts: AssistantPart[]): AssistantPart[][] {
+    const steps: AssistantPart[][] = [];
+    for (const part of parts) {
+        const step = steps.at(-1);
+        const previous = step?.at(-1);
+        if (
+            step &&
+            previous &&
+            STEP_PART_ORDER[part.kind] > STEP_PART_ORDER[previous.kind]
+        ) {
+            step.push(part);
+        } else {
+            steps.push([part]);
+        }
+    }
+    return steps;
 }
 
 export interface ToolCallPresentation {

@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import {
     Avatar,
     Banner,
@@ -34,7 +33,9 @@ import type {
 } from "@skynet/agent-client/types";
 import {
     assistantParts,
+    assistantSteps,
     presentToolCall,
+    type AssistantPart,
     type ToolCallPresentation,
 } from "./format";
 
@@ -204,27 +205,29 @@ function AssistantReply({
     text,
     isStreaming,
     reduceMotion,
-    metadata,
 }: {
     text: string;
     isStreaming: boolean;
     reduceMotion: boolean;
-    metadata?: ReactNode;
 }) {
     const displayedText = useStreamingText(text, isStreaming, {
         speed: reduceMotion ? "instant" : "fast",
     });
     return (
-        <ChatMessageBubble variant="ghost" metadata={metadata}>
-            <Markdown
-                headingLevelStart={3}
-                components={safeContent}
-                isStreaming={isStreaming}
-            >
-                {displayedText}
-            </Markdown>
-        </ChatMessageBubble>
+        <Markdown
+            headingLevelStart={3}
+            components={safeContent}
+            isStreaming={isStreaming}
+        >
+            {displayedText}
+        </Markdown>
     );
+}
+
+function partKey(part: AssistantPart): string {
+    return part.kind === "reasoning"
+        ? part.block.id
+        : `${part.kind}-${part.position}`;
 }
 
 export function MessageRow({
@@ -305,13 +308,15 @@ export function MessageRow({
             footer={footer}
         />
     );
+    const failed = message.status === 4;
+    const hasAssistantBody = !user && (parts.length > 0 || failed);
     return (
         <ChatMessage
             data-history-message={message.id}
             sender={user ? "user" : "assistant"}
             avatar={user ? undefined : <Avatar name="Agent" size="md" />}
             metadata={
-                lastPart?.kind !== "reply" && (!user || !message.content)
+                (user ? !message.content : !hasAssistantBody)
                     ? metadata
                     : undefined
             }
@@ -323,50 +328,76 @@ export function MessageRow({
                     </ChatTokenizedText>
                 </ChatMessageBubble>
             )}
-            {parts.map((part) => {
-                switch (part.kind) {
-                    case "reasoning":
-                        return (
-                            <Reasoning key={part.block.id} block={part.block} />
-                        );
-                    case "tools":
-                        return (
-                            <ToolCalls
-                                key={`tools-${part.position}`}
-                                tools={part.tools}
-                            />
-                        );
-                    case "reply":
-                        return (
-                            <AssistantReply
-                                key={`reply-${part.position}`}
-                                text={part.text}
-                                isStreaming={streaming && part === lastPart}
-                                reduceMotion={reduceMotion}
-                                metadata={
-                                    part === lastPart ? metadata : undefined
+            {/* 回复放进整列宽的 ghost 气泡，思考、说明和工具共用同一条文字左边线和右边界。 */}
+            {hasAssistantBody && (
+                <ChatMessageBubble
+                    variant="ghost"
+                    width="100%"
+                    metadata={metadata}
+                >
+                    <VStack gap={5}>
+                        {assistantSteps(parts).map((step) => (
+                            <VStack key={partKey(step[0])} gap={1}>
+                                {step.map((part) => {
+                                    switch (part.kind) {
+                                        case "reasoning":
+                                            return (
+                                                <Reasoning
+                                                    key={partKey(part)}
+                                                    block={part.block}
+                                                />
+                                            );
+                                        case "tools":
+                                            return (
+                                                <ToolCalls
+                                                    key={partKey(part)}
+                                                    tools={part.tools}
+                                                />
+                                            );
+                                        case "reply":
+                                            return (
+                                                <AssistantReply
+                                                    key={partKey(part)}
+                                                    text={part.text}
+                                                    isStreaming={
+                                                        streaming &&
+                                                        part === lastPart
+                                                    }
+                                                    reduceMotion={reduceMotion}
+                                                />
+                                            );
+                                    }
+                                })}
+                            </VStack>
+                        ))}
+                        {failed && (
+                            <Banner
+                                status="error"
+                                title="任务失败"
+                                description={
+                                    message.error?.message ||
+                                    "服务器任务执行失败"
+                                }
+                                endContent={
+                                    canRetry && onRetry ? (
+                                        <Button
+                                            label="重试本轮任务"
+                                            variant="secondary"
+                                            size="sm"
+                                            icon={
+                                                <Icon
+                                                    icon={ArrowPathIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={onRetry}
+                                        />
+                                    ) : undefined
                                 }
                             />
-                        );
-                }
-            })}
-            {message.status === 4 && (
-                <Banner
-                    status="error"
-                    title="任务失败"
-                    description={message.error?.message || "服务器任务执行失败"}
-                    endContent={
-                        canRetry && onRetry ? (
-                            <Button
-                                label="重试本轮任务"
-                                variant="secondary"
-                                size="sm"
-                                icon={<Icon icon={ArrowPathIcon} size="sm" />}
-                                onClick={onRetry}
-                            />
-                        ) : undefined
-                    }
-                />
+                        )}
+                    </VStack>
+                </ChatMessageBubble>
             )}
         </ChatMessage>
     );

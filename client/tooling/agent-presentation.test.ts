@@ -7,6 +7,7 @@ import type {
 } from "@skynet/agent-client/types";
 import {
     assistantParts,
+    assistantSteps,
     connectionStatusMeta,
     directoryBasename,
     formatWorkspaceLabel,
@@ -134,6 +135,53 @@ describe("agent UI presentation helpers", () => {
             [6, "tools", ["finish"]],
             [7, "reply", undefined],
         ]);
+    });
+
+    it("splits assistant parts into model steps", () => {
+        const reasoning = (id: string, position: number) => ({
+            id,
+            text: "思考",
+            position,
+            status: "completed",
+            run_id: "run-1",
+            model_id: "default",
+        });
+        const message = makeMessage({
+            reasoning: [
+                reasoning("r1", 1),
+                reasoning("r2", 4),
+                reasoning("r3", 6),
+                reasoning("r4", 7),
+            ],
+            tool_calls: [
+                makeToolCall({ id: "t1", position: 3 }),
+                makeToolCall({ id: "t2", position: 5 }),
+                makeToolCall({ id: "t3", position: 8 }),
+                makeToolCall({ id: "t4", position: 9 }),
+            ],
+            replies: [
+                { position: 2, text: "开始检查" },
+                { position: 10, text: "完成" },
+                { position: 11, text: "补充说明" },
+            ],
+        });
+        expect(
+            assistantSteps(assistantParts(message)).map((step) =>
+                step.map((part) => `${part.kind}@${part.position}`),
+            ),
+        ).toEqual([
+            ["reasoning@1", "reply@2", "tools@3"],
+            ["reasoning@4", "tools@5"],
+            ["reasoning@6"],
+            ["reasoning@7", "tools@8"],
+            ["tools@9"],
+            ["reply@10"],
+            ["reply@11"],
+        ]);
+    });
+
+    it("returns no steps for an empty assistant message", () => {
+        expect(assistantSteps([])).toEqual([]);
     });
 
     it.each([

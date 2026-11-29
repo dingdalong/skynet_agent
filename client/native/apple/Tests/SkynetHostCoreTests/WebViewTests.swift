@@ -516,8 +516,9 @@ final class WebViewTests: XCTestCase {
             """
             (() => {
                 const message = document.querySelector('[data-history-message="assistant"]');
-                const selector = '.astryx-chat-tool-calls, .astryx-chat-message-bubble';
+                const selector = '.astryx-chat-tool-calls, .astryx-markdown';
                 const parts = [...message.querySelectorAll(selector + ', button[aria-expanded]')]
+                    .filter(part => !part.closest('.astryx-collapsible-content'))
                     .filter(part => part.matches(selector) || part.textContent.trim() === '思考');
                 return parts.length === 5 && parts[0].textContent.trim() === '思考' &&
                     parts[1].textContent.includes('printf denied') &&
