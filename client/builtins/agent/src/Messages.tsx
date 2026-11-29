@@ -52,8 +52,6 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
     const streaming = block.status === "streaming";
     const label =
         {
-            streaming: "正在思考",
-            completed: "思考",
             cancelled: "思考已取消",
             failed: "思考中断",
         }[block.status] ?? "思考";
@@ -64,7 +62,7 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
             chevronPosition="start"
             trigger={
                 <HStack gap={1.5} vAlign="center">
-                    {streaming && <Spinner size="sm" />}
+                    {streaming && <Spinner size="sm" aria-label="思考进行中" />}
                     <Text type="supporting" weight="medium">
                         {label}
                     </Text>

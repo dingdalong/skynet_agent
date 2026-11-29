@@ -504,7 +504,13 @@ final class WebViewTests: XCTestCase {
         let thoughtButton =
             "label => Array.from(document.querySelectorAll('button[aria-expanded]')).find(button => button.textContent.trim() === label)"
         try await harness.until(
-            "(\(thoughtButton))('正在思考')?.getAttribute('aria-expanded') === 'false'"
+            """
+            (() => {
+                const thought = (\(thoughtButton))('思考');
+                return thought?.getAttribute('aria-expanded') === 'false' &&
+                    thought.querySelector('[role="progressbar"][aria-label="思考进行中"]') !== null;
+            })()
+            """
         )
         try await harness.until(
             "document.body.innerText.includes('检查权限 · pwd')"
@@ -527,7 +533,15 @@ final class WebViewTests: XCTestCase {
             })()
             """
         )
-        try await harness.until("(\(thoughtButton))('思考')?.getAttribute('aria-expanded') === 'false'")
+        try await harness.until(
+            """
+            (() => {
+                const thought = (\(thoughtButton))('思考');
+                return thought?.getAttribute('aria-expanded') === 'false' &&
+                    thought.querySelector('[role="progressbar"]') === null;
+            })()
+            """
+        )
         try await harness.click("思考")
         try await harness.until(
             "(\(thoughtButton))('思考')?.getAttribute('aria-expanded') === 'true' && document.body.innerText.includes('先检查会话目录。')"
