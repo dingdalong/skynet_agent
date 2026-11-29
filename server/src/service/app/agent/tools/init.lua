@@ -32,6 +32,7 @@ local log = require("log")
 ---@field position integer?
 ---@field permission_reason string?
 ---@field permission_mode string?
+---@field permission_allowed boolean? 权限最终判定是否允许；未判定时为 nil
 ---@field working_directory string?
 ---@field process_id string?
 ---@field exit_code integer?
@@ -119,9 +120,15 @@ function Tools:execute(call, context, run, record)
         self:publish(run, record)
         local allowed, reason = rules.check(action, self.permission)
         if allowed then allowed, reason = self.judge:decide(action, context, run) end
-        record.permission_reason = reason
-        if not allowed or run.cancelled then
-            record.status = run.cancelled and "cancelled" or "denied"
+        -- 判定期间任务已停止：工具不会执行，不记录判定结果
+        if run.cancelled then
+            record.status = "cancelled"
+            return { ok = false, error = "任务已停止" }
+        end
+        -- 记录权限最终判定结果与理由，供客户端展示
+        record.permission_allowed, record.permission_reason = allowed, reason
+        if not allowed then
+            record.status = "denied"
             log.info("agent.permission", "denied", "session=%s tool=%s reason=%s",
                 self.session_id or "", call.name, reason)
             return { ok = false, error = reason }

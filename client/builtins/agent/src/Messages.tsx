@@ -25,7 +25,11 @@ import {
     type MarkdownComponents,
 } from "@astryxdesign/core";
 import { useStreamingText } from "@astryxdesign/core/hooks";
-import { ArrowPathIcon } from "@heroicons/react/24/outline";
+import {
+    ArrowPathIcon,
+    CheckCircleIcon,
+    XCircleIcon,
+} from "@heroicons/react/24/outline";
 import type {
     ChatMessage as Message,
     ReasoningBlock,
@@ -123,11 +127,39 @@ function ToolDetails({
                         </Text>
                     </MetadataListItem>
                 )}
-                {presentation.permissionReason && (
+                {presentation.permission && (
                     <MetadataListItem label="权限判定">
-                        <Text type="supporting" color="primary">
-                            {presentation.permissionReason}
-                        </Text>
+                        <VStack gap={1}>
+                            <HStack gap={1} vAlign="center">
+                                <Icon
+                                    icon={
+                                        presentation.permission.allowed
+                                            ? CheckCircleIcon
+                                            : XCircleIcon
+                                    }
+                                    color={
+                                        presentation.permission.allowed
+                                            ? "success"
+                                            : "error"
+                                    }
+                                    size="sm"
+                                />
+                                <Text
+                                    type="supporting"
+                                    weight="semibold"
+                                    color="primary"
+                                >
+                                    {presentation.permission.allowed
+                                        ? "已允许"
+                                        : "已拒绝"}
+                                </Text>
+                            </HStack>
+                            {presentation.permission.reason && (
+                                <Text type="supporting" color="primary">
+                                    {presentation.permission.reason}
+                                </Text>
+                            )}
+                        </VStack>
                     </MetadataListItem>
                 )}
                 {tool.exit_code !== undefined && (

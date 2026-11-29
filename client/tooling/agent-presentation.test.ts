@@ -190,7 +190,7 @@ describe("agent UI presentation helpers", () => {
         ["", "历史错误", "权限拒绝 · 历史错误"],
     ])(
         "presents a denial as a tool failure (%s / %s)",
-        (reason, error, failureReason) => {
+        (reason, error, errorMessage) => {
             const denied = presentToolCall(
                 makeToolCall({
                     status: "denied",
@@ -201,11 +201,45 @@ describe("agent UI presentation helpers", () => {
             expect(denied).toMatchObject({
                 status: "error",
                 statusLabel: "执行失败",
-                errorMessage: failureReason,
-                failureReason,
+                errorMessage,
+                failureReason: "权限拒绝",
             });
         },
     );
+
+    it("maps permission decision and reason only when judged", () => {
+        const allowed = presentToolCall(
+            makeToolCall({
+                status: "completed",
+                permission_allowed: true,
+                permission_reason: " 合理 ",
+            }),
+        );
+        expect(allowed.permission).toEqual({
+            allowed: true,
+            reason: "合理",
+        });
+
+        const denied = presentToolCall(
+            makeToolCall({
+                status: "denied",
+                permission_allowed: false,
+                permission_reason: "越权",
+            }),
+        );
+        expect(denied.permission).toEqual({
+            allowed: false,
+            reason: "越权",
+        });
+
+        const unjudged = presentToolCall(
+            makeToolCall({
+                status: "cancelled",
+                permission_reason: "未记录判定",
+            }),
+        );
+        expect(unjudged.permission).toBeUndefined();
+    });
 
     it("maps connection states and gives syncing priority", () => {
         expect(connectionStatusMeta("online", false)).toMatchObject({

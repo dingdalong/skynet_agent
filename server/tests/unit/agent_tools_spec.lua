@@ -205,15 +205,25 @@ describe("Agent 权限判断", function()
             local record = { output = "" }
             local result = tools:execute({ name = "exec_command", arguments = '{"cmd":"printf hello"}' },
                 {}, { cancelled = false }, record)
-            assert.are.equal("本次判定理由", record.permission_reason)
             if decision == "allow" then
+                assert.are.equal("本次判定理由", record.permission_reason)
+                assert.is_true(record.permission_allowed)
                 assert.is_true(result.ok)
                 assert.are.equal(1, executions)
                 assert.are.same({ "judging", "running", "completed" }, updates)
-            else
+            elseif decision == "deny" then
+                assert.are.equal("本次判定理由", record.permission_reason)
+                assert.is_false(record.permission_allowed)
                 assert.is_false(result.ok)
                 assert.are.equal(0, executions)
-                assert.are.same({ "judging", decision == "deny" and "denied" or "cancelled" }, updates)
+                assert.are.same({ "judging", "denied" }, updates)
+            else
+                assert.is_nil(record.permission_reason)
+                assert.is_nil(record.permission_allowed)
+                assert.is_false(result.ok)
+                assert.are.equal("任务已停止", result.error)
+                assert.are.equal(0, executions)
+                assert.are.same({ "judging", "cancelled" }, updates)
             end
         end
         scope:restore()

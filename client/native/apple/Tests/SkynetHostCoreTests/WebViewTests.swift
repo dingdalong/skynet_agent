@@ -570,7 +570,9 @@ final class WebViewTests: XCTestCase {
                     label.textContent, label.nextElementSibling?.textContent
                 ]));
                 return metadata.get('执行状态') === '执行失败' &&
-                    metadata.get('失败原因') === '权限拒绝 · 没有本次操作的授权';
+                    metadata.get('失败原因') === '权限拒绝' &&
+                    metadata.get('权限判定')?.startsWith('已拒绝') &&
+                    metadata.get('权限判定')?.includes('没有本次操作的授权');
             })()
             """
         )
@@ -580,7 +582,7 @@ final class WebViewTests: XCTestCase {
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
         let callDetails = "document.getElementById(\(callRow).getAttribute('aria-controls'))"
         try await harness.until(
-            "\(callDetails)?.textContent.includes('background✓') && \(callDetails)?.textContent.includes('/workspace') && \(callDetails)?.textContent.includes('符合当前工作目录的操作范围')"
+            "\(callDetails)?.textContent.includes('background✓') && \(callDetails)?.textContent.includes('/workspace') && \(callDetails)?.textContent.includes('已允许') && \(callDetails)?.textContent.includes('符合当前工作目录的操作范围')"
         )
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
         _ = try await harness.web.evaluateJavaScript("\(toolGroup).click()")

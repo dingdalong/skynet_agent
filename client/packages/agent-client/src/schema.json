@@ -387,6 +387,11 @@
                     "id": { "id": 1, "type": "string" },
                     "name": { "id": 2, "type": "string" },
                     "output": { "id": 7, "type": "string" },
+                    "permission_allowed": {
+                      "id": 17,
+                      "options": { "proto3_optional": true },
+                      "type": "bool"
+                    },
                     "permission_mode": { "id": 6, "type": "string" },
                     "permission_reason": { "id": 5, "type": "string" },
                     "position": { "id": 16, "type": "uint32" },
@@ -396,7 +401,10 @@
                     "truncated": { "id": 9, "type": "bool" },
                     "working_directory": { "id": 14, "type": "string" }
                   },
-                  "oneofs": { "_exit_code": { "oneof": ["exit_code"] } },
+                  "oneofs": {
+                    "_exit_code": { "oneof": ["exit_code"] },
+                    "_permission_allowed": { "oneof": ["permission_allowed"] }
+                  },
                   "reserved": [[15, 15], "reasoning"]
                 }
               }

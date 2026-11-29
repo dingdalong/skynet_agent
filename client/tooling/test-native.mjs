@@ -376,12 +376,14 @@ server.on("connection", (socket, upgrade) => {
                 id: "denied",
                 arguments: JSON.stringify({ cmd: "printf denied" }),
                 status: "denied",
+                permission_allowed: false,
                 permission_reason: "没有本次操作的授权",
             });
             updateTool();
             setTimeout(() => {
                 if (socket.readyState !== socket.OPEN) return;
                 tool.status = "running";
+                tool.permission_allowed = true;
                 tool.permission_reason = "符合当前工作目录的操作范围";
                 updateTool();
                 const verify = {

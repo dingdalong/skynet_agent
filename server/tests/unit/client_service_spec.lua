@@ -727,6 +727,7 @@ describe("用户与客户端服务", function()
                 status = "denied",
                 run_id = run,
                 permission_reason = "未授权",
+                permission_allowed = false,
                 reasoning = { { id = "permission", text = "权限分析" } }
             }
         })
@@ -756,6 +757,7 @@ describe("用户与客户端服务", function()
         assert.are.equal("主助手分析", answer.reasoning[1].text)
         assert.are.equal("denied", answer.tool_calls[1].status)
         assert.are.equal("未授权", answer.tool_calls[1].permission_reason)
+        assert.is_false(answer.tool_calls[1].permission_allowed)
         assert.are.equal("未授权", answer.tool_calls[1].error)
         assert.are.same({ 1, 3 }, { answer.reasoning[1].position, answer.reasoning[2].position })
         assert.are.same({ 2, 4 }, { answer.tool_calls[1].position, answer.tool_calls[2].position })

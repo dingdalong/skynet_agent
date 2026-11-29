@@ -606,7 +606,7 @@ export interface ToolCallPresentation {
     deletions?: number;
     errorMessage?: string;
     failureReason?: string;
-    permissionReason?: string;
+    permission?: { allowed: boolean; reason: string };
     detailCode?: {
         title: string;
         language: string;
@@ -705,10 +705,14 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
     const cancelled = tool.status === "cancelled";
     const displayedStatus = denied ? "failed" : tool.status;
     const statusLabel = TOOL_STATUS_LABELS[displayedStatus] ?? displayedStatus;
+    const deniedMessage = [
+        "权限拒绝",
+        tool.permission_reason?.trim() || tool.error?.trim(),
+    ]
+        .filter(Boolean)
+        .join(" · ");
     const failureReason = denied
-        ? ["权限拒绝", tool.permission_reason?.trim() || tool.error?.trim()]
-              .filter(Boolean)
-              .join(" · ")
+        ? "权限拒绝"
         : cancelled
           ? undefined
           : tool.error || undefined;
@@ -731,13 +735,20 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         status,
         statusLabel,
         node,
-        errorMessage:
-            failureReason ||
-            (cancelled || tool.status === "interrupted"
-                ? tool.error || statusLabel
-                : undefined),
+        errorMessage: denied
+            ? deniedMessage
+            : failureReason ||
+              (cancelled || tool.status === "interrupted"
+                  ? tool.error || statusLabel
+                  : undefined),
         failureReason,
-        permissionReason: denied ? undefined : tool.permission_reason,
+        permission:
+            tool.permission_allowed === undefined
+                ? undefined
+                : {
+                      allowed: tool.permission_allowed,
+                      reason: (tool.permission_reason ?? "").trim(),
+                  },
     };
 
     if (tool.name === "exec_command" && typeof parsed?.cmd === "string") {

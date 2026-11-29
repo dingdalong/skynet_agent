@@ -70,6 +70,7 @@ message ToolCall {
   string run_id = 13;
   string working_directory = 14;
   uint32 position = 16;
+  optional bool permission_allowed = 17;
 }
 
 message SessionState {

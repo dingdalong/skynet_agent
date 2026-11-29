@@ -18,6 +18,7 @@ export interface ToolCall {
     status: string;
     permission_reason: string;
     permission_mode: string;
+    permission_allowed?: boolean;
     output: string;
     exit_code?: number;
     truncated: boolean;
