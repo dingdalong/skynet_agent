@@ -528,6 +528,49 @@ export function parsePatchSummary(patchText: string): PatchSummary {
     return { files, additions, deletions };
 }
 
+type AssistantPart =
+    | {
+          kind: "reasoning";
+          position: number;
+          block: ChatMessage["reasoning"][number];
+      }
+    | { kind: "tools"; position: number; tools: ToolCall[] }
+    | { kind: "reply"; position: number; text: string };
+
+export function assistantParts(message: ChatMessage): AssistantPart[] {
+    const parts: AssistantPart[] = message.reasoning
+        .filter((block) => block.text)
+        .map((block) => ({
+            kind: "reasoning",
+            position: block.position || 0,
+            block,
+        }));
+    const toolGroups = new Map<number, ToolCall[]>();
+    for (const tool of message.tool_calls) {
+        const position = tool.position || 0;
+        const tools = toolGroups.get(position);
+        if (tools) {
+            tools.push(tool);
+        } else {
+            toolGroups.set(position, [tool]);
+        }
+    }
+    for (const [position, tools] of toolGroups) {
+        parts.push({ kind: "tools", position, tools });
+    }
+    for (const reply of message.replies ?? []) {
+        if (reply.text) parts.push({ kind: "reply", ...reply });
+    }
+    if (!message.replies?.length && message.content) {
+        parts.push({
+            kind: "reply",
+            position: Infinity,
+            text: message.content,
+        });
+    }
+    return parts.sort((left, right) => left.position - right.position);
+}
+
 export interface ToolCallPresentation {
     status: "pending" | "running" | "complete" | "error";
     statusLabel: string;

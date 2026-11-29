@@ -512,6 +512,20 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.body.innerText.includes('执行中 · pwd')")
         try await harness.until("document.body.textContent.includes('binary✓')")
         try await harness.until("!document.body.textContent.includes('正在生成')")
+        try await harness.until(
+            """
+            (() => {
+                const message = document.querySelector('[data-history-message="assistant"]');
+                const selector = '.astryx-chat-tool-calls, .astryx-chat-message-bubble';
+                const parts = [...message.querySelectorAll(selector + ', button[aria-expanded]')]
+                    .filter(part => part.matches(selector) || part.textContent.trim() === '思考记录');
+                return parts.length === 5 && parts[0].textContent.trim() === '思考记录' &&
+                    parts[1].textContent.includes('printf denied') &&
+                    parts[1].textContent.includes('pwd') && parts[2].textContent.trim() === '思考记录' &&
+                    parts[3].textContent.includes('printf verify') && parts[4].textContent.includes('binary✓');
+            })()
+            """
+        )
         try await harness.until("(\(thoughtButton))('思考记录')?.getAttribute('aria-expanded') === 'false'")
         try await harness.click("思考记录")
         try await harness.until("document.body.innerText.includes('先检查会话目录。')")

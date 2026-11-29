@@ -121,6 +121,7 @@ function Agent:_chat(user_input, on_text_delta, run)
             return nil, "用户已取消生成"
         end
         response = response or { output = { { role = "assistant", content = text } }, calls = {} }
+        local tool_position = #response.calls > 0 and run:next_position() or nil
         local start = run.context_count or #self.messages
         turn.text[#turn.text + 1] = text
         for _, item in ipairs(response.output) do
@@ -137,6 +138,7 @@ function Agent:_chat(user_input, on_text_delta, run)
                 items = items,
                 text = text,
                 calls = response.calls,
+                tool_position = tool_position,
                 project = turn.project_instructions
             })
             run.context_count = #turn.messages
@@ -165,6 +167,7 @@ function Agent:_chat(user_input, on_text_delta, run)
                     status = "pending",
                     output = "",
                     run_id = run.id,
+                    position = tool_position,
                     changed_files = {}
                 }
                 run.assistant.tool_calls = run.assistant.tool_calls or {}

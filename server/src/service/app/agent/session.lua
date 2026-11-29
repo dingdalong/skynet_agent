@@ -20,6 +20,7 @@ local config = require("etc.cfg").agent
 ---@field ret integer?
 ---@field tool_calls agent.ToolCall[]?
 ---@field reasoning llm.ReasoningBlock[]?
+---@field replies table[]?
 
 ---@class agent.session.AgentSession
 ---@field new fun(self: agent.session.AgentSession, owner: agent.Chat, model_id: string): agent.session.AgentSession
@@ -267,13 +268,20 @@ function AgentSession:send_message(args, connection)
             status = enum.message_status
                 .completed,
         }
-        run.assistant = { id = make_id("message"), role = 2, created_at = now_ms(), reasoning = {} }
+        run.assistant = {
+            id = make_id("message"), role = 2, created_at = now_ms(), reasoning = {}, tool_calls = {}, replies = {}
+        }
         self.messages[#self.messages + 1] = run.assistant
     else
         run.assistant = previous
+        for _, blocks in ipairs({ previous.reasoning or {}, previous.tool_calls or {}, previous.replies or {} }) do
+            for _, block in ipairs(blocks) do
+                run.message_position = math.max(run.message_position, block.position or 0)
+            end
+        end
     end
     run.message_id = run.assistant.id
-    run.assistant.content = ""
+    run.assistant.content = run.retry and run.assistant.content or ""
     run.assistant.status = enum.message_status.streaming
     run.assistant.run_id = run.id
     run.assistant.error = nil
@@ -308,7 +316,8 @@ end
 
 ---@param run agent.Run
 ---@param delta string
-function AgentSession:_on_delta(run, delta)
+---@param position integer?
+function AgentSession:_on_delta(run, delta, position)
     if run.cancelled then error("用户已取消生成", 0) end
     run.assistant.content = run.assistant.content .. delta
     self.revision = self.revision + 1
@@ -317,6 +326,7 @@ function AgentSession:_on_delta(run, delta)
         run_id = run.id,
         message_id = run.assistant.id,
         delta = delta,
+        position = position,
         revision = self.revision,
     })
 end
@@ -341,10 +351,15 @@ end
 ---@param text string
 function AgentSession:_run_request(run, text)
     local ok, result = xpcall(function()
-        return self.agent:chat(text, function(delta) self:_on_delta(run, delta) end, run)
+        return self.agent:chat(text, function(delta, position) self:_on_delta(run, delta, position) end, run)
     end, debug.traceback)
     -- 终态先释放占用，广播后到达的新请求才能立即开始下一轮。
     local assistant = run.assistant
+    if assistant.replies and #assistant.replies > 0 then
+        local chunks = {}
+        for _, reply in ipairs(assistant.replies) do chunks[#chunks + 1] = reply.text end
+        assistant.content = table.concat(chunks)
+    end
     if run.cancelled then
         assistant.status = enum.message_status.cancelled
     elseif not ok or not result then
@@ -354,14 +369,14 @@ function AgentSession:_run_request(run, text)
         assistant.error = { message = "对话请求失败，请稍后重试", retryable = true }
     else
         assistant.status = enum.message_status.completed
-        assistant.content = result
+        if not assistant.replies or #assistant.replies == 0 then assistant.content = result end
     end
     self.updated_at = now_ms()
     local saved = pcall(self.record, self, "finish", {
         status = assistant.status,
         run = run.id,
         time = self.updated_at,
-        content = assistant.status == enum.message_status.completed and assistant.content or nil,
+        content = assistant.content,
         error = assistant.error
     })
     self.run = nil

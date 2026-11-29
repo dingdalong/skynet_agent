@@ -3,6 +3,7 @@ export interface ErrorInfo {
     retryable: boolean;
 }
 export interface ReasoningBlock {
+    position: number;
     id: string;
     run_id: string;
     model_id: string;
@@ -10,6 +11,7 @@ export interface ReasoningBlock {
     status: string;
 }
 export interface ToolCall {
+    position: number;
     id: string;
     name: string;
     arguments: string;
@@ -25,6 +27,10 @@ export interface ToolCall {
     run_id: string;
     working_directory: string;
 }
+export interface ReplyBlock {
+    position: number;
+    text: string;
+}
 export interface ChatMessage {
     id: string;
     role: number;
@@ -36,6 +42,7 @@ export interface ChatMessage {
     ret: number;
     tool_calls: ToolCall[];
     reasoning: ReasoningBlock[];
+    replies: ReplyBlock[];
 }
 export interface ChatSession {
     cloud_project?: string;

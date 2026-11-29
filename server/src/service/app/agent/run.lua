@@ -13,6 +13,7 @@ local class = require("class")
 ---@field retry boolean?
 ---@field close_error string?
 ---@field source_device string?
+---@field message_position integer
 local Run = class()
 
 function Run:ctor()
@@ -23,10 +24,16 @@ function Run:ctor()
     self.id = nil
     self.session_id = nil
     self.message_id = nil
-    self.assistant = { reasoning = {}, tool_calls = {} }
+    self.assistant = { reasoning = {}, tool_calls = {}, replies = {} }
     self.retry = nil
     self.owner = nil
     self.source_device = nil
+    self.message_position = 0
+end
+
+function Run:next_position()
+    self.message_position = self.message_position + 1
+    return self.message_position
 end
 
 function Run:on_reasoning(block, delta)

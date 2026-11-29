@@ -29,6 +29,12 @@ message ChatMessage {
   int32 ret = 8;
   repeated ToolCall tool_calls = 9;
   repeated ReasoningBlock reasoning = 10;
+  repeated ReplyBlock replies = 11;
+}
+
+message ReplyBlock {
+  uint32 position = 1;
+  string text = 2;
 }
 
 message ReasoningBlock {
@@ -37,6 +43,7 @@ message ReasoningBlock {
   string model_id = 3;
   string text = 4;
   string status = 5;
+  uint32 position = 6;
 }
 
 message ModelOption {
@@ -62,6 +69,7 @@ message ToolCall {
   string process_id = 12;
   string run_id = 13;
   string working_directory = 14;
+  uint32 position = 16;
 }
 
 message SessionState {

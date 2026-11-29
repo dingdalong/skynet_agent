@@ -101,7 +101,22 @@ local function restore_tool(tool, record)
     require("helper.protobuf").attach()
     local pb = require("pb")
     local public = pb.decode("skynet.agent.v1.ToolCall", pb.encode("skynet.agent.v1.ToolCall", record))
-    for k, v in pairs(public) do tool[k] = v end
+    for k, v in pairs(public) do
+        if k ~= "position" then tool[k] = v end
+    end
+end
+
+local function message_position(state, position)
+    position = position or state.position + 1
+    state.position = math.max(state.position, position)
+    return position
+end
+
+local function reply_text(replies, start)
+    table.sort(replies, function(left, right) return left.position < right.position end)
+    local chunks = {}
+    for index = start, #replies do chunks[#chunks + 1] = replies[index].text end
+    return table.concat(chunks)
 end
 
 local function apply(s, state, kind, d)
@@ -148,14 +163,17 @@ local function apply(s, state, kind, d)
             content = "",
             tool_calls = {},
             reasoning = {},
+            replies = {},
             error = { message = "服务中断，可发送消息继续" }
         }
         table.insert(s.messages, state.message)
         if d.retry then
             state.message.tool_calls, state.message.reasoning = previous.tool_calls, previous.reasoning
+            state.message.replies, state.message.content = previous.replies, previous.content
         else
-            state.prefix, state.has_response = "", false
+            state.position, state.has_response = 0, false
         end
+        state.reply_start = #state.message.replies + 1
         state.text, state.finished = d.text, false
     elseif kind == "tool_end" then
         local tool = assert(state.seen[d.id])
@@ -195,6 +213,17 @@ local function apply(s, state, kind, d)
                 end
                 table.insert(s.saved_context, item)
             end
+            local replies = msg.replies
+            if d.text ~= "" and reply_text(replies, state.reply_start) ~= d.text then
+                local first = replies[state.reply_start]
+                for index = #replies, state.reply_start, -1 do replies[index] = nil end
+                replies[state.reply_start] = {
+                    position = first and first.position or message_position(state),
+                    text = d.text
+                }
+            end
+            state.reply_start = #replies + 1
+            local tool_position = #d.calls > 0 and message_position(state, d.tool_position) or nil
             for _, call in ipairs(d.calls) do
                 assert(type(call.call_id) == "string" and type(call.name) == "string"
                     and type(call.arguments) == "string" and not state.seen[call.call_id])
@@ -207,6 +236,7 @@ local function apply(s, state, kind, d)
                     arguments = call.arguments,
                     status = "interrupted",
                     run_id = d.run,
+                    position = tool_position,
                     error = interrupted()
                 }
                 table.insert(msg.tool_calls, tool)
@@ -215,8 +245,7 @@ local function apply(s, state, kind, d)
             end
             assert(not next(calls) and has_question and has_output, "缺少模型上下文")
             s.saved_project = d.project
-            state.prefix = state.prefix .. d.text
-            msg.content = state.prefix
+            msg.content = reply_text(replies, 1)
             state.has_response = true
         elseif kind == "result" then
             local tool = assert(state.seen[d.id])
@@ -238,15 +267,18 @@ local function apply(s, state, kind, d)
         elseif kind == "block" then
             assert(type(d.text) == "string" and type(d.id) == "string")
             if d.tool then return end
+            local position = message_position(state, d.position)
             if d.reasoning then
                 table.insert(msg.reasoning, {
                     id = d.id,
                     run_id = d.run,
                     model_id = type(d.model_id) == "string" and d.model_id or s.model_id,
                     text = d.text,
-                    status = "completed"
+                    status = d.status or "completed",
+                    position = position
                 })
             else
+                table.insert(msg.replies, { position = position, text = d.text })
                 msg.content = msg.content .. d.text
             end
         elseif kind == "finish" then
@@ -254,6 +286,7 @@ local function apply(s, state, kind, d)
                 d.status == enum.message_status.failed)
             assert(not d.content or type(d.content) == "string")
             if d.status == enum.message_status.completed then assert(state.has_response, "缺少模型上下文") end
+            reply_text(msg.replies, 1)
             state.finished = true
             msg.content, msg.status = d.content or msg.content, d.status
             msg.error = d.error and { message = tostring(d.error.message or "请求失败"), retryable = false } or nil

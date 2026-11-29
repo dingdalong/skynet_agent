@@ -691,6 +691,7 @@ describe("用户与客户端服务", function()
         local session = app.chat.sessions[created.id]
         local run = session.run.id
         local call = { type = "function_call", call_id = "tool", name = "exec_command", arguments = "{}" }
+        local verify = { type = "function_call", call_id = "verify", name = "exec_command", arguments = "{}" }
         local rows = {}
         local function append(kind, payload)
             local seq = #rows + 1
@@ -729,6 +730,14 @@ describe("用户与客户端服务", function()
                 reasoning = { { id = "permission", text = "权限分析" } }
             }
         })
+        append("block", { id = "verify-thought", reasoning = true, position = 3, text = "核对结果" })
+        append("response", { items = { verify }, calls = { verify }, tool_position = 4, text = "" })
+        append("result", { id = verify.call_id, result = { ok = true, output = "结果" } })
+        append("block", { id = "second-reply", position = 6, text = "复" })
+        append("block", { id = "first-reply", position = 5, text = "答" })
+        append("response", {
+            items = { { role = "assistant", content = "答复" } }, calls = {}, text = "答复"
+        })
         append("finish", { status = enum.message_status.completed, content = "答复" })
         require("rpc").call_timeout = function(_, _, command)
             assert.are.equal("find_page", command)
@@ -748,6 +757,9 @@ describe("用户与客户端服务", function()
         assert.are.equal("denied", answer.tool_calls[1].status)
         assert.are.equal("未授权", answer.tool_calls[1].permission_reason)
         assert.are.equal("未授权", answer.tool_calls[1].error)
+        assert.are.same({ 1, 3 }, { answer.reasoning[1].position, answer.reasoning[2].position })
+        assert.are.same({ 2, 4 }, { answer.tool_calls[1].position, answer.tool_calls[2].position })
+        assert.are.same({ { position = 5, text = "答" }, { position = 6, text = "复" } }, answer.replies)
         assert.matches("未授权", restored.saved_context[3].output)
     end)
 

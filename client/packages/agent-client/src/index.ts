@@ -502,7 +502,7 @@ class Turn {
             return;
         }
         switch (packet.name) {
-            case "AgentMessageDeltaNtf":
+            case "AgentMessageDeltaNtf": {
                 if (
                     message.status !== 1 ||
                     message.run_id !== body.run_id ||
@@ -511,17 +511,36 @@ class Turn {
                     this.resync(packet);
                     return;
                 }
-                message.content += String(body.delta);
+                const delta = String(body.delta);
+                message.content += delta;
+                const position = Number(body.position);
+                if (position > 0) {
+                    const replies = (message.replies ??= []);
+                    const reply = replies.find(
+                        (block) => block.position === position,
+                    );
+                    if (reply) reply.text += delta;
+                    else replies.push({ position, text: delta });
+                }
                 break;
+            }
             case "AgentToolUpdatedNtf": {
                 const tool = body.tool as ToolCall;
-                if (!tool || tool.run_id !== message.run_id) {
+                if (!tool) {
                     this.resync(packet);
                     return;
                 }
                 const index = message.tool_calls.findIndex(
                     (existing) => existing.id === tool.id,
                 );
+                const existing = message.tool_calls[index];
+                if (
+                    tool.run_id !== (existing?.run_id ?? message.run_id) ||
+                    (existing && existing.position !== tool.position)
+                ) {
+                    this.resync(packet);
+                    return;
+                }
                 if (index < 0) message.tool_calls.push(tool);
                 else message.tool_calls[index] = tool;
                 break;

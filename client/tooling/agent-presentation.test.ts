@@ -6,6 +6,7 @@ import type {
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
+    assistantParts,
     connectionStatusMeta,
     directoryBasename,
     formatWorkspaceLabel,
@@ -32,6 +33,7 @@ function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
         ret: 1,
         tool_calls: [],
         reasoning: [],
+        replies: [],
         ...overrides,
     };
 }
@@ -76,12 +78,63 @@ function makeToolCall(overrides: Partial<ToolCall> = {}): ToolCall {
         process_id: "",
         run_id: "run-1",
         working_directory: "",
+        position: 0,
         ...overrides,
     };
 }
 
 describe("agent UI presentation helpers", () => {
     const now = new Date(2026, 10, 26, 14, 30, 0).getTime();
+
+    it("orders assistant parts and groups tools from the same response", () => {
+        const message = makeMessage({
+            reasoning: [
+                {
+                    id: "first",
+                    text: "先查看",
+                    position: 1,
+                    status: "completed",
+                    run_id: "run-1",
+                    model_id: "default",
+                },
+                {
+                    id: "second",
+                    text: "再核对",
+                    position: 4,
+                    status: "completed",
+                    run_id: "run-1",
+                    model_id: "default",
+                },
+            ],
+            tool_calls: [
+                makeToolCall({ id: "read", position: 3 }),
+                makeToolCall({ id: "list", position: 3 }),
+                makeToolCall({ id: "verify", position: 5 }),
+                makeToolCall({ id: "finish", position: 6 }),
+            ],
+            replies: [
+                { position: 7, text: "完成" },
+                { position: 2, text: "开始检查" },
+            ],
+        });
+        expect(
+            assistantParts(message).map((part) => [
+                part.position,
+                part.kind,
+                part.kind === "tools"
+                    ? part.tools.map((tool) => tool.id)
+                    : undefined,
+            ]),
+        ).toEqual([
+            [1, "reasoning", undefined],
+            [2, "reply", undefined],
+            [3, "tools", ["read", "list"]],
+            [4, "reasoning", undefined],
+            [5, "tools", ["verify"]],
+            [6, "tools", ["finish"]],
+            [7, "reply", undefined],
+        ]);
+    });
 
     it.each([
         ["未获得本次授权", "", "权限拒绝 · 未获得本次授权"],

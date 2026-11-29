@@ -29,6 +29,7 @@ local log = require("log")
 ---@field status string
 ---@field output string
 ---@field run_id string
+---@field position integer?
 ---@field permission_reason string?
 ---@field permission_mode string?
 ---@field working_directory string?

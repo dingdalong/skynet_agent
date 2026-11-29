@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
     Avatar,
     Banner,
@@ -32,7 +32,11 @@ import type {
     ReasoningBlock,
     ToolCall,
 } from "@skynet/agent-client/types";
-import { presentToolCall, type ToolCallPresentation } from "./format";
+import {
+    assistantParts,
+    presentToolCall,
+    type ToolCallPresentation,
+} from "./format";
 
 const safeContent: Partial<MarkdownComponents> = {
     link: ({ href, children }) => (
@@ -169,6 +173,62 @@ function ToolDetails({
     );
 }
 
+function ToolCalls({ tools }: { tools: ToolCall[] }) {
+    return (
+        <ChatToolCalls
+            calls={tools.map((tool) => {
+                const presentation = presentToolCall(tool);
+                const target =
+                    presentation.status === "running"
+                        ? [presentation.statusLabel, presentation.target]
+                              .filter(Boolean)
+                              .join(" · ")
+                        : presentation.target;
+                return {
+                    key: tool.id,
+                    name: tool.name,
+                    target,
+                    node: presentation.node,
+                    additions: presentation.additions,
+                    deletions: presentation.deletions,
+                    errorMessage: presentation.errorMessage,
+                    status: presentation.status,
+                    resultDetail: (
+                        <ToolDetails tool={tool} presentation={presentation} />
+                    ),
+                };
+            })}
+        />
+    );
+}
+
+function AssistantReply({
+    text,
+    isStreaming,
+    reduceMotion,
+    metadata,
+}: {
+    text: string;
+    isStreaming: boolean;
+    reduceMotion: boolean;
+    metadata?: ReactNode;
+}) {
+    const displayedText = useStreamingText(text, isStreaming, {
+        speed: reduceMotion ? "instant" : "fast",
+    });
+    return (
+        <ChatMessageBubble variant="ghost" metadata={metadata}>
+            <Markdown
+                headingLevelStart={3}
+                components={safeContent}
+                isStreaming={isStreaming}
+            >
+                {displayedText}
+            </Markdown>
+        </ChatMessageBubble>
+    );
+}
+
 export function MessageRow({
     message,
     reduceMotion = false,
@@ -184,11 +244,8 @@ export function MessageRow({
     const { copy, isCopied } = useClipboard({ announce: "已复制到剪贴板" });
     const user = message.role === 1;
     const streaming = message.status === 1;
-    const displayedText = useStreamingText(
-        user ? "" : message.content,
-        !user && streaming,
-        { speed: reduceMotion ? "instant" : "fast" },
-    );
+    const parts = user ? [] : assistantParts(message);
+    const lastPart = parts.at(-1);
     const status = streaming
         ? "正在生成"
         : message.status === 3
@@ -255,64 +312,46 @@ export function MessageRow({
             data-history-message={message.id}
             sender={user ? "user" : "assistant"}
             avatar={user ? undefined : <Avatar name="Agent" size="md" />}
-            metadata={!message.content && metadata}
+            metadata={
+                lastPart?.kind !== "reply" && (!user || !message.content)
+                    ? metadata
+                    : undefined
+            }
         >
-            {message.reasoning.map((block) => (
-                <Reasoning key={block.id} block={block} />
-            ))}
-            {message.tool_calls.length > 0 && (
-                <ChatToolCalls
-                    calls={message.tool_calls.map((tool) => {
-                        const presentation = presentToolCall(tool);
-                        const target =
-                            tool.status === "judging" ||
-                            tool.status === "running"
-                                ? [
-                                      presentation.statusLabel,
-                                      presentation.target,
-                                  ]
-                                      .filter(Boolean)
-                                      .join(" · ")
-                                : presentation.target;
-                        return {
-                            key: tool.id,
-                            name: tool.name,
-                            target,
-                            node: presentation.node,
-                            additions: presentation.additions,
-                            deletions: presentation.deletions,
-                            errorMessage: presentation.errorMessage,
-                            status: presentation.status,
-                            resultDetail: (
-                                <ToolDetails
-                                    tool={tool}
-                                    presentation={presentation}
-                                />
-                            ),
-                        };
-                    })}
-                />
-            )}
-            {message.content && (
-                <ChatMessageBubble
-                    variant={user ? "filled" : "ghost"}
-                    metadata={metadata}
-                >
-                    {user ? (
-                        <ChatTokenizedText className="user-message">
-                            {message.content}
-                        </ChatTokenizedText>
-                    ) : (
-                        <Markdown
-                            headingLevelStart={3}
-                            components={safeContent}
-                            isStreaming={streaming}
-                        >
-                            {displayedText}
-                        </Markdown>
-                    )}
+            {user && message.content && (
+                <ChatMessageBubble variant="filled" metadata={metadata}>
+                    <ChatTokenizedText className="user-message">
+                        {message.content}
+                    </ChatTokenizedText>
                 </ChatMessageBubble>
             )}
+            {parts.map((part) => {
+                switch (part.kind) {
+                    case "reasoning":
+                        return (
+                            <Reasoning key={part.block.id} block={part.block} />
+                        );
+                    case "tools":
+                        return (
+                            <ToolCalls
+                                key={`tools-${part.position}`}
+                                tools={part.tools}
+                            />
+                        );
+                    case "reply":
+                        return (
+                            <AssistantReply
+                                key={`reply-${part.position}`}
+                                text={part.text}
+                                isStreaming={streaming && part === lastPart}
+                                reduceMotion={reduceMotion}
+                                metadata={
+                                    part === lastPart ? metadata : undefined
+                                }
+                            />
+                        );
+                }
+            })}
             {message.status === 4 && (
                 <Banner
                     status="error"

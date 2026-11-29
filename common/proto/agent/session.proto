@@ -84,6 +84,7 @@ message AgentMessageDeltaNtf {
   string message_id = 3;
   string delta = 4;
   uint32 revision = 5;
+  uint32 position = 6;
 }
 
 message AgentToolUpdatedNtf {

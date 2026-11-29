@@ -154,15 +154,17 @@ describe("agent.llm.base", function()
         assert.is_nil(err)
         assert.are.equal("回答", text)
         assert.are.equal("先核对再执行", table.concat(thinking))
-        assert.same({ "先核对再执行" }, writes)
+        assert.same({ "先核对再执行", "回答" }, writes)
         assert.are.same(item, response.output[1])
         assert.are.same(usage, response.usage)
         assert.are.equal("先核对再执行", run.assistant.reasoning[1].text)
         assert.are.equal("completed", run.assistant.reasoning[1].status)
+        assert.are.equal(1, run.assistant.reasoning[1].position)
+        assert.are.equal(2, run.assistant.replies[1].position)
         assert.is_nil(run.llm_request)
     end)
 
-    it("超过 32 KiB 的正文只有在完成事件后写入一次", function()
+    it("超过 32 KiB 的正文每个请求只写入一次，保留中断前收到的内容", function()
         local text = string.rep("A", 33000)
         local writes = {}
         local run = require("agent.run"):new()
@@ -177,7 +179,8 @@ describe("agent.llm.base", function()
             return stream(new_model(FakeHttp.new({ chunks = chunks })), {}, function() end, run)
         end
         assert.is_nil(check())
-        assert.same({}, writes)
+        assert.same({ text }, writes)
+        writes = {}
         chunks[2] = event({ type = "response.output_text.done", text = text })
         chunks[3] = event({
             type = "response.output_item.done",
@@ -197,11 +200,17 @@ describe("agent.llm.base", function()
         })
         local thinking = ""
         local run = require("agent.run"):new()
-        run.owner = { _on_reasoning = function(_, _, _, delta) thinking = thinking .. delta end }
+        local saved
+        run.owner = {
+            _on_reasoning = function(_, _, _, delta) thinking = thinking .. delta end,
+            record = function(_, _, block) saved = block end
+        }
         local text = stream(new_model(fake), {}, function() end, run)
         assert.is_nil(text)
         assert.are.equal("已收到的思考", thinking)
         assert.are.equal("failed", run.assistant.reasoning[1].status)
+        assert.are.equal("failed", saved.status)
+        assert.are.equal(1, saved.position)
         assert.is_nil(run.llm_request)
     end)
     it("完整工具调用没有文本也成功，保留调用 ID 与原始输出", function()

@@ -277,6 +277,7 @@ server.on("connection", (socket, upgrade) => {
             created_at: 1,
             reasoning: [],
             tool_calls: [],
+            replies: [],
         };
         const session = {
             session: {
@@ -319,12 +320,14 @@ server.on("connection", (socket, upgrade) => {
         const webkit = snapshot.username === "webkit-agent";
         const reasoning = {
             id: "plan",
+            position: 1,
             run_id: "run",
             status: "streaming",
             text: "",
         };
         const tool = {
             id: "background",
+            position: 2,
             name: "exec_command",
             arguments: JSON.stringify({ cmd: "pwd" }),
             status: "judging",
@@ -351,6 +354,19 @@ server.on("connection", (socket, upgrade) => {
                 revision: ++session.session.revision,
             });
         }
+        function replyDelta() {
+            const reply = { position: 5, text: "binary✓" };
+            message.replies.push(reply);
+            message.content += reply.text;
+            send(socket, "AgentMessageDeltaNtf", 0, {
+                session_id: "session",
+                message_id: "assistant",
+                run_id: "run",
+                position: reply.position,
+                delta: reply.text,
+                revision: ++session.session.revision,
+            });
+        }
         if (webkit) {
             message.reasoning.push(reasoning);
             reasoningDelta(reasoning, "先检查");
@@ -368,30 +384,43 @@ server.on("connection", (socket, upgrade) => {
                 tool.status = "running";
                 tool.permission_reason = "符合当前工作目录的操作范围";
                 updateTool();
+                const verify = {
+                    ...reasoning,
+                    id: "verify",
+                    position: 3,
+                    status: "completed",
+                    text: "",
+                };
+                message.reasoning.push(verify);
+                reasoningDelta(verify, "下一轮核对结果。");
+                updateTool({
+                    ...tool,
+                    id: "verify-tool",
+                    position: 4,
+                    arguments: JSON.stringify({ cmd: "printf verify" }),
+                    status: "completed",
+                });
+                replyDelta();
             }, 1000);
+        } else {
+            replyDelta();
         }
-        send(socket, "AgentMessageDeltaNtf", 0, {
-            session_id: "session",
-            message_id: "assistant",
-            run_id: "run",
-            delta: "binary✓",
-            revision: ++session.session.revision,
-        });
         send(socket, "AgentChatRes", requestId, {
             ret: 1,
             chat_session: accepted,
         });
-        message.content =
-            snapshot.username === "webkit-agent"
-                ? "binary✓\n\n" +
-                  "历史内容，用于验证模型切换时保留阅读位置。\n\n".repeat(70)
-                : "binary✓";
         setTimeout(
             () => {
                 if (socket.readyState !== socket.OPEN) return;
                 if (webkit) {
                     reasoning.status = "completed";
                     reasoningDelta(reasoning, "");
+                    message.content +=
+                        "\n\n" +
+                        "历史内容，用于验证模型切换时保留阅读位置。\n\n".repeat(
+                            70,
+                        );
+                    message.replies[0].text = message.content;
                 }
                 message.status = 2;
                 session.session.run_id = "";

@@ -1,7 +1,7 @@
 local class = require("class")
 local log = require("log")
 
----@alias llm.OnTextDelta fun(delta: string)
+---@alias llm.OnTextDelta fun(delta: string, position: integer?)
 
 ---@class llm.Message
 ---@field role string?
@@ -42,6 +42,7 @@ local Base = class()
 ---@field model_id string
 ---@field text string
 ---@field status string
+---@field position integer
 
 ---@param config llm.Config
 ---@param purpose string
@@ -185,7 +186,7 @@ end
 
 ---@param client table
 ---@param input llm.Message[]
----@param on_text_delta llm.OnTextDelta
+---@param on_text_delta fun(delta: string, key: string)
 ---@param request llm.Request
 ---@param options table?
 ---@return string|nil
@@ -199,17 +200,25 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         return nil, "用户已取消生成"
     end
 
-    local text_parts = {}
+    local text_parts, text_order = {}, {}
     local completed_response
     local output_items = {}
     local request_terminal_error
     local reasoning, finished = {}, {}
+    local function emit_text(delta, key)
+        if not text_parts[key] then text_order[#text_order + 1] = key end
+        text_parts[key] = (text_parts[key] or "") .. delta
+        on_text_delta(delta, key)
+    end
     local function complete_text(text, index, part)
         local key = index .. ":" .. part .. ":text"
-        if type(text) == "string" and text ~= "" and not finished[key] then
-            finished[key] = true
-            if on_block then on_block(text, key) end
-        end
+        if type(text) ~= "string" or text == "" or finished[key] then return end
+        local previous = text_parts[key] or ""
+        if text:sub(1, #previous) ~= previous then return end
+        local delta = text:sub(#previous + 1)
+        if delta ~= "" then emit_text(delta, key) end
+        finished[key] = true
+        if on_block then on_block(key) end
     end
     local function reasoning_text(text, key, complete)
         if not on_reasoning or finished[key] or type(text) ~= "string" or text == "" then return end
@@ -233,10 +242,8 @@ local function stream_responses(client, input, on_text_delta, request, options, 
             reasoning_text(event.delta or event.text, key, event.type:sub(-5) == ".done")
         elseif event.type == "response.output_text.delta" then
             local delta = event.delta
-            if type(delta) == "string" and delta ~= "" then
-                text_parts[#text_parts + 1] = delta
-                on_text_delta(delta)
-            end
+            local key = (event.output_index or 0) .. ":" .. (event.content_index or 0) .. ":text"
+            if type(delta) == "string" and delta ~= "" and not finished[key] then emit_text(delta, key) end
         elseif event.type == "response.output_text.done" then
             complete_text(event.text, event.output_index or 0, event.content_index or 0)
         elseif event.type == "response.output_item.done" then
@@ -280,7 +287,6 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         return nil, "SSE 流在 response.completed 前结束"
     end
 
-    local assistant_text = table.concat(text_parts)
     local output = completed_response.output or {}
     if #output == 0 then output = output_items end
     local calls, has_message = {}, false
@@ -292,6 +298,11 @@ local function stream_responses(client, input, on_text_delta, request, options, 
             end
             for part_index, part in ipairs(item.summary or {}) do
                 reasoning_text(part.text, (index - 1) .. ":" .. (part_index - 1) .. "summary", true)
+            end
+        end
+        if type(item.content) == "table" then
+            for part_index, part in ipairs(item.content) do
+                if part.type == "output_text" then complete_text(part.text, index - 1, part_index - 1) end
             end
         end
         if item.type == "function_call" then
@@ -307,16 +318,9 @@ local function stream_responses(client, input, on_text_delta, request, options, 
             calls[#calls + 1] = item
         end
     end
-    if assistant_text == "" then
-        for _, item in ipairs(output) do
-            for _, part in ipairs(item.content or {}) do
-                if part.type == "output_text" and type(part.text) == "string" then
-                    assistant_text = assistant_text .. part.text
-                end
-            end
-        end
-        if assistant_text ~= "" then on_text_delta(assistant_text) end
-    end
+    local parts = {}
+    for _, key in ipairs(text_order) do parts[#parts + 1] = text_parts[key] end
+    local assistant_text = table.concat(parts)
     if assistant_text == "" and #calls == 0 then return nil, "流式响应中没有文本内容" end
     if assistant_text ~= "" and not has_message then
         output[#output + 1] = { role = "assistant", content = assistant_text }
@@ -350,8 +354,38 @@ function Base:stream(input, on_text, run, options)
     local permission = self.purpose == "permission"
     local field = permission and "permission_request" or "llm_request"
     run[field] = request
-    local blocks = {}
+    local blocks, replies, pending, saved = {}, {}, {}, {}
     local on_reasoning, on_block
+    local function save_block(block)
+        if not run.owner or saved[block] then return end
+        run.owner:record("block", {
+            run = run.id,
+            id = block.id,
+            model_id = block.model_id,
+            reasoning = block.status and true or nil,
+            text = block.text,
+            status = block.status,
+            position = block.position
+        })
+        saved[block] = true
+    end
+    local function on_delta(delta, key)
+        if permission then
+            on_text(delta); return
+        end
+        if run.cancelled then return end
+        local block = replies[key]
+        if not block then
+            block = { id = trace .. ":" .. key, position = run:next_position(), text = "" }
+            replies[key] = block
+            pending[#pending + 1] = block
+            local assistant = run.assistant
+            assistant.replies = assistant.replies or {}
+            assistant.replies[#assistant.replies + 1] = block
+        end
+        block.text = block.text .. delta
+        on_text(delta, block.position)
+    end
     if not permission then
         local assistant = run.assistant
         assistant.reasoning = assistant.reasoning or {}
@@ -363,47 +397,31 @@ function Base:stream(input, on_text, run, options)
                     run_id = run.id or "",
                     model_id = config.id or config.model,
                     text = "",
+                    position = run:next_position(),
                     status = "streaming"
                 }
                 blocks[key] = block
+                pending[#pending + 1] = block
                 assistant.reasoning[#assistant.reasoning + 1] = block
             end
             block.text = block.text .. delta
-            if complete and run.owner then
+            if complete then
                 block.status = "completed"
-                run.owner:record("block", {
-                    run = run.id,
-                    id = block.id,
-                    model_id = block.model_id,
-                    reasoning = true,
-                    text = block.text
-                })
+                save_block(block)
             end
             run:on_reasoning(block, delta)
         end
-        on_block = function(value, key)
-            if run.owner then
-                run.owner:record("block", { run = run.id, id = trace .. ":" .. key, text = value })
-            end
-        end
+        on_block = function(key) save_block(replies[key]) end
     end
-    local ok, text, err, response = pcall(stream_responses, client, input, on_text, request, options,
+    local ok, text, err, response = pcall(stream_responses, client, input, on_delta, request, options,
         on_reasoning, on_block)
     if run[field] == request then run[field] = nil end
-    for _, block in pairs(blocks) do
-        if block.status ~= "completed" then
+    for _, block in ipairs(pending) do
+        if block.status == "streaming" then
             block.status = run.cancelled and "cancelled" or ok and text ~= nil and "completed" or "failed"
-            if block.status == "completed" and run.owner then
-                run.owner:record("block", {
-                    run = run.id,
-                    id = block.id,
-                    model_id = block.model_id,
-                    reasoning = true,
-                    text = block.text
-                })
-            end
         end
-        run:on_reasoning(block, "")
+        save_block(block)
+        if block.status then run:on_reasoning(block, "") end
     end
     if response and response.usage then
         local usage = response.usage

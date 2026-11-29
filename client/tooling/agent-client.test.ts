@@ -57,6 +57,7 @@ function session(revision = 1, status = 1): ChatSession {
                     ret: 0,
                     tool_calls: [],
                     reasoning: [],
+                    replies: [],
                 },
             ],
         },
@@ -749,6 +750,7 @@ describe("Agent actor", () => {
             block: {
                 id: "b1",
                 run_id: "r1",
+                position: 1,
                 text: "分析",
                 status: "streaming",
             },
@@ -757,7 +759,13 @@ describe("Agent actor", () => {
         client.resource("AgentReasoningDeltaNtf", {
             session_id: "s1",
             message_id: "m1",
-            block: { id: "b1", run_id: "r1", text: "", status: "completed" },
+            block: {
+                id: "b1",
+                run_id: "r1",
+                position: 1,
+                text: "",
+                status: "completed",
+            },
             revision: 3,
         });
         client.resource("AgentToolUpdatedNtf", {
@@ -766,6 +774,7 @@ describe("Agent actor", () => {
             tool: {
                 id: "t1",
                 run_id: "r1",
+                position: 2,
                 name: "read",
                 output: "file",
                 status: "completed",
@@ -773,8 +782,26 @@ describe("Agent actor", () => {
             },
             revision: 4,
         });
+        for (const [position, delta, revision] of [
+            [3, "进度", 5],
+            [4, "最终", 6],
+            [4, "回答", 7],
+        ] as const) {
+            client.resource("AgentMessageDeltaNtf", {
+                session_id: "s1",
+                message_id: "m1",
+                run_id: "r1",
+                position,
+                delta,
+                revision,
+            });
+        }
         const message = client.state.sessions.s1.session.messages[0];
-        expect(message.content).toBe("");
+        expect(message.content).toBe("进度最终回答");
+        expect(message.replies).toEqual([
+            { position: 3, text: "进度" },
+            { position: 4, text: "最终回答" },
+        ]);
         expect(message.reasoning[0]).toMatchObject({
             text: "分析",
             status: "completed",
@@ -782,6 +809,7 @@ describe("Agent actor", () => {
         expect(message.tool_calls[0]).toMatchObject({
             output: "file",
             exit_code: 0,
+            position: 2,
         });
     });
     it("keeps draft and selection ownership when a new-session response arrives late", () => {

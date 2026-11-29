@@ -100,6 +100,7 @@
                   "fields": {
                     "delta": { "id": 4, "type": "string" },
                     "message_id": { "id": 3, "type": "string" },
+                    "position": { "id": 6, "type": "uint32" },
                     "revision": { "id": 5, "type": "uint32" },
                     "run_id": { "id": 2, "type": "string" },
                     "session_id": { "id": 1, "type": "string" }
@@ -263,6 +264,11 @@
                       "rule": "repeated",
                       "type": "ReasoningBlock"
                     },
+                    "replies": {
+                      "id": 11,
+                      "rule": "repeated",
+                      "type": "ReplyBlock"
+                    },
                     "ret": { "id": 8, "type": "int32" },
                     "role": { "id": 2, "type": "MessageRole" },
                     "run_id": { "id": 6, "type": "string" },
@@ -336,9 +342,16 @@
                   "fields": {
                     "id": { "id": 1, "type": "string" },
                     "model_id": { "id": 3, "type": "string" },
+                    "position": { "id": 6, "type": "uint32" },
                     "run_id": { "id": 2, "type": "string" },
                     "status": { "id": 5, "type": "string" },
                     "text": { "id": 4, "type": "string" }
+                  }
+                },
+                "ReplyBlock": {
+                  "fields": {
+                    "position": { "id": 1, "type": "uint32" },
+                    "text": { "id": 2, "type": "string" }
                   }
                 },
                 "SessionState": {
@@ -376,6 +389,7 @@
                     "output": { "id": 7, "type": "string" },
                     "permission_mode": { "id": 6, "type": "string" },
                     "permission_reason": { "id": 5, "type": "string" },
+                    "position": { "id": 16, "type": "uint32" },
                     "process_id": { "id": 12, "type": "string" },
                     "run_id": { "id": 13, "type": "string" },
                     "status": { "id": 4, "type": "string" },
