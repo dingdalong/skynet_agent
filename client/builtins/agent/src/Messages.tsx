@@ -90,39 +90,51 @@ function ToolDetails({
     presentation: ToolCallPresentation;
 }) {
     return (
-        <VStack gap={2}>
-            <MetadataList label={{ position: "top" }}>
+        <VStack gap={3}>
+            <MetadataList label={{ position: "start", width: "5em" }}>
                 <MetadataListItem label="执行状态">
-                    {presentation.statusLabel}
+                    <Text type="supporting" color="primary">
+                        {presentation.statusLabel}
+                    </Text>
                 </MetadataListItem>
                 {presentation.failureReason && (
                     <MetadataListItem label="失败原因">
-                        {presentation.failureReason}
+                        <Text type="supporting" color="primary">
+                            {presentation.failureReason}
+                        </Text>
                     </MetadataListItem>
                 )}
                 {tool.working_directory && (
                     <MetadataListItem label="工作目录">
-                        {tool.working_directory}
+                        <Text type="code">{tool.working_directory}</Text>
                     </MetadataListItem>
                 )}
                 {presentation.terminalSessionId && (
                     <MetadataListItem label="终端会话">
-                        {presentation.terminalSessionId}
+                        <Text type="code">
+                            {presentation.terminalSessionId}
+                        </Text>
                     </MetadataListItem>
                 )}
                 {presentation.justification && (
                     <MetadataListItem label="申请原因">
-                        {presentation.justification}
+                        <Text type="supporting" color="primary">
+                            {presentation.justification}
+                        </Text>
                     </MetadataListItem>
                 )}
                 {presentation.permissionReason && (
                     <MetadataListItem label="权限判定">
-                        {presentation.permissionReason}
+                        <Text type="supporting" color="primary">
+                            {presentation.permissionReason}
+                        </Text>
                     </MetadataListItem>
                 )}
                 {tool.exit_code !== undefined && (
                     <MetadataListItem label="退出码">
-                        {tool.exit_code}
+                        <Text type="code" hasTabularNumbers>
+                            {tool.exit_code}
+                        </Text>
                     </MetadataListItem>
                 )}
                 {tool.changed_files.length > 0 && (
