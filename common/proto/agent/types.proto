@@ -52,6 +52,14 @@ message ModelOption {
   string model = 3;
 }
 
+message PatchFileDiff {
+  string path = 1;
+  string operation = 2;
+  string move_to = 3;
+  // Unified diff hunks without file headers, with old and new line ranges.
+  string unified_diff = 4;
+}
+
 message ToolCall {
   reserved 15;
   reserved "reasoning";
@@ -71,6 +79,8 @@ message ToolCall {
   string working_directory = 14;
   uint32 position = 16;
   optional bool permission_allowed = 17;
+  repeated PatchFileDiff patch_diffs = 18;
+  bool patch_diff_omitted = 19;
 }
 
 message SessionState {

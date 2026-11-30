@@ -38,7 +38,15 @@ local log = require("log")
 ---@field exit_code integer?
 ---@field truncated boolean?
 ---@field changed_files string[]?
+---@field patch_diffs agent.PatchFileDiff[]?
+---@field patch_diff_omitted boolean?
 ---@field error string?
+
+---@class agent.PatchFileDiff
+---@field path string
+---@field operation string
+---@field move_to string?
+---@field unified_diff string
 
 ---@class agent.ToolRegistry
 ---@field specs table[] 按模块文件名排序的模型描述
@@ -102,6 +110,22 @@ function Tools:publish(run, record)
     if self.owner then self.owner:_on_tool_update(run.message_id, record) end
 end
 
+local function patch_diffs(value)
+    if type(value) ~= "table" or #value == 0 then return nil end
+    local bytes = 0
+    for _, file in ipairs(value) do
+        if type(file) ~= "table" or type(file.path) ~= "string" or file.path == "" or not utf8.len(file.path)
+            or (file.operation ~= "add" and file.operation ~= "delete" and file.operation ~= "update")
+            or (file.move_to ~= nil and (type(file.move_to) ~= "string" or not utf8.len(file.move_to)))
+            or type(file.unified_diff) ~= "string" or not utf8.len(file.unified_diff) then
+            return nil
+        end
+        bytes = bytes + #file.path + #(file.move_to or "") + #file.unified_diff + 32
+        if bytes > 60 * 1024 then return nil end
+    end
+    return value
+end
+
 ---@param call llm.Message
 ---@param context table
 ---@param run agent.Run
@@ -136,7 +160,15 @@ function Tools:execute(call, context, run, record)
         record.permission_mode = action.mode
         record.status = "running"
         self:publish(run, record)
-        return self.runtime:execute(tool, action, run, record)
+        local execution = self.runtime:execute(tool, action, run, record)
+        if tool.spec.name == "apply_patch" then
+            record.patch_diffs = patch_diffs(execution.patch_diffs)
+            record.patch_diff_omitted = execution.patch_diff_omitted == true
+                or (execution.patch_diffs ~= nil and record.patch_diffs == nil) or nil
+            -- 展示用 diff 单独保存在工具记录里，不增加模型输入或修改历史上下文。
+            execution.patch_diffs, execution.patch_diff_omitted = nil, nil
+        end
+        return execution
     end, debug.traceback)
     if not ok then
         local detail = tostring(result):match("^[^\n]+") or "未知错误"

@@ -9,7 +9,7 @@ RUNTIME_LIBS := $(if $(filter Linux,$(shell uname -s)),-lutil,)
 LIBRARY := $(BUILD_DIR)/libagent_runtime.a
 PROGRAMS := $(BUILD_DIR)/agent_worker $(BUILD_DIR)/process_launcher
 TEST := $(BUILD_DIR)/runtime_tests
-CORE_OBJECTS := $(addprefix $(BUILD_DIR)/,process.o filesystem.o sandbox.o patch.o)
+CORE_OBJECTS := $(addprefix $(BUILD_DIR)/,process.o filesystem.o sandbox.o patch.o patch_diff.o)
 OBJECTS := $(CORE_OBJECTS) $(addprefix $(BUILD_DIR)/,worker.o launcher.o test_runtime.o)
 DEPENDENCIES := $(OBJECTS:.o=.d)
 BUILD_CONFIG := $(BUILD_DIR)/.build-config

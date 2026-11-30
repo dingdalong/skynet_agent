@@ -34,8 +34,9 @@ function Patch.execute(action, processes, run, record)
     local worker = assert(filesystem.realpath("bin/agent_worker"))
     local input = filesystem.temporary_file(action.args.patch)
     local argv = { worker, "patch", action.workspace, input }
+    local internal = { output = "", internal = true }
     local ok, process = pcall(processes.start, processes, argv, action.workspace, false, action.mode,
-        processes.config.timeout_ms, run, record, { worker, input })
+        processes.config.timeout_ms, run, internal, { worker, input })
     if not ok then
         os.remove(input); error(process, 0)
     end
@@ -47,11 +48,12 @@ function Patch.execute(action, processes, run, record)
         assert(#output <= processes.config.max_output_bytes, "补丁执行输出过长")
     until not result.session_id
     local decoded, value = pcall(cjson.decode, output)
+    record.exit_code, record.status = result.exit_code, internal.status
     if decoded and type(value) == "table" then
-        record.changed_files = value.changed_files
-        processes:publish(process)
+        record.changed_files, record.error = value.changed_files or {}, value.error
         return value
     end
+    record.status, record.error = internal.status == "cancelled" and "cancelled" or "failed", result.error or output
     return { ok = false, error = result.error or output, exit_code = result.exit_code }
 end
 

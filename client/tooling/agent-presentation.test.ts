@@ -1,3 +1,6 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MessageRow } from "../builtins/agent/src/Messages";
 import { describe, expect, it } from "vitest";
 import type {
     ChatMessage,
@@ -13,7 +16,6 @@ import {
     formatWorkspaceLabel,
     groupSessionsByProject,
     messageDateLabel,
-    parsePatchSummary,
     presentToolCall,
     projectGroupStatusKind,
     sessionStatusKind,
@@ -21,6 +23,7 @@ import {
     sortSessions,
     validateCloudProjectName,
 } from "../builtins/agent/src/format";
+import { parseApplyPatch } from "../builtins/agent/src/patch";
 
 function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
     return {
@@ -578,32 +581,240 @@ describe("agent UI presentation helpers", () => {
         ).toBe("开发机 · skynet_agent");
     });
 
-    it("parses apply_patch file headers and line addition/deletion counts", () => {
+    it("previews each file in a Codex patch and keeps its original hunk anchors for copying", () => {
         const patch = [
             "*** Begin Patch",
-            "*** Update File: src/app.ts",
+            "*** Update File: src/manifest.json",
+            "*** Move to: config/manifest.json",
+            '@@   "name": "Agent",',
+            '    "settings": {',
+            '-    "version": "1.3.6",',
+            '+    "version": "1.3.7",',
             "@@",
-            " unchanged",
-            "-old line",
-            "+new line 1",
-            "+new line 2",
-            "*** Add File: src/helper.ts",
-            "+export const ok = true;",
+            "--- a line starting with two minuses",
+            "+++ a line starting with two pluses",
+            "*** End of File",
+            "*** Add File: src/new file.ts",
+            "+const ok = true;",
+            "+",
+            "+  ",
             "*** Delete File: src/old.ts",
-            "-removed",
             "*** End Patch",
-            "+ignored trailing noise",
+            "",
         ].join("\r\n");
 
-        expect(parsePatchSummary(patch)).toEqual({
-            files: ["src/app.ts", "src/helper.ts", "src/old.ts"],
+        const files = parseApplyPatch(patch);
+        expect(files).toMatchObject([
+            {
+                operation: "Update",
+                path: "src/manifest.json",
+                moveTo: "config/manifest.json",
+                additions: 2,
+                deletions: 2,
+                code: [
+                    '    "settings": {',
+                    '-    "version": "1.3.6",',
+                    '+    "version": "1.3.7",',
+                    " …",
+                    "--- a line starting with two minuses",
+                    "+++ a line starting with two pluses",
+                ].join("\n"),
+            },
+            {
+                operation: "Add",
+                path: "src/new file.ts",
+                additions: 3,
+                deletions: 0,
+                code: "+const ok = true;\n+\n+  ",
+            },
+            {
+                operation: "Delete",
+                path: "src/old.ts",
+                additions: 0,
+                deletions: 0,
+                code: "",
+                patch: "*** Begin Patch\n*** Delete File: src/old.ts\n*** End Patch",
+            },
+        ]);
+        expect(files?.map((file) => parseApplyPatch(file.patch))).toEqual(
+            files?.map((file) => [file]),
+        );
+        expect(files?.[0].patch).toBe(
+            patch.replace(/\r\n/g, "\n").split("*** Add File:")[0] +
+                "*** End Patch",
+        );
+    });
+
+    it("starts with the patch summary visible and the file diff collapsed", () => {
+        const tool = makeToolCall({
+            name: "apply_patch",
+            arguments: JSON.stringify({
+                patch: "*** Begin Patch\n*** Update File: TODO\n@@\n keep\n+inserted\n*** End Patch",
+            }),
+            patch_diffs: [
+                {
+                    path: "TODO",
+                    operation: "update",
+                    unified_diff: "@@ -5,2 +5,3 @@\n keep\n+inserted\n next\n",
+                },
+            ],
+        });
+        const html = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: makeMessage({ content: "", tool_calls: [tool] }),
+                canRetry: false,
+                onRetry: () => {},
+            }),
+        );
+        expect(html).toContain("apply_patch");
+        expect(html).toContain("TODO");
+        expect(html).toContain('aria-expanded="false"');
+        expect(html).not.toContain("agent-applied-diff");
+        expect(html).not.toContain("inserted");
+    });
+
+    it("prefers the written diff and numbers each hunk in the right file", () => {
+        const patch =
+            "*** Begin Patch\n*** Update File: report.md\n@@\n-| category |\n+dingdalong\n+| category |\n@@\n-old\n+new\n*** End Patch";
+        const tool = makeToolCall({
+            name: "apply_patch",
+            arguments: JSON.stringify({ patch }),
+            patch_diffs: [
+                {
+                    path: "report.md",
+                    operation: "update",
+                    unified_diff:
+                        "@@ -5,2 +5,3 @@\n heading\n+dingdalong\n | category |\n" +
+                        "@@ -10,2 +11,2 @@\n-old\n+new\n following\n",
+                },
+            ],
+        });
+        expect(presentToolCall(tool)).toMatchObject({
+            additions: 2,
+            deletions: 1,
+            appliedPatchFiles: [
+                {
+                    copyText: patch,
+                    hunks: [
+                        [
+                            { kind: "context", number: 5, text: "heading" },
+                            { kind: "add", number: 6, text: "dingdalong" },
+                            {
+                                kind: "context",
+                                number: 7,
+                                text: "| category |",
+                            },
+                        ],
+                        [
+                            { kind: "delete", number: 10, text: "old" },
+                            { kind: "add", number: 11, text: "new" },
+                            { kind: "context", number: 12, text: "following" },
+                        ],
+                    ],
+                },
+            ],
+        });
+        expect(presentToolCall({ ...tool, patch_diffs: [] })).toMatchObject({
             additions: 3,
             deletions: 2,
+            patchFiles: [
+                {
+                    code: "-| category |\n+dingdalong\n+| category |\n …\n-old\n+new",
+                },
+            ],
         });
-        expect(parsePatchSummary("")).toEqual({
-            files: [],
-            additions: 0,
-            deletions: 0,
+    });
+
+    it("shows zero changes for a no-op and preserves old coordinates for a deleted file", () => {
+        const tool = makeToolCall({
+            name: "apply_patch",
+            arguments: JSON.stringify({
+                patch: "*** Begin Patch\n*** Update File: same.md\n@@\n-x\n+x\n*** Delete File: gone.md\n*** End Patch",
+            }),
+            patch_diffs: [
+                { path: "same.md", operation: "update", unified_diff: "" },
+                {
+                    path: "gone.md",
+                    operation: "delete",
+                    unified_diff:
+                        "@@ -1,1 +0,0 @@\n-line\n\\ No newline at end of file\n",
+                },
+            ],
+        });
+        expect(presentToolCall(tool)).toMatchObject({
+            additions: undefined,
+            deletions: 1,
+            appliedPatchFiles: [
+                { path: "same.md", hunks: [], additions: 0, deletions: 0 },
+                {
+                    path: "gone.md",
+                    hunks: [[{ kind: "delete", number: 1, text: "line" }]],
+                },
+            ],
+        });
+        expect(
+            presentToolCall({
+                ...tool,
+                patch_diffs: [
+                    {
+                        path: "same.md",
+                        operation: "update",
+                        unified_diff: "@@ -1,2 +1,1 @@\n-x\n+x\n",
+                    },
+                ],
+            }).patchFiles?.[0],
+        ).toMatchObject({ path: "same.md", code: "-x\n+x" });
+    });
+
+    it("shows a move without content and counts it as one file", () => {
+        const patch =
+            "*** Begin Patch\n*** Update File: a.ts\n*** Move to: b.ts\n*** End Patch";
+        const presentation = presentToolCall(
+            makeToolCall({
+                name: "apply_patch",
+                arguments: JSON.stringify({ patch }),
+                changed_files: ["/repo/b.ts", "/repo/a.ts"],
+            }),
+        );
+        expect(presentation).toMatchObject({
+            target: "a.ts → b.ts",
+            patchFiles: [{ path: "a.ts", moveTo: "b.ts", code: "", patch }],
+        });
+        expect(
+            parseApplyPatch(
+                "*** Begin Patch\n*** Add File: empty.txt\n*** End Patch",
+            ),
+        ).toMatchObject([
+            {
+                operation: "Add",
+                path: "empty.txt",
+                code: "",
+                additions: 0,
+                deletions: 0,
+            },
+        ]);
+    });
+
+    it.each([
+        "",
+        "*** Begin Patch\n*** Add File: a.txt\n+unfinished",
+        "*** Begin Patch\n*** Add File: a.txt\n+valid\n*** Update File: b.txt\n@@\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: a.txt\n-unsupported body\n*** End Patch",
+        "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\ntrailing text",
+    ])("keeps an incomplete or malformed patch as raw input (%j)", (patch) => {
+        const presentation = presentToolCall(
+            makeToolCall({
+                name: "apply_patch",
+                arguments: JSON.stringify({ patch }),
+                status: "failed",
+                error: "无法执行补丁",
+            }),
+        );
+        expect(presentation).toMatchObject({
+            status: "error",
+            failureReason: "无法执行补丁",
+            patchFiles: undefined,
+            detailCode: { title: "原始补丁", code: patch },
         });
     });
 
@@ -647,7 +858,7 @@ describe("agent UI presentation helpers", () => {
             makeToolCall({
                 name: "apply_patch",
                 arguments: JSON.stringify({
-                    patch: "*** Begin Patch\n*** Update File: a.ts\n-x\n+y\n+z\n*** Update File: b.ts\n+w\n*** End Patch",
+                    patch: "*** Begin Patch\n*** Update File: a.ts\n@@\n-x\n+y\n+z\n*** Update File: b.ts\n@@\n+w\n*** End Patch",
                 }),
             }),
         );
@@ -655,11 +866,15 @@ describe("agent UI presentation helpers", () => {
             target: "a.ts 等 2 个文件",
             additions: 3,
             deletions: 1,
-            detailCode: {
-                title: "补丁内容",
-                language: "plaintext",
-                isDiff: true,
-            },
+            patchFiles: [
+                {
+                    path: "a.ts",
+                    additions: 2,
+                    deletions: 1,
+                    code: "-x\n+y\n+z",
+                },
+                { path: "b.ts", additions: 1, deletions: 0, code: "+w" },
+            ],
         });
 
         const stdinWrite = presentToolCall(

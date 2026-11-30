@@ -10,6 +10,10 @@ typedef struct {
     size_t length, capacity;
     int failed;
 } ar_buffer;
+typedef struct {
+    size_t old_start, old_count, new_start, new_count;
+} ar_patch_range;
+char *ar_patch_diff(const char *before, const char *after, const ar_patch_range *ranges, size_t count);
 static inline void append(ar_buffer *b, const char *text, size_t n) {
     if (b->failed)
         return;

@@ -11,6 +11,11 @@ typedef struct {
 } Lines;
 typedef struct {
     char *path, *move, *content;
+    char *before, *diff;
+    const char *display_path, *display_move;
+    ar_patch_range *ranges;
+    size_t range_count;
+    int diff_failed;
     int action;
 } Operation;
 static void lines_free(Lines *l) {
@@ -121,10 +126,62 @@ static char *target(const char *path, const char *root, int escalated) {
     }
     return result;
 }
+static void record_diff_range(Operation *op, ar_patch_range range) {
+    if (op->diff_failed)
+        return;
+    ar_patch_range *next = op->range_count < 2000 ? realloc(op->ranges, (op->range_count + 1) * sizeof(*next)) : NULL;
+    if (!next) {
+        op->diff_failed = 1;
+        return;
+    }
+    op->ranges = next;
+    op->ranges[op->range_count++] = range;
+}
+// Context entries copy known source lines verbatim. Keep those anchors so equal
+// neighbouring lines cannot shift an insertion or deletion during comparison.
+static void record_hunk_ranges(Operation *op, const Lines *patch, size_t first, size_t end,
+                               size_t old_start, size_t new_start, int check_last_ending) {
+    ar_patch_range range = {old_start, 0, new_start, 0};
+    for (size_t i = first; i < end; ++i) {
+        char sign = patch->items[i][0];
+        if (sign == ' ' && !(check_last_ending && i + 1 == end)) {
+            if (range.old_count || range.new_count)
+                record_diff_range(op, range);
+            range.old_start += range.old_count + 1;
+            range.new_start += range.new_count + 1;
+            range.old_count = range.new_count = 0;
+        } else {
+            range.old_count += sign != '+';
+            range.new_count += sign != '-';
+        }
+    }
+    if (range.old_count || range.new_count)
+        record_diff_range(op, range);
+}
+static void append_diff(ar_buffer *output, const Operation *op) {
+    if (!op->diff || output->length > 60 * 1024) {
+        output->failed = 1;
+        return;
+    }
+    if (output->length)
+        puts_buffer(output, ",");
+    puts_buffer(output, "{\"path\":");
+    quoted(output, op->display_path);
+    puts_buffer(output, ",\"operation\":");
+    quoted(output, op->action == 1 ? "add" : op->action == 2 ? "delete" : "update");
+    if (op->display_move) {
+        puts_buffer(output, ",\"move_to\":");
+        quoted(output, op->display_move);
+    }
+    puts_buffer(output, ",\"unified_diff\":");
+    quoted(output, op->diff);
+    puts_buffer(output, "}");
+}
 static char *patch_run(const char *text, const char *root, int escalated, int apply) {
     Lines patch = {0}, changed = {0};
+    ar_buffer diffs = {0};
     Operation *ops = NULL;
-    size_t count = 0;
+    size_t count = 0, prepared_diff_bytes = 0;
     const char *error = NULL;
     if (strlen(text) > 262144 || split(&patch, text)) {
         error = "补丁过大或内存不足";
@@ -161,6 +218,7 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
         Operation *op = &ops[count++];
         memset(op, 0, sizeof(*op));
         op->action = action;
+        op->display_path = path;
         op->path = target(path, root, escalated);
         if (!op->path) {
             error = "补丁路径无效或越界";
@@ -171,7 +229,8 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
                 error = "移动文件格式无效";
                 goto done;
             }
-            op->move = target(patch.items[i++] + 13, root, escalated);
+            op->display_move = patch.items[i++] + 13;
+            op->move = target(op->display_move, root, escalated);
             if (!op->move) {
                 error = "移动路径无效或越界";
                 goto done;
@@ -217,9 +276,13 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
                 error = "内存不足";
                 goto done;
             }
-            free(raw);
+            if (apply)
+                op->before = raw;
+            else
+                free(raw);
         }
         size_t cursor = 0;
+        size_t previous_old_end = 0, previous_new_end = 0;
         while (i + 1 < patch.count && strncmp(patch.items[i], "*** Add File: ", 14) &&
                strncmp(patch.items[i], "*** Delete File: ", 17) &&
                strncmp(patch.items[i], "*** Update File: ", 17)) {
@@ -251,7 +314,7 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
                 }
                 cursor = found + 1;
             }
-            size_t start_entries = ++i, old_count = 0, new_count = 0;
+            size_t start_entries = ++i, old_count = 0, new_count = 0, context_count = 0;
             int eof = 0;
             while (i + 1 < patch.count) {
                 line = patch.items[i];
@@ -262,6 +325,8 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
                 }
                 if (*line != '+' && *line != '-' && *line != ' ')
                     break;
+                if (*line == ' ')
+                    context_count++;
                 if (*line != '+')
                     old_count++;
                 if (*line != '-')
@@ -291,6 +356,19 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
             if (found > original.count) {
                 error = "补丁上下文不匹配";
                 break;
+            }
+            if (apply && prepared_diff_bytes < 60 * 1024) {
+                size_t old_start = previous_old_end + (found - previous_new_end);
+                if (old_count == context_count || new_count == context_count) {
+                    record_hunk_ranges(op, &patch, start_entries, i - (size_t)eof, old_start, found,
+                                       !ending && found + old_count == original.count);
+                } else {
+                    // Mixed replacements may cancel even across an anchor. Compare
+                    // the whole matched region for the actual net change.
+                    record_diff_range(op, (ar_patch_range){old_start, old_count, found, new_count});
+                }
+                previous_old_end = old_start + old_count;
+                previous_new_end = found + new_count;
             }
             Lines replacement = {0};
             for (size_t k = 0; k < found; ++k)
@@ -332,6 +410,15 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
             error = "内存不足";
         if (error)
             goto done;
+        if (apply && !op->diff_failed && prepared_diff_bytes < 60 * 1024) {
+            op->diff = ar_patch_diff(op->before ? op->before : "", op->content, op->ranges, op->range_count);
+            if (op->diff)
+                prepared_diff_bytes += strlen(op->diff) + strlen(op->display_path) + 1;
+        }
+        free(op->before);
+        op->before = NULL;
+        free(op->ranges);
+        op->ranges = NULL;
     }
     if (!count) {
         error = "补丁没有文件操作";
@@ -360,19 +447,24 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
             }
         }
         if (line_add(&changed, path, strlen(path))) {
+            diffs.failed = 1;
             error = "内存不足";
             break;
         }
         if (op->move) {
             if (ar_remove_file(op->path)) {
+                diffs.failed = 1;
                 error = "删除移动源文件失败";
                 break;
             }
             if (line_add(&changed, op->path, strlen(op->path))) {
+                diffs.failed = 1;
                 error = "内存不足";
                 break;
             }
         }
+        if (!diffs.failed)
+            append_diff(&diffs, op);
     }
 done:;
     ar_buffer json = {0};
@@ -384,11 +476,25 @@ done:;
             puts_buffer(&json, ",");
         quoted(&json, changed.items[i]);
     }
-    puts_buffer(&json, "]}");
+    puts_buffer(&json, "]");
+    // A diff is optional. Keep the execution result within the desktop worker's
+    // 64 KiB JSON capture without truncating a diff or changing the write result.
+    if (diffs.failed || (diffs.length && json.length + diffs.length > 60 * 1024)) {
+        puts_buffer(&json, ",\"patch_diff_omitted\":true");
+    } else if (diffs.length) {
+        puts_buffer(&json, ",\"patch_diffs\":[");
+        append(&json, diffs.text, diffs.length);
+        puts_buffer(&json, "]");
+    }
+    puts_buffer(&json, "}");
+    free(diffs.text);
     for (size_t i = 0; i < count; ++i) {
         free(ops[i].path);
         free(ops[i].move);
         free(ops[i].content);
+        free(ops[i].before);
+        free(ops[i].diff);
+        free(ops[i].ranges);
     }
     free(ops);
     lines_free(&patch);

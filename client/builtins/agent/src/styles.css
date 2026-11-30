@@ -6,6 +6,62 @@
 .user-message {
     white-space: pre-wrap;
 }
+.agent-applied-diff {
+    min-inline-size: 0;
+    overflow: clip;
+}
+.agent-applied-diff .agent-diff-header {
+    background: var(--color-background-muted);
+    border-block-end: var(--border-width, 1px) solid var(--color-border);
+}
+.agent-applied-diff .agent-diff-title {
+    min-inline-size: 0;
+}
+.agent-applied-diff .agent-diff-scroll {
+    max-block-size: 24em;
+}
+.agent-applied-diff .agent-diff-lines {
+    margin: 0;
+    min-inline-size: 100%;
+    inline-size: max-content;
+    white-space: pre;
+    tab-size: 4;
+    font: var(--text-code-size) / var(--text-code-leading)
+        var(--font-family-code);
+}
+.agent-applied-diff .agent-diff-row {
+    color: var(--color-text-primary);
+    min-block-size: 1lh;
+}
+.agent-applied-diff .agent-diff-add {
+    background: var(--color-syntax-added);
+    --agent-diff-edge: var(--color-text-success);
+}
+.agent-applied-diff .agent-diff-delete {
+    background: var(--color-syntax-removed);
+    --agent-diff-edge: var(--color-text-error);
+}
+.agent-applied-diff .agent-diff-gutter {
+    box-sizing: content-box;
+    flex: none;
+    min-inline-size: calc(var(--agent-diff-digits) * 1ch + 2ch);
+    padding-inline: var(--spacing-1);
+    border-inline-start: var(--spacing-1) solid
+        var(--agent-diff-edge, transparent);
+    border-inline-end: var(--border-width, 1px) solid
+        var(--color-background-card);
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+}
+.agent-applied-diff .agent-diff-content,
+.agent-applied-diff .agent-diff-fold {
+    padding-inline: var(--spacing-2);
+}
+.agent-applied-diff .agent-diff-fold {
+    color: var(--color-text-secondary);
+    background: var(--color-background-muted);
+}
 .astryx-chat-composer-drawer.composer-drawer {
     --composer-drawer-tuck: var(--spacing-4);
     --composer-drawer-radius: calc(var(--radius-container) + var(--spacing-1));

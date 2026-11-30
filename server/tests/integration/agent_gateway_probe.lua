@@ -9,7 +9,22 @@ local function last(session)
     return session.messages[#session.messages]
 end
 
-local function chat_flow(login)
+local function check_failure_log(path, session, stage, reason)
+    local file <close> = assert(io.open(path))
+    local id = last(session).run_id
+    local expected = "[agent.session] run session=" .. session.id .. " run=" .. id ..
+        " stage=" .. stage .. " reason=" .. reason
+    for line in file:lines() do
+        local start = line:find(expected, 1, true)
+        if start then
+            support.equal(line:sub(start), expected)
+            return
+        end
+    end
+    error("找不到任务失败日志 " .. id)
+end
+
+local function chat_flow(login, app_log)
     local client, snapshot, username = login()
     support.equal(#snapshot.chat_sessions, 0)
     local first = client:send_message(nil, "[e2e:success]")
@@ -26,10 +41,13 @@ local function chat_flow(login)
     local failed = restored:send_message(session_id, "[e2e:error]")
     support.equal(last(failed).status, enum.message_status.failed)
     support.equal(last(failed).ret, 17)
+    check_failure_log(app_log, failed, "request_model", "LLM 响应失败 server_error")
     local retry = restored:request("AgentChatReq", { session_id = session_id, retry_run_id = last(failed).run_id })
     support.equal(#retry.chat_session.session.messages, #failed.messages)
     support.equal(last(retry.chat_session.session).id, last(failed).id)
-    support.equal(last(restored:wait_run(retry.chat_session.session.run_id)).status, enum.message_status.failed)
+    local retried = restored:wait_run(retry.chat_session.session.run_id)
+    support.equal(last(retried).status, enum.message_status.failed)
+    check_failure_log(app_log, retried, "request_model", "LLM 响应失败 server_error")
     support.equal(last(restored:send_message(session_id, "[e2e:stall]", 1000)).status, enum.message_status.failed)
     support.equal(last(restored:send_message(session_id, "[e2e:success]")).content, "E2E 成功")
     restored:close()
@@ -217,7 +235,7 @@ local function project_flow(login)
     phone:close()
 end
 
-local function desktop_flow(login)
+local function desktop_flow(login, app_log)
     local desktop, _, username = login()
     local phone = login(username)
     support.equal(desktop:request("AgentDesktopRegisterReq", {
@@ -237,6 +255,15 @@ local function desktop_flow(login)
     local complete = phone:wait_run(accepted.chat_session.session.run_id)
     support.equal(last(complete).content, "E2E 成功")
     for _, event in ipairs(phone.events) do assert(event.name ~= "AgentExecutionActionNtf") end
+    local next_run = desktop:request("AgentChatReq", { session_id = complete.id, text = "检查项目" })
+    local project = desktop:wait_for(function(event) return event.name == "AgentExecutionActionNtf" end).payload
+    support.equal(desktop:request("AgentExecutionResultReq", {
+        request_id = project.request_id,
+        result = '{"ok":false,"error":"项目规则读取失败或超出上限: /private/secret-path"}'
+    }).ret, 1)
+    local failed = desktop:wait_run(next_run.chat_session.session.run_id)
+    support.equal(last(failed).error.message, "对话请求失败，请稍后重试")
+    check_failure_log(app_log, failed, "load_project", "项目规则读取失败或超出上限")
     desktop:close()
     phone:wait_for(function(event)
         return event.name == "AgentDesktopUpdatedNtf" and not event.payload.device.online
@@ -321,6 +348,9 @@ function M.run(config)
             end
             local patch = assert(calls.apply_patch, "缺少补丁记录")
             assert(table.concat(patch.changed_files, "\n"):find("probe.txt", 1, true), "缺少实际修改的文件")
+            local diff = assert(patch.patch_diffs and patch.patch_diffs[1], "缺少执行差异")
+            support.equal(diff.operation, "add")
+            assert(diff.unified_diff:find("@@ -0,0 +1,1 @@\n+dispatch-ok\n", 1, true), "缺少新增行号与内容")
             local command = assert(calls.exec_command, "缺少启动记录")
             local input = assert(calls.write_stdin, "缺少终端输入记录")
             assert(command.process_id ~= "" and input.process_id == command.process_id, "未续用同一个进程")
@@ -361,10 +391,10 @@ function M.run(config)
             return
         end
         protocol_flow(connect)
-        chat_flow(login)
+        chat_flow(login, config.app_log)
         multi_user_flow(login)
         project_flow(login)
-        desktop_flow(login)
+        desktop_flow(login, config.app_log)
         app_center_flow(login, config)
         print("网关测试通过：用户路由、离线恢复、多端同步、并发、" ..
             "上下文、取消、重试与协议边界")

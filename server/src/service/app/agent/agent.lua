@@ -87,6 +87,7 @@ function Agent:_chat(user_input, on_text_delta, run)
     )
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
 
+    run.stage = "initialize_tools"
     if self.options and not self.tools then
         self.tools = require("agent.tools"):new(self.options, self.permission_llm_config)
     end
@@ -94,6 +95,7 @@ function Agent:_chat(user_input, on_text_delta, run)
     if not turn then
         -- 新任务读取失败时也不能误复用上一次失败任务的轮次。
         self.turn = nil
+        run.stage = "load_project"
         local instructions = self.tools and
             self.tools.runtime:project(run, self.options.project_instructions_max_bytes or 32768)
         turn = {
@@ -109,6 +111,7 @@ function Agent:_chat(user_input, on_text_delta, run)
     end
     self.turn = turn
     while true do
+        run.stage = "request_model"
         local options = self.tools and { tools = self.options.tool_registry.specs, parallel_tool_calls = false } or nil
         local ok, text, err, response = pcall(self.llm.stream, self.llm,
             table.copy(turn.messages), on_text_delta, run, options)
@@ -120,6 +123,7 @@ function Agent:_chat(user_input, on_text_delta, run)
             self.turn = nil
             return nil, "用户已取消生成"
         end
+        run.stage = "process_response"
         response = response or { output = { { role = "assistant", content = text } }, calls = {} }
         local tool_position = #response.calls > 0 and run:next_position() or nil
         local start = run.context_count or #self.messages
@@ -133,6 +137,7 @@ function Agent:_chat(user_input, on_text_delta, run)
             -- 每次完整模型响应只追加本轮新增的上下文。
             local items = {}
             for i = start + 1, #turn.messages do items[#items + 1] = turn.messages[i] end
+            run.stage = "save_response"
             run.owner:record("response", {
                 run = run.id,
                 items = items,
@@ -151,6 +156,7 @@ function Agent:_chat(user_input, on_text_delta, run)
         -- 从第一条工具调用开始保留事实，失败和取消不再回滚已经发生的动作。
         self.messages, self.project_instructions = turn.messages, turn.project_instructions
         for _, call in ipairs(response.calls) do
+            run.stage = "execute_tool"
             local saved = turn.results[call.call_id]
             local result
             if saved then
@@ -180,6 +186,7 @@ function Agent:_chat(user_input, on_text_delta, run)
             end
             if run.owner and not saved then
                 local records = run.assistant.tool_calls or {}
+                run.stage = "save_tool_result"
                 run.owner:record("result", {
                     run = run.id,
                     id = call.call_id,

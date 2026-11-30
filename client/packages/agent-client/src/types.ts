@@ -10,6 +10,12 @@ export interface ReasoningBlock {
     text: string;
     status: string;
 }
+export interface PatchFileDiff {
+    path: string;
+    operation: "add" | "delete" | "update";
+    move_to?: string;
+    unified_diff: string;
+}
 export interface ToolCall {
     position: number;
     id: string;
@@ -23,6 +29,8 @@ export interface ToolCall {
     exit_code?: number;
     truncated: boolean;
     changed_files: string[];
+    patch_diffs?: PatchFileDiff[];
+    patch_diff_omitted?: boolean;
     error: string;
     process_id: string;
     run_id: string;

@@ -324,6 +324,7 @@ local function restore_session(chat, id, rows)
                 if tool then
                     tool.status, tool.error, tool.output = "interrupted", "执行中断，结果无法确认", ""
                     tool.changed_files, tool.exit_code = {}, nil
+                    tool.patch_diffs, tool.patch_diff_omitted = nil, nil
                 end
             end
             table.insert(s.messages, {

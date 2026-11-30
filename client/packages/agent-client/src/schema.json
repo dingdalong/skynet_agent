@@ -338,6 +338,14 @@
                     "name": { "id": 2, "type": "string" }
                   }
                 },
+                "PatchFileDiff": {
+                  "fields": {
+                    "move_to": { "id": 3, "type": "string" },
+                    "operation": { "id": 2, "type": "string" },
+                    "path": { "id": 1, "type": "string" },
+                    "unified_diff": { "id": 4, "type": "string" }
+                  }
+                },
                 "ReasoningBlock": {
                   "fields": {
                     "id": { "id": 1, "type": "string" },
@@ -387,6 +395,12 @@
                     "id": { "id": 1, "type": "string" },
                     "name": { "id": 2, "type": "string" },
                     "output": { "id": 7, "type": "string" },
+                    "patch_diff_omitted": { "id": 19, "type": "bool" },
+                    "patch_diffs": {
+                      "id": 18,
+                      "rule": "repeated",
+                      "type": "PatchFileDiff"
+                    },
                     "permission_allowed": {
                       "id": 17,
                       "options": { "proto3_optional": true },

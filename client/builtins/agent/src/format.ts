@@ -8,6 +8,12 @@ import type {
     LocalContext,
     ToolCall,
 } from "@skynet/agent-client/types";
+import {
+    parseApplyPatch,
+    presentAppliedPatch,
+    type AppliedPatchFile,
+    type PatchFile,
+} from "./patch";
 
 const VALID_TIMESTAMP_FLOOR_MS = 946_684_800_000;
 const DAY_MS = 86_400_000;
@@ -491,43 +497,6 @@ function truncateLine(text: string, maxLength = 88): string {
     return `${firstLine.slice(0, maxLength - 1)}…`;
 }
 
-export interface PatchSummary {
-    files: string[];
-    additions: number;
-    deletions: number;
-}
-
-export function parsePatchSummary(patchText: string): PatchSummary {
-    const files: string[] = [];
-    let additions = 0;
-    let deletions = 0;
-    let inFileBody = false;
-
-    for (const line of patchText.split(/\r?\n/)) {
-        const fileMatch = line.match(
-            /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/,
-        );
-        if (fileMatch) {
-            const filePath = fileMatch[1].trim();
-            if (filePath && !files.includes(filePath)) files.push(filePath);
-            inFileBody = true;
-            continue;
-        }
-        if (line.startsWith("*** ")) {
-            if (line.startsWith("*** End Patch")) inFileBody = false;
-            continue;
-        }
-        if (!inFileBody) continue;
-        if (line.startsWith("+") && !line.startsWith("+++")) {
-            additions += 1;
-        } else if (line.startsWith("-") && !line.startsWith("---")) {
-            deletions += 1;
-        }
-    }
-
-    return { files, additions, deletions };
-}
-
 export type AssistantPart =
     | {
           kind: "reasoning";
@@ -607,11 +576,12 @@ export interface ToolCallPresentation {
     errorMessage?: string;
     failureReason?: string;
     permission?: { allowed: boolean; reason: string };
+    patchFiles?: PatchFile[];
+    appliedPatchFiles?: AppliedPatchFile[];
     detailCode?: {
         title: string;
         language: string;
         code: string;
-        isDiff?: boolean;
     };
     justification?: string;
     terminalSessionId?: string;
@@ -766,27 +736,49 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
     }
 
     if (tool.name === "apply_patch" && typeof parsed?.patch === "string") {
-        const summary = parsePatchSummary(parsed.patch);
+        const patchFiles = parseApplyPatch(parsed.patch);
+        const appliedPatchFiles = presentAppliedPatch(
+            tool.patch_diffs,
+            patchFiles,
+        );
+        const displayedFiles =
+            appliedPatchFiles?.map((file) => ({
+                ...file,
+                moveTo: file.move_to,
+            })) ?? patchFiles;
         const files =
-            tool.changed_files.length > 0 ? tool.changed_files : summary.files;
+            displayedFiles?.map(({ path, moveTo }) =>
+                moveTo ? `${path} → ${moveTo}` : path,
+            ) ?? tool.changed_files;
         const target =
             files.length === 1
                 ? files[0]
                 : files.length > 1
-                  ? `${directoryBasename(files[0])} 等 ${files.length} 个文件`
+                  ? `${directoryBasename(displayedFiles?.[0].path ?? files[0])} 等 ${files.length} 个文件`
                   : tool.working_directory || undefined;
         return {
             ...presentation,
             target,
-            additions: summary.additions > 0 ? summary.additions : undefined,
-            deletions: summary.deletions > 0 ? summary.deletions : undefined,
+            additions:
+                displayedFiles?.reduce(
+                    (sum, file) => sum + file.additions,
+                    0,
+                ) || undefined,
+            deletions:
+                displayedFiles?.reduce(
+                    (sum, file) => sum + file.deletions,
+                    0,
+                ) || undefined,
             justification,
-            detailCode: {
-                title: "补丁内容",
-                language: "plaintext",
-                code: parsed.patch,
-                isDiff: true,
-            },
+            patchFiles: appliedPatchFiles ? undefined : patchFiles,
+            appliedPatchFiles,
+            detailCode: displayedFiles
+                ? undefined
+                : {
+                      title: "原始补丁",
+                      language: "plaintext",
+                      code: parsed.patch,
+                  },
         };
     }
 

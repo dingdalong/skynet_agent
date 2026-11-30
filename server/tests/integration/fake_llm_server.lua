@@ -102,7 +102,7 @@ function FakeModel:_stream(request, payload)
         event(request, {
             type = "response.failed",
             response = {
-                status = "failed", error = { message = "E2E 假模型失败" },
+                status = "failed", error = { code = "server_error", message = "E2E 假模型失败 Bearer private-fixture-token" },
             }
         })
         assert(socket.write(request.id, "0\r\n\r\n"))

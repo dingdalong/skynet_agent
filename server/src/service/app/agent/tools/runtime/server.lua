@@ -38,7 +38,7 @@ function Server:project_result(task, run)
     assert(not run.cancelled, "任务已取消")
     assert(process.exit_code == 0 and not process.truncated, "项目执行环境不可用")
     local result = json.decode(process.pending)
-    assert(result.ok ~= false, result.error)
+    if task.kind ~= "patch" then assert(result.ok ~= false, result.error) end
     return result
 end
 
@@ -62,7 +62,8 @@ end
 function Server:execute(tool, action, run, record)
     if self.container_project and action.name == "apply_patch" then
         local result = self:project_result({ kind = "patch", patch = action.args.patch }, run)
-        record.changed_files, record.status = result.changed_files, "completed"
+        record.changed_files, record.error = result.changed_files or {}, result.error
+        record.status = result.ok == false and "failed" or "completed"
         return result
     end
     return tool.execute(action, self, run, record)

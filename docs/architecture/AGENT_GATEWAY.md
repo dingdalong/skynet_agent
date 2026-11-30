@@ -370,6 +370,11 @@ Agent 在自己的 Lua VM 内安装 `service/app/agent/llm/openai/` 中的传输
 主模型与权限模型各持有独立实例；SDK 适配和单次 HTTP 请求的取消状态由同模块的
 `Base.Client`、`Base.Request` 管理，类表从模块导出以支持原位热修。`agent.Run` 管理整轮任务。
 
+服务端按 run ID 记录失败阶段和原因。在 Agent 日志中查找 `run=<任务 ID>`，
+`stage=load_project` 表示读取项目规则，`stage=request_model` 表示请求模型，
+`save_` 开头的阶段表示写入会话记录。原因保留 HTTP 状态、已知供应商错误码或已识别的本地异常，
+省略原始响应、对话正文和项目路径。重试使用新的 run ID。
+
 助手消息按首次出现的顺序展示主模型的思考、正文片段和工具。位置在消息内递增，
 同一次模型响应发起的工具共享一个位置并折叠成组。工具状态更新沿用原位置。
 `AgentReasoningDeltaNtf.block.text` 为新增文本，

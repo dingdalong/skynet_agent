@@ -129,6 +129,8 @@ final class LocalExecutionTests: XCTestCase {
         XCTAssertEqual(prepared["ok"] as? Bool, true)
         let applied = try action("execute", ["name": "apply_patch", "args": ["patch": patch]])
         XCTAssertEqual(applied["ok"] as? Bool, true, "\(applied)")
+        let diffs = try XCTUnwrap(applied["patch_diffs"] as? [[String: Any]])
+        XCTAssertEqual(diffs.first?["unified_diff"] as? String, "@@ -0,0 +1,1 @@\n+LOCAL_NATIVE_OK\n")
         XCTAssertEqual(
             try String(contentsOf: project.appendingPathComponent("native.txt"), encoding: .utf8),
             "LOCAL_NATIVE_OK\n")

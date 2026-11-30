@@ -1,5 +1,6 @@
 import {
     Avatar,
+    Badge,
     Banner,
     Button,
     Card,
@@ -42,6 +43,8 @@ import {
     type AssistantPart,
     type ToolCallPresentation,
 } from "./format";
+import type { PatchFile } from "./patch";
+import { AppliedPatchDiff, PatchCopyButton } from "./PatchDiff";
 
 const safeContent: Partial<MarkdownComponents> = {
     link: ({ href, children }) => (
@@ -83,6 +86,57 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
                 </Markdown>
             </Card>
         </Collapsible>
+    );
+}
+
+function PatchFileDiff({ file }: { file: PatchFile }) {
+    const title = file.moveTo ? `${file.path} → ${file.moveTo}` : file.path;
+    const copyButton = <PatchCopyButton title={title} text={file.patch} />;
+    if (!file.code) {
+        return (
+            <Card variant="muted" padding={2}>
+                <HStack vAlign="center" gap={2}>
+                    <Text type="code">{title}</Text>
+                    <Text type="supporting" color="secondary">
+                        {file.operation === "Delete"
+                            ? "删除文件"
+                            : file.moveTo
+                              ? "移动文件"
+                              : "新建空文件"}
+                    </Text>
+                    {copyButton}
+                </HStack>
+            </Card>
+        );
+    }
+    const language = /\.([a-z\d]+)$/i.exec(file.moveTo ?? file.path)?.[1];
+    return (
+        <CodeBlock
+            title={title}
+            language={language?.toLowerCase()}
+            hasLanguageLabel={false}
+            hasLineNumbers={file.operation === "Add"}
+            isDiff
+            hasCopyButton={false}
+            endContent={
+                <HStack vAlign="center" gap={2}>
+                    {file.additions > 0 && (
+                        <Badge variant="success" label={`+${file.additions}`} />
+                    )}
+                    {file.deletions > 0 && (
+                        <Badge variant="error" label={`−${file.deletions}`} />
+                    )}
+                    {copyButton}
+                </HStack>
+            }
+            code={file.code}
+            width="100%"
+            size="sm"
+            maxHeight={360}
+            isCollapsible
+            collapsibleThreshold={20}
+            isWrapped
+        />
     );
 }
 
@@ -169,31 +223,41 @@ function ToolDetails({
                         </Text>
                     </MetadataListItem>
                 )}
-                {tool.changed_files.length > 0 && (
-                    <MetadataListItem label="修改文件">
-                        <VStack gap={1}>
-                            {tool.changed_files.map((file) => (
-                                <Text type="code" key={file}>
-                                    {file}
-                                </Text>
-                            ))}
-                        </VStack>
-                    </MetadataListItem>
-                )}
+                {!presentation.appliedPatchFiles &&
+                    tool.changed_files.length > 0 && (
+                        <MetadataListItem label="修改文件">
+                            <VStack gap={1}>
+                                {tool.changed_files.map((file) => (
+                                    <Text type="code" key={file}>
+                                        {file}
+                                    </Text>
+                                ))}
+                            </VStack>
+                        </MetadataListItem>
+                    )}
             </MetadataList>
+            {tool.patch_diff_omitted && (
+                <Banner
+                    status="warning"
+                    title="无法展示文件差异，以下为原始补丁预览"
+                />
+            )}
+            {presentation.appliedPatchFiles?.map((file, index) => (
+                <AppliedPatchDiff key={`${index}:${file.path}`} file={file} />
+            ))}
+            {presentation.patchFiles?.map((file, index) => (
+                <PatchFileDiff key={`${index}:${file.path}`} file={file} />
+            ))}
             {presentation.detailCode && (
                 <CodeBlock
                     title={presentation.detailCode.title}
                     language={presentation.detailCode.language}
-                    isDiff={presentation.detailCode.isDiff}
                     code={presentation.detailCode.code}
                     width="100%"
                     size="sm"
-                    maxHeight={presentation.detailCode.isDiff ? 360 : 280}
+                    maxHeight={280}
                     isCollapsible
-                    collapsibleThreshold={
-                        presentation.detailCode.isDiff ? 20 : 16
-                    }
+                    collapsibleThreshold={16}
                     isWrapped
                 />
             )}

@@ -127,7 +127,7 @@ App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册�
 
 Agent 更新后运行 `make -C server test-live`。它构建当前工作区的 Agent，连接当前 Compose 项目正在使用的 Gateway，列出本次构建、已批准、运行中的镜像 ID，以及待审申请编号和对应的镜像 ID。版本一致后，用 `local-agent-e2e` 用户打开会话、读取最近一页并请求更早的消息。首次没有历史时会用真实模型创建一轮样本，后续复用同一用户的数据。测试结束后服务继续运行。涉及模型调用时，用专用账号发送一条新消息验证本次版本。交付时记录实际 Gateway 地址、版本及客户端打开方式；完成手动验收后可用 `./server/control.sh stop` 停止日常服务。
 
-完成 Agent 端到端验收还需执行 `make macos-test-app`，通过 Computer Use 打开测试客户端，登录上一步输出的 Gateway 地址并操作本次改动涉及的功能。例如验收历史分页时，选择有多页历史的专用测试账号，打开会话，确认首屏显示最近的消息，再向上翻到开头，核对更早的消息和分页终点。记录实际看到的结果。
+完成 Agent 端到端验收还需执行 `make macos-test-app`，通过 Computer Use 直接打开 `client/test-artifacts/macos/skynet agent test.app`，登录上一步输出的 Gateway 地址并操作本次改动涉及的功能。例如验收历史分页时，选择有多页历史的专用测试账号，打开会话，确认首屏显示最近的消息，再向上翻到开头，核对更早的消息和分页终点。记录实际看到的结果。
 
 要专门验证 Agent 重启前后的真实模型续聊，在仓库根目录执行 `server/tests/integration/live_smoke.sh`。该脚本使用独立的 Compose 项目和测试端口；结束时只清理本轮资源。
 
@@ -188,5 +188,5 @@ Agent 业务按规范从页面连接真实网关、模型并检查结果页面�
 其他平台首次支持时分别验收；共享界面的日常体验以 macOS App 为主。
 
 同一客户端工作区的依赖安装和原生构建串行执行。
-在最新本地 macOS App 上使用 Computer Use 验收工作区交互、WebView 和偏好持久化。
+使用 `make macos-test-app` 构建的 `skynet agent test.app`，通过 Computer Use 验收工作区交互、WebView 和偏好持久化。
 截图、性能报告与脱敏证据统一写入被忽略的 `client/test-artifacts/`，不维护像素基线。

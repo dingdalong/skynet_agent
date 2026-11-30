@@ -102,6 +102,21 @@ describe("Agent 工作区与内置工具", function()
             assert.matches("未知工具", tools:execute({ name = "unknown", arguments = "{}" }, {}, {}, {}).error)
         end)
 
+        it("只把执行差异交给工具展示记录，不放进模型结果", function()
+            local tools = Tools:new({ tool_registry = Tools.discover(), workspace = root, tools = {}, permission = {} },
+                {})
+            tools.runtime.prepare = function(_, _, action) return action end
+            local files = { { path = "notes.md", operation = "update", unified_diff = "@@ -1,0 +2,1 @@\n+added\n" } }
+            tools.runtime.execute = function()
+                return { ok = true, changed_files = { "notes.md" }, patch_diffs = files }
+            end
+            local args = require("cjson").encode({ patch = "*** Begin Patch\n*** End Patch" })
+            local record = {}
+            local result = tools:execute({ name = "apply_patch", arguments = args }, {}, {}, record)
+            assert.are.same({ ok = true, changed_files = { "notes.md" } }, result)
+            assert.are.same(files, record.patch_diffs)
+        end)
+
         for _, invalid in ipairs({
             { fixture:gsub('name = "probe"', 'name = "exec_command"'), "工具名重复" },
             { fixture:gsub("prepare = function", "other = function"), "工具缺少 prepare 或 execute" },

@@ -1,4 +1,5 @@
 local class = require("class")
+local Run = require("agent.run")
 local log = require("log")
 
 ---@alias llm.OnTextDelta fun(delta: string, position: integer?)
@@ -136,6 +137,15 @@ function Base.Request:cancel()
     return self.close_error == nil
 end
 
+-- 同时保留结构化错误码和说明，日志入口只提取可公开的已知错误码。
+local function api_detail(value)
+    if type(value) ~= "table" then return value end
+    if Run.provider_code(value.code) and type(value.message) == "string" then
+        return value.code .. ": " .. value.message
+    end
+    return value.message or value.code
+end
+
 ---@param status integer|string|nil
 ---@param body any
 ---@return string
@@ -144,7 +154,7 @@ local function http_error_message(status, body)
     if type(body) == "table" then
         local api_error = body.error
         if type(api_error) == "table" then
-            detail = api_error.message or api_error.code
+            detail = api_detail(api_error)
         elseif type(api_error) == "string" then
             detail = api_error
         else
@@ -169,7 +179,7 @@ local function terminal_error(event)
         local api_error = response.error
         local detail = api_error
         if type(api_error) == "table" then
-            detail = api_error.message or api_error.code
+            detail = api_detail(api_error)
         end
         return "LLM 响应失败: " .. tostring(detail or response.status or "未知错误")
     end
@@ -177,7 +187,7 @@ local function terminal_error(event)
     ---@type string|table|nil
     local detail = event.message
     if not detail and type(event.error) == "table" then
-        detail = event.error.message or event.error.code
+        detail = api_detail(event.error)
     elseif not detail then
         detail = event.error
     end
@@ -358,6 +368,8 @@ function Base:stream(input, on_text, run, options)
     local on_reasoning, on_block
     local function save_block(block)
         if not run.owner or saved[block] then return end
+        local stage = run.stage
+        run.stage = "save_stream_block"
         run.owner:record("block", {
             run = run.id,
             id = block.id,
@@ -367,6 +379,7 @@ function Base:stream(input, on_text, run, options)
             status = block.status,
             position = block.position
         })
+        run.stage = stage
         saved[block] = true
     end
     local function on_delta(delta, key)

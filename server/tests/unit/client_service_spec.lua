@@ -641,6 +641,29 @@ describe("用户与客户端服务", function()
         assert.are.equal(3, #tasks)
     end)
 
+    it("日志只输出本轮阶段和可公开的原因", function()
+        local run = require("agent.run"):new()
+        run.session_id, run.id = "session-id", "run-id"
+        local logged
+        require("log").info = function(service_name, method, format, ...)
+            assert.are.equal("agent.session", service_name)
+            assert.are.equal("run", method)
+            logged = string.format(format, ...)
+        end
+        for _, item in ipairs({
+            { "LLM HTTP 429: rate_limit_exceeded: Bearer secret", "LLM HTTP 429 rate_limit_exceeded" },
+            { "LLM HTTP 401: api-private-key\n伪造的下一行", "LLM HTTP 401" },
+            { "LLM 响应未完成: max_output_tokens", "LLM 响应未完成 max_output_tokens" },
+            { "LLM 请求超时", "LLM 请求超时" },
+            { "数据库写入未确认", "数据库写入未确认" },
+            { "未知供应商返回的对话或补丁正文", "未分类错误，原始详情已隐藏" },
+            { nil, "缺少错误详情" },
+        }) do
+            run:log_failure("request_model", item[1])
+            assert.are.equal("session=session-id run=run-id stage=request_model reason=" .. item[2], logged)
+        end
+    end)
+
     it("失败历史与错误状态保留，重试原位替换且不污染上下文", function()
         open("a", 100, "alice")
         model.fail = true
@@ -691,7 +714,8 @@ describe("用户与客户端服务", function()
         local session = app.chat.sessions[created.id]
         local run = session.run.id
         local call = { type = "function_call", call_id = "tool", name = "exec_command", arguments = "{}" }
-        local verify = { type = "function_call", call_id = "verify", name = "exec_command", arguments = "{}" }
+        local verify = { type = "function_call", call_id = "verify", name = "apply_patch", arguments = "{}" }
+        local diff = "@@ -5,2 +5,3 @@\n heading\n+inserted\n context\n"
         local rows = {}
         local function append(kind, payload)
             local seq = #rows + 1
@@ -733,7 +757,18 @@ describe("用户与客户端服务", function()
         })
         append("block", { id = "verify-thought", reasoning = true, position = 3, text = "核对结果" })
         append("response", { items = { verify }, calls = { verify }, tool_position = 4, text = "" })
-        append("result", { id = verify.call_id, result = { ok = true, output = "结果" } })
+        append("result", {
+            id = verify.call_id,
+            result = { ok = true, changed_files = { "notes.md" } },
+            tool = {
+                id = verify.call_id,
+                name = verify.name,
+                arguments = verify.arguments,
+                status = "completed",
+                run_id = run,
+                patch_diffs = { { path = "notes.md", operation = "update", unified_diff = diff } }
+            }
+        })
         append("block", { id = "second-reply", position = 6, text = "复" })
         append("block", { id = "first-reply", position = 5, text = "答" })
         append("response", {
@@ -761,6 +796,12 @@ describe("用户与客户端服务", function()
         assert.are.equal("未授权", answer.tool_calls[1].error)
         assert.are.same({ 1, 3 }, { answer.reasoning[1].position, answer.reasoning[2].position })
         assert.are.same({ 2, 4 }, { answer.tool_calls[1].position, answer.tool_calls[2].position })
+        assert.are.equal(diff, answer.tool_calls[2].patch_diffs[1].unified_diff)
+        for _, item in ipairs(restored.saved_context) do
+            if item.call_id == verify.call_id and item.output then
+                assert.is_nil(cjson.decode(item.output).patch_diffs)
+            end
+        end
         assert.are.same({ { position = 5, text = "答" }, { position = 6, text = "复" } }, answer.replies)
         assert.matches("未授权", restored.saved_context[3].output)
     end)

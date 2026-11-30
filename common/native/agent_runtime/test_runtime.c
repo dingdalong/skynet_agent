@@ -13,12 +13,71 @@
             return 1;                                                                                        \
         }                                                                                                    \
     } while (0)
+static int test_patch_diffs(const char *root) {
+    char path[8192];
+    snprintf(path, sizeof path, "%s/report.md", root);
+    const char *before = "first\nheading\n| category |\nseparator\nextra\nspace\nmarker\nold\nlast\n";
+    CHECK(!ar_atomic_write(path, before, strlen(before), 1));
+    const char *patch = "*** Begin Patch\n*** Update File: report.md\n@@\n-| category |\n+dingdalong\n+| category |\n"
+                        "@@\n-old\n+new\n*** End Patch";
+    char *result = ar_prepare_patch(patch, root, 0);
+    CHECK(result && strstr(result, "\"ok\":true") && !strstr(result, "patch_diff"));
+    ar_free(result);
+    result = ar_patch(patch, root, 0);
+    CHECK(result && strstr(result, "\"ok\":true"));
+    CHECK(strstr(result, "\"path\":\"report.md\",\"operation\":\"update\""));
+    CHECK(strstr(result, "@@ -2,2 +2,3 @@\\u000a heading\\u000a+dingdalong\\u000a | category |\\u000a"));
+    CHECK(strstr(result, "@@ -7,3 +8,3 @@\\u000a marker\\u000a-old\\u000a+new\\u000a last\\u000a"));
+    ar_free(result);
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-new\n+new\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "\"unified_diff\":\"\""));
+    ar_free(result);
+    CHECK(!ar_remove_file(path));
+
+    CHECK(!ar_atomic_write(path, "heading\nsame\nend\n", 17, 1));
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n heading\n+same\n same\n end\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "@@ -1,2 +1,3 @@\\u000a heading\\u000a+same\\u000a same\\u000a"));
+    ar_free(result);
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n heading\n same\n-same\n end\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "@@ -2,3 +2,2 @@\\u000a same\\u000a-same\\u000a end\\u000a"));
+    ar_free(result);
+    CHECK(!ar_remove_file(path));
+
+    CHECK(!ar_atomic_write(path, "a\nb", 3, 1));
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-b\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "@@ -1,2 +1,1 @@\\u000a-a\\u000a-b\\u000a\\\\ No newline"));
+    ar_free(result);
+    CHECK(!ar_remove_file(path));
+    CHECK(!ar_atomic_write(path, "a\n\nb", 4, 1));
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-b\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "@@ -1,3 +1,1 @@\\u000a a\\u000a-\\u000a-b"));
+    ar_free(result);
+    CHECK(!ar_remove_file(path));
+
+    result = ar_patch("*** Begin Patch\n*** Add File: report.md\n+new file\n"
+                      "*** Add File: report.md/child\n+cannot write below a file\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "\"ok\":false") && strstr(result, "@@ -0,0 +1,1 @@"));
+    CHECK(!strstr(result, "cannot write below a file"));
+    ar_free(result);
+    result = ar_patch("*** Begin Patch\n*** Delete File: report.md\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "\"operation\":\"delete\"") && strstr(result, "@@ -1,1 +0,0 @@\\u000a-new file"));
+    ar_free(result);
+
+    char big[50 * 1024];
+    memset(big, 'a', sizeof(big));
+    CHECK(!ar_atomic_write(path, big, sizeof(big), 1));
+    result = ar_patch("*** Begin Patch\n*** Delete File: report.md\n*** End Patch", root, 0);
+    CHECK(result && strstr(result, "\"ok\":true") && strstr(result, "\"patch_diff_omitted\":true") && access(path, F_OK));
+    ar_free(result);
+    return 0;
+}
 int main(int argc, char **argv) {
     CHECK(argc == 2);
     char template[] = "/tmp/skynet-core-XXXXXX";
     CHECK(mkdtemp(template));
     char *root = ar_realpath(template);
     CHECK(root);
+    CHECK(!test_patch_diffs(root));
     char file[8192], link[8192], moved[8192];
     snprintf(file, sizeof file, "%s/first", root);
     snprintf(link, sizeof link, "%s/link", root);
@@ -41,6 +100,7 @@ int main(int argc, char **argv) {
     CHECK(!access(file, F_OK) && access(moved, F_OK));
     result = ar_patch(patch, root, 0);
     CHECK(result && strstr(result, "\"ok\":true"));
+    CHECK(strstr(result, "\"move_to\":\"moved\"") && strstr(result, "@@ -1,2 +1,2 @@"));
     ar_free(result);
     char *text = ar_read_file(moved, 128, &length);
     CHECK(text && length == 6 && !memcmp(text, "a\r\nc\r\n", 6));

@@ -290,7 +290,7 @@ function AgentSession:send_message(args, connection)
     self.updated_at = now_ms()
     self.run = run
     self.pending_runs[run] = true
-    local saved = pcall(self.record, self, "ask", {
+    local saved, save_error = pcall(self.record, self, "ask", {
         run = run.id,
         message = run.message_id,
         text = text,
@@ -304,6 +304,7 @@ function AgentSession:send_message(args, connection)
         retry = run.retry
     })
     if not saved then
+        run:log_failure("save_question", save_error)
         self.run = nil
         self.pending_runs[run] = nil
         return failure(error_code.call_fail, "提问未确认，请重新同步会话", true)
@@ -350,7 +351,7 @@ end
 ---@param run agent.Run
 ---@param text string
 function AgentSession:_run_request(run, text)
-    local ok, result = xpcall(function()
+    local ok, result, err = xpcall(function()
         return self.agent:chat(text, function(delta, position) self:_on_delta(run, delta, position) end, run)
     end, debug.traceback)
     -- 终态先释放占用，广播后到达的新请求才能立即开始下一轮。
@@ -363,7 +364,7 @@ function AgentSession:_run_request(run, text)
     if run.cancelled then
         assistant.status = enum.message_status.cancelled
     elseif not ok or not result then
-        log.info("agent.session", "run", "session=%s run=%s 请求失败", self.id, run.id)
+        run:log_failure(run.stage, ok and err or result)
         assistant.status = enum.message_status.failed
         assistant.ret = error_code.call_fail
         assistant.error = { message = "对话请求失败，请稍后重试", retryable = true }
@@ -372,7 +373,7 @@ function AgentSession:_run_request(run, text)
         if not assistant.replies or #assistant.replies == 0 then assistant.content = result end
     end
     self.updated_at = now_ms()
-    local saved = pcall(self.record, self, "finish", {
+    local saved, save_error = pcall(self.record, self, "finish", {
         status = assistant.status,
         run = run.id,
         time = self.updated_at,
@@ -382,6 +383,7 @@ function AgentSession:_run_request(run, text)
     self.run = nil
     self.pending_runs[run] = nil
     if not saved then
+        run:log_failure("save_finish", save_error)
         assistant.status = enum.message_status.failed
         assistant.error = { message = "保存结果未确认，请重新同步", retryable = false }
     end
