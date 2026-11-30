@@ -418,11 +418,9 @@ function Base:stream(input, on_text, run, options)
                 assistant.reasoning[#assistant.reasoning + 1] = block
             end
             block.text = block.text .. delta
-            if complete then
-                block.status = "completed"
-                save_block(block)
-            end
+            if complete then block.status = "completed" end
             run:on_reasoning(block, delta)
+            if complete then save_block(block) end
         end
         on_block = function(key) save_block(replies[key]) end
     end

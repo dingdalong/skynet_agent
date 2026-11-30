@@ -105,6 +105,8 @@ final class ProcessTests: XCTestCase {
         let completed = expectation(description: "commands committed")
         completed.expectedFulfillmentCount = 32
         var results: [Int] = []
+        var workspaceUpdates = 0
+        let observation = host.observe { _ in workspaceUpdates += 1 }
         for _ in 0..<32 {
             host.request(lease: first, kind: "command", input: ["name": "increment"]) { result in
                 do { results.append(try result.get()["result"] as? Int ?? -1) } catch { XCTFail("\(error)") }
@@ -113,6 +115,9 @@ final class ProcessTests: XCTestCase {
         }
         wait(for: [completed], timeout: 8)
         XCTAssertEqual(results, Array(1...32))
+        host.unobserve(observation)
+        XCTAssertEqual(
+            workspaceUpdates, 1, "Only the initial workspace snapshot is needed for app-local commits")
         host.detach(first)
         let reloaded = expectation(description: "new view has durable state")
         var reloadFulfilled = false

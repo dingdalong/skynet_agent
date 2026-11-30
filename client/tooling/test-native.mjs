@@ -26,6 +26,7 @@ const names = [
     "AgentDesktopRegisterReq",
     "AgentCloudProjectCreateReq",
     "AgentChatReq",
+    "AgentMessageCancelReq",
     "AgentSessionModelSetReq",
 ];
 const send = (socket, name, id, body) => {
@@ -259,6 +260,62 @@ server.on("connection", (socket, upgrade) => {
                 ret: 1,
                 chat_session: chat,
             });
+            return;
+        }
+        if (name === "AgentMessageCancelReq") {
+            const chat = snapshot.chat_sessions.find(
+                (item) => item.session.id === request.session_id,
+            );
+            const active = chat?.session;
+            if (!active || active.run_id !== request.run_id)
+                throw Error("Unexpected fixture cancellation");
+            active.messages.at(-1).status = 3;
+            active.messages.at(-1).reasoning[0].status = "cancelled";
+            active.run_id = "";
+            active.revision++;
+            send(socket, "AgentSessionUpdatedNtf", 0, { chat_session: chat });
+            send(socket, "AgentMessageCancelRes", requestId, { ret: 1 });
+            return;
+        }
+        if (name === "AgentChatReq" && request.text === "流式交互验收") {
+            const chat = snapshot.chat_sessions[0];
+            const active = chat.session;
+            active.run_id = "interactive";
+            const thought = {
+                id: "interactive-thought",
+                run_id: active.run_id,
+                position: 1,
+                status: "streaming",
+                text: "",
+            };
+            const reply = {
+                id: "interactive-reply",
+                reasoning: [thought],
+                run_id: active.run_id,
+                role: 2,
+                status: 1,
+                content: "",
+            };
+            active.messages.push(reply);
+            active.revision++;
+            send(socket, "AgentChatRes", requestId, {
+                ret: 1,
+                chat_session: chat,
+            });
+            const stream = setInterval(() => {
+                if (socket.readyState !== socket.OPEN || !active.run_id) {
+                    clearInterval(stream);
+                    return;
+                }
+                const delta = "继续。";
+                thought.text += delta;
+                send(socket, "AgentReasoningDeltaNtf", 0, {
+                    session_id: active.id,
+                    message_id: reply.id,
+                    block: { ...thought, text: delta },
+                    revision: ++active.revision,
+                });
+            }, 50);
             return;
         }
         if (name !== "AgentChatReq") {

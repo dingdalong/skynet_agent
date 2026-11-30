@@ -515,7 +515,8 @@ public final class HostCore {
                 try self.commit(actor, state: value["state"] ?? NSNull(), tasks: tasks)
                 if message["name"] as? String == "$interrupted" { actor.interrupted.removeAll() }
                 reply(.success(["result": value["result"] ?? NSNull(), "revision": actor.revision]))
-                self.publish()
+                let snapshot = self.appSnapshot(id)
+                for (appId, observer) in self.leases.values where appId == id { observer(snapshot) }
                 // Effects start only after a durable commit; failures are events,
                 // never automatic replay of an irreversible side effect.
                 for effect in effects { self.perform(effect, actor: actor) }

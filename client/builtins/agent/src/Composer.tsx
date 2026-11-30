@@ -45,6 +45,7 @@ export function Composer({
     const inputHandle = useRef<ChatComposerInputHandle>(null);
     const [draft, setDraft] = useState(saved);
     const [workspaceError, setWorkspaceError] = useState("");
+    const [stoppingRun, setStoppingRun] = useState("");
     const [projectHint, setProjectHint] = useState(false);
     useLayoutEffect(() => {
         const lastSaved = previous.current;
@@ -69,6 +70,7 @@ export function Composer({
         (item) => item.target === state.selectedId,
     );
     const cancelling =
+        (active && stoppingRun === session.session.run_id) ||
         session?.session.cancelling ||
         pending.some((item) => item.name === "AgentMessageCancelReq");
     const changingModel = pending.find(
@@ -287,12 +289,16 @@ export function Composer({
                 </HStack>
             }
             sendActions={
-                wide &&
-                !coarsePointer &&
-                !active &&
-                !session?.read_only &&
-                !session?.needs_workspace &&
-                !localDirectoryMissing ? (
+                active && cancelling ? (
+                    <Text type="supporting" color="secondary" role="status">
+                        正在停止…
+                    </Text>
+                ) : wide &&
+                  !coarsePointer &&
+                  !active &&
+                  !session?.read_only &&
+                  !session?.needs_workspace &&
+                  !localDirectoryMissing ? (
                     <Text type="supporting" color="secondary">
                         {missingProject
                             ? creating
@@ -309,11 +315,17 @@ export function Composer({
                     aria-disabled={active ? !!cancelling || !online : !canSend}
                     onSend={submit}
                     onStop={() => {
-                        if (active && !cancelling && online)
-                            void send("chat.cancel", {
-                                target: state.selectedId,
-                                runId: session.session.run_id,
-                            });
+                        if (!active || cancelling || !online) return;
+                        const runId = session.session.run_id;
+                        setStoppingRun(runId);
+                        void send("chat.cancel", {
+                            target: state.selectedId,
+                            runId,
+                        }).finally(() =>
+                            setStoppingRun((current) =>
+                                current === runId ? "" : current,
+                            ),
+                        );
                     }}
                 />
             }

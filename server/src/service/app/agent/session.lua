@@ -34,6 +34,7 @@ local config = require("etc.cfg").agent
 ---@field model_id string
 ---@field run agent.Run?
 ---@field pending_runs table<agent.Run, boolean>
+---@field pending_delta table? 尚未广播的同一消息块增量
 ---@field cloud_project string? 云端项目名称，桌面会话使用 execution_target
 ---@field needs_workspace boolean
 ---@field execution_target table?
@@ -77,6 +78,7 @@ function AgentSession:ctor(owner, model_id, target, existing_id, cloud_project)
     self.storage_failed = false
     self.title = "新的会话"
     self.updated_at = now_ms()
+    self.pending_delta = nil
     self.revision = 0
     self.messages = {}
     self.model_id = model_id
@@ -141,8 +143,51 @@ function AgentSession.valid_text(text)
     return type(text) == "string" and text ~= "" and #text <= config.max_message_length and utf8.len(text) ~= nil
 end
 
+-- 一个版本对应一次对外可见的更新；读取快照前先结清增量，避免重连后重复追加文字。
+function AgentSession:_flush_delta()
+    local pending = self.pending_delta
+    if not pending then return end
+    self.pending_delta = nil
+    self.revision = self.revision + 1
+    local body = { session_id = self.id, message_id = pending.message_id, revision = self.revision }
+    local text = table.concat(pending.chunks)
+    if pending.block then
+        body.block = pending.block
+        body.block.text = text
+        self.owner:publish("AgentReasoningDeltaNtf", body)
+    else
+        body.run_id, body.position, body.delta = pending.run_id, pending.position, text
+        self.owner:publish("AgentMessageDeltaNtf", body)
+    end
+end
+
+---@param run agent.Run
+---@param position integer?
+---@param delta string
+---@param block llm.ReasoningBlock?
+function AgentSession:_queue_delta(run, position, delta, block)
+    local pending = self.pending_delta
+    if pending and (pending.run_id ~= run.id or pending.position ~= position
+            or (pending.block and pending.block.id) ~= (block and block.id)) then
+        self:_flush_delta()
+        pending = nil
+    end
+    if not pending then
+        pending = { run_id = run.id, message_id = run.message_id, position = position, chunks = {}, bytes = 0 }
+        self.pending_delta = pending
+        skynet.timeout(10, function()
+            if self.pending_delta == pending then self:_flush_delta() end
+        end)
+    end
+    pending.chunks[#pending.chunks + 1] = delta
+    pending.bytes = pending.bytes + #delta
+    if block then pending.block = table.copy(block) end
+    if pending.bytes >= 16384 or (block and block.status ~= "streaming") then self:_flush_delta() end
+end
+
 ---@return table
 function AgentSession:snapshot(start, finish)
+    self:_flush_delta()
     finish = finish or #self.messages
     start = start or math.max(0, finish - 2)
     local messages = {}
@@ -191,6 +236,7 @@ function AgentSession:history(before)
 end
 
 function AgentSession:_publish()
+    self:_flush_delta()
     self.revision = self.revision + 1
     self.owner:publish("AgentSessionUpdatedNtf", { chat_session = self:snapshot() })
 end
@@ -211,15 +257,7 @@ function AgentSession:set_model(model_id)
 end
 
 function AgentSession:_on_reasoning(run, block, delta)
-    self.revision = self.revision + 1
-    local update = table.copy(block)
-    update.text = delta
-    self.owner:publish("AgentReasoningDeltaNtf", {
-        session_id = self.id,
-        message_id = run.message_id,
-        block = update,
-        revision = self.revision
-    })
+    self:_queue_delta(run, block.position, delta, block)
 end
 
 ---@param args table
@@ -321,15 +359,7 @@ end
 function AgentSession:_on_delta(run, delta, position)
     if run.cancelled then error("用户已取消生成", 0) end
     run.assistant.content = run.assistant.content .. delta
-    self.revision = self.revision + 1
-    self.owner:publish("AgentMessageDeltaNtf", {
-        session_id = self.id,
-        run_id = run.id,
-        message_id = run.assistant.id,
-        delta = delta,
-        position = position,
-        revision = self.revision,
-    })
+    self:_queue_delta(run, position, delta)
 end
 
 ---@param message_id string
@@ -339,6 +369,7 @@ function AgentSession:_on_tool_update(message_id, record)
         self.background_tools[record.id] = nil
         self:record("tool_end", { run = record.run_id, id = record.id, tool = record })
     end
+    self:_flush_delta()
     self.revision = self.revision + 1
     self.owner:publish("AgentToolUpdatedNtf", {
         session_id = self.id,

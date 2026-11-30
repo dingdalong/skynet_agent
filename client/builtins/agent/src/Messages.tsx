@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
     Avatar,
     Badge,
@@ -25,7 +26,6 @@ import {
     useToast,
     type MarkdownComponents,
 } from "@astryxdesign/core";
-import { useStreamingText } from "@astryxdesign/core/hooks";
 import {
     ArrowPathIcon,
     CheckCircleIcon,
@@ -56,6 +56,7 @@ const safeContent: Partial<MarkdownComponents> = {
 };
 
 function Reasoning({ block }: { block: ReasoningBlock }) {
+    const [open, setOpen] = useState(false);
     const streaming = block.status === "streaming";
     const label =
         {
@@ -65,7 +66,8 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
     if (!block.text) return null;
     return (
         <Collapsible
-            defaultIsOpen={false}
+            isOpen={open}
+            onOpenChange={setOpen}
             chevronPosition="start"
             trigger={
                 <HStack gap={1.5} vAlign="center">
@@ -76,15 +78,17 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
                 </HStack>
             }
         >
-            <Card variant="muted" padding={3}>
-                <Markdown
-                    density="compact"
-                    headingLevelStart={4}
-                    components={safeContent}
-                >
-                    {block.text}
-                </Markdown>
-            </Card>
+            {open && (
+                <Card variant="muted" padding={3}>
+                    <Markdown
+                        density="compact"
+                        headingLevelStart={4}
+                        components={safeContent}
+                    >
+                        {block.text}
+                    </Markdown>
+                </Card>
+            )}
         </Collapsible>
     );
 }
@@ -307,29 +311,6 @@ function ToolCalls({ tools }: { tools: ToolCall[] }) {
     );
 }
 
-function AssistantReply({
-    text,
-    isStreaming,
-    reduceMotion,
-}: {
-    text: string;
-    isStreaming: boolean;
-    reduceMotion: boolean;
-}) {
-    const displayedText = useStreamingText(text, isStreaming, {
-        speed: reduceMotion ? "instant" : "fast",
-    });
-    return (
-        <Markdown
-            headingLevelStart={3}
-            components={safeContent}
-            isStreaming={isStreaming}
-        >
-            {displayedText}
-        </Markdown>
-    );
-}
-
 function partKey(part: AssistantPart): string {
     return part.kind === "reasoning"
         ? part.block.id
@@ -462,15 +443,18 @@ export function MessageRow({
                                             );
                                         case "reply":
                                             return (
-                                                <AssistantReply
+                                                <Markdown
                                                     key={partKey(part)}
-                                                    text={part.text}
+                                                    headingLevelStart={3}
+                                                    components={safeContent}
                                                     isStreaming={
                                                         streaming &&
-                                                        part === lastPart
+                                                        part === lastPart &&
+                                                        !reduceMotion
                                                     }
-                                                    reduceMotion={reduceMotion}
-                                                />
+                                                >
+                                                    {part.text}
+                                                </Markdown>
                                             );
                                     }
                                 })}

@@ -8,10 +8,10 @@ local enum = require("enum")
 
 describe("用户与客户端服务", function()
     local scope, service, tasks, events, model, next_id, random_id, templates, template_loads, workspaces
-    local apps, instances, agent_addresses
+    local apps, instances, agent_addresses, timers
     before_each(function()
         tasks, events, next_id, random_id, workspaces = {}, {}, 0, 0, {}
-        instances, agent_addresses = {}, { 1 }
+        instances, agent_addresses, timers = {}, { 1 }, {}
         templates, template_loads = { base = "测试基础提示", permission_judge = "测试权限提示" }, 0
         model = { text = "回答" }
         local Agent = require("class")()
@@ -103,6 +103,7 @@ describe("用户与客户端服务", function()
                         [".websocket_3"] = 300, [".client_1"] = 10, [".client_2"] = 11, [".shared"] = 77 })[name]
                 end,
                 now = function() return 100 end,
+                timeout = function(_, callback) timers[#timers + 1] = callback end,
                 genid = function()
                     next_id = next_id + 1; return next_id
                 end,
@@ -681,6 +682,36 @@ describe("用户与客户端服务", function()
         assert.is_true(coroutine.resume(tasks[2]))
         assert.same({ "问题" }, session.agent.messages)
         assert.are.equal(error_code.invalid_param, send(session.id, "", "a", { retry_run_id = failed_id }).ret)
+    end)
+
+    it("连续生成只推送合并增量，快照、工具与取消均保持版本顺序", function()
+        open("a", 100, "alice")
+        local created = first()
+        local session = apps.alice.chat.sessions[created.id]
+        local run, count = session.run, #events
+        for _ = 1, 100 do session:_on_delta(run, "字", 1) end
+        assert.are.equal(count, #events)
+        timers[1]()
+        local text = string.rep("字", 100)
+        assert.are.equal(text, events[#events].args[4].delta)
+        assert.are.equal(count + 1, #events)
+        session:_on_delta(run, "尾", 1)
+        local page = session:snapshot().session
+        assert.are.equal(text .. "尾", page.messages[2].content)
+        assert.are.equal(page.revision, events[#events].args[4].revision)
+        local block = { id = "b", run_id = run.id, position = 2, status = "streaming" }
+        run:on_reasoning(block, "先")
+        run:on_reasoning(block, "想")
+        session:_on_tool_update(run.message_id, { id = "t", run_id = run.id, status = "running" })
+        assert.are.equal("先想", events[#events - 1].args[4].block.text)
+        assert.are.equal(page.revision + 2, events[#events].args[4].revision)
+        session:_on_delta(run, "末", 3)
+        session:cancel_run({ run_id = run.id })
+        assert.are.equal("末", events[#events - 1].args[4].delta)
+        assert.is_true(events[#events].args[4].chat_session.session.cancelling)
+        count = #events
+        for _, fire in ipairs(timers) do fire() end
+        assert.are.equal(count, #events)
     end)
 
     it("原轮次完成后的工具更新仍定位原消息并复制通知快照", function()

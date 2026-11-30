@@ -121,3 +121,11 @@ Verified · Seen: 1× (2026-11-14)
 区分正在请求、已生效和不同目标。请求期间显示目标，重复输入保持原结果，避免错误横幅挤动聊天内容。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[view.tsx](../../client/builtins/agent/src/view.tsx)
 
 Verified · Seen: 1× (2026-11-14)
+
+<a id="l-135"></a>
+
+### L-135 在持续生成期间验证界面操作
+
+逐个转发模型片段会让客户端反复提交整份状态，工作区跟着广播还会重复测量面板布局。用一批短片段检查通知次数与文字顺序，再在生成尚未结束时展开工具详情、滚动侧栏并点击停止。快照、工具事件和取消都要检查前一批文字是否已经送达。 [服务端回归](../../server/tests/unit/client_service_spec.lua)、[WebKit 交互回归](../../client/native/apple/Tests/SkynetHostCoreTests/WebViewTests.swift)
+
+Verified · Seen: 1× (2026-11-30)

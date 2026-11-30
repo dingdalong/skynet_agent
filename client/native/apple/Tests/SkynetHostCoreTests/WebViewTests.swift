@@ -670,6 +670,29 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.body.textContent.includes('binary✓')")
         try await harness.until("document.documentElement.scrollWidth<=420")
         try await harness.capture(client.appendingPathComponent("test-artifacts/agent-narrow-webkit.png"))
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (() => { const input = document.querySelector('#agent-message [contenteditable]');
+                input.textContent = '流式交互验收'; input.dispatchEvent(new Event('input', {bubbles:true}));
+            })()
+            """)
+        try await harness.until("!document.querySelector('button[aria-label=发送]').disabled")
+        try await harness.click("发送")
+        let liveThought =
+            "document.querySelector('[data-history-message=interactive-reply] button[aria-expanded]')"
+        try await harness.until("\(liveThought)?.getAttribute('aria-expanded') === 'false'")
+        _ = try await harness.web.evaluateJavaScript("\(liveThought).click()")
+        try await harness.until("document.body.innerText.includes('继续。')")
+        _ = try await harness.web.evaluateJavaScript("\(toolGroup).scrollIntoView(); \(toolGroup).click()")
+        try await harness.until(
+            "\(toolGroup)?.getAttribute('aria-expanded') === 'true' && !\(toolRows).inert")
+        _ = try await harness.web.evaluateJavaScript("\(deniedRow).click()")
+        try await harness.until(
+            "\(deniedRow)?.getAttribute('aria-expanded') === 'true' && \(deniedDetails)?.textContent.includes('没有本次操作的授权') && document.body.textContent.includes('继续。继续。')"
+        )
+        try await harness.click("停止")
+        try await harness.until(
+            "document.body.innerText.includes('已取消') && !document.body.innerText.includes('正在生成')")
         harness.web.setFrameSize(NSSize(width: 420, height: 300))
         try await harness.until(
             "getComputedStyle(document.querySelector('.agent-conversation-header')).display === 'none'")
