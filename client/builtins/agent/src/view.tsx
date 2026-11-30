@@ -1,4 +1,10 @@
-import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import {
+    Fragment,
+    useCallback,
+    useLayoutEffect,
+    useRef,
+    useState,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
     AppShell,
@@ -34,6 +40,7 @@ import {
 } from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
+import { AgentSettings } from "./AgentSettings";
 import { Connection } from "./Connection";
 import { ConversationHeader } from "./ConversationHeader";
 import { MessageRow } from "./Messages";
@@ -53,6 +60,7 @@ import "./styles.css";
 function Agent() {
     const snapshot = useAppSnapshot<AgentState>();
     const [connectionOpen, setConnectionOpen] = useState(false);
+    const [settingsOpen, setSettingsOpen] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [bridgeError, setBridgeError] = useState("");
@@ -60,7 +68,7 @@ function Agent() {
     const wide = useMediaQuery("(min-width: 720px)");
     const composerHandle = useRef<ComposerHandle>(null);
     const showToast = useToast();
-    const send: Send = async (name, payload = {}) => {
+    const send = useCallback<Send>(async (name, payload = {}) => {
         try {
             await app.command(name, payload);
         } catch (error) {
@@ -68,7 +76,7 @@ function Agent() {
                 error instanceof Error ? error.message : String(error),
             );
         }
-    };
+    }, []);
     const state = snapshot?.state;
     const sessions = Object.values(state?.sessions ?? {});
     const session = state?.sessions?.[state.selectedId];
@@ -167,10 +175,12 @@ function Agent() {
                       id: "connection",
                       label: `连接与设备 · ${connection.label}`,
                   },
+                  { id: "settings", label: "Agent 设置" },
               ]
             : [],
         (id) => {
             if (id === "connection") setConnectionOpen(true);
+            else if (id === "settings") setSettingsOpen(true);
             else if (id === "new") createSession();
             else if (id === "sidebar") toggleSidebar();
         },
@@ -511,6 +521,13 @@ function Agent() {
                     state={state}
                     send={send}
                     close={() => setConnectionOpen(false)}
+                />
+            )}
+            {settingsOpen && (
+                <AgentSettings
+                    state={state}
+                    send={send}
+                    close={() => setSettingsOpen(false)}
                 />
             )}
         </Fragment>

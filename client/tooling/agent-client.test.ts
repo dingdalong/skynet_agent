@@ -170,6 +170,74 @@ const nativeContext = {
 };
 
 describe("native Agent development", () => {
+    it("loads personal usage, unlocks and changes the cloud threshold on the Agent connection", () => {
+        const client = new Client();
+        client.login();
+        client.command("storage.load");
+        client.resource(
+            "AgentStorageUsageRes",
+            {
+                ret: 1,
+                used_bytes: 4096,
+                limit_mib: 64,
+                projects: [
+                    { project_id: "p1", name: "演示", used_bytes: 4096 },
+                ],
+            },
+            client.pending("AgentStorageUsageReq"),
+        );
+        client.resource(
+            "AppCenterStorageLimitGetRes",
+            { ret: 1 },
+            client.pending("AppCenterStorageLimitGetReq"),
+        );
+        expect(client.state.cloudStorage.usage?.projects[0].used_bytes).toBe(
+            4096,
+        );
+        expect(client.state.cloudStorage.policy).toBeNull();
+        client.command("storage.unlock", { token: "test-only" });
+        expect(JSON.stringify(client.state)).not.toContain("test-only");
+        client.resource(
+            "AppCenterUnlockRes",
+            { ret: 2, error: { message: "管理令牌无效" } },
+            client.pending("AppCenterUnlockReq"),
+        );
+        expect(client.state.cloudStorage.adminError).toBe("管理令牌无效");
+        expect(client.state.error).toBe("");
+        client.command("storage.unlock", { token: "test-only" });
+        client.resource(
+            "AppCenterUnlockRes",
+            { ret: 1 },
+            client.pending("AppCenterUnlockReq"),
+        );
+        client.resource(
+            "AppCenterStorageLimitGetRes",
+            {
+                ret: 1,
+                storage_limit: {
+                    limit_mib: 64,
+                    default_limit_mib: 64,
+                    overridden: false,
+                },
+            },
+            client.pending("AppCenterStorageLimitGetReq"),
+        );
+        expect(client.state.cloudStorage.policy?.limit_mib).toBe(64);
+        client.command("storage.limit.set", { limit_mib: 20 });
+        client.resource(
+            "AppCenterStorageLimitSetRes",
+            { ret: 1 },
+            client.pending("AppCenterStorageLimitSetReq"),
+        );
+        expect(client.pending("AgentStorageUsageReq")).toBeGreaterThan(0);
+        expect(client.pending("AppCenterStorageLimitGetReq")).toBeGreaterThan(
+            0,
+        );
+        expect(client.state.cloudStorage.notice).toContain("上限已更新");
+        client.command("connection.reconnect");
+        expect(client.state.cloudStorage.policy).toBeNull();
+        expect(client.state.cloudStorage.usage).toBeNull();
+    });
     it("revokes a removed workspace before registering and clears deleted session drafts", () => {
         const client = new Client();
         client.state.supportsLocal = true;

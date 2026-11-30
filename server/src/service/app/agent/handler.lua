@@ -58,10 +58,13 @@ function REQUEST:AgentCloudProjectCreateReq(args)
     if not workspace.valid_name(args.name) then
         return { ret = error_code.invalid_param, error = { message = "请输入有效的单个项目名称" } }
     end
-    local ok, err = pcall(require("agent.projects").create_cloud, self, args.name)
+    local ok, created = pcall(require("agent.projects").create_cloud, self, args.name)
     if not ok then
-        log.failure("agent.workspace", "create", err)
-        return { ret = error_code.call_fail, error = { message = "云端项目目录创建失败" } }
+        log.failure("agent.workspace", "create", created)
+        return { ret = error_code.call_fail, error = { message = "无法确认云端存储用量或创建项目目录，请重试" } }
+    end
+    if not created then
+        return { ret = error_code.fail, error = { message = "已达到个人云端存储上限，无法新建云端项目" } }
     end
     self:publish("AgentCloudProjectCreatedNtf", { name = args.name })
     return { ret = error_code.succ, name = args.name }
@@ -69,6 +72,13 @@ end
 
 function REQUEST:AgentProjectUpdateReq(args)
     return attempt(require("agent.projects").update, self, args)
+end
+
+function REQUEST:AgentStorageUsageReq()
+    local ok, usage = pcall(require("agent.projects").storage_usage, self)
+    if ok then return usage end
+    log.failure("agent.storage", "usage", usage)
+    return { ret = error_code.call_fail, error = { message = "云端项目用量统计未完成，请重试", retryable = true } }
 end
 
 function REQUEST:AgentProjectDeleteReq(args)

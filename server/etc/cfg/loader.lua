@@ -31,6 +31,7 @@ local Loader = {}
 ---@field gateway_port integer
 ---@field key_file string
 ---@field admin_token string?
+---@field agent_storage_limit_mib integer
 
 ---@class server.SocketConfig
 ---@field host string
@@ -124,6 +125,7 @@ local function validate(config)
     local protocol = table_field(config.protocol, "protocol")
     string_field(protocol.agent_gateway_schema_dir, "protocol.agent_gateway_schema_dir")
     integer_field(config.application.instances, "application.instances", 1, 32)
+    integer_field(config.app_center.agent_storage_limit_mib, "app_center.agent_storage_limit_mib", 1, 0xffffffff)
 
     local gateway = table_field(config.agent_gateway, "agent_gateway")
     local socket = table_field(gateway.socket, "agent_gateway.socket")

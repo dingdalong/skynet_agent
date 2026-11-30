@@ -50,6 +50,7 @@ const environment = {
     DEEPSEEK_API_KEY: "docker-fixture",
     DEEPSEEK_BASE_URL: "http://127.0.0.1:1",
     APP_CENTER_ADMIN_TOKEN: randomUUID(),
+    AGENT_STORAGE_LIMIT_MIB: "64",
 };
 const options = { cwd: root, env: environment, maxBuffer: 16 * 1024 * 1024 };
 const compose = (...args) =>
@@ -409,6 +410,173 @@ try {
     await loginAdmin();
     await until(agentReady, "单独重启网关后以原用户 ID 访问运行中的 Agent");
     const initialSnapshot = (await request("AgentSnapshotReq")).body.snapshot;
+    const initialUsage = (await request("AgentStorageUsageReq")).body;
+    assert.equal(initialUsage.ret, 1, JSON.stringify(initialUsage.error));
+    assert.equal(initialUsage.limit_mib, 64);
+    assert.equal(initialUsage.used_bytes, 0);
+    assert.deepEqual(initialUsage.projects, []);
+    assert.equal(
+        (await request("AppCenterStorageLimitSetReq", { limit_mib: 0 })).body
+            .ret,
+        2,
+    );
+    assert.equal(
+        (await request("AppCenterStorageLimitSetReq", { limit_mib: 1 })).body
+            .ret,
+        1,
+    );
+    assert.deepEqual(
+        (await request("AppCenterStorageLimitGetReq")).body.storage_limit,
+        {
+            limit_mib: 1,
+            default_limit_mib: 64,
+            overridden: true,
+        },
+    );
+    const quotaProjectName = "云端空间验收";
+    assert.equal(
+        (
+            await request("AgentCloudProjectCreateReq", {
+                name: quotaProjectName,
+            })
+        ).body.ret,
+        1,
+    );
+    const quotaProject = (
+        await request("AgentSnapshotReq")
+    ).body.snapshot.projects.find(
+        (item) => item.cloud_project === quotaProjectName,
+    );
+    const quotaPath = `/work/${Buffer.from(loginId).toString("hex")}/projects-by-id/${quotaProject.id.slice("project/".length)}`;
+    const workspaceContainers = async () =>
+        (
+            await docker(
+                "ps",
+                "-aq",
+                "--filter",
+                `label=io.skynet.project-executor=${project}`,
+                "--filter",
+                `label=io.skynet.project-name=${quotaProjectName}`,
+            )
+        ).stdout.trim();
+    await docker(
+        "exec",
+        container("agent"),
+        "sh",
+        "-ec",
+        'printf %s "$1" | bin/lua deploy/project/client.lua /dev/stdin',
+        "probe",
+        JSON.stringify({
+            directory: quotaPath.slice("/work/".length),
+            project_id: quotaProject.id,
+            project_name: quotaProjectName,
+            task: {
+                kind: "shell",
+                cwd: "/workspace",
+                mode: "use_default",
+                ports: "53,80,443",
+                timeout: 10000,
+                argv: [
+                    "/bin/sh",
+                    "-ec",
+                    `
+                    mkdir -p build/nested .tool-cache
+                    printf source > source.txt
+                    python3 -c 'from pathlib import Path; Path("build/nested/output").write_bytes(b"x" * 1048576)'
+                    ln -s /usr .tool-cache/external-link
+                `,
+                ],
+            },
+        }),
+    );
+    assert.ok(await workspaceContainers());
+    const fullUsage = (await request("AgentStorageUsageReq")).body;
+    assert.equal(fullUsage.ret, 1, JSON.stringify(fullUsage.error));
+    assert.equal(fullUsage.limit_mib, 1);
+    assert.ok(
+        fullUsage.used_bytes >= 1048576 && fullUsage.used_bytes < 2 * 1048576,
+    );
+    assert.deepEqual(fullUsage.projects, [
+        {
+            project_id: quotaProject.id,
+            name: quotaProjectName,
+            used_bytes: fullUsage.used_bytes,
+        },
+    ]);
+    const denied = (
+        await request("AgentCloudProjectCreateReq", { name: "达到上限后新建" })
+    ).body;
+    assert.notEqual(denied.ret, 1);
+    assert.match(denied.error.message, /达到个人云端存储上限/);
+    assert.equal(
+        (
+            await request("AgentCloudProjectCreateReq", {
+                name: quotaProjectName,
+            })
+        ).body.ret,
+        1,
+    );
+    await docker(
+        "exec",
+        container("agent"),
+        "sh",
+        "-ec",
+        `
+        printf more > "$1/.tool-cache/new-file"
+        chmod 000 "$1/build/nested"
+    `,
+        "probe",
+        quotaPath,
+    );
+    assert.equal(
+        (
+            await request("AgentProjectDeleteReq", {
+                project_id: quotaProject.id,
+                session_count: 0,
+            })
+        ).body.ret,
+        1,
+    );
+    await docker("exec", container("agent"), "test", "!", "-e", quotaPath);
+    assert.equal(await workspaceContainers(), "");
+    assert.equal((await request("AgentStorageUsageReq")).body.used_bytes, 0);
+    assert.equal(
+        (
+            await request("AgentCloudProjectCreateReq", {
+                name: quotaProjectName,
+            })
+        ).body.ret,
+        1,
+    );
+    const recreated = (
+        await request("AgentSnapshotReq")
+    ).body.snapshot.projects.find(
+        (item) => item.cloud_project === quotaProjectName && !item.removed,
+    );
+    assert.notEqual(recreated.id, quotaProject.id);
+    assert.equal(
+        (
+            await request("AgentProjectDeleteReq", {
+                project_id: recreated.id,
+                session_count: 0,
+            })
+        ).body.ret,
+        1,
+    );
+    assert.equal(
+        (await request("AppCenterStorageLimitSetReq", { use_default: true }))
+            .body.ret,
+        1,
+    );
+    assert.deepEqual(
+        (await request("AppCenterStorageLimitGetReq")).body.storage_limit,
+        {
+            limit_mib: 64,
+            default_limit_mib: 64,
+            overridden: false,
+        },
+    );
+    console.log("云端存储验证通过：账号用量、管理员上限、新建拦截和同步删除");
     const preferred = initialSnapshot.models.at(-1).id;
     assert.equal(
         (await request("AgentPreferenceSetReq", { model_id: preferred })).body

@@ -91,13 +91,18 @@ function Workspace.create(root, user_id, name, storage_key)
 end
 
 local function remove_tree(path)
-    local mode = lfs.symlinkattributes(path, "mode")
-    if mode == "directory" then
+    local info = lfs.symlinkattributes(path)
+    if not info then return end
+    if info.mode == "directory" then
+        -- 项目容器和工具进程已经退出。只恢复被删目录自己的权限，不跟随项目内的链接。
+        if info.permissions:sub(1, 3) ~= "rwx" then
+            filesystem.make_directory_removable(path)
+        end
         for name in lfs.dir(path) do
             if name ~= "." and name ~= ".." then remove_tree(path .. "/" .. name) end
         end
         assert(lfs.rmdir(path))
-    elseif mode then
+    else
         assert(os.remove(path))
     end
 end

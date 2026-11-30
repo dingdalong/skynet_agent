@@ -82,6 +82,13 @@ end
 function Projects.create_cloud(app, name)
     local key = project_key(name)
     local item = app.project_catalog.records[key]
+    local exists = not (item and item.removed) and pcall(workspace.existing,
+        config.tools.workspace_root, app.identity.user_id, name, item and item.storage_key)
+    if not exists then
+        local Storage = require("agent.storage")
+        local limit = Storage.limit()
+        if Storage.measure(Projects.storage_projects(app)) >= limit * 1024 * 1024 then return false end
+    end
     if not item or item.removed then
         local legacy = not item and pcall(workspace.existing, config.tools.workspace_root, app.identity.user_id, name)
         local storage = not legacy and crypt.hexencode(crypt.randomkey() .. crypt.randomkey()) or nil
@@ -92,6 +99,7 @@ function Projects.create_cloud(app, name)
     end
     workspace.create(config.tools.workspace_root, app.identity.user_id, name, item.storage_key)
     changed(app)
+    return true
 end
 
 function Projects.names(app)
@@ -103,6 +111,27 @@ function Projects.names(app)
     end
     table.sort(names)
     return names
+end
+
+function Projects.storage_projects(app)
+    local entries = {}
+    for _, name in ipairs(Projects.names(app)) do
+        local path, project = Projects.cloud(app, name)
+        entries[#entries + 1] = { path = path, project_id = project.id, name = project.display_name or name }
+    end
+    return entries
+end
+
+function Projects.storage_usage(app)
+    local Storage = require("agent.storage")
+    local entries, limit = Projects.storage_projects(app), Storage.limit()
+    local total = Storage.measure(entries)
+    for _, entry in ipairs(entries) do entry.path = nil end
+    table.sort(entries, function(a, b)
+        if a.used_bytes ~= b.used_bytes then return a.used_bytes > b.used_bytes end
+        return a.name < b.name or (a.name == b.name and a.project_id < b.project_id)
+    end)
+    return { ret = error_code.succ, used_bytes = total, limit_mib = limit, projects = entries }
 end
 
 function Projects.update(app, args)

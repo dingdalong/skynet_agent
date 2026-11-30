@@ -1,8 +1,10 @@
 #include "agent_runtime.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <lauxlib.h>
 #include <lua.h>
 #include <string.h>
+#include <sys/stat.h>
 static int real_path(lua_State *L) {
     char *value = ar_realpath(luaL_checkstring(L, 1));
     if (!value) {
@@ -50,6 +52,17 @@ static int remove_file(lua_State *L) {
         return luaL_error(L, "remove file: %s", strerror(errno));
     lua_pushboolean(L, 1);
     return 1;
+}
+static int make_directory_removable(lua_State *L) {
+    const char *path = luaL_checkstring(L, 1);
+    struct stat entry;
+    if (lstat(path, &entry) != 0)
+        return luaL_error(L, "inspect directory: %s", strerror(errno));
+    if (!S_ISDIR(entry.st_mode))
+        return luaL_error(L, "not a directory");
+    if (fchmodat(AT_FDCWD, path, S_IRWXU, AT_SYMLINK_NOFOLLOW) != 0)
+        return luaL_error(L, "make directory removable: %s", strerror(errno));
+    return 0;
 }
 static int sandbox(lua_State *L) {
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -99,6 +112,7 @@ int luaopen_agent_filesystem(lua_State *L) {
     const luaL_Reg functions[] = {{"realpath", real_path},          {"temporary_file", temporary_file},
                                   {"read_file", read_file},         {"atomic_write", atomic_write},
                                   {"remove_file", remove_file},     {"sandbox", sandbox},
+                                  {"make_directory_removable", make_directory_removable},
                                   {"prepare_patch", prepare_patch}, {"apply_patch", apply_patch}, {NULL, NULL}};
     luaL_newlib(L, functions);
     return 1;

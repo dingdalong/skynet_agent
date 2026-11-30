@@ -4,6 +4,8 @@ local api_key = os.getenv("DEEPSEEK_API_KEY")
 if api_key == "" then
     api_key = nil
 end
+local storage_limit = os.getenv("AGENT_STORAGE_LIMIT_MIB")
+if not storage_limit or storage_limit == "" then storage_limit = "10240" end
 
 local entry = skynet.getenv("start")
 local database
@@ -52,6 +54,7 @@ return {
         gateway_port = tonumber(os.getenv("GATEWAY_CLUSTER_PORT") or "18082"),
         key_file = os.getenv("CLUSTER_KEY_FILE") or "./gateway.key",
         admin_token = os.getenv("APP_CENTER_ADMIN_TOKEN"),
+        agent_storage_limit_mib = math.tointeger(storage_limit),
     },
     agent_gateway = {
         socket = {

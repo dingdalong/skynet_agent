@@ -121,3 +121,17 @@ message AgentSessionDeleteRes {
   ErrorInfo error = 2;
 }
 message AgentProjectsChangedNtf {}
+
+message AgentStorageUsageReq {}
+message AgentProjectStorageUsage {
+  string project_id = 1;
+  string name = 2;
+  uint64 used_bytes = 3;
+}
+message AgentStorageUsageRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  uint64 used_bytes = 3;
+  uint32 limit_mib = 4;
+  repeated AgentProjectStorageUsage projects = 5;
+}

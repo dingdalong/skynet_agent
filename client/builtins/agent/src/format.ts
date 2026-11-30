@@ -18,6 +18,16 @@ import {
 const VALID_TIMESTAMP_FLOOR_MS = 946_684_800_000;
 const DAY_MS = 86_400_000;
 
+export function formatStorageBytes(bytes: number) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let unit = 0;
+    while (bytes >= 1024 && unit < units.length - 1) {
+        bytes /= 1024;
+        unit++;
+    }
+    return `${bytes.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} ${units[unit]}`;
+}
+
 export interface StarterPrompt {
     id: string;
     title: string;

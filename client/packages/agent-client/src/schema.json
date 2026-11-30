@@ -138,6 +138,13 @@
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
+                "AgentProjectStorageUsage": {
+                  "fields": {
+                    "name": { "id": 2, "type": "string" },
+                    "project_id": { "id": 1, "type": "string" },
+                    "used_bytes": { "id": 3, "type": "uint64" }
+                  }
+                },
                 "AgentProjectUpdateReq": {
                   "fields": {
                     "display_name": { "id": 2, "type": "string" },
@@ -243,6 +250,20 @@
                     "error": { "id": 3, "type": "ErrorInfo" },
                     "ret": { "id": 2, "type": "int32" },
                     "snapshot": { "id": 4, "type": "AgentSnapshot" }
+                  }
+                },
+                "AgentStorageUsageReq": { "fields": {} },
+                "AgentStorageUsageRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "limit_mib": { "id": 4, "type": "uint32" },
+                    "projects": {
+                      "id": 5,
+                      "rule": "repeated",
+                      "type": "AgentProjectStorageUsage"
+                    },
+                    "ret": { "id": 1, "type": "int32" },
+                    "used_bytes": { "id": 3, "type": "uint64" }
                   }
                 },
                 "AgentToolUpdatedNtf": {

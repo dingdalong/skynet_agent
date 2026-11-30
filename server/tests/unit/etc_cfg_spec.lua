@@ -18,6 +18,7 @@ local function common_config()
     return {
         worker_thread = 8,
         application = {},
+        app_center = { agent_storage_limit_mib = 10240 },
         database = { host = "localhost", port = 27017 },
         runtime = {
             control_port = 18000,

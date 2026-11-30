@@ -12,6 +12,9 @@ import type {
     ReasoningBlock,
     ToolCall,
     AgentSnapshot,
+    CloudStorage,
+    CloudStorageLimit,
+    CloudStorageUsage,
     LocalContext,
 } from "./types";
 export type * from "./types";
@@ -22,6 +25,16 @@ import {
     creatingProject,
     isLocalDirectoryUnavailable,
 } from "./selectors";
+
+function emptyStorage(): CloudStorage {
+    return {
+        usage: null,
+        policy: null,
+        usageError: "",
+        adminError: "",
+        notice: "",
+    };
+}
 
 export function initialAgentState(): AgentState {
     return {
@@ -65,6 +78,7 @@ export function initialAgentState(): AgentState {
         revocationRequest: "",
         projectPreferences: {},
         desktops: [],
+        cloudStorage: emptyStorage(),
     };
 }
 
@@ -116,6 +130,7 @@ class Turn {
         this.state.error = "";
         this.state.revocationRequest = "";
         this.state.localEffects = {};
+        this.state.cloudStorage = emptyStorage();
         if (this.state.supportsLocal) {
             this.state.localRequest = this.emit("agent.context", {});
             return;
@@ -151,6 +166,7 @@ class Turn {
         this.state.revocationRequest = "";
         this.state.localEffects = {};
         this.state.error = message;
+        this.state.cloudStorage = emptyStorage();
         if (retry && this.state.configuration.enabled) {
             connection.status = "retrying";
             connection.attempt++;
@@ -205,6 +221,16 @@ class Turn {
             input: { key: connection.key, connectionId: connection.id, data },
         });
         this.clock("watch");
+    }
+    storageRequest(name: string, body: object = {}) {
+        if (this.state.connection.status !== "online")
+            throw Error("请先连接 Agent 服务");
+        if (
+            !Object.values(this.state.connection.pending).some(
+                (request) => request.name === name,
+            )
+        )
+            this.request(name, body);
     }
     resync(packet: Packet) {
         if (this.state.buffered.length >= 128) {
@@ -400,6 +426,7 @@ class Turn {
         this.state.buffered = [];
         this.state.syncing = false;
         this.state.error = "";
+        this.state.cloudStorage = emptyStorage();
     }
     notification(packet: Packet) {
         const connection = this.state.connection;
@@ -608,6 +635,22 @@ class Turn {
         if (packet.body.ret !== 1) {
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
+            if (pending.name === "AgentStorageUsageReq") {
+                this.state.cloudStorage.usageError = message;
+                return;
+            }
+            if (
+                [
+                    "AppCenterUnlockReq",
+                    "AppCenterStorageLimitGetReq",
+                    "AppCenterStorageLimitSetReq",
+                ].includes(pending.name)
+            ) {
+                this.state.cloudStorage.adminError = message;
+                if (pending.name === "AppCenterUnlockReq")
+                    this.state.cloudStorage.policy = null;
+                return;
+            }
             if (
                 pending.name === "LoginReq" ||
                 pending.name === "AgentDesktopRegisterReq"
@@ -633,6 +676,25 @@ class Turn {
             return;
         }
         switch (pending.name) {
+            case "AgentStorageUsageReq":
+                this.state.cloudStorage.usage =
+                    packet.body as unknown as CloudStorageUsage;
+                this.state.cloudStorage.usageError = "";
+                break;
+            case "AppCenterStorageLimitGetReq":
+                this.state.cloudStorage.policy =
+                    (packet.body.storage_limit as CloudStorageLimit | null) ??
+                    null;
+                this.state.cloudStorage.adminError = "";
+                break;
+            case "AppCenterUnlockReq":
+                this.storageRequest("AppCenterStorageLimitGetReq");
+                break;
+            case "AppCenterStorageLimitSetReq":
+                this.state.cloudStorage.notice = "个人云端存储上限已更新";
+                this.storageRequest("AppCenterStorageLimitGetReq");
+                this.storageRequest("AgentStorageUsageReq");
+                break;
             case "LoginReq": {
                 const identity = packet.body.identity as {
                     username: string;
@@ -867,6 +929,7 @@ export function startAgent(
     turn.state.local = null;
     turn.state.localEffects = {};
     turn.state.localRequest = "";
+    turn.state.cloudStorage = emptyStorage();
     return turn.finish();
 }
 
@@ -943,6 +1006,40 @@ export function reduceAgent(
                           ? "AgentProjectDeleteReq"
                           : "AgentSessionDeleteReq";
                 turn.request(name, body);
+                break;
+            }
+            case "storage.load":
+                state.cloudStorage.usageError = "";
+                state.cloudStorage.adminError = "";
+                turn.storageRequest("AgentStorageUsageReq");
+                turn.storageRequest("AppCenterStorageLimitGetReq");
+                break;
+            case "storage.unlock":
+                if (typeof body.token !== "string" || !body.token)
+                    throw Error("请输入管理令牌");
+                state.cloudStorage.adminError = "";
+                turn.storageRequest("AppCenterUnlockReq", {
+                    token: body.token,
+                });
+                break;
+            case "storage.limit.set": {
+                if (!state.cloudStorage.policy)
+                    throw Error("请先解锁管理员权限");
+                const limit = Number(body.limit_mib);
+                const change =
+                    body.use_default === true
+                        ? { use_default: true }
+                        : { limit_mib: limit };
+                if (
+                    "limit_mib" in change &&
+                    (!Number.isInteger(limit) ||
+                        limit < 1 ||
+                        limit > 0xffff_ffff)
+                )
+                    throw Error("个人云端存储上限无效");
+                state.cloudStorage.adminError = "";
+                state.cloudStorage.notice = "";
+                turn.storageRequest("AppCenterStorageLimitSetReq", change);
                 break;
             }
             case "project.select":

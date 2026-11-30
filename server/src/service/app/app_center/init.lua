@@ -11,6 +11,7 @@ local Protocol = require("network.protocol")
 local Frame = require("network.frame")
 local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
+local StoragePolicy = require("app_center.storage_policy")
 ---@class app_center.Service
 ---@field apps table<string, table>
 ---@field key string?
@@ -38,6 +39,7 @@ Center.commands = {
     request = "request",
     disconnect = "disconnect",
     freeze = "freeze",
+    agent_storage_limit = "agent_storage_limit",
 }
 
 function Center:ctor()
@@ -233,6 +235,12 @@ function Center:submit(_, key, args)
     return self:_manage(args.app_id, AppCatalog.submit, args)
 end
 
+function Center:agent_storage_limit(_, key)
+    local agent = self.apps.agent
+    assert(agent and agent.key and key == agent.key, "无效的 Agent 服务凭据")
+    return StoragePolicy.get().limit_mib
+end
+
 function Center:handle_request(context, identity, id, name, args)
     local connection = self.connections[id]
     if not connection then
@@ -240,6 +248,9 @@ function Center:handle_request(context, identity, id, name, args)
         self.connections[id] = connection
     end
     assert(connection.username == identity.username, "连接身份无效")
+    if name == "AppCenterStorageLimitGetReq" then
+        return { ret = error_code.succ, storage_limit = connection.admin and StoragePolicy.get() or nil }
+    end
     if name == "AppCenterListReq" then
         local names, services = { "应用中心" }, {}
         local online = { { app_id = "app-center", name = names[1], version = self.apps["app-center"].version } }
@@ -293,7 +304,10 @@ function Center:handle_request(context, identity, id, name, args)
         return { ret = error_code.succ }
     end
     if not connection.admin then return failure("需要管理员权限") end
-    if name == "AppCenterReviewReq" then
+    if name == "AppCenterStorageLimitSetReq" then
+        if not StoragePolicy.set(args) then return failure("请输入有效的个人存储上限") end
+        return { ret = error_code.succ }
+    elseif name == "AppCenterReviewReq" then
         return self:_manage(args.app_id, AppCatalog.review, args, identity.username)
     elseif name == "AppCenterRemoveReq" then
         return self:_manage(args.app_id, function(center, id)

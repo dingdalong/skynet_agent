@@ -139,6 +139,23 @@ export interface ProjectSelection {
     location: "local" | "cloud";
     id: string;
 }
+export interface CloudStorageUsage {
+    used_bytes: number;
+    limit_mib: number;
+    projects: { project_id: string; name: string; used_bytes: number }[];
+}
+export interface CloudStorageLimit {
+    limit_mib: number;
+    default_limit_mib: number;
+    overridden: boolean;
+}
+export interface CloudStorage {
+    usage: CloudStorageUsage | null;
+    policy: CloudStorageLimit | null;
+    usageError: string;
+    adminError: string;
+    notice: string;
+}
 export interface AgentState {
     version: 1;
     sequence: number;
@@ -187,4 +204,5 @@ export interface AgentState {
     revocationRequest: string;
     projectPreferences: Record<string, ProjectPreference>;
     desktops: DesktopDevice[];
+    cloudStorage: CloudStorage;
 }

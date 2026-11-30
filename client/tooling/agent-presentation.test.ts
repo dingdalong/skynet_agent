@@ -13,6 +13,7 @@ import {
     assistantSteps,
     connectionStatusMeta,
     directoryBasename,
+    formatStorageBytes,
     formatWorkspaceLabel,
     groupSessionsByProject,
     messageDateLabel,
@@ -24,6 +25,12 @@ import {
     validateCloudProjectName,
 } from "../builtins/agent/src/format";
 import { parseApplyPatch } from "../builtins/agent/src/patch";
+
+it("formats occupied bytes and the cloud creation threshold in matching units", () => {
+    expect(formatStorageBytes(0)).toBe("0 B");
+    expect(formatStorageBytes(1536)).toBe("1.5 KiB");
+    expect(formatStorageBytes(10 * 1024 ** 3)).toBe("10 GiB");
+});
 
 function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
     return {

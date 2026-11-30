@@ -87,6 +87,39 @@
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
+                "AppCenterStorageLimit": {
+                  "fields": {
+                    "default_limit_mib": { "id": 2, "type": "uint32" },
+                    "limit_mib": { "id": 1, "type": "uint32" },
+                    "overridden": { "id": 3, "type": "bool" }
+                  }
+                },
+                "AppCenterStorageLimitGetReq": { "fields": {} },
+                "AppCenterStorageLimitGetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "storage_limit": {
+                      "id": 3,
+                      "type": "AppCenterStorageLimit"
+                    }
+                  }
+                },
+                "AppCenterStorageLimitSetReq": {
+                  "fields": {
+                    "limit_mib": { "id": 1, "type": "uint32" },
+                    "use_default": { "id": 2, "type": "bool" }
+                  },
+                  "oneofs": {
+                    "change": { "oneof": ["limit_mib", "use_default"] }
+                  }
+                },
+                "AppCenterStorageLimitSetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AppCenterUnlockReq": {
                   "fields": { "token": { "id": 1, "type": "string" } }
                 },
