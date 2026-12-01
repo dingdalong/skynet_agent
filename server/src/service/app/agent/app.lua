@@ -22,7 +22,7 @@ local App = class()
 
 function App:ctor(identity, router, templates, tool_registry)
     self.tool_registry = tool_registry
-    self.identity = identity
+    self.identity = { user_id = identity.user_id, username = identity.username }
     self.router = router
     self.connections = {}
     self.project_catalog = { records = {} }
@@ -59,14 +59,14 @@ function App:publish(name, args, id)
     return rpc.send(self.router, "publish", self.identity.username, name, args, id)
 end
 
-function App:handle_request(id, name, args)
+function App:handle_request(id, name, args, administrator)
     local method = assert(handler.REQUEST[name], "未知 Agent 请求")
     local connection = self.connections[id]
     if not connection then
         connection = { id = id }
         self.connections[id] = connection
     end
-    return method(self, args, connection)
+    return method(self, args, connection, administrator == true)
 end
 
 function App:register_desktop(args, connection)

@@ -27,6 +27,7 @@ end
 function Gateway:init(params)
     self.websockets = pool:new(params.websockets)
     self.loginds = pool:new(params.loginds)
+    assert(config.host == "127.0.0.1" or config.host == "::1", "明文 Gateway 只允许监听回环地址")
     self.listen_id = assert(socket.listen(config.host, config.port))
     socket.start(self.listen_id, function(fd, addr)
         self:accept(fd, addr)

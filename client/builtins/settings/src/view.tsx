@@ -32,6 +32,7 @@ import { AppearanceSection } from "./AppearanceSection";
 import { AppsSection } from "./AppsSection";
 import { MotionSection } from "./MotionSection";
 import { SettingsSideNav, SettingsTabBar } from "./SettingsNav";
+import { UserManagementSection } from "./UserManagementSection";
 import { WallpaperSection } from "./WallpaperSection";
 import { sectionMeta, summarizeInstalledApps } from "./presentation";
 import type { Section, State } from "./runtime";
@@ -82,7 +83,13 @@ function Settings() {
     const [aboutRefreshToken, setAboutRefreshToken] = useState(0);
     const [aboutLoading, setAboutLoading] = useState(false);
 
-    const section = snapshot?.state?.section ?? "appearance";
+    const role = snapshot?.systemRole ?? "user";
+    const canManageUsers = role === "admin" || role === "super_admin";
+    const activeSection = snapshot?.state?.section;
+    const section =
+        activeSection === "users" && !canManageUsers
+            ? "appearance"
+            : (activeSection ?? "appearance");
     const preferences = snapshot?.preferences;
     const currentSection = sectionMeta(section);
     const canInstall = snapshot?.capabilities?.installApplications !== false;
@@ -214,6 +221,7 @@ function Settings() {
                 wide ? (
                     <SettingsSideNav
                         section={section}
+                        canManageUsers={canManageUsers}
                         isCollapsed={sidebarCollapsed}
                         onCollapsedChange={setSidebarCollapsed}
                         onSelectSection={navigate}
@@ -257,6 +265,7 @@ function Settings() {
                             </HStack>
                             {!wide && (
                                 <SettingsTabBar
+                                    canManageUsers={canManageUsers}
                                     section={section}
                                     failedAppCount={appMetrics.failed}
                                     onSelectSection={navigate}
@@ -347,6 +356,14 @@ function Settings() {
                                             restartingAppId={restartingAppId}
                                             onRestart={handleRestart}
                                             onRequestRemove={setRemoving}
+                                        />
+                                    )}
+                                    {section === "users" && canManageUsers && (
+                                        <UserManagementSection
+                                            role={role}
+                                            revision={
+                                                snapshot.permissionsRevision
+                                            }
                                         />
                                     )}
                                     {section === "about" && (

@@ -63,7 +63,6 @@ import {
     type Service,
     type ServiceFilter,
 } from "./presentation";
-import { UnlockDialog } from "./UnlockDialog";
 
 const SERVICE_FILTER_ORDER: ServiceFilter[] = [
     "all",
@@ -80,7 +79,6 @@ function AppCenter() {
 
     const [directory, setDirectory] = useState<Directory>();
     const [page, setPage] = useState<"discover" | "manage">("discover");
-    const [unlockOpen, setUnlockOpen] = useState(false);
     const [disableTargetId, setDisableTargetId] = useState("");
     const [removeTargetId, setRemoveTargetId] = useState("");
     const [detailDiscoverApp, setDetailDiscoverApp] =
@@ -209,18 +207,15 @@ function AppCenter() {
                 return;
             }
             if (nextValue === "manage") {
-                if (directory?.administrator) navigate("manage");
-                else setUnlockOpen(true);
+                navigate("manage");
             }
         },
-        [directory?.administrator, navigate],
+        [navigate],
     );
 
     const toolbarItems: PaneToolbarItem[] = useMemo(() => {
         const items: PaneToolbarItem[] = [{ id: "refresh", label: "刷新" }];
-        if (!directory?.administrator) {
-            items.push({ id: "admin", label: "管理员解锁" });
-        } else if (summary.pending > 0) {
+        if (directory?.administrator && summary.pending > 0) {
             items.push({
                 id: "admin",
                 label: `待审 · ${summary.pending}`,
@@ -235,10 +230,8 @@ function AppCenter() {
             reload(true);
             return;
         }
-        if (id === "admin") {
-            if (!directory?.administrator) {
-                setUnlockOpen(true);
-            } else if (summary.pending > 0) {
+        if (id === "admin" && directory?.administrator) {
+            if (summary.pending > 0) {
                 navigate("manage", { filter: "pending" });
             } else {
                 navigate("manage");
@@ -378,15 +371,8 @@ function AppCenter() {
             return (
                 <EmptyState
                     title="需要管理员权限"
-                    description="输入管理令牌解锁后，即可查看容器实例状态、审批上架/更新申请并控制应用启停。"
+                    description="获得应用中心管理员权限后，即可查看服务详情、审批更新并管理应用启停。"
                     icon={<Icon icon={LockClosedIcon} />}
-                    actions={
-                        <Button
-                            label="管理员解锁"
-                            variant="primary"
-                            onClick={() => setUnlockOpen(true)}
-                        />
-                    }
                 />
             );
         }
@@ -782,22 +768,6 @@ function AppCenter() {
                         </VStack>
                     </LayoutContent>
                 }
-            />
-
-            <UnlockDialog
-                isOpen={unlockOpen}
-                onClose={() => setUnlockOpen(false)}
-                onUnlocked={() => {
-                    setUnlockOpen(false);
-                    showToast({
-                        uniqueID: "app-center-unlocked",
-                        body: "管理员权限已解锁",
-                        type: "info",
-                        autoHideDuration: 2200,
-                    });
-                    navigate("manage");
-                    reload(false);
-                }}
             />
 
             <DiscoverDetailDrawer

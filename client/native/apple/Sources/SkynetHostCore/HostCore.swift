@@ -29,18 +29,34 @@ public final class HostCore {
     private let builtins: URL
     private var catalogRevision = 0
     private var loggingIn = false
+    private var systemRole = "user"
+    private var permissionsRevision = 0
     private lazy var gateway = GatewaySession(builtins: builtins, queue: queue) { [weak self] event in
         guard let self else { return }
         if event == "logout" {
+            self.systemRole = "user"
             for id in Array(self.apps.keys) { self.stopApp(id) }
             if !self.suspended { self.endAccount() }
-        } else if event == "AppCenterChangedNtf" {
+        } else if event == "UserManagementChangedNtf" {
+            self.refreshSystemRole()
+        }
+        if event == "AppCenterChangedNtf" || event == "UserManagementChangedNtf" {
             self.catalogRevision += 1
             if self.apps["app-center"] != nil {
                 self.enqueue("app-center", type: "command", name: "$appCatalog", payload: [:]) { _ in }
             }
         }
         self.publish()
+    }
+
+    private func refreshSystemRole() {
+        guard let id = gateway.user?["userId"] as? String else { return }
+        gateway.request("UserManagementSelfReq", input: [:]) { result in
+            guard self.gateway.user?["userId"] as? String == id else { return }
+            self.systemRole = (try? result.get()["system_role"] as? String) ?? "user"
+            self.permissionsRevision += 1
+            self.publish()
+        }
     }
     private lazy var resources = ResourceBroker(queue: queue) { [weak self] appId, event in
         if appId == "agent", event["error"] != nil { self?.agentServices.close() }
@@ -214,13 +230,28 @@ public final class HostCore {
                     self.gateway.request("AppCenterListReq", input: [:]) { result in
                         reply(result.map { ["online": $0["online"] ?? []] })
                     }
-                case "app-center.list", "app-center.unlock", "app-center.set", "app-center.review",
+                case "user-management.list", "user-management.create", "user-management.setSystemRole",
+                    "user-management.setAppAdmin", "user-management.registration",
+                    "user-management.setRegistration":
+                    guard appId == "settings", self.appCatalog.entries[appId]?.builtin == true else {
+                        throw failure("permission", "需要内置设置应用")
+                    }
+                    let messages = [
+                        "user-management.list": "UserManagementListReq",
+                        "user-management.create": "UserManagementCreateReq",
+                        "user-management.setSystemRole": "UserManagementSetSystemRoleReq",
+                        "user-management.setAppAdmin": "UserManagementSetAppAdminReq",
+                        "user-management.registration": "UserManagementRegistrationReq",
+                        "user-management.setRegistration": "UserManagementSetRegistrationReq",
+                    ]
+                    self.gateway.request(messages[kind]!, input: input, completion: reply)
+                case "app-center.list", "app-center.set", "app-center.review",
                     "app-center.remove":
                     guard appId == "app-center", self.appCatalog.entries[appId]?.builtin == true,
                         self.gateway.user != nil
                     else { throw failure("permission", "需要登录应用中心") }
                     let messages = [
-                        "app-center.list": "AppCenterListReq", "app-center.unlock": "AppCenterUnlockReq",
+                        "app-center.list": "AppCenterListReq",
                         "app-center.set": "AppCenterSetReq", "app-center.review": "AppCenterReviewReq",
                         "app-center.remove": "AppCenterRemoveReq",
                     ]
@@ -313,13 +344,19 @@ public final class HostCore {
     public func workspace(_ command: String, input: [String: Any] = [:], completion: Reply? = nil) {
         queue.async {
             do {
-                if command == "login" {
+                if ["login", "register", "registration.status"].contains(command) {
                     guard !self.loggingIn, self.gateway.user == nil, !self.suspended, !self.stopped,
-                        let url = input["url"] as? String, let raw = input["username"] as? String
+                        let url = input["url"] as? String
                     else { throw failure("login", "无法开始登录") }
-                    let username = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard (1...32).contains(username.unicodeScalars.count) else {
+                    let username = (input["username"] as? String ?? "").trimmingCharacters(
+                        in: CharacterSet(charactersIn: " \t\r\n\u{0b}\u{0c}"))
+                    let status = command == "registration.status"
+                    let password = input["password"] as? String ?? ""
+                    guard status || (1...32).contains(username.unicodeScalars.count) else {
                         throw failure("login", "用户名须为 1–32 个字符")
+                    }
+                    guard status || (6...256).contains(password.utf8.count) else {
+                        throw failure("login", "密码长度须为 6–256 字节")
                     }
                     let origin = try ServerOrigin.parse(url)
                     self.loggingIn = true
@@ -332,7 +369,12 @@ public final class HostCore {
                                     guard !self.stopped, !self.suspended else {
                                         throw failure("login", "登录已中断")
                                     }
+                                    if status {
+                                        completion?(.success(user))
+                                        return
+                                    }
                                     try self.beginAccount(user)
+                                    self.refreshSystemRole()
                                     self.publish()
                                     completion?(.success(self.snapshot()))
                                 } catch {
@@ -344,7 +386,22 @@ public final class HostCore {
                             do {
                                 _ = try approval.get()
                                 guard !self.suspended, !self.stopped else { throw failure("login", "登录已中断") }
-                                try self.gateway.login(url: url, username: username, completion: finished)
+                                if status {
+                                    try self.gateway.registrationStatus(url: url, completion: finished)
+                                } else {
+                                    let credential: [String: Any] =
+                                        command == "register"
+                                        ? [
+                                            "registration": [
+                                                "password": password,
+                                                "bootstrap_key": input["bootstrapKey"] as? String ?? "",
+                                            ]
+                                        ]
+                                        : ["password": password]
+                                    try self.gateway.login(
+                                        url: url, username: username, credential: credential,
+                                        completion: finished)
+                                }
                             } catch { finished(.failure(error)) }
                         }
                     }
@@ -357,8 +414,10 @@ public final class HostCore {
                 }
                 guard self.gateway.user != nil else { throw failure("login", "请先登录宿主应用") }
                 if command == "logout" {
-                    self.gateway.close()
-                    completion?(.success(self.snapshot()))
+                    self.gateway.request("LoginLogoutReq", input: [:]) { _ in
+                        self.gateway.close()
+                        completion?(.success(self.snapshot()))
+                    }
                     return
                 }
                 if command == "restart" {
@@ -592,6 +651,26 @@ public final class HostCore {
                         appId: appId, generation: actor.generation, kind: kind, input: input,
                         origins: actor.entry.manifest.networkOrigins, completion: complete)
                 }
+            case "agent.socket.authenticate":
+                try requireBuiltinAgent(appId)
+                guard let id = input["id"] as? Int, id > 0, id <= Int(UInt32.max),
+                    let key = input["key"] as? String, let connection = input["connectionId"] as? String
+                else {
+                    throw failure("login", "Agent 连接身份无效")
+                }
+                gateway.request("LoginAgentTicketReq", input: [:]) { result in
+                    do {
+                        guard self.apps[appId] === actor, let ticket = try result.get()["ticket"] as? String
+                        else {
+                            throw failure("login", "无法确认 Agent 登录会话")
+                        }
+                        let data = try self.gateway.agentLoginPacket(id: id, ticket: ticket)
+                        try self.resources.request(
+                            appId: appId, generation: actor.generation, kind: "socket.send",
+                            input: ["key": key, "connectionId": connection, "data": data], origins: [],
+                            completion: complete)
+                    } catch { complete(.failure(error)) }
+                }
             case "agent.directories.revoke":
                 try requireBuiltinAgent(appId)
                 #if os(macOS)
@@ -703,6 +782,8 @@ public final class HostCore {
             "error": apps[id]?.error as Any? ?? NSNull(),
         ]
         if id == "settings" {
+            value["systemRole"] = systemRole
+            value["permissionsRevision"] = permissionsRevision
             let info = Bundle.main.infoDictionary ?? [:]
             value["about"] =
                 [
@@ -872,7 +953,7 @@ public final class HostCore {
                     self.suspendedUser = user
                     self.suspendedApps = Array(self.apps.keys)
                 }
-                self.gateway.close()
+                self.gateway.close(preserveResume: true)
                 for id in Array(self.apps.keys) { self.stopApp(id) }
             } else if let user = self.suspendedUser, let url = user["url"] as? String,
                 let username = user["username"] as? String
@@ -894,6 +975,7 @@ public final class HostCore {
                     {
                         self.suspendedUser = nil
                         self.suspendedApps.removeAll()
+                        self.refreshSystemRole()
                         for id in apps {
                             do { _ = try self.ensureApp(id) } catch { self.report(error, appId: id) }
                         }

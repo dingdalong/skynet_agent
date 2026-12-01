@@ -2,3 +2,4 @@ syntax = "proto3";
 
 import public "agent/session.proto";
 import public "agent/execution.proto";
+import public "agent/storage_policy.proto";

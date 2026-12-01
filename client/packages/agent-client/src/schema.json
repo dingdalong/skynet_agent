@@ -252,6 +252,36 @@
                     "snapshot": { "id": 4, "type": "AgentSnapshot" }
                   }
                 },
+                "AgentStoragePolicy": {
+                  "fields": {
+                    "default_limit_mib": { "id": 2, "type": "uint32" },
+                    "limit_mib": { "id": 1, "type": "uint32" },
+                    "overridden": { "id": 3, "type": "bool" }
+                  }
+                },
+                "AgentStoragePolicyGetReq": { "fields": {} },
+                "AgentStoragePolicyGetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "storage_limit": { "id": 3, "type": "AgentStoragePolicy" }
+                  }
+                },
+                "AgentStoragePolicySetReq": {
+                  "fields": {
+                    "limit_mib": { "id": 1, "type": "uint32" },
+                    "use_default": { "id": 2, "type": "bool" }
+                  },
+                  "oneofs": {
+                    "change": { "oneof": ["limit_mib", "use_default"] }
+                  }
+                },
+                "AgentStoragePolicySetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AgentStorageUsageReq": { "fields": {} },
                 "AgentStorageUsageRes": {
                   "fields": {

@@ -5,6 +5,7 @@ COPY common/native ../common/native
 COPY server/makefile ./makefile
 COPY server/3rd ./3rd
 COPY server/src/service/app/agent/native ./src/service/app/agent/native
+COPY server/src/service/user_manager/credentials.c ./src/service/user_manager/credentials.c
 RUN make linux MALLOC_STATICLIB= SKYNET_DEFINES=-DNOUSE_JEMALLOC
 COPY server/deploy/workspace_sandbox.c /tmp/workspace_sandbox.c
 RUN cc -O2 -Wall -Wextra -Werror /tmp/workspace_sandbox.c -o /tmp/workspace-sandbox
@@ -65,14 +66,19 @@ RUN --mount=type=bind,source=server/deploy/stamp-version.sh,target=/tmp/stamp-ve
 CMD ["etc/config.center"]
 
 FROM runtime AS gateway
-COPY common/proto/common.proto common/proto/login.proto ../common/proto/
+COPY common/proto/common.proto common/proto/login.proto common/proto/gateway.proto ../common/proto/
+COPY common/proto/user_management ../common/proto/user_management
 RUN --mount=type=bind,from=build,source=/opt/skynet/server/3rd/skynet/3rd/lua/lua,target=/tmp/lua \
     --mount=type=bind,source=server/deploy/check_protocol.lua,target=/tmp/check_protocol.lua \
     /tmp/lua /tmp/check_protocol.lua login login.proto
+RUN --mount=type=bind,from=build,source=/opt/skynet/server/3rd/skynet/3rd/lua/lua,target=/tmp/lua \
+    --mount=type=bind,source=server/deploy/check_protocol.lua,target=/tmp/check_protocol.lua \
+    /tmp/lua /tmp/check_protocol.lua user-management user_management/schema.proto
 COPY server/src/main.lua ./src/
 COPY server/src/service/app_routes ./src/service/app_routes
 COPY server/src/service/gateway ./src/service/gateway
 COPY server/src/service/logind ./src/service/logind
+COPY server/src/service/user_manager/init.lua ./src/service/user_manager/
 COPY server/src/service/client ./src/service/client
 COPY server/src/service/websocket ./src/service/websocket
 RUN --mount=type=bind,source=server/deploy/stamp-version.sh,target=/tmp/stamp-version.sh \

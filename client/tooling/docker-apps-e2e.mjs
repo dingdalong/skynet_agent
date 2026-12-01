@@ -49,7 +49,6 @@ const environment = {
     GATEWAY_CLUSTER_PORT: String(clusterPort),
     DEEPSEEK_API_KEY: "docker-fixture",
     DEEPSEEK_BASE_URL: "http://127.0.0.1:1",
-    APP_CENTER_ADMIN_TOKEN: randomUUID(),
     AGENT_STORAGE_LIMIT_MIB: "64",
 };
 const options = { cwd: root, env: environment, maxBuffer: 16 * 1024 * 1024 };
@@ -151,7 +150,7 @@ const echo = (
     )
 ).toJSON();
 const codec = createCodec([
-    ...["login", "app-center"].map((id) => ({
+    ...["login", "user-management", "app-center"].map((id) => ({
         id,
         namespace,
         schema: platform,
@@ -205,6 +204,10 @@ try {
         )
     ).stdout.trim();
     await mongo(`
+        db.getSiblingDB("skynet_agent").user.insertMany([
+            {_id: "docker-probe", user_id: "legacy-docker-id"},
+            {_id: "docker-racer", user_id: "legacy-racer-id"},
+        ]);
         apps.insertOne({_id: "legacy", revision: 1, desired: false,
             approved: {name: "旧应用", request_id: "legacy", image: "legacy", image_id: "legacy"}});
         apps.insertOne({_id: "agent", revision: 1, desired: true,
@@ -237,39 +240,140 @@ try {
             }
         }, "网关");
     };
-    const loginOnce = async (username) => {
+    const fixturePassword = randomUUID().slice(0, 6);
+    const exchange = async (client, name, id, body = {}) => {
+        const response = new Promise((resolve, reject) => {
+            const received = (data) => {
+                const packet = codec.decodePacket(data.toString("base64"));
+                if (packet.id === id) done(() => resolve(packet));
+            };
+            const done = (finish) => {
+                clearTimeout(timer);
+                client.off("message", received);
+                finish();
+            };
+            const timer = setTimeout(
+                () => done(() => reject(Error(`等待响应 ${name}`))),
+                12_000,
+            );
+            client.on("message", received);
+        });
+        client.send(Buffer.from(codec.encodePacket(name, id, body), "base64"));
+        const packet = await response;
+        assert.ok(
+            [name.replace(/Req$/, "Res"), "RoutingError"].includes(packet.name),
+        );
+        return packet;
+    };
+    const fresh = async (name, body) => {
         const client = await connect();
         try {
-            const response = once(client, "message", {
-                signal: AbortSignal.timeout(12_000),
-            });
-            client.send(
-                Buffer.from(
-                    codec.encodePacket("LoginReq", 1, { username }),
-                    "base64",
-                ),
-            );
-            const [data] = await response;
-            const packet = codec.decodePacket(data.toString("base64"));
-            assert.equal(packet.name, "LoginRes");
-            return packet.body;
+            return (await exchange(client, name, 1, body)).body;
         } finally {
             client.close();
         }
     };
-    const simultaneous = await Promise.all(
-        [" parallel ", "parallel"].map(loginOnce),
+    const loginOnce = (username, credential = { password: fixturePassword }) =>
+        fresh("LoginReq", { username, ...credential });
+    const bootstrapKey = () =>
+        until(async () => {
+            const { stdout } = await compose("logs", "--no-color", "gateway");
+            return [...stdout.matchAll(/首次超管注册 key=([0-9a-f]{64})/g)].at(
+                -1,
+            )?.[1];
+        }, "首次注册 key");
+
+    assert.equal(
+        (await fresh("LoginRegistrationStatusReq")).status,
+        "setup_required",
     );
-    assert.equal(simultaneous[0].ret, 1);
-    assert.deepEqual(simultaneous[0].identity, simultaneous[1].identity);
+    const initialKey = await bootstrapKey();
+    assert.notEqual((await loginOnce("docker-probe")).ret, 1);
+    assert.notEqual(
+        (
+            await loginOnce("docker-probe", {
+                registration: { password: fixturePassword },
+            })
+        ).ret,
+        1,
+    );
+    await compose("restart", "--no-deps", "gateway");
+    const key = await until(async () => {
+        const current = await bootstrapKey();
+        return current !== initialKey && current;
+    }, "重启轮换首次注册 key");
+    assert.notEqual(
+        (
+            await loginOnce("docker-probe", {
+                registration: {
+                    password: fixturePassword,
+                    bootstrap_key: initialKey,
+                },
+            })
+        ).ret,
+        1,
+    );
+    const simultaneous = await Promise.all(
+        [" docker-probe ", "docker-racer"].map((username) =>
+            loginOnce(username, {
+                registration: { password: fixturePassword, bootstrap_key: key },
+            }),
+        ),
+    );
+    assert.equal(simultaneous.filter(({ ret }) => ret === 1).length, 1);
+    const bootstrapAccount = simultaneous.find(({ ret }) => ret === 1);
+    const ownerName = bootstrapAccount.identity.username;
+    assert.ok(
+        !["legacy-docker-id", "legacy-racer-id"].includes(
+            bootstrapAccount.identity.user_id,
+        ),
+    );
+    assert.notEqual(
+        (
+            await loginOnce("second-super", {
+                registration: {
+                    password: fixturePassword,
+                    bootstrap_key: key,
+                },
+            })
+        ).ret,
+        1,
+    );
+    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "closed");
+    assert.notEqual(
+        (await loginOnce(ownerName, { password: randomUUID() })).ret,
+        1,
+    );
     assert.equal(
         await mongo(`
-        const records = db.getSiblingDB("skynet_agent").user.find({_id: "parallel"}).toArray();
-        if (records.length !== 1) throw Error("同名用户记录数错误");
-        print(records[0].user_id);
-    `),
-        simultaneous[0].identity.user_id,
+            const records = db.getSiblingDB("skynet_agent").user_accounts.find({bootstrap: true}).toArray();
+            if (records.length !== 1 || records[0].system_role !== "super_admin") throw Error("首次超管记录错误");
+            print(records[0].user_id);
+        `),
+        bootstrapAccount.identity.user_id,
     );
+    const withAccount = async (
+        username,
+        run,
+        credential = { password: fixturePassword },
+    ) => {
+        const client = await connect();
+        let id = 1;
+        const ask = async (name, body = {}) =>
+            (await exchange(client, name, ++id, body)).body;
+        try {
+            const login = (
+                await exchange(client, "LoginReq", id, {
+                    username,
+                    ...credential,
+                })
+            ).body;
+            assert.equal(login.ret, 1);
+            return await run(ask, login, client);
+        } finally {
+            client.close();
+        }
+    };
     const messages = [];
     const directoryFrames = new WeakMap();
     let maximum;
@@ -308,8 +412,12 @@ try {
     ).stdout.trim();
     let loginId;
     const loginAdmin = async () => {
-        const login = (await request("LoginReq", { username: "docker-probe" }))
-            .body;
+        const login = (
+            await request("LoginReq", {
+                username: ownerName,
+                password: fixturePassword,
+            })
+        ).body;
         assert.equal(login.ret, 1);
         assert.match(login.gateway_version, /^\d+\.\d+\.\d+\+[0-9a-f]{12}$/);
         assert.equal(login.gateway_version, packagedGateway);
@@ -318,15 +426,217 @@ try {
         assert.equal(login.identity.user_id, loginId);
         await until(
             async () =>
-                (
-                    await request("AppCenterUnlockReq", {
-                        token: environment.APP_CENTER_ADMIN_TOKEN,
-                    })
-                ).body.ret === 1,
+                (await request("AppCenterListReq")).body.administrator === true,
             "应用中心就绪",
         );
     };
     await loginAdmin();
+    const manage = async (name, args) =>
+        (await request(`UserManagement${name}Req`, args)).body;
+    assert.equal(
+        (
+            await manage("Create", {
+                username: "short-password",
+                password: fixturePassword.slice(1),
+            })
+        ).ret,
+        12,
+    );
+    const create = async (username) => {
+        const result = await manage("Create", {
+            username,
+            password: fixturePassword,
+        });
+        assert.equal(result.ret, 1);
+        return result.account;
+    };
+    const reader = await create("docker-reader");
+    const deputy = await create("docker-deputy");
+    assert.equal((await manage("Self")).system_role, "super_admin");
+    assert.notEqual(
+        (
+            await manage("SetSystemRole", {
+                user_id: loginId,
+                system_role: "user",
+            })
+        ).ret,
+        1,
+    );
+    assert.equal(
+        (
+            await manage("SetSystemRole", {
+                user_id: deputy.user_id,
+                system_role: "admin",
+            })
+        ).ret,
+        1,
+    );
+    await withAccount("docker-deputy", async (ask) => {
+        assert.equal((await ask("UserManagementSelfReq")).system_role, "admin");
+        assert.equal((await ask("UserManagementListReq")).accounts.length, 1);
+        assert.equal(
+            (await ask("AppCenterListReq")).administrator ?? false,
+            false,
+        );
+        assert.notEqual(
+            (await ask("UserManagementSetRegistrationReq", { enabled: true }))
+                .ret,
+            1,
+        );
+        assert.notEqual(
+            (
+                await ask("UserManagementSetSystemRoleReq", {
+                    user_id: deputy.user_id,
+                    system_role: "super_admin",
+                })
+            ).ret,
+            1,
+        );
+        assert.notEqual(
+            (
+                await ask("UserManagementSetAppAdminReq", {
+                    user_id: deputy.user_id,
+                    app_id: "app-center",
+                    enabled: true,
+                })
+            ).ret,
+            1,
+        );
+        await withAccount("docker-reader", async (readerRequest) => {
+            assert.equal(
+                (await readerRequest("UserManagementSelfReq")).system_role,
+                "user",
+            );
+            assert.notEqual(
+                (await readerRequest("UserManagementListReq")).ret,
+                1,
+            );
+            assert.equal(
+                (await readerRequest("AppCenterListReq")).administrator ??
+                    false,
+                false,
+            );
+            assert.equal(
+                (
+                    await ask("UserManagementSetAppAdminReq", {
+                        user_id: reader.user_id,
+                        app_id: "app-center",
+                        enabled: true,
+                    })
+                ).ret,
+                1,
+            );
+            assert.equal(
+                (await readerRequest("AppCenterListReq")).administrator,
+                true,
+            );
+            assert.notEqual(
+                (
+                    await readerRequest("AgentStoragePolicySetReq", {
+                        limit_mib: 2,
+                    })
+                ).ret,
+                1,
+            );
+            assert.equal(
+                (
+                    await ask("UserManagementSetAppAdminReq", {
+                        user_id: reader.user_id,
+                        app_id: "app-center",
+                        enabled: false,
+                    })
+                ).ret,
+                1,
+            );
+            assert.equal(
+                (await readerRequest("AppCenterListReq")).administrator ??
+                    false,
+                false,
+            );
+            assert.notEqual(
+                (
+                    await readerRequest("AppCenterSetReq", {
+                        app_id: "agent",
+                        enabled: true,
+                    })
+                ).ret,
+                1,
+            );
+        });
+    });
+    assert.equal(
+        (
+            await manage("SetSystemRole", {
+                user_id: deputy.user_id,
+                system_role: "super_admin",
+            })
+        ).ret,
+        1,
+    );
+    await withAccount("docker-deputy", async (ask) => {
+        const outcomes = await Promise.all([
+            manage("SetSystemRole", {
+                user_id: deputy.user_id,
+                system_role: "admin",
+            }),
+            ask("UserManagementSetSystemRoleReq", {
+                user_id: loginId,
+                system_role: "user",
+            }),
+        ]);
+        assert.equal(outcomes.filter(({ ret }) => ret === 1).length, 1);
+        // If the deputy wins first it restores the fixture owner before continuing.
+        if (outcomes[1].ret === 1) {
+            assert.equal(
+                (
+                    await ask("UserManagementSetSystemRoleReq", {
+                        user_id: loginId,
+                        system_role: "super_admin",
+                    })
+                ).ret,
+                1,
+            );
+            assert.equal(
+                (
+                    await ask("UserManagementSetSystemRoleReq", {
+                        user_id: deputy.user_id,
+                        system_role: "admin",
+                    })
+                ).ret,
+                1,
+            );
+        }
+    });
+    assert.notEqual(
+        (
+            await loginOnce("public-account", {
+                registration: { password: fixturePassword },
+            })
+        ).ret,
+        1,
+    );
+    assert.equal((await manage("SetRegistration", { enabled: true })).ret, 1);
+    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "open");
+    assert.equal(
+        (
+            await loginOnce("public-account", {
+                registration: { password: fixturePassword.slice(1) },
+            })
+        ).ret,
+        12,
+    );
+    assert.equal(
+        (
+            await loginOnce("public-account", {
+                registration: { password: fixturePassword },
+            })
+        ).ret,
+        1,
+    );
+    await withAccount("public-account", async (ask) =>
+        assert.equal((await ask("UserManagementSelfReq")).system_role, "user"),
+    );
+
     const restartStack = async () => {
         const closed = once(socket, "close");
         socket.close();
@@ -409,6 +719,92 @@ try {
     await listen();
     await loginAdmin();
     await until(agentReady, "单独重启网关后以原用户 ID 访问运行中的 Agent");
+    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "open");
+    assert.equal((await manage("SetRegistration", { enabled: false })).ret, 1);
+    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "closed");
+    await withAccount("docker-reader", async (ask, login) => {
+        const { ticket } = await ask("LoginAgentTicketReq");
+        assert.equal(
+            (
+                await loginOnce("docker-reader", {
+                    resume_token: login.resume_token,
+                })
+            ).ret,
+            1,
+        );
+        await withAccount(
+            "docker-reader",
+            async (agent, _, agentSocket) => {
+                assert.equal(
+                    (await agent("AgentStoragePolicyGetReq")).storage_limit,
+                    null,
+                );
+                assert.equal(
+                    (
+                        await manage("SetAppAdmin", {
+                            user_id: reader.user_id,
+                            app_id: "agent",
+                            enabled: true,
+                        })
+                    ).ret,
+                    1,
+                );
+                assert.equal(
+                    (await agent("AgentStoragePolicyGetReq")).storage_limit
+                        .limit_mib,
+                    64,
+                );
+                assert.equal(
+                    (
+                        await agent("AgentStoragePolicySetReq", {
+                            use_default: true,
+                        })
+                    ).ret,
+                    1,
+                );
+                assert.notEqual((await agent("AppCenterListReq")).ret, 1);
+                assert.equal(
+                    (await ask("AppCenterListReq")).administrator ?? false,
+                    false,
+                );
+                assert.equal(
+                    (
+                        await manage("SetAppAdmin", {
+                            user_id: reader.user_id,
+                            app_id: "agent",
+                            enabled: false,
+                        })
+                    ).ret,
+                    1,
+                );
+                assert.notEqual(
+                    (await agent("AgentStoragePolicySetReq", { limit_mib: 1 }))
+                        .ret,
+                    1,
+                );
+                assert.notEqual(
+                    (await loginOnce("docker-reader", { agent_ticket: ticket }))
+                        .ret,
+                    1,
+                );
+                const closed = once(agentSocket, "close", {
+                    signal: AbortSignal.timeout(5000),
+                });
+                assert.equal((await ask("LoginLogoutReq")).ret, 1);
+                await closed;
+            },
+            { agent_ticket: ticket },
+        );
+        assert.notEqual(
+            (
+                await loginOnce("docker-reader", {
+                    resume_token: login.resume_token,
+                })
+            ).ret,
+            1,
+        );
+    });
+    console.log("账号、首次注册、系统角色、在线授权及 Agent 会话隔离通过");
     const initialSnapshot = (await request("AgentSnapshotReq")).body.snapshot;
     const initialUsage = (await request("AgentStorageUsageReq")).body;
     assert.equal(initialUsage.ret, 1, JSON.stringify(initialUsage.error));
@@ -416,17 +812,15 @@ try {
     assert.equal(initialUsage.used_bytes, 0);
     assert.deepEqual(initialUsage.projects, []);
     assert.equal(
-        (await request("AppCenterStorageLimitSetReq", { limit_mib: 0 })).body
-            .ret,
-        2,
+        (await request("AgentStoragePolicySetReq", { limit_mib: 0 })).body.ret,
+        12,
     );
     assert.equal(
-        (await request("AppCenterStorageLimitSetReq", { limit_mib: 1 })).body
-            .ret,
+        (await request("AgentStoragePolicySetReq", { limit_mib: 1 })).body.ret,
         1,
     );
     assert.deepEqual(
-        (await request("AppCenterStorageLimitGetReq")).body.storage_limit,
+        (await request("AgentStoragePolicyGetReq")).body.storage_limit,
         {
             limit_mib: 1,
             default_limit_mib: 64,
@@ -564,12 +958,12 @@ try {
         1,
     );
     assert.equal(
-        (await request("AppCenterStorageLimitSetReq", { use_default: true }))
-            .body.ret,
+        (await request("AgentStoragePolicySetReq", { use_default: true })).body
+            .ret,
         1,
     );
     assert.deepEqual(
-        (await request("AppCenterStorageLimitGetReq")).body.storage_limit,
+        (await request("AgentStoragePolicyGetReq")).body.storage_limit,
         {
             limit_mib: 64,
             default_limit_mib: 64,
@@ -618,7 +1012,7 @@ try {
     const fixtureSource = `const history = ${historyCollection};`;
     await mongo(`${fixtureSource}
         const user = ${JSON.stringify(loginId)};
-        const other = ${JSON.stringify(simultaneous[0].identity.user_id)};
+        const other = ${JSON.stringify(reader.user_id)};
         const model_id = ${JSON.stringify(preferred)};
         function add(id, seq, kind, data, version = 1, owner = user) {
             const doc = {_id: owner+"/"+id+"/"+seq, user_id:owner, session_id:id, seq:NumberInt(seq),
@@ -788,11 +1182,9 @@ try {
     );
     const firstRequest = await submit("echo", "Echo");
     assert.match(firstRequest, /^[0-9a-f]{32}$/);
-    assert.notEqual(
-        (await request("AppCenterUnlockReq", { token: "invalid" })).body.ret,
-        1,
+    const publicDirectory = await withAccount("docker-reader", (ask) =>
+        ask("AppCenterListReq"),
     );
-    const publicDirectory = (await request("AppCenterListReq")).body;
     assert.deepEqual(publicDirectory.services, []);
     assert.ok(!publicDirectory.online.some((node) => node.app_id === "echo"));
     const packagedCenter = await compose(
@@ -822,19 +1214,22 @@ try {
         ]);
     }
     assert.ok(!publicDirectory.names.includes("Echo"));
-    assert.notEqual((await review("echo", firstRequest, true)).ret, 1);
-    assert.notEqual(
-        (await request("AppCenterRemoveReq", { app_id: "agent" })).body.ret,
-        1,
-    );
-    assert.equal(
-        (
-            await request("AppCenterUnlockReq", {
-                token: environment.APP_CENTER_ADMIN_TOKEN,
-            })
-        ).body.ret,
-        1,
-    );
+    await withAccount("docker-reader", async (ask) => {
+        assert.notEqual(
+            (
+                await ask("AppCenterReviewReq", {
+                    app_id: "echo",
+                    request_id: firstRequest,
+                    approve: true,
+                })
+            ).ret,
+            1,
+        );
+        assert.notEqual(
+            (await ask("AppCenterRemoveReq", { app_id: "agent" })).ret,
+            1,
+        );
+    });
     assert.equal(await submit("echo", "Echo"), firstRequest);
     const echoService = async () =>
         (await list()).find((app) => app.app_id === "echo");
@@ -890,11 +1285,7 @@ try {
     await compose("start", "app-center");
     await until(
         async () =>
-            (
-                await request("AppCenterUnlockReq", {
-                    token: environment.APP_CENTER_ADMIN_TOKEN,
-                })
-            ).body.ret === 1,
+            (await request("AppCenterListReq")).body.administrator === true,
         "恢复审批记录",
     );
     const failedCreate = await review("echo", approvedRequest, true);
@@ -930,18 +1321,22 @@ try {
     assert.notEqual(agentDb.name, echoDb.name);
     await probeDatabase("agent", echoDb.name, "insert");
     await probeDatabase("echo", agentDb.name, "insert");
-    for (const token of ["invalid", environment.APP_CENTER_ADMIN_TOKEN]) {
-        await request("AppCenterUnlockReq", { token });
-        const packet = await request("AppCenterListReq");
-        assert.equal(Boolean(packet.body.administrator), token !== "invalid");
-        const frame = directoryFrames.get(packet);
+    const directory = await request("AppCenterListReq");
+    const ordinaryList = await withAccount("docker-reader", (ask) =>
+        ask("AppCenterListReq"),
+    );
+    assert.equal(ordinaryList.administrator ?? false, false);
+    assert.equal(directory.body.administrator, true);
+    for (const frame of [
+        directoryFrames.get(directory),
+        Buffer.from(JSON.stringify(ordinaryList)),
+    ])
         for (const account of accounts)
             for (const field of ["name", "username", "password"])
                 assert.ok(
                     !frame.includes(account[field]),
                     "目录响应包含私有数据库信息",
                 );
-    }
     for (const [messages, expected] of [
         ["message Item {} message Item {}", /already defined/],
         ["message Xptdms6 {} message X1hls4ac {}", /消息哈希冲突/],
@@ -1002,7 +1397,7 @@ try {
         const unconfirmed = request("AgentPreferenceSetReq", {
             model_id: preferred,
         });
-        const failedLogin = await loginOnce("docker-probe");
+        const failedLogin = await loginOnce(ownerName);
         assert.notEqual(failedLogin.ret, 1);
         assert.equal(failedLogin.error.retryable, true);
         const unavailable = request("AppCenterSetReq", {
@@ -1061,11 +1456,9 @@ try {
     );
     await compose("restart", "app-center");
     await until(async () => {
-        const answer = await request("AppCenterUnlockReq", {
-            token: environment.APP_CENTER_ADMIN_TOKEN,
-        });
+        const answer = await request("AppCenterListReq");
         return (
-            answer.body.ret === 1 &&
+            answer.body.administrator === true &&
             (await enabled("agent")) &&
             (await enabled("echo"))
         );
@@ -1271,10 +1664,8 @@ try {
     );
     await compose("restart", "app-center");
     await until(async () => {
-        const unlocked = await request("AppCenterUnlockReq", {
-            token: environment.APP_CENTER_ADMIN_TOKEN,
-        });
-        if (unlocked.body.ret !== 1) return false;
+        if (!(await request("AppCenterListReq")).body.administrator)
+            return false;
         const services = await list();
         return (
             services?.length === 2 &&
@@ -1342,7 +1733,7 @@ try {
     await rebuild;
     await compose("up", "-d", "--no-deps", "--no-build", "gateway");
     assert.equal(
-        (await loginOnce("docker-probe")).max_message_bytes,
+        (await loginOnce(ownerName)).max_message_bytes,
         changedMaximum,
     );
     console.log(
@@ -1355,8 +1746,9 @@ try {
     throw error;
 } finally {
     socket?.terminate();
-    await agentStack("down", "--volumes");
+    // 停止平台的自动恢复，再回收业务容器，避免边回收边被应用中心重建。
     await compose("down", "--volumes", "--rmi", "local");
+    await agentStack("down", "--volumes");
     for (const id of ["agent", "echo"]) {
         await docker("rm", "-f", container(id)).catch(() => {});
         await docker("image", "rm", `${project}-${id}:test`).catch(() => {});

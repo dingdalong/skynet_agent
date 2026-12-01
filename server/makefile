@@ -116,7 +116,15 @@ linux macosx freebsd: check-openssl
 		TLS_MODULE=ltls \
 		TLS_INC="$(OPENSSL_INCLUDE_DIR)" \
 		TLS_LIB="$(OPENSSL_LIB_DIR)"
-	@$(MAKE) cjson protobuf lfs process filesystem
+	@$(MAKE) cjson protobuf lfs process filesystem user-credentials
+
+.PHONY: user-credentials
+user-credentials: $(LUACLIB_DIR)/user_credentials.so
+
+$(LUACLIB_DIR)/user_credentials.so: src/service/user_manager/credentials.c
+	@mkdir -p "$(LUACLIB_DIR)"
+	$(CC) -O2 -Wall -Wextra -Werror -fPIC -I"$(LUA_DIR)" -I"$(OPENSSL_INCLUDE_DIR)" \
+		$(LFS_LDFLAGS) -L"$(OPENSSL_LIB_DIR)" -o "$@" "$<" -lcrypto
 
 cjson:
 	@mkdir -p "$(LUACLIB_DIR)"
@@ -145,7 +153,15 @@ lfs:
 		$(LFS_LDFLAGS)
 
 mingw: check-openssl mingw-tls
-	@$(MAKE) mingw-cjson mingw-protobuf mingw-lfs
+	@$(MAKE) mingw-cjson mingw-protobuf mingw-lfs mingw-user-credentials
+
+.PHONY: mingw-user-credentials
+mingw-user-credentials:
+	@mkdir -p "$(LUACLIB_DIR)"
+	@$(MINGW_CC) -O2 -Wall -I"$(LUA_DIR)" -I"$(OPENSSL_INCLUDE_DIR)" \
+		-shared -Wl,--export-all-symbols,--enable-auto-import \
+		src/service/user_manager/credentials.c -o "$(LUACLIB_DIR)/user_credentials.so" \
+		-L"$(LUA_DIR)" -llua54 -L"$(OPENSSL_LIB_DIR)" -lcrypto
 
 mingw-cjson:
 	@mkdir -p "$(LUACLIB_DIR)"
@@ -194,7 +210,7 @@ mingw-tls:
 		-L"$(OPENSSL_LIB_DIR)" -lssl -lcrypto \
 		-lws2_32 -lcrypt32 -static-libgcc
 
-test: cjson protobuf lfs process filesystem test-native
+test: cjson protobuf lfs process filesystem user-credentials test-native
 	@command -v "$(BUSTED)" >/dev/null 2>&1 || { \
 		printf '%s\n' "未找到 busted，请先运行 luarocks install busted" >&2; \
 		exit 1; \
@@ -260,7 +276,7 @@ clean:
 	@-$(MAKE) -C "$(SKYNET_DIR)" clean
 	@-$(MAKE) -C "$(CJSON_DIR)" clean TARGET="$(LUACLIB_DIR)/cjson.so"
 	@rm -f "$(LUACLIB_DIR)/cjson.so" "$(LUACLIB_DIR)/pb.so" "$(LUACLIB_DIR)/lfs.so" \
-		"$(LUACLIB_DIR)/agent_process.so" "$(LUACLIB_DIR)/agent_filesystem.so" "$(PROJECT_ROOT)/bin/process_launcher"
+		"$(LUACLIB_DIR)/agent_process.so" "$(LUACLIB_DIR)/agent_filesystem.so" "$(LUACLIB_DIR)/user_credentials.so" "$(PROJECT_ROOT)/bin/process_launcher"
 	@-rmdir "$(LUACLIB_DIR)" 2>/dev/null || true
 
 cleanall:

@@ -11,7 +11,10 @@ import XCTest
 final class WebViewTests: XCTestCase {
     private func login(_ core: HostCore, url: String, username: String) async throws -> [String: Any] {
         try await withCheckedThrowingContinuation { continuation in
-            core.workspace("login", input: ["url": "\(url)/agent", "username": username]) {
+            core.workspace(
+                "login",
+                input: ["url": "\(url)/agent", "username": username, "password": "native-fixture-password"]
+            ) {
                 continuation.resume(with: $0)
             }
         }
@@ -150,6 +153,12 @@ final class WebViewTests: XCTestCase {
                     ];
                     window.__commands = [];
                     window.__layouts = [];
+                    window.__registrationStatus = 'setup_required';
+                    window.__fill = (selector, value) => {
+                        const field = document.querySelector(selector);
+                        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+                        field.dispatchEvent(new Event('input', {bubbles: true}));
+                    };
                     window.__snapshot = {
                         revision: 1,
                         user: null,
@@ -170,6 +179,7 @@ final class WebViewTests: XCTestCase {
                             return null;
                         }
                         if (message.kind === 'command') {
+                            if (message.name === 'registration.status') return {status: window.__registrationStatus};
                             window.__commands.push({name: message.name, input: message.input || {}});
                             const ws = {...window.__snapshot.workspace};
                             if (message.name === 'login') {
@@ -243,10 +253,50 @@ final class WebViewTests: XCTestCase {
             throw failure("webkit", "Timed out waiting for \(expr)")
         }
 
-        // 1. Login centered card & pre-submit validation
+        // 1. First-run registration and the initialized Gateway login.
         try await until(
-            "document.querySelector('#gateway-url') !== null && document.querySelector('#gateway-username') !== null",
-            message: "Login form mounted")
+            """
+            (() => {
+                const key = document.querySelector('#gateway-bootstrap-key');
+                const hint = document.querySelector('#gateway-bootstrap-key-hint');
+                return document.querySelector('h1, [aria-level="1"]')?.textContent.trim() === '注册账号'
+                    && document.querySelector('button[type=submit]')?.textContent.trim() === '注册账号'
+                    && document.body.innerText.includes('超级管理员 key')
+                    && key?.getAttribute('aria-describedby')?.split(' ').includes(hint?.id)
+                    && hint.getBoundingClientRect().top >= key.getBoundingClientRect().bottom
+                    && hint.textContent.includes('Gateway 启动日志');
+            })()
+            """, message: "Fresh Gateway displays registration and a helper below the administrator key")
+        _ = try await web.evaluateJavaScript(
+            """
+            window.__fill('#gateway-username', 'bootstrap-admin');
+            window.__fill('#gateway-password', 'abcde');
+            """)
+        _ = try await web.evaluateJavaScript("document.querySelector('button[type=submit]').click()")
+        try await until(
+            """
+            document.activeElement.id === 'gateway-password' &&
+                document.body.innerText.includes('密码长度须为 6–256 字节') && window.__commands.length === 0
+            """,
+            message: "A five-byte password is rejected before registration")
+        _ = try await web.evaluateJavaScript(
+            """
+            window.__fill('#gateway-password', 'abcdef');
+            """)
+        _ = try await web.evaluateJavaScript("document.querySelector('button[type=submit]').click()")
+        try await until(
+            "document.activeElement.id === 'gateway-bootstrap-key' && window.__commands.length === 0",
+            message: "A six-byte password passes validation and missing key receives focus")
+        _ = try await web.evaluateJavaScript(
+            """
+            window.__fill('#gateway-username', '');
+            window.__fill('#gateway-password', '');
+            window.__registrationStatus = 'closed';
+            window.__fill('#gateway-url', 'ws://127.0.0.1:18788/agent');
+            """)
+        try await until(
+            "document.querySelector('button[type=submit]')?.textContent.trim() === '登录'",
+            message: "Switching to an initialized Gateway shows login")
         let cardCentered =
             try await web.evaluateJavaScript(
                 """
@@ -276,17 +326,10 @@ final class WebViewTests: XCTestCase {
         try await until(
             "document.body.innerText.includes('ws://') && window.__commands.length === 0",
             message: "Non-ws URL rejected client-side")
-        _ = try await web.evaluateJavaScript(
-            """
-            (() => {
-                const set = (el, val) => {
-                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val);
-                    el.dispatchEvent(new Event('input', {bubbles: true}));
-                };
-                set(document.querySelector('#gateway-url'), 'ws://127.0.0.1:18787/agent');
-                document.querySelector('button[type=submit]').click();
-            })()
-            """)
+        _ = try await web.evaluateJavaScript("window.__fill('#gateway-url', 'ws://127.0.0.1:18787/agent')")
+        try await until("document.querySelector('button[type=submit]')?.textContent.trim() === '登录'")
+        _ = try await web.evaluateJavaScript("window.__fill('#gateway-password', 'native-fixture-password')")
+        _ = try await web.evaluateJavaScript("document.querySelector('button[type=submit]').click()")
         try await until(
             "document.querySelector('[data-drop-area=desktop]') !== null",
             message: "Desktop rendered after login")
@@ -774,7 +817,6 @@ final class WebViewTests: XCTestCase {
         defer { harness.close() }
         try await harness.until("document.querySelectorAll('article').length === 3")
         try await harness.untilToolbar("refresh", labelContaining: "刷新")
-        try await harness.untilToolbar("admin", labelContaining: "管理员解锁")
         try await harness.until(
             """
             Array.from(document.images).filter(image => image.naturalWidth > 0).length === 2
@@ -818,20 +860,6 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.querySelectorAll('article').length === 3")
 
         try await harness.click("服务管理")
-        try await harness.until("document.querySelector('dialog[open] input[type=password]') !== null")
-        // Empty admin token shows inline Chinese validation without dismissing dialog.
-        try await harness.click("解锁")
-        try await harness.until(
-            "document.querySelector('dialog[open]')?.innerText.includes('请输入管理令牌') === true")
-        _ = try await harness.web.evaluateJavaScript(
-            """
-            (() => {
-                const token = document.querySelector('dialog[open] input[type=password]');
-                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(token, 'app-center-test');
-                token.dispatchEvent(new Event('input', {bubbles:true}));
-            })()
-            """)
-        try await harness.click("解锁")
         try await harness.until("document.querySelectorAll('article').length === 6")
         try await harness.untilToolbar("admin", labelContaining: "待审 · 2")
         try await harness.until(

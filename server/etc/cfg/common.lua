@@ -17,7 +17,7 @@ if entry == "center_main" or entry == "main" then
         authdb = "admin",
         username = "root",
         password = os.getenv("MONGO_ROOT_PASSWORD"),
-        platform_collection = entry == "center_main" and "app_center" or "user",
+        platform_collection = entry == "center_main" and "app_center" or "user_accounts",
     }
 else
     local settings = os.getenv("APP_DATABASE_CONFIG")
@@ -53,7 +53,6 @@ return {
         port = tonumber(os.getenv("APP_CENTER_PORT") or "18081"),
         gateway_port = tonumber(os.getenv("GATEWAY_CLUSTER_PORT") or "18082"),
         key_file = os.getenv("CLUSTER_KEY_FILE") or "./gateway.key",
-        admin_token = os.getenv("APP_CENTER_ADMIN_TOKEN"),
         agent_storage_limit_mib = math.tointeger(storage_limit),
     },
     agent_gateway = {

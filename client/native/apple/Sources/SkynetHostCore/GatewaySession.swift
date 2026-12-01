@@ -16,6 +16,7 @@ final class GatewaySession {
     private(set) var version: String?
     private(set) var maximum = GatewayTransport.chunk
     private(set) var user: [String: Any]?
+    private var resumeToken: String?
 
     init(builtins: URL, queue: DispatchQueue, event: @escaping (String) -> Void) {
         self.codecURL = builtins.appendingPathComponent("gateway.js")
@@ -23,7 +24,7 @@ final class GatewaySession {
         self.event = event
     }
 
-    func login(url: String, username: String, completion: @escaping HostCore.Reply) throws {
+    private func open(url: String, completion: @escaping HostCore.Reply) throws {
         guard !connected else { throw failure("login", "登录连接已存在") }
         let origin = try ServerOrigin.parse(url)
         if codec == nil {
@@ -43,7 +44,38 @@ final class GatewaySession {
                 return
             }
             self.connected = true
-            self.request("LoginReq", input: ["username": username]) { response in
+            completion(.success([:]))
+        }
+    }
+
+    func registrationStatus(url: String, completion: @escaping HostCore.Reply) throws {
+        try open(url: url) { result in
+            guard case .success = result else {
+                completion(result)
+                return
+            }
+            self.request("LoginRegistrationStatusReq", input: [:]) { response in
+                self.close()
+                completion(response)
+            }
+        }
+    }
+
+    func login(
+        url: String, username: String, credential: [String: Any]? = nil, completion: @escaping HostCore.Reply
+    )
+        throws
+    {
+        guard let input = credential ?? resumeToken.map({ ["resume_token": $0] }) else {
+            throw failure("login", "登录已过期，请重新输入密码")
+        }
+        try open(url: url) { result in
+            guard case .success = result else {
+                completion(result)
+                return
+            }
+            self.request("LoginReq", input: input.merging(["username": username]) { _, trusted in trusted }) {
+                response in
                 do {
                     let body = try response.get()
                     guard let identity = body["identity"] as? [String: Any],
@@ -52,6 +84,10 @@ final class GatewaySession {
                     else { throw failure("login", "服务器返回了无效的用户身份") }
                     self.version = body["gateway_version"] as? String
                     self.maximum = body["max_message_bytes"] as? Int ?? GatewayTransport.chunk
+                    if let token = body["resume_token"] as? String, !token.isEmpty {
+                        self.resumeToken = token
+                    }
+                    guard self.resumeToken != nil else { throw failure("login", "服务器没有返回有效会话") }
                     self.user = ["username": username, "userId": id, "url": url]
                     completion(.success(self.user!))
                 } catch {
@@ -62,19 +98,30 @@ final class GatewaySession {
         }
     }
 
+    func agentLoginPacket(id: Int, ticket: String) throws -> String {
+        guard let username = user?["username"] as? String else { throw failure("login", "宿主尚未登录") }
+        return try encode("LoginReq", id: id, input: ["username": username, "agent_ticket": ticket])
+    }
+
+    private func encode(_ name: String, id: Int, input: [String: Any]) throws -> String {
+        guard let codec else { throw failure("protocol", "网关协议不可用") }
+        codec.exception = nil
+        guard
+            let packet = codec.objectForKeyedSubscript("GatewayProtocol")?
+                .invokeMethod("encodePacket", withArguments: [name, id, input]),
+            codec.exception == nil, packet.isString, let data = packet.toString()
+        else { throw failure("protocol", "无法编码网关请求") }
+        return data
+    }
+
     func request(_ name: String, input: [String: Any], completion: @escaping HostCore.Reply) {
         do {
-            guard connected, nextId <= Int(UInt32.max), pending.count < 64, let codec else {
+            guard connected, nextId <= Int(UInt32.max), pending.count < 64 else {
                 throw failure("gateway", "网关连接不可用")
             }
             let id = nextId
             nextId += 1
-            codec.exception = nil
-            guard
-                let packet = codec.objectForKeyedSubscript("GatewayProtocol")?
-                    .invokeMethod("encodePacket", withArguments: [name, id, input]),
-                codec.exception == nil, packet.isString, let data = packet.toString()
-            else { throw failure("protocol", "无法编码网关请求") }
+            let data = try encode(name, id: id, input: input)
             pending[id] = (String(name.dropLast(3)) + "Res", completion)
             let current = generation
             do {
@@ -91,7 +138,7 @@ final class GatewaySession {
                 throw error
             }
             guard !["AppCenterSetReq", "AppCenterRemoveReq"].contains(name) else { return }
-            queue.asyncAfter(deadline: .now() + 15) {
+            queue.asyncAfter(deadline: .now() + (name == "LoginLogoutReq" ? 2 : 15)) {
                 guard self.generation == current else { return }
                 self.pending.removeValue(forKey: id)?.1(.failure(failure("timeout", "网关请求超时")))
             }
@@ -143,13 +190,14 @@ final class GatewaySession {
         reply(.success(body))
     }
 
-    func close() {
+    func close(preserveResume: Bool = false) {
         let hadUser = user != nil
         generation += 1
         connected = false
         maximum = GatewayTransport.chunk
         version = nil
         user = nil
+        if !preserveResume { resumeToken = nil }
         broker.close(appId: "host")
         let waiting = pending
         pending.removeAll()

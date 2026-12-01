@@ -170,7 +170,7 @@ const nativeContext = {
 };
 
 describe("native Agent development", () => {
-    it("loads personal usage, unlocks and changes the cloud threshold on the Agent connection", () => {
+    it("loads personal usage, refreshes on authorization changes and changes the cloud threshold on the Agent connection", () => {
         const client = new Client();
         client.login();
         client.command("storage.load");
@@ -187,31 +187,17 @@ describe("native Agent development", () => {
             client.pending("AgentStorageUsageReq"),
         );
         client.resource(
-            "AppCenterStorageLimitGetRes",
+            "AgentStoragePolicyGetRes",
             { ret: 1 },
-            client.pending("AppCenterStorageLimitGetReq"),
+            client.pending("AgentStoragePolicyGetReq"),
         );
         expect(client.state.cloudStorage.usage?.projects[0].used_bytes).toBe(
             4096,
         );
         expect(client.state.cloudStorage.policy).toBeNull();
-        client.command("storage.unlock", { token: "test-only" });
-        expect(JSON.stringify(client.state)).not.toContain("test-only");
+        client.resource("UserManagementChangedNtf", {}, 0);
         client.resource(
-            "AppCenterUnlockRes",
-            { ret: 2, error: { message: "管理令牌无效" } },
-            client.pending("AppCenterUnlockReq"),
-        );
-        expect(client.state.cloudStorage.adminError).toBe("管理令牌无效");
-        expect(client.state.error).toBe("");
-        client.command("storage.unlock", { token: "test-only" });
-        client.resource(
-            "AppCenterUnlockRes",
-            { ret: 1 },
-            client.pending("AppCenterUnlockReq"),
-        );
-        client.resource(
-            "AppCenterStorageLimitGetRes",
+            "AgentStoragePolicyGetRes",
             {
                 ret: 1,
                 storage_limit: {
@@ -220,19 +206,17 @@ describe("native Agent development", () => {
                     overridden: false,
                 },
             },
-            client.pending("AppCenterStorageLimitGetReq"),
+            client.pending("AgentStoragePolicyGetReq"),
         );
         expect(client.state.cloudStorage.policy?.limit_mib).toBe(64);
         client.command("storage.limit.set", { limit_mib: 20 });
         client.resource(
-            "AppCenterStorageLimitSetRes",
+            "AgentStoragePolicySetRes",
             { ret: 1 },
-            client.pending("AppCenterStorageLimitSetReq"),
+            client.pending("AgentStoragePolicySetReq"),
         );
         expect(client.pending("AgentStorageUsageReq")).toBeGreaterThan(0);
-        expect(client.pending("AppCenterStorageLimitGetReq")).toBeGreaterThan(
-            0,
-        );
+        expect(client.pending("AgentStoragePolicyGetReq")).toBeGreaterThan(0);
         expect(client.state.cloudStorage.notice).toContain("上限已更新");
         client.command("connection.reconnect");
         expect(client.state.cloudStorage.policy).toBeNull();

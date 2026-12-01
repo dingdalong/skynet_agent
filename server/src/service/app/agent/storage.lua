@@ -6,11 +6,26 @@ local error_code = require("error_code")
 local fs = require("agent_filesystem")
 local Storage = {}
 
-function Storage.limit()
+local function call_policy(command, ...)
     local center = cluster.proxy("center", "@center")
-    local code, limit = rpc.call_timeout(50, center, "agent_storage_limit", config.application.key)
-    assert(code == error_code.succ and math.type(limit) == "integer" and limit > 0, "云端存储上限读取失败")
-    return limit
+    return rpc.call_timeout(150, center, command, config.application.key, ...)
+end
+
+function Storage.policy()
+    local code, policy = call_policy("agent_storage_policy_get")
+    assert(code == error_code.succ and type(policy) == "table" and math.type(policy.limit_mib) == "integer"
+        and policy.limit_mib > 0, "云端存储上限读取失败")
+    return policy
+end
+
+function Storage.set_policy(args)
+    local code, result = call_policy("agent_storage_policy_set", args)
+    assert(code == error_code.succ, "云端存储上限写入未确认")
+    return result == true
+end
+
+function Storage.limit()
+    return Storage.policy().limit_mib
 end
 
 local function measure(projects, first, last, deadline)

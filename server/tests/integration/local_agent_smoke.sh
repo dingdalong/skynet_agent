@@ -7,10 +7,9 @@ port=$(compose exec -T gateway printenv GATEWAY_PORT)
 project=$(compose exec -T app-center printenv APP_PROJECT)
 
 ./server/deploy/build-agent.sh >/dev/null
-AGENT_TEST_IMAGE=$(docker image inspect -f '{{.Id}}' skynet-agent-app:local)
+AGENT_TEST_IMAGE=$(docker image inspect -f '{{.Id}}' "${AGENT_BUILD_IMAGE:-skynet-agent-app:local}")
 AGENT_RUNNING_IMAGE=$(docker inspect -f '{{if .State.Running}}{{.Image}}{{end}}' "${project}-app-agent" 2>/dev/null || :)
-APP_CENTER_ADMIN_TOKEN=$(compose exec -T app-center printenv APP_CENTER_ADMIN_TOKEN)
-export AGENT_TEST_IMAGE AGENT_RUNNING_IMAGE APP_CENTER_ADMIN_TOKEN
+export AGENT_TEST_IMAGE AGENT_RUNNING_IMAGE
 export AGENT_WS_URL="ws://127.0.0.1:${port}/agent"
 if [ ! -x server/3rd/skynet/skynet ] || [ ! -f server/luaclib/pb.so ]; then
     make -C server build

@@ -77,7 +77,7 @@ function AgentService:_handle(context, identity, id, name, args, draining)
             return { ret = error_code.call_fail, error = { message = "会话读取失败，请重试", retryable = true } }
         end
     end
-    local ok, result = pcall(app.handle_request, app, id, name, args)
+    local ok, result = pcall(app.handle_request, app, id, name, args, identity.administrator)
     if ok then return result end
     log.info("agent", "request", "请求未确认 name=%s", name)
     return {

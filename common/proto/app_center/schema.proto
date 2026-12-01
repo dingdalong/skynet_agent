@@ -31,11 +31,6 @@ message AppCenterOnlineNode {
   string name = 2;
   string version = 3;
 }
-message AppCenterStorageLimit {
-  uint32 limit_mib = 1;
-  uint32 default_limit_mib = 2;
-  bool overridden = 3;
-}
 message AppCenterListRes {
   int32 ret = 1;
   ErrorInfo error = 2;
@@ -43,29 +38,6 @@ message AppCenterListRes {
   repeated AppCenterService services = 4;
   bool administrator = 5;
   repeated AppCenterOnlineNode online = 6;
-}
-message AppCenterStorageLimitGetReq {}
-message AppCenterStorageLimitGetRes {
-  int32 ret = 1;
-  ErrorInfo error = 2;
-  AppCenterStorageLimit storage_limit = 3;
-}
-message AppCenterStorageLimitSetReq {
-  oneof change {
-    uint32 limit_mib = 1;
-    bool use_default = 2;
-  }
-}
-message AppCenterStorageLimitSetRes {
-  int32 ret = 1;
-  ErrorInfo error = 2;
-}
-message AppCenterUnlockReq {
-  string token = 1;
-}
-message AppCenterUnlockRes {
-  int32 ret = 1;
-  ErrorInfo error = 2;
 }
 message AppCenterSetReq {
   string app_id = 1;

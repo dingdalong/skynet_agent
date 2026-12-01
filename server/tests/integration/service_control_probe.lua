@@ -54,7 +54,10 @@ function M.run(config)
         local initial = agents(app_status)
         support.equal(#initial, 2)
         local idle = connect()
-        support.equal(idle:request("LoginReq", { username = "control-stream" }).ret, 1)
+        support.equal(
+            idle:request("LoginReq",
+                { username = "control-stream", registration = { password = gateway.fixture_password } })
+            .ret, 1)
         local streaming = login("control-stream")
         support.equal(idle:request("AgentSnapshotReq").ret, 1)
         local saved = streaming:send_message(nil, "[e2e:history-set]")

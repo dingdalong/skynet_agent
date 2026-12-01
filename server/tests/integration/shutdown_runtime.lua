@@ -46,7 +46,7 @@ else
                 string.format(".shutdown_worker_%d", index))
         end
         if mode == "login" then
-            instance:launch("database", 1, nil, ".database")
+            instance:launch("user_manager", 1, nil, ".user_manager")
             require("helper.protobuf").load("../common/proto", "login.proto")
             local codec = require("network.protocol"):new()
             codec:init("login")
@@ -55,7 +55,7 @@ else
             skynet.fork(function()
                 local code, handled = rpc.call(
                     logind, "handle_request", "login", 1, "login",
-                    codec:encode_body("LoginReq", { username = "shutdown" })
+                    codec:encode_body("LoginReq", { username = "shutdown", password = "fixture-password" })
                 )
                 assert(code == error_code.succ and handled)
                 login_completed = true

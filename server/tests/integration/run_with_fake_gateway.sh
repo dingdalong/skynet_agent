@@ -104,7 +104,6 @@ cat >"$env_file" <<EOF
 SKYNET_CFG_CHANNEL=$channel
 DEEPSEEK_API_KEY=e2e-test-key
 AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
-APP_CENTER_ADMIN_TOKEN=fixture-registry-token
 EOF
 
 set -a
@@ -139,7 +138,7 @@ start_gateway
 wait_for_gateway() {
     attempt=1
     while [ "$attempt" -le 40 ] && kill -0 "$server_pid" 2>/dev/null; do
-        if AGENT_WS_URL="$gateway_url" \
+        if AGENT_WS_URL="$gateway_url" AGENT_TEST_SERVER_LOG="$server_log" \
             "$project_root/tests/integration/run_probe.sh" agent_gateway_probe "${1:-ready}" >/dev/null 2>&1; then
             return
         fi

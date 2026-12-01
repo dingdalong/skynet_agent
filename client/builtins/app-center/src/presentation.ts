@@ -104,10 +104,6 @@ export function shortImageId(imageId?: string): string {
     return trimmed;
 }
 
-export function validateAdminToken(token: string): string | null {
-    return token.trim().length > 0 ? null : "请输入管理令牌";
-}
-
 function tokenizeQuery(query: string): string[] {
     return query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
 }

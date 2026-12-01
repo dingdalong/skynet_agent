@@ -5,10 +5,9 @@ local support = require("integration.support")
 local function check_version(client)
     local expected = assert(os.getenv("AGENT_TEST_IMAGE"))
     local running = os.getenv("AGENT_RUNNING_IMAGE")
-    local unlock = client:request("AppCenterUnlockReq", { token = assert(os.getenv("APP_CENTER_ADMIN_TOKEN")) })
-    support.equal(unlock.ret, 1, "无法读取本机审批记录")
     local catalog = client:request("AppCenterListReq")
     support.equal(catalog.ret, 1)
+    assert(catalog.administrator, "接口验收账号需要应用中心管理员权限")
     for _, service in ipairs(catalog.services) do
         if service.app_id == "agent" then
             local approved = service.approved and service.approved.image_id
@@ -32,8 +31,8 @@ local function check_version(client)
     error("本机应用中心尚未登记 Agent")
 end
 
-local function check_history(url)
-    local client, snapshot = gateway.login(url, "local-agent-e2e")
+local function check_history(url, username, password)
+    local client, snapshot = gateway.login(url, username, password)
     local id
     if not snapshot.chat_sessions[1] then
         -- 首次从业务入口建立样本，以后复用，避免每次调用模型。
@@ -41,7 +40,7 @@ local function check_history(url)
         support.equal(created.messages[#created.messages].status, enum.message_status.completed)
         id = created.id
         client:close()
-        client, snapshot = gateway.login(url, "local-agent-e2e")
+        client, snapshot = gateway.login(url, username, password)
     end
     local found = false
     for _, chat in ipairs(snapshot.chat_sessions) do
@@ -72,10 +71,13 @@ end
 
 return {
     run = function(config)
-        local client = gateway.AgentSocket:new(config.gateway_url):connect()
-        support.equal(client:request("LoginReq", { username = "local-agent-e2e" }).ret, 1)
+        local admin_name = assert(os.getenv("SKYNET_TEST_ADMIN_USERNAME"), "请提供应用中心验收账号")
+        local admin_password = assert(os.getenv("SKYNET_TEST_ADMIN_PASSWORD"), "请提供应用中心验收账号密码")
+        local user_name = assert(os.getenv("SKYNET_TEST_USERNAME"), "请提供普通验收账号")
+        local user_password = assert(os.getenv("SKYNET_TEST_PASSWORD"), "请提供普通验收账号密码")
+        local client = gateway.open_account(config.gateway_url, admin_name, admin_password)
         check_version(client)
         client:close()
-        check_history(config.gateway_url)
+        check_history(config.gateway_url, user_name, user_password)
     end
 }

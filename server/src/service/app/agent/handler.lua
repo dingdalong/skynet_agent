@@ -81,6 +81,21 @@ function REQUEST:AgentStorageUsageReq()
     return { ret = error_code.call_fail, error = { message = "云端项目用量统计未完成，请重试", retryable = true } }
 end
 
+function REQUEST:AgentStoragePolicyGetReq(_, _, administrator)
+    if not administrator then return { ret = error_code.succ } end
+    return { ret = error_code.succ, storage_limit = require("agent.storage").policy() }
+end
+
+function REQUEST:AgentStoragePolicySetReq(args, _, administrator)
+    if not administrator then
+        return { ret = error_code.fail, error = { message = "需要 Agent 管理员权限" } }
+    end
+    if not require("agent.storage").set_policy(args) then
+        return { ret = error_code.invalid_param, error = { message = "请输入有效的个人云端存储上限" } }
+    end
+    return { ret = error_code.succ }
+end
+
 function REQUEST:AgentProjectDeleteReq(args)
     return attempt(require("agent.projects").delete, self, args)
 end

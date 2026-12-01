@@ -23,7 +23,6 @@ local Routes = class()
 Routes.commands = {
     subscribe = "subscribe",
     request = "request",
-    disconnect = "disconnect",
     update = "update",
     publish = "publish"
 }
@@ -122,11 +121,6 @@ function Routes:request(context, generation, identity, id, body)
         generation, identity, id, body)
     assert(code == error_code.succ)
     return result
-end
-
-function Routes:disconnect(context, generation, identity, id)
-    assert(self.clients[context.source])
-    rpc.send(self.center, "disconnect", self.key, self.boot, generation, identity, id)
 end
 
 function Routes:publish(_, key, boot, app, generation, username, body, connection, cursor)

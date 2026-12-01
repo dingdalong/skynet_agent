@@ -39,6 +39,17 @@ declare global {
 }
 const post = (value: unknown) =>
     window.webkit.messageHandlers.workspace.postMessage(value);
+async function readRegistrationStatus(url: string) {
+    const response = (await post({
+        kind: "command",
+        name: "registration.status",
+        input: { url },
+    })) as unknown as { status?: string } | null;
+    const status = response?.status;
+    if (status === "setup_required" || status === "open" || status === "closed")
+        return status;
+    throw Error("服务器未返回有效注册状态");
+}
 const overlaySelector =
     'dialog[open], [role="menu"], [data-toast-id], [data-workspace-overlay]';
 const store = createHostStore({
@@ -259,9 +270,21 @@ function Shell() {
                     <ShellErrorToast />
                     {snapshot && !snapshot.user ? (
                         <Login
-                            login={(url, username) =>
-                                store.command("login", { url, username })
+                            login={(url, username, password, bootstrapKey) =>
+                                bootstrapKey === undefined
+                                    ? store.command("login", {
+                                          url,
+                                          username,
+                                          password,
+                                      })
+                                    : store.command("register", {
+                                          url,
+                                          username,
+                                          password,
+                                          bootstrapKey,
+                                      })
                             }
+                            registrationStatus={readRegistrationStatus}
                         />
                     ) : snapshot ? (
                         <Workspace

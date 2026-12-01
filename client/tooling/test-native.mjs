@@ -19,7 +19,10 @@ const messageHash = (name) => {
 const names = [
     "LoginReq",
     "AppCenterListReq",
-    "AppCenterUnlockReq",
+    "LoginAgentTicketReq",
+    "LoginRegistrationStatusReq",
+    "LoginLogoutReq",
+    "UserManagementSelfReq",
     "AppCenterSetReq",
     "AgentSnapshotReq",
     "AgentSessionHistoryReq",
@@ -36,7 +39,9 @@ const send = (socket, name, id, body) => {
         ? "login"
         : name.startsWith("AppCenter")
           ? "app-center"
-          : "agent";
+          : name.startsWith("UserManagement")
+            ? "user-management"
+            : "agent";
     const offset = 6 + app.length;
     const packet = Buffer.alloc(payload.length + offset + 4);
     packet[0] = id === 0 ? 3 : 2;
@@ -53,6 +58,8 @@ await new Promise((resolve, reject) => {
     server.once("listening", resolve);
     server.once("error", reject);
 });
+const sessions = new Map();
+const tickets = new Map();
 server.on("connection", (socket, upgrade) => {
     const receive = receiver();
     if (upgrade.url === "/gateway-wire") {
@@ -63,6 +70,7 @@ server.on("connection", (socket, upgrade) => {
         return;
     }
     let administrator = false;
+    let token;
     let agentEnabled = true;
     const id = randomUUID();
     const snapshot = {
@@ -98,7 +106,55 @@ server.on("connection", (socket, upgrade) => {
         const request = schema
             .lookupType(`skynet.agent.v1.${name}`)
             .decode(data.subarray(10 + data[5]));
+        if (name === "LoginRegistrationStatusReq") {
+            send(socket, "LoginRegistrationStatusRes", requestId, {
+                ret: 1,
+                status: "open",
+            });
+            return;
+        }
+        if (name === "LoginAgentTicketReq") {
+            const ticket = randomUUID();
+            if (sessions.has(token)) tickets.set(ticket, token);
+            send(socket, "LoginAgentTicketRes", requestId, {
+                ret: tickets.has(ticket) ? 1 : 2,
+                ticket,
+            });
+            return;
+        }
+        if (name === "LoginLogoutReq") {
+            sessions.delete(token);
+            send(socket, "LoginLogoutRes", requestId, { ret: 1 });
+            return;
+        }
+        if (name === "UserManagementSelfReq") {
+            send(socket, "UserManagementSelfRes", requestId, {
+                ret: 1,
+                system_role: "user",
+            });
+            return;
+        }
         if (name === "LoginReq") {
+            if (
+                request.password === "native-fixture-password" ||
+                request.registration?.password === "native-fixture-password"
+            ) {
+                token = randomUUID();
+                sessions.set(token, request.username);
+            } else {
+                token = request.agent_ticket
+                    ? tickets.get(request.agent_ticket)
+                    : request.resume_token;
+                if (request.agent_ticket) tickets.delete(request.agent_ticket);
+                if (!token || sessions.get(token) !== request.username) {
+                    send(socket, "LoginRes", requestId, {
+                        ret: 2,
+                        error: { message: "用户名或密码不正确" },
+                    });
+                    return;
+                }
+            }
+            administrator = request.username === "app-center-test";
             snapshot.username = request.username;
             snapshot.user_id =
                 request.username === "native-agent"
@@ -138,6 +194,7 @@ server.on("connection", (socket, upgrade) => {
             }
             send(socket, "LoginRes", requestId, {
                 max_message_bytes: 3 * 1024 * 1024,
+                resume_token: request.agent_ticket ? undefined : token,
                 ret: 1,
                 identity: {
                     username: request.username,
@@ -173,13 +230,6 @@ server.on("connection", (socket, upgrade) => {
                           },
                       ]
                     : [],
-            });
-            return;
-        }
-        if (name === "AppCenterUnlockReq") {
-            administrator = request.token === "app-center-test";
-            send(socket, "AppCenterUnlockRes", requestId, {
-                ret: administrator ? 1 : 0,
             });
             return;
         }

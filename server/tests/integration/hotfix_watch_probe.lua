@@ -73,8 +73,19 @@ function M.run(config)
         support.until_true(function() return log():find("监听源码", 1, true) end,
             "develop 节点未建立监听基线")
         -- 固定用户名覆盖两个 client 哈希桶；四条连接同时覆盖两个 WebSocket 实例。
+        local admin <close> = setmetatable({
+            client = gateway.open_account(
+                config.gateway_url, "fixture-reviewer", gateway.fixture_password)
+        }, {
+            __close = function(value) value.client:close() end,
+        })
         for index = 1, 4 do
-            local client, snapshot = gateway.login(config.gateway_url, "hotfix-" .. index)
+            support.equal(admin.client:request("UserManagementCreateReq", {
+                username = "hotfix-" .. index, password = gateway.fixture_password,
+            }).ret, 1)
+        end
+        for index = 1, 4 do
+            local client, snapshot = gateway.login(config.gateway_url, "hotfix-" .. index, gateway.fixture_password)
             local connection = { client = client, user_id = snapshot.user_id, session_id = nil }
             connections[#connections + 1] = connection
             support.equal(#snapshot.chat_sessions, 0)

@@ -52,7 +52,7 @@ flowchart LR
 每个 Skynet 容器内的 `main` 持有该节点的协议和服务地址。Compose 等 MongoDB 就绪后启动 App Center，其注册接口就绪后启动 Gateway。
 每个节点在业务服务之前启动本机唯一的 `.database`，通过 Skynet 原生 MongoDB 驱动建立连接。各服务通过本机 RPC 读写集合，关服时在业务服务退出后断开连接。
 首次批准时，App Center 在 `database_request` 保存私有重试种子和审批上下文。本机 `.database` 创建并验证专属账号，用该账号在目标库创建空集合。成功后，App Center 一次写入 `database` 和批准版本，同时清除重试信息。若写回前重启，同一申请会复用原账号完成审批。启动时 App Center 通过标准输入将凭据交给部署脚本，业务节点从 `config.database` 获取连接参数。
-App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。Agent 在独立的 Compose 项目中运行。应用中心先启动受信任的项目执行服务，再启动获批的 Agent 镜像。停用时先排空 Agent，再停止执行服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录协议，由 `app_routes` 接收应用目录并建立本机代理。
+App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。Agent 在独立的 Compose 项目中运行。应用中心先启动受信任的项目执行服务，再启动获批的 Agent 镜像。停用时先排空 Agent，再停止执行服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由 `app_routes` 接收应用目录并建立本机代理。
 
 应用中心和项目执行服务都从 `server/src/lualib/docker/` 调用 Docker Engine 和 Compose。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 正常关服时，App Center 冻结应用变更并等最后的通知和工具回执交付，然后关闭各应用。Gateway 的连接保持到排空结束。
@@ -63,14 +63,15 @@ App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID
 | ----------------------------------------------- | ----------------------------------------------------------- |
 | `base/service.lua`                              | 命令白名单、上下文、初始化、状态、关闭、异常边界、热修注册  |
 | `service/init.lua`                              | 根据 loader 提供的服务名加载业务主体                        |
-| `main.lua`                                      | 加载登录协议，按依赖顺序启动网关服务 |
+| `main.lua`                                      | 加载登录与用户管理协议，按依赖顺序启动网关服务 |
 | `base/node.lua` / `main`                        | 公共初始化、服务登记、启动失败回收、状态汇总、进程关闭      |
 | `service/database/database.lua` / `.database` | 读取 `config.database`，持有节点连接，提供 `find`、`find_one`、`insert`、`replace_one` |
 | `base/rpc.lua`                                  | 固定 Lua 协议、有超时与无超时调用、状态码、完整多返回值     |
 | `helper/`                                       | Protobuf 加载与接入、服务池轮询与固定路由、开发渠道热修监听 |
 | `service/gateway/gateway.lua` / `gateway`       | 单例监听和新连接分发                                        |
 | `service/websocket/websocket.lua` / `websocket` | 连接生命周期、编解码、协议守卫、写队列和消息路由            |
-| `service/logind/logind.lua` / `logind`          | 按用户名固定路由、绑定、登录响应、失败关闭                  |
+| `service/logind/logind.lua` / `logind`          | 编排认证、绑定、登录响应和失败关闭                  |
+| `service/user_manager/init.lua` / `user_manager` | 负责账号、会话、注册开关与两层角色                  |
 | `service/client/client.lua` / `client`          | 用户集合、连接路由和更新推送                                |
 | `service/client/user.lua`                       | 网关持有的用户身份与连接 |
 | `service/app/app_center/`、`center_main.lua`     | 应用申请与审批、容器启停、节点注册和路由发布 |
@@ -146,14 +147,14 @@ sequenceDiagram
     participant C as 客户端
     participant G as gateway
     participant W as websocket
-    participant D as Gateway 的 .database
+    participant D as Gateway 的 .user_manager
     participant L as logind
     participant A as client
     participant P as agent
     G->>W: accept(fd, address, logind)
     C->>W: LoginReq(username)
     W->>L: call handle_request(connection_id, ...)
-    L->>D: 读取或创建持久用户身份
+    L->>D: 验证凭据或处理显式注册
     D-->>L: 用户身份
     L->>A: call open(connection_id, websocket, identity)
     A-->>L: 用户身份
@@ -186,7 +187,7 @@ WebSocket 只按连接是否绑定 client 服务选择路由。未绑定时同�
 其他连接仍可并发处理，logind 对 WebSocket 的绑定和写入回调也能执行。绑定后异步转发给 client 服务。
 `logind` 不保存连接级登录状态，也不参与登录后的转发。
 
-登录严格按 `database.user_identity → client.open → websocket.bind_client → websocket.send_response(LoginRes)` 编排。
+登录严格按 `user_manager.login → client.open → websocket.bind_client → websocket.send_response(LoginRes)` 编排。普通登录不会自动创建账号。已登录连接只接受显式登记的管理协议，Gateway 每次转发应用请求都附上该用户对目标应用的当前管理员权限。
 绑定先于成功响应，客户端收到成功响应后可以立即发送业务消息。失败时先同步写响应，再关闭连接；
 绑定前失败由 logind 清理该连接订阅，绑定后断线或写入失败由 WebSocket 通知 client 服务。
 调用超时或处理结果不是 `true` 时，WebSocket 以 1011 关闭连接。
@@ -283,7 +284,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 时间为毫秒时间戳，业务 ID 为不透明字符串；`run_id` 跨连接稳定，与线路请求编号分离。
 
 网关只接受二进制请求帧。文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭。
-应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginReq`，其他业务请求先返回登录错误，
+应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginRegistrationStatusReq` 和 `LoginReq`，其他业务请求先返回登录错误，
 再以 1008 关闭。登录成功后，`LoginRes.max_message_bytes` 给出本连接完整业务包的字节上限，包含公共帧头。超过 64 KiB 时，两个方向都按顺序发送独立的二进制消息，每片以类别 5、整包长度和从零开始的偏移开头（后两项为大端 uint32）。接收端收齐后再路由；断开时清空半包。`server/etc/cfg/common.lua` 随 Gateway 镜像构建。调整 `agent_gateway.socket.max_message_bytes` 后，重新构建镜像并更新 Gateway 容器，客户端重新登录即可取得新上限。
 
 ## 客户端请求与取消
@@ -310,7 +311,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 ## 安全与验证
 
 控制台仅在回环地址监听。WebSocket 路径在握手阶段校验，模型密钥不进入客户端。
-当前没有身份认证，非回环监听限于受控网络；对公网发布前需要认证、授权、限流和连接配额。
+Gateway 使用密码认证和服务器侧权限校验。远程接入由反向代理提供 WSS，直接使用 WS 时仅监听本机回环。
 新客户端尚未接入本机执行；WSS 证书配置由反向代理管理。
 
 测试入口、真实模型凭据和产物位置见[测试与验收](../DEVELOPMENT.md#测试与验收)，

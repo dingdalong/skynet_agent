@@ -16,8 +16,7 @@
 | `DEEPSEEK_BASE_URL`    | 开发渠道的模型服务地址                                                                   |
 | `DEEPSEEK_MODEL`       | 开发渠道的模型名称及新会话默认模型 ID；该 ID 必须存在于模型清单                          |
 | `AGENT_WORKSPACE_ROOT` | 云端会话工作目录的根路径                                                                 |
-| `APP_CENTER_ADMIN_TOKEN` | 应用中心的管理员解锁令牌。省略时只开放普通目录查询。 |
-| `AGENT_STORAGE_LIMIT_MIB` | 每个账号的云端存储默认上限，单位 MiB，范围 1–4294967295；管理员可在 Agent 设置中覆盖或恢复默认。 |
+| `AGENT_STORAGE_LIMIT_MIB` | 每个账号的云端存储默认上限，单位 MiB，范围 1–4294967295；Agent 管理员可在 Agent 设置中覆盖或恢复默认。 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | 两个基础节点的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
 | `MONGO_HOST`、`MONGO_PORT` | Gateway、App Center 与业务 App 使用的 MongoDB 实例地址，默认 `127.0.0.1:18083`。 |

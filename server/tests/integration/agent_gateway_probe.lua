@@ -93,9 +93,9 @@ local function multi_user_flow(login)
 end
 
 local function app_center_flow(login, config)
-    local admin = login("app-center-owner")
+    local admin = login("fixture-reviewer")
     local reader = login("app-center-reader")
-    local peer = login("app-center-owner")
+    local peer = login("app-center-peer")
     local observer = login("app-center-observer")
     local function agent_addresses()
         return support.console(18003, 'call .main "status"')
@@ -106,8 +106,6 @@ local function app_center_flow(login, config)
     support.equal(#(public.services or {}), 0)
     local change = { app_id = "agent", enabled = false }
     assert(reader:request("AppCenterSetReq", change).ret ~= 1)
-    assert(admin:request("AppCenterUnlockReq", { token = "wrong" }).ret ~= 1)
-    support.equal(admin:request("AppCenterUnlockReq", { token = "fixture-registry-token" }).ret, 1)
     support.equal(#admin:request("AppCenterListReq").services, 2)
     assert(peer:request("AppCenterSetReq", change).ret ~= 1)
     local active = reader:request("AgentChatReq", { cloud_project = reader:cloud_project(), text = "[e2e:header-stall]" })
@@ -177,7 +175,9 @@ local function protocol_flow(connect)
     support.equal(prelogin:wait_for(function(event) return event.name == "RoutingError" end).payload.ret, 12)
     support.equal(prelogin:wait_for_close(), 1008)
     local ordered = connect()
-    ordered:send_request(1, "LoginReq", { username = "ordered-" .. crypt.hexencode(crypt.randomkey()) })
+    ordered:send_request(1, "LoginReq", {
+        username = "ordered-" .. crypt.hexencode(crypt.randomkey()), registration = { password = gateway.fixture_password },
+    })
     ordered:send_request(2, "AgentCloudProjectCreateReq", { name = "有序请求" })
     support.equal(ordered:wait_for(function(event) return event.message_id == 1 end).payload.ret, 1)
     support.equal(ordered:wait_for(function(event) return event.message_id == 2 end).payload.ret, 1)
@@ -237,14 +237,13 @@ end
 
 local function storage_flow(login)
     local user, snapshot = login()
-    local other = login()
+    local other = login("fixture-reviewer")
     local default = user:request("AgentStorageUsageReq")
     support.equal(default.ret, 1)
     support.equal(default.used_bytes, 0)
-    assert(not user:request("AppCenterStorageLimitGetReq").storage_limit)
-    assert(user:request("AppCenterStorageLimitSetReq", { limit_mib = 1 }).ret ~= 1)
-    support.equal(other:request("AppCenterUnlockReq", { token = "fixture-registry-token" }).ret, 1)
-    support.equal(other:request("AppCenterStorageLimitSetReq", { limit_mib = 1 }).ret, 1)
+    assert(not user:request("AgentStoragePolicyGetReq").storage_limit)
+    assert(user:request("AgentStoragePolicySetReq", { limit_mib = 1 }).ret ~= 1)
+    support.equal(other:request("AgentStoragePolicySetReq", { limit_mib = 1 }).ret, 1)
     local name = user:cloud_project()
     local project = assert(user:request("AgentSnapshotReq").snapshot.projects[1])
     local storage = assert(project.id:match("^project/(%x+)$"))
@@ -275,7 +274,7 @@ local function storage_flow(login)
     support.equal(user:request("AgentStorageUsageReq").used_bytes, full.projects[2].used_bytes)
     assert(not require("lfs").symlinkattributes(root))
     support.equal(user:request("AgentCloudProjectCreateReq", { name = "超额项目" }).ret, 1)
-    support.equal(other:request("AppCenterStorageLimitSetReq", { use_default = true }).ret, 1)
+    support.equal(other:request("AgentStoragePolicySetReq", { use_default = true }).ret, 1)
     support.equal(user:request("AgentStorageUsageReq").limit_mib, default.limit_mib)
 end
 
@@ -327,12 +326,14 @@ function M.run(config)
         clients[#clients + 1] = client
         return client, snapshot, name
     end
+    local function fixture_admin()
+        local admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password)
+        clients[#clients + 1] = admin
+        return admin
+    end
     local ok, failure = xpcall(function()
         if config.mode == "enable_agent" or config.mode == "disable_agent" then
-            local admin = connect()
-            support.equal(admin:request("LoginReq", { username = "fixture-reviewer" }).ret, 1)
-            support.equal(
-                admin:request("AppCenterUnlockReq", { token = assert(os.getenv("APP_CENTER_ADMIN_TOKEN")) }).ret, 1)
+            local admin = fixture_admin()
             local enabled = config.mode == "enable_agent"
             support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = enabled }).ret, 1)
             support.equal(admin:request("AgentSnapshotReq").ret == 1, enabled)
@@ -341,9 +342,21 @@ function M.run(config)
         end
         if config.mode == "approve_agent" then
             local admin = connect()
-            support.equal(admin:request("LoginReq", { username = "fixture-reviewer" }).ret, 1)
-            local token = assert(os.getenv("APP_CENTER_ADMIN_TOKEN"))
-            support.equal(admin:request("AppCenterUnlockReq", { token = token }).ret, 1)
+            local status = admin:request("LoginRegistrationStatusReq").status
+            if status == "setup_required" then
+                local key = os.getenv("AGENT_TEST_BOOTSTRAP_KEY")
+                if not key and config.server_log then
+                    local file <close> = assert(io.open(config.server_log))
+                    key = file:read("a"):match("首次超管注册 key=(%x+)")
+                end
+                support.equal(admin:request("LoginReq", {
+                    username = "fixture-reviewer", registration = { password = gateway.fixture_password, bootstrap_key = assert(key) },
+                }).ret, 1)
+                support.equal(admin:request("UserManagementSetRegistrationReq", { enabled = true }).ret, 1)
+            else
+                admin:close()
+                admin = fixture_admin()
+            end
             local request_id = assert(os.getenv("AGENT_TEST_REQUEST_ID"))
             support.equal(admin:request("AppCenterReviewReq", {
                 app_id = "agent", request_id = request_id, approve = true,
@@ -352,24 +365,20 @@ function M.run(config)
             return
         end
         if config.mode == "ready" or config.mode == "directory_ready" then
-            local ready = connect()
-            support.equal(ready:request("LoginReq", { username = "readiness" }).ret, 1)
+            local ready = fixture_admin()
             if config.mode == "ready" then
                 support.equal(ready:request("AgentSnapshotReq").ret, 1)
             else
-                support.equal(ready:request("AppCenterUnlockReq", { token = "fixture-registry-token" }).ret, 1)
                 support.equal(#ready:request("AppCenterListReq").services, 2)
             end
             return
         end
         if config.mode == "offline_restart" then
-            local admin = connect()
-            support.equal(admin:request("LoginReq", { username = "app-center-owner" }).ret, 1)
+            local admin = fixture_admin()
             support.same(admin:request("AppCenterListReq").names, { "应用中心" })
             assert(admin:request("AgentSnapshotReq").ret ~= 1)
             local file <close> = assert(io.open(config.server_log))
             assert(not file:read("a"):find("LAUNCH snlua agent", 1, true), "已下线的 Agent 在重启时被创建")
-            support.equal(admin:request("AppCenterUnlockReq", { token = "fixture-registry-token" }).ret, 1)
             support.equal(admin:request("AppCenterListReq").services[1].instances, 0)
             support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = true }).ret, 1)
             support.equal(admin:request("AppCenterListReq").services[1].instances, 2)
@@ -413,10 +422,9 @@ function M.run(config)
             support.equal(result.status, enum.message_status.completed, "真实模型未成功完成")
             support.equal(result.ret, 0, "成功消息不应携带错误码")
             assert(result.content ~= "", "真实模型未返回内容")
-            local token = assert(os.getenv("APP_CENTER_ADMIN_TOKEN"))
-            support.equal(client:request("AppCenterUnlockReq", { token = token }).ret, 1)
-            support.equal(client:request("AppCenterSetReq", { app_id = "agent", enabled = false }).ret, 1)
-            support.equal(client:request("AppCenterSetReq", { app_id = "agent", enabled = true }).ret, 1)
+            local admin = fixture_admin()
+            support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = false }).ret, 1)
+            support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = true }).ret, 1)
             client:close()
             local next_client, restored = login(username)
             support.equal(restored.user_id, snapshot.user_id)

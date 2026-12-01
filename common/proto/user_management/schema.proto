@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package skynet.agent.v1;
+
+import "common.proto";
+
+message UserManagementAccount {
+  string user_id = 1;
+  string username = 2;
+  string system_role = 3;
+  repeated string app_admin_ids = 4;
+}
+
+message UserManagementSelfReq {}
+message UserManagementSelfRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string system_role = 3;
+}
+
+message UserManagementListReq {
+  string after = 1;
+}
+message UserManagementListRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated UserManagementAccount accounts = 3;
+  string after = 4;
+}
+
+message UserManagementCreateReq {
+  string username = 1;
+  string password = 2;
+}
+message UserManagementCreateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  UserManagementAccount account = 3;
+}
+
+message UserManagementSetSystemRoleReq {
+  string user_id = 1;
+  string system_role = 2;
+}
+message UserManagementSetSystemRoleRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+
+message UserManagementSetAppAdminReq {
+  string user_id = 1;
+  string app_id = 2;
+  oneof change {
+    bool enabled = 3;
+  }
+}
+message UserManagementSetAppAdminRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+
+message UserManagementRegistrationReq {}
+message UserManagementRegistrationRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  bool enabled = 3;
+}
+
+message UserManagementSetRegistrationReq {
+  oneof change {
+    bool enabled = 1;
+  }
+}
+message UserManagementSetRegistrationRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+
+message UserManagementChangedNtf {}

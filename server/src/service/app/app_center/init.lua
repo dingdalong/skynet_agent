@@ -20,7 +20,6 @@ local StoragePolicy = require("app_center.storage_policy")
 ---@field boot string?
 ---@field gateway_seen integer
 ---@field acknowledged integer
----@field connections table<string, table>
 ---@field documents table<string, table>
 ---@field locks table
 ---@field reconciling table
@@ -37,16 +36,15 @@ Center.commands = {
     register = "register",
     submit = "submit",
     request = "request",
-    disconnect = "disconnect",
     freeze = "freeze",
-    agent_storage_limit = "agent_storage_limit",
+    agent_storage_policy_get = "agent_storage_policy_get",
+    agent_storage_policy_set = "agent_storage_policy_set",
 }
 
 function Center:ctor()
     self.apps = {}
     self.key, self.epoch, self.gateway, self.boot = nil, nil, nil, nil
     self.gateway_seen, self.acknowledged = 0, 0
-    self.connections = {}
     self.documents, self.locks, self.reconciling, self.uncertain, self.retired = {}, {}, {}, {}, {}
     self.revision = 0
     self.closed = false
@@ -154,7 +152,7 @@ function Center:directory(_, key, boot, epoch, revision)
     assert(key == self.key and type(boot) == "string")
     if not self.gateway then self.gateway = cluster.proxy("gateway", "@gateway") end
     if self.boot ~= boot then
-        self.boot, self.connections, self.acknowledged = boot, {}, 0
+        self.boot, self.acknowledged = boot, 0
     end
     self.gateway_seen = skynet.now()
     if epoch == self.epoch then self.acknowledged = math.max(self.acknowledged, revision) end
@@ -235,26 +233,27 @@ function Center:submit(_, key, args)
     return self:_manage(args.app_id, AppCatalog.submit, args)
 end
 
-function Center:agent_storage_limit(_, key)
+function Center:_require_agent(key)
     local agent = self.apps.agent
     assert(agent and agent.key and key == agent.key, "无效的 Agent 服务凭据")
-    return StoragePolicy.get().limit_mib
 end
 
-function Center:handle_request(context, identity, id, name, args)
-    local connection = self.connections[id]
-    if not connection then
-        connection = { username = identity.username, admin = false }
-        self.connections[id] = connection
-    end
-    assert(connection.username == identity.username, "连接身份无效")
-    if name == "AppCenterStorageLimitGetReq" then
-        return { ret = error_code.succ, storage_limit = connection.admin and StoragePolicy.get() or nil }
-    end
+function Center:agent_storage_policy_get(_, key)
+    self:_require_agent(key)
+    return StoragePolicy.get()
+end
+
+function Center:agent_storage_policy_set(_, key, args)
+    self:_require_agent(key)
+    return StoragePolicy.set(args)
+end
+
+function Center:handle_request(identity, name, args)
+    local administrator = identity.administrator == true
     if name == "AppCenterListReq" then
         local names, services = { "应用中心" }, {}
         local online = { { app_id = "app-center", name = names[1], version = self.apps["app-center"].version } }
-        if connection.admin then
+        if administrator then
             services[1] = {
                 app_id = "app-center",
                 name = names[1],
@@ -270,7 +269,7 @@ function Center:handle_request(context, identity, id, name, args)
                 names[#names + 1] = approved.name
                 online[#online + 1] = { app_id = app_id, name = approved.name, version = app.version }
             end
-            if connection.admin and (not doc.removed or doc.pending or app) then
+            if administrator and (not doc.removed or doc.pending or app) then
                 local version = approved or doc.pending or doc.approved or doc.last
                 services[#services + 1] = {
                     app_id = app_id,
@@ -294,20 +293,11 @@ function Center:handle_request(context, identity, id, name, args)
             names = names,
             online = online,
             services = services,
-            administrator = connection.admin
+            administrator = administrator
         }
     end
-    if name == "AppCenterUnlockReq" then
-        local token = config.app_center.admin_token
-        connection.admin = type(token) == "string" and token ~= "" and args.token == token
-        if not connection.admin then return failure("管理令牌无效或管理功能未启用") end
-        return { ret = error_code.succ }
-    end
-    if not connection.admin then return failure("需要管理员权限") end
-    if name == "AppCenterStorageLimitSetReq" then
-        if not StoragePolicy.set(args) then return failure("请输入有效的个人存储上限") end
-        return { ret = error_code.succ }
-    elseif name == "AppCenterReviewReq" then
+    if not administrator then return failure("需要应用中心管理员权限") end
+    if name == "AppCenterReviewReq" then
         return self:_manage(args.app_id, AppCatalog.review, args, identity.username)
     elseif name == "AppCenterRemoveReq" then
         return self:_manage(args.app_id, function(center, id)
@@ -348,20 +338,11 @@ function Center:_change(app, enabled)
     return response
 end
 
-function Center:request(context, key, boot, generation, identity, id, body)
+function Center:request(_, key, boot, generation, identity, _, body)
     assert(key == self.key and boot == self.boot and generation == self.epoch, "无效的目录请求")
     local name, args = self.codec:decode_body(body, "Req")
-    local response = self:handle_request(context, identity, id, name, args)
+    local response = self:handle_request(identity, name, args)
     return self.codec:encode_body(name:gsub("Req$", "Res"), response)
-end
-
-function Center:disconnect(_, key, boot, generation, identity, id)
-    assert(key == self.key and boot == self.boot)
-    if generation ~= self.epoch then return end
-    local connection = self.connections[id]
-    if connection and connection.username == identity.username then
-        self.connections[id] = nil
-    end
 end
 
 function Center:close()

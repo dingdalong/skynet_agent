@@ -7,8 +7,8 @@ local allowed = {
         register = true,
         submit = true,
         request = true,
-        disconnect = true,
-        agent_storage_limit = true
+        agent_storage_policy_get = true,
+        agent_storage_policy_set = true
     },
     [".app_routes"] = { update = true, publish = true },
     [".app_endpoint"] = { hello = true, request = true, disconnect = true, events = true, drain = true, finish = true },

@@ -1,4 +1,4 @@
-import { useEffect, useState, type SubmitEvent } from "react";
+import { useEffect } from "react";
 import {
     Banner,
     Button,
@@ -11,7 +11,6 @@ import {
     List,
     ListItem,
     Text,
-    TextInput,
     VStack,
 } from "@astryxdesign/core";
 import type { AgentState } from "@skynet/agent-client/types";
@@ -28,7 +27,6 @@ export function AgentSettings({
     send: Send;
     close: () => void;
 }) {
-    const [token, setToken] = useState("");
     const { usage, policy, usageError, adminError, notice } =
         state.cloudStorage;
     const online = state.connection.status === "online";
@@ -37,22 +35,14 @@ export function AgentSettings({
         (request) => request.name === "AgentStorageUsageReq",
     );
     const adminBusy = pending.some((request) =>
-        [
-            "AppCenterStorageLimitGetReq",
-            "AppCenterUnlockReq",
-            "AppCenterStorageLimitSetReq",
-        ].includes(request.name),
+        ["AgentStoragePolicyGetReq", "AgentStoragePolicySetReq"].includes(
+            request.name,
+        ),
     );
     useEffect(() => {
         if (online) void send("storage.load");
     }, [online, send]);
 
-    const unlock = (event: SubmitEvent<HTMLElement>) => {
-        event.preventDefault();
-        if (!online || adminBusy || !token) return;
-        void send("storage.unlock", { token });
-        setToken("");
-    };
     const limit = (usage?.limit_mib ?? 0) * 1024 * 1024;
     return (
         <Dialog
@@ -152,35 +142,14 @@ export function AgentSettings({
                             <Text color="secondary">
                                 只统计云端项目文件，不含本机文件和聊天历史。达到上限只影响新建云端项目。
                             </Text>
-                            {online &&
-                                (policy ? (
-                                    <StorageLimitSettings
-                                        key={policy.limit_mib}
-                                        policy={policy}
-                                        busy={adminBusy || loading}
-                                        send={send}
-                                    />
-                                ) : (
-                                    <VStack as="form" onSubmit={unlock} gap={3}>
-                                        <Heading level={2}>管理员上限</Heading>
-                                        <TextInput
-                                            label="管理令牌"
-                                            type="password"
-                                            value={token}
-                                            onChange={setToken}
-                                            description="解锁后可修改每个账号的通用上限，仅对当前 Agent 连接生效。"
-                                            isRequired
-                                        />
-                                        <HStack>
-                                            <Button
-                                                label="解锁管理员设置"
-                                                type="submit"
-                                                variant="secondary"
-                                                isLoading={adminBusy}
-                                            />
-                                        </HStack>
-                                    </VStack>
-                                ))}
+                            {online && policy && (
+                                <StorageLimitSettings
+                                    key={policy.limit_mib}
+                                    policy={policy}
+                                    busy={adminBusy || loading}
+                                    send={send}
+                                />
+                            )}
                             {adminError && (
                                 <Banner
                                     status="error"

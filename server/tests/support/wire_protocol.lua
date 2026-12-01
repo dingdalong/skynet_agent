@@ -8,7 +8,8 @@ local suffixes = { "Req", "Res", "Ntf" }
 function M:encode_msg(message_id, name, args)
     local app = self.app_id
     if not app then
-        app = name:match("^Login") and "login" or name:match("^AppCenter") and "app-center" or "agent"
+        app = name:match("^Login") and "login" or name:match("^UserManagement") and "user-management" or
+            name:match("^AppCenter") and "app-center" or "agent"
     end
     for kind, suffix in ipairs(suffixes) do
         if name:sub(-3) == suffix then return Frame.pack(kind, message_id, app, self:encode_body(name, args)) end

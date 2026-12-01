@@ -30,7 +30,6 @@ local Loader = {}
 ---@field port integer
 ---@field gateway_port integer
 ---@field key_file string
----@field admin_token string?
 ---@field agent_storage_limit_mib integer
 
 ---@class server.SocketConfig

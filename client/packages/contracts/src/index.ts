@@ -68,6 +68,7 @@ export interface HostCapabilities {
 
 export type WorkspaceCommandName =
     | "login"
+    | "register"
     | "logout"
     | "home"
     | "overview"
@@ -81,7 +82,11 @@ export type WorkspaceCommandName =
     | "collapse"
     | "restart";
 
+export type SystemRole = "user" | "admin" | "super_admin";
+
 export interface AppSnapshot<State = Json> {
+    systemRole?: SystemRole;
+    permissionsRevision?: number;
     about?: {
         clientVersion: string;
         build: string;
@@ -106,6 +111,7 @@ export interface Effect {
         | "socket.send"
         | "socket.close"
         | "timer.wait"
+        | "agent.socket.authenticate"
         | "agent.context"
         | "agent.execute"
         | "agent.directories.revoke"

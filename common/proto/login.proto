@@ -6,6 +6,37 @@ import "common.proto";
 
 message LoginReq {
   string username = 1;
+  oneof credential {
+    string password = 2;
+    LoginRegistration registration = 3;
+    string resume_token = 4;
+    string agent_ticket = 5;
+  }
+}
+
+message LoginRegistration {
+  string password = 1;
+  string bootstrap_key = 2;
+}
+
+message LoginRegistrationStatusReq {}
+message LoginRegistrationStatusRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string status = 3;
+}
+
+message LoginAgentTicketReq {}
+message LoginAgentTicketRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string ticket = 3;
+}
+
+message LoginLogoutReq {}
+message LoginLogoutRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
 }
 
 message UserIdentity {
@@ -19,4 +50,5 @@ message LoginRes {
   UserIdentity identity = 4;
   uint32 max_message_bytes = 5;
   string gateway_version = 6;
+  string resume_token = 7;
 }

@@ -28,6 +28,7 @@ import {
     SparklesIcon,
     Squares2X2Icon,
     SwatchIcon,
+    UserGroupIcon,
 } from "@heroicons/react/24/outline";
 import {
     InformationCircleIcon as InformationCircleSolidIcon,
@@ -35,6 +36,7 @@ import {
     SparklesIcon as SparklesSolidIcon,
     Squares2X2Icon as Squares2X2SolidIcon,
     SwatchIcon as SwatchSolidIcon,
+    UserGroupIcon as UserGroupSolidIcon,
 } from "@heroicons/react/24/solid";
 import type { AppSnapshot } from "@skynet/contracts";
 import type { Section } from "./runtime";
@@ -55,6 +57,7 @@ const SECTION_ICONS: Record<
     wallpaper: { outline: PhotoIcon, solid: PhotoSolidIcon },
     motion: { outline: SparklesIcon, solid: SparklesSolidIcon },
     apps: { outline: Squares2X2Icon, solid: Squares2X2SolidIcon },
+    users: { outline: UserGroupIcon, solid: UserGroupSolidIcon },
     about: {
         outline: InformationCircleIcon,
         solid: InformationCircleSolidIcon,
@@ -68,6 +71,7 @@ export function SettingsSideNav({
     onSelectSection,
     failedAppCount,
     installedAppCount,
+    canManageUsers,
     snapshot,
 }: {
     section: Section;
@@ -76,13 +80,19 @@ export function SettingsSideNav({
     onSelectSection: (section: Section) => void;
     failedAppCount: number;
     installedAppCount: number;
+    canManageUsers: boolean;
     snapshot?: Pick<AppSnapshot, "about" | "capabilities">;
 }) {
     const [searchQuery, setSearchQuery] = useState("");
     const trimmedQuery = searchQuery.trim();
     const matches = useMemo(
-        () => (trimmedQuery ? searchSettings(trimmedQuery) : []),
-        [trimmedQuery],
+        () =>
+            trimmedQuery
+                ? searchSettings(trimmedQuery).filter(
+                      (entry) => canManageUsers || entry.section !== "users",
+                  )
+                : [],
+        [canManageUsers, trimmedQuery],
     );
     const platform = platformLabel(snapshot?.capabilities?.platform);
     const isolation = isolationLabel(snapshot?.capabilities?.runtimeIsolation);
@@ -233,7 +243,9 @@ export function SettingsSideNav({
                 SETTINGS_GROUPS.map((group) => (
                     <SideNavSection key={group.id} title={group.title}>
                         {SETTINGS_SECTIONS.filter(
-                            (item) => item.group === group.id,
+                            (item) =>
+                                item.group === group.id &&
+                                (item.id !== "users" || canManageUsers),
                         ).map((item) => {
                             const icons = SECTION_ICONS[item.id];
                             const endContent =
@@ -271,10 +283,12 @@ export function SettingsSideNav({
 
 export function SettingsTabBar({
     section,
+    canManageUsers,
     failedAppCount,
     onSelectSection,
 }: {
     section: Section;
+    canManageUsers: boolean;
     failedAppCount: number;
     onSelectSection: (section: Section) => void;
 }) {
@@ -285,7 +299,9 @@ export function SettingsTabBar({
             value={section}
             onChange={(value) => onSelectSection(value as Section)}
         >
-            {SETTINGS_SECTIONS.map((item) => {
+            {SETTINGS_SECTIONS.filter(
+                (item) => item.id !== "users" || canManageUsers,
+            ).map((item) => {
                 const icons = SECTION_ICONS[item.id];
                 return (
                     <Tab

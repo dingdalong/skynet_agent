@@ -11,7 +11,6 @@ import {
     serviceStatusMeta,
     shortImageId,
     summarizeServices,
-    validateAdminToken,
     type Directory,
     type Service,
 } from "../builtins/app-center/src/presentation";
@@ -72,12 +71,6 @@ describe("app-center presentation helpers", () => {
             "abcdefghijklmnopqrstu…",
         );
         expect(shortImageId("")).toBe("—");
-    });
-
-    it("validates admin token input", () => {
-        expect(validateAdminToken("")).toBe("请输入管理令牌");
-        expect(validateAdminToken("   ")).toBe("请输入管理令牌");
-        expect(validateAdminToken("secret-token")).toBeNull();
     });
 
     it("builds discover catalog merging online metadata and local apps", () => {

@@ -87,48 +87,6 @@
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
-                "AppCenterStorageLimit": {
-                  "fields": {
-                    "default_limit_mib": { "id": 2, "type": "uint32" },
-                    "limit_mib": { "id": 1, "type": "uint32" },
-                    "overridden": { "id": 3, "type": "bool" }
-                  }
-                },
-                "AppCenterStorageLimitGetReq": { "fields": {} },
-                "AppCenterStorageLimitGetRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" },
-                    "storage_limit": {
-                      "id": 3,
-                      "type": "AppCenterStorageLimit"
-                    }
-                  }
-                },
-                "AppCenterStorageLimitSetReq": {
-                  "fields": {
-                    "limit_mib": { "id": 1, "type": "uint32" },
-                    "use_default": { "id": 2, "type": "bool" }
-                  },
-                  "oneofs": {
-                    "change": { "oneof": ["limit_mib", "use_default"] }
-                  }
-                },
-                "AppCenterStorageLimitSetRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" }
-                  }
-                },
-                "AppCenterUnlockReq": {
-                  "fields": { "token": { "id": 1, "type": "string" } }
-                },
-                "AppCenterUnlockRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" }
-                  }
-                },
                 "AppCenterVersion": {
                   "fields": {
                     "accepted": { "id": 5, "type": "bool" },
@@ -146,8 +104,53 @@
                   },
                   "reserved": [[1, 1], "code"]
                 },
+                "LoginAgentTicketReq": { "fields": {} },
+                "LoginAgentTicketRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "ticket": { "id": 3, "type": "string" }
+                  }
+                },
+                "LoginLogoutReq": { "fields": {} },
+                "LoginLogoutRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "LoginRegistration": {
+                  "fields": {
+                    "bootstrap_key": { "id": 2, "type": "string" },
+                    "password": { "id": 1, "type": "string" }
+                  }
+                },
+                "LoginRegistrationStatusReq": { "fields": {} },
+                "LoginRegistrationStatusRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "status": { "id": 3, "type": "string" }
+                  }
+                },
                 "LoginReq": {
-                  "fields": { "username": { "id": 1, "type": "string" } }
+                  "fields": {
+                    "agent_ticket": { "id": 5, "type": "string" },
+                    "password": { "id": 2, "type": "string" },
+                    "registration": { "id": 3, "type": "LoginRegistration" },
+                    "resume_token": { "id": 4, "type": "string" },
+                    "username": { "id": 1, "type": "string" }
+                  },
+                  "oneofs": {
+                    "credential": {
+                      "oneof": [
+                        "password",
+                        "registration",
+                        "resume_token",
+                        "agent_ticket"
+                      ]
+                    }
+                  }
                 },
                 "LoginRes": {
                   "fields": {
@@ -155,6 +158,7 @@
                     "gateway_version": { "id": 6, "type": "string" },
                     "identity": { "id": 4, "type": "UserIdentity" },
                     "max_message_bytes": { "id": 5, "type": "uint32" },
+                    "resume_token": { "id": 7, "type": "string" },
                     "ret": { "id": 2, "type": "int32" }
                   }
                 },
@@ -162,6 +166,99 @@
                   "fields": {
                     "user_id": { "id": 1, "type": "string" },
                     "username": { "id": 2, "type": "string" }
+                  }
+                },
+                "UserManagementAccount": {
+                  "fields": {
+                    "app_admin_ids": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "system_role": { "id": 3, "type": "string" },
+                    "user_id": { "id": 1, "type": "string" },
+                    "username": { "id": 2, "type": "string" }
+                  }
+                },
+                "UserManagementChangedNtf": { "fields": {} },
+                "UserManagementCreateReq": {
+                  "fields": {
+                    "password": { "id": 2, "type": "string" },
+                    "username": { "id": 1, "type": "string" }
+                  }
+                },
+                "UserManagementCreateRes": {
+                  "fields": {
+                    "account": { "id": 3, "type": "UserManagementAccount" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "UserManagementListReq": {
+                  "fields": { "after": { "id": 1, "type": "string" } }
+                },
+                "UserManagementListRes": {
+                  "fields": {
+                    "accounts": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "UserManagementAccount"
+                    },
+                    "after": { "id": 4, "type": "string" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "UserManagementRegistrationReq": { "fields": {} },
+                "UserManagementRegistrationRes": {
+                  "fields": {
+                    "enabled": { "id": 3, "type": "bool" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "UserManagementSelfReq": { "fields": {} },
+                "UserManagementSelfRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "system_role": { "id": 3, "type": "string" }
+                  }
+                },
+                "UserManagementSetAppAdminReq": {
+                  "fields": {
+                    "app_id": { "id": 2, "type": "string" },
+                    "enabled": { "id": 3, "type": "bool" },
+                    "user_id": { "id": 1, "type": "string" }
+                  },
+                  "oneofs": { "change": { "oneof": ["enabled"] } }
+                },
+                "UserManagementSetAppAdminRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "UserManagementSetRegistrationReq": {
+                  "fields": { "enabled": { "id": 1, "type": "bool" } },
+                  "oneofs": { "change": { "oneof": ["enabled"] } }
+                },
+                "UserManagementSetRegistrationRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "UserManagementSetSystemRoleReq": {
+                  "fields": {
+                    "system_role": { "id": 2, "type": "string" },
+                    "user_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "UserManagementSetSystemRoleRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
                   }
                 }
               }

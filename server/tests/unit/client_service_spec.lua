@@ -44,6 +44,15 @@ describe("用户与客户端服务", function()
         scope = Scope.new({
             ["skynet.cluster"] = {},
             ["network.nodes"] = {},
+            ["network.protocol"] = {
+                new = function()
+                    return {
+                        init = function() end,
+                        decode_body = function(_, body) return unpack_body(body) end,
+                        encode_body = function(_, name, args) return pack(name, args) end,
+                    }
+                end
+            },
             ["app_center.deployment"] = {},
             ["app_center.app_catalog"] = {},
             client = false,
@@ -119,6 +128,7 @@ describe("用户与客户端服务", function()
                     return error_code.succ, (cmd == "find" or cmd == "aggregate") and {} or 1
                 end,
                 call = function(address, command, _, identity, id, body, draining)
+                    if command == "session" then return error_code.succ, true, false end
                     if command == "subscribe" then
                         return error_code.succ, {
                             revision = 1,
@@ -257,6 +267,7 @@ describe("用户与客户端服务", function()
         local rpc = require("rpc")
         local call = rpc.call
         rpc.call = function(address, command, ...)
+            if command ~= "request" then return call(address, command, ...) end
             local code, result = call(address, command, ...)
             coroutine.yield("reply")
             return code, result
@@ -393,20 +404,8 @@ describe("用户与客户端服务", function()
         center.key, center.epoch, center.gateway = "key", "epoch", 81
         assert.are.equal("epoch", center:directory({}, "key", "boot").epoch)
         assert.is_nil(center:directory({}, "key", "boot", "epoch", 0))
-        center.connections["old"] = {}
         assert.is_table(center:directory({}, "key", "next"))
-        assert.is_nil(center.connections["old"])
-    end)
-
-    it("目录只接受当前实例代次的断线通知", function()
-        local center = require("app_center"):new()
-        center.key, center.boot, center.epoch = "key", "gateway", "current"
-        local identity = { username = "alice" }
-        center.connections.a = { username = "alice", admin = true }
-        center:disconnect({}, "key", "gateway", "previous", identity, "a")
-        assert.is_true(center.connections.a.admin)
-        center:disconnect({}, "key", "gateway", "current", identity, "a")
-        assert.is_nil(center.connections.a)
+        assert.are.equal("next", center.boot)
     end)
 
     it("服务初始化加载一次模板，各会话共享启动快照与项目规则上限", function()

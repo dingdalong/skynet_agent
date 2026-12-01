@@ -46,8 +46,9 @@ end
 ---@param ret error_code
 ---@param message string
 ---@param app_id string?
+---@param retryable boolean?
 ---@return boolean
-function Login:_fail(websocket_address, id, message_id, ret, message, app_id)
+function Login:_fail(websocket_address, id, message_id, ret, message, app_id, retryable)
     log.info("logind", "login", "拒绝登录 connection=%s code=%d", id, ret)
     local kind, body
     if app_id then
@@ -55,12 +56,12 @@ function Login:_fail(websocket_address, id, message_id, ret, message, app_id)
     else
         kind = Frame.response
         body = self.codec:encode_body("LoginRes", {
-            ret = ret, error = { message = message, retryable = ret ~= error_code.invalid_param },
+            ret = ret, error = { message = message, retryable = retryable == true or ret == error_code.call_fail },
         })
     end
     local sent = self:_call_websocket(websocket_address, "send_response", id, message_id, app_id or "login", kind, body)
-    local close_code = ret == error_code.invalid_param
-        and error_code.websocket_policy_violation or error_code.websocket_internal_error
+    local close_code = ret == error_code.call_fail
+        and error_code.websocket_internal_error or error_code.websocket_policy_violation
     local closed = self:_call_websocket(websocket_address, "close_connection", id, close_code, message)
     return sent and closed
 end
@@ -77,6 +78,13 @@ function Login:handle_request(context, id, message_id, app_id, body)
         return self:_fail(websocket_address, id, message_id, error_code.invalid_param, "连接尚未登录", app_id)
     end
     local ok, name, args = pcall(self.codec.decode_body, self.codec, body, "Req")
+    if ok and name == "LoginRegistrationStatusReq" then
+        local code, result = rpc.call(".user_manager", "registration_status")
+        local response = self.codec:encode_body("LoginRegistrationStatusRes", code == error_code.succ and result or {
+            ret = error_code.call_fail, error = { message = "暂时无法读取注册状态", retryable = true },
+        })
+        return self:_call_websocket(websocket_address, "send_response", id, message_id, "login", Frame.response, response)
+    end
     if not ok or name ~= "LoginReq" then
         return self:_fail(websocket_address, id, message_id, error_code.invalid_param, "无效登录请求")
     end
@@ -86,12 +94,17 @@ function Login:handle_request(context, id, message_id, app_id, body)
             websocket_address, id, message_id, error_code.invalid_param, "用户名须为 1–32 个字符"
         )
     end
-    local code, identity = rpc.call_timeout(180, ".database", "user_identity", user_name)
-    if code ~= error_code.succ or not identity then
+    -- 给 WebSocket 等待 logind 的外层 RPC 留出发送错误响应的时间。
+    local code, login = rpc.call_timeout(180, ".user_manager", "login", user_name, args)
+    if code ~= error_code.succ or not login then
         return self:_fail(websocket_address, id, message_id, error_code.call_fail, "暂时无法确认用户身份")
     end
+    if login.ret ~= error_code.succ then
+        return self:_fail(websocket_address, id, message_id, login.ret, login.error.message, nil, login.error.retryable)
+    end
+    local identity = login.identity
     local client_address = self.client_services:select(user_name)
-    local opened, bound = rpc.call(client_address, "open", id, websocket_address, identity)
+    local opened, bound = rpc.call(client_address, "open", id, websocket_address, identity, login.session, login.agent)
     if opened ~= error_code.succ or not bound then
         rpc.send(client_address, "disconnect", id)
         return self:_fail(websocket_address, id, message_id, error_code.call_fail, "客户端上下文初始化失败")
@@ -106,6 +119,7 @@ function Login:handle_request(context, id, message_id, app_id, body)
         identity = identity,
         gateway_version = self.version,
         max_message_bytes = config.socket.max_message_bytes,
+        resume_token = login.resume_token,
     })
     return self:_call_websocket(websocket_address, "send_response", id, message_id, "login", Frame.response, response)
 end

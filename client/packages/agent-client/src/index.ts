@@ -199,13 +199,10 @@ class Turn {
         }
         const id = connection.nextId;
         // Encoding must succeed before registering the request or its timer.
-        const data = encodePacket(
-            name,
-            id,
-            body,
-            undefined,
-            connection.maximum,
-        );
+        const data =
+            name === "LoginReq"
+                ? null
+                : encodePacket(name, id, body, undefined, connection.maximum);
         connection.nextId++;
         connection.pending[String(id)] = {
             name,
@@ -217,8 +214,15 @@ class Turn {
         };
         this.effects.push({
             id: `wire:${connection.epoch}:${id}`,
-            kind: "socket.send",
-            input: { key: connection.key, connectionId: connection.id, data },
+            kind: data === null ? "agent.socket.authenticate" : "socket.send",
+            input:
+                data === null
+                    ? { key: connection.key, connectionId: connection.id, id }
+                    : {
+                          key: connection.key,
+                          connectionId: connection.id,
+                          data,
+                      },
         });
         this.clock("watch");
     }
@@ -430,6 +434,21 @@ class Turn {
     }
     notification(packet: Packet) {
         const connection = this.state.connection;
+        if (packet.name === "UserManagementChangedNtf") {
+            if (connection.status === "online") {
+                delete connection.pending[
+                    Object.keys(connection.pending).find(
+                        (id) =>
+                            connection.pending[id].name ===
+                            "AgentStoragePolicyGetReq",
+                    ) ?? ""
+                ];
+                this.state.cloudStorage.policy = null;
+                this.state.cloudStorage.notice = "";
+                this.storageRequest("AgentStoragePolicyGetReq");
+            }
+            return;
+        }
         if (packet.name === "AppCenterChangedNtf") {
             if (
                 packet.body.app_id !== "agent" ||
@@ -641,14 +660,12 @@ class Turn {
             }
             if (
                 [
-                    "AppCenterUnlockReq",
-                    "AppCenterStorageLimitGetReq",
-                    "AppCenterStorageLimitSetReq",
+                    "AgentStoragePolicyGetReq",
+                    "AgentStoragePolicySetReq",
                 ].includes(pending.name)
             ) {
                 this.state.cloudStorage.adminError = message;
-                if (pending.name === "AppCenterUnlockReq")
-                    this.state.cloudStorage.policy = null;
+                this.state.cloudStorage.policy = null;
                 return;
             }
             if (
@@ -681,18 +698,15 @@ class Turn {
                     packet.body as unknown as CloudStorageUsage;
                 this.state.cloudStorage.usageError = "";
                 break;
-            case "AppCenterStorageLimitGetReq":
+            case "AgentStoragePolicyGetReq":
                 this.state.cloudStorage.policy =
                     (packet.body.storage_limit as CloudStorageLimit | null) ??
                     null;
                 this.state.cloudStorage.adminError = "";
                 break;
-            case "AppCenterUnlockReq":
-                this.storageRequest("AppCenterStorageLimitGetReq");
-                break;
-            case "AppCenterStorageLimitSetReq":
+            case "AgentStoragePolicySetReq":
                 this.state.cloudStorage.notice = "个人云端存储上限已更新";
-                this.storageRequest("AppCenterStorageLimitGetReq");
+                this.storageRequest("AgentStoragePolicyGetReq");
                 this.storageRequest("AgentStorageUsageReq");
                 break;
             case "LoginReq": {
@@ -858,9 +872,7 @@ class Turn {
                 (payload.value as Record<string, unknown>).connectionId,
             );
             connection.status = "restoring";
-            this.request("LoginReq", {
-                username: this.state.configuration.username,
-            });
+            this.request("LoginReq", {});
         } else if (id === connection.clock) {
             connection.clock = "";
             if (payload.error) {
@@ -1012,19 +1024,11 @@ export function reduceAgent(
                 state.cloudStorage.usageError = "";
                 state.cloudStorage.adminError = "";
                 turn.storageRequest("AgentStorageUsageReq");
-                turn.storageRequest("AppCenterStorageLimitGetReq");
-                break;
-            case "storage.unlock":
-                if (typeof body.token !== "string" || !body.token)
-                    throw Error("请输入管理令牌");
-                state.cloudStorage.adminError = "";
-                turn.storageRequest("AppCenterUnlockReq", {
-                    token: body.token,
-                });
+                turn.storageRequest("AgentStoragePolicyGetReq");
                 break;
             case "storage.limit.set": {
                 if (!state.cloudStorage.policy)
-                    throw Error("请先解锁管理员权限");
+                    throw Error("需要 Agent 管理员权限");
                 const limit = Number(body.limit_mib);
                 const change =
                     body.use_default === true
@@ -1039,7 +1043,7 @@ export function reduceAgent(
                     throw Error("个人云端存储上限无效");
                 state.cloudStorage.adminError = "";
                 state.cloudStorage.notice = "";
-                turn.storageRequest("AppCenterStorageLimitSetReq", change);
+                turn.storageRequest("AgentStoragePolicySetReq", change);
                 break;
             }
             case "project.select":

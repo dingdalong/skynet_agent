@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package skynet.agent.v1;
+
+import "common.proto";
+
+message AgentStoragePolicy {
+  uint32 limit_mib = 1;
+  uint32 default_limit_mib = 2;
+  bool overridden = 3;
+}
+
+message AgentStoragePolicyGetReq {}
+message AgentStoragePolicyGetRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  AgentStoragePolicy storage_limit = 3;
+}
+
+message AgentStoragePolicySetReq {
+  oneof change {
+    uint32 limit_mib = 1;
+    bool use_default = 2;
+  }
+}
+message AgentStoragePolicySetRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}

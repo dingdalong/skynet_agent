@@ -144,14 +144,26 @@ end
 
 local M = { AgentSocket = AgentSocket }
 
-function M.login(url, username)
-    username = username or "probe-" .. crypt.hexencode(crypt.randomkey())
+M.fixture_password = "isolated-fixture-password"
+
+function M.open_account(url, username, password, create)
     local client = AgentSocket:new(url):connect()
-    local ok, result = pcall(client.request, client, "LoginReq", { username = username })
-    if not ok or result.ret ~= 1 then
+    local result = client:request("LoginReq", { username = username, password = password })
+    if result.ret ~= 1 and create then
         client:close()
-        error(ok and "登录失败 ret=" .. tostring(result.ret) or result, 2)
+        client = AgentSocket:new(url):connect()
+        result = client:request("LoginReq", { username = username, registration = { password = password } })
     end
+    if result.ret ~= 1 then
+        client:close()
+        error("登录失败 ret=" .. tostring(result.ret), 2)
+    end
+    return client, result
+end
+
+function M.login(url, username, password)
+    username = username or "probe-" .. crypt.hexencode(crypt.randomkey())
+    local client, result = M.open_account(url, username, password or M.fixture_password, password == nil)
     local snapshot = client:request("AgentSnapshotReq").snapshot
     support.equal(snapshot.user_id, result.identity.user_id)
     return client, snapshot, username

@@ -5,7 +5,7 @@
   "sessionDefaults": { "section": "appearance" },
   "id": "settings",
   "name": "设置",
-  "version": "1.2.2",
+  "version": "1.2.4",
   "permissions": ["host.preferences", "host.apps"],
   "networkOrigins": [],
   "actions": {
@@ -16,7 +16,14 @@
         "properties": {
           "section": {
             "type": "string",
-            "enum": ["appearance", "wallpaper", "motion", "apps", "about"]
+            "enum": [
+              "appearance",
+              "wallpaper",
+              "motion",
+              "apps",
+              "users",
+              "about"
+            ]
           }
         },
         "required": ["section"],

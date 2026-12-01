@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
     Banner,
     Button,
@@ -16,21 +16,128 @@ import { GlobeAltIcon, UserIcon } from "@heroicons/react/24/outline";
 import { SparklesIcon } from "@heroicons/react/24/solid";
 import { validateLoginInput } from "../../../packages/workspace/src/presentation";
 
+type RegistrationStatus = "setup_required" | "open" | "closed";
+const defaultGateway = "ws://127.0.0.1:18787/agent";
+
+function discoveryMode(url: string): "local" | "remote" | undefined {
+    try {
+        const address = new URL(url);
+        // A remote Gateway may require native trust confirmation. Wait for an explicit action.
+        if (address.protocol === "wss:") return "remote";
+        if (
+            address.protocol === "ws:" &&
+            ["127.0.0.1", "localhost", "[::1]"].includes(address.hostname)
+        )
+            return "local";
+    } catch {
+        return undefined;
+    }
+}
+
 export function Login({
     login,
+    registrationStatus,
 }: {
-    login(url: string, username: string): Promise<void>;
+    login(
+        url: string,
+        username: string,
+        password: string,
+        registrationKey?: string,
+    ): Promise<void>;
+    registrationStatus(url: string): Promise<RegistrationStatus>;
 }) {
-    const [url, setUrl] = useState("ws://127.0.0.1:18787/agent");
+    const [url, setUrl] = useState(defaultGateway);
     const [username, setUsername] = useState("");
+    const [password, setPassword] = useState("");
+    const [showPassword, setShowPassword] = useState(false);
+    const [registering, setRegistering] = useState(false);
+    const [checked, setChecked] = useState<{
+        url: string;
+        status?: RegistrationStatus;
+    }>();
+    const [key, setKey] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [fieldErrors, setFieldErrors] = useState<{
         url?: string;
         username?: string;
+        password?: string;
+        key?: string;
     }>({});
     const urlRef = useRef<HTMLInputElement>(null);
     const usernameRef = useRef<HTMLInputElement>(null);
+    const passwordRef = useRef<HTMLInputElement>(null);
+    const keyRef = useRef<HTMLInputElement>(null);
+    const probe = useRef(Promise.resolve());
+    const address = url.trim();
+    const status = checked?.url === address ? checked.status : undefined;
+    const needsAdmin = status === "setup_required";
+    const registration = needsAdmin || registering;
+    const registrationClosed = registration && status === "closed";
+    const discovery =
+        checked?.url !== address ? discoveryMode(address) : undefined;
+    const checking = discovery === "local";
+    const connecting = discovery === "remote";
+    const action = registration ? "注册账号" : "登录";
+
+    useEffect(() => {
+        if (!checking) return;
+        let active = true;
+        const timer = window.setTimeout(
+            () => {
+                // The native bridge handles one pre-login operation at a time.
+                probe.current = probe.current.then(async () => {
+                    if (!active) return;
+                    const status = await registrationStatus(address).catch(
+                        () => undefined,
+                    );
+                    if (active) setChecked({ url: address, status });
+                });
+            },
+            address === defaultGateway ? 0 : 250,
+        );
+        return () => {
+            active = false;
+            window.clearTimeout(timer);
+        };
+    }, [address, checking, registrationStatus]);
+
+    async function checkStatus(url: string) {
+        await probe.current;
+        const status = await registrationStatus(url);
+        setChecked({ url, status });
+        return status;
+    }
+
+    async function switchMode() {
+        setError("");
+        setPassword("");
+        setShowPassword(false);
+        setKey("");
+        if (registration) {
+            setRegistering(false);
+            setFieldErrors({});
+            return;
+        }
+        const check = validateLoginInput(url, username);
+        if (check.errors.url) {
+            setFieldErrors({ url: check.errors.url });
+            urlRef.current?.focus();
+            return;
+        }
+        setBusy(true);
+        try {
+            setFieldErrors({});
+            await checkStatus(check.url);
+            setRegistering(true);
+        } catch (failure) {
+            setError(
+                failure instanceof Error ? failure.message : String(failure),
+            );
+        } finally {
+            setBusy(false);
+        }
+    }
 
     return (
         <VStack
@@ -81,30 +188,78 @@ export function Login({
                     <Card padding={6} width="100%" elevation="low">
                         <VStack
                             as="form"
+                            {...{ noValidate: true }}
                             gap={4}
                             hAlign="stretch"
                             onSubmit={async (event) => {
                                 event.preventDefault();
-                                if (busy) return;
+                                if (busy || checking || registrationClosed)
+                                    return;
                                 const check = validateLoginInput(url, username);
-                                setFieldErrors(check.errors);
-                                if (!check.valid) {
-                                    if (check.errors.url)
-                                        urlRef.current?.focus();
-                                    else if (check.errors.username)
+                                if (connecting) {
+                                    setBusy(true);
+                                    setError("");
+                                    try {
+                                        await checkStatus(check.url);
+                                    } catch (failure) {
+                                        setError(
+                                            failure instanceof Error
+                                                ? failure.message
+                                                : String(failure),
+                                        );
+                                    } finally {
+                                        setBusy(false);
+                                    }
+                                    return;
+                                }
+                                const errors: typeof fieldErrors = {
+                                    ...check.errors,
+                                };
+                                const passwordBytes = new TextEncoder().encode(
+                                    password,
+                                ).length;
+                                if (passwordBytes < 6 || passwordBytes > 256)
+                                    errors.password = "密码长度须为 6–256 字节";
+                                if (needsAdmin && !key.trim())
+                                    errors.key = "请输入超级管理员 key";
+                                setFieldErrors(errors);
+                                if (Object.values(errors).some(Boolean)) {
+                                    if (errors.url) urlRef.current?.focus();
+                                    else if (errors.username)
                                         usernameRef.current?.focus();
+                                    else if (errors.password)
+                                        passwordRef.current?.focus();
+                                    else keyRef.current?.focus();
                                     return;
                                 }
                                 setBusy(true);
                                 setError("");
                                 try {
-                                    await login(check.url, check.username);
+                                    await probe.current;
+                                    await login(
+                                        check.url,
+                                        check.username,
+                                        password,
+                                        registration ? key.trim() : undefined,
+                                    );
                                 } catch (failure) {
                                     setError(
                                         failure instanceof Error
                                             ? failure.message
                                             : String(failure),
                                     );
+                                    if (needsAdmin) {
+                                        const latest = await checkStatus(
+                                            check.url,
+                                        ).catch(() => undefined);
+                                        if (
+                                            latest &&
+                                            latest !== "setup_required"
+                                        ) {
+                                            setRegistering(false);
+                                            setKey("");
+                                        }
+                                    }
                                 } finally {
                                     setBusy(false);
                                 }
@@ -116,20 +271,27 @@ export function Login({
                                     accessibilityLevel={1}
                                     justify="center"
                                 >
-                                    登录工作区
+                                    {discovery
+                                        ? "连接服务器"
+                                        : registration
+                                          ? action
+                                          : "登录工作区"}
                                 </Heading>
                                 <Text
                                     color="secondary"
                                     size="sm"
                                     justify="center"
+                                    role="status"
                                 >
-                                    连接受信任的服务器以进入工作空间
+                                    {checking
+                                        ? "正在检查注册状态…"
+                                        : "连接受信任的服务器以进入工作空间"}
                                 </Text>
                             </VStack>
                             {error && (
                                 <Banner
                                     status="error"
-                                    title="登录失败"
+                                    title="账号操作未完成"
                                     description={error}
                                     container="card"
                                 />
@@ -143,8 +305,10 @@ export function Login({
                                     type="text"
                                     inputMode="url"
                                     size="lg"
+                                    isRequired
+                                    isDisabled={busy}
                                     value={url}
-                                    placeholder="ws://127.0.0.1:18787/agent"
+                                    placeholder={defaultGateway}
                                     description="仅连接你信任的服务器，应用将使用该服务器上的用户身份。"
                                     startIcon={GlobeAltIcon}
                                     status={
@@ -157,55 +321,191 @@ export function Login({
                                     }
                                     onChange={(next) => {
                                         setUrl(next);
-                                        if (fieldErrors.url)
+                                        setKey("");
+                                        setRegistering(false);
+                                        if (next.trim() !== address) {
+                                            setChecked(undefined);
+                                            setError("");
                                             setFieldErrors((prev) => ({
                                                 ...prev,
                                                 url: undefined,
+                                                key: undefined,
                                             }));
+                                        }
                                     }}
                                     autoCapitalize="none"
                                     hasAutoCorrect={false}
                                     hasSpellCheck={false}
                                 />
-                                <TextInput
-                                    ref={usernameRef}
-                                    label="用户名"
-                                    id="gateway-username"
-                                    htmlName="username"
-                                    size="lg"
-                                    value={username}
-                                    placeholder="输入用户名"
-                                    startIcon={UserIcon}
-                                    status={
-                                        fieldErrors.username
-                                            ? {
-                                                  type: "error",
-                                                  message: fieldErrors.username,
-                                              }
-                                            : undefined
-                                    }
-                                    onChange={(next) => {
-                                        setUsername(next);
-                                        if (fieldErrors.username)
-                                            setFieldErrors((prev) => ({
-                                                ...prev,
-                                                username: undefined,
-                                            }));
-                                    }}
-                                    autoComplete="username"
-                                    autoCapitalize="none"
-                                    hasAutoCorrect={false}
-                                    hasSpellCheck={false}
-                                />
+                                {discovery ? null : registrationClosed ? (
+                                    <Banner
+                                        status="info"
+                                        title="服务器未开放注册"
+                                        description="请联系管理员创建账号，或使用已有账号登录。"
+                                    />
+                                ) : (
+                                    <>
+                                        <TextInput
+                                            ref={usernameRef}
+                                            label="用户名"
+                                            isRequired
+                                            isDisabled={busy}
+                                            id="gateway-username"
+                                            htmlName="username"
+                                            size="lg"
+                                            value={username}
+                                            placeholder="输入用户名"
+                                            startIcon={UserIcon}
+                                            status={
+                                                fieldErrors.username
+                                                    ? {
+                                                          type: "error",
+                                                          message:
+                                                              fieldErrors.username,
+                                                      }
+                                                    : undefined
+                                            }
+                                            onChange={(next) => {
+                                                setUsername(next);
+                                                if (fieldErrors.username)
+                                                    setFieldErrors((prev) => ({
+                                                        ...prev,
+                                                        username: undefined,
+                                                    }));
+                                            }}
+                                            autoComplete="username"
+                                            autoCapitalize="none"
+                                            hasAutoCorrect={false}
+                                            hasSpellCheck={false}
+                                        />
+                                        <TextInput
+                                            ref={passwordRef}
+                                            id="gateway-password"
+                                            htmlName="password"
+                                            label="密码"
+                                            isRequired
+                                            isDisabled={busy}
+                                            type={
+                                                showPassword
+                                                    ? "text"
+                                                    : "password"
+                                            }
+                                            size="lg"
+                                            value={password}
+                                            onChange={(next) => {
+                                                setPassword(next);
+                                                setFieldErrors((prev) => ({
+                                                    ...prev,
+                                                    password: undefined,
+                                                }));
+                                            }}
+                                            autoComplete={
+                                                registration
+                                                    ? "new-password"
+                                                    : "current-password"
+                                            }
+                                            autoCapitalize="none"
+                                            hasAutoCorrect={false}
+                                            hasSpellCheck={false}
+                                            status={
+                                                fieldErrors.password
+                                                    ? {
+                                                          type: "error",
+                                                          message:
+                                                              fieldErrors.password,
+                                                      }
+                                                    : undefined
+                                            }
+                                        />
+                                        <Button
+                                            label={
+                                                showPassword
+                                                    ? "隐藏密码"
+                                                    : "显示密码"
+                                            }
+                                            type="button"
+                                            aria-pressed={showPassword}
+                                            variant="ghost"
+                                            size="sm"
+                                            onClick={() =>
+                                                setShowPassword(!showPassword)
+                                            }
+                                        />
+                                        {needsAdmin && (
+                                            <VStack gap={1}>
+                                                <TextInput
+                                                    ref={keyRef}
+                                                    id="gateway-bootstrap-key"
+                                                    htmlName="bootstrap-key"
+                                                    label="超级管理员 key"
+                                                    aria-describedby="gateway-bootstrap-key-hint"
+                                                    isRequired
+                                                    isDisabled={busy}
+                                                    type="password"
+                                                    value={key}
+                                                    onChange={(next) => {
+                                                        setKey(next);
+                                                        setFieldErrors(
+                                                            (prev) => ({
+                                                                ...prev,
+                                                                key: undefined,
+                                                            }),
+                                                        );
+                                                    }}
+                                                    autoComplete="one-time-code"
+                                                    hasAutoCorrect={false}
+                                                    autoCapitalize="none"
+                                                    status={
+                                                        fieldErrors.key
+                                                            ? {
+                                                                  type: "error",
+                                                                  message:
+                                                                      fieldErrors.key,
+                                                              }
+                                                            : undefined
+                                                    }
+                                                />
+                                                <Text
+                                                    id="gateway-bootstrap-key-hint"
+                                                    color="secondary"
+                                                    size="sm"
+                                                >
+                                                    在 Gateway
+                                                    启动日志中查找「首次超管注册
+                                                    key」。
+                                                </Text>
+                                            </VStack>
+                                        )}
+                                    </>
+                                )}
                             </FormLayout>
-                            <Button
-                                type="submit"
-                                label={busy ? "正在连接…" : "登录"}
-                                variant="primary"
-                                size="lg"
-                                width="100%"
-                                isLoading={busy}
-                            />
+                            {!checking && !registrationClosed && (
+                                <Button
+                                    type="submit"
+                                    label={
+                                        busy
+                                            ? "正在连接…"
+                                            : connecting
+                                              ? "连接服务器"
+                                              : action
+                                    }
+                                    variant="primary"
+                                    size="lg"
+                                    width="100%"
+                                    isLoading={busy}
+                                />
+                            )}
+                            {!discovery && !needsAdmin && (
+                                <Button
+                                    type="button"
+                                    label={
+                                        registration ? "返回登录" : "注册账号"
+                                    }
+                                    variant="ghost"
+                                    onClick={() => void switchMode()}
+                                    isDisabled={busy}
+                                />
+                            )}
                         </VStack>
                     </Card>
                 </VStack>

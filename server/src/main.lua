@@ -4,7 +4,8 @@ local config = require("etc.cfg")
 
 node.init(function(instance)
     instance:launch("database", 1, nil, ".database")
-    protobuf.load(config.protocol.agent_gateway_schema_dir, "login.proto")
+    protobuf.load(config.protocol.agent_gateway_schema_dir, "gateway.proto")
+    instance:launch("user_manager", 1, nil, ".user_manager")
     local count = config.agent_gateway.instance
     require("network.nodes").open(config.app_center.gateway_port)
     instance:launch("app_routes", 1, nil, ".app_routes")

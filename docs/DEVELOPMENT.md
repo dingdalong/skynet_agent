@@ -93,7 +93,7 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 ./server/control.sh force-stop
 ```
 
-`./server/start.sh` 构建 Agent 镜像，依次启动 MongoDB、App Center 和 Gateway。每个节点启动本机的 `.database`。Gateway 在 `skynet_agent.user` 中取得持久用户身份，在内存中管理连接和路由。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。单独重启 Gateway 后，用户重新登录即可继续访问运行中的 Agent。
+`./server/start.sh` 构建 Agent 镜像，依次启动 MongoDB、App Center 和 Gateway。每个节点启动本机的 `.database`。Gateway 的用户管理服务在 `skynet_agent.user_accounts` 中保存账号和权限，在内存中管理登录会话。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。单独重启 Gateway 后，用户重新登录即可继续访问运行中的 Agent。
 
 首次部署 Agent 时，在部署机执行：
 
@@ -101,7 +101,7 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 ./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
-在「应用中心 → 服务管理」用 `APP_CENTER_ADMIN_TOKEN` 解锁并批准申请。Agent 容器启动并注册后，网关开始转发请求。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
+用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent 容器启动并注册后，网关开始转发请求。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
 `stop` 让 App Center 在 Gateway 在线期间排空应用，随后关闭 Gateway 并回收基础容器。应用数据和管理员设置保存在命名卷中。
 `force-stop` 强制结束本项目容器。使用自定义 `COMPOSE_PROJECT_NAME` 时，管理命令使用相同的项目名。
 
@@ -121,11 +121,19 @@ docker build -f server/Dockerfile --target echo-fixture -t skynet-echo:local .
 ./server/appctl submit --app-id echo --name Echo --image skynet-echo:local
 ```
 
-命令返回申请编号。打开「应用中心 → 服务管理」，用管理令牌解锁，核对镜像及其 ID 后批准或拒绝。首次批准会分配专属库和账号，默认启用。已批准应用的更新也要提交，审批期间原版本继续服务，批准后沿用原库和之前的启停选择。下架结束在途任务，移除容器并撤销账号，旧库和工作卷保留。相同应用再次获批时从新的空库开始。在 Docker 中展开 `<平台项目名>-app-agent` 可以查看 Agent 和项目执行服务。执行云端命令时，同一组内会出现一个临时的 `workspace` 容器，项目空闲 60 秒后自动回收。应用中心负责整组启停，待执行服务就绪后启动 Agent。App Center 和项目执行服务持有 Docker socket，Agent 通过组内专用 Unix socket 调用执行服务。
+命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像及其 ID 后批准或拒绝。首次批准会分配专属库和账号，默认启用。已批准应用的更新也要提交，审批期间原版本继续服务，批准后沿用原库和之前的启停选择。下架结束在途任务，移除容器并撤销账号，旧库和工作卷保留。相同应用再次获批时从新的空库开始。在 Docker 中展开 `<平台项目名>-app-agent` 可以查看 Agent 和项目执行服务。执行云端命令时，同一组内会出现一个临时的 `workspace` 容器，项目空闲 60 秒后自动回收。应用中心负责整组启停，待执行服务就绪后启动 Agent。App Center 和项目执行服务持有 Docker socket，Agent 通过组内专用 Unix socket 调用执行服务。
 
 App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册凭据。应用加载协议与 Actor 后在本机回环地址监听随机端口，向 App Center 的 Cluster 端口报到。握手通过后 Gateway 安装路由。已在运行的应用直接与 Gateway 通信。
 
-Agent 更新后运行 `make -C server test-live`。它构建当前工作区的 Agent，连接当前 Compose 项目正在使用的 Gateway，列出本次构建、已批准、运行中的镜像 ID，以及待审申请编号和对应的镜像 ID。版本一致后，用 `local-agent-e2e` 用户打开会话、读取最近一页并请求更早的消息。首次没有历史时会用真实模型创建一轮样本，后续复用同一用户的数据。测试结束后服务继续运行。涉及模型调用时，用专用账号发送一条新消息验证本次版本。交付时记录实际 Gateway 地址、版本及客户端打开方式；完成手动验收后可用 `./server/control.sh stop` 停止日常服务。
+### 首次创建账号
+
+首次启动后，用 `docker compose --env-file server/.env logs gateway` 查看日志中的「首次超管注册 key」。客户端检测到 Gateway 尚未初始化时会显示「注册账号」。填写用户名、密码和「超级管理员 key」即可。密码长度须为 6–256 个 UTF-8 字节。第一个注册成功的账号是超级管理员。未完成注册就重启时，以最新启动日志为准。
+
+登录后打开「设置 → 用户管理」。超级管理员可以任免系统管理员、为账号分配应用权限以及开关公开注册，系统会保留至少一名超管。公开注册默认关闭，系统管理员仍可创建普通账号。公开注册开启后，新用户用用户名和密码即可注册。普通系统管理员只能管理普通账号，但可以给这些账号授予应用中心或 Agent 权限。应用中心管理员负责部署管理，Agent 管理员负责云端存储上限，两项权限互不替代。
+
+### 验证日常 Agent 版本
+
+Agent 更新后运行 `make -C server test-live`。通过环境变量 `SKYNET_TEST_ADMIN_USERNAME`、`SKYNET_TEST_ADMIN_PASSWORD` 提供独立的应用中心管理员验收账号，通过 `SKYNET_TEST_USERNAME`、`SKYNET_TEST_PASSWORD` 提供独立的普通验收账号。它构建当前工作区的 Agent，连接当前 Compose 项目正在使用的 Gateway，列出本次构建、已批准、运行中的镜像 ID，以及待审申请编号和对应的镜像 ID。版本一致后，用普通验收账号打开会话、读取最近一页并请求更早的消息。首次没有历史时会用真实模型创建一轮样本，后续复用同一用户的数据。测试结束后服务继续运行。涉及模型调用时，用专用账号发送一条新消息验证本次版本。交付时记录实际 Gateway 地址、版本及客户端打开方式；完成手动验收后可用 `./server/control.sh stop` 停止日常服务。
 
 完成 Agent 端到端验收还需执行 `make macos-test-app`，通过 Computer Use 直接打开 `client/test-artifacts/macos/skynet agent test.app`，登录上一步输出的 Gateway 地址并操作本次改动涉及的功能。例如验收历史分页时，选择有多页历史的专用测试账号，打开会话，确认首屏显示最近的消息，再向上翻到开头，核对更早的消息和分页终点。记录实际看到的结果。
 

@@ -21,7 +21,7 @@ Database.commands = {
     replace_one = "replace_one",
     store_fields = "store_fields",
     append_once = "append_once",
-    user_identity = "user_identity",
+    insert_user_account = "insert_user_account",
     provision = "provision",
     revoke = "revoke"
 }
@@ -48,10 +48,17 @@ function Database:init()
     self.client = mongo.client(database)
     self.db = self.client:getDB(database.name)
     ensure_collection(self.db, database.platform_collection or "_app_center")
-    if database.platform_collection == "user" then
-        local reply = self.db:runCommand("createIndexes", "user", "indexes",
-            { { key = { user_id = 1 }, name = "user_id", unique = true } }, "writeConcern", { w = 1, j = true })
-        assert(reply.ok == 1 and not reply.writeConcernError, "无法确认用户 ID 唯一索引")
+    if database.platform_collection == "user_accounts" then
+        local reply = self.db:runCommand("createIndexes", "user_accounts", "indexes", {
+            { key = { user_id = 1 }, name = "user_id", unique = true },
+            {
+                key = { bootstrap = 1 },
+                name = "first_super_admin",
+                unique = true,
+                partialFilterExpression = { bootstrap = true }
+            },
+        }, "writeConcern", { w = 1, j = true })
+        assert(reply.ok == 1 and not reply.writeConcernError, "无法创建用户账号唯一索引")
     end
     log.info("database", "init", "已连接 host=%s port=%d database=%s", database.host, database.port, database.name)
 end
@@ -61,17 +68,16 @@ function Database:close()
     self.client, self.db = nil, nil
 end
 
----按用户名原子读取或创建身份，只有首次登录会写入候选 ID。
-function Database:user_identity(_, name)
-    assert(config.database.platform_collection == "user", "仅网关可绑定登录身份")
-    local id = "user-" .. crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
-    local result = self.db:runCommand("findAndModify", "user", "query", { _id = name },
-        "update", { ["$setOnInsert"] = { user_id = id } }, "upsert", true, "new", true,
+---首次超管与账号在同一次写入中确认，唯一索引冲突作为正常业务结果。
+function Database:insert_user_account(context, document)
+    assert(config.database.platform_collection == "user_accounts"
+        and context.source == skynet.localname(".user_manager"), "账号写入来源无效")
+    local reply = self.db:runCommand("insert", "user_accounts", "documents", { bson.encode(document) },
         "writeConcern", { w = 1, j = true })
-    assert(result.ok == 1 and not result.writeConcernError, "无法确认用户身份")
-    local doc = result.value
-    assert(doc and doc._id == name and type(doc.user_id) == "string" and doc.user_id ~= "", "用户记录无效")
-    return { username = name, user_id = doc.user_id }
+    local failure = reply.writeErrors and reply.writeErrors[1]
+    if reply.ok == 1 and not reply.writeConcernError and failure and failure.code == 11000 then return false end
+    assert(reply.ok == 1 and not reply.writeConcernError and not failure and reply.n == 1, "账号写入未确认")
+    return true
 end
 
 local function user_info(db, username)

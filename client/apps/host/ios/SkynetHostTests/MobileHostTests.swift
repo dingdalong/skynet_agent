@@ -12,7 +12,9 @@ final class MobileHostTests: XCTestCase {
     private func login(_ core: HostCore) async throws {
         let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
         _ = try? await workspace(core, "logout")
-        _ = try await workspace(core, "login", ["url": "\(endpoint)/agent", "username": "mobile-test"])
+        _ = try await workspace(
+            core, "login",
+            ["url": "\(endpoint)/agent", "username": "mobile-test", "password": "native-fixture-password"])
     }
     func testWebWorkspaceRestoresSplitWithoutRecreatingEitherApplication() async throws {
         let core = HostServices.core
@@ -253,7 +255,9 @@ final class MobileHostTests: XCTestCase {
         // Each login creates fresh physical sockets for both the shell and Agent.
         for attempt in 0..<2 {
             _ = try? await workspace(core, "logout")
-            _ = try await workspace(core, "login", ["url": "\(endpoint)/agent", "username": username])
+            _ = try await workspace(
+                core, "login",
+                ["url": "\(endpoint)/agent", "username": username, "password": "native-fixture-password"])
             _ = try await workspace(core, "open", ["appId": "agent"])
             let lease = core.attach(appId: "agent") { _ in }
             defer { core.detach(lease) }

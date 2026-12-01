@@ -3,7 +3,7 @@ local error_code = require("error_code")
 require("helper.protobuf").load("../common/proto")
 local codec = require("network.protocol"):new()
 codec:init("login")
-local login = codec:encode_body("LoginReq", { username = "alice" })
+local login = codec:encode_body("LoginReq", { username = "alice", password = "fixture-password" })
 
 describe("logind", function()
     local scope, instance, calls, fail, open_callback, write_callback
@@ -17,10 +17,11 @@ describe("logind", function()
             skynet = { error = function() end },
             ["rpc"] = {
                 call_timeout = function(_, address, command, name)
-                    assert.are.equal(".database", address)
-                    assert.are.equal("user_identity", command)
+                    assert.are.equal(".user_manager", address)
+                    assert.are.equal("login", command)
                     if fail.identity then return error_code.call_fail end
-                    return error_code.succ, { username = name, user_id = "user" }
+                    return error_code.succ,
+                        { ret = 1, identity = { username = name, user_id = "user" }, session = "session" }
                 end,
                 call = function(address, command, ...)
                     local args = table.pack(...)
@@ -40,7 +41,7 @@ describe("logind", function()
 
     it("按用户名固定路由并按 open、绑定、响应编排登录", function()
         assert.is_true(instance:handle_request({ source = 20 }, "c1", 1, "login", login))
-        assert.same({ 12, "open", "c1", 20, { username = "alice", user_id = "user" } }, calls[1])
+        assert.same({ 12, "open", "c1", 20, { username = "alice", user_id = "user" }, "session" }, calls[1])
         assert.same({ 20, "bind_client", "c1", 12 }, calls[2])
         assert.are.equal("send_response", calls[3][2])
         assert.are.equal(error_code.succ, select(2, codec:decode_body(calls[3][7], "Res")).ret)

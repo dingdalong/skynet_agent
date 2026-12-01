@@ -29,8 +29,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 export SKYNET_ENV_FILE="$env_file"
-APP_CENTER_ADMIN_TOKEN=$(openssl rand -hex 24)
-export APP_CENTER_ADMIN_TOKEN
 probe="$server_root/tests/integration/run_probe.sh"
 for attempt in 1 2 3; do
     output=$("$probe" allocate_ports)
@@ -59,6 +57,8 @@ done
 agent_request=$("$server_root/appctl" submit --app-id agent --name Agent --image "$AGENT_BUILD_IMAGE")
 export AGENT_TEST_REQUEST_ID="$agent_request"
 export AGENT_WS_URL="ws://127.0.0.1:$GATEWAY_PORT/agent"
+AGENT_TEST_BOOTSTRAP_KEY=$(compose logs --no-color gateway | sed -n 's/.*首次超管注册 key=\([0-9a-f]*\).*/\1/p' | tail -n 1)
+export AGENT_TEST_BOOTSTRAP_KEY
 attempt=0
 until "$probe" agent_gateway_probe approve_agent >/dev/null 2>&1; do
     attempt=$((attempt + 1))

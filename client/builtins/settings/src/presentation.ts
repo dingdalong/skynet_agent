@@ -136,6 +136,13 @@ export const SETTINGS_SECTIONS: ReadonlyArray<SectionMeta> = [
         ],
     },
     {
+        id: "users",
+        label: "用户管理",
+        group: "system",
+        description: "创建普通账号，管理系统角色、应用授权和公开注册",
+        keywords: ["账号", "用户", "权限", "注册", "用户管理", "管理员"],
+    },
+    {
         id: "about",
         label: "关于",
         group: "system",

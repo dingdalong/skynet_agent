@@ -268,7 +268,7 @@ export function DiscoverDetailDrawer({
                                         size="xsm"
                                         color="secondary"
                                     >
-                                        完整容器详情需管理员解锁查看
+                                        完整容器详情仅对应用中心管理员开放
                                     </Text>
                                 )}
                                 <Button
