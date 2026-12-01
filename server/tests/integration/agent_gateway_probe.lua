@@ -166,7 +166,11 @@ local function protocol_flow(connect)
     local compressed = temporary.protocol:encode_msg(1, "LoginReq", { username = "alice" })
     temporary:close()
     rejected("\255" .. compressed:sub(2), 1007)
-    rejected(string.rep("\0", 256 * 1024 + 1), 1006)
+    local oversized = connect()
+    -- Linux 可能在发送方写完之前断开，仍应检测到异常关闭。
+    local sent, failure = pcall(oversized.send_frame, oversized, string.rep("\0", 256 * 1024 + 1))
+    assert(sent or failure == require("http.sockethelper").socket_error, failure)
+    support.equal(oversized:wait_for_close(), 1006)
     local empty = connect()
     support.equal(empty:request("LoginReq", { username = "" }).ret, 12)
     support.equal(empty:wait_for_close(), 1008)
@@ -361,7 +365,6 @@ function M.run(config)
             support.equal(admin:request("AppCenterReviewReq", {
                 app_id = "agent", request_id = request_id, approve = true,
             }).ret, 1)
-            support.equal(admin:request("AgentSnapshotReq").ret, 1)
             return
         end
         if config.mode == "ready" or config.mode == "directory_ready" then

@@ -313,7 +313,7 @@ final class ProcessTests: XCTestCase {
 
     func testActualWebSocketSurvivesViewReload() throws {
         guard let url = ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"] else {
-            throw failure("fixture", "Run native tests through node tooling/macos.mjs test")
+            throw failure("fixture", "Run native tests with make client-test")
         }
         let code = """
             globalThis.SkynetApp = {

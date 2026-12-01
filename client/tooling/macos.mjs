@@ -37,18 +37,20 @@ async function run(executable, args, cwd = root, env = environment) {
 }
 if (command !== "install") {
     const cBuild = `${native}/.build/c-core`;
+    const cSource = `${repository}/common/native/agent_runtime`;
     await run("make", [
         "-C",
-        `${repository}/common/native/agent_runtime`,
-        `BUILD_DIR=${cBuild}`,
+        cSource,
+        `BUILD_DIR=${path.relative(cSource, cBuild)}`,
         "CFLAGS=-O2 -g -DNDEBUG -mmacosx-version-min=14.0",
+        "all",
+        ...(command === "test" ? ["test"] : []),
     ]);
     const swiftArgs = ["--package-path", native, "-Xlinker", `-L${cBuild}`];
     if (command === "test") {
-        await run("node", [`${root}tooling/build-apps.mjs`]);
         await run("node", [`${root}tooling/test-native.mjs`, ...swiftArgs]);
     } else {
-        await run("node", [`${root}tooling/build-apps.mjs`]);
+        await run("node", [`${root}tooling/host-version.mjs`]);
         await run("swift", [
             "build",
             "-c",

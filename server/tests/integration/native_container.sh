@@ -30,7 +30,7 @@ case "$action" in
             sleep 0.1
         done
         rm -f "$state" ;;
-    inspect|resolve|remove) ;;
+    inspect|resolve|retain|remove) ;;
     *) exit 2 ;;
 esac
 if running; then

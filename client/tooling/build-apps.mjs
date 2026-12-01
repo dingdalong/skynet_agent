@@ -1,11 +1,11 @@
 import { build as buildWeb } from "vite";
 import react from "@vitejs/plugin-react";
 import { build } from "esbuild";
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { readdir, readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { fileHashes } from "./file-hashes.mjs";
 import "./generate-tokens.mjs";
 import "./generate-protocol.mjs";
 
@@ -61,67 +61,6 @@ async function buildPresentation(source, output) {
     );
 }
 
-// Stable relative paths make identical inputs produce the same build number on every checkout.
-async function fileHashes(folder, ignore = () => false) {
-    const hashes = {};
-    async function walk(relative) {
-        const entries = await readdir(path.join(folder, relative), {
-            withFileTypes: true,
-        });
-        for (const entry of entries.sort((a, b) =>
-            a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-        )) {
-            if (ignore(entry.name)) continue;
-            const file = path.join(relative, entry.name);
-            if (entry.isDirectory()) await walk(file);
-            else if (entry.isFile())
-                hashes[file] = createHash("sha256")
-                    .update(await readFile(path.join(folder, file)))
-                    .digest("hex");
-        }
-    }
-    await walk("");
-    return hashes;
-}
-
-async function hostVersion() {
-    const { version } = JSON.parse(
-        await readFile(path.join(root, "apps/host/package.json"), "utf8"),
-    );
-    const hash = createHash("sha256");
-    for (const folder of [
-        "dist/workspace",
-        "apps/host/apple",
-        "apps/host/macos",
-        "apps/host/ios",
-        "native/apple/Sources",
-        "native/core",
-        "../common/native/agent_runtime",
-    ]) {
-        const files = await fileHashes(
-            path.join(root, folder),
-            (name) =>
-                name.startsWith(".") ||
-                [
-                    "build",
-                    "DerivedData",
-                    "xcuserdata",
-                    "Tests",
-                    "tests",
-                ].includes(name),
-        );
-        hash.update(JSON.stringify([folder, files]));
-    }
-    for (const file of ["dist/builtins/gateway.js", "native/Package.swift"]) {
-        hash.update(await readFile(path.join(root, file)));
-    }
-    const build = hash.digest("hex").slice(0, 12);
-    await writeFile(
-        path.join(root, "dist/host-version.xcconfig"),
-        `MARKETING_VERSION = ${version}\nSKYNET_BUILD_ID = ${build}\n`,
-    );
-}
-
 export async function packageApp(source, output) {
     const manifest = JSON.parse(
         await readFile(path.join(source, "manifest.json"), "utf8"),
@@ -172,7 +111,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             target: "es2020",
             inject: [`${root}packages/app-runtime/src/text-codec.ts`],
         });
-        await hostVersion();
         for (const name of ["settings", "agent", "app-center"]) {
             await packageApp(
                 `${root}builtins/${name}`,

@@ -5,23 +5,37 @@ PROJECT_ROOT := $(CURDIR)
 SERVER_DIR := $(PROJECT_ROOT)/server
 CLIENT_DIR := $(PROJECT_ROOT)/client
 PNPM ?= pnpm
+SCOPE ?= changed
 XCODE_DEVELOPER_DIR ?= /Applications/Xcode.app/Contents/Developer
-PLATFORM ?= $(shell node -p '({darwin:"macos",win32:"windows",linux:"linux"})[process.platform] || "unknown"')
+HOST_OS := $(shell uname -s)
+PLATFORM_ORIGIN := $(origin PLATFORM)
+PLATFORM_CHECK := sh client/tooling/platforms/preflight.sh
+PLATFORM_ARGS = "$(HOST_OS)" "$(PLATFORM)" "$(PLATFORM_ORIGIN)"
+NATIVE_BUILD := DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/build.mjs
+SWIFT_FORMAT := DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/format-native.mjs
+CLIENT_ASSETS := sh client/tooling/export-assets.sh
+CLIENT_DEV_IMAGE := skynet-agent-client-dev:local
+CLIENT_RUN := docker run --rm --init --network none
+CLIENT_TOOLING := /opt/skynet/client/tooling
+CLIENT_FORMAT_RUN = $(CLIENT_RUN) --user "$$(id -u):$$(id -g)" -e HOME=/tmp \
+	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=$(PROJECT_ROOT)" \
+	-e "SKYNET_CLIENT_WORKSPACE=$(CLIENT_DIR)" \
+	--mount "type=bind,src=$(PROJECT_ROOT),dst=$(PROJECT_ROOT)" "$(CLIENT_DEV_IMAGE)"
 
 .NOTPARALLEL:
-.PHONY: help install dev build format check check-full client-check client-build client-archive client-test macos-test-app client-core-test client-platforms client-doctor client-preflight
+.PHONY: help install dev build format check check-full check-workspace-format client-dev-image client-check client-build client-archive client-test macos-test-app client-core-test client-platforms client-doctor client-preflight client-e2e
 
 help:
 	@printf '%s\n' \
 		"Skynet Agent" \
 		"" \
-		"  make install        安装项目客户端依赖" \
+		"  make install        准备开发镜像和所选苹果平台依赖" \
 		"  make dev            按 PLATFORM 构建并启动客户端（服务端单独启动）" \
-		"  make build          构建服务端和所选平台 Release 客户端" \
-		"  make format         格式化本次改动的 Lua 和 proto 文件" \
-		"  make format SCOPE=all 格式化全部自有 Lua 和 proto 文件" \
-		"  make check          格式化本次改动的 Lua 和 proto，再运行两端基础回归" \
-		"  make check-full     基础回归、服务端集成及客户端原生集成（界面另用 Computer Use 验收）" \
+		"  make build          构建服务端和客户端；Linux 只打包共享客户端资源" \
+		"  make format         格式化本次改动的共享源码，更新协议和令牌生成文件" \
+		"  make format SCOPE=all 格式化全部共享源码" \
+		"  make check          格式化本次改动，再运行基础回归；不更新生成文件" \
+		"  make check-full     基础回归、服务端集成及 Docker 跨应用验收（Mac 另做原生集成）" \
 		"  make client-check   格式、类型、令牌、边界、逻辑和原生集成测试" \
 		"  make client-test    所选平台的原生运行时和生命周期集成测试" \
 		"  make macos-test-app 构建固定的 skynet agent test 客户端，供本机界面验收" \
@@ -34,59 +48,88 @@ help:
 		"服务管理：./server/start.sh，./server/control.sh status|stop|force-stop" \
 		"应用管理：在应用中心启停已登记的容器"
 
-install: client-preflight
-	@cd "$(CLIENT_DIR)" && "$(PNPM)" install --frozen-lockfile
-	@DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/build.mjs install --platform "$(PLATFORM)"
+install: client-preflight client-dev-image
+	@$(MAKE) -C "$(SERVER_DIR)" dev-image formatter-image
+	@platform=$$($(PLATFORM_CHECK) install $(PLATFORM_ARGS)) && \
+		if [ -n "$$platform" ]; then \
+			(cd "$(CLIENT_DIR)" && "$(PNPM)" install --frozen-lockfile) && \
+			$(NATIVE_BUILD) install --platform "$$platform"; \
+		else \
+			printf '%s\n' 'Linux 跳过苹果原生依赖；共享开发镜像已就绪。'; \
+		fi
 
 dev:
-	@DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/build.mjs dev --platform "$(PLATFORM)"
+	@platform=$$($(PLATFORM_CHECK) dev $(PLATFORM_ARGS)) && \
+		$(CLIENT_ASSETS) && $(NATIVE_BUILD) dev --platform "$$platform"
 
 macos-test-app:
-	@DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/macos.mjs test-app
+	@$(PLATFORM_CHECK) test-app $(PLATFORM_ARGS) >/dev/null && \
+		$(CLIENT_ASSETS) && \
+		DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/macos.mjs test-app
 
 build: client-preflight
-	@./server/deploy/build-agent.sh
-	@docker compose build
+	@$(MAKE) -C "$(SERVER_DIR)" build
 	@$(MAKE) client-build
 
-format:
-	@$(MAKE) -C "$(SERVER_DIR)" format
+client-dev-image:
+	@docker buildx build --load -f client/Dockerfile --target check -t "$(CLIENT_DEV_IMAGE)" .
 
-check:
-	@$(MAKE) -C "$(SERVER_DIR)" check-basic
+format: client-preflight client-dev-image
+	@$(MAKE) -C "$(SERVER_DIR)" format SCOPE="$(SCOPE)"
+	@$(CLIENT_FORMAT_RUN) sh -ec 'node $(CLIENT_TOOLING)/format-shared.mjs "$$1"; node $(CLIENT_TOOLING)/generate-protocol.mjs; node $(CLIENT_TOOLING)/generate-tokens.mjs' sh "$(SCOPE)"
+	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && \
+		if [ -n "$$platform" ]; then $(SWIFT_FORMAT); \
+		else printf '%s\n' 'Linux 跳过 Swift 排版，请在 Mac 上处理。'; fi
+
+check: check-workspace-format
 	@$(MAKE) client-check
+
+check-workspace-format: client-preflight client-dev-image
+	@$(MAKE) -C "$(SERVER_DIR)" check-basic
+	@$(CLIENT_FORMAT_RUN) node "$(CLIENT_TOOLING)/format-shared.mjs" changed
+	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && \
+		if [ -n "$$platform" ]; then $(SWIFT_FORMAT); fi
 
 check-full: check
 	@$(MAKE) -C "$(SERVER_DIR)" test-integration
-	@node client/tooling/docker-apps-e2e.mjs
+	@$(MAKE) client-e2e
 
-client-check:
-	@cd "$(CLIENT_DIR)" && "$(PNPM)" run format:check
-	@cd "$(CLIENT_DIR)" && "$(PNPM)" run typecheck
-	@cd "$(CLIENT_DIR)" && "$(PNPM)" run protocol:check
-	@node client/tooling/generate-tokens.mjs --check
-	@node client/tooling/check-boundaries.mjs
-	@cd "$(CLIENT_DIR)" && "$(PNPM)" test
-	@$(MAKE) client-core-test
-	@$(MAKE) client-test
+client-e2e: client-dev-image
+	@sh client/tooling/run-docker-e2e.sh "$(CLIENT_DEV_IMAGE)"
+
+client-check: client-preflight client-dev-image
+	@$(CLIENT_RUN) "$(CLIENT_DEV_IMAGE)" pnpm run check
+	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && \
+		if [ -n "$$platform" ]; then \
+			$(SWIFT_FORMAT) --check && $(CLIENT_ASSETS) && $(NATIVE_BUILD) test --platform "$$platform"; \
+		else \
+			printf '%s\n' 'Linux 跳过 Swift 检查和苹果原生测试。'; \
+		fi
 
 client-test:
-	@DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/build.mjs test --platform "$(PLATFORM)"
+	@platform=$$($(PLATFORM_CHECK) test $(PLATFORM_ARGS)) && \
+		$(CLIENT_ASSETS) && $(NATIVE_BUILD) test --platform "$$platform"
 
 client-build:
-	@DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/build.mjs build --platform "$(PLATFORM)"
+	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && $(CLIENT_ASSETS) && \
+		if [ -n "$$platform" ]; then \
+			$(NATIVE_BUILD) build --platform "$$platform"; \
+		else \
+			printf '%s\n' 'Linux 宿主未接入，跳过原生客户端；共享资源已打包。'; \
+		fi
 
 client-archive:
-	@DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/build.mjs archive --platform "$(PLATFORM)"
+	@platform=$$($(PLATFORM_CHECK) archive $(PLATFORM_ARGS)) && \
+		$(CLIENT_ASSETS) && $(NATIVE_BUILD) archive --platform "$$platform"
 
 client-preflight:
-	@node client/tooling/build.mjs build --platform "$(PLATFORM)" --preflight
+	@$(PLATFORM_CHECK) build $(PLATFORM_ARGS) >/dev/null
 
-client-platforms:
-	@node client/tooling/build.mjs list
+client-platforms: client-dev-image
+	@$(CLIENT_RUN) "$(CLIENT_DEV_IMAGE)" node tooling/build.mjs list --host-os "$(HOST_OS)"
 
-client-doctor:
-	@node client/tooling/build.mjs doctor
+client-doctor: client-dev-image
+	@$(CLIENT_RUN) "$(CLIENT_DEV_IMAGE)" node tooling/build.mjs doctor --host-os "$(HOST_OS)"
 
-client-core-test:
-	@node client/tooling/test-core.mjs
+client-core-test: client-dev-image
+	@$(CLIENT_RUN) "$(CLIENT_DEV_IMAGE)" node tooling/test-core.mjs

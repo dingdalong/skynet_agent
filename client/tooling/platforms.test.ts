@@ -33,4 +33,31 @@ describe("platform build preflight", () => {
             expect(result.stdout).toBe("");
         }
     });
+
+    it("selects a native target or skips it before invoking Docker or Node on the host", () => {
+        const script = fileURLToPath(
+            new URL("./platforms/preflight.sh", import.meta.url),
+        );
+        const run = (...args: string[]) =>
+            spawnSync("sh", [script, ...args], { encoding: "utf8" });
+
+        const linux = run("build", "Linux", "", "undefined");
+        expect(linux.status, linux.stderr).toBe(0);
+        expect(linux.stdout).toBe("");
+        for (const [action, target, origin] of [
+            ["build", "ios", "command line"],
+            ["build", "linux", "command line"],
+            ["dev", "", "undefined"],
+            ["test-app", "", "undefined"],
+            ["archive", "", "undefined"],
+        ]) {
+            const result = run(action, "Linux", target, origin);
+            expect(result.status, result.stderr).toBe(2);
+            expect(result.stdout).toBe("");
+        }
+        expect(run("build", "Darwin", "", "undefined").stdout).toBe("macos\n");
+        expect(run("archive", "Darwin", "ios", "command line").stdout).toBe(
+            "ios\n",
+        );
+    });
 });

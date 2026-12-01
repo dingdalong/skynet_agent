@@ -1,5 +1,4 @@
 -- 从 server 目录运行。文件名以 NUL 分隔从 Git 传递到格式检查入口。
-package.cpath = "./luaclib/?.so;" .. package.cpath
 local lfs = require("lfs")
 local root = assert(lfs.currentdir():match("^(.*)/server$"))
 local function quote(value)
@@ -55,20 +54,6 @@ local function uri(path)
     return "file://" .. path:gsub("[^%w%-%._~/]", function(byte) return string.format("%%%02X", byte:byte()) end)
 end
 
-local function lua_server()
-    local override = os.getenv("LUA_LANGUAGE_SERVER")
-    if override and override ~= "" then return override end
-    local dir = assert(os.getenv("HOME")) .. "/.vscode/extensions/"
-    if lfs.attributes(dir .. "extensions.json", "mode") == "file" then
-        for _, entry in ipairs(require("cjson").decode(read(dir .. "extensions.json"))) do
-            if entry.identifier.id:lower() == "sumneko.lua" then
-                return dir .. entry.relativeLocation .. "/server/bin/lua-language-server"
-            end
-        end
-    end
-    error("找不到 sumneko.lua，请安装 VS Code 的 Lua 扩展或设置 LUA_LANGUAGE_SERVER")
-end
-
 local function lua_command(binary, path, scope)
     local args = { quote(binary), "tools/format_lua.lua", quote(uri(path)), scope }
     local dir = path:match("^(.*)/")
@@ -82,14 +67,6 @@ local function lua_command(binary, path, scope)
         dir = dir:match("^(.*)/")
     end
     return table.concat(args, " ")
-end
-
-local function proto_command()
-    local binary = os.getenv("CLANG_FORMAT")
-    if binary and binary ~= "" then return quote(binary) end
-    if os.execute("command -v clang-format >/dev/null") then return "clang-format" end
-    if capture("uname -s") == "Darwin\n" then return "xcrun clang-format" end
-    error("找不到 clang-format，请安装或设置 CLANG_FORMAT")
 end
 
 local scope, list = "changed", false
@@ -107,20 +84,17 @@ while i <= #arg do
     i = i + 1
 end
 
-local lua, proto
 for _, path in ipairs(source_files(scope)) do
     if list then
         io.write(path, "\0")
     else
         local command
         if path:match("%.lua$") then
-            lua = lua or lua_server()
-            command = lua_command(lua, path, scope)
+            command = lua_command("lua-language-server", path, scope)
         else
-            proto = proto or proto_command()
             local style =
             "{BasedOnStyle: Google, IndentWidth: 2, SortIncludes: Never, LineEnding: LF, InsertNewlineAtEOF: true}"
-            command = proto ..
+            command = "clang-format" ..
                 " --fail-on-incomplete-format --style=" .. quote(style) .. " --assume-filename=" .. quote(path)
         end
         local formatted = capture(command .. " < " .. quote(path))

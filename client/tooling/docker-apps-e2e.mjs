@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { once } from "node:events";
 import { createServer } from "node:net";
+import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import protobuf from "protobufjs";
@@ -13,7 +14,11 @@ import { createCodec } from "../packages/app-sdk/src/protocol.ts";
 import { loadProtocol } from "./load-protocol.mjs";
 
 const run = promisify(execFile);
-const root = fileURLToPath(new URL("../../", import.meta.url));
+const repository = process.env.SKYNET_E2E_REPOSITORY;
+const root = repository
+    ? resolve(repository) + sep
+    : fileURLToPath(new URL("../../", import.meta.url));
+const protocolRoot = `${root}common/proto`;
 const project = `skynet-test-${randomUUID().slice(0, 8)}`;
 const ports = await Promise.all(
     Array.from({ length: 4 }, async () => {
@@ -125,6 +130,16 @@ const appRunning = async (id) =>
     (
         await docker("inspect", "-f", "{{.State.Running}}", container(id))
     ).stdout.trim() === "true";
+const approvedImage = async (id) =>
+    (
+        await docker(
+            "image",
+            "inspect",
+            "-f",
+            "{{.Id}}",
+            `${container(id)}:approved`,
+        )
+    ).stdout.trim();
 const submit = async (id, name) =>
     (
         await run(
@@ -142,7 +157,7 @@ const submit = async (id, name) =>
         )
     ).stdout.trim();
 const namespace = "skynet.agent.v1";
-const platform = (await loadProtocol("platform.proto")).toJSON();
+const platform = (await loadProtocol("platform.proto", protocolRoot)).toJSON();
 const echo = (
     await new protobuf.Root().load(
         `${root}server/tests/fixtures/echo/echo.proto`,
@@ -159,7 +174,9 @@ const codec = createCodec([
     {
         id: "agent",
         namespace,
-        schema: (await loadProtocol("agent/schema.proto")).toJSON(),
+        schema: (
+            await loadProtocol("agent/schema.proto", protocolRoot)
+        ).toJSON(),
     },
 ]);
 async function until(check, label) {
@@ -1605,6 +1622,10 @@ try {
     const oldImage = (
         await docker("inspect", "-f", "{{.Image}}", container("echo"))
     ).stdout.trim();
+    // 重建同名镜像后，已批准的旧版本由应用专用标签保留。
+    assert.equal(await approvedImage("echo"), oldImage);
+    // 开发者自行保留旧版本，下面回滚时重新提交。
+    await docker("tag", oldImage, `${project}-echo:previous`);
     const update = await submit("echo", "Echo 2");
     await set("echo", true);
     assert.equal(
@@ -1618,6 +1639,7 @@ try {
     const nextUpdate = await submit("echo", "Echo 2");
     await set("echo", false);
     assert.equal((await review("echo", nextUpdate, true)).ret, 1);
+    assert.notEqual(await approvedImage("echo"), oldImage);
     assert.equal(await appRunning("echo"), false);
     await set("echo", true);
     assert.notEqual(
@@ -1641,6 +1663,7 @@ try {
         ).catch(() => null);
         return image?.stdout.trim() === oldImage && (await enabled("echo"));
     }, "批准后更新运行中的镜像");
+    assert.equal(await approvedImage("echo"), oldImage);
     assert.deepEqual((await request("EchoRepeatReq", payload)).body, payload);
     await probeDatabase("echo", agentDb.name, "read");
     for (const id of ["mongodb", "app-center", "gateway", "agent", "echo"]) {
@@ -1752,7 +1775,11 @@ try {
     for (const id of ["agent", "echo"]) {
         await docker("rm", "-f", container(id)).catch(() => {});
         await docker("image", "rm", `${project}-${id}:test`).catch(() => {});
+        await docker("image", "rm", `${container(id)}:approved`).catch(
+            () => {},
+        );
     }
+    await docker("image", "rm", `${project}-echo:previous`).catch(() => {});
     await docker("volume", "rm", `${project}_agent-work`).catch(() => {});
     await docker("image", "rm", `${project}-project-executor:local`).catch(
         () => {},

@@ -24,6 +24,10 @@ function M.image_id(image)
     return assert(M.request("GET", "/images/" .. escape(image) .. "/json").Id)
 end
 
+function M.tag(image, repository, tag)
+    M.request("POST", "/images/" .. escape(image) .. "/tag?repo=" .. escape(repository) .. "&tag=" .. escape(tag))
+end
+
 function M.inspect(id, missing)
     return M.request("GET", "/containers/" .. escape(id) .. "/json", nil, missing)
 end

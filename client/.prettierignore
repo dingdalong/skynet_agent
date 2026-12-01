@@ -1,2 +1,4 @@
+packages/agent-client/src/schema.json
+packages/app-sdk/src/platform.json
 packages/tokens/theme.ts
 packages/tokens/theme.css

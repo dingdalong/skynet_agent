@@ -10,10 +10,13 @@ import {
 const [action = "build", ...args] = process.argv.slice(2);
 let platform = defaultPlatform();
 let preflight = false;
+let hostOS = process.platform;
 try {
     for (let index = 0; index < args.length; index++) {
         if (args[index] === "--platform" && args[index + 1])
             platform = args[++index];
+        else if (args[index] === "--host-os" && args[index + 1])
+            hostOS = args[++index];
         else if (args[index] === "--preflight") preflight = true;
         else throw new Error(`未知参数 ${args[index]}`);
     }
@@ -38,7 +41,8 @@ try {
             console.log(
                 JSON.stringify(
                     {
-                        buildHost: `${process.platform}/${process.arch}`,
+                        buildHost: hostOS,
+                        toolchain: `${process.platform}/${process.arch}`,
                         node: process.version,
                         versions: await installedVersions(),
                         note: "仅报告项目锁定版本；不代表其他平台的版本兼容性已验证。",

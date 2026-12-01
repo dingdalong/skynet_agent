@@ -103,6 +103,11 @@ end
 
 local function operate()
     if action == "resolve" then return { image_id = engine.image_id(image) } end
+    if action == "retain" then
+        -- containerd 镜像存储会删除失去全部标签的镜像。已批准的版本由应用专用标签保留，重建同名镜像不影响它。
+        engine.tag(image, name, "approved")
+        return { exit_code = 0 }
+    end
     local record = inspect()
     if action == "start" then os.exit(start(record)) end
     if action == "inspect" then

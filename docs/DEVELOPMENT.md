@@ -8,27 +8,18 @@
 | 依赖 | 用途 |
 | --- | --- |
 | Git 与 GitHub SSH | 仓库及子模块 |
-| Docker Engine 与 Compose v2 | 单机运行 MongoDB、App Center、Gateway 和业务应用。Skynet 节点使用 host 网络；MongoDB 仅向本机回环地址发布端口。Docker Desktop 需启用 host networking。 |
-| Node.js 与 pnpm | 客户端 TypeScript、React 和 Astryx 工作区构建测试，版本见 `client/package.json` |
-| 完整 Xcode、macOS/iOS SDK 与模拟器 | 苹果平台宿主、Swift Package Manager 与签名构建 |
-| CMake 与 C++17 编译器 | 客户端公共宿主核心的独立编译测试 |
-| Make、C 编译器、归档工具、OpenSSL 开发文件 | Skynet、Lua C 模块与公共 C 核心 |
-| Lua 5.5、LuaRocks、Busted | 服务端单元测试 |
-| 项目内置 Lua、VS Code 的 `sumneko.lua` 扩展、clang-format 16 或以上 | 格式化自有 Lua 和 proto 文件 |
-| netcat（nc） | 服务端控制脚本 |
-| jq | Docker 项目容器集成测试生成任务请求、校验容器配置 |
+| Make、Docker Engine、Buildx 与 Compose v2 | 构建、排版和检查两端共享代码。运行 Agent 或真实网关验收须使用支持 API 1.47 的 Docker Engine。Skynet 节点使用 host 网络，Docker Desktop 需启用 host networking。 |
+| 完整 Xcode、macOS/iOS SDK、Node.js 与 pnpm | Mac 上构建、签名和测试苹果宿主，用 Xcode 自带的 swift-format 排版和检查 Swift |
+| C 编译器、归档工具、OpenSSL 开发文件 | 可选的宿主原生 Skynet、Lua C 模块和公共 C 核心构建 |
 
 已有仓库补齐子模块：`git submodule update --init --recursive`。
 应用中心、项目执行器和 Agent 使用 `server/3rd/luaposix` 子模块。Docker 在禁网构建步骤中用仓库的 Lua 5.5 头文件编译所需的原生模块，并逐个验证加载。这个步骤只用本地源码和 Debian 构建镜像中的工具链。
 macOS 可通过 Homebrew 安装 OpenSSL；服务端默认从 Homebrew 查找，其他位置可指定
 `OPENSSL_PREFIX`，或 `OPENSSL_INCLUDE_DIR`、`OPENSSL_LIB_DIR`。
-使用 `luarocks install busted` 安装测试入口，并确认其使用 Lua 5.5。
+服务端容器内的 Busted 使用项目自带的 Lua 5.5。若要原生构建服务端，运行 `make -C server -f toolchain.mk build`。
 
-Lua 格式化调用 VS Code 已安装的 Sumneko 扩展，并按文件位置读取项目的 `.editorconfig`。
-VS Code 中启用 EditorConfig 扩展，可让“格式化文档”也使用项目缩进；编辑器自行猜测缩进时可能产生差异。
-使用自定义扩展目录或无 IDE 的环境时，将 `LUA_LANGUAGE_SERVER` 指向相同版本 LuaLS 发行包中的
-`bin/lua-language-server`。proto 使用 PATH 中的 `clang-format`，macOS 也可通过 `xcrun` 调用，
-自定义安装可用 `CLANG_FORMAT` 指定可执行文件。
+Lua 与 proto 格式化在容器内使用校验过的 LuaLS 和 clang-format 19。格式化工具的安装层不依赖项目源码，改 Lua 或测试文件不会重新下载工具。LuaLS 按文件位置读取项目的 `.editorconfig`。编辑器若要得到相同结果，使用与[服务端 Dockerfile](../server/Dockerfile)一致的工具和同一份 `.editorconfig`。
+容器当前使用 LuaLS 3.19.2、Debian 13 软件源提供的 clang-format 19、Busted 2.3.0、Node.js 26.7.0 和 `client/package.json` 中锁定的 pnpm。Swift 排版使用本机 Xcode 自带的 swift-format，不需要 Swift 镜像。
 
 原生 Linux 测试使用 autoconf、bubblewrap 和用户 namespace。Docker 中的 Agent 工作目录沙盒使用 Landlock，要求 Docker 的 Linux 内核支持 ABI 6 或更高版本。
 
@@ -44,7 +35,7 @@ VS Code 中启用 EditorConfig 扩展，可让“格式化文档”也使用项�
 | `server` | Skynet 服务端及 Lua 单元、网络集成与真实模型测试 |
 | `common` | 公共协议、测试向量及 C 工具核心 |
 
-运行 `make install` 安装工作区依赖。服务端测试复用现有 Skynet 与 Lua 库。
+运行 `make install` 预热开发镜像。在 Mac 上还会安装原生构建与测试要用的项目依赖。服务端测试复用容器内的 Skynet 与 Lua 库。
 `make dev` 构建并启动 macOS 客户端，修改源码后重新执行；菜单“工作空间 / 重新载入界面”
 重新载入包内工作区页面，保留子应用、连接和原生宿主资源。
 进入工作区前先在宿主登录可用网关。Agent 和应用中心复用本次登录的用户身份。
@@ -53,11 +44,12 @@ VS Code 中启用 EditorConfig 扩展，可让“格式化文档”也使用项�
 服务端独立执行 `make -C server build` 与 `./server/start.sh`；模型密钥按配置文档准备。
 修改公共 C 核心后重新构建并重启；Lua 的兼容方法修复可使用下文热更新。
 
-`make client-build PLATFORM=macos` 构建 macOS App，`make build` 同时构建服务端。
+`make client-build PLATFORM=macos` 构建 macOS App，`make build` 同时构建服务端镜像。
 `make dev PLATFORM=macos` 是统一的开发入口；不指定 PLATFORM 时根据当前操作系统选择。
 `make client-platforms` 查询可构建状态，`make client-doctor` 查询锁定版本与构建主机。
-未接入的平台会在产生构建副作用前明确失败，不会回退到 macOS。
-`make client-core-test` 在具备 CMake、Node 和 C++17 编译器的主机上独立验证公共内核。
+显式指定未接入的平台，或在 Linux 使用仅支持原生客户端的命令，会直接失败。Linux 自动识别时，`make build` 和 `make client-build` 会跳过原生 App，保留共享产物。
+Mac 构建、运行或测试原生 App 前，Make 会先从同一份 Docker 构建导出 `client/dist/workspace` 和 `client/dist/builtins`。源码不变时打包层复用 BuildKit 缓存。宿主用 `tar` 解包，保留镜像里的文件权限，不套用镜像的属主和属组。导出只替换这两份共享资源，不会改动源码、App、归档或宿主短码。
+`make client-core-test` 在 Docker 中独立验证公共 C++ 核心。
 支持矩阵及后续接入门槛见[客户端平台接入](architecture/CLIENT_PLATFORMS.md)。
 产物位于 `client/dist/macos/Skynet Agent.app`。
 本机构建使用 ad-hoc 签名，不启用要求 Team ID 的 Hardened Runtime 库校验。
@@ -75,6 +67,28 @@ Lua 静态诊断配置见 `.luarc.json`。
 Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立运行。
 客户端使用 `client/AGENTS.md` 中的 Astryx 托管规范与锁定 CLI，项目 MCP 复用同版本查询官方组件、布局与主题。分屏和多平台交互见[客户端设计规范](design/CLIENT_DESIGN.md)。
 完整 Xcode 的路径由 `XCODE_DEVELOPER_DIR` 覆盖。
+
+## 跨环境开发
+
+复制项目时保留已初始化的子模块和脚本执行权限。可以复制完整目录，或用 `git clone --recurse-submodules` 获取干净源码。要复制未提交的源码改动又不带中间产物，可在发送端的仓库根目录用 Git 提供文件清单。直接把子模块的 `.gitignore` 当作 rsync 规则，可能漏掉已跟踪的源码。
+
+```sh
+{
+    printf '.git/\0'
+    git ls-files --recurse-submodules -z
+    git ls-files --others --exclude-standard -z
+    git submodule foreach --quiet --recursive 'printf "%s/.git\0" "$displaypath"'
+} | rsync -ar --from0 --files-from=- ./ <目标目录>/
+```
+
+源码副本需要单独准备 `server/.env` 才能启动日常服务。
+macOS 复制工具可能在 Linux 上留下 `._*` 元数据文件，格式化和 Docker 构建会忽略它们，无需先清理。
+
+Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。共享结果会整份更新 `client/dist/workspace` 与 `client/dist/builtins`，已有苹果 App 和归档不受影响。服务端集成测试由宿主启动独立的 MongoDB，测试容器没有 Docker socket，结束时回收测试卷。
+同一个 Docker 主机上的服务端集成测试请串行运行，因为网关探针使用固定测试端口。
+运行 Agent 前可用 `docker version` 检查 Server 的 API 版本。如果发行版自带的 Docker 低于 1.47，可使用 [Docker 官方安装说明](https://docs.docker.com/engine/install/)。
+
+在 Linux 运行 `./server/start.sh` 后，可以在 Mac 执行 `ssh -N -L 127.0.0.1:28787:127.0.0.1:18787 user@linux-host`，再用 Mac 客户端连接 `ws://127.0.0.1:28787/agent`。Gateway 不需要改成对外监听。MongoDB 数据存放在 Docker 卷中，不会随项目目录复制。
 
 ## 查看和发布版本
 
@@ -170,19 +184,20 @@ dbgcmd .client_1 HOTFIX client client.user
 
 | 命令 | 覆盖 |
 | --- | --- |
-| `make format` | 单独格式化本次新增、修改或重命名的自有 Lua 和 proto 文件（含未跟踪文件），结果写入工作区，暂存由开发者处理 |
-| `make format SCOPE=all` | 格式化全部自有 Lua 和 proto，包括未改动及新建未被忽略的文件，跳过第三方库及构建产物 |
+| `make format` | 格式化本次改动的自有 Lua、proto 和共享客户端源码，更新协议和令牌生成文件。Mac 另处理 Swift，Linux 跳过 Swift |
+| `make format SCOPE=all` | 格式化全部共享源码，跳过第三方库和构建产物 |
 | `make -C server check-format` | 检查文件换行和行尾空白，其中 Lua 和 proto 与 `make format SCOPE=all` 共用同一份文件清单 |
-| `make check` | 自动格式化本次改动的 Lua 和 proto，再运行服务端格式检查、单元测试（含公共协议和固定二进制向量）和客户端基础检查 |
-| `make -C server check` | 服务端格式、单元测试及全部服务端集成 |
-| `make client-check` | 格式、TypeScript、令牌、导入边界、几何逻辑与原生进程集成 |
-| `make client-test` | 实际 JSC 子进程、权限、更新、故障、任务与本地 WebSocket 生命周期 |
+| `make check` | 自动格式化本次共享改动并运行两端基础检查。生成文件只检查，不重写。Mac 另处理 Swift 并运行原生测试 |
+| `make -C server check` | 服务端格式检查、容器内单元测试和集成测试 |
+| `make client-check` | 格式、TypeScript、协议和令牌生成文件、导入边界、共享逻辑和 C++ 核心。Mac 另做 Swift 严格检查与原生测试 |
+| `make client-test` | 实际 JSC 子进程、权限、更新、故障、任务与本地 WebSocket 生命周期。macOS 同时运行公共 C 核心测试 |
 | `make client-test PLATFORM=ios` | 模拟器内独立 JSC VM、移动权限、前后台恢复与真实 WebKit 触控布局 |
-| `make check-full` | 基础回归、服务端集成、客户端原生集成与 Docker 跨应用验收 |
-| `make -C server test-live` | 本机接口检查，核对 Agent 镜像、登录和历史分页；界面步骤通过 Computer Use 执行 |
-| `make build` | 服务端与最新 macOS Release 构建 |
+| `make check-full` | 两个平台都运行基础回归、服务端集成及 Docker 跨应用验收。Mac 另运行原生集成，Linux 跳过 Swift 和原生测试 |
+| `make -C server test-live` | 容器内的网关探针核对 Agent 镜像、登录和历史分页；界面步骤通过 Computer Use 执行 |
+| `make build` | 服务端镜像和客户端构建。Linux 只生成共享资源 |
 
 服务端集成覆盖 Protobuf 跨 VM、生命周期、RPC、管理命令、热修、工具进程与假模型网关。
+跨应用验收使用开发镜像里的 Docker CLI、Compose、jq 和 OpenSSL，需要本地 Docker socket 和 host 网络，不使用宿主上的 Node 或这些工具。验收容器以宿主用户身份只读挂载仓库，并使用独立的 Compose 项目。
 网络探针与 HTTP/SSE 假模型均使用 Lua，运行在独立 Skynet 进程，通过真实网络访问被测服务。
 Shell 包装负责启动、日志与进程回收；自动热修测试只修改临时源码副本。
 仅修改服务端测试或脚本时，验收相应服务端流程，无需运行客户端 E2E。

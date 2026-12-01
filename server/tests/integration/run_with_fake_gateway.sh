@@ -7,6 +7,9 @@ if [ "$#" -eq 0 ]; then
 fi
 
 project_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
+: "${MONGO_HOST:?请通过 make -C server test-integration 启动测试数据库}"
+: "${MONGO_PORT:?缺少测试数据库端口}"
+: "${MONGO_ROOT_PASSWORD:?缺少测试数据库密码}"
 probe=$1
 gateway_port=18791
 fake_llm_port=18792
@@ -43,7 +46,6 @@ cleanup() {
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
-    if [ -n "${mongo_project:-}" ]; then mongo_compose down --volumes; fi
     rm -rf "$temp_dir"
 }
 trap cleanup EXIT
@@ -53,16 +55,6 @@ trap 'exit 143' TERM
 server_root="$temp_dir/server"
 mkdir -p "$server_root/deploy"
 cp "$project_root/tests/integration/native_container.sh" "$server_root/deploy/container.lua"
-# 原生节点连接此轮独占的 MongoDB，重启节点时保留同一个数据库。
-mongo_project="skynet-native-${temp_dir##*.}-$$"
-mongo_project=$(printf '%s' "$mongo_project" | tr '[:upper:]' '[:lower:]')
-mongo_compose() { docker compose -p "$mongo_project" -f "$project_root/../compose.yaml" "$@"; }
-export MONGO_HOST=127.0.0.1 MONGO_PORT=0
-MONGO_ROOT_PASSWORD=$(openssl rand -hex 24)
-export MONGO_ROOT_PASSWORD
-mongo_compose up -d --wait mongodb
-published=$(mongo_compose port mongodb 27017)
-export MONGO_PORT=${published##*:}
 if [ "$probe" = hotfix_watch_probe ]; then
     channel=develop
     mkdir -p "$server_root"

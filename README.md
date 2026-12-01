@@ -10,12 +10,13 @@ Agent 支持会话恢复、流式消息、模型选择、取消、失败重试�
 
 ## 快速开始
 
-准备 Docker Compose、Node.js、pnpm 和完整 Xcode，见[开发指南](docs/DEVELOPMENT.md)。
+在 macOS 或 Linux 上准备 Make、Docker、Buildx 和 Compose v2。在 Mac 构建原生 App 还需 Node.js、pnpm 和完整 Xcode。详见[开发指南](docs/DEVELOPMENT.md)。
 
 ```bash
 git clone --recurse-submodules git@github.com:dingdalong/skynet_agent.git
 cd skynet_agent
 make install
+make check
 ```
 
 使用本机网关时，先准备配置并启动服务端。首次配置可从示例文件开始：
@@ -34,7 +35,8 @@ cp server/.env.example server/.env
 空库启动时只有 MongoDB、App Center 和 Gateway。应用目录、审批和期望启停状态保存在 MongoDB 中，重启会恢复之前的选择。其他应用使用相同的提交流程，见[接入新应用](docs/DEVELOPMENT.md#接入新应用)。
 服务管理使用 `./server/control.sh status|stop|force-stop`。客户端通过系统菜单或 `⌘Q` 退出。
 连接配置、权限范围与恢复规则见 [Agent 客户端](docs/architecture/CLIENT_AGENT.md)。
-`make build` 构建服务端及正式 macOS 客户端，更多入口见 `make help`。
+`make build` 构建服务端。Mac 还会生成原生客户端，Linux 则打包共享资源和 `.skapp`，不生成 Linux App。
+在 Linux 上开发、从 Mac 连接网关，见[跨环境开发](docs/DEVELOPMENT.md#跨环境开发)。
 运行 iOS 使用 `make install PLATFORM=ios`、`make dev PLATFORM=ios`；
 指定 iPad、归档及能力边界见[平台接入](docs/architecture/CLIENT_PLATFORMS.md)。
 

@@ -1,8 +1,10 @@
-FROM debian:13 AS build
+FROM debian:13 AS build-tools
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential libssl-dev libreadline-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/skynet/server
+
+FROM build-tools AS build
 COPY common/native ../common/native
-COPY server/makefile ./makefile
+COPY server/toolchain.mk ./makefile
 COPY server/3rd ./3rd
 COPY server/src/service/app/agent/native ./src/service/app/agent/native
 COPY server/src/service/user_manager/credentials.c ./src/service/user_manager/credentials.c
@@ -118,3 +120,49 @@ COPY server/tests/fixtures/echo/init.lua server/tests/fixtures/echo/VERSION ./sr
 RUN bin/lua deploy/check_protocol.lua echo echo.proto
 RUN --mount=type=bind,source=server/deploy/stamp-version.sh,target=/tmp/stamp-version.sh \
     sh /tmp/stamp-version.sh src/service/app/echo/VERSION
+
+FROM build-tools AS dev-tools
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM dev-tools AS dev
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap jq netcat-openbsd openssl unzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/skynet /opt/skynet
+COPY --from=build /tmp/workspace-sandbox /tmp/workspace-sandbox
+RUN curl -fsSL https://luarocks.github.io/luarocks/releases/luarocks-3.13.0.tar.gz \
+    | tar xz -C /tmp \
+    && cd /tmp/luarocks-3.13.0 \
+    && lua_dir=/opt/skynet/server/3rd/skynet/3rd/lua \
+    && ./configure --lua-version=5.5 --with-lua-bin="$lua_dir" --with-lua-include="$lua_dir" \
+    && make install \
+    && luarocks install busted 2.3.0-1 \
+    && rm -rf /tmp/luarocks-3.13.0
+COPY --from=luaposix /opt/posix ./luaclib
+COPY common/enum ../common/enum
+COPY common/proto ../common/proto
+COPY server/etc ./etc
+COPY server/src ./src
+COPY server/deploy/console.sh ./deploy/console.sh
+COPY server/tests ./tests
+
+FROM dev-tools AS formatter
+# 安装层不继承任何仓库源码，最后才从 build 取 Lua 和格式化脚本的 C 模块。
+RUN apt-get update && apt-get install -y --no-install-recommends git clang-format-19 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/bin/clang-format-19 /usr/local/bin/clang-format
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+        arm64) arch=arm64; checksum=17b8e401a874440adeb649e5024c364f2bb9d15156c74a40e56d1ae9a1b2e4f2 ;; \
+        amd64) arch=x64; checksum=93ad326b10f6c00911dd8c450fa098332dbd8f9f45d1052f5636a2d54479b947 ;; \
+        *) printf '不支持 LuaLS 架构：%s\n' "$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fSL --retry 3 -o /tmp/luals.tar.gz "https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-linux-$arch.tar.gz" \
+    && printf '%s  %s\n' "$checksum" /tmp/luals.tar.gz | sha256sum -c - \
+    && mkdir /opt/luals && tar -xzf /tmp/luals.tar.gz -C /opt/luals \
+    && rm /tmp/luals.tar.gz
+COPY --from=build /opt/skynet/server/3rd/skynet/3rd/lua/lua /usr/local/bin/lua
+COPY --from=build /opt/skynet/server/luaclib/cjson.so /opt/skynet/server/luaclib/lfs.so ./luaclib/
+ENV PATH="/opt/luals/bin:${PATH}" \
+    LUA_CPATH="/opt/skynet/server/luaclib/?.so;;"

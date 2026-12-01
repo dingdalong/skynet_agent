@@ -63,20 +63,20 @@ $(find "$project_root" \
 		-o -path "$project_root/cservice" -o -path "$project_root/logs" \
 		-o -path "$project_root/work_dir" \
 		-o -name build -o -name coverage \) -prune -o \
-	-type f \( -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name '*.json' \
+	-type f ! -name '._*' \( -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name '*.json' \
 		-o -name '*.md' -o -name '*.config' -o -name 'makefile' \
-		-o -name 'Makefile' -o -name '.editorconfig' -o -name '.gitignore' \
+		-o -name 'Makefile' -o -name '*.mk' -o -name 'Dockerfile' -o -name '.editorconfig' -o -name '.gitignore' \
 		-o -name '.env.example' \) -print | sort)
 EOF
 
 while IFS= read -r file; do
 	check_file "$file"
 done <<EOF
-$(find "$common_root/proto" -type f -name '*.json' -print | sort)
+$(find "$common_root/proto" -type f ! -name '._*' -name '*.json' -print | sort)
 EOF
 
 cd "$project_root"
-./3rd/skynet/3rd/lua/lua tools/format_sources.lua --scope all --list0 | (
+lua tools/format_sources.lua --scope all --list0 | (
 	while IFS= read -r -d '' file; do
 		check_file "$file"
 	done

@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { clientWorkspace, saveGenerated } from "./generated-file.mjs";
 import { format } from "prettier";
 import { loadProtocol } from "./load-protocol.mjs";
 
@@ -16,16 +17,14 @@ for (const [entry, file] of [
     ["agent/schema.proto", "agent-client/src/schema"],
     ["platform.proto", "app-sdk/src/platform"],
 ]) {
-    const output = new URL(`../packages/${file}.json`, import.meta.url);
-    const root = await loadProtocol(entry);
+    const output = resolve(clientWorkspace, `packages/${file}.json`);
+    const root = await loadProtocol(
+        entry,
+        resolve(clientWorkspace, "../common/proto"),
+    );
     const content = await format(JSON.stringify(canonical(root.toJSON())), {
         parser: "json",
         tabWidth: 2,
     });
-    if (process.argv.includes("--check")) {
-        if ((await readFile(output, "utf8")) !== content)
-            throw Error("Client protocol is stale; run pnpm protocol:generate");
-    } else {
-        await writeFile(output, content);
-    }
+    await saveGenerated(output, content);
 }

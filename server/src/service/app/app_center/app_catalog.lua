@@ -47,6 +47,8 @@ end
 
 local function approve(doc, reviewer)
     local pending = doc.pending
+    -- 先让 Docker 保留待批镜像再写入批准版本；镜像已被删除时审批失败，申请保持待审。
+    Deployment.manage({ app_id = doc._id, image = pending.image_id }, "retain")
     doc.last = {
         request_id = pending.request_id,
         accepted = true,

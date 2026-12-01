@@ -18,8 +18,9 @@ packages/tokens    单一令牌源与生成主题
 tooling/           构建、打包、架构检查、原生验收与应用模板
 ```
 
-在项目根目录运行 `make install`、`make dev` 和 `make client-check`。
-界面验收使用 Computer Use 操作最新本地 App；`make check-full` 运行自动化回归。
+在项目根目录运行 `make install` 和 `make client-check`。Linux 与 macOS 都在 Docker 里检查共享代码，只有 Mac 会检查 Swift 和运行原生测试。
+在 Mac 上用 `make dev` 构建并打开 App。界面验收用 Computer Use 操作该 App，`make check-full` 运行自动化回归。
+共享资源始终在 Docker 中打包，Mac 只负责组装、签名、启动或测试原生 App。
 `make client-build` 的产物位于 `client/dist/macos/Skynet Agent.app`，当前为本机架构和本地签名；
 公证、发布签名另行接入。
 

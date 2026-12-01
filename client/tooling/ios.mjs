@@ -65,7 +65,7 @@ try {
     if (!["install", "build", "dev", "test", "archive"].includes(action))
         throw Error(`未知 iOS 操作 ${action}`);
     if (action !== "install") {
-        await run(process.execPath, [`${clientRoot}tooling/build-apps.mjs`]);
+        await run(process.execPath, [`${clientRoot}tooling/host-version.mjs`]);
         const archive = action === "archive";
         const configuration = action === "test" ? "Debug" : "Release";
         const target =
