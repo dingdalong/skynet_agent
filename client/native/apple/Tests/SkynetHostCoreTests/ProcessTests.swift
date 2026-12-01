@@ -898,6 +898,88 @@ final class ProcessTests: XCTestCase {
         host.detach(lease)
     }
 
+    func testSharedHostCommitVector() throws {
+        struct State: Decodable, Equatable {
+            let count: Int
+            let events: [String]
+        }
+        struct Vector: Decodable {
+            struct Input: Decodable {
+                let id: String
+                let milliseconds: Int
+            }
+            let command: String
+            let input: Input
+            let initial: State
+            let committed: State
+            let pendingAfterCommit: [String]
+            let restored: State
+        }
+        let root = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
+            path.deletingLastPathComponent()
+        }.appendingPathComponent("tooling/host-behavior")
+        let vector = try JSONDecoder().decode(
+            Vector.self, from: Data(contentsOf: root.appendingPathComponent("commit.json")))
+        let source = try String(contentsOf: root.appendingPathComponent("runtime.js"), encoding: .utf8)
+        let id = "test.commit-vector"
+        install(try package(id, code: source))
+        func state(_ snapshot: [String: Any]) -> State? {
+            guard let data = try? jsonData(snapshot["state"] ?? NSNull()) else { return nil }
+            return try? JSONDecoder().decode(State.self, from: data)
+        }
+        let ready = expectation(description: "vector initial state committed")
+        var available = false
+        let lease = host.attach(appId: id) { snapshot in
+            if !available, (snapshot["revision"] as? Int ?? 0) >= 2, state(snapshot) == vector.initial {
+                available = true
+                ready.fulfill()
+            }
+        }
+        wait(for: [ready], timeout: 4)
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        let account = AccountSession.key(gateway: gateway, identity: "native")
+        let file = directory.appendingPathComponent("data/accounts/\(account)/state/\(id).json")
+        let backup = file.appendingPathExtension("saved")
+        try FileManager.default.moveItem(at: file, to: backup)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        let input: [String: Any] = [
+            "name": vector.command,
+            "payload": ["id": vector.input.id, "milliseconds": vector.input.milliseconds],
+        ]
+        let rejected = expectation(description: "failed commit rejects and keeps original state")
+        host.request(lease: lease, kind: "command", input: input) { result in
+            if case .success = result { XCTFail("Uncommitted state accepted") }
+            self.host.request(lease: lease, kind: "snapshot", input: [:]) { result in
+                XCTAssertEqual((try? result.get()).flatMap(state), vector.initial)
+                rejected.fulfill()
+            }
+        }
+        wait(for: [rejected], timeout: 4)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: backup, to: file)
+        let committed = expectation(description: "effects persisted with committed state")
+        host.request(lease: lease, kind: "command", input: input) { result in
+            if case .failure(let error) = result { XCTFail("\(error)") }
+            committed.fulfill()
+        }
+        wait(for: [committed], timeout: 4)
+        let saved = try jsonObject(Data(contentsOf: file))
+        XCTAssertEqual(state(saved), vector.committed)
+        XCTAssertEqual(saved["pendingTasks"] as? [String], vector.pendingAfterCommit)
+        let restored = expectation(description: "old timer is interrupted without replay")
+        var delivered = false
+        let reloaded = host.attach(appId: id) { snapshot in
+            if !delivered, state(snapshot) == vector.restored {
+                delivered = true
+                restored.fulfill()
+            }
+        }
+        host.workspace("restart", input: ["appId": id])
+        wait(for: [restored], timeout: 4)
+        host.detach(lease)
+        host.detach(reloaded)
+    }
+
     func testRestartReportsInterruptedTaskWithoutReplay() throws {
         let schema: [String: Any] = ["type": "object", "properties": [:], "additionalProperties": false]
         let slow = """

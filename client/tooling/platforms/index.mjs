@@ -21,9 +21,7 @@ export const platforms = Object.fromEntries(
 );
 
 export function defaultPlatform(host = process.platform) {
-    return targets.find(
-        (target) => target[2] === host && target[4] === "default",
-    )?.[0];
+    return targets.find((target) => target[4] === host)?.[0];
 }
 
 export function requireBuildPlatform(name, host = process.platform) {

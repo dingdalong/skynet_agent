@@ -1,0 +1,175 @@
+import { encodePacket } from "@skynet/app-sdk/platform";
+import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
+import { afterEach, expect, it, vi } from "vitest";
+import { GatewaySession } from "../packages/web-host/src/gateway-session";
+import { ResourceBroker } from "../packages/web-host/src/resource-broker";
+
+const url = "ws://127.0.0.1:18788/agent";
+
+function fixtureSockets(autoOpen = true) {
+    type Socket = {
+        readyState: number;
+        bufferedAmount: number;
+        binaryType: string;
+        onopen: (() => void) | null;
+        onmessage: ((event: { data: ArrayBuffer }) => void) | null;
+        send: (data: Uint8Array) => void;
+        close: () => void;
+    };
+    const sockets: Socket[] = [];
+    const frames: ReturnType<typeof readFrame>[] = [];
+    const factory = () => {
+        const socket: Socket = {
+            readyState: WebSocket.OPEN,
+            bufferedAmount: 0,
+            binaryType: "arraybuffer",
+            onopen: null,
+            onmessage: null,
+            send: (data) => frames.push(readFrame(toBase64(data))),
+            close() {
+                socket.readyState = WebSocket.CLOSED;
+            },
+        };
+        sockets.push(socket);
+        if (autoOpen) queueMicrotask(() => socket.onopen?.());
+        return socket as unknown as WebSocket;
+    };
+    const receive = (
+        socket: Socket,
+        name: string,
+        id: number,
+        data: Record<string, unknown>,
+    ) =>
+        socket.onmessage?.({
+            data: fromBase64(encodePacket(name, id, data))
+                .buffer as ArrayBuffer,
+        });
+    return { factory, sockets, frames, receive };
+}
+
+afterEach(() => vi.useRealTimers());
+
+it("bounds timers and cancels replacements and outstanding waits on close", async () => {
+    vi.useFakeTimers();
+    const broker = new ResourceBroker(url, fixtureSockets().factory, () => {});
+    const wait = (key: string, milliseconds: number) =>
+        broker.request("timer.wait", { key, milliseconds });
+    await expect(wait("short", 99)).rejects.toThrow("计时器");
+    await expect(wait("long", 60_001)).rejects.toThrow("计时器");
+    const pending = Array.from({ length: 8 }, (_, index) =>
+        wait(String(index), 60_000).catch((error: Error) => error.message),
+    );
+    await expect(wait("overflow", 100)).rejects.toThrow("上限");
+    const replacement = wait("0", 100);
+    await expect(pending[0]).resolves.toContain("替换");
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(replacement).resolves.toEqual({});
+    broker.close();
+    expect(await Promise.all(pending.slice(1))).toEqual(
+        Array(7).fill("计时器已取消或替换"),
+    );
+});
+
+it("closes socket handshakes and blocks stale keys, overflow and backpressure", async () => {
+    vi.useFakeTimers();
+    const factory = fixtureSockets(false);
+    const events = vi.fn();
+    const broker = new ResourceBroker(url, factory.factory, events);
+    const open = (key: string, target = url) =>
+        broker.request("socket.open", { key, url: target });
+    await expect(open("agent", "ws://localhost/agent")).rejects.toThrow(
+        "当前登录的网关",
+    );
+    const failed = expect(open("timeout")).rejects.toThrow("超时");
+    await vi.advanceTimersByTimeAsync(15_000);
+    await failed;
+    const opening = open("agent");
+    factory.sockets[1].onopen?.();
+    const first = await opening;
+    await broker.request("socket.close", { key: "agent", ...first });
+    const reopening = open("agent");
+    factory.sockets[2].onopen?.();
+    const second = await reopening;
+    expect(second).not.toEqual(first);
+    const data = encodePacket("LoginReq", 1, { username: "fixture" });
+    const send = (connection: { connectionId?: unknown }) =>
+        broker.request("socket.send", { key: "agent", data, ...connection });
+    await expect(send(first)).rejects.toThrow("连接已失效");
+    await broker.request("socket.close", { key: "agent", ...first });
+    await expect(send(second)).resolves.toEqual(second);
+    const other = Array.from({ length: 7 }, (_, index) =>
+        open(String(index)).catch((error: Error) => error.message),
+    );
+    await expect(open("overflow")).rejects.toThrow("数量已达上限");
+    factory.sockets[2].bufferedAmount = 200_000;
+    const backedUp = Promise.allSettled(
+        Array.from({ length: 64 }, () => send(second)),
+    );
+    await expect(send(second)).rejects.toThrow("发送队列已满");
+    broker.close();
+    await vi.advanceTimersByTimeAsync(10);
+    expect((await backedUp).every(({ status }) => status === "rejected")).toBe(
+        true,
+    );
+    expect(await Promise.all(other)).toEqual(Array(7).fill("网关连接已关闭"));
+    expect(events).not.toHaveBeenCalled();
+});
+
+it("resumes without replacing the token and rejects expired or mismatched requests", async () => {
+    vi.useFakeTimers();
+    const fixture = fixtureSockets();
+    const notify = vi.fn();
+    const session = new GatewaySession(url, fixture.factory, notify);
+    const loginResponse = (username: string) => ({
+        ret: 1,
+        identity: { username, user_id: "fixture-id" },
+        max_message_bytes: 131_072,
+    });
+    const wrongIdentity = expect(
+        session.login("fixture", { resume_token: "previous" }),
+    ).rejects.toThrow("身份无效");
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.receive(fixture.sockets[0], "LoginRes", 1, loginResponse("other"));
+    await wrongIdentity;
+    const login = session.login("fixture", { resume_token: "previous" });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.receive(
+        fixture.sockets[1],
+        "LoginRes",
+        1,
+        loginResponse("fixture"),
+    );
+    await expect(login).resolves.toEqual({
+        username: "fixture",
+        token: "previous",
+    });
+    expect(session.maximum).toBe(131_072);
+    fixture.receive(fixture.sockets[1], "UserManagementChangedNtf", 0, {});
+    expect(notify).toHaveBeenCalledWith("UserManagementChangedNtf");
+
+    const response = session.request("UserManagementSelfReq", {});
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.receive(fixture.sockets[1], "AppCenterListRes", 2, { ret: 1 });
+    fixture.receive(fixture.sockets[1], "UserManagementSelfRes", 2, { ret: 1 });
+    await expect(response).resolves.toMatchObject({ ret: 1 });
+    const timeout = expect(
+        session.request("UserManagementSelfReq", {}),
+    ).rejects.toThrow("超时");
+    await vi.advanceTimersByTimeAsync(15_000);
+    await timeout;
+    expect(fixture.frames.map(({ id }) => id)).toEqual([1, 1, 2, 3]);
+
+    const queue = Promise.allSettled(
+        Array.from({ length: 64 }, () =>
+            session.request("UserManagementSelfReq", {}),
+        ),
+    );
+    await expect(session.request("UserManagementSelfReq", {})).rejects.toThrow(
+        "太多在途请求",
+    );
+    session.close();
+    expect((await queue).every(({ status }) => status === "rejected")).toBe(
+        true,
+    );
+    expect(notify).toHaveBeenLastCalledWith("logout");
+});

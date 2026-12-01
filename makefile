@@ -11,7 +11,7 @@ HOST_OS := $(shell uname -s)
 PLATFORM_ORIGIN := $(origin PLATFORM)
 PLATFORM_CHECK := sh client/tooling/platforms/preflight.sh
 PLATFORM_ARGS = "$(HOST_OS)" "$(PLATFORM)" "$(PLATFORM_ORIGIN)"
-NATIVE_BUILD := DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/build.mjs
+CLIENT_PLATFORM := XCODE_DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" PNPM="$(PNPM)" sh client/tooling/platforms/run.sh
 SWIFT_FORMAT := DEVELOPER_DIR="$(XCODE_DEVELOPER_DIR)" node client/tooling/format-native.mjs
 CLIENT_ASSETS := sh client/tooling/export-assets.sh
 CLIENT_DEV_IMAGE := skynet-agent-client-dev:local
@@ -23,15 +23,15 @@ CLIENT_FORMAT_RUN = $(CLIENT_RUN) --user "$$(id -u):$$(id -g)" -e HOME=/tmp \
 	--mount "type=bind,src=$(PROJECT_ROOT),dst=$(PROJECT_ROOT)" "$(CLIENT_DEV_IMAGE)"
 
 .NOTPARALLEL:
-.PHONY: help install dev build format check check-full check-workspace-format client-dev-image client-check client-build client-archive client-test macos-test-app client-core-test client-platforms client-doctor client-preflight client-e2e
+.PHONY: help install dev build format check check-full check-workspace-format client-dev-image client-check client-build client-archive client-test macos-test-app client-core-test client-platforms client-doctor client-preflight client-e2e web-test-live
 
 help:
 	@printf '%s\n' \
 		"Skynet Agent" \
 		"" \
-		"  make install        准备开发镜像和所选苹果平台依赖" \
+		"  make install        准备开发镜像和所选平台依赖（苹果原生或 Web 测试镜像）" \
 		"  make dev            按 PLATFORM 构建并启动客户端（服务端单独启动）" \
-		"  make build          构建服务端和客户端；Linux 只打包共享客户端资源" \
+		"  make build          构建服务端和客户端；Linux 默认 Web" \
 		"  make format         格式化本次改动的共享源码，更新协议和令牌生成文件" \
 		"  make format SCOPE=all 格式化全部共享源码" \
 		"  make check          格式化本次改动，再运行基础回归；不更新生成文件" \
@@ -44,6 +44,9 @@ help:
 		"  make client-platforms 查看真实平台支持状态" \
 		"  make client-doctor  查看平台状态与锁定依赖版本" \
 		"  make client-core-test 独立验证共享 C++ 核心" \
+		"  make dev PLATFORM=web 启动回环 Chromium Web 客户端" \
+		"  make client-test PLATFORM=web 运行隔离的 Chromium 集成测试" \
+		"  make web-test-live 验收日常 Web、Gateway 和真实模型" \
 		"" \
 		"服务管理：./server/start.sh，./server/control.sh status|stop|force-stop" \
 		"应用管理：在应用中心启停已登记的容器"
@@ -51,16 +54,11 @@ help:
 install: client-preflight client-dev-image
 	@$(MAKE) -C "$(SERVER_DIR)" dev-image formatter-image
 	@platform=$$($(PLATFORM_CHECK) install $(PLATFORM_ARGS)) && \
-		if [ -n "$$platform" ]; then \
-			(cd "$(CLIENT_DIR)" && "$(PNPM)" install --frozen-lockfile) && \
-			$(NATIVE_BUILD) install --platform "$$platform"; \
-		else \
-			printf '%s\n' 'Linux 跳过苹果原生依赖；共享开发镜像已就绪。'; \
-		fi
+		$(CLIENT_PLATFORM) install "$$platform"
 
 dev:
 	@platform=$$($(PLATFORM_CHECK) dev $(PLATFORM_ARGS)) && \
-		$(CLIENT_ASSETS) && $(NATIVE_BUILD) dev --platform "$$platform"
+		$(CLIENT_PLATFORM) dev "$$platform"
 
 macos-test-app:
 	@$(PLATFORM_CHECK) test-app $(PLATFORM_ARGS) >/dev/null && \
@@ -77,9 +75,7 @@ client-dev-image:
 format: client-preflight client-dev-image
 	@$(MAKE) -C "$(SERVER_DIR)" format SCOPE="$(SCOPE)"
 	@$(CLIENT_FORMAT_RUN) sh -ec 'node $(CLIENT_TOOLING)/format-shared.mjs "$$1"; node $(CLIENT_TOOLING)/generate-protocol.mjs; node $(CLIENT_TOOLING)/generate-tokens.mjs' sh "$(SCOPE)"
-	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && \
-		if [ -n "$$platform" ]; then $(SWIFT_FORMAT); \
-		else printf '%s\n' 'Linux 跳过 Swift 排版，请在 Mac 上处理。'; fi
+	@if [ "$(HOST_OS)" = Darwin ]; then $(SWIFT_FORMAT); fi
 
 check: check-workspace-format
 	@$(MAKE) client-check
@@ -87,8 +83,7 @@ check: check-workspace-format
 check-workspace-format: client-preflight client-dev-image
 	@$(MAKE) -C "$(SERVER_DIR)" check-basic
 	@$(CLIENT_FORMAT_RUN) node "$(CLIENT_TOOLING)/format-shared.mjs" changed
-	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && \
-		if [ -n "$$platform" ]; then $(SWIFT_FORMAT); fi
+	@if [ "$(HOST_OS)" = Darwin ]; then $(SWIFT_FORMAT); fi
 
 check-full: check
 	@$(MAKE) -C "$(SERVER_DIR)" test-integration
@@ -99,28 +94,24 @@ client-e2e: client-dev-image
 
 client-check: client-preflight client-dev-image
 	@$(CLIENT_RUN) "$(CLIENT_DEV_IMAGE)" pnpm run check
+	@if [ "$(HOST_OS)" = Darwin ]; then $(SWIFT_FORMAT) --check; fi
 	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && \
-		if [ -n "$$platform" ]; then \
-			$(SWIFT_FORMAT) --check && $(CLIENT_ASSETS) && $(NATIVE_BUILD) test --platform "$$platform"; \
-		else \
-			printf '%s\n' 'Linux 跳过 Swift 检查和苹果原生测试。'; \
-		fi
+		$(CLIENT_PLATFORM) check "$$platform"
 
 client-test:
 	@platform=$$($(PLATFORM_CHECK) test $(PLATFORM_ARGS)) && \
-		$(CLIENT_ASSETS) && $(NATIVE_BUILD) test --platform "$$platform"
+		$(CLIENT_PLATFORM) test "$$platform"
 
 client-build:
-	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && $(CLIENT_ASSETS) && \
-		if [ -n "$$platform" ]; then \
-			$(NATIVE_BUILD) build --platform "$$platform"; \
-		else \
-			printf '%s\n' 'Linux 宿主未接入，跳过原生客户端；共享资源已打包。'; \
-		fi
+	@platform=$$($(PLATFORM_CHECK) build $(PLATFORM_ARGS)) && \
+		$(CLIENT_PLATFORM) build "$$platform"
 
 client-archive:
 	@platform=$$($(PLATFORM_CHECK) archive $(PLATFORM_ARGS)) && \
-		$(CLIENT_ASSETS) && $(NATIVE_BUILD) archive --platform "$$platform"
+		$(CLIENT_PLATFORM) archive "$$platform"
+
+web-test-live:
+	@sh client/tooling/web.sh test-live
 
 client-preflight:
 	@$(PLATFORM_CHECK) build $(PLATFORM_ARGS) >/dev/null

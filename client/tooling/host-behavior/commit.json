@@ -1,0 +1,8 @@
+{
+  "command": "launch",
+  "input": { "id": "waiting", "milliseconds": 10000 },
+  "initial": { "count": 0, "events": [] },
+  "committed": { "count": 1, "events": [] },
+  "pendingAfterCommit": ["waiting"],
+  "restored": { "count": 1, "events": ["interrupted:waiting"] }
+}

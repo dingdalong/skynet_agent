@@ -1,6 +1,6 @@
-macos|supported|darwin|WebKit|default|本机 ad-hoc App；正式签名与公证未接入
+macos|supported|darwin|WebKit|darwin|本机 ad-hoc App；正式签名与公证未接入
 ios|supported|darwin|WebKit||iPhone/iPad 模拟器；真机、签名与 App Store 审核未验收
 android|planned||||Android 宿主与运行时待接入
-windows|planned|win32||default|需选择受支持版本并验证原生桥；没有 Windows 原生构建证据
-linux|blocked|linux||default|公共 C++ 核心可验证，Linux 宿主待接入
-web|planned||React DOM||浏览器宿主、传输与资源适配未接入
+windows|planned|win32||win32|需选择受支持版本并验证原生桥；没有 Windows 原生构建证据
+linux|blocked|linux|||公共 C++ 核心可验证，Linux 原生宿主待接入
+web|supported||Chromium|linux|Linux 默认客户端；本机回环 Chromium 和可信内置应用

@@ -25,7 +25,7 @@ const aliases = {
     "@skynet/tokens": `${root}packages/tokens/theme.ts`,
 };
 
-async function buildPresentation(source, output) {
+export async function buildPresentation(source, output) {
     await buildWeb({
         configFile: false,
         root: source,
@@ -61,7 +61,7 @@ async function buildPresentation(source, output) {
     );
 }
 
-export async function packageApp(source, output) {
+export async function packageApp(source, output, { runtimePlugins = [] } = {}) {
     const manifest = JSON.parse(
         await readFile(path.join(source, "manifest.json"), "utf8"),
     );
@@ -76,6 +76,7 @@ export async function packageApp(source, output) {
         format: "iife",
         globalName: "SkynetRuntime",
         target: "es2020",
+        plugins: runtimePlugins,
         inject: [`${root}packages/app-runtime/src/text-codec.ts`],
         alias: aliases,
         footer: { js: "globalThis.SkynetApp = SkynetRuntime.default;" },

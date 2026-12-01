@@ -82,6 +82,46 @@ export type WorkspaceCommandName =
     | "collapse"
     | "restart";
 
+export type WorkspaceRect = {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+};
+
+export type WorkspaceLayout = {
+    kind: "layout";
+    revision: number;
+    frames: Record<string, WorkspaceRect>;
+    background: string;
+    chrome: readonly string[];
+    lightStatus: boolean;
+    overlays: (WorkspaceRect & {
+        radius: number;
+        capture: boolean;
+        topLayer?: boolean;
+    })[];
+    modal: boolean;
+    titlebars: WorkspaceRect[];
+    buttons: WorkspaceRect[];
+};
+
+export type WorkspaceHostMessage =
+    | { kind: "initial" }
+    | {
+          kind: "command";
+          name: WorkspaceCommandName | "registration.status";
+          input: Record<string, Json>;
+      }
+    | WorkspaceLayout
+    | {
+          kind: "toolbarAction";
+          appId: string;
+          presentationId: string;
+          action: string;
+      }
+    | { kind: "retry"; id: string };
+
 export type SystemRole = "user" | "admin" | "super_admin";
 
 export interface AppSnapshot<State = Json> {

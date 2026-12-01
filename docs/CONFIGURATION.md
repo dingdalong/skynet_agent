@@ -18,6 +18,7 @@
 | `DEEPSEEK_MODEL`       | 开发渠道的模型名称及新会话默认模型 ID；该 ID 必须存在于模型清单                          |
 | `AGENT_STORAGE_LIMIT_MIB` | 所有账号统一适用的默认云端存储上限，单位 MiB，范围 1–4294967295。每个账号分别统计用量。 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
+| `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | 两个基础节点的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
 | `MONGO_HOST`、`MONGO_PORT` | Gateway、App Center 与业务 App 使用的 MongoDB 实例地址，默认 `127.0.0.1:18083`。 |
 | `MONGO_ROOT_PASSWORD` | 实例管理员 `root` 的密码，认证库为 `admin`。Compose 将此密码提供给 MongoDB、Gateway 和 App Center。 |
@@ -149,6 +150,8 @@ macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录�
 连接、快照合并与中断规则见 [Agent 客户端](architecture/CLIENT_AGENT.md)。
 
 ## 部署边界
+
+Chromium Web 随 `server/start.sh` 启动，也可用 `make dev PLATFORM=web` 单独重建。沿用服务端的 `SKYNET_ENV_FILE`、`COMPOSE_PROJECT_NAME` 和 Gateway 端口。nginx 只监听 Web 回环端口，接入现有 Gateway，不接收数据库或模型凭据。远端开发只需转发 Web 页面端口的 SSH 隧道。
 
 本机回环连接可使用 `ws://`，其他地址使用 `wss://`，由反向代理终止 TLS 后转发到网关。
 模型密钥只由服务端使用，不写入客户端环境文件。

@@ -1,0 +1,469 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { encodePacket } from "@skynet/app-sdk/platform";
+import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
+import type { AppEntry } from "../packages/web-host/src/app-catalog";
+import {
+    GatewayFrames,
+    GatewaySocket,
+} from "../packages/web-host/src/gateway-transport";
+import { HostCore } from "../packages/web-host/src/host-core";
+import type { DocumentStore } from "../packages/web-host/src/indexed-db-store";
+import { deferred } from "../packages/web-host/src/support";
+import {
+    WorkerRuntime,
+    type Transition,
+} from "../packages/web-host/src/worker-runtime";
+import { WorkspaceEngine } from "../packages/web-host/src/workspace";
+
+const url = "ws://127.0.0.1:18788/agent";
+type Input = {
+    type: string;
+    name?: string;
+    payload?: Record<string, unknown>;
+    state: unknown;
+};
+type FakeSocket = {
+    readyState: number;
+    bufferedAmount: number;
+    binaryType: string;
+    onopen: (() => void) | null;
+    onmessage: ((event: { data: ArrayBuffer }) => void) | null;
+    onclose: ((event: { code: number }) => void) | null;
+    onerror: (() => void) | null;
+    send(bytes: Uint8Array): void;
+    close(): void;
+};
+
+afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+});
+
+const deliver = (socket: FakeSocket, frame: string | Uint8Array) =>
+    socket.onmessage?.({
+        data: (typeof frame === "string" ? fromBase64(frame) : frame)
+            .buffer as ArrayBuffer,
+    });
+
+function gateway(login: (id: number) => string | Uint8Array) {
+    const sockets: FakeSocket[] = [];
+    const factory = () => {
+        const socket: FakeSocket = {
+            readyState: WebSocket.OPEN,
+            bufferedAmount: 0,
+            binaryType: "arraybuffer",
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+            send(bytes) {
+                const { app, id } = readFrame(toBase64(bytes));
+                if (app === "login")
+                    queueMicrotask(() => deliver(socket, login(id)));
+                else if (app === "user-management")
+                    queueMicrotask(() =>
+                        deliver(
+                            socket,
+                            encodePacket("UserManagementSelfRes", id, {
+                                ret: 1,
+                                system_role: "user",
+                            }),
+                        ),
+                    );
+            },
+            close() {
+                socket.readyState = WebSocket.CLOSED;
+            },
+        };
+        sockets.push(socket);
+        queueMicrotask(() => socket.onopen?.());
+        return socket as unknown as WebSocket;
+    };
+    return { factory, sockets };
+}
+
+const accepted = (id: number) =>
+    encodePacket("LoginRes", id, {
+        ret: 1,
+        identity: { user_id: "fixture-id", username: "fixture" },
+        resume_token: "fixture-token",
+        max_message_bytes: 65_536,
+    });
+
+async function harness(
+    reduce: (input: Input) => Transition | Promise<Transition>,
+    {
+        entry = {},
+        records = new Map<string, unknown>(),
+        login = accepted,
+    }: {
+        entry?: Partial<AppEntry>;
+        records?: Map<string, unknown>;
+        login?: (id: number) => string | Uint8Array;
+    } = {},
+) {
+    const path = process.env.SKYNET_WORKSPACE_WASM;
+    if (!path) throw Error("SKYNET_WORKSPACE_WASM is required");
+    const engine = new WorkspaceEngine(
+        await WebAssembly.compile(await readFile(path)),
+    );
+    const app: AppEntry = {
+        id: "agent",
+        name: "Agent",
+        version: "1",
+        build: "fixture",
+        permissions: ["network"],
+        defaults: {},
+        actions: {},
+        html: "<head></head>",
+        runtime: "",
+        ...entry,
+    };
+    const store: DocumentStore = {
+        async read<T>(key: string) {
+            return structuredClone(records.get(key)) as T | undefined;
+        },
+        async write(key, value) {
+            records.set(key, structuredClone(value));
+        },
+        close() {},
+    };
+    const seen: Input[] = [];
+    const events: string[] = [];
+    const network = gateway(login);
+    const host = new HostCore(
+        url,
+        new Map([[app.id, app]]),
+        store,
+        engine,
+        () => ({
+            async request(input) {
+                seen.push(input as Input);
+                return reduce(input as Input);
+            },
+            stop() {},
+        }),
+        network.factory,
+        (kind) => events.push(kind),
+        { version: "test", build: "fixture" },
+    );
+    const open = async () => {
+        await host.command("login", {
+            url,
+            username: "fixture",
+            password: "fixture-password",
+        });
+        await host.command("open", { appId: app.id });
+        await vi.waitFor(() =>
+            expect(host.snapshot().apps[0].status).toBe("running"),
+        );
+    };
+    const named = (name: string) => seen.filter((input) => input.name === name);
+    const state = () =>
+        records.get(
+            [...records.keys()].find((key) =>
+                key.endsWith("/state/" + app.id),
+            )!,
+        ) as { state: unknown; pendingTasks: string[] };
+    return { host, seen, named, events, open, records, state, ...network };
+}
+
+// Timers, completions and cancellation follow the same reducer shape.
+function tasks(blocker?: Promise<void>) {
+    return async (input: Input): Promise<Transition> => {
+        const state = input.state ?? { results: [] };
+        if (input.name === "launch")
+            return {
+                state,
+                effects: [
+                    {
+                        id: String(input.payload!.id),
+                        kind: "timer.wait",
+                        input: {
+                            key: String(input.payload!.id),
+                            milliseconds: input.payload!.milliseconds,
+                        },
+                    },
+                ],
+            };
+        if (input.name === "block") await blocker;
+        if (input.name === "$effect" && input.payload?.id === "broken")
+            throw Error("reducer rejected completion");
+        if (input.name === "$effect") {
+            const { results } = state as { results: unknown[] };
+            return { state: { results: [...results, input.payload] } };
+        }
+        return { state };
+    };
+}
+
+describe("browser host actors", () => {
+    it("drops a host event that overflows the mailbox without failing the app", async () => {
+        const blocker = deferred<void>();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const fixture = await harness(async (input) => {
+            const state = (input.state ?? { frames: 0 }) as { frames: number };
+            if (input.name === "connect")
+                return {
+                    state,
+                    effects: [
+                        {
+                            id: "open",
+                            kind: "socket.open",
+                            input: { key: "agent", url },
+                        },
+                    ],
+                };
+            if (input.name === "block") await blocker.promise;
+            if (input.name === "$resource")
+                return { state: { frames: state.frames + 1 } };
+            return { state };
+        });
+        await fixture.open();
+        await fixture.host.appRequest("agent", "command", { name: "connect" });
+        await vi.waitFor(() =>
+            expect(fixture.named("$effect")).toHaveLength(1),
+        );
+        const blocked = fixture.host.appRequest("agent", "command", {
+            name: "block",
+        });
+        await vi.waitFor(() => expect(fixture.named("block")).toHaveLength(1));
+        const frame = encodePacket("UserManagementSelfRes", 7, { ret: 1 });
+        for (let index = 0; index < 70; index++)
+            deliver(fixture.sockets[1], frame);
+        expect(fixture.host.snapshot().apps[0].status).toBe("running");
+        expect(warn).toHaveBeenCalledWith(
+            "[web-host]",
+            "$resource",
+            "agent",
+            "应用邮箱已满",
+        );
+        blocker.resolve();
+        await blocked;
+        await vi.waitFor(() =>
+            expect(fixture.state().state).toEqual({ frames: 64 }),
+        );
+        expect(fixture.host.snapshot().apps[0].status).toBe("running");
+        expect(fixture.sockets[1].readyState).toBe(WebSocket.OPEN);
+    });
+
+    it("clears a delivered task even when the reducer rejects its completion", async () => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        const fixture = await harness(tasks());
+        await fixture.open();
+        await fixture.host.appRequest("agent", "command", {
+            name: "launch",
+            payload: { id: "broken", milliseconds: 100 },
+        });
+        expect(fixture.state().pendingTasks).toEqual(["broken"]);
+        await vi.waitFor(() =>
+            expect(fixture.named("$effect")).toHaveLength(1),
+        );
+        await fixture.host.appRequest("agent", "command", { name: "noop" });
+        expect(fixture.state().pendingTasks).toEqual([]);
+        await fixture.host.command("restart", { appId: "agent" });
+        await vi.waitFor(() =>
+            expect(fixture.host.snapshot().apps[0].status).toBe("running"),
+        );
+        expect(fixture.named("$interrupted")).toEqual([]);
+    });
+
+    it("rejects a cancellation after the completion already arrived", async () => {
+        const blocker = deferred<void>();
+        const fixture = await harness(tasks(blocker.promise));
+        await fixture.open();
+        await fixture.host.appRequest("agent", "command", {
+            name: "launch",
+            payload: { id: "quick", milliseconds: 100 },
+        });
+        const blocked = fixture.host.appRequest("agent", "command", {
+            name: "block",
+        });
+        await vi.waitFor(() => expect(fixture.named("block")).toHaveLength(1));
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await expect(
+            fixture.host.appRequest("agent", "task.cancel", {
+                taskId: "quick",
+            }),
+        ).rejects.toThrow("任务已结束");
+        blocker.resolve();
+        await blocked;
+        await vi.waitFor(() =>
+            expect(fixture.named("$effect")).toHaveLength(1),
+        );
+        expect(fixture.named("$effect")[0].payload).toEqual({
+            id: "quick",
+            value: {},
+        });
+        expect(fixture.state().pendingTasks).toEqual([]);
+    });
+
+    it("drops a late completion after the task was cancelled", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const fixture = await harness(tasks());
+        await fixture.open();
+        await fixture.host.appRequest("agent", "command", {
+            name: "launch",
+            payload: { id: "slow", milliseconds: 1_000 },
+        });
+        await expect(
+            fixture.host.appRequest("agent", "task.cancel", { taskId: "slow" }),
+        ).resolves.toEqual({});
+        expect(fixture.state().pendingTasks).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await fixture.host.appRequest("agent", "command", { name: "noop" });
+        expect(fixture.named("$effect").map(({ payload }) => payload)).toEqual([
+            { id: "slow", error: "cancelled" },
+        ]);
+    });
+});
+
+describe("browser host restore", () => {
+    const refused = (retryable: boolean) => (id: number) =>
+        encodePacket("LoginRes", id, {
+            ret: 2,
+            error: { message: "暂时无法确认用户身份", retryable },
+        });
+    const routing = (id: number) => {
+        const message = new TextEncoder().encode("login 暂不可用");
+        const frame = new Uint8Array(12 + message.length);
+        frame[0] = 4;
+        new DataView(frame.buffer).setUint32(1, id);
+        frame[5] = 5;
+        frame.set(new TextEncoder().encode("login"), 6);
+        frame[11] = 3;
+        frame.set(message, 12);
+        return frame;
+    };
+
+    it.each([
+        ["a retryable failure", refused(true), false],
+        ["a routing error", routing, false],
+        ["a definitive rejection", refused(false), true],
+    ])("clears the resume token only for %s", async (_name, login, cleared) => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        const fixture = await harness(tasks(), { login });
+        await fixture.host.restore({ username: "fixture", token: "token" });
+        expect(fixture.events.includes("session.cleared")).toBe(cleared);
+        expect(fixture.host.snapshot().user).toBeNull();
+    });
+});
+
+describe("browser host saved state", () => {
+    const key = (records: Map<string, unknown>, state: unknown) => {
+        const account = createHash("sha256")
+            .update(url + "\0fixture-id")
+            .digest("hex");
+        records.set("accounts/" + account + "/state/agent", {
+            state,
+            revision: 1,
+            pendingTasks: [],
+        });
+        return records;
+    };
+    const load = async (state: unknown, defaults = {}) => {
+        const fixture = await harness(tasks(), {
+            entry: { defaults },
+            records: key(new Map(), state),
+        });
+        await fixture.open();
+        return fixture.seen.find((input) => input.type === "load")!.state;
+    };
+
+    it("passes non-object state through and merges defaults only into objects", async () => {
+        expect(await load([1, 2], { draft: "" })).toEqual([1, 2]);
+        expect(await load(null, { draft: "" })).toBeNull();
+        expect(await load({ a: 1 })).toEqual({ a: 1 });
+        expect(await load({ a: 1 }, { draft: "" })).toEqual({
+            a: 1,
+            draft: "",
+        });
+    });
+});
+
+describe("browser runtime deadline", () => {
+    class FakeWorker {
+        onmessage = null;
+        onerror = null;
+        onmessageerror = null;
+        terminated = false;
+        postMessage() {}
+        terminate() {
+            this.terminated = true;
+        }
+    }
+
+    it.each([
+        ["an ordinary app", 1_048_576, 2_000],
+        ["an app allowed large frames", 1_048_577, 15_000],
+    ])("terminates %s at the native deadline", async (_name, maximum, ms) => {
+        vi.useFakeTimers();
+        vi.stubGlobal("Worker", FakeWorker);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        const failed = vi.fn();
+        const runtime = new WorkerRuntime("", "", failed);
+        const request = runtime.request({ type: "load", state: null }, maximum);
+        const settled = request.catch((error: Error) => error.message);
+        await vi.advanceTimersByTimeAsync(ms - 1);
+        expect(failed).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await settled).toBe("业务运行超时");
+        expect(failed).toHaveBeenCalledOnce();
+    });
+});
+
+describe("browser Gateway transport rules", () => {
+    const fragment = (total: number, offset: number, length: number) => {
+        const frame = new Uint8Array(9 + length);
+        const view = new DataView(frame.buffer);
+        frame[0] = 5;
+        view.setUint32(1, total);
+        view.setUint32(5, offset);
+        frame.fill(offset % 251, 9);
+        return frame;
+    };
+
+    it("accepts fragments shorter than a chunk and rejects empty or oversized parts", () => {
+        const frames = new GatewayFrames();
+        frames.maximum = 200_000;
+        expect(frames.accept(fragment(70_000, 0, 30_000))).toBeUndefined();
+        expect(frames.accept(fragment(70_000, 30_000, 40_000))).toHaveLength(
+            70_000,
+        );
+        expect(() => frames.accept(fragment(70_000, 0, 0))).toThrow("分片");
+        const overflow = new GatewayFrames();
+        overflow.maximum = 200_000;
+        expect(overflow.accept(fragment(70_000, 0, 65_536))).toBeUndefined();
+        expect(() => overflow.accept(fragment(70_000, 65_536, 4_465))).toThrow(
+            "分片",
+        );
+    });
+
+    it("takes the message limit only from the first successful login", async () => {
+        const network = gateway(accepted);
+        const connection = new GatewaySocket(
+            url,
+            network.factory,
+            () => {},
+            () => {},
+        );
+        await connection.opened;
+        const login = (id: number, max: number) =>
+            deliver(
+                network.sockets[0],
+                encodePacket("LoginRes", id, {
+                    ret: 1,
+                    identity: { user_id: "fixture-id", username: "fixture" },
+                    max_message_bytes: max,
+                }),
+            );
+        login(1, 131_072);
+        expect(connection.frames.maximum).toBe(131_072);
+        login(2, 262_144);
+        expect(connection.frames.maximum).toBe(131_072);
+        connection.close();
+    });
+});

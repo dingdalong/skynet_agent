@@ -31,12 +31,12 @@ Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装
 | `client/native` | 公共 C++ 状态规则、苹果平台宿主资源与原生集成测试 |
 | `client/builtins` | 设置、应用中心与 Agent 对话，各自包含清单、同步业务与 Web 表现 |
 | `client/packages` | 共享 Web 工作区、宿主桥、契约、SDK 与令牌 |
-| `client/tooling` | 构建、应用包模板、边界检查和原生验收 |
+| `client/tooling` | 构建、应用包模板、边界检查、原生和 Web 验收 |
 | `server` | Skynet 服务端及 Lua 单元、网络集成与真实模型测试 |
 | `common` | 公共协议、测试向量及 C 工具核心 |
 
 运行 `make install` 预热开发镜像。在 Mac 上还会安装原生构建与测试要用的项目依赖。服务端测试复用容器内的 Skynet 与 Lua 库。
-`make dev` 构建并启动 macOS 客户端，修改源码后重新执行；菜单“工作空间 / 重新载入界面”
+`make dev` 在 Linux 默认构建和启动 Chromium Web，在 Mac 默认构建并启动 macOS 客户端。修改源码后重新执行。Mac 菜单“工作空间 / 重新载入界面”
 重新载入包内工作区页面，保留子应用、连接和原生宿主资源。
 进入工作区前先在宿主登录可用网关。Agent 和应用中心复用本次登录的用户身份。
 业务接入边界和并发模型见[客户端运行时](architecture/CLIENT_RUNTIME.md)。
@@ -47,11 +47,11 @@ Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装
 `make client-build PLATFORM=macos` 构建 macOS App，`make build` 同时构建服务端镜像。
 `make dev PLATFORM=macos` 是统一的开发入口；不指定 PLATFORM 时根据当前操作系统选择。
 `make client-platforms` 查询可构建状态，`make client-doctor` 查询锁定版本与构建主机。
-显式指定未接入的平台，或在 Linux 使用仅支持原生客户端的命令，会直接失败。Linux 自动识别时，`make build` 和 `make client-build` 会跳过原生 App，保留共享产物。
+显式指定未接入的平台，或在 Linux 使用仅支持原生客户端的命令，会直接失败。Linux 默认用 `make build` 或 `make client-build` 导出 Web 产物到 `client/dist/web`。
 Mac 构建、运行或测试原生 App 前，Make 会先从同一份 Docker 构建导出 `client/dist/workspace` 和 `client/dist/builtins`。源码不变时打包层复用 BuildKit 缓存。宿主用 `tar` 解包，保留镜像里的文件权限，不套用镜像的属主和属组。导出只替换这两份共享资源，不会改动源码、App、归档或宿主短码。
 `make client-core-test` 在 Docker 中独立验证公共 C++ 核心。
 支持矩阵及后续接入门槛见[客户端平台接入](architecture/CLIENT_PLATFORMS.md)。
-产物位于 `client/dist/macos/Skynet Agent.app`。
+macOS 产物位于 `client/dist/macos/Skynet Agent.app`。
 本机构建使用 ad-hoc 签名，不启用要求 Team ID 的 Hardened Runtime 库校验。
 正式分发需配置同一开发者身份签名宿主与嵌入引擎、启用 Hardened Runtime 并公证。
 
@@ -84,7 +84,7 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 源码副本需要单独准备 `server/.env` 才能启动日常服务。
 macOS 复制工具可能在 Linux 上留下 `._*` 元数据文件，格式化和 Docker 构建会忽略它们，无需先清理。
 
-Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。共享结果会整份更新 `client/dist/workspace` 与 `client/dist/builtins`，已有苹果 App 和归档不受影响。服务端集成测试由宿主启动独立的 MongoDB，测试容器没有 Docker socket，结束时回收测试卷。
+Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端集成测试由宿主启动独立的 MongoDB，结束时回收测试卷。
 同一个 Docker 主机上的服务端集成测试请串行运行，因为网关探针使用固定测试端口。
 运行 Agent 前可用 `docker version` 检查 Server 的 API 版本。如果发行版自带的 Docker 低于 1.47，可使用 [Docker 官方安装说明](https://docs.docker.com/engine/install/)。
 
@@ -101,13 +101,17 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 ## 服务管理
 
+Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。接入已有部署时，先确认 Agent 已批准并运行。首次部署可从 Web [首次创建账号](#首次创建账号)，再按[首次部署 Agent](#首次部署-agent)通过 Web 应用中心批准 Agent。
+
+Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `SKYNET_ENV_FILE` 和 `COMPOSE_PROJECT_NAME`。从仓库根目录运行 `docker compose --env-file "${SKYNET_ENV_FILE:-server/.env}" stop web-client` 只停止 Web；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。
+
 ```bash
 ./server/control.sh status
 ./server/control.sh stop
 ./server/control.sh force-stop
 ```
 
-`./server/start.sh` 构建 Agent 镜像，依次启动 MongoDB、App Center 和 Gateway。每个节点启动本机的 `.database`。Gateway 的用户管理服务在 `skynet_agent.user_accounts` 中保存账号和权限，在内存中管理登录会话。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。
+`./server/start.sh` 构建 Agent 镜像，启动 MongoDB、App Center、Gateway 和回环 Web 服务。Web 在 Gateway 就绪后单独启动；Web 启动失败时脚本报错退出，Gateway 保持运行，原生客户端不受影响。每个 Skynet 节点启动本机的 `.database`。Gateway 的用户管理服务在 `skynet_agent.user_accounts` 中保存账号和权限，在内存中管理登录会话。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。
 
 单独重启 Gateway 会清除登录会话，用户需要重新登录，运行中的 Agent 不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 
@@ -201,16 +205,19 @@ dbgcmd .client_1 HOTFIX client client.user
 | `make format` | 格式化本次改动的自有 Lua、proto 和共享客户端源码，更新协议和令牌生成文件。Mac 另处理 Swift，Linux 跳过 Swift |
 | `make format SCOPE=all` | 格式化全部共享源码，跳过第三方库和构建产物 |
 | `make -C server check-format` | 检查服务端文件和公共协议的行尾格式，不覆盖仓库根目录或 `docs/` 下的文档 |
-| `make check` | 自动格式化本次共享改动并运行两端基础检查。生成文件只检查，不重写。Mac 另处理 Swift 并运行原生测试 |
+| `make check` | 自动格式化本次共享改动并运行两端基础检查。生成文件只检查，不重写。Mac 默认运行 Swift 与原生测试，Linux 默认运行 Chromium 夹具 |
 | `make -C server check` | 服务端格式检查、容器内单元测试和集成测试 |
 | `make client-check` | 格式、TypeScript、协议和令牌生成文件、导入边界、共享逻辑和 C++ 核心。Mac 另做 Swift 严格检查与原生测试 |
 | `make client-test` | 实际 JSC 子进程、权限、更新、故障、任务与本地 WebSocket 生命周期。macOS 同时运行公共 C 核心测试 |
 | `make client-test PLATFORM=ios` | 模拟器内独立 JSC VM、移动权限、前后台恢复与真实 WebKit 触控布局 |
+| `make client-test PLATFORM=web` | 独立项目内的 Linux Chromium、夹具 Gateway、面板重载与登录恢复 |
+| `make web-test-live` | 用 `SKYNET_TEST_USERNAME` 与 `SKYNET_TEST_PASSWORD` 在日常部署验收 Web 和真实模型 |
+| `sh server/tests/integration/live_smoke.sh web` | 以空库和独立端口在 Web 注册、审批、创建普通账号，完成真实任务并验证恢复 |
 | `make client-e2e` | 用独立 Compose 项目验证应用登记、请求与通知、协议冲突、停用和故障恢复 |
 | `make macos-test-app` | 构建固定标识的 macOS 测试 App，供实际界面验收 |
 | `make check-full` | 两个平台都运行基础回归、服务端集成及 Docker 跨应用验收。Mac 另运行原生集成，Linux 跳过 Swift 和原生测试 |
 | `make -C server test-live` | 容器内的网关探针核对 Agent 镜像、登录和历史分页；界面步骤通过 Computer Use 执行 |
-| `make build` | 服务端镜像和客户端构建。Linux 只生成共享资源 |
+| `make build` | 构建服务端镜像和默认客户端。Mac 构建原生 App，Linux 导出 Web 产物 |
 
 服务端集成覆盖 Protobuf 跨 VM、生命周期、RPC、管理命令、热修、工具进程与假模型网关。
 运行 `make client-e2e` 做 Docker 跨应用验收。它使用开发镜像里的 Docker CLI、Compose、jq 和 OpenSSL，需要本地 Docker socket 和 host 网络，不依赖宿主安装这些工具或 Node.js。验收容器以宿主用户身份只读挂载仓库，使用独立的 Compose 项目和端口，结束时回收测试项目的容器和卷。

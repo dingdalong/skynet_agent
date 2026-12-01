@@ -1,0 +1,48 @@
+map $host $loopback_host {
+    default 0;
+    "127.0.0.1" 1;
+    "localhost" 1;
+    "[::1]" 1;
+}
+
+map $http_upgrade $agent_connection {
+    default upgrade;
+    "" close;
+}
+
+# Path-specific values keep every add_header at server level. A location-level
+# add_header would silently drop the security headers below.
+map $uri $web_cache_control {
+    ~^/assets/ "public, max-age=31536000, immutable";
+    default no-store;
+}
+
+map $uri $web_allow_origin {
+    ~^/builtins/ "*";
+    default "";
+}
+
+server {
+    listen 127.0.0.1:${WEB_CLIENT_PORT};
+    server_name _;
+    root /usr/share/nginx/html;
+
+    if ($loopback_host = 0) { return 403; }
+
+    add_header Cache-Control $web_cache_control always;
+    add_header Access-Control-Allow-Origin $web_allow_origin always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Cross-Origin-Opener-Policy same-origin always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://$http_host; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'" always;
+
+    location = /agent {
+        if ($http_origin != "http://$http_host") { return 403; }
+        proxy_pass http://127.0.0.1:${GATEWAY_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $agent_connection;
+        proxy_read_timeout 86400s;
+        proxy_buffering off;
+    }
+}

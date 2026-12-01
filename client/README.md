@@ -1,12 +1,14 @@
 # Skynet 客户端
 
-Astryx 工作区在宿主 WebView 中运行，每个子应用由独立 WebView 呈现。
+Astryx 工作区由原生和 Chromium 共用。原生端分别为工作区及子应用使用独立 WebView，浏览器端在页面中合成受限 iframe。
 macOS 每应用独立 JavaScriptCore 进程；iOS 内置应用使用各自的 VM 与串行队列。
-两端均通过原生 HostCore 使用存储、连接和动作，界面重载不释放原生资源。
+苹果平台通过原生 HostCore 使用存储、连接和动作，Web 通过宿主 Worker 提供这些能力。单个表现层重载不会释放宿主资源。
 Node.js 只用于开发构建，不随 App 分发。
 
 ```text
 apps/host/          macOS/iOS 入口、原生视图与平台接线
+apps/host/web/      Chromium 入口与 iframe 合成
+packages/web-host/ 浏览器宿主 Worker、网关、存储与应用运行时
 native/apple/      苹果平台资源、Actor 与生命周期
 native/core/       平台无关工作区状态规则
 builtins/          设置、应用中心与 Agent 对话，各自包含 manifest、runtime 与 view

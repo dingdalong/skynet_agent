@@ -1,0 +1,919 @@
+import type {
+    AppSnapshot,
+    AppSummary,
+    HostCapabilities,
+    HostSnapshot,
+    Json,
+    Preferences,
+    SystemRole,
+    Workspace,
+} from "@skynet/contracts";
+import { encodePacket } from "@skynet/app-sdk/platform";
+import { digest, type AppEntry } from "./app-catalog";
+import { GatewaySession, type ResumeCredential } from "./gateway-session";
+import type { SocketFactory } from "./gateway-transport";
+import type { DocumentStore } from "./indexed-db-store";
+import { ResourceBroker } from "./resource-broker";
+import { validateSchema } from "./schema";
+import {
+    deferred,
+    HostError,
+    isRecord,
+    message,
+    object,
+    size,
+} from "./support";
+import {
+    initialWorkspace,
+    workspaceCommands,
+    type WorkspaceEngine,
+} from "./workspace";
+import type { BusinessRuntime, Transition } from "./worker-runtime";
+
+type Data = Record<string, unknown>;
+type Saved = { state: unknown; revision: number; pendingTasks: string[] };
+type Settings = Preferences & Pick<Workspace, "dock" | "desktop">;
+type Commit = { result: unknown; revision: number };
+type Reply = (value: unknown) => void;
+type Job = {
+    input: Data;
+    reply: ReturnType<typeof deferred<Commit>>;
+    onCommit?: (value: Commit) => void;
+};
+type RuntimeFactory = (
+    app: AppEntry,
+    failure: (error: Error) => void,
+) => BusinessRuntime;
+type HostEvent = (kind: string, value: unknown) => void;
+
+const defaults: Preferences = {
+    appearance: "system",
+    wallpaper: "coast",
+    reduceMotion: false,
+};
+const maxPending = 64;
+
+class Actor {
+    state: unknown = null;
+    revision = 0;
+    readonly tasks = new Map<string, symbol>();
+    readonly mailbox: Job[] = [];
+    ready = false;
+    pumping = false;
+    closing = false;
+    error: string | null = null;
+    transaction?: Promise<void>;
+
+    constructor(
+        readonly entry: AppEntry,
+        readonly generation: number,
+        readonly runtime: BusinessRuntime,
+        readonly resources: ResourceBroker,
+        readonly key: string,
+    ) {}
+}
+
+export class HostCore {
+    readonly gateway: GatewaySession;
+    readonly capabilities: HostCapabilities = {
+        platform: "web",
+        splitView: true,
+        installApplications: false,
+        localDevelopment: false,
+        runtimeIsolation: "worker",
+    };
+    #workspace: Workspace;
+    #preferences = { ...defaults };
+    #actors = new Map<string, Actor>();
+    #generations = new Map<string, number>();
+    #sessionDefaults = new Map<string, Data>();
+    #revision = 0;
+    #account?: { key: string; generation: number };
+    #accountClosing = Promise.resolve();
+    #commands = Promise.resolve();
+    #device?: Promise<string>;
+    #systemRole: SystemRole = "user";
+    #permissionsRevision = 0;
+    #catalogRevision = 0;
+
+    constructor(
+        url: string,
+        private readonly entries: Map<string, AppEntry>,
+        private readonly store: DocumentStore,
+        private readonly workspaceEngine: Pick<WorkspaceEngine, "apply">,
+        private readonly makeRuntime: RuntimeFactory,
+        private readonly makeSocket: SocketFactory,
+        private readonly emit: HostEvent,
+        private readonly version: { version: string; build: string },
+    ) {
+        this.#workspace = initialWorkspace(this.known());
+        this.gateway = new GatewaySession(url, makeSocket, (name) => {
+            if (name === "logout") void this.endAccount();
+            if (name === "UserManagementChangedNtf") void this.refreshRole();
+            if (
+                name === "AppCenterChangedNtf" ||
+                name === "UserManagementChangedNtf"
+            ) {
+                ++this.#catalogRevision;
+                for (const actor of this.#actors.values())
+                    this.publishApp(actor);
+                const catalog = this.#actors.get("app-center");
+                if (catalog) this.internal(catalog, "$appCatalog", {});
+            }
+        });
+    }
+
+    private known() {
+        return new Set(this.entries.keys());
+    }
+    private report(kind: string, error: unknown, appId?: string) {
+        console.warn("[web-host]", kind, appId ?? "", message(error));
+    }
+
+    private summary(): AppSummary[] {
+        return [...this.entries.values()].map((entry) => {
+            const actor = this.#actors.get(entry.id);
+            return {
+                id: entry.id,
+                name: entry.name,
+                version: entry.version,
+                build: entry.build,
+                builtin: true,
+                permissions: entry.permissions,
+                actions: entry.actions,
+                pid: 0,
+                status: actor?.error
+                    ? "failed"
+                    : actor?.ready
+                      ? "running"
+                      : actor
+                        ? "starting"
+                        : "stopped",
+                ...(actor?.error ? { error: actor.error } : {}),
+            };
+        });
+    }
+
+    snapshot(): HostSnapshot {
+        return {
+            user: this.#account ? (this.gateway.user ?? null) : null,
+            revision: this.#revision,
+            workspace: this.#workspace,
+            preferences: this.#preferences,
+            apps: this.summary(),
+            capabilities: this.capabilities,
+        };
+    }
+
+    private publish() {
+        ++this.#revision;
+        this.emit("workspace", this.snapshot());
+    }
+
+    private appSnapshot(actor: Actor): AppSnapshot {
+        return {
+            appId: actor.entry.id,
+            generation: actor.generation,
+            revision: actor.revision,
+            state: actor.state as Json,
+            error: actor.error,
+            apps: this.summary(),
+            preferences: this.#preferences,
+            user: actor.entry.permissions.includes("user.identity")
+                ? this.gateway.user
+                : undefined,
+            systemRole: this.#systemRole,
+            permissionsRevision: this.#permissionsRevision,
+            capabilities: this.capabilities,
+            about: {
+                clientVersion: this.version.version,
+                build: this.version.build,
+                gatewayVersion: this.gateway.version ?? "",
+                catalogRevision: this.#catalogRevision,
+            },
+        };
+    }
+
+    presentation(id: string) {
+        const actor = this.#actors.get(id);
+        if (!actor || actor.closing || !this.#account)
+            throw new HostError("app", "应用视图已失效");
+        return {
+            html: actor.entry.html,
+            name: actor.entry.name,
+            snapshot: this.appSnapshot(actor),
+        };
+    }
+
+    private publishApp(actor: Actor) {
+        this.emit("app", this.appSnapshot(actor));
+    }
+
+    async restore(credential?: ResumeCredential) {
+        if (!credential?.username || !credential.token) return;
+        try {
+            await this.startAccount(credential.username, {
+                resume_token: credential.token,
+            });
+        } catch (error) {
+            if (error instanceof HostError && error.kind === "rejected")
+                this.emit("session.cleared", null);
+            this.report("restore", error);
+        }
+    }
+
+    private async startAccount(username: string, credential: Data) {
+        await this.#accountClosing;
+        const token = await this.gateway.login(username, credential);
+        const user = this.gateway.user;
+        const generation = this.gateway.generation;
+        try {
+            if (!user) throw new HostError("network", "登录连接已中断");
+            const key =
+                "accounts/" +
+                (await digest(
+                    new TextEncoder().encode(user.url + "\0" + user.userId),
+                ));
+            const saved = await this.store.read<Settings>(key + "/preferences");
+            if (generation !== this.gateway.generation)
+                throw new HostError("network", "登录连接已中断");
+            this.#account = { key, generation };
+            this.#preferences = saved
+                ? {
+                      appearance: saved.appearance,
+                      wallpaper: saved.wallpaper,
+                      reduceMotion: saved.reduceMotion,
+                  }
+                : { ...defaults };
+            this.#workspace = initialWorkspace(this.known(), saved);
+            if (!credential.resume_token) this.emit("session.saved", token);
+            this.publish();
+            void this.refreshRole();
+        } catch (error) {
+            this.gateway.close();
+            throw error;
+        }
+    }
+
+    private async refreshRole() {
+        const account = this.#account;
+        if (!account) return;
+        try {
+            const { system_role: role } = await this.gateway.request(
+                "UserManagementSelfReq",
+                {},
+            );
+            if (this.#account !== account) return;
+            if (role === "user" || role === "admin" || role === "super_admin")
+                this.#systemRole = role;
+            ++this.#permissionsRevision;
+            for (const actor of this.#actors.values()) this.publishApp(actor);
+        } catch (error) {
+            if (account === this.#account) this.report("system-role", error);
+        }
+    }
+
+    private endAccount() {
+        // Invalidate callbacks synchronously, then wait for already-started transactions.
+        this.#account = undefined;
+        const previous = this.#accountClosing;
+        const closing = [...this.#actors.values()].map((actor) =>
+            this.stopActor(actor),
+        );
+        this.#accountClosing = Promise.allSettled([previous, ...closing]).then(
+            () => {
+                this.#sessionDefaults.clear();
+            },
+        );
+        this.#systemRole = "user";
+        this.#workspace = initialWorkspace(this.known());
+        this.#preferences = { ...defaults };
+        this.publish();
+        return this.#accountClosing;
+    }
+
+    command(name: string, input: Data) {
+        return this.serialize(() => this.applyCommand(name, input));
+    }
+
+    private serialize<T>(run: () => Promise<T>) {
+        const result = this.#commands.then(run);
+        this.#commands = result.then(
+            () => {},
+            () => {},
+        );
+        return result;
+    }
+
+    private async applyCommand(name: string, input: Data) {
+        if (["login", "register", "registration.status"].includes(name)) {
+            if (input.url !== this.gateway.url)
+                throw new HostError("network", "Web 只能连接当前页面的网关");
+            if (name === "registration.status")
+                return this.gateway.registrationStatus();
+            if (
+                typeof input.username !== "string" ||
+                typeof input.password !== "string"
+            )
+                throw new HostError("login", "请填写用户名和密码");
+            const credential =
+                name === "register"
+                    ? {
+                          registration: {
+                              password: input.password,
+                              bootstrap_key: input.bootstrapKey ?? "",
+                          },
+                      }
+                    : { password: input.password };
+            await this.startAccount(input.username, credential);
+            return this.snapshot();
+        }
+        const account = this.#account;
+        if (!account) throw new HostError("login", "请先登录");
+        if (name === "logout") {
+            this.emit("session.cleared", null);
+            const closing = this.endAccount();
+            try {
+                await this.gateway.request("LoginLogoutReq", {});
+            } catch (error) {
+                this.report("logout", error);
+            } finally {
+                this.gateway.close();
+            }
+            await closing;
+            return this.snapshot();
+        }
+        const id = typeof input.appId === "string" ? input.appId : "";
+        if (name === "restart" || name === "recover") {
+            const old = this.#actors.get(id);
+            if (name === "recover" && !old?.error) return this.snapshot();
+            if (old) await this.stopActor(old);
+            if (this.#account !== account)
+                throw new HostError("login", "会话已结束");
+            this.ensureActor(id);
+            return this.snapshot();
+        }
+        if (!(workspaceCommands as readonly string[]).includes(name))
+            throw new HostError("command", "不支持的工作区操作");
+        if (
+            !this.capabilities.splitView &&
+            ["split", "resize", "collapse"].includes(name)
+        )
+            throw new HostError("capability", "当前宿主不支持分屏");
+        const next = this.workspaceEngine.apply(
+            this.#workspace,
+            name,
+            input,
+            this.known(),
+        );
+        if (name === "close") {
+            const actor = this.#actors.get(id);
+            if (actor) await this.stopActor(actor);
+        }
+        if (this.#account !== account)
+            throw new HostError("login", "会话已结束");
+        if (
+            next.dock.join("\0") !== this.#workspace.dock.join("\0") ||
+            next.desktop.join("\0") !== this.#workspace.desktop.join("\0")
+        ) {
+            await this.store.write(account.key + "/preferences", {
+                ...this.#preferences,
+                dock: next.dock,
+                desktop: next.desktop,
+            });
+            if (this.#account !== account)
+                throw new HostError("login", "会话已结束");
+        }
+        this.#workspace = next;
+        if (["open", "restore", "split"].includes(name)) this.ensureActor(id);
+        this.publish();
+        return this.snapshot();
+    }
+
+    private isCurrent(actor: Actor) {
+        return (
+            !actor.closing &&
+            !actor.error &&
+            this.#actors.get(actor.entry.id) === actor &&
+            this.#account?.generation === this.gateway.generation
+        );
+    }
+
+    private requireCurrent(actor: Actor) {
+        if (!this.isCurrent(actor))
+            throw new HostError("generation", "应用代次已结束");
+    }
+
+    private ensureActor(id: string) {
+        const existing = this.#actors.get(id),
+            entry = this.entries.get(id);
+        if (existing) return existing;
+        const account = this.#account,
+            user = this.gateway.user;
+        if (!account || !user || !entry || this.#actors.size >= 16)
+            throw new HostError("app", "应用不可用或已达到运行上限");
+        const generation = (this.#generations.get(id) ?? 0) + 1;
+        this.#generations.set(id, generation);
+        const actor: Actor = new Actor(
+            entry,
+            generation,
+            this.makeRuntime(entry, (error) => this.failActor(actor, error)),
+            new ResourceBroker(user.url, this.makeSocket, (event) =>
+                this.internal(actor, "$resource", event),
+            ),
+            account.key + "/state/" + id,
+        );
+        this.#actors.set(id, actor);
+        this.publish();
+        void this.startActor(actor, user);
+        return actor;
+    }
+
+    private async startActor(
+        actor: Actor,
+        user: NonNullable<GatewaySession["user"]>,
+    ) {
+        try {
+            const saved = await this.store.read<Saved>(actor.key);
+            this.requireCurrent(actor);
+            const ids = saved?.pendingTasks ?? [];
+            // Keep interrupted ids durable until the app has committed $interrupted.
+            for (const id of ids) actor.tasks.set(id, Symbol());
+            actor.revision = saved?.revision ?? 0;
+            const defaults = actor.entry.defaults;
+            const state =
+                isRecord(saved?.state) && Object.keys(defaults).length
+                    ? {
+                          ...saved.state,
+                          ...defaults,
+                          ...this.#sessionDefaults.get(actor.entry.id),
+                      }
+                    : (saved?.state ?? null);
+            await this.transition(actor, { type: "load", state });
+            if (ids.length) {
+                for (const id of ids) actor.tasks.delete(id);
+                await this.transition(actor, {
+                    type: "command",
+                    name: "$interrupted",
+                    payload: { tasks: ids },
+                });
+            }
+            await this.transition(actor, { type: "start" });
+            if (actor.entry.id === "agent") {
+                const context = await this.agentContext();
+                this.requireCurrent(actor);
+                await this.transition(actor, {
+                    type: "command",
+                    name: "$agent.context",
+                    payload: context,
+                });
+            }
+            if (actor.entry.permissions.includes("user.identity"))
+                await this.transition(actor, {
+                    type: "command",
+                    name: "$user",
+                    payload: user,
+                });
+            this.requireCurrent(actor);
+            actor.ready = true;
+            this.publishApp(actor);
+            this.publish();
+            void this.pump(actor);
+        } catch (error) {
+            if (this.isCurrent(actor)) this.failActor(actor, error);
+        }
+    }
+
+    private failActor(actor: Actor, error: unknown) {
+        if (
+            actor.closing ||
+            this.#actors.get(actor.entry.id) !== actor ||
+            actor.error
+        )
+            return;
+        actor.error = message(error);
+        actor.runtime.stop();
+        actor.resources.close();
+        for (const pending of actor.mailbox.splice(0))
+            pending.reply.reject(error);
+        this.report("app", error, actor.entry.id);
+        this.publishApp(actor);
+        this.publish();
+    }
+
+    private async stopActor(actor: Actor) {
+        actor.closing = true;
+        const error = new HostError("stopped", "应用已关闭");
+        actor.runtime.stop(error);
+        actor.resources.close();
+        for (const pending of actor.mailbox.splice(0))
+            pending.reply.reject(error);
+        await actor.transaction?.catch(() => {});
+        if (this.#actors.get(actor.entry.id) === actor)
+            this.#actors.delete(actor.entry.id);
+    }
+
+    private async agentContext() {
+        this.#device ??= (async () => {
+            const key = "host/device";
+            const saved = await this.store.read<string>(key);
+            if (saved) return saved;
+            const deviceId = crypto.randomUUID();
+            await this.store.write(key, deviceId);
+            return deviceId;
+        })().catch((error: unknown) => {
+            this.#device = undefined;
+            throw error;
+        });
+        return {
+            deviceId: await this.#device,
+            name: "Web",
+            authorizationId: "",
+            remoteEnabled: false,
+            canExecute: false,
+            workspaces: [],
+        };
+    }
+
+    private enqueue(
+        actor: Actor,
+        input: Data,
+        onCommit?: (value: Commit) => void,
+    ) {
+        this.requireCurrent(actor);
+        if (actor.mailbox.length >= maxPending)
+            throw new HostError("limit", "应用邮箱已满");
+        const reply = deferred<Commit>();
+        actor.mailbox.push({ input, reply, onCommit });
+        void this.pump(actor);
+        return reply.promise;
+    }
+
+    // Like the native mailbox, an undeliverable host event fails only that event.
+    // pump() already reports failed transitions, so only enqueue failures are logged here.
+    private internal(actor: Actor, name: string, payload: Data) {
+        if (!this.isCurrent(actor)) return;
+        try {
+            void this.enqueue(actor, { type: "command", name, payload }).catch(
+                () => {},
+            );
+        } catch (error) {
+            this.report(name, error, actor.entry.id);
+        }
+    }
+
+    private async pump(actor: Actor) {
+        if (actor.pumping || !actor.ready) return;
+        actor.pumping = true;
+        try {
+            while (this.isCurrent(actor) && actor.mailbox.length) {
+                const job = actor.mailbox.shift()!;
+                try {
+                    await this.transition(actor, job.input, (value) => {
+                        job.reply.resolve(value);
+                        job.onCommit?.(value);
+                    });
+                } catch (error) {
+                    if (this.isCurrent(actor))
+                        this.report(
+                            "transition " + String(job.input.name ?? ""),
+                            error,
+                            actor.entry.id,
+                        );
+                    job.reply.reject(error);
+                }
+            }
+        } finally {
+            actor.pumping = false;
+        }
+    }
+
+    private async transition(
+        actor: Actor,
+        input: Data,
+        reply?: (value: Commit) => void,
+    ) {
+        this.requireCurrent(actor);
+        const maximum =
+            actor.entry.id === "agent"
+                ? 1_048_576 + 8 * this.gateway.maximum
+                : 1_048_576;
+        const value: Transition = await actor.runtime.request(
+            { state: actor.state, ...input },
+            maximum,
+        );
+        this.requireCurrent(actor);
+        if (input.type === "action") {
+            const definition = this.action(actor.entry, String(input.name));
+            validateSchema(value.result ?? null, object(definition.output));
+        }
+        const effects = value.effects ?? [];
+        if (!Array.isArray(effects) || effects.length > 16)
+            throw new HostError("effects", "运行时效果数无效");
+        const tasks = new Map(actor.tasks);
+        const queued = effects.map((raw: unknown) => {
+            const effect = object(raw),
+                id = effect.id,
+                kind = effect.kind;
+            if (
+                typeof id !== "string" ||
+                !id ||
+                id.length > 128 ||
+                tasks.has(id) ||
+                typeof kind !== "string"
+            )
+                throw new HostError("effects", "运行时效果无效或重复");
+            const token = Symbol();
+            tasks.set(id, token);
+            return { id, kind, input: object(effect.input), token };
+        });
+        if (tasks.size > maxPending)
+            throw new HostError("limit", "应用任务已满");
+        const stored = { ...object(value.state) };
+        const page: Data = {};
+        for (const key of Object.keys(actor.entry.defaults)) {
+            if (Object.hasOwn(stored, key)) page[key] = stored[key];
+            delete stored[key];
+        }
+        const next: Saved = {
+            state: isRecord(value.state) ? stored : value.state,
+            revision: actor.revision + 1,
+            pendingTasks: [...tasks.keys()],
+        };
+        if (size(next) > maximum)
+            throw new HostError("storage", "应用状态超过保存上限");
+        const transaction = this.store.write(actor.key, next);
+        actor.transaction = transaction;
+        try {
+            await transaction;
+        } finally {
+            if (actor.transaction === transaction)
+                actor.transaction = undefined;
+        }
+        const response = {
+            result: value.result ?? null,
+            revision: next.revision,
+        };
+        // Closing after a transaction began preserves the durable result, but never starts its effects.
+        if (!this.isCurrent(actor)) {
+            reply?.(response);
+            return;
+        }
+        actor.state = value.state;
+        actor.revision = next.revision;
+        // Completions and cancellations during the write already removed their ids.
+        for (const { id, token } of queued) actor.tasks.set(id, token);
+        this.#sessionDefaults.set(actor.entry.id, page);
+        reply?.(response);
+        this.publishApp(actor);
+        for (const effect of queued) this.perform(actor, effect);
+    }
+
+    private perform(
+        actor: Actor,
+        effect: { id: string; kind: string; input: Data; token: symbol },
+    ) {
+        const { id, kind, input, token } = effect;
+        // As on native, the first completion or cancellation ends the task.
+        const deliver = (payload: Data) => {
+            if (!this.isCurrent(actor) || actor.tasks.get(id) !== token) return;
+            actor.tasks.delete(id);
+            this.internal(actor, "$effect", { id, ...payload });
+        };
+        void (async () => {
+            if (kind === "timer.wait")
+                return actor.resources.request(kind, input);
+            if (kind === "apps.call")
+                return this.callAction(
+                    actor,
+                    input.target,
+                    input.name,
+                    input.input,
+                );
+            if (actor.entry.id !== "agent")
+                throw new HostError("capability", "应用没有该宿主能力");
+            if (kind === "agent.context") return this.agentContext();
+            if (
+                ["socket.open", "socket.send", "socket.close"].includes(kind) &&
+                actor.entry.permissions.includes("network")
+            )
+                return actor.resources.request(kind, input);
+            if (kind === "agent.socket.authenticate") {
+                if (
+                    !Number.isInteger(input.id) ||
+                    Number(input.id) <= 0 ||
+                    Number(input.id) > 0xffff_ffff ||
+                    typeof input.connectionId !== "string" ||
+                    typeof input.key !== "string"
+                )
+                    throw new HostError("login", "Agent 连接身份无效");
+                const { ticket } = await this.gateway.request(
+                    "LoginAgentTicketReq",
+                    {},
+                );
+                this.requireCurrent(actor);
+                if (actor.tasks.get(id) !== token || typeof ticket !== "string")
+                    throw new HostError("login", "Agent 票据无效");
+                const user = this.gateway.user!;
+                const data = encodePacket("LoginReq", Number(input.id), {
+                    username: user.username,
+                    agent_ticket: ticket,
+                });
+                return actor.resources.request("socket.send", {
+                    key: input.key,
+                    connectionId: input.connectionId,
+                    data,
+                });
+            }
+            throw new HostError("capability", "Web 不支持本机执行或目录授权");
+        })().then(
+            (value) => deliver({ value }),
+            (error) => {
+                if (this.isCurrent(actor))
+                    this.report(kind, error, actor.entry.id);
+                deliver({ error: message(error) });
+            },
+        );
+    }
+
+    async appRequest(appId: string, kind: string, input: Data, reply?: Reply) {
+        const actor = this.#actors.get(appId);
+        if (!actor || actor.closing || !this.#account)
+            throw new HostError("app", "应用租约已失效");
+        switch (kind) {
+            case "snapshot":
+                return this.appSnapshot(actor);
+            case "action": {
+                const resultOnly = ({ result }: Commit) => ({ result });
+                const committed = await this.callAction(
+                    actor,
+                    input.target,
+                    input.name,
+                    input.input,
+                    reply ? (value) => reply(resultOnly(value)) : undefined,
+                );
+                return resultOnly(committed);
+            }
+            case "preferences.set":
+                this.permission(actor, "host.preferences");
+                return this.serialize(() => this.savePreferences(actor, input));
+            case "apps.list":
+                this.permission(actor, "host.apps");
+                return { apps: this.summary() };
+            case "apps.restart":
+                this.permission(actor, "host.apps");
+                return this.serialize(async () => {
+                    this.requireCurrent(actor);
+                    await this.applyCommand("restart", input);
+                    return {};
+                });
+            case "settings.onlineVersions":
+                this.requireApp(actor, "settings");
+                return {
+                    online:
+                        (await this.gateway.request("AppCenterListReq", {}))
+                            .online ?? [],
+                };
+            case "user-management.list":
+            case "user-management.create":
+            case "user-management.setSystemRole":
+            case "user-management.setAppAdmin":
+            case "user-management.registration":
+            case "user-management.setRegistration": {
+                this.requireApp(actor, "settings");
+                const name = kind.slice("user-management.".length);
+                return this.gateway.request(
+                    "UserManagement" +
+                        name[0].toUpperCase() +
+                        name.slice(1) +
+                        "Req",
+                    input,
+                );
+            }
+            case "app-center.list":
+            case "app-center.set":
+            case "app-center.review":
+            case "app-center.remove": {
+                this.requireApp(actor, "app-center");
+                const name = kind.slice("app-center.".length);
+                return this.gateway.request(
+                    "AppCenter" + name[0].toUpperCase() + name.slice(1) + "Req",
+                    input,
+                );
+            }
+            case "view.error":
+                this.report(
+                    "view",
+                    String(input.message ?? "应用表现失败"),
+                    appId,
+                );
+                return {};
+            case "command":
+                if (
+                    typeof input.name !== "string" ||
+                    input.name.startsWith("$")
+                )
+                    throw new HostError("command", "不能调用宿主保留消息");
+                return this.enqueue(
+                    actor,
+                    {
+                        type: "command",
+                        name: input.name,
+                        payload: input.payload,
+                    },
+                    reply,
+                );
+            case "task.cancel": {
+                const id = input.taskId;
+                if (typeof id !== "string" || !actor.tasks.has(id))
+                    throw new HostError("task", "任务已结束");
+                const cancelled = this.enqueue(
+                    actor,
+                    {
+                        type: "command",
+                        name: "$effect",
+                        payload: { id, error: "cancelled" },
+                    },
+                    reply ? () => reply({}) : undefined,
+                );
+                // Invalidate the token now so a late completion cannot also be delivered.
+                actor.tasks.delete(id);
+                await cancelled;
+                return {};
+            }
+            default:
+                throw new HostError("capability", "Web 不支持此应用请求");
+        }
+    }
+
+    private requireApp(actor: Actor, id: string) {
+        this.requireCurrent(actor);
+        if (actor.entry.id !== id)
+            throw new HostError("permission", "应用没有该宿主权限");
+    }
+
+    private permission(actor: Actor, permission: string) {
+        this.requireCurrent(actor);
+        if (!actor.entry.permissions.includes(permission))
+            throw new HostError("permission", "应用没有该宿主权限");
+    }
+
+    private action(entry: AppEntry, name: string) {
+        if (!Object.hasOwn(entry.actions, name))
+            throw new HostError("action", "未知的应用动作");
+        return entry.actions[name];
+    }
+
+    private async callAction(
+        actor: Actor,
+        target: unknown,
+        name: unknown,
+        input: unknown,
+        reply?: (value: Commit) => void,
+    ) {
+        if (typeof target !== "string" || typeof name !== "string")
+            throw new HostError("action", "缺少目标或动作");
+        this.permission(actor, "apps.call:" + target + ":" + name);
+        const entry = this.entries.get(target);
+        if (!entry) throw new HostError("action", "应用不存在");
+        validateSchema(input ?? null, object(this.action(entry, name).input));
+        return this.enqueue(
+            this.ensureActor(target),
+            { type: "action", name, payload: input ?? null },
+            reply,
+        );
+    }
+
+    private async savePreferences(actor: Actor, input: Data) {
+        this.requireCurrent(actor);
+        const account = this.#account!;
+        const next = { ...this.#preferences };
+        for (const [key, value] of Object.entries(input)) {
+            if (
+                key === "appearance" &&
+                (value === "system" || value === "light" || value === "dark")
+            )
+                next.appearance = value;
+            else if (
+                key === "wallpaper" &&
+                (value === "coast" || value === "dusk" || value === "forest")
+            )
+                next.wallpaper = value;
+            else if (key === "reduceMotion" && typeof value === "boolean")
+                next.reduceMotion = value;
+            else throw new HostError("preferences", "偏好值无效");
+        }
+        const { dock, desktop } = this.#workspace;
+        await this.store.write(account.key + "/preferences", {
+            ...next,
+            dock,
+            desktop,
+        });
+        if (this.#account !== account)
+            throw new HostError("login", "登录已结束");
+        this.#preferences = next;
+        this.publish();
+        for (const target of this.#actors.values()) this.publishApp(target);
+        return { ...next };
+    }
+}

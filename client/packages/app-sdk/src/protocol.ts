@@ -1,4 +1,5 @@
 import protobuf from "protobufjs/light.js";
+import { prepareStaticProtocol } from "./static-protocol.ts";
 export const gatewayChunkBytes = 65_536;
 
 export function hash(name: string): number {
@@ -57,6 +58,7 @@ export function createCodec(applications: AppProtocol[]) {
         applications.map(({ id, namespace, schema }) => {
             if (!validApp(id)) throw Error("无效应用 ID");
             const root = protobuf.Root.fromJSON(schema);
+            prepareStaticProtocol(root, schema);
             const prefix = id
                 .split("-")
                 .map((part) => part[0].toUpperCase() + part.slice(1))

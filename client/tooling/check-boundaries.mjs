@@ -26,6 +26,8 @@ async function inspect(folder) {
         const isAgentClient = relative.startsWith("packages/agent-client/");
         const isWorkspace = relative.startsWith("packages/workspace/");
         const isBridge = relative.startsWith("packages/host-bridge/");
+        const webUI = relative.startsWith("apps/host/web/");
+        const webHost = relative.startsWith("packages/web-host/");
         if (entry.name.endsWith(".tsx")) {
             const { code } = await transform(source, {
                 loader: "tsx",
@@ -46,6 +48,18 @@ async function inspect(folder) {
             ),
         ].map((match) => match[1]);
         for (const name of imports) {
+            if (
+                webHost &&
+                /^(react(-dom)?(\/|$)|node:)|apps\/host|builtins\//.test(name)
+            )
+                failures.push(`${relative}: Web 宿主不能依赖 UI 或 Node`);
+            if (webUI && /@skynet\/app-sdk|builtins\//.test(name))
+                failures.push(`${relative}: Web UI 不能依赖子应用包或 SDK`);
+            if (
+                (webUI && entry.name === "app-bootstrap.ts") ||
+                (webHost && entry.name === "runtime-worker.ts")
+            )
+                failures.push(`${relative}: 自包含启动脚本不能导入模块`);
             if (
                 isBuiltin &&
                 (/^(node:|@skynet\/host)/.test(name) ||
@@ -92,6 +106,15 @@ async function inspect(folder) {
                     `${relative}: transport store must not depend on a UI runtime`,
                 );
         }
+        if (webHost && /\b(?:window\.|document\.)/.test(source))
+            failures.push(`${relative}: 宿主 Worker 不能使用 DOM`);
+        if (webUI && /\b(?:new\s+WebSocket|indexedDB\.)/.test(source))
+            failures.push(`${relative}: 网关和数据库归宿主 Worker 所有`);
+        if (
+            relative !== "apps/host/src/main.tsx" &&
+            /\bwindow\.webkit\b/.test(source)
+        )
+            failures.push(`${relative}: WebKit 通道仅属于苹果入口`);
         if (
             (isWorkspace || isBridge) &&
             /\b(NativeModules|NativeEventEmitter|requireNativeComponent|mouseDownCanMoveWindow|enableFocusRing)\b/.test(
@@ -126,7 +149,7 @@ async function inspect(folder) {
             );
     }
 }
-for (const folder of ["apps/host/src", "builtins", "packages"])
+for (const folder of ["apps/host/src", "apps/host/web", "builtins", "packages"])
     await inspect(`${root}${folder}`);
 if (failures.length) throw new Error(failures.join("\n"));
 console.log("Client import and resource boundaries passed");

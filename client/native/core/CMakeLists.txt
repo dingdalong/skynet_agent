@@ -10,6 +10,18 @@ else()
     target_compile_options(skynet_host_core PRIVATE -Wall -Wextra -Werror)
 endif()
 
+if(EMSCRIPTEN)
+    file(STRINGS wasm-exports.txt workspace_exports)
+    string(JOIN "," workspace_exports ${workspace_exports})
+    add_executable(skynet_workspace_wasm src/workspace.cpp src/workspace_c.cpp)
+    target_compile_features(skynet_workspace_wasm PRIVATE cxx_std_17)
+    target_include_directories(skynet_workspace_wasm PRIVATE include private)
+    target_link_options(skynet_workspace_wasm PRIVATE
+        --no-entry -sSTANDALONE_WASM -sALLOW_MEMORY_GROWTH
+        "-sEXPORTED_FUNCTIONS=${workspace_exports}")
+    set_target_properties(skynet_workspace_wasm PROPERTIES OUTPUT_NAME workspace SUFFIX ".wasm")
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(workspace_tests tests/workspace_test.cpp)

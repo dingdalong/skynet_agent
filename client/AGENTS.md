@@ -13,6 +13,7 @@
   [客户端设计规范](../docs/design/CLIENT_DESIGN.md)；资源所有权、调用与恢复规则见本目录隐式约定。
 - 宿主、子应用与模板共用下方 Astryx 托管规范和同一套官方组件。工作区按可用宽度支持分屏。组件缺口按客户端设计规范单独记录。
 - macOS、iPhone/iPad 模拟器已接入，iOS 真机与 App Store 发行尚未验收。
+  Linux 默认使用仅回环访问的 Chromium Web，浏览器宿主和 iframe 合成位于 `packages/web-host` 和 `apps/host/web`。
   其他平台接入前必须实现对应的宿主、资源与隔离适配器。
 - 当前内置设置、应用中心与 Agent 对话。宿主登录后统一向获得 `user.identity` 权限的应用提供用户身份。
   Agent 支持服务器与已授权 macOS 本地工作目录、流式消息、模型选择、取消和重试。

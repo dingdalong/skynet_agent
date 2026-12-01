@@ -8,7 +8,7 @@ Agent 支持会话恢复、流式消息、模型选择、取消、失败重试�
 项目尚未发布。服务端使用密码认证，按系统角色和应用管理权限控制访问。
 账号、应用目录以及 Agent 聊天记录和偏好保存在 MongoDB，登录会话保存在 Gateway 内存。
 云端项目文件保存在服务端工作卷，本机项目文件留在用户授权的目录中。
-客户端支持 macOS 与 iPhone/iPad 模拟器，移动端用于远程开发，真机与发行签名另行验收。
+客户端支持 macOS、iPhone/iPad 模拟器和 Linux Chromium Web。移动端与 Web 用于远程开发，真机与发行签名另行验收。
 
 ## 快速开始
 
@@ -31,14 +31,14 @@ cp server/.env.example server/.env
 ./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
-在 Mac 的另一终端运行 `make dev` 启动客户端。连接已有网关时，可以直接从这一步开始。
-本机默认网关地址为 `ws://127.0.0.1:18787/agent`。填写网关地址、用户名和密码登录，Agent 自动使用这份身份。
+在另一终端运行 `make dev`。Mac 打开原生客户端，Linux 使用 Chromium 打开命令打印的本机 Web 地址，默认是 `http://127.0.0.1:18788`。
+原生端的本机默认网关是 `ws://127.0.0.1:18787/agent`。Web 固定使用页面同源的 `/agent`，只需填写账号和密码。Agent 自动使用这份身份。
 网关尚未初始化时，按[首次创建账号](docs/DEVELOPMENT.md#首次创建账号)从 Gateway 日志获取注册 key，注册首个超级管理员。
 用该账号打开「应用中心 → 服务管理」，批准待审的 Agent 申请。状态变为「运行中」后即可使用 Agent。
-空库启动时只有 MongoDB、App Center 和 Gateway。应用目录、审批和期望启停状态保存在 MongoDB 中，重启会恢复之前的选择。其他应用使用相同的提交流程，见[接入新应用](docs/DEVELOPMENT.md#接入新应用)。
-服务管理使用 `./server/control.sh status|stop|force-stop`。客户端通过系统菜单或 `⌘Q` 退出。
+空库启动时，MongoDB、App Center、Gateway 和 Web 会启动，Agent 尚未运行。应用目录、审批和期望启停状态保存在 MongoDB 中，重启会恢复之前的选择。其他应用使用相同的提交流程，见[接入新应用](docs/DEVELOPMENT.md#接入新应用)。
+服务管理使用 `./server/control.sh status|stop|force-stop`。macOS 客户端通过系统菜单或 `⌘Q` 退出。
 连接配置、权限范围与恢复规则见 [Agent 客户端](docs/architecture/CLIENT_AGENT.md)。
-`make build` 构建服务端。Mac 还会生成原生客户端，Linux 则打包共享资源和 `.skapp`，不生成 Linux App。
+`make build` 构建服务端及当前平台的默认客户端。Mac 生成原生 App，Linux 生成 `client/dist/web`，供 Chromium 使用。
 在 Linux 上开发、从 Mac 连接网关，见[跨环境开发](docs/DEVELOPMENT.md#跨环境开发)。
 运行 iOS 使用 `make install PLATFORM=ios`、`make dev PLATFORM=ios`；
 指定 iPad、归档及能力边界见[平台接入](docs/architecture/CLIENT_PLATFORMS.md)。

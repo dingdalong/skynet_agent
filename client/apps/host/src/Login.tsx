@@ -17,7 +17,7 @@ import { SparklesIcon } from "@heroicons/react/24/solid";
 import { validateLoginInput } from "../../../packages/workspace/src/presentation";
 
 type RegistrationStatus = "setup_required" | "open" | "closed";
-const defaultGateway = "ws://127.0.0.1:18787/agent";
+export type GatewayInput = { url: string; isFixed: boolean };
 
 function discoveryMode(url: string): "local" | "remote" | undefined {
     try {
@@ -35,9 +35,11 @@ function discoveryMode(url: string): "local" | "remote" | undefined {
 }
 
 export function Login({
+    gateway,
     login,
     registrationStatus,
 }: {
+    gateway: GatewayInput;
     login(
         url: string,
         username: string,
@@ -46,7 +48,7 @@ export function Login({
     ): Promise<void>;
     registrationStatus(url: string): Promise<RegistrationStatus>;
 }) {
-    const [url, setUrl] = useState(defaultGateway);
+    const [url, setUrl] = useState(gateway.url);
     const [username, setUsername] = useState("");
     const [password, setPassword] = useState("");
     const [showPassword, setShowPassword] = useState(false);
@@ -94,13 +96,13 @@ export function Login({
                     if (active) setChecked({ url: address, status });
                 });
             },
-            address === defaultGateway ? 0 : 250,
+            address === gateway.url ? 0 : 250,
         );
         return () => {
             active = false;
             window.clearTimeout(timer);
         };
-    }, [address, checking, registrationStatus]);
+    }, [address, checking, gateway.url, registrationStatus]);
 
     async function checkStatus(url: string) {
         await probe.current;
@@ -297,46 +299,50 @@ export function Login({
                                 />
                             )}
                             <FormLayout defaultOptionality="required">
-                                <TextInput
-                                    ref={urlRef}
-                                    label="服务器地址"
-                                    id="gateway-url"
-                                    htmlName="url"
-                                    type="text"
-                                    inputMode="url"
-                                    size="lg"
-                                    isRequired
-                                    isDisabled={busy}
-                                    value={url}
-                                    placeholder={defaultGateway}
-                                    description="仅连接你信任的服务器，应用将使用该服务器上的用户身份。"
-                                    startIcon={GlobeAltIcon}
-                                    status={
-                                        fieldErrors.url
-                                            ? {
-                                                  type: "error",
-                                                  message: fieldErrors.url,
-                                              }
-                                            : undefined
-                                    }
-                                    onChange={(next) => {
-                                        setUrl(next);
-                                        setKey("");
-                                        setRegistering(false);
-                                        if (next.trim() !== address) {
-                                            setChecked(undefined);
-                                            setError("");
-                                            setFieldErrors((prev) => ({
-                                                ...prev,
-                                                url: undefined,
-                                                key: undefined,
-                                            }));
+                                {gateway.isFixed ? (
+                                    <Text>服务器地址 {gateway.url}</Text>
+                                ) : (
+                                    <TextInput
+                                        ref={urlRef}
+                                        label="服务器地址"
+                                        id="gateway-url"
+                                        htmlName="url"
+                                        type="text"
+                                        inputMode="url"
+                                        size="lg"
+                                        isRequired
+                                        isDisabled={busy}
+                                        value={url}
+                                        placeholder={gateway.url}
+                                        description="仅连接你信任的服务器，应用将使用该服务器上的用户身份。"
+                                        startIcon={GlobeAltIcon}
+                                        status={
+                                            fieldErrors.url
+                                                ? {
+                                                      type: "error",
+                                                      message: fieldErrors.url,
+                                                  }
+                                                : undefined
                                         }
-                                    }}
-                                    autoCapitalize="none"
-                                    hasAutoCorrect={false}
-                                    hasSpellCheck={false}
-                                />
+                                        onChange={(next) => {
+                                            setUrl(next);
+                                            setKey("");
+                                            setRegistering(false);
+                                            if (next.trim() !== address) {
+                                                setChecked(undefined);
+                                                setError("");
+                                                setFieldErrors((prev) => ({
+                                                    ...prev,
+                                                    url: undefined,
+                                                    key: undefined,
+                                                }));
+                                            }
+                                        }}
+                                        autoCapitalize="none"
+                                        hasAutoCorrect={false}
+                                        hasSpellCheck={false}
+                                    />
+                                )}
                                 {discovery ? null : registrationClosed ? (
                                     <Banner
                                         status="info"

@@ -11,6 +11,7 @@ if (!["changed", "all"].includes(scope))
 const workspace = await realpath(clientWorkspace);
 const paths = [
     "apps/host/src",
+    "apps/host/web",
     "builtins",
     "packages",
     "tooling",

@@ -55,6 +55,8 @@ try {
         // Reject unsupported targets before building apps, installing tools,
         // modifying generated resources or launching any application.
         requireBuildPlatform(platform);
+        if (platform === "web")
+            throw new Error("Web 请使用 make 入口并指定 PLATFORM=web");
         if (action === "archive" && platform !== "ios")
             throw new Error(
                 "归档入口当前仅支持 iOS；其他平台使用 client-build",

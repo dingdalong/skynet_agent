@@ -10,6 +10,7 @@
 !client/apps/host/package.json
 !client/apps/host/index.html
 !client/apps/host/src/**
+!client/apps/host/web/**
 !client/builtins/**
 !client/packages/**
 !client/tooling/**

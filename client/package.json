@@ -6,8 +6,8 @@
   "scripts": {
     "protocol:generate": "node tooling/generate-protocol.mjs",
     "protocol:check": "node tooling/generate-protocol.mjs --check",
-    "format": "prettier --write apps/host/src builtins packages tooling vitest.config.mts",
-    "format:check": "prettier --check apps/host/src builtins packages tooling vitest.config.mts",
+    "format": "prettier --write --ignore-unknown apps/host/src apps/host/web builtins packages tooling vitest.config.mts",
+    "format:check": "prettier --check --ignore-unknown apps/host/src apps/host/web builtins packages tooling vitest.config.mts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check:boundaries": "node tooling/check-boundaries.mjs",
@@ -36,6 +36,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",
     "esbuild": "0.28.2",
+    "playwright-core": "1.64.1",
     "prettier": "3.10.1",
     "typescript": "7.0.2",
     "vite": "8.3.8",

@@ -10,8 +10,20 @@ trap 'exit 143' TERM
 
 # 本地 exporter 会尝试保留镜像里的 UID/GID，改由宿主解包并保留权限位。
 archive="$output/assets.tar"
-docker buildx build -f client/Dockerfile --target assets --output "type=tar,dest=$archive" .
+case "${1:-assets}" in
+    assets) target=assets ;;
+    web) target=web-assets ;;
+    *) echo '未知资产目标' >&2; exit 2 ;;
+esac
+docker buildx build -f client/Dockerfile --target "$target" --output "type=tar,dest=$archive" .
 tar -xpf "$archive" --no-same-owner -C "$output"
+if [ "$target" = web-assets ]; then
+    test -f "$output/web/host-version.json"
+    test -f "$output/web/workspace.wasm"
+    rm -rf client/dist/web
+    mv "$output/web" client/dist/web
+    exit 0
+fi
 test -f "$output/workspace/index.html"
 test -f "$output/builtins/gateway.js"
 for app in settings app-center agent; do

@@ -60,6 +60,18 @@ services:
       GATEWAY_PORT: ${GATEWAY_PORT:-18787}
     volumes:
       - cluster-key:/cluster:ro
+  web-client:
+    build: { context: ., dockerfile: client/Dockerfile, target: web }
+    network_mode: host
+    environment:
+      WEB_CLIENT_PORT: ${WEB_CLIENT_PORT:-18788}
+      GATEWAY_PORT: ${GATEWAY_PORT:-18787}
+      NGINX_ENVSUBST_FILTER: ^(WEB_CLIENT_PORT|GATEWAY_PORT)$
+    healthcheck:
+      test: ["CMD-SHELL", 'wget -q -O /dev/null "http://127.0.0.1:$${WEB_CLIENT_PORT}/host-version.json"']
+      interval: 1s
+      timeout: 2s
+      retries: 15
 volumes:
   mongo-data: {}
   cluster-key: {}

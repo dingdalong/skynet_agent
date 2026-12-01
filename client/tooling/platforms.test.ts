@@ -7,14 +7,16 @@ describe("platform build preflight", () => {
     it("selects the host target and rejects unsupported platforms instead of falling back to macOS", () => {
         expect(defaultPlatform("darwin")).toBe("macos");
         expect(defaultPlatform("win32")).toBe("windows");
-        expect(defaultPlatform("linux")).toBe("linux");
+        expect(defaultPlatform("linux")).toBe("web");
         expect(requireBuildPlatform("macos", "darwin").status).toBe(
             "supported",
         );
         expect(() => requireBuildPlatform("macos", "linux")).toThrow("darwin");
         expect(requireBuildPlatform("ios", "darwin").status).toBe("supported");
         expect(() => requireBuildPlatform("ios", "win32")).toThrow("darwin");
-        for (const name of ["android", "windows", "linux", "web", "typo"])
+        for (const host of ["darwin", "linux"])
+            expect(requireBuildPlatform("web", host).status).toBe("supported");
+        for (const name of ["android", "windows", "linux", "typo"])
             expect(() => requireBuildPlatform(name, "darwin")).toThrow();
     });
 
@@ -23,6 +25,7 @@ describe("platform build preflight", () => {
         for (const args of [
             ["build", "--platform", "windows"],
             ["build", "--platform", "linux"],
+            ["build", "--platform", "web"],
             ["build", "--platfrom", "macos"],
             ["build", "--platform"],
         ]) {
@@ -34,7 +37,7 @@ describe("platform build preflight", () => {
         }
     });
 
-    it("selects a native target or skips it before invoking Docker or Node on the host", () => {
+    it("selects an available target before invoking Docker or Node on the host", () => {
         const script = fileURLToPath(
             new URL("./platforms/preflight.sh", import.meta.url),
         );
@@ -43,11 +46,11 @@ describe("platform build preflight", () => {
 
         const linux = run("build", "Linux", "", "undefined");
         expect(linux.status, linux.stderr).toBe(0);
-        expect(linux.stdout).toBe("");
+        expect(linux.stdout).toBe("web\n");
+        expect(run("dev", "Linux", "web", "command line").stdout).toBe("web\n");
         for (const [action, target, origin] of [
             ["build", "ios", "command line"],
             ["build", "linux", "command line"],
-            ["dev", "", "undefined"],
             ["test-app", "", "undefined"],
             ["archive", "", "undefined"],
         ]) {

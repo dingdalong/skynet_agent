@@ -65,3 +65,11 @@ Verified · Seen: 1× (2026-11-14)
 记录导航、首个本地请求、提交和可见正文。用同包最小页面对照，分别测量开启辅助功能检查前后的模拟器和真机 Release，区分首次进程与后续新视图。 [AppSurface.swift](../../client/apps/host/ios/SkynetHost/AppSurface.swift)
 
 Verified · Seen: 1× (2026-11-14)
+
+<a id="l-136"></a>
+
+### L-136 移植宿主时逐条对齐任务结束与邮箱溢出语义
+
+任务在完成或取消的那一刻结束，二者只投递其一，不等提交成功才清除。邮箱溢出只丢弃当前事件，不判定整个应用失败。截止时间按应用帧上限选择，恢复登录只在服务端明确拒绝时清除令牌。新宿主用原生实现逐项对照，并为每条语义补行为测试。 [host-core.ts](../../client/packages/web-host/src/host-core.ts)、[web-host-core.test.ts](../../client/tooling/web-host-core.test.ts)、[HostCore.swift](../../client/native/apple/Sources/SkynetHostCore/HostCore.swift)
+
+Verified · Seen: 1× (2026-12-02)

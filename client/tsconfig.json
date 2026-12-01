@@ -5,6 +5,7 @@
     "types": ["node"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
     "strict": true,
     "jsx": "react-jsx",
     "skipLibCheck": true,
@@ -25,5 +26,5 @@
       "@skynet/host-bridge": ["./packages/host-bridge/src/index.ts"]
     }
   },
-  "include": ["apps/host/src", "builtins", "packages", "tooling"]
+  "include": ["apps/host/src", "apps/host/web", "builtins", "packages", "tooling"]
 }
