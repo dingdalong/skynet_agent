@@ -1,31 +1,42 @@
 # 配置说明
 
-服务端配置位于 `server/etc/cfg/`。客户端在宿主登录页填写网关地址与用户名。
+服务端配置位于 `server/etc/cfg/`。客户端在宿主登录页填写网关地址、用户名和密码。首次启动时可注册首个超级管理员。
 本文说明配置方式、可用值与生效条件；首次启动见[项目首页](../README.md#快速开始)。
 
 ## 环境文件
 
-将 `server/.env.example` 复制为 `server/.env`，填写模型 API Key，并设置 MongoDB 实例管理员的密码。该文件使用 shell 兼容语法，
-由 `server/start.sh` 加载；只保存本机密钥和环境选择，不提交真实密钥。可用环境变量如下：
+将 `server/.env.example` 复制为 `server/.env`，填写模型 API Key，并设置 MongoDB 实例管理员的密码。
+`server/start.sh` 将它作为 Compose 环境文件读取。只有 Compose 或部署脚本明确传递的变量才会进入相应容器。不提交真实密钥。
 
 | 变量                   | 用途与可用值                                                                             |
 | ---------------------- | ---------------------------------------------------------------------------------------- |
 | `SKYNET_ENV_FILE`      | 启动脚本读取的环境文件路径；未指定时读取 `server/.env`，需在启动脚本前设置               |
+| `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent` |
 | `SKYNET_CFG_CHANNEL`   | 渠道文件名，省略时使用 `develop`；以字母开头，仅含字母、数字、下划线，且渠道文件必须存在 |
 | `DEEPSEEK_API_KEY`     | App Center 在创建内置 Agent 容器时传入的模型密钥 |
 | `DEEPSEEK_BASE_URL`    | 开发渠道的模型服务地址                                                                   |
 | `DEEPSEEK_MODEL`       | 开发渠道的模型名称及新会话默认模型 ID；该 ID 必须存在于模型清单                          |
-| `AGENT_WORKSPACE_ROOT` | 云端会话工作目录的根路径                                                                 |
-| `AGENT_STORAGE_LIMIT_MIB` | 每个账号的云端存储默认上限，单位 MiB，范围 1–4294967295；Agent 管理员可在 Agent 设置中覆盖或恢复默认。 |
+| `AGENT_STORAGE_LIMIT_MIB` | 所有账号统一适用的默认云端存储上限，单位 MiB，范围 1–4294967295。每个账号分别统计用量。 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | 两个基础节点的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
 | `MONGO_HOST`、`MONGO_PORT` | Gateway、App Center 与业务 App 使用的 MongoDB 实例地址，默认 `127.0.0.1:18083`。 |
 | `MONGO_ROOT_PASSWORD` | 实例管理员 `root` 的密码，认证库为 `admin`。Compose 将此密码提供给 MongoDB、Gateway 和 App Center。 |
-| `APP_ID`、`APP_SCHEMA`、`APP_INSTANCES` | 应用容器的稳定标识、独立协议入口和 Actor 数量，数量范围 1–32 |
+| `APP_INSTANCES` | 内置 Agent 的 Actor 数量，范围 1–32。自定义应用可在镜像中单独设置。 |
 | `AGENT_TOOL_TCP_PORTS` | 容器内默认沙盒工具可连接的 TCP 端口，逗号分隔，默认 `53,80,443`。预留节点控制与 Cluster 端口 `18000,18081,18082`。 |
 
 密钥由服务端持有，不传给客户端。当前接入 DeepSeek；模型服务需要支持项目使用的 Responses API、
 流式输出与工具调用，不能仅凭 OpenAI 兼容的声明判断可用性。
+
+### 进程和镜像环境变量
+
+以下变量不会从 `server/.env` 传入日常部署的容器。以原生方式运行时，在对应进程的环境中设置。自定义容器部署时，由镜像或编排显式传入。
+
+| 变量 | 用途与生效范围 |
+| --- | --- |
+| `GATEWAY_HOST` | Gateway 的监听地址，未设置时为 `127.0.0.1`。日常 Compose 不从环境文件覆盖它。 |
+| `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径。日常部署用镜像设置的 `/work`，该路径挂载项目工作卷。 |
+| `AGENT_SANDBOX_BACKEND` | 取 `native` 或 `landlock`。通用配置回退到 `native`，日常 Agent 镜像使用 `landlock`。 |
+| `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由部署脚本注入，`APP_SCHEMA` 在应用镜像中设置。 |
 
 ## 渠道与配置加载
 
@@ -46,17 +57,19 @@ Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例�
 | `agent_gateway.socket.host`         | 非空监听地址                         |
 | `agent_gateway.socket.port`         | 1–65535 的整数                       |
 | `agent_gateway.socket.path`         | 以 `/` 开头的 WebSocket 路径         |
+| `agent_gateway.socket.max_message_bytes` | 65536–4294967295 的整数。单条完整业务消息的字节上限，包含公共帧头。 |
+| `app_center.agent_storage_limit_mib` | 1–4294967295 的整数。所有账号统一适用的默认云端存储上限，由 `AGENT_STORAGE_LIMIT_MIB` 提供。 |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。容器指定的 `APP_INSTANCES` 优先于渠道默认值 |
 | `agent_gateway.instance.client`     | 1–32 的整数                          |
 | `agent_gateway.instance.logind`     | 1–32 的整数                          |
 | `agent_gateway.instance.websocket`  | 1–32 的整数                          |
 | `agent_gateway.login_timeout_ticks` | 正整数；未完成登录连接的存活时间     |
 
-平台 Compose 项目运行 MongoDB、App Center 和 Gateway。应用中心按 Agent 自己的 [Compose 清单](../server/deploy/agent/compose.yaml) 启停 `<平台项目名>-app-agent` 分组中的 `agent` 和 `project-executor`。执行器按项目在同一分组内启动临时 `workspace` 容器，空闲 60 秒后自动回收。Agent 控制进程的 `/work` 使用持久卷 `<平台项目名>_agent-work`，移除应用组后仍可复用。项目执行服务要求 Docker Engine API 1.47 或以上，通过 `project-control` 卷内的 Unix socket 接收请求。云端 Shell 只挂载账号当前项目为 `/workspace`。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和环境文件。`cluster-key` 卷供 App Center 和 Gateway 使用。
+平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和环境文件。`cluster-key` 卷供 App Center 和 Gateway 使用。
 
-首次批准时，App Center 创建专属账号，核对权限，再用该账号登录并在目标库创建空集合 `_app_center`。成功后，App Center 在同一次写入中确认审批，并将库名、用户名、密码和状态保存到 `skynet_agent.app_center` 的顶层 `database` 字段。创建失败时申请保持待审。创建期间的私有字段 `database_request` 用于重试，成功后清除。
+按 Agent 的 [Compose 清单](../server/deploy/agent/compose.yaml)，`<平台项目名>_agent-work` 卷挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，随应用组移除。临时项目容器见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
-创建业务容器时，App Center 将实例地址与该 App 的专属库名、认证库、账号和密码组装成 `APP_DATABASE_CONFIG`，由业务节点的 `config.database` 读取。该启动参数由部署脚本注入。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。停用、重启和升级复用该记录。下架后旧库名保存在 `archived_databases`，再次批准会分配空库。
+业务容器的数据库连接由部署脚本通过 `APP_DATABASE_CONFIG` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和归档专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
 
 ### MongoDB 账号关系
 
@@ -64,14 +77,16 @@ Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例�
 flowchart LR
     gateway["Gateway"] -->|使用| root["root · 在 admin 认证"]
     center["App Center"] -->|使用| root
-    root -->|保存登录身份| users[("skynet_agent.user")]
+    root -->|访问账号和权限| users[("skynet_agent.user_accounts")]
+    root -->|访问注册开关和云端存储策略| settings[("skynet_agent.platform_settings")]
     root -->|保存审批和数据库分配记录| apps[("skynet_agent.app_center")]
     root -->|创建和授权| account["业务 App 专属账号"]
     account -->|readWrite| data[("该 App 专属库")]
     root -->|可管理| data
 ```
 
-Gateway 首次登录时按规范化用户名创建用户记录，同名用户在网关重启后仍取得同一个 `user_id`。用 Compass 查看所有库时，填写本机实例地址、用户名 `root`、认证库 `admin`，密码取自 `server/.env` 的 `MONGO_ROOT_PASSWORD`。
+账号可由首次超级管理员注册、系统管理员创建，或在开放公开注册后由用户自行注册。Gateway 重启后，已注册账号仍保有同一个 `user_id`。
+用 Compass 查看所有库时，填写本机实例地址、用户名 `root`、认证库 `admin`，密码使用 `MONGO_ROOT_PASSWORD` 对应的值。
 
 ### 模型与会话
 
@@ -116,7 +131,8 @@ Gateway 首次登录时按规范化用户名创建用户记录，同名用户在
 macOS 客户端支持桌面执行目标、目录绑定和工具回执。Agent 停用期间可在原连接交付已发出工具请求的回执。
 执行、取消、重试和授权机制见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
-个人云端存储在「Agent → Agent 设置」查看，统计当前账号的云端项目目录磁盘占用，不含本机文件和聊天历史。
+在「Agent → Agent 设置」查看当前账号的云端项目目录占用，不含本机文件和聊天历史。
+Agent 管理员可以调整所有账号统一适用的云端存储上限，或恢复部署默认值。
 用量达到或超过上限时只拒绝新建云端项目。已有项目可以继续读写、发起会话或移除。
 移除项目会同步删除项目目录及其中的所有文件，不删除共享卷，也不按闲置时间清理项目文件。
 
@@ -137,5 +153,6 @@ macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录�
 本机回环连接可使用 `ws://`，其他地址使用 `wss://`，由反向代理终止 TLS 后转发到网关。
 模型密钥只由服务端使用，不写入客户端环境文件。
 
-当前仅按用户名识别用户，没有密码认证，非回环监听限于受控网络。公网发布前需要认证、授权、
-限流和连接配额。聊天记录和偏好由 Agent 节点的数据库服务保存在本应用的专属 MongoDB 库，按用户 ID 读取。会话目录中的文件独立保留。
+Gateway 使用密码认证，限制密码尝试，并在服务端校验系统角色和应用管理权限。
+密码尝试限流不是公网连接配额。面向公网发布前仍需补充连接配额、防滥用措施和安全审计。
+登录会话保存在 Gateway 内存，账号保存在平台库，Agent 聊天记录和偏好按用户 ID 保存在 Agent 专属 MongoDB 库。项目文件与聊天记录独立保存。

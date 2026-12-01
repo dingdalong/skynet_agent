@@ -18,8 +18,8 @@ macOS 可通过 Homebrew 安装 OpenSSL；服务端默认从 Homebrew 查找，�
 `OPENSSL_PREFIX`，或 `OPENSSL_INCLUDE_DIR`、`OPENSSL_LIB_DIR`。
 服务端容器内的 Busted 使用项目自带的 Lua 5.5。若要原生构建服务端，运行 `make -C server -f toolchain.mk build`。
 
-Lua 与 proto 格式化在容器内使用校验过的 LuaLS 和 clang-format 19。格式化工具的安装层不依赖项目源码，改 Lua 或测试文件不会重新下载工具。LuaLS 按文件位置读取项目的 `.editorconfig`。编辑器若要得到相同结果，使用与[服务端 Dockerfile](../server/Dockerfile)一致的工具和同一份 `.editorconfig`。
-容器当前使用 LuaLS 3.19.2、Debian 13 软件源提供的 clang-format 19、Busted 2.3.0、Node.js 26.7.0 和 `client/package.json` 中锁定的 pnpm。Swift 排版使用本机 Xcode 自带的 swift-format，不需要 Swift 镜像。
+Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装层不依赖项目源码，修改 Lua 或测试文件不需要重新下载工具。编辑器若要得到相同结果，使用相同的工具版本和项目的 `.editorconfig`。
+服务端工具版本见[服务端 Dockerfile](../server/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
 
 原生 Linux 测试使用 autoconf、bubblewrap 和用户 namespace。Docker 中的 Agent 工作目录沙盒使用 Landlock，要求 Docker 的 Linux 内核支持 ABI 6 或更高版本。
 
@@ -107,20 +107,50 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 ./server/control.sh force-stop
 ```
 
-`./server/start.sh` 构建 Agent 镜像，依次启动 MongoDB、App Center 和 Gateway。每个节点启动本机的 `.database`。Gateway 的用户管理服务在 `skynet_agent.user_accounts` 中保存账号和权限，在内存中管理登录会话。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。单独重启 Gateway 后，用户重新登录即可继续访问运行中的 Agent。
+`./server/start.sh` 构建 Agent 镜像，依次启动 MongoDB、App Center 和 Gateway。每个节点启动本机的 `.database`。Gateway 的用户管理服务在 `skynet_agent.user_accounts` 中保存账号和权限，在内存中管理登录会话。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。
 
-首次部署 Agent 时，在部署机执行：
+单独重启 Gateway 会清除登录会话，用户需要重新登录，运行中的 Agent 不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
+
+`stop` 让 App Center 在 Gateway 在线期间排空应用，随后关闭 Gateway 并回收基础容器。应用数据和管理员设置保存在命名卷中。
+`force-stop` 强制结束本项目容器。使用自定义 `COMPOSE_PROJECT_NAME` 时，管理命令使用相同的项目名。
+
+日志输出取决于 `server/etc/config` 的 logger 配置；网关错误输出到 stdout/stderr。
+启动和关闭的内部机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)。
+
+### 首次创建账号
+
+首次启动后，用 `docker compose --env-file server/.env logs gateway` 查看日志中的「首次超管注册 key」。客户端检测到 Gateway 尚未初始化时会显示「注册账号」。填写用户名、密码和「超级管理员 key」即可。密码长度须为 6–256 个 UTF-8 字节。第一个注册成功的账号是超级管理员。未完成注册就重启时，以最新启动日志为准。
+
+登录后在「设置 → 用户管理」管理账号。系统角色有普通用户、系统管理员和超级管理员。超级管理员可以调整系统角色、分配应用管理权限和开关公开注册。系统会保留至少一名超级管理员。系统管理员只能管理普通用户，可以创建普通账号并给这些账号授予应用管理权限。公开注册默认关闭。开启后，新用户可用用户名和密码自行注册。
+
+应用管理权限单独授予。应用中心管理员负责应用审批和启停，Agent 管理员负责设置统一适用的云端存储上限，两项权限互不替代。超级管理员自动拥有两项权限。
+
+### 首次部署 Agent
+
+在部署机提交 Agent 镜像：
 
 ```sh
 ./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
 用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent 容器启动并注册后，网关开始转发请求。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
-`stop` 让 App Center 在 Gateway 在线期间排空应用，随后关闭 Gateway 并回收基础容器。应用数据和管理员设置保存在命名卷中。
-`force-stop` 强制结束本项目容器。使用自定义 `COMPOSE_PROJECT_NAME` 时，管理命令使用相同的项目名。
 
-日志输出取决于 `server/etc/config` 的 logger 配置；网关错误输出到 stdout/stderr。
-启动和关闭的内部机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)。
+### 停用与下架
+
+- **停用后再启用**沿用原库和工作卷。Agent 恢复已保存的会话历史，不续跑被中断的任务。
+- **下架后再批准**会用新的空库。下架会结束在途任务、移除容器并撤销旧库账号，但保留旧库和工作卷。
+
+Agent 的项目执行服务和临时容器如何协作，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+
+### 验证日常 Agent 版本
+
+Agent 更新后运行 `make -C server test-live`。通过环境变量 `SKYNET_TEST_ADMIN_USERNAME`、`SKYNET_TEST_ADMIN_PASSWORD` 提供独立的应用中心管理员验收账号，通过 `SKYNET_TEST_USERNAME`、`SKYNET_TEST_PASSWORD` 提供独立的普通验收账号。它构建当前工作区的 Agent，连接当前 Compose 项目正在使用的 Gateway，列出本次构建、已批准、运行中的镜像 ID，以及待审申请编号和对应的镜像 ID。版本一致后，用普通验收账号打开会话、读取最近一页并请求更早的消息。首次没有历史时会用真实模型创建一轮样本，后续复用同一用户的数据。测试结束后服务继续运行。涉及模型调用时，用专用账号发送一条新消息验证本次版本。交付时记录实际 Gateway 地址、版本及客户端打开方式；完成手动验收后可用 `./server/control.sh stop` 停止日常服务。
+
+完成 Agent 端到端验收还需执行 `make macos-test-app`，通过 Computer Use 直接打开 `client/test-artifacts/macos/skynet agent test.app`，登录上一步输出的 Gateway 地址并操作本次改动涉及的功能。例如验收历史分页时，选择有多页历史的专用测试账号，打开会话，确认首屏显示最近的消息，再向上翻到开头，核对更早的消息和分页终点。记录实际看到的结果。
+
+要专门验证 Agent 重启前后的真实模型续聊，在仓库根目录执行 `server/tests/integration/live_smoke.sh`。该脚本使用独立的 Compose 项目和测试端口；结束时只清理本轮资源。
+
+若本次镜像尚未提交，使用上面的 `appctl submit` 命令。若待审申请指向本次镜像，在应用中心批准它。若待审的是其他镜像，先核对那条申请的用途，再决定是否驳回。
 
 ## 接入新应用
 
@@ -135,32 +165,16 @@ docker build -f server/Dockerfile --target echo-fixture -t skynet-echo:local .
 ./server/appctl submit --app-id echo --name Echo --image skynet-echo:local
 ```
 
-命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像及其 ID 后批准或拒绝。首次批准会分配专属库和账号，默认启用。已批准应用的更新也要提交，审批期间原版本继续服务，批准后沿用原库和之前的启停选择。下架结束在途任务，移除容器并撤销账号，旧库和工作卷保留。相同应用再次获批时从新的空库开始。在 Docker 中展开 `<平台项目名>-app-agent` 可以查看 Agent 和项目执行服务。执行云端命令时，同一组内会出现一个临时的 `workspace` 容器，项目空闲 60 秒后自动回收。应用中心负责整组启停，待执行服务就绪后启动 Agent。App Center 和项目执行服务持有 Docker socket，Agent 通过组内专用 Unix socket 调用执行服务。
+命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像及其 ID 后批准或拒绝。首次获批时分配专属库和账号，默认启用。更新审批期间原版本继续服务，批准后沿用原库和之前的启停选择。
+
+停用、下架与数据保留规则见[停用与下架](#停用与下架)。
 
 App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册凭据。应用加载协议与 Actor 后在本机回环地址监听随机端口，向 App Center 的 Cluster 端口报到。握手通过后 Gateway 安装路由。已在运行的应用直接与 Gateway 通信。
-
-### 首次创建账号
-
-首次启动后，用 `docker compose --env-file server/.env logs gateway` 查看日志中的「首次超管注册 key」。客户端检测到 Gateway 尚未初始化时会显示「注册账号」。填写用户名、密码和「超级管理员 key」即可。密码长度须为 6–256 个 UTF-8 字节。第一个注册成功的账号是超级管理员。未完成注册就重启时，以最新启动日志为准。
-
-登录后打开「设置 → 用户管理」。超级管理员可以任免系统管理员、为账号分配应用权限以及开关公开注册，系统会保留至少一名超管。公开注册默认关闭，系统管理员仍可创建普通账号。公开注册开启后，新用户用用户名和密码即可注册。普通系统管理员只能管理普通账号，但可以给这些账号授予应用中心或 Agent 权限。应用中心管理员负责部署管理，Agent 管理员负责云端存储上限，两项权限互不替代。
-
-### 验证日常 Agent 版本
-
-Agent 更新后运行 `make -C server test-live`。通过环境变量 `SKYNET_TEST_ADMIN_USERNAME`、`SKYNET_TEST_ADMIN_PASSWORD` 提供独立的应用中心管理员验收账号，通过 `SKYNET_TEST_USERNAME`、`SKYNET_TEST_PASSWORD` 提供独立的普通验收账号。它构建当前工作区的 Agent，连接当前 Compose 项目正在使用的 Gateway，列出本次构建、已批准、运行中的镜像 ID，以及待审申请编号和对应的镜像 ID。版本一致后，用普通验收账号打开会话、读取最近一页并请求更早的消息。首次没有历史时会用真实模型创建一轮样本，后续复用同一用户的数据。测试结束后服务继续运行。涉及模型调用时，用专用账号发送一条新消息验证本次版本。交付时记录实际 Gateway 地址、版本及客户端打开方式；完成手动验收后可用 `./server/control.sh stop` 停止日常服务。
-
-完成 Agent 端到端验收还需执行 `make macos-test-app`，通过 Computer Use 直接打开 `client/test-artifacts/macos/skynet agent test.app`，登录上一步输出的 Gateway 地址并操作本次改动涉及的功能。例如验收历史分页时，选择有多页历史的专用测试账号，打开会话，确认首屏显示最近的消息，再向上翻到开头，核对更早的消息和分页终点。记录实际看到的结果。
-
-要专门验证 Agent 重启前后的真实模型续聊，在仓库根目录执行 `server/tests/integration/live_smoke.sh`。该脚本使用独立的 Compose 项目和测试端口；结束时只清理本轮资源。
-
-若本次镜像尚未提交，使用上面的 `appctl submit` 命令。若待审申请指向本次镜像，在应用中心批准它。若待审的是其他镜像，先核对那条申请的用途，再决定是否驳回。
-
-运行 `node client/tooling/docker-apps-e2e.mjs` 可在随机项目和端口复验在线登记、请求与通知、协议冲突、停用及故障恢复。脚本结束时回收该测试项目的容器和卷。
 
 ## 热更新
 
 热更新仅用于兼容的缺陷修复。新增功能、公开接口、配置、schema、持久数据格式、
-第三方库与 C 模块变更通过重新构建或重启生效，完整编码约束见 [AGENTS.md](../AGENTS.md#热更新编码规范)。
+第三方库与 C 模块变更通过重新构建或重启生效，完整编码约束见[服务端编码与协作规范](../server/编码与协作规范.md#热更新编码规范)。
 
 `develop` 渠道在业务服务启动完成后监听该节点的 `src`。Compose 默认把源码打入镜像，本机源码改动需要重新构建对应镜像。使用源码绑定挂载的开发环境中，保存已有模块的兼容方法修改即可热修；
 其他渠道不自动监听。启用监听器，以及新增或删除源码文件后，需要重启。
@@ -186,18 +200,20 @@ dbgcmd .client_1 HOTFIX client client.user
 | --- | --- |
 | `make format` | 格式化本次改动的自有 Lua、proto 和共享客户端源码，更新协议和令牌生成文件。Mac 另处理 Swift，Linux 跳过 Swift |
 | `make format SCOPE=all` | 格式化全部共享源码，跳过第三方库和构建产物 |
-| `make -C server check-format` | 检查文件换行和行尾空白，其中 Lua 和 proto 与 `make format SCOPE=all` 共用同一份文件清单 |
+| `make -C server check-format` | 检查服务端文件和公共协议的行尾格式，不覆盖仓库根目录或 `docs/` 下的文档 |
 | `make check` | 自动格式化本次共享改动并运行两端基础检查。生成文件只检查，不重写。Mac 另处理 Swift 并运行原生测试 |
 | `make -C server check` | 服务端格式检查、容器内单元测试和集成测试 |
 | `make client-check` | 格式、TypeScript、协议和令牌生成文件、导入边界、共享逻辑和 C++ 核心。Mac 另做 Swift 严格检查与原生测试 |
 | `make client-test` | 实际 JSC 子进程、权限、更新、故障、任务与本地 WebSocket 生命周期。macOS 同时运行公共 C 核心测试 |
 | `make client-test PLATFORM=ios` | 模拟器内独立 JSC VM、移动权限、前后台恢复与真实 WebKit 触控布局 |
+| `make client-e2e` | 用独立 Compose 项目验证应用登记、请求与通知、协议冲突、停用和故障恢复 |
+| `make macos-test-app` | 构建固定标识的 macOS 测试 App，供实际界面验收 |
 | `make check-full` | 两个平台都运行基础回归、服务端集成及 Docker 跨应用验收。Mac 另运行原生集成，Linux 跳过 Swift 和原生测试 |
 | `make -C server test-live` | 容器内的网关探针核对 Agent 镜像、登录和历史分页；界面步骤通过 Computer Use 执行 |
 | `make build` | 服务端镜像和客户端构建。Linux 只生成共享资源 |
 
 服务端集成覆盖 Protobuf 跨 VM、生命周期、RPC、管理命令、热修、工具进程与假模型网关。
-跨应用验收使用开发镜像里的 Docker CLI、Compose、jq 和 OpenSSL，需要本地 Docker socket 和 host 网络，不使用宿主上的 Node 或这些工具。验收容器以宿主用户身份只读挂载仓库，并使用独立的 Compose 项目。
+运行 `make client-e2e` 做 Docker 跨应用验收。它使用开发镜像里的 Docker CLI、Compose、jq 和 OpenSSL，需要本地 Docker socket 和 host 网络，不依赖宿主安装这些工具或 Node.js。验收容器以宿主用户身份只读挂载仓库，使用独立的 Compose 项目和端口，结束时回收测试项目的容器和卷。
 网络探针与 HTTP/SSE 假模型均使用 Lua，运行在独立 Skynet 进程，通过真实网络访问被测服务。
 Shell 包装负责启动、日志与进程回收；自动热修测试只修改临时源码副本。
 仅修改服务端测试或脚本时，验收相应服务端流程，无需运行客户端 E2E。

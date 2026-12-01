@@ -83,8 +83,8 @@ iPhone 窄屏显示单应用，iPad 宽屏支持内部双应用分屏，按实�
 2.5.8 还限制替代桌面/主屏幕环境；“仅在应用内”不等于已确认满足这一条款，
 发行前需结合最终交互、功能说明与审查结果确认，当前布局不作通过审核的保证。
 原生后台只申请完成状态收尾所需的短时间，不声明无限后台运行。
-模拟器通过不代表审核通过；发行前还需真实设备、签名、隐私披露、正式认证与审查资料。
-当前按用户名识别用户的开发网关不作为公开互联网认证方案。
+模拟器通过不代表审核通过。发行前还需真机验收、签名、隐私披露和正式审查资料。
+开发网关已支持密码认证与权限管理。面向公网发行前，仍需完成生产 TLS/WSS 部署、防滥用限流、连接配额和安全审计。部署边界见[配置说明](../CONFIGURATION.md#部署边界)。
 
 依据：[App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/)、
 [UIKit 后台执行](https://developer.apple.com/documentation/uikit/extending-your-app-s-background-execution-time)。

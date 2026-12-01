@@ -5,7 +5,9 @@
 Agent 支持会话恢复、流式消息、模型选择、取消、失败重试及服务器工具记录。
 服务端保留多会话、流式对话、模型选择、工具执行与权限管理能力。
 
-项目尚未发布。服务端按用户名识别用户，聊天数据保存在进程内存。
+项目尚未发布。服务端使用密码认证，按系统角色和应用管理权限控制访问。
+账号、应用目录以及 Agent 聊天记录和偏好保存在 MongoDB，登录会话保存在 Gateway 内存。
+云端项目文件保存在服务端工作卷，本机项目文件留在用户授权的目录中。
 客户端支持 macOS 与 iPhone/iPad 模拟器，移动端用于远程开发，真机与发行签名另行验收。
 
 ## 快速开始
@@ -23,15 +25,16 @@ make check
 
 ```bash
 cp server/.env.example server/.env
-# 在 server/.env 中填写模型 API Key、管理员令牌和 MongoDB 管理员密码 MONGO_ROOT_PASSWORD
+# 在 server/.env 中填写模型 API Key 和 MongoDB 管理员密码 MONGO_ROOT_PASSWORD
 ./server/start.sh
 # 首次部署 Agent 时提交本地镜像，命令会返回申请编号
 ./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
-在另一终端运行 `make dev` 启动客户端。连接已有网关时，可以直接从这一步开始。
-打开宿主后填写服务器地址和用户名。登录成功后进入工作区，Agent 自动使用这份身份。
-默认网关为 `ws://127.0.0.1:18787/agent`。在「应用中心 → 服务管理」用管理员令牌解锁，找到 Agent 的待审申请并点击「批准」。状态变为「运行中」后即可使用 Agent。
+在 Mac 的另一终端运行 `make dev` 启动客户端。连接已有网关时，可以直接从这一步开始。
+本机默认网关地址为 `ws://127.0.0.1:18787/agent`。填写网关地址、用户名和密码登录，Agent 自动使用这份身份。
+网关尚未初始化时，按[首次创建账号](docs/DEVELOPMENT.md#首次创建账号)从 Gateway 日志获取注册 key，注册首个超级管理员。
+用该账号打开「应用中心 → 服务管理」，批准待审的 Agent 申请。状态变为「运行中」后即可使用 Agent。
 空库启动时只有 MongoDB、App Center 和 Gateway。应用目录、审批和期望启停状态保存在 MongoDB 中，重启会恢复之前的选择。其他应用使用相同的提交流程，见[接入新应用](docs/DEVELOPMENT.md#接入新应用)。
 服务管理使用 `./server/control.sh status|stop|force-stop`。客户端通过系统菜单或 `⌘Q` 退出。
 连接配置、权限范围与恢复规则见 [Agent 客户端](docs/architecture/CLIENT_AGENT.md)。

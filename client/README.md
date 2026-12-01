@@ -10,6 +10,8 @@ apps/host/          macOS/iOS 入口、原生视图与平台接线
 native/apple/      苹果平台资源、Actor 与生命周期
 native/core/       平台无关工作区状态规则
 builtins/          设置、应用中心与 Agent 对话，各自包含 manifest、runtime 与 view
+packages/workspace Astryx 桌面、Dock、后台与分屏工作区
+packages/host-bridge 与 UI 无关的宿主通信接口、快照缓存与订阅租约
 packages/contracts 消息、清单和状态契约
 packages/app-sdk   Web 表现桥接、快照订阅、Astryx 主题与错误界面
 packages/app-runtime 同步 Actor 定义

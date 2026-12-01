@@ -7,9 +7,10 @@
 
 网关通过 WebSocket 提供接口。模型对话、会话历史、模型配置和 API Key 位于服务端，
 Agent 容器启动时创建配置数量的 `agent` 服务，每个实例在独立 Skynet Lua VM 中运行。
-同一用户名的所有连接路由到同一实例。实例按用户分别保存会话、桌面设备和生成任务，直到服务器重启。
-连接断开不删除会话或停止生成。客户端 Agent 已通过宿主持有的二进制 WebSocket 接入；
-业务缓存与重连规则见 [Agent 客户端](CLIENT_AGENT.md)。
+同一用户名的所有连接路由到同一实例。账号保存在平台库，Agent 的会话历史、偏好和项目元数据保存在 Agent 专属 MongoDB 库。
+云端项目文件保存在工作卷，本机项目文件留在已授权的目录中。在线连接、当前桌面设备绑定和运行中的生成任务属于内存状态。
+客户端断开连接不会删除历史，也不会自动停止服务端生成。客户端 Agent 通过宿主持有的二进制 WebSocket 接入。
+业务缓存与重连规则见[Agent 客户端](CLIENT_AGENT.md)。
 用户名区分大小写，长度为 1–32 个 Unicode 字符。
 
 ## 术语与职责
@@ -49,15 +50,24 @@ flowchart LR
 
 ## 服务生命周期
 
+### 节点编排与数据库分配
+
 每个 Skynet 容器内的 `main` 持有该节点的协议和服务地址。Compose 等 MongoDB 就绪后启动 App Center，其注册接口就绪后启动 Gateway。
 每个节点在业务服务之前启动本机唯一的 `.database`，通过 Skynet 原生 MongoDB 驱动建立连接。各服务通过本机 RPC 读写集合，关服时在业务服务退出后断开连接。
-首次批准时，App Center 在 `database_request` 保存私有重试种子和审批上下文。本机 `.database` 创建并验证专属账号，用该账号在目标库创建空集合。成功后，App Center 一次写入 `database` 和批准版本，同时清除重试信息。若写回前重启，同一申请会复用原账号完成审批。启动时 App Center 通过标准输入将凭据交给部署脚本，业务节点从 `config.database` 获取连接参数。
-App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除；下一次批准会把这个标签移到新版本。Agent 在独立的 Compose 项目中运行。应用中心先启动受信任的项目执行服务，再启动获批的 Agent 镜像。停用时先排空 Agent，再停止执行服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由 `app_routes` 接收应用目录并建立本机代理。
+首次批准时，App Center 在 `database_request` 保存私有重试种子和审批上下文。本机 `.database` 创建并验证专属账号，再用该账号在目标库创建空集合 `_app_center`。
+成功后，App Center 一次写入 `database` 和批准版本，同时清除重试信息。创建失败时申请仍待审。若写回前重启，同一申请会复用原分配信息重试。
+启动时 App Center 通过标准输入将凭据交给部署脚本，业务节点从 `config.database` 获取连接参数。
+停用、重启和升级沿用原库。下架时撤销专属账号，将库名记入 `archived_databases`，保留旧库数据。重新批准时分配新库。
 
-应用中心和项目执行服务都从 `server/src/lualib/docker/` 调用 Docker Engine 和 Compose。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
+App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
+Agent 在独立的 Compose 项目中运行。应用中心先启动受信任的项目执行服务，再启动获批的 Agent 镜像。停用时先排空 Agent，再停止执行服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由 `app_routes` 接收应用目录并建立本机代理。
+
+应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 正常关服时，App Center 冻结应用变更并等最后的通知和工具回执交付，然后关闭各应用。Gateway 的连接保持到排空结束。
 应用注册和网关获取目录有就绪期限，失败的应用按退避间隔重试。正常关闭保留服务 VM 至进程结束。清理成功退出 0，清理失败退出 1；
 显式强制关闭跳过清理并退出 1。进程重启由外部管理器负责。
+
+### 服务目录与模块加载
 
 | 目录 / 服务                                     | 职责                                                        |
 | ----------------------------------------------- | ----------------------------------------------------------- |
@@ -71,7 +81,7 @@ App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID
 | `service/gateway/gateway.lua` / `gateway`       | 单例监听和新连接分发                                        |
 | `service/websocket/websocket.lua` / `websocket` | 连接生命周期、编解码、协议守卫、写队列和消息路由            |
 | `service/logind/logind.lua` / `logind`          | 编排认证、绑定、登录响应和失败关闭                  |
-| `service/user_manager/init.lua` / `user_manager` | 负责账号、会话、注册开关与两层角色                  |
+| `service/user_manager/init.lua` / `user_manager` | 管理账号、登录会话、注册开关、系统角色与应用管理权限 |
 | `service/client/client.lua` / `client`          | 用户集合、连接路由和更新推送                                |
 | `service/client/user.lua`                       | 网关持有的用户身份与连接 |
 | `service/app/app_center/`、`center_main.lua`     | 应用申请与审批、容器启停、节点注册和路由发布 |
@@ -96,6 +106,8 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 业务类的 `commands` 把公开命令映射到方法名，执行时动态查找方法；`ctor` 和私有方法不会直接暴露。
 方法第一参是 `{source, session}` 上下文，后面是业务参数。基础层只对同步调用发送返回值，
 返回格式为 `状态码, 业务结果...`；Lua 异常会被记录并转换为 `call_fail`。
+
+### 启停边界与热更新
 
 初始化只能执行一次。服务就绪前拒绝业务命令；初始化期间仅放行 `initializing_commands` 显式登记的
 命令。main 在启动时接受显式强制关服。关闭由初始化所有者发起并保持幂等。
@@ -132,6 +144,8 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 各 VM 的更新结果独立，不保证跨 VM 同时生效。
 节点关闭先停止监听并等待在途批次结束，之后再清理业务服务。
 
+### 内部 RPC 与节点控制
+
 内部调用使用 `rpc.call`、`call_no_timeout` 和 `send`。`call` 有默认超时，`call_no_timeout`
 用于无超时等待服务初始化和清理完成。RPC 不自动重试：超时表示调用方停止等待，远端仍可能完成。
 `send` 成功仅表示消息已交给 Skynet，不能当作远端执行确认。
@@ -152,7 +166,7 @@ sequenceDiagram
     participant A as client
     participant P as agent
     G->>W: accept(fd, address, logind)
-    C->>W: LoginReq(username)
+    C->>W: LoginReq(username, credential)
     W->>L: call handle_request(connection_id, ...)
     L->>D: 验证凭据或处理显式注册
     D-->>L: 用户身份
@@ -188,6 +202,7 @@ WebSocket 只按连接是否绑定 client 服务选择路由。未绑定时同�
 `logind` 不保存连接级登录状态，也不参与登录后的转发。
 
 登录严格按 `user_manager.login → client.open → websocket.bind_client → websocket.send_response(LoginRes)` 编排。普通登录不会自动创建账号。已登录连接只接受显式登记的管理协议，Gateway 每次转发应用请求都附上该用户对目标应用的当前管理员权限。
+系统角色有普通用户、系统管理员和超级管理员。应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
 绑定先于成功响应，客户端收到成功响应后可以立即发送业务消息。失败时先同步写响应，再关闭连接；
 绑定前失败由 logind 清理该连接订阅，绑定后断线或写入失败由 WebSocket 通知 client 服务。
 调用超时或处理结果不是 `true` 时，WebSocket 以 1011 关闭连接。
@@ -207,8 +222,9 @@ WebSocket 校验公共帧类别和请求编号。网关的 `app_routes` 从 App 
 事件缓存在所属应用节点。App Center 按游标收取事件并发给 Gateway，Gateway 按目标用户、连接和实例代次投递。
 
 管理员停用应用时，主服先撤回新请求的路由。已使用该代次的连接进入收尾状态，Agent 此时只接受已有连接的桌面工具回执。
-应用取消任务、确认最后的通知已投递后退出，App Center 通过 Docker 确认退出状态。再次启用时生成新的代次，用户保留登录和工作目录文件，Agent 从空会话开始。
-应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 重启容器，等待新实例通过注册握手。
+应用取消任务、确认最后的通知已投递后退出，App Center 通过 Docker 确认退出状态。再次启用时生成新的代次，沿用专属库和工作卷，Gateway 的登录会话不受影响。
+Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架后再批准分配新的空库，旧库和工作卷仍保留。
+应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 重启容器，等待新实例通过注册握手。单独重启 Gateway 会清除内存中的登录会话，需要重新登录，但不会停止运行中的 Agent。
 
 Agent 服务校验路由来源和用户 ID，再从 `agent.handler.REQUEST` 动态查找方法。
 返回结果只发给请求连接。应用通知由 client 按来源服务和用户筛选订阅者，桌面工具通知还限定连接 ID。
@@ -228,7 +244,7 @@ main 在整个进程生命周期内存活，不提前释放 schema。
 
 ### Protobuf 编解码
 
-Gateway 加载 `login.proto`。App Center 加载 `app_center/schema.proto`，由自己的节点处理目录与审批请求。客户端宿主通过 `platform.proto` 一起加载这两份协议。业务应用加载镜像内 `APP_SCHEMA` 指定的入口，例如 `agent/schema.proto`。
+Gateway 加载 `gateway.proto`，它汇集 `login.proto` 和 `user_management/schema.proto`。App Center 加载 `app_center/schema.proto`，由自己的节点处理目录与审批请求。客户端宿主的 `platform.proto` 汇集 Gateway 与 App Center 的协议。业务应用加载镜像内 `APP_SCHEMA` 指定的入口，例如 `agent/schema.proto`。
 
 业务服务在初始化阶段调用 `attach()`，随后按完整消息类型名编解码，例如：
 
@@ -240,6 +256,7 @@ protobuf.attach()
 
 local data = protobuf.encode("skynet.agent.v1.LoginReq", {
     username = "example",
+    password = "example-password",
 })
 local message = protobuf.decode("skynet.agent.v1.LoginReq", data)
 ```
@@ -262,12 +279,18 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 
 | 请求                                                   | 成功内容                           |
 | ------------------------------------------------------ | ---------------------------------- |
-| `LoginReq(username)`                                   | `identity` 中的用户名和用户 ID |
+| `LoginRegistrationStatusReq`                           | 登录前查询网关是否待初始化或开放注册 |
+| `LoginReq(username, credential)`                       | 用户身份、网关版本和消息上限。密码登录或注册时另返回 `resume_token` |
+| `LoginAgentTicketReq`                                  | 已登录的宿主取得供内置 Agent 建连的一次性票据 |
+| `LoginLogoutReq`                                       | 已登录的宿主撤销当前登录会话 |
 | `AgentSnapshotReq`                                     | 用户设置、设备、云端项目和会话摘要 |
 | `AgentSessionHistoryReq(session_id, before?)` | 按时间从早到晚排列的一页消息 |
 | `AgentChatReq(session_id?, text, retry_run_id?, model_id?)` | 接受确认和 `ChatSession`           |
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
+
+按[登录协议](../../common/proto/login.proto)，`LoginReq` 需要从 `password`、`registration`、`resume_token` 和 `agent_ticket` 中选一种凭据。
+`resume_token` 仅恢复 Gateway 内存中未过期的登录会话，不延长原有效期。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
 `AgentSnapshot.chat_sessions` 是 `ChatSession` 列表，允许为空。每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；`model_id`、`permission_model_id` 为该会话的实际模型 ID。
@@ -311,8 +334,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 ## 安全与验证
 
 控制台仅在回环地址监听。WebSocket 路径在握手阶段校验，模型密钥不进入客户端。
-Gateway 使用密码认证和服务器侧权限校验。远程接入由反向代理提供 WSS，直接使用 WS 时仅监听本机回环。
-新客户端尚未接入本机执行；WSS 证书配置由反向代理管理。
+Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。远程接入由反向代理提供 WSS 并管理证书，直接使用 WS 时仅监听本机回环。
 
 测试入口、真实模型凭据和产物位置见[测试与验收](../DEVELOPMENT.md#测试与验收)，
 验收层级以[公共编码与协作规范](../../编码与协作规范.md#测试用例)为准，
@@ -350,7 +372,7 @@ macOS 客户端通过 Swift 绑定同一 C ABI，在原生宿主授权的本机�
 执行时复查已准备的动作、参数、实际目录和授权标识。调用 ID 去重，断线不自动重放。
 关闭远程撤销旧授权、停止远程来源进程；控制与状态回收仍可完成，本机来源进程继续。
 桌面断线会终止其进程；服务器以结果未确认结束任务，重连恢复设备状态。
-当前沿用用户名识别，不增加配对或账号认证；远程开关按用户名和设备持久保存。
+远程执行开关由原生宿主按登录账号和设备持久保存。
 
 macOS 使用 Seatbelt。Docker 部署通过私有 Unix socket 向项目执行服务申请容器，使用已批准并实际运行的 Agent 镜像。执行服务通过 Agent 自己的 Compose 清单按需启动一次性 `workspace` 服务实例。Docker 在 Agent 分组下显示「项目名-短编号」，中文转为拼音，`io.skynet.project-name` 标签保留完整的侧栏显示名。编号从项目标识摘要取前四位，重名时延长。同一账号的同一项目按完整标识复用实例，项目改名在下次创建容器时生效。每个容器通过 Docker volume subpath 单独挂载本项目到 `/workspace`。同项目会话共享文件，进程和终端按会话编号管理。工具准备、规则读取、补丁和 Shell 都在容器内运行，权限模型和会话记录使用容器路径。普通 Shell 追加 Landlock 限制，获批的命令也留在项目容器内。容器单独配置环境、只读根文件系统和临时目录。最后一个操作结束 60 秒后回收容器，移除项目时先回收容器再清理文件。执行服务下线时工具调用失败，重启后清理本部署遗留的执行容器。
 

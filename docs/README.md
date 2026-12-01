@@ -7,12 +7,16 @@
 - [开发指南](DEVELOPMENT.md)：环境准备、开发运行、构建、测试、服务管理与热修操作。
 - [配置说明](CONFIGURATION.md)：环境文件、渠道、模型、工具权限和客户端连接。
 - [编码与协作规范](../编码与协作规范.md)：编码习惯、审查和测试验收要求。
-- [隐式约定](../隐式约定.md)：客户端协议与请求分发约定。
-- [Agent 编码约束](../AGENTS.md)：跨平台与热更新约束。
+- [隐式约定](../隐式约定.md)：跨端命名、组件版本、公共协议与 Lua 枚举约定。
+- [仓库公共规范](../AGENTS.md)：项目协作、讨论规则与分层阅读入口。
+- [客户端规范](../client/AGENTS.md)：客户端架构、开发与验收要求。
+- [服务端规范](../server/AGENTS.md)：服务端架构、开发与热更新要求。
+- [项目经验](../LESSONS.md)：按主题查找已验证的经验和强制检查。
 
 ## 架构与接口
 
 - [客户端运行时](architecture/CLIENT_RUNTIME.md)：Actor、表现订阅、生命周期与并发规则。
+- [客户端平台接入](architecture/CLIENT_PLATFORMS.md)：支持平台、构建入口与发行边界。
 - [Agent 客户端](architecture/CLIENT_AGENT.md)：会话、流式任务、服务器连接与恢复边界。
 - [Agent WebSocket 网关](architecture/AGENT_GATEWAY.md)：服务生命周期、会话同步、二进制协议和工具执行。
 - [Agent 提示词](architecture/PROMPTS.md)：提示词、项目规则、对话历史与 Agent 接入示例。
