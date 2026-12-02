@@ -4,15 +4,13 @@ import {
     appStatusMeta,
     buildAboutAppRows,
     capabilitiesSummary,
-    filterInstalledApps,
     formatDiagnosticSummary,
     formatVersion,
     isolationLabel,
-    permissionLabel,
     platformLabel,
     searchSettings,
     sectionMeta,
-    summarizeInstalledApps,
+    groupApps,
 } from "../builtins/settings/src/presentation";
 
 function makeApp(overrides: Partial<AppSummary> = {}): AppSummary {
@@ -21,7 +19,9 @@ function makeApp(overrides: Partial<AppSummary> = {}): AppSummary {
         name: "Agent",
         version: "1.1.0",
         build: "abc123",
-        builtin: true,
+        source: "builtin",
+        size: 0,
+        networkOrigins: [],
         permissions: ["user.identity"],
         status: "running",
         pid: 4201,
@@ -50,7 +50,7 @@ describe("settings presentation helpers", () => {
             "about",
         ]);
         expect(searchSettings("不存在的关键词")).toEqual([]);
-        expect(sectionMeta("apps").label).toBe("应用管理");
+        expect(sectionMeta("apps").label).toBe("应用");
     });
 
     it("formats versions, status metadata, and human-friendly permission labels", () => {
@@ -77,32 +77,27 @@ describe("settings presentation helpers", () => {
             label: "未运行",
             badgeVariant: "neutral",
         });
-
-        expect(permissionLabel("host.preferences")).toBe("读写外观与系统偏好");
-        expect(permissionLabel("host.apps")).toBe("管理本地已安装应用");
-        expect(permissionLabel("user.identity")).toBe("读取当前登录用户身份");
-        expect(permissionLabel("custom.scope")).toBe("custom.scope");
     });
 
-    it("summarizes and filters installed apps by status, source, and multi-token query", () => {
+    it("groups built-in, catalog, and developer apps for read-only settings", () => {
         const apps: AppSummary[] = [
             makeApp({
                 id: "agent",
                 name: "Agent",
-                builtin: true,
+                source: "builtin",
                 status: "running",
             }),
             makeApp({
                 id: "settings",
                 name: "设置",
-                builtin: true,
+                source: "builtin",
                 status: "running",
                 permissions: ["host.preferences", "host.apps"],
             }),
             makeApp({
                 id: "notes",
                 name: "随手记",
-                builtin: false,
+                source: "catalog",
                 status: "failed",
                 permissions: ["user.identity"],
                 error: "启动崩溃",
@@ -110,43 +105,21 @@ describe("settings presentation helpers", () => {
             makeApp({
                 id: "timer",
                 name: "计时器",
-                builtin: false,
+                source: "local",
                 status: "stopped",
                 permissions: [],
             }),
         ];
 
-        expect(summarizeInstalledApps(apps)).toEqual({
-            total: 4,
-            running: 2,
-            builtin: 2,
-            thirdParty: 2,
-            failed: 1,
-        });
-        expect(
-            filterInstalledApps(apps, "running", "").map((a) => a.id),
-        ).toEqual(["agent", "settings"]);
-        expect(
-            filterInstalledApps(apps, "builtin", "").map((a) => a.id),
-        ).toEqual(["agent", "settings"]);
-        expect(
-            filterInstalledApps(apps, "third-party", "").map((a) => a.id),
-        ).toEqual(["notes", "timer"]);
-        expect(
-            filterInstalledApps(apps, "failed", "").map((a) => a.id),
-        ).toEqual(["notes"]);
-        expect(
-            filterInstalledApps(apps, "all", "偏好 设置").map((a) => a.id),
-        ).toEqual(["settings"]);
-        expect(
-            filterInstalledApps(apps, "third-party", "notes 身份").map(
-                (a) => a.id,
-            ),
-        ).toEqual(["notes"]);
-        expect(
-            filterInstalledApps(apps, "all", "扩展").map((a) => a.id),
-        ).toEqual(["notes", "timer"]);
-        expect(filterInstalledApps(apps, "all", "不存在")).toEqual([]);
+        const grouped = groupApps(apps);
+        expect(grouped.builtin.map((app) => app.id)).toEqual([
+            "agent",
+            "settings",
+        ]);
+        expect(grouped.installed.map((app) => app.id)).toEqual([
+            "notes",
+            "timer",
+        ]);
     });
 
     it("describes platform capabilities and builds merged about version rows", () => {
@@ -199,7 +172,7 @@ describe("settings presentation helpers", () => {
                 name: "离线应用",
                 version: "0.9.0",
                 build: "",
-                builtin: false,
+                source: "local",
             }),
         ];
 

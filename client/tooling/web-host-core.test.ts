@@ -48,7 +48,10 @@ const deliver = (socket: FakeSocket, frame: string | Uint8Array) =>
             .buffer as ArrayBuffer,
     });
 
-function gateway(login: (id: number) => string | Uint8Array) {
+function gateway(
+    login: (id: number) => string | Uint8Array,
+    catalog?: (id: number) => string | Uint8Array,
+) {
     const sockets: FakeSocket[] = [];
     const factory = () => {
         const socket: FakeSocket = {
@@ -63,6 +66,8 @@ function gateway(login: (id: number) => string | Uint8Array) {
                 const { app, id } = readFrame(toBase64(bytes));
                 if (app === "login")
                     queueMicrotask(() => deliver(socket, login(id)));
+                else if (app === "app-center" && catalog)
+                    queueMicrotask(() => deliver(socket, catalog(id)));
                 else if (app === "user-management")
                     queueMicrotask(() =>
                         deliver(
@@ -99,10 +104,12 @@ async function harness(
         entry = {},
         records = new Map<string, unknown>(),
         login = accepted,
+        catalog,
     }: {
         entry?: Partial<AppEntry>;
         records?: Map<string, unknown>;
         login?: (id: number) => string | Uint8Array;
+        catalog?: (id: number) => string | Uint8Array;
     } = {},
 ) {
     const path = process.env.SKYNET_WORKSPACE_WASM;
@@ -115,6 +122,8 @@ async function harness(
         name: "Agent",
         version: "1",
         build: "fixture",
+        size: 0,
+        networkOrigins: [],
         permissions: ["network"],
         defaults: {},
         actions: {},
@@ -133,7 +142,7 @@ async function harness(
     };
     const seen: Input[] = [];
     const events: string[] = [];
-    const network = gateway(login);
+    const network = gateway(login, catalog);
     const host = new HostCore(
         url,
         new Map([[app.id, app]]),
@@ -264,7 +273,8 @@ describe("browser host actors", () => {
         );
         await fixture.host.appRequest("agent", "command", { name: "noop" });
         expect(fixture.state().pendingTasks).toEqual([]);
-        await fixture.host.command("restart", { appId: "agent" });
+        await fixture.host.command("close", { appId: "agent" });
+        await fixture.host.command("open", { appId: "agent" });
         await vi.waitFor(() =>
             expect(fixture.host.snapshot().apps[0].status).toBe("running"),
         );
@@ -381,6 +391,67 @@ describe("browser host saved state", () => {
             a: 1,
             draft: "",
         });
+    });
+});
+
+describe("browser App Center catalog", () => {
+    // Each catalog page reports the next cursor until the third page; time advances per page.
+    function pagedCatalog() {
+        const paging = { pages: 0, delay: 0 };
+        const respond = (id: number) => {
+            paging.pages += 1;
+            vi.setSystemTime(Date.now() + paging.delay);
+            return encodePacket("AppCenterListRes", id, {
+                ret: 1,
+                administrator: false,
+                catalog: [
+                    {
+                        app_id: "app-" + paging.pages,
+                        name: "应用 " + paging.pages,
+                        online: true,
+                    },
+                ],
+                next_app_id: paging.pages < 3 ? "app-" + paging.pages : "",
+            });
+        };
+        return { paging, respond };
+    }
+
+    it("merges every page into one catalog", async () => {
+        const { paging, respond } = pagedCatalog();
+        const fixture = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            { entry: { id: "app-center", name: "应用中心" }, catalog: respond },
+        );
+        await fixture.open();
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const listed = (await fixture.host.appRequest(
+            "app-center",
+            "app-center.list",
+            {},
+        )) as { catalog: { app_id: string }[] };
+        expect(listed.catalog.map((item) => item.app_id)).toEqual([
+            "app-1",
+            "app-2",
+            "app-3",
+        ]);
+        expect(paging.pages).toBe(3);
+    });
+
+    it("stops paging after 45 seconds so the host answers before the app's own wait", async () => {
+        const { paging, respond } = pagedCatalog();
+        const fixture = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            { entry: { id: "app-center", name: "应用中心" }, catalog: respond },
+        );
+        await fixture.open();
+        vi.useFakeTimers({ toFake: ["Date"] });
+        paging.delay = 30_000;
+        await expect(
+            fixture.host.appRequest("app-center", "app-center.list", {}),
+        ).rejects.toThrow("应用中心目录读取超时");
+        // The second page lands at 60 s; no third request is sent.
+        expect(paging.pages).toBe(2);
     });
 });
 

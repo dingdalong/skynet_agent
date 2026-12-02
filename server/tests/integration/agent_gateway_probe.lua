@@ -102,7 +102,12 @@ local function app_center_flow(login, config)
     end
     assert(agent_addresses():find(".agent_2", 1, true))
     local public = reader:request("AppCenterListReq")
-    support.same(public.names, { "Agent", "应用中心" })
+    support.equal(#public.catalog, 2)
+    support.equal(public.catalog[1].app_id, "agent")
+    support.equal(public.catalog[1].online, true)
+    assert(reader:request("AppCenterClientPackageFileReq", {
+        app_id = "agent", path = "manifest.json", max_bytes = 4096,
+    }).ret ~= 1)
     support.equal(#(public.services or {}), 0)
     local change = { app_id = "agent", enabled = false }
     assert(reader:request("AppCenterSetReq", change).ret ~= 1)
@@ -131,7 +136,7 @@ local function app_center_flow(login, config)
     end
     assert(observer:request("AgentExecutionResultReq", receipt).ret ~= 1)
     support.equal(last(reader:wait_run(active.run_id)).status, enum.message_status.cancelled)
-    support.same(reader:request("AppCenterListReq").names, { "应用中心" })
+    support.equal(reader:request("AppCenterListReq").catalog[1].online or false, false)
     assert(peer:request("AgentSnapshotReq").ret ~= 1)
     assert(reader:request("AgentChatReq", { text = "已下线" }).ret ~= 1)
     support.equal(admin:request("AppCenterSetReq", change).ret, 1)
@@ -378,7 +383,7 @@ function M.run(config)
         end
         if config.mode == "offline_restart" then
             local admin = fixture_admin()
-            support.same(admin:request("AppCenterListReq").names, { "应用中心" })
+            support.equal(admin:request("AppCenterListReq").catalog[1].online or false, false)
             assert(admin:request("AgentSnapshotReq").ret ~= 1)
             local file <close> = assert(io.open(config.server_log))
             assert(not file:read("a"):find("LAUNCH snlua agent", 1, true), "已下线的 Agent 在重启时被创建")

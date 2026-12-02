@@ -50,7 +50,8 @@ public final class AppAssets: NSObject, WKURLSchemeHandler {
     }
     public func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url, url.host == host,
-            let decoded = url.path.removingPercentEncoding, !decoded.contains(".."),
+            let decoded = url.path(percentEncoded: true).removingPercentEncoding, decoded.hasPrefix("/"),
+            AppCatalog.safePath(String(decoded.dropFirst())),
             files.contains(String(decoded.dropFirst()))
         else {
             urlSchemeTask.didFailWithError(HostError("path", "Asset path denied"))

@@ -2,6 +2,14 @@
 set -eu
 umask 077
 action=$1
+case "$action" in
+    package)
+        printf '{"value":{"image_id":"fixture"}}\n' > "$5"
+        exit 0 ;;
+    package-cleanup)
+        printf '{"value":{}}\n' > "$5"
+        exit 0 ;;
+esac
 [ "$2" = agent ]
 state=$FIXTURE_DIR/native-container
 pid=
@@ -30,7 +38,7 @@ case "$action" in
             sleep 0.1
         done
         rm -f "$state" ;;
-    inspect|resolve|retain|remove) ;;
+    inspect|retain|remove) ;;
     *) exit 2 ;;
 esac
 if running; then

@@ -1,0 +1,141 @@
+import {
+    Banner,
+    Button,
+    DropdownMenu,
+    EmptyState,
+    OverflowList,
+    ToggleButton,
+    ToggleButtonGroup,
+    VStack,
+} from "@astryxdesign/core";
+import {
+    ServiceCard,
+    ServiceSkeletonList,
+    ServiceSummaryStrip,
+} from "./AppCenterViews";
+import {
+    filterServices,
+    summarizeServices,
+    type Service,
+    type ServiceFilter,
+} from "./presentation";
+
+const filters: { id: ServiceFilter; label: string }[] = [
+    { id: "all", label: "全部" },
+    { id: "pending", label: "待审" },
+    { id: "running", label: "运行中" },
+    { id: "stopped", label: "已停止" },
+    { id: "attention", label: "需关注" },
+];
+
+export function ServicesPage({
+    services,
+    query,
+    loading,
+    filter,
+    onFilter,
+    busyId,
+    onInspect,
+    onToggle,
+    onReview,
+    onRemove,
+    onClear,
+}: {
+    services: Service[];
+    query: string;
+    loading: boolean;
+    filter: ServiceFilter;
+    onFilter: (value: ServiceFilter) => void;
+    busyId?: string;
+    onInspect: (service: Service) => void;
+    onToggle: (service: Service, enable: boolean) => void;
+    onReview: (service: Service, accept: boolean) => void;
+    onRemove: (service: Service) => void;
+    onClear: () => void;
+}) {
+    const summary = summarizeServices(services);
+    const visible = filterServices(services, query, filter);
+    return (
+        <VStack gap={4} width="100%">
+            <ServiceSummaryStrip summary={summary} />
+            {summary.pending > 0 && filter !== "pending" && (
+                <Banner
+                    status="warning"
+                    title={summary.pending + " 项上架申请待处理"}
+                    description="审核镜像与客户端包后再批准。"
+                    endContent={
+                        <Button
+                            label="查看待审"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => onFilter("pending")}
+                        />
+                    }
+                />
+            )}
+            <ToggleButtonGroup
+                label="按状态筛选服务"
+                value={filter}
+                onChange={(value) =>
+                    onFilter((value ?? "all") as ServiceFilter)
+                }
+            >
+                <OverflowList
+                    gap={1.5}
+                    behavior="observeParent"
+                    overflowRenderer={(items) => (
+                        <DropdownMenu
+                            button={{
+                                label: "更多筛选",
+                                variant: "ghost",
+                                size: "sm",
+                            }}
+                            items={items.map(({ index }) => ({
+                                id: filters[index].id,
+                                label: filters[index].label,
+                                onClick: () => onFilter(filters[index].id),
+                            }))}
+                        />
+                    )}
+                >
+                    {filters.map((item) => (
+                        <ToggleButton
+                            key={item.id}
+                            value={item.id}
+                            label={item.label}
+                            size="sm"
+                        />
+                    ))}
+                </OverflowList>
+            </ToggleButtonGroup>
+            {loading ? (
+                <ServiceSkeletonList />
+            ) : visible.length ? (
+                visible.map((service) => (
+                    <ServiceCard
+                        key={service.app_id}
+                        service={service}
+                        busy={!!busyId}
+                        rowBusy={busyId === service.app_id}
+                        onInspect={() => onInspect(service)}
+                        onChange={(enable) => onToggle(service, enable)}
+                        onReview={(accept) => onReview(service, accept)}
+                        onRemove={() => onRemove(service)}
+                    />
+                ))
+            ) : (
+                <EmptyState
+                    title="没有找到匹配的服务"
+                    actions={
+                        <Button
+                            label="重置筛选"
+                            size="sm"
+                            variant="secondary"
+                            onClick={onClear}
+                        />
+                    }
+                />
+            )}
+        </VStack>
+    );
+}

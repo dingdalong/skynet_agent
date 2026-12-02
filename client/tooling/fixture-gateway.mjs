@@ -1,6 +1,6 @@
 import { receiver, sendGateway } from "./gateway-wire.mjs";
 import { WebSocketServer } from "ws";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { loadProtocol } from "./load-protocol.mjs";
 
 const schema = await loadProtocol();
@@ -13,6 +13,8 @@ const messageHash = (name) => {
 const names = [
     "LoginReq",
     "AppCenterListReq",
+    "AppCenterClientPackageFileReq",
+    "AppCenterReviewReq",
     "LoginAgentTicketReq",
     "LoginRegistrationStatusReq",
     "LoginLogoutReq",
@@ -26,6 +28,54 @@ const names = [
     "AgentMessageCancelReq",
     "AgentSessionModelSetReq",
 ];
+const sha = (data) => createHash("sha256").update(data).digest("hex");
+function clientPackage(id, version, origins, broken = false) {
+    const files = {
+        "ui/index.html": Buffer.from("<!doctype html><title>日历</title>"),
+        "runtime.js": Buffer.from(
+            "globalThis.SkynetApp = {initialState: () => ({count:0}), reduce: (s, c) => ({state:{count:s.count+1}, result:s.count+1})};",
+        ),
+        "large.bin": Buffer.alloc(525001, 42),
+    };
+    const permissions = ["storage", "network"];
+    const manifest = {
+        id,
+        name: id === "calendar" ? "日历" : "损坏的包",
+        version,
+        schemaVersion: 1,
+        stateVersion: 1,
+        minimumHostVersion: 1,
+        permissions,
+        networkOrigins: origins,
+        actions: {},
+        files: Object.fromEntries(
+            Object.entries(files).map(([path, data]) => [path, sha(data)]),
+        ),
+    };
+    if (broken) manifest.files["runtime.js"] = "0".repeat(64);
+    files["manifest.json"] = Buffer.from(JSON.stringify(manifest));
+    const digest = sha(files["manifest.json"]);
+    return {
+        files,
+        client: {
+            version,
+            build: digest.slice(0, 12),
+            digest,
+            permissions,
+            network_origins: origins,
+            description: "离线日历",
+            size: Object.values(files).reduce((n, item) => n + item.length, 0),
+        },
+    };
+}
+const calendar = [
+    clientPackage("calendar", "1.0.0", ["wss://calendar.example.test"]),
+    clientPackage("calendar", "1.0.1", [
+        "wss://calendar.example.test",
+        "wss://calendar-new.example.test",
+    ]),
+];
+const broken = clientPackage("broken", "1.0.0", [], true);
 const send = (socket, name, id, body) => {
     const type = schema.lookupType(`skynet.agent.v1.${name}`);
     const payload = type.encode(type.create(body)).finish();
@@ -69,6 +119,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         let administrator = false;
         let token;
         let agentEnabled = true;
+        let calendarVersion = 0;
         const id = randomUUID();
         const snapshot = {
             username: "native-agent",
@@ -201,7 +252,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     });
                 }
                 send(socket, "LoginRes", requestId, {
-                    max_message_bytes: 3 * 1024 * 1024,
+                    max_message_bytes: request.username.startsWith("catalog-")
+                        ? 65536
+                        : 3 * 1024 * 1024,
                     resume_token: request.agent_ticket ? undefined : token,
                     ret: 1,
                     identity: {
@@ -214,7 +267,35 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             if (name === "AppCenterListReq") {
                 send(socket, "AppCenterListRes", requestId, {
                     ret: 1,
-                    names: ["Agent", "应用中心", "日历"],
+                    catalog: [
+                        {
+                            app_id: "agent",
+                            name: "Agent",
+                            online: agentEnabled,
+                            version: agentEnabled ? "1.0.0" : "",
+                        },
+                        {
+                            app_id: "app-center",
+                            name: "应用中心",
+                            online: true,
+                            version: "1.3.0",
+                        },
+                        {
+                            app_id: "calendar",
+                            name: "日历",
+                            online: false,
+                            client: calendar[calendarVersion].client,
+                        },
+                        ...(snapshot.username === "catalog-fixture"
+                            ? [
+                                  {
+                                      app_id: "broken",
+                                      name: "损坏的包",
+                                      client: broken.client,
+                                  },
+                              ]
+                            : []),
+                    ],
                     administrator,
                     services: administrator
                         ? [
@@ -239,6 +320,58 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                           ]
                         : [],
                 });
+                return;
+            }
+            if (name === "AppCenterReviewReq") {
+                const allowed =
+                    snapshot.username.startsWith("catalog-") &&
+                    request.app_id === "calendar";
+                if (allowed) calendarVersion = 1;
+                send(socket, "AppCenterReviewRes", requestId, {
+                    ret: allowed ? 1 : 2,
+                });
+                return;
+            }
+            if (name === "AppCenterClientPackageFileReq") {
+                const pkg =
+                    request.app_id === "calendar"
+                        ? calendar[calendarVersion]
+                        : request.app_id === "broken"
+                          ? broken
+                          : null;
+                const file =
+                    pkg?.client.digest === request.digest &&
+                    Object.hasOwn(pkg.files, request.path)
+                        ? pkg.files[request.path]
+                        : null;
+                const offset = Number(request.offset);
+                const size = Math.min(request.max_bytes, 512 * 1024);
+                // catalog-slow 的新版本文件分块迟到，用于验证宿主超时与中途退出不会提交。
+                const stalled =
+                    snapshot.username === "catalog-slow" &&
+                    request.app_id === "calendar" &&
+                    calendarVersion === 1 &&
+                    request.path !== "manifest.json";
+                const respond = () => {
+                    if (socket.readyState !== socket.OPEN) return;
+                    send(
+                        socket,
+                        "AppCenterClientPackageFileRes",
+                        requestId,
+                        file && offset <= file.length && size >= 1024
+                            ? {
+                                  ret: 1,
+                                  size: file.length,
+                                  data: file.subarray(offset, offset + size),
+                              }
+                            : {
+                                  ret: 2,
+                                  error: { message: "包已变更或读取范围无效" },
+                              },
+                    );
+                };
+                if (stalled) setTimeout(respond, 1500);
+                else respond();
                 return;
             }
             if (name === "AppCenterSetReq") {

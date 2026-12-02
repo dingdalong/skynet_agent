@@ -7,12 +7,54 @@ local error_code = require("error_code")
 local log = require("log")
 local Deployment = {}
 
-local function container_process(app, action, mode)
+local function validate_app(app)
     assert(Frame.valid_app(app.app_id), "应用 ID 无效")
     assert(type(app.image) == "string" and #app.image <= 255 and app.image:match("^[%w][%w./_:@%-]*$"),
         "镜像名称无效")
+end
+
+local function container_process(app, action, mode)
+    validate_app(app)
     local command = string.format("./deploy/container.lua %s '%s' '%s'", action, app.app_id, app.image)
     return assert(io.popen(command, mode))
+end
+
+-- 归档提取与临时容器回收在独立进程运行，目录查询不等待 Docker。
+local function package_command(action, id, image, timeout)
+    local fs = require("agent_filesystem")
+    local result <close> = setmetatable({ path = assert(fs.temporary_file("")) }, {
+        __close = function(file) os.remove(file.path) end,
+    })
+    local config = config.app_center
+    local child = require("agent_process").spawn(assert(fs.realpath("bin/process_launcher")), assert(fs.realpath(".")),
+        { assert(fs.realpath("deploy/container.lua")), action, id, image, config.client_package_root, result.path },
+        { "APP_PROJECT=" .. config.project, "PATH=/usr/local/bin:/usr/bin:/bin" }, false)
+    local deadline, status = skynet.now() + timeout, child:poll()
+    while status == nil and skynet.now() < deadline do
+        skynet.sleep(1)
+        status = child:poll()
+    end
+    child:close()
+    assert(status == 0, status == nil and "客户端包提取超时" or "客户端包进程异常退出")
+    local response = json.decode(assert(fs.read_file(result.path, 32768)))
+    assert(response.value, response.error or "客户端包提取无结果")
+    return response.value
+end
+
+function Deployment.cleanup_packages(id)
+    local ok, err = pcall(package_command, "package-cleanup", id or "", "", 1500)
+    if not ok then log.failure("app_center", "cleanup client package " .. (id or "all"), err) end
+end
+
+function Deployment.package(app)
+    validate_app(app)
+    local ok, result = pcall(package_command, "package", app.app_id, app.image,
+        config.app_center.client_package_timeout_ticks)
+    if not ok then
+        Deployment.cleanup_packages(app.app_id)
+        error(result, 0)
+    end
+    return result
 end
 
 function Deployment.manage(app, action)

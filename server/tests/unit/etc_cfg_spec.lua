@@ -18,7 +18,12 @@ local function common_config()
     return {
         worker_thread = 8,
         application = {},
-        app_center = { agent_storage_limit_mib = 10240 },
+        app_center = {
+            agent_storage_limit_mib = 10240,
+            client_package_root = "/tmp/client-packages",
+            client_package_timeout_ticks = 4500,
+            project = "skynet-test"
+        },
         database = { host = "localhost", port = 27017 },
         runtime = {
             control_port = 18000,

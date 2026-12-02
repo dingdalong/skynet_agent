@@ -831,13 +831,26 @@ final class WebViewTests: XCTestCase {
             \(positions)[1].top >= \(positions)[0].bottom
                 && document.documentElement.scrollWidth <= innerWidth
             """)
-        // Discover detail drawer opens on card click and closes cleanly.
-        _ = try await harness.web.evaluateJavaScript(
-            "document.querySelector('[data-discover-app] button, article button')?.click()")
+        // The product page exposes permissions before showing the install confirmation.
+        try await harness.click("查看 日历 详情")
+        try await harness.until("document.body.innerText.includes('权限与隐私')")
+        try await harness.click("获取")
         try await harness.until(
-            "document.querySelector('dialog[open]')?.innerText.includes('目录信息') === true")
-        try await harness.click("关闭")
+            "document.querySelector('[role=alertdialog]')?.innerText.includes('calendar.example.test') === true"
+        )
+        try await harness.click("取消")
         try await harness.until("document.querySelector('dialog[open]') === null")
+        try await harness.click("获取")
+        _ = try await harness.web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[role=alertdialog] button')).find(button => button.textContent.trim() === '获取').click()"
+        )
+        try await harness.until(
+            "document.querySelector('dialog[open]') === null && document.body.innerText.includes('打开')")
+        try await harness.click("返回探索")
+        try await harness.click("已安装")
+        try await harness.until("document.querySelector('[aria-label=\"已安装的应用\"]')?.innerText.includes('日历')")
+        try await harness.click("探索")
+        try await harness.until("document.querySelectorAll('article').length === 3")
 
         // Discover search filters results and clear restores catalog.
         _ = try await harness.web.evaluateJavaScript(
@@ -861,14 +874,13 @@ final class WebViewTests: XCTestCase {
 
         try await harness.click("服务管理")
         try await harness.until("document.querySelectorAll('article').length === 6")
-        try await harness.untilToolbar("admin", labelContaining: "待审 · 2")
         try await harness.until(
-            "document.body.innerText.includes('有 2 项上架或更新申请待审批')")
+            "document.body.innerText.includes('2 项上架申请待处理')")
 
         // Status filter narrows to pending items and resets back to all.
-        try await harness.click("仅看待审批")
+        try await harness.click("查看待审")
         try await harness.until("document.querySelectorAll('article').length === 2")
-        try await harness.click("全部 (6)")
+        try await harness.click("全部")
         try await harness.until("document.querySelectorAll('article').length === 6")
 
         let buttons =
@@ -972,22 +984,16 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('input[role=switch]').parentElement.getBoundingClientRect().width>=28")
         harness.web.setFrameSize(NSSize(width: 1200, height: 780))
         try await harness.until("document.querySelector('[aria-label=\"设置导航\"]') !== null")
-        try await harness.click("应用管理")
+        try await harness.click("应用")
         try await harness.until(
-            "document.querySelector('h1')?.textContent==='应用管理' && document.querySelectorAll('article').length >= 2"
+            "document.querySelector('h1')?.textContent==='应用' && document.querySelector('ul[aria-label=\"内置\"]') !== null"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('ul[aria-label=\"内置\"] li')).find(row => row.textContent.includes('设置')).querySelector('button')?.click()"
         )
         try await harness.until(
-            "document.querySelectorAll('[aria-label=\"按状态筛选应用\"] button[aria-pressed]').length >= 4"
-        )
-        try await harness.until(
-            "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '安装应用')"
-        )
-        try await harness.click("查看 设置 详情")
-        try await harness.until(
-            "document.querySelector('dialog[open]') !== null && document.querySelector('dialog[open]').innerText.includes('声明权限')"
-        )
-        try await harness.click("关闭")
-        try await harness.until("document.querySelector('dialog[open]') === null")
+            "document.body.innerText.includes('共享动作') && document.body.innerText.includes('应用包大小')")
+        try await harness.click("返回应用")
         try await harness.activateToolbar("sidebar")
         try await harness.until(
             "(document.querySelector('nav[aria-label=\"设置导航\"]')?.getBoundingClientRect().width ?? 999) < 100"

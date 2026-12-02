@@ -11,6 +11,8 @@ local Protocol = require("network.protocol")
 local Frame = require("network.frame")
 local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
+local Packages = require("app_center.client_package_store")
+local Fragments = require("network.fragments")
 local StoragePolicy = require("app_center.storage_policy")
 ---@class app_center.Service
 ---@field apps table<string, table>
@@ -29,6 +31,7 @@ local StoragePolicy = require("app_center.storage_policy")
 ---@field closed boolean
 ---@field freezing boolean
 ---@field codec network.Protocol
+---@field package_files table<string, { digest: string, files: table<string, string> }> 已批准客户端包的文件清单缓存
 local Center = class()
 
 Center.commands = {
@@ -50,6 +53,7 @@ function Center:ctor()
     self.closed = false
     self.freezing = false
     self.codec = Protocol:new()
+    self.package_files = {}
 end
 
 function Center:_reconcile(id)
@@ -109,6 +113,7 @@ function Center:init()
     cluster.register("center")
     self.codec:init("app-center")
     AppCatalog.open(self)
+    log.info("app_center", "init", "client_package_root=%s", config.app_center.client_package_root)
     self.apps["app-center"] = {
         app_id = "app-center",
         generation = self.epoch,
@@ -230,7 +235,13 @@ end
 
 function Center:submit(_, key, args)
     assert(key == self.key, "无效的部署凭据")
-    return self:_manage(args.app_id, AppCatalog.submit, args)
+    return self:_manage(args.app_id, function(center, id)
+        local ok, result = pcall(AppCatalog.submit, center, id, args)
+        -- 明确拒绝与幂等提交也可能留下本次提取的未引用包。
+        AppCatalog.prune_packages(center, id)
+        if not ok then error(result, 0) end
+        return result
+    end)
 end
 
 function Center:_require_agent(key)
@@ -248,53 +259,101 @@ function Center:agent_storage_policy_set(_, key, args)
     return StoragePolicy.set(args)
 end
 
+function Center:_catalog_page(administrator, after)
+    if after ~= "" and not Frame.valid_app(after) then return failure("无效的目录游标") end
+    local ids = { "app-center" }
+    for id in pairs(self.documents) do ids[#ids + 1] = id end
+    table.sort(ids)
+    local page = { ret = error_code.succ, catalog = {}, services = {}, administrator = administrator }
+    local count = 0
+    for _, id in ipairs(ids) do
+        if id > after then
+            local doc, app = self.documents[id], self.apps[id]
+            local approved = doc and not doc.removed and doc.approved or nil
+            local catalog, service
+            local online = app and app.enabled or false
+            if id == "app-center" then
+                catalog = { app_id = id, name = "应用中心", online = true, version = app.version }
+                if administrator then
+                    service = { app_id = id, name = catalog.name, instances = 1, enabled = true }
+                end
+            elseif doc then
+                if approved then
+                    catalog = {
+                        app_id = id,
+                        name = approved.name,
+                        online = online,
+                        version = online and app.version or nil,
+                        client = approved.client
+                    }
+                end
+                if administrator and (not doc.removed or doc.pending or app) then
+                    local version = approved or doc.pending or doc.approved or doc.last
+                    service = {
+                        app_id = id,
+                        name = version.name,
+                        approved = approved,
+                        pending = doc.pending,
+                        last = doc.last,
+                        instances = app and app.count or 0,
+                        enabled = online,
+                        can_set_enabled = AppCatalog.can_set_enabled(doc),
+                        desired = doc.desired,
+                        transition = app and app.transition,
+                    }
+                end
+            end
+            if catalog or service then
+                if catalog then page.catalog[#page.catalog + 1] = catalog end
+                if service then page.services[#page.services + 1] = service end
+                local previous = page.next_app_id
+                page.next_app_id = id
+                -- 限制整页的实际编码长度，不依赖 Gateway 的部署配置。
+                if count == 64 or #self.codec:encode_body("AppCenterListRes", page) + 6 + #"app-center" > Fragments.size then
+                    if count == 0 then return failure("应用目录单条记录超过消息上限") end
+                    if catalog then table.remove(page.catalog) end
+                    if service then table.remove(page.services) end
+                    page.next_app_id = previous
+                    return page
+                end
+                count = count + 1
+            end
+        end
+    end
+    page.next_app_id = nil
+    return page
+end
+
+-- 包目录按摘要寻址且落盘后不变，每个应用只缓存当前批准版本的清单。
+function Center:_read_client_package(args)
+    local root = config.app_center.client_package_root
+    local cached = self.package_files[args.app_id]
+    if not cached or cached.digest ~= args.digest then
+        cached = { digest = args.digest, files = Packages.files(root, args.app_id, args.digest) }
+        self.package_files[args.app_id] = cached
+    end
+    return Packages.read(root, args.app_id, args.digest, args.path, args.offset or 0, args.max_bytes,
+        cached.files)
+end
+
 function Center:handle_request(identity, name, args)
     local administrator = identity.administrator == true
-    if name == "AppCenterListReq" then
-        local names, services = { "应用中心" }, {}
-        local online = { { app_id = "app-center", name = names[1], version = self.apps["app-center"].version } }
-        if administrator then
-            services[1] = {
-                app_id = "app-center",
-                name = names[1],
-                instances = 1,
-                enabled = true,
-                can_set_enabled = false
-            }
+    if name == "AppCenterListReq" then return self:_catalog_page(administrator, args.after_app_id or "") end
+    if name == "AppCenterClientPackageFileReq" then
+        local doc = self.documents[args.app_id]
+        local approved = doc and not doc.removed and doc.approved
+        if not (approved and approved.client and approved.client.digest == args.digest) then
+            return failure("客户端包已更新或不可用，请刷新后重新获取")
         end
-        for app_id, doc in pairs(self.documents) do
-            local app = self.apps[app_id]
-            local approved = not doc.removed and doc.approved or nil
-            if approved and app and app.enabled then
-                names[#names + 1] = approved.name
-                online[#online + 1] = { app_id = app_id, name = approved.name, version = app.version }
-            end
-            if administrator and (not doc.removed or doc.pending or app) then
-                local version = approved or doc.pending or doc.approved or doc.last
-                services[#services + 1] = {
-                    app_id = app_id,
-                    name = version.name,
-                    approved = approved,
-                    pending = doc.pending,
-                    last = doc.last,
-                    instances = app and app.count or 0,
-                    enabled = app and app.enabled or false,
-                    can_set_enabled = AppCatalog.can_set_enabled(doc),
-                    desired = doc.desired,
-                    transition = app and app.transition
-                }
-            end
+        if type(args.max_bytes) ~= "number" or args.max_bytes < 1024 then
+            return failure("客户端包分块上限无效")
         end
-        table.sort(names)
-        table.sort(online, function(left, right) return left.app_id < right.app_id end)
-        table.sort(services, function(left, right) return left.app_id < right.app_id end)
-        return {
-            ret = error_code.succ,
-            names = names,
-            online = online,
-            services = services,
-            administrator = administrator
-        }
+        local ok, data, size = pcall(self._read_client_package, self, args)
+        if not ok then
+            log.failure("app_center", "read client package " .. tostring(args.app_id), data)
+            return failure("客户端包文件或读取范围无效")
+        end
+        return { ret = error_code.succ, data = data, size = size }
     end
     if not administrator then return failure("需要应用中心管理员权限") end
     if name == "AppCenterReviewReq" then

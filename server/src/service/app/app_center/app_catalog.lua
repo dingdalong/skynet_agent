@@ -3,10 +3,20 @@ local error_code = require("error_code")
 local queue = require("skynet.queue")
 local crypt = require("skynet.crypt")
 local Deployment = require("app_center.deployment")
+local Packages = require("app_center.client_package_store")
+local config = require("etc.cfg")
+local log = require("log")
 local AppCatalog = {}
 
 local function store(command, ...)
     return rpc.call_timeout(180, ".database", command, "app_center", ...)
+end
+
+function AppCatalog.prune_packages(center, id)
+    if center.uncertain[id] then return end
+    local ok, err = pcall(Packages.prune_app, config.app_center.client_package_root, id,
+        Packages.keep_set(center.documents[id]))
+    if not ok then log.failure("app_center", "prune packages " .. id, err) end
 end
 
 local function save(center, doc)
@@ -22,6 +32,7 @@ local function save(center, doc)
         error("数据库写入未确认，请重试", 0)
     end
     center.documents[doc._id] = doc
+    AppCatalog.prune_packages(center, doc._id)
 end
 
 function AppCatalog.refresh(center, id)
@@ -30,6 +41,7 @@ function AppCatalog.refresh(center, id)
     assert(code == error_code.succ, "数据库暂时不可用")
     center.documents[id] = current
     center.uncertain[id] = nil
+    AppCatalog.prune_packages(center, id)
 end
 
 function AppCatalog.lock(center, id)
@@ -45,18 +57,23 @@ local function allocation_seed()
     return crypt.hexencode(value)
 end
 
+local function decision(pending, accepted, reviewer)
+    return {
+        request_id = pending.request_id,
+        accepted = accepted,
+        reviewer = reviewer,
+        name = pending.name,
+        image = pending.image,
+        image_id = pending.image_id,
+        client = pending.client,
+    }
+end
+
 local function approve(doc, reviewer)
     local pending = doc.pending
     -- 先让 Docker 保留待批镜像再写入批准版本；镜像已被删除时审批失败，申请保持待审。
     Deployment.manage({ app_id = doc._id, image = pending.image_id }, "retain")
-    doc.last = {
-        request_id = pending.request_id,
-        accepted = true,
-        reviewer = reviewer,
-        name = pending.name,
-        image = pending.image,
-        image_id = pending.image_id
-    }
+    doc.last = decision(pending, true, reviewer)
     if not doc.approved or doc.removed then doc.desired = true end
     doc.approved, doc.removed, doc.pending = pending, nil, nil
 end
@@ -109,17 +126,24 @@ function AppCatalog.open(center)
             AppCatalog.finish_allocation(center, doc._id)
         end
     end
+    local ok, err = pcall(Packages.prune_all, config.app_center.client_package_root, center.documents)
+    if not ok then log.failure("app_center", "prune all packages", err) end
+    Deployment.cleanup_packages()
 end
 
 local function same(left, right)
     return left and left.name == right.name and left.image == right.image and left.image_id == right.image_id
+        and (left.client or {}).digest == (right.client or {}).digest
 end
 
 function AppCatalog.submit(center, id, args)
     assert(type(args.name) == "string" and #args.name > 0 and #args.name <= 128 and utf8.len(args.name),
         "应用名称无效")
-    local image_id = assert(Deployment.manage(args, "resolve").image_id)
-    local candidate = { name = args.name, image = args.image, image_id = image_id }
+    local packaged = Deployment.package(args)
+    local client = packaged.client
+    assert(not client or client.name == args.name, "应用包名称与上架申请不一致")
+    if client then client.name = nil end
+    local candidate = { name = args.name, image = args.image, image_id = packaged.image_id, client = client }
     local doc = table.copy(center.documents[id] or { _id = id })
     assert(not doc.database_request and (not doc.database or doc.database.state == "ready"), "数据库变更未完成")
     if doc.pending then
@@ -154,14 +178,7 @@ function AppCatalog.review(center, id, args, reviewer)
         end
         approve(doc, reviewer)
     else
-        doc.last = {
-            request_id = doc.pending.request_id,
-            accepted = false,
-            reviewer = reviewer,
-            name = doc.pending.name,
-            image = doc.pending.image,
-            image_id = doc.pending.image_id
-        }
+        doc.last = decision(doc.pending, false, reviewer)
         doc.pending = nil
     end
     save(center, doc)

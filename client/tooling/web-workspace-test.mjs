@@ -64,7 +64,48 @@ export async function verifyWorkspace(page) {
     await page.getByRole("button", { name: "返回桌面", exact: true }).click();
     await page.getByRole("button", { name: "应用中心", exact: true }).click();
     const center = page.frameLocator('iframe[title="应用中心"]');
-    await center.getByText("发现", { exact: true }).first().waitFor();
+    await center.getByRole("heading", { name: "探索", exact: true }).waitFor();
+    await center.getByText("此设备仅浏览", { exact: true }).waitFor();
+    await center
+        .locator('[data-discover-app="calendar"]')
+        .getByRole("heading", { name: "日历", exact: true })
+        .click();
+    await center
+        .getByRole("heading", { name: "权限与隐私", exact: true })
+        .waitFor();
+    assert.equal(
+        await center
+            .getByRole("button", { name: "服务管理", exact: true })
+            .count(),
+        0,
+    );
+    assert(
+        await center
+            .getByRole("button", { name: "仅浏览", exact: true })
+            .isDisabled(),
+    );
+    await center.getByRole("button", { name: "返回探索", exact: true }).click();
+    const installedTab = center.getByRole("tab", {
+        name: "已安装",
+        exact: true,
+    });
+    await installedTab
+        .or(center.getByRole("button", { name: "已安装", exact: true }))
+        .first()
+        .click();
+    await center
+        .getByRole("list", { name: "已安装的应用", exact: true })
+        .getByText("Agent", { exact: true })
+        .waitFor();
     await page.getByRole("button", { name: "返回桌面", exact: true }).click();
-    await page.getByRole("button", { name: "设置", exact: true }).waitFor();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await settings.getByText("应用", { exact: true }).first().click();
+    await settings
+        .getByRole("list", { name: "内置", exact: true })
+        .getByText("Agent", { exact: true })
+        .click();
+    await settings
+        .getByRole("heading", { name: "共享动作", exact: true })
+        .waitFor();
+    await settings.getByText("应用包大小", { exact: true }).waitFor();
 }

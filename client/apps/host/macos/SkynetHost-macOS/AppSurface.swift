@@ -51,6 +51,8 @@ final class AppSurface: NSView, WKNavigationDelegate {
     private var session = UUID()
     private(set) var presentationId = UUID().uuidString
     private var lastSnapshot: [String: Any]?
+    /// Digest of the package this view was created from; updates replace the package folder.
+    private var packageDigest: String?
     var onFailure: ((String) -> Void)?
     private var failed = false
     private let core = HostServices.core
@@ -87,9 +89,17 @@ final class AppSurface: NSView, WKNavigationDelegate {
                     self.showFailure("应用资源不可用。")
                     return
                 }
+                self.packageDigest = entry.manifest.digest
                 self.lease = self.core.attach(appId: id) { [weak self] value in
                     DispatchQueue.main.async {
                         guard let self, self.session == current else { return }
+                        // An update removes the old package folder, so the view must load the new one.
+                        let apps = value["apps"] as? [[String: Any]] ?? []
+                        let installed = apps.first { $0["id"] as? String == id }
+                        if let digest = installed?["digest"] as? String, digest != self.packageDigest {
+                            self.loadApp()
+                            return
+                        }
                         self.lastSnapshot = value
                         guard value["preferences"] != nil else {
                             self.showFailure("无法读取应用状态。")
@@ -209,7 +219,7 @@ final class AppSurface: NSView, WKNavigationDelegate {
             reply(.success([:]))
             return
         }
-        if kind == "apps.install" {
+        if kind == "apps.installLocal" {
             core.mayManageApps(lease: lease) { allowed in
                 DispatchQueue.main.async {
                     guard allowed else {
@@ -228,28 +238,36 @@ final class AppSurface: NSView, WKNavigationDelegate {
                             reply(.success(["cancelled": true]))
                             return
                         }
-                        // Decode for display only; HostCore verifies every file
-                        // again after approval and before activation.
-                        do {
-                            let data = try Data(contentsOf: url.appendingPathComponent("manifest.json"))
-                            guard data.count <= 65_536 else { throw HostError("size", "应用清单过大") }
-                            let manifest = try JSONDecoder().decode(AppManifest.self, from: data)
-                            let alert = NSAlert()
-                            alert.messageText = "安装 \(manifest.name.prefix(64))？"
-                            alert.informativeText =
-                                "仅安装你信任的应用。它将获得以下权限：\n\n"
-                                + (manifest.permissions.isEmpty
-                                    ? "无额外权限" : manifest.permissions.joined(separator: "\n"))
-                            alert.addButton(withTitle: "安装")
-                            alert.addButton(withTitle: "取消")
-                            guard alert.runModal() == .alertFirstButtonReturn else {
-                                reply(.success(["cancelled": true]))
-                                return
+                        self.core.stageLocal(url, lease: lease) { result in
+                            DispatchQueue.main.async {
+                                switch result {
+                                case .failure(let error): reply(.failure(error))
+                                case .success(let staged):
+                                    guard self.session == current else {
+                                        self.core.cancelLocal(staged.token)
+                                        return
+                                    }
+                                    let manifest = staged.manifest
+                                    let alert = NSAlert()
+                                    alert.messageText = "安装开发包「\(manifest.name)」？"
+                                    alert.informativeText =
+                                        "权限\n"
+                                        + (manifest.permissions.isEmpty
+                                            ? "无" : manifest.permissions.joined(separator: "\n"))
+                                        + "\n\n网络来源\n"
+                                        + (manifest.networkOrigins.isEmpty
+                                            ? "无" : manifest.networkOrigins.joined(separator: "\n"))
+                                    alert.addButton(withTitle: "安装")
+                                    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+                                    if alert.runModal() == .alertFirstButtonReturn {
+                                        self.core.commitLocal(staged.token, completion: reply)
+                                    } else {
+                                        self.core.cancelLocal(staged.token)
+                                        reply(.success(["cancelled": true]))
+                                    }
+                                }
                             }
-                            self.core.install(
-                                source: url, approvedPermissions: manifest.permissions, lease: lease,
-                                completion: reply)
-                        } catch { reply(.failure(error)) }
+                        }
                     }
                 }
             }

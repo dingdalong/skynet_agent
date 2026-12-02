@@ -4,7 +4,18 @@ package skynet.agent.v1;
 
 import "common.proto";
 
-message AppCenterListReq {}
+message AppCenterListReq {
+  string after_app_id = 1;
+}
+message AppCenterClientPackage {
+  string version = 1;
+  string build = 2;
+  string digest = 3;
+  uint64 size = 4;
+  string description = 5;
+  repeated string permissions = 6;
+  repeated string network_origins = 7;
+}
 message AppCenterVersion {
   string request_id = 1;
   string name = 2;
@@ -12,6 +23,7 @@ message AppCenterVersion {
   string image_id = 4;
   bool accepted = 5;
   string reviewer = 6;
+  AppCenterClientPackage client = 7;
 }
 message AppCenterService {
   string app_id = 1;
@@ -26,18 +38,33 @@ message AppCenterService {
   bool desired = 10;
   bool can_set_enabled = 11;
 }
-message AppCenterOnlineNode {
+message AppCenterCatalogEntry {
   string app_id = 1;
   string name = 2;
-  string version = 3;
+  bool online = 3;
+  string version = 4;
+  AppCenterClientPackage client = 5;
 }
 message AppCenterListRes {
   int32 ret = 1;
   ErrorInfo error = 2;
-  repeated string names = 3;
+  repeated AppCenterCatalogEntry catalog = 3;
   repeated AppCenterService services = 4;
   bool administrator = 5;
-  repeated AppCenterOnlineNode online = 6;
+  string next_app_id = 6;
+}
+message AppCenterClientPackageFileReq {
+  string app_id = 1;
+  string digest = 2;
+  string path = 3;
+  uint64 offset = 4;
+  uint32 max_bytes = 5;
+}
+message AppCenterClientPackageFileRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  bytes data = 3;
+  uint64 size = 4;
 }
 message AppCenterSetReq {
   string app_id = 1;

@@ -1,0 +1,132 @@
+import {
+    Button,
+    EmptyState,
+    Heading,
+    HStack,
+    List,
+    ListItem,
+    StatusDot,
+    Text,
+    VStack,
+} from "@astryxdesign/core";
+import { appSourceLabel, formatPackageSize } from "@skynet/contracts";
+import { AppMoreMenu, StoreActionButton } from "./AppPage";
+import type { StoreApp } from "./presentation";
+
+export function InstalledPage({
+    items,
+    updates,
+    busyId,
+    onUpdate,
+    onOpen,
+    onDetails,
+    onRemove,
+}: {
+    items: StoreApp[];
+    updates: StoreApp[];
+    busyId?: string;
+    onUpdate: (item: StoreApp) => void;
+    onOpen: (item: StoreApp) => void;
+    onDetails: (item: StoreApp) => void;
+    onRemove: (item: StoreApp) => void;
+}) {
+    return (
+        <VStack gap={5} width="100%">
+            {updates.length > 0 && (
+                <VStack gap={2}>
+                    <Heading level={2}>可用更新</Heading>
+                    <List aria-label="可用更新">
+                        {updates.map((item) => (
+                            <ListItem
+                                key={item.appId}
+                                label={item.name}
+                                description={
+                                    item.localApp?.version +
+                                    " → " +
+                                    item.client!.version +
+                                    " · " +
+                                    formatPackageSize(item.client!.size)
+                                }
+                                endContent={
+                                    <StoreActionButton
+                                        action="update"
+                                        busy={busyId === item.appId}
+                                        onAction={() => onUpdate(item)}
+                                    />
+                                }
+                            />
+                        ))}
+                    </List>
+                </VStack>
+            )}
+            {items.length ? (
+                <List aria-label="已安装的应用">
+                    {items.map((item) => {
+                        const local = item.localApp!;
+                        const status =
+                            local.status === "failed"
+                                ? "运行异常，可关闭后重新打开"
+                                : item.foreign
+                                  ? "由其他服务器分发"
+                                  : local.source === "catalog" && !item.listed
+                                    ? "已下架"
+                                    : item.listed && item.online === false
+                                      ? "服务已暂停"
+                                      : "";
+                        return (
+                            <ListItem
+                                key={item.appId}
+                                label={local.name}
+                                startContent={
+                                    local.status === "failed" && (
+                                        <StatusDot
+                                            label="运行异常"
+                                            variant="error"
+                                        />
+                                    )
+                                }
+                                description={
+                                    <Text type="supporting" color="secondary">
+                                        {[
+                                            local.version,
+                                            appSourceLabel(local.source),
+                                            formatPackageSize(local.size),
+                                            status,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(" · ")}
+                                    </Text>
+                                }
+                                endContent={
+                                    <HStack gap={1} vAlign="center">
+                                        <Button
+                                            label="打开"
+                                            size="sm"
+                                            variant="secondary"
+                                            onClick={() => onOpen(item)}
+                                        />
+                                        <AppMoreMenu
+                                            label={local.name + " 更多操作"}
+                                            onDetails={() => onDetails(item)}
+                                            onRemove={
+                                                local.source !== "builtin"
+                                                    ? () => onRemove(item)
+                                                    : undefined
+                                            }
+                                            disabled={busyId === item.appId}
+                                        />
+                                    </HStack>
+                                }
+                            />
+                        );
+                    })}
+                </List>
+            ) : (
+                <EmptyState
+                    title="暂无已安装应用"
+                    description="从探索页获取应用，或安装本地开发包。"
+                />
+            )}
+        </VStack>
+    );
+}

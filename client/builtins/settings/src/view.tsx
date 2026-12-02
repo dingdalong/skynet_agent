@@ -1,7 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-    AlertDialog,
     AppShell,
     Banner,
     Button,
@@ -16,17 +15,16 @@ import {
     Skeleton,
     Text,
     VStack,
-    useToast,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
-import { ArrowPathIcon, PlusIcon } from "@heroicons/react/24/outline";
+import { ArrowPathIcon } from "@heroicons/react/24/outline";
 import { app } from "@skynet/app-sdk";
 import {
     AppBoundary,
     useAppSnapshot,
     usePaneToolbar,
 } from "@skynet/app-sdk/react";
-import type { AppSummary, PaneToolbarItem } from "@skynet/contracts";
+import type { PaneToolbarItem } from "@skynet/contracts";
 import { About } from "./About";
 import { AppearanceSection } from "./AppearanceSection";
 import { AppsSection } from "./AppsSection";
@@ -34,7 +32,7 @@ import { MotionSection } from "./MotionSection";
 import { SettingsSideNav, SettingsTabBar } from "./SettingsNav";
 import { UserManagementSection } from "./UserManagementSection";
 import { WallpaperSection } from "./WallpaperSection";
-import { sectionMeta, summarizeInstalledApps } from "./presentation";
+import { sectionMeta } from "./presentation";
 import type { Section, State } from "./runtime";
 import "../../../packages/tokens/theme.css";
 
@@ -71,15 +69,11 @@ function LoadingSkeleton() {
 
 function Settings() {
     const snapshot = useAppSnapshot<State>();
-    const showToast = useToast();
     const wide = useMediaQuery("(min-width: 720px)");
     const compact = useMediaQuery("(max-width: 480px)");
     const [error, setError] = useState("");
     const [busy, setBusy] = useState(false);
-    const [busyAction, setBusyAction] = useState("");
-    const [restartingAppId, setRestartingAppId] = useState("");
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-    const [removing, setRemoving] = useState<AppSummary>();
     const [aboutRefreshToken, setAboutRefreshToken] = useState(0);
     const [aboutLoading, setAboutLoading] = useState(false);
 
@@ -92,49 +86,22 @@ function Settings() {
             : (activeSection ?? "appearance");
     const preferences = snapshot?.preferences;
     const currentSection = sectionMeta(section);
-    const canInstall = snapshot?.capabilities?.installApplications !== false;
-    const appMetrics = useMemo(
-        () => summarizeInstalledApps(snapshot?.apps ?? []),
-        [snapshot?.apps],
-    );
+    const failedAppCount =
+        snapshot?.apps.filter((item) => item.status === "failed").length ?? 0;
 
-    const run = useCallback(
-        async (
-            operation: () => Promise<unknown>,
-            options?: {
-                actionKey?: string;
-                toastMessage?: string;
-                restartingId?: string;
-            },
-        ) => {
-            setError("");
-            setBusy(true);
-            if (options?.actionKey) setBusyAction(options.actionKey);
-            if (options?.restartingId) setRestartingAppId(options.restartingId);
-            try {
-                await operation();
-                if (options?.toastMessage) {
-                    showToast({
-                        uniqueID: `settings-${options.actionKey ?? "done"}`,
-                        body: options.toastMessage,
-                        type: "info",
-                        autoHideDuration: 2200,
-                    });
-                }
-            } catch (failure) {
-                setError(
-                    failure instanceof Error
-                        ? failure.message
-                        : String(failure),
-                );
-            } finally {
-                setBusy(false);
-                setBusyAction("");
-                setRestartingAppId("");
-            }
-        },
-        [showToast],
-    );
+    const run = useCallback(async (operation: () => Promise<unknown>) => {
+        setError("");
+        setBusy(true);
+        try {
+            await operation();
+        } catch (failure) {
+            setError(
+                failure instanceof Error ? failure.message : String(failure),
+            );
+        } finally {
+            setBusy(false);
+        }
+    }, []);
 
     const navigate = useCallback(
         (next: Section) => {
@@ -142,24 +109,6 @@ function Settings() {
             void run(() => app.command("navigate", { section: next }));
         },
         [run, section],
-    );
-
-    const handleInstall = useCallback(() => {
-        void run(app.install, {
-            actionKey: "install",
-            toastMessage: "应用安装已完成",
-        });
-    }, [run]);
-
-    const handleRestart = useCallback(
-        (entry: AppSummary) => {
-            void run(() => app.restart(entry.id), {
-                actionKey: `restart-${entry.id}`,
-                restartingId: entry.id,
-                toastMessage: `已重启「${entry.name}」`,
-            });
-        },
-        [run],
     );
 
     const handleRefreshVersions = useCallback(() => {
@@ -184,19 +133,6 @@ function Settings() {
     });
 
     const renderHeaderAction = () => {
-        if (section === "apps" && canInstall) {
-            return (
-                <Button
-                    label="安装应用"
-                    variant="primary"
-                    size="sm"
-                    icon={<Icon icon={PlusIcon} size="sm" />}
-                    isLoading={busyAction === "install"}
-                    isDisabled={busy}
-                    onClick={handleInstall}
-                />
-            );
-        }
         if (section === "about") {
             return (
                 <Button
@@ -225,8 +161,7 @@ function Settings() {
                         isCollapsed={sidebarCollapsed}
                         onCollapsedChange={setSidebarCollapsed}
                         onSelectSection={navigate}
-                        failedAppCount={appMetrics.failed}
-                        installedAppCount={appMetrics.total}
+                        failedAppCount={failedAppCount}
                         snapshot={snapshot}
                     />
                 ) : undefined
@@ -267,7 +202,7 @@ function Settings() {
                                 <SettingsTabBar
                                     canManageUsers={canManageUsers}
                                     section={section}
-                                    failedAppCount={appMetrics.failed}
+                                    failedAppCount={failedAppCount}
                                     onSelectSection={navigate}
                                 />
                             )}
@@ -349,14 +284,7 @@ function Settings() {
                                         />
                                     )}
                                     {section === "apps" && (
-                                        <AppsSection
-                                            apps={snapshot.apps}
-                                            capabilities={snapshot.capabilities}
-                                            busy={busy}
-                                            restartingAppId={restartingAppId}
-                                            onRestart={handleRestart}
-                                            onRequestRemove={setRemoving}
-                                        />
+                                        <AppsSection apps={snapshot.apps} />
                                     )}
                                     {section === "users" && canManageUsers && (
                                         <UserManagementSection
@@ -379,36 +307,6 @@ function Settings() {
                     </LayoutContent>
                 }
             />
-
-            {removing && (
-                <AlertDialog
-                    isOpen
-                    title={`移除「${removing.name}」？`}
-                    description="将关闭应用并移除应用包。应用数据会保留，重新安装后可继续使用。"
-                    cancelLabel="取消"
-                    actionLabel="移除应用"
-                    actionVariant="destructive"
-                    isActionLoading={busyAction === "remove"}
-                    onOpenChange={(open) => {
-                        if (!open && busyAction !== "remove") {
-                            setRemoving(undefined);
-                        }
-                    }}
-                    onAction={() => {
-                        const target = removing;
-                        void run(
-                            async () => {
-                                await app.remove(target.id);
-                                setRemoving(undefined);
-                            },
-                            {
-                                actionKey: "remove",
-                                toastMessage: `已移除「${target.name}」`,
-                            },
-                        );
-                    }}
-                />
-            )}
         </AppShell>
     );
 }

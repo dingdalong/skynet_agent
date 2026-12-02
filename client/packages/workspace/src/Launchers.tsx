@@ -48,12 +48,12 @@ export function AppArtwork({
     app: AppSummary;
     size?: 24 | typeof launcherIconSize;
 }) {
-    const agent = app.builtin && app.id === "agent";
+    const agent = app.source === "builtin" && app.id === "agent";
     const glyph = agent
         ? SparklesIcon
-        : app.builtin && app.id === "settings"
+        : app.source === "builtin" && app.id === "settings"
           ? Cog6ToothIcon
-          : app.builtin && app.id === "app-center"
+          : app.source === "builtin" && app.id === "app-center"
             ? Squares2X2Icon
             : CubeIcon;
     return (

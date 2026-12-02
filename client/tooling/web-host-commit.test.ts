@@ -65,6 +65,8 @@ it("waits for an in-flight commit on close and does not execute the old effects"
         name: "Agent",
         version: "1",
         build: "fixture",
+        size: 0,
+        networkOrigins: [],
         permissions: [],
         defaults: {},
         actions: {},

@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+import { formatPackageSize } from "@skynet/contracts";
 import {
     AspectRatio,
     Badge,
@@ -16,6 +18,7 @@ import {
     StackItem,
     StatusDot,
     Text,
+    Token,
     Thumbnail,
     VStack,
 } from "@astryxdesign/core";
@@ -23,11 +26,10 @@ import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
 import {
     coverForApp,
     formatVersionBadge,
-    localStatusLabel,
     serviceDisplayName,
     serviceStatusMeta,
     shortImageId,
-    type DiscoverApp,
+    type StoreApp,
     type Service,
     type ServiceSummary,
 } from "./presentation";
@@ -69,119 +71,97 @@ export function DiscoverSkeletonGrid() {
     );
 }
 
+export function AppArtwork({ cover }: { cover?: string }) {
+    return (
+        <AspectRatio ratio={3 / 2} aria-hidden="true">
+            {cover ? (
+                <Thumbnail
+                    src={cover}
+                    alt=""
+                    style={{ width: "100%", height: "100%", borderRadius: 0 }}
+                />
+            ) : (
+                <Section variant="muted" width="100%" height="100%" padding={0}>
+                    <Center axis="both" height="100%">
+                        <Icon icon={CubeIcon} size="lg" color="secondary" />
+                    </Center>
+                </Section>
+            )}
+        </AspectRatio>
+    );
+}
+
 export function AppGallery({
     items,
     onSelect,
+    action,
 }: {
-    items: DiscoverApp[];
-    onSelect: (item: DiscoverApp) => void;
+    items: StoreApp[];
+    onSelect: (item: StoreApp) => void;
+    action: (item: StoreApp) => ReactNode;
 }) {
     return (
         <Grid
-            columns={{ minWidth: 320, max: 2, repeat: "fill" }}
+            columns={{ minWidth: 248, max: 3, repeat: "fill" }}
             gap={4}
             width="100%"
         >
             {items.map((item) => {
-                const versionLabel = formatVersionBadge(item.version);
-                const subtitle = item.appId
-                    ? item.localApp
-                        ? `${item.appId} · ${localStatusLabel(item.localApp.status)}`
-                        : item.appId
-                    : item.localApp
-                      ? localStatusLabel(item.localApp.status)
-                      : "服务器已启用";
+                const version =
+                    item.client?.version ||
+                    item.localApp?.version ||
+                    item.version;
                 return (
-                    <VStack
-                        as="article"
-                        key={item.key}
-                        gap={0}
-                        data-discover-app={item.appId ?? item.name}
-                    >
-                        <ClickableCard
-                            padding={0}
-                            elevation="low"
-                            label={`查看 ${item.name} 详情`}
-                            onClick={() => onSelect(item)}
+                    <Card key={item.key} padding={0} elevation="low">
+                        <VStack
+                            as="article"
+                            gap={0}
+                            data-discover-app={item.appId}
                         >
-                            <AspectRatio ratio={3 / 2} aria-hidden="true">
-                                {item.cover ? (
-                                    <Thumbnail
-                                        src={item.cover}
-                                        alt=""
-                                        style={{
-                                            width: "100%",
-                                            height: "100%",
-                                            borderRadius: 0,
-                                        }}
-                                    />
-                                ) : (
-                                    <Section
-                                        variant="muted"
-                                        width="100%"
-                                        height="100%"
-                                        padding={0}
+                            <ClickableCard
+                                padding={0}
+                                elevation="none"
+                                label={"查看 " + item.name + " 详情"}
+                                onClick={() => onSelect(item)}
+                            >
+                                <AppArtwork cover={item.cover} />
+                                <VStack padding={4} gap={1}>
+                                    <Heading level={3}>{item.name}</Heading>
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        maxLines={2}
                                     >
-                                        <Center axis="both" height="100%">
-                                            <Icon
-                                                icon={CubeIcon}
-                                                size="lg"
-                                                color="secondary"
-                                            />
-                                        </Center>
-                                    </Section>
-                                )}
-                            </AspectRatio>
-                            <VStack padding={4} gap={2}>
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                >
-                                    <StackItem size="fill">
-                                        <Heading level={3} maxLines={1}>
-                                            {item.name}
-                                        </Heading>
-                                    </StackItem>
-                                    <HStack gap={1.5} vAlign="center">
-                                        <StatusDot
-                                            variant="success"
-                                            label="已启用"
-                                        />
-                                        <Text
-                                            type="supporting"
-                                            size="xsm"
-                                            color="secondary"
-                                        >
-                                            已启用
-                                        </Text>
-                                    </HStack>
-                                </HStack>
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                >
-                                    <StackItem size="fill">
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                            maxLines={1}
-                                            hasTruncateTooltip
-                                        >
-                                            {subtitle}
-                                        </Text>
-                                    </StackItem>
-                                    {versionLabel && (
-                                        <Badge
-                                            variant="neutral"
-                                            label={versionLabel}
-                                        />
-                                    )}
-                                </HStack>
-                            </VStack>
-                        </ClickableCard>
-                    </VStack>
+                                        {item.client?.description ||
+                                            item.localApp?.description ||
+                                            "暂无简介"}
+                                    </Text>
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        size="xsm"
+                                    >
+                                        {[
+                                            version,
+                                            item.client &&
+                                                formatPackageSize(
+                                                    item.client.size,
+                                                ),
+                                        ]
+                                            .filter(Boolean)
+                                            .join(" · ") || "仅服务端"}
+                                    </Text>
+                                </VStack>
+                            </ClickableCard>
+                            <HStack
+                                padding={4}
+                                paddingBlockStart={0}
+                                hAlign="end"
+                            >
+                                {action(item)}
+                            </HStack>
+                        </VStack>
+                    </Card>
                 );
             })}
         </Grid>
@@ -306,7 +286,7 @@ export function ServiceCard({
 }) {
     const status = serviceStatusMeta(service);
     const displayName = serviceDisplayName(service);
-    const cover = coverForApp(displayName, service.app_id);
+    const cover = coverForApp(service.app_id);
     const subtitleParts = [
         service.app_id,
         `${service.instances} 个实例`,
@@ -361,6 +341,22 @@ export function ServiceCard({
                                                 variant={status.badgeVariant}
                                                 label={status.label}
                                             />
+                                            {(service.pending?.client ??
+                                            service.approved?.client) ? (
+                                                <Token
+                                                    label={
+                                                        "客户端 " +
+                                                        (
+                                                            service.pending
+                                                                ?.client ??
+                                                            service.approved
+                                                                ?.client
+                                                        )?.version
+                                                    }
+                                                />
+                                            ) : (
+                                                <Token label="仅服务端" />
+                                            )}
                                             {service.pending && (
                                                 <Badge
                                                     variant="warning"
@@ -396,12 +392,20 @@ export function ServiceCard({
                             {service.pending && (
                                 <>
                                     <Button
-                                        label="批准"
+                                        label={
+                                            service.pending.client
+                                                ? "审核"
+                                                : "批准"
+                                        }
                                         variant="primary"
                                         size="sm"
                                         isLoading={rowBusy}
                                         isDisabled={busy}
-                                        onClick={() => onReview(true)}
+                                        onClick={
+                                            service.pending.client
+                                                ? onInspect
+                                                : () => onReview(true)
+                                        }
                                     />
                                     <Button
                                         label="拒绝"

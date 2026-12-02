@@ -1,531 +1,425 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
     AlertDialog,
     AppShell,
-    Badge,
     Banner,
     Button,
-    DropdownMenu,
-    EmptyState,
     Heading,
     HStack,
-    Icon,
     LayerProvider,
     Layout,
     LayoutContent,
     LayoutHeader,
-    OverflowList,
     Spinner,
-    StackItem,
-    Tab,
-    TabList,
     Text,
-    TextInput,
-    ToggleButton,
-    ToggleButtonGroup,
     VStack,
     useToast,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
-import {
-    ArrowsUpDownIcon,
-    LockClosedIcon,
-    MagnifyingGlassIcon,
-    ShieldCheckIcon,
-    Squares2X2Icon,
-} from "@heroicons/react/24/outline";
-import { request } from "@skynet/app-sdk";
+import { app, refreshSnapshot, request } from "@skynet/app-sdk";
 import {
     AppBoundary,
     useAppSnapshot,
     usePaneToolbar,
 } from "@skynet/app-sdk/react";
-import type { PaneToolbarItem } from "@skynet/contracts";
 import {
-    AppGallery,
-    DiscoverSkeletonGrid,
-    ServiceCard,
-    ServiceSkeletonList,
-    ServiceSummaryStrip,
-} from "./AppCenterViews";
-import { DiscoverDetailDrawer, ServiceDetailDrawer } from "./DetailDrawers";
+    permissionLabel,
+    type Json,
+    type PaneToolbarItem,
+} from "@skynet/contracts";
 import {
-    DISCOVER_SORT_LABELS,
-    buildDiscoverCatalog,
-    filterAndSortDiscoverApps,
-    filterServices,
+    AppCenterNav,
+    StoreSearch,
+    storePageLabel,
+    type StorePage,
+} from "./AppCenterNav";
+import { AppPage, StoreActionButton } from "./AppPage";
+import { DiscoverPage } from "./DiscoverPage";
+import { InstalledPage } from "./InstalledPage";
+import { ServiceDetailDrawer } from "./ServiceDetailDrawer";
+import { ServicesPage } from "./ServicesPage";
+import {
+    addedGrants,
+    buildStoreApps,
+    filterStoreApps,
+    installedStoreApps,
     serviceDisplayName,
-    summarizeServices,
+    storeAction,
     type Directory,
-    type DiscoverApp,
-    type DiscoverSort,
     type Service,
     type ServiceFilter,
+    type StoreApp,
 } from "./presentation";
+import "../../../packages/tokens/theme.css";
 
-const SERVICE_FILTER_ORDER: ServiceFilter[] = [
-    "all",
-    "pending",
-    "running",
-    "stopped",
-    "attention",
-];
+type Confirmation = {
+    id: string;
+    title: string;
+    detail: string;
+    label: string;
+    destructive?: boolean;
+    run: () => Promise<unknown>;
+};
 
 function AppCenter() {
     const snapshot = useAppSnapshot<{ revision: number }>();
+    const user = snapshot?.user;
     const wide = useMediaQuery("(min-width: 720px)");
-    const showToast = useToast();
-
-    const [directory, setDirectory] = useState<Directory>();
-    const [page, setPage] = useState<"discover" | "manage">("discover");
-    const [disableTargetId, setDisableTargetId] = useState("");
-    const [removeTargetId, setRemoveTargetId] = useState("");
-    const [detailDiscoverApp, setDetailDiscoverApp] =
-        useState<DiscoverApp | null>(null);
-    const [detailServiceId, setDetailServiceId] = useState<string | null>(null);
+    const toast = useToast();
+    const [page, setPage] = useState<StorePage>("explore");
+    const [selected, setSelected] = useState<string>();
+    const [serviceId, setServiceId] = useState<string>();
+    const [collapsed, setCollapsed] = useState(false);
+    const [filter, setFilter] = useState<ServiceFilter>("all");
     const [query, setQuery] = useState("");
-    const [discoverSort, setDiscoverSort] = useState<DiscoverSort>("default");
-    const [serviceFilter, setServiceFilter] = useState<ServiceFilter>("all");
-    const [changing, setChanging] = useState(false);
-    const [busyAppId, setBusyAppId] = useState("");
-    const [refreshing, setRefreshing] = useState(false);
+    const [directory, setDirectory] = useState<Directory>();
     const [loadError, setLoadError] = useState("");
-    const [changeError, setChangeError] = useState("");
-    const [refreshState, setRefreshState] = useState({
-        tick: 0,
-        manual: false,
-    });
-
-    const reload = useCallback((manual = false) => {
-        setRefreshState((previous) => ({
-            tick: previous.tick + 1,
-            manual,
-        }));
-    }, []);
+    const [refreshing, setRefreshing] = useState(false);
+    const [reload, setReload] = useState(0);
+    const [confirmation, setConfirmation] = useState<Confirmation>();
+    const [busyId, setBusyId] = useState<string>();
+    const operation = useRef(false);
+    const administrator = directory?.administrator === true;
+    const canInstall = snapshot?.capabilities?.installApplications === true;
+    const distributor = snapshot?.apps.find(
+        (item) => item.source === "catalog",
+    )?.distributor;
+    const sameDistributor = !distributor || distributor === user?.url;
+    const catalog = buildStoreApps(directory, snapshot?.apps, user?.url);
+    const installed = installedStoreApps(
+        catalog,
+        snapshot?.apps ?? [],
+        user?.url,
+    );
+    const services = directory?.services ?? [];
+    const updates = installed.filter(
+        (item) => storeAction(item, canInstall, sameDistributor) === "update",
+    );
+    const visibleApp = (page === "installed" ? installed : catalog).find(
+        (item) => item.appId === selected,
+    );
+    const detailService =
+        services.find((item) => item.app_id === serviceId) ?? null;
+    const currentPage =
+        page === "services" && !administrator ? "explore" : page;
 
     useEffect(() => {
+        if (!user) return;
         let active = true;
-        if (snapshot?.user) {
-            if (refreshState.manual) setRefreshing(true);
-            void request("app-center.list").then(
-                (value) => {
+        setRefreshing(true);
+        void request("app-center.list")
+            .then(
+                (result) => {
                     if (!active) return;
-                    setDirectory(value as unknown as Directory);
+                    setDirectory(result as unknown as Directory);
                     setLoadError("");
-                    setRefreshing(false);
                 },
-                (failure) => {
-                    if (!active) return;
-                    setLoadError(
-                        failure instanceof Error
-                            ? failure.message
-                            : String(failure),
-                    );
-                    setRefreshing(false);
+                (error) => {
+                    if (active)
+                        setLoadError(
+                            error instanceof Error
+                                ? error.message
+                                : String(error),
+                        );
                 },
-            );
-        }
+            )
+            .finally(() => {
+                if (active) setRefreshing(false);
+            });
         return () => {
             active = false;
         };
-    }, [
-        snapshot?.user?.userId,
-        snapshot?.state?.revision,
-        refreshState.tick,
-        refreshState.manual,
-    ]);
+    }, [user?.userId, user?.url, snapshot?.state?.revision, reload]);
 
-    const managing = page === "manage";
     useEffect(() => {
-        if (!managing || !directory?.administrator) return;
-        const timer = window.setInterval(() => {
-            if (!document.hidden) reload(false);
+        if (currentPage !== "services") return;
+        const timer = setInterval(() => {
+            if (!document.hidden && !operation.current)
+                setReload((value) => value + 1);
         }, 3000);
-        return () => window.clearInterval(timer);
-    }, [managing, directory?.administrator, reload]);
+        return () => clearInterval(timer);
+    }, [currentPage]);
 
-    const discoverCatalog = useMemo(
-        () => buildDiscoverCatalog(directory, snapshot?.apps ?? []),
-        [directory, snapshot?.apps],
+    const toolbar: PaneToolbarItem[] = useMemo(
+        () => [
+            ...(wide
+                ? [
+                      {
+                          id: "sidebar",
+                          label: "应用中心导航",
+                          selected: !collapsed,
+                      },
+                  ]
+                : []),
+            { id: "refresh", label: "刷新" },
+        ],
+        [wide, collapsed],
     );
-    const visibleDiscoverApps = useMemo(
-        () => filterAndSortDiscoverApps(discoverCatalog, query, discoverSort),
-        [discoverCatalog, query, discoverSort],
-    );
-
-    const allServices = directory?.administrator ? directory.services : [];
-    const summary = useMemo(
-        () => summarizeServices(allServices),
-        [allServices],
-    );
-    const visibleServices = useMemo(
-        () => filterServices(allServices, query, serviceFilter),
-        [allServices, query, serviceFilter],
-    );
-
-    const disableTarget = directory?.administrator
-        ? directory.services.find(
-              (service) =>
-                  service.app_id === disableTargetId &&
-                  (service.enabled || service.transition === "disable_failed"),
-          )
-        : undefined;
-    const removeTarget = directory?.administrator
-        ? directory.services.find(
-              (service) => service.app_id === removeTargetId,
-          )
-        : undefined;
-    const detailService =
-        directory?.administrator && detailServiceId
-            ? (directory.services.find(
-                  (service) => service.app_id === detailServiceId,
-              ) ?? null)
-            : null;
-
-    const navigate = useCallback(
-        (
-            destination: "discover" | "manage",
-            options?: { query?: string; filter?: ServiceFilter },
-        ) => {
-            setPage(destination);
-            setQuery(options?.query ?? "");
-            setServiceFilter(options?.filter ?? "all");
-            setDisableTargetId("");
-            setRemoveTargetId("");
-            setDetailDiscoverApp(null);
-            setDetailServiceId(null);
-            setChangeError("");
-        },
-        [],
-    );
-
-    const handleTabChange = useCallback(
-        (nextValue: string) => {
-            if (nextValue === "discover") {
-                navigate("discover");
-                return;
-            }
-            if (nextValue === "manage") {
-                navigate("manage");
-            }
-        },
-        [navigate],
-    );
-
-    const toolbarItems: PaneToolbarItem[] = useMemo(() => {
-        const items: PaneToolbarItem[] = [{ id: "refresh", label: "刷新" }];
-        if (directory?.administrator && summary.pending > 0) {
-            items.push({
-                id: "admin",
-                label: `待审 · ${summary.pending}`,
-                selected: managing && serviceFilter === "pending",
-            });
-        }
-        return items;
-    }, [directory?.administrator, summary.pending, managing, serviceFilter]);
-
-    usePaneToolbar(toolbarItems, (id) => {
-        if (id === "refresh") {
-            reload(true);
-            return;
-        }
-        if (id === "admin" && directory?.administrator) {
-            if (summary.pending > 0) {
-                navigate("manage", { filter: "pending" });
-            } else {
-                navigate("manage");
-            }
-        }
+    usePaneToolbar(toolbar, (id) => {
+        if (id === "sidebar") setCollapsed((value) => !value);
+        if (id === "refresh") setReload((value) => value + 1);
     });
 
-    async function performServiceChange(
-        action: string,
-        args: Record<string, string | boolean>,
-        appId: string,
-        successToast: string,
+    function navigate(next: StorePage, search = "") {
+        setPage(next);
+        setSelected(undefined);
+        setServiceId(undefined);
+        setQuery(search);
+        setFilter("all");
+    }
+
+    async function perform(
+        id: string,
+        run: () => Promise<unknown>,
+        refresh: "local" | "remote" | "none",
+        success?: string,
     ) {
-        if (changing) return;
-        setChanging(true);
-        setBusyAppId(appId);
-        setChangeError("");
+        if (operation.current) return;
+        operation.current = true;
+        setBusyId(id);
         try {
-            await request(action, args);
-            showToast({
-                uniqueID: `app-center-${action}-${appId}`,
-                body: successToast,
-                type: "info",
-                autoHideDuration: 2200,
+            const result = await run();
+            if (!(
+                result &&
+                typeof result === "object" &&
+                "cancelled" in result &&
+                result.cancelled === true
+            )) {
+                if (refresh === "local") await refreshSnapshot();
+                if (refresh === "remote") setReload((value) => value + 1);
+                if (success)
+                    toast({
+                        type: "info",
+                        body: success,
+                        uniqueID: "store-success",
+                    });
+            }
+        } catch (error) {
+            toast({
+                type: "error",
+                body: error instanceof Error ? error.message : String(error),
+                uniqueID: "store-error",
             });
-        } catch (failure) {
-            setChangeError(
-                failure instanceof Error ? failure.message : String(failure),
-            );
+            if (refresh === "local") {
+                void refreshSnapshot().catch(() => {});
+                setReload((value) => value + 1);
+            }
         } finally {
-            setDisableTargetId("");
-            setRemoveTargetId("");
-            setChanging(false);
-            setBusyAppId("");
-            reload(false);
+            operation.current = false;
+            setBusyId(undefined);
+            setConfirmation(undefined);
         }
     }
 
-    function handleServiceToggle(service: Service, enable: boolean) {
-        if (enable) {
-            void performServiceChange(
-                "app-center.set",
-                { app_id: service.app_id, enabled: true },
-                service.app_id,
-                `已提交启用「${serviceDisplayName(service)}」`,
+    function install(item: StoreApp) {
+        const pkg = item.client;
+        if (!pkg) return;
+        const { permissions, origins } = addedGrants(pkg, item.localApp);
+        const base = item.localApp?.digest ?? "";
+        const label = item.localApp ? "更新" : "获取";
+        const run = () =>
+            app.install(
+                item.appId,
+                pkg.digest,
+                base,
+                pkg.permissions ?? [],
+                pkg.network_origins ?? [],
             );
-        } else {
-            setDisableTargetId(service.app_id);
-        }
+        if (permissions.length || origins.length) {
+            setConfirmation({
+                id: item.appId,
+                title: label + "「" + item.name + "」？",
+                label,
+                run,
+                detail: [
+                    permissions.length &&
+                        "新增权限：" +
+                            permissions.map(permissionLabel).join("、"),
+                    origins.length && "新增网络来源：" + origins.join("、"),
+                ]
+                    .filter(Boolean)
+                    .join("。"),
+            });
+        } else void perform(item.appId, run, "local");
     }
 
-    function handleServiceReview(service: Service, approve: boolean) {
-        if (!service.pending) return;
-        const name = serviceDisplayName(service);
-        void performServiceChange(
-            "app-center.review",
-            {
+    function open(item: StoreApp) {
+        void perform(item.appId, () => app.open(item.appId), "none");
+    }
+
+    function remove(item: StoreApp) {
+        setConfirmation({
+            id: item.appId,
+            title: "卸载「" + item.name + "」？",
+            label: "卸载",
+            destructive: true,
+            detail: "应用数据会保留。同来源的应用重新安装后可继续使用。",
+            run: () => app.remove(item.appId),
+        });
+    }
+
+    function actionFor(item: StoreApp) {
+        return storeAction(item, canInstall, sameDistributor);
+    }
+
+    function handleAction(item: StoreApp) {
+        const action = actionFor(item);
+        if (action === "open") open(item);
+        else if (action === "get" || action === "update") install(item);
+    }
+
+    function serviceRequest(
+        service: Service,
+        kind: string,
+        fields: Record<string, Json> = {},
+    ) {
+        return () =>
+            request("app-center." + kind, {
                 app_id: service.app_id,
-                request_id: service.pending.request_id,
-                approve,
-            },
+                ...fields,
+            });
+    }
+
+    function review(service: Service, accept: boolean) {
+        if (!service.pending?.request_id) return;
+        void perform(
             service.app_id,
-            approve
-                ? `已批准「${name}」的发布申请`
-                : `已拒绝「${name}」的发布申请`,
+            serviceRequest(service, "review", {
+                request_id: service.pending.request_id,
+                approve: accept,
+            }),
+            "remote",
+            accept ? "已批准上架申请" : "已拒绝上架申请",
         );
     }
 
-    const filterLabels: Record<ServiceFilter, string> = {
-        all: `全部 (${summary.total})`,
-        pending: `待审批 (${summary.pending})`,
-        running: `运行中 (${summary.running})`,
-        stopped: `未运行 (${summary.stopped})`,
-        attention: `需关注 (${summary.attention})`,
-    };
-
-    const hasQuery = query.trim().length > 0;
-
-    function renderDiscoverContent() {
-        if (!directory) {
-            return loadError ? null : <DiscoverSkeletonGrid />;
-        }
-        if (!visibleDiscoverApps.length) {
-            return (
-                <EmptyState
-                    title={hasQuery ? "没有找到匹配的应用" : "暂无已启用应用"}
-                    description={
-                        hasQuery
-                            ? "试试更换关键词，或清除搜索查看全部应用。"
-                            : "当前服务器没有启用的应用，可刷新目录或进入服务管理启用。"
-                    }
-                    icon={
-                        <Icon
-                            icon={
-                                hasQuery ? MagnifyingGlassIcon : Squares2X2Icon
-                            }
-                        />
-                    }
-                    actions={
-                        hasQuery ? (
-                            <Button
-                                label="清除搜索"
-                                variant="secondary"
-                                onClick={() => setQuery("")}
-                            />
-                        ) : (
-                            <HStack gap={2}>
-                                <Button
-                                    label="刷新目录"
-                                    variant="secondary"
-                                    onClick={() => reload(true)}
-                                />
-                                <Button
-                                    label="服务管理"
-                                    variant="primary"
-                                    onClick={() => handleTabChange("manage")}
-                                />
-                            </HStack>
-                        )
-                    }
-                />
-            );
-        }
-        return (
-            <AppGallery
-                items={visibleDiscoverApps}
-                onSelect={setDetailDiscoverApp}
-            />
-        );
+    function toggle(service: Service, enabled: boolean) {
+        const run = serviceRequest(service, "set", { enabled });
+        if (enabled) void perform(service.app_id, run, "remote", "已提交启用");
+        else
+            setConfirmation({
+                id: service.app_id,
+                title: "停用「" + serviceDisplayName(service) + "」？",
+                label: "停用",
+                detail: "服务会结束在途任务。已安装的客户端和已写入的数据会保留。",
+                destructive: true,
+                run,
+            });
     }
 
-    function renderManageContent() {
-        if (!directory) {
-            return loadError ? null : <ServiceSkeletonList />;
-        }
-        if (!directory.administrator) {
-            return (
-                <EmptyState
-                    title="需要管理员权限"
-                    description="获得应用中心管理员权限后，即可查看服务详情、审批更新并管理应用启停。"
-                    icon={<Icon icon={LockClosedIcon} />}
-                />
-            );
-        }
-        if (!visibleServices.length) {
-            const filtered = hasQuery || serviceFilter !== "all";
-            return (
-                <EmptyState
-                    title={filtered ? "没有找到匹配的服务" : "暂无服务记录"}
-                    description={
-                        filtered
-                            ? "调整筛选分类或清除搜索词即可查看全部应用服务。"
-                            : "服务器尚未登记任何应用服务。"
-                    }
-                    icon={<Icon icon={MagnifyingGlassIcon} />}
-                    actions={
-                        filtered && (
-                            <Button
-                                label="重置筛选"
-                                variant="secondary"
-                                onClick={() => {
-                                    setQuery("");
-                                    setServiceFilter("all");
-                                }}
-                            />
-                        )
-                    }
-                />
-            );
-        }
-        return (
-            <VStack gap={3} width="100%">
-                {visibleServices.map((service) => (
-                    <ServiceCard
-                        key={service.app_id}
-                        service={service}
-                        busy={changing}
-                        rowBusy={changing && busyAppId === service.app_id}
-                        onChange={(enable) =>
-                            handleServiceToggle(service, enable)
-                        }
-                        onReview={(approve) =>
-                            handleServiceReview(service, approve)
-                        }
-                        onRemove={() => setRemoveTargetId(service.app_id)}
-                        onInspect={() => setDetailServiceId(service.app_id)}
-                    />
-                ))}
-            </VStack>
-        );
+    function removeService(service: Service) {
+        setConfirmation({
+            id: service.app_id,
+            title: "下架「" + serviceDisplayName(service) + "」？",
+            label: "下架",
+            detail: "服务将停止，客户端包将不再分发。已安装的客户端和本地数据不会被删除。",
+            destructive: true,
+            run: serviceRequest(service, "remove"),
+        });
     }
+
+    const nav = (
+        <AppCenterNav
+            wide={wide}
+            page={currentPage}
+            administrator={administrator}
+            username={user?.username}
+            updates={updates.length}
+            pending={services.filter((service) => service.pending).length}
+            query={query}
+            onSearch={setQuery}
+            onNavigate={navigate}
+            collapsed={collapsed}
+            onCollapse={setCollapsed}
+        />
+    );
+    const packageAction = (item: StoreApp) => (
+        <StoreActionButton
+            action={actionFor(item)}
+            busy={busyId === item.appId}
+            onAction={() => handleAction(item)}
+        />
+    );
 
     return (
-        <AppShell variant="section" height="fill" mobileNav={false}>
+        <AppShell
+            variant="section"
+            height="fill"
+            mobileNav={{ breakpoint: "none" }}
+            sideNav={wide ? nav : undefined}
+        >
             <Layout
                 height="fill"
-                contentWidth="64rem"
+                contentWidth="68rem"
                 header={
-                    <LayoutHeader
-                        hasDivider
-                        padding={wide ? 6 : 4}
-                        paddingBlockEnd={0}
-                    >
-                        <VStack gap={3}>
+                    <LayoutHeader hasDivider padding={wide ? 6 : 4}>
+                        <VStack gap={3} width="100%">
+                            {!wide && nav}
                             <HStack
+                                gap={3}
+                                wrap="wrap"
                                 hAlign="between"
                                 vAlign="center"
-                                wrap="wrap"
-                                gap={3}
                             >
-                                <VStack gap={0.5}>
-                                    <Heading level={1}>应用中心</Heading>
-                                    <Text
-                                        type="supporting"
-                                        size="sm"
-                                        color="secondary"
-                                    >
-                                        {managing
-                                            ? "查看容器状态、审批上架申请并管理服务启停"
-                                            : "发现并浏览当前服务器已启用的应用"}
-                                    </Text>
-                                </VStack>
-                                <HStack gap={2} vAlign="center">
-                                    {refreshing && (
-                                        <Spinner
-                                            size="sm"
-                                            label="正在刷新目录"
-                                        />
-                                    )}
-                                    {directory?.administrator && (
-                                        <Badge
-                                            variant="success"
-                                            label="管理员"
-                                        />
-                                    )}
-                                </HStack>
-                            </HStack>
-
-                            <TabList
-                                value={page}
-                                onChange={handleTabChange}
-                                role="tablist"
-                                aria-label="应用中心视图"
-                            >
-                                <Tab
-                                    value="discover"
-                                    label="发现"
-                                    aria-label="发现"
-                                    icon={<Icon icon={Squares2X2Icon} />}
-                                    endContent={
-                                        directory ? (
-                                            <Badge
-                                                variant="neutral"
-                                                label={directory.names.length}
-                                            />
-                                        ) : undefined
-                                    }
-                                />
-                                <Tab
-                                    value="manage"
-                                    label="服务管理"
-                                    aria-label="服务管理"
-                                    icon={
-                                        <Icon
-                                            icon={
-                                                directory?.administrator
-                                                    ? ShieldCheckIcon
-                                                    : LockClosedIcon
+                                {visibleApp ? (
+                                    <Button
+                                        label={
+                                            "返回" + storePageLabel(currentPage)
+                                        }
+                                        variant="ghost"
+                                        onClick={() => setSelected(undefined)}
+                                    />
+                                ) : (
+                                    <VStack gap={1}>
+                                        <Heading level={1}>
+                                            {storePageLabel(currentPage)}
+                                        </Heading>
+                                        <Text
+                                            color="secondary"
+                                            type="supporting"
+                                        >
+                                            {currentPage === "explore"
+                                                ? "发现获批应用，查看用途和权限后再获取。"
+                                                : currentPage === "installed"
+                                                  ? "查看此设备的应用、更新和来源。"
+                                                  : "核对镜像与客户端包，审批申请并管理线上服务。"}
+                                        </Text>
+                                    </VStack>
+                                )}
+                                {refreshing && (
+                                    <Spinner size="sm" label="正在刷新目录" />
+                                )}
+                                {!visibleApp &&
+                                    currentPage === "installed" &&
+                                    canInstall && (
+                                        <Button
+                                            label="安装开发包…"
+                                            variant="secondary"
+                                            isDisabled={!!busyId}
+                                            onClick={() =>
+                                                void perform(
+                                                    "local",
+                                                    app.installLocal,
+                                                    "local",
+                                                )
                                             }
                                         />
-                                    }
-                                    endContent={
-                                        directory?.administrator ? (
-                                            summary.pending > 0 ? (
-                                                <Badge
-                                                    variant="warning"
-                                                    label={`${summary.pending} 待审`}
-                                                />
-                                            ) : (
-                                                <Badge
-                                                    variant="neutral"
-                                                    label={summary.total}
-                                                />
-                                            )
-                                        ) : undefined
-                                    }
+                                    )}
+                            </HStack>
+                            {!visibleApp && (!wide || collapsed) && (
+                                <StoreSearch
+                                    query={query}
+                                    onChange={setQuery}
+                                    page={currentPage}
                                 />
-                            </TabList>
+                            )}
                         </VStack>
                     </LayoutHeader>
                 }
                 content={
                     <LayoutContent isScrollable padding={wide ? 6 : 4}>
-                        <VStack gap={5}>
+                        <VStack gap={4} width="100%">
                             {loadError && (
                                 <Banner
                                     status="error"
@@ -535,303 +429,128 @@ function AppCenter() {
                                         <Button
                                             label="重试"
                                             size="sm"
-                                            onClick={() => reload(true)}
+                                            onClick={() =>
+                                                setReload((value) => value + 1)
+                                            }
                                         />
                                     }
                                 />
                             )}
-                            {changeError && (
-                                <Banner
-                                    status="error"
-                                    title="服务变更失败"
-                                    description={changeError}
-                                    endContent={
-                                        <Button
-                                            label="关闭"
-                                            size="sm"
-                                            variant="ghost"
-                                            onClick={() => setChangeError("")}
-                                        />
+                            {currentPage !== "services" &&
+                                (!canInstall || !sameDistributor) && (
+                                    <Banner
+                                        status="info"
+                                        title={
+                                            !canInstall
+                                                ? "此设备仅浏览"
+                                                : "分发来源不同"
+                                        }
+                                        description={
+                                            !canInstall
+                                                ? "请在 macOS 客户端获取应用。随宿主交付的内置应用仍可打开。"
+                                                : "本机应用由 " +
+                                                  distributor +
+                                                  " 分发。请在该服务器上获取和更新。"
+                                        }
+                                    />
+                                )}
+                            {visibleApp ? (
+                                <AppPage
+                                    item={visibleApp}
+                                    action={actionFor(visibleApp)}
+                                    busy={busyId === visibleApp.appId}
+                                    onAction={() => handleAction(visibleApp)}
+                                    onOpen={() => open(visibleApp)}
+                                    onRemove={
+                                        visibleApp.localApp &&
+                                        visibleApp.localApp.source !== "builtin"
+                                            ? () => remove(visibleApp)
+                                            : undefined
+                                    }
+                                    onService={
+                                        administrator && visibleApp.listed
+                                            ? () =>
+                                                  navigate(
+                                                      "services",
+                                                      visibleApp.appId,
+                                                  )
+                                            : undefined
                                     }
                                 />
-                            )}
-
-                            {!managing ? (
-                                <VStack gap={4}>
-                                    <HStack gap={3} vAlign="center" wrap="wrap">
-                                        <StackItem size="fill">
-                                            <TextInput
-                                                type="search"
-                                                label="搜索应用"
-                                                isLabelHidden
-                                                placeholder="按应用名称、标识或版本搜索…"
-                                                startIcon="search"
-                                                hasClear
-                                                value={query}
-                                                onChange={setQuery}
-                                            />
-                                        </StackItem>
-                                        <DropdownMenu
-                                            button={{
-                                                label: DISCOVER_SORT_LABELS[
-                                                    discoverSort
-                                                ],
-                                                variant: "secondary",
-                                                icon: (
-                                                    <Icon
-                                                        icon={ArrowsUpDownIcon}
-                                                    />
-                                                ),
-                                            }}
-                                            items={(
-                                                [
-                                                    "default",
-                                                    "name-asc",
-                                                    "name-desc",
-                                                ] as DiscoverSort[]
-                                            ).map((option) => ({
-                                                id: option,
-                                                label: DISCOVER_SORT_LABELS[
-                                                    option
-                                                ],
-                                                onClick: () =>
-                                                    setDiscoverSort(option),
-                                            }))}
-                                        />
-                                    </HStack>
-
-                                    <HStack
-                                        hAlign="between"
-                                        vAlign="center"
-                                        gap={2}
-                                    >
-                                        <Heading level={2}>
-                                            {hasQuery
-                                                ? "搜索结果"
-                                                : "已启用应用"}
-                                        </Heading>
-                                        {directory && (
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                                hasTabularNumbers
-                                            >
-                                                {hasQuery
-                                                    ? `找到 ${visibleDiscoverApps.length} / ${discoverCatalog.length} 个`
-                                                    : `共 ${discoverCatalog.length} 个`}
-                                            </Text>
-                                        )}
-                                    </HStack>
-
-                                    {renderDiscoverContent()}
-                                </VStack>
+                            ) : currentPage === "explore" ? (
+                                <DiscoverPage
+                                    items={filterStoreApps(catalog, query)}
+                                    loading={!directory && !loadError}
+                                    query={query}
+                                    updates={updates.length}
+                                    onUpdates={() => navigate("installed")}
+                                    onClear={() => setQuery("")}
+                                    onSelect={(item) => setSelected(item.appId)}
+                                    action={packageAction}
+                                />
+                            ) : currentPage === "installed" ? (
+                                <InstalledPage
+                                    items={filterStoreApps(installed, query)}
+                                    updates={filterStoreApps(updates, query)}
+                                    busyId={busyId}
+                                    onUpdate={install}
+                                    onOpen={open}
+                                    onDetails={(item) =>
+                                        setSelected(item.appId)
+                                    }
+                                    onRemove={remove}
+                                />
                             ) : (
-                                <VStack gap={4}>
-                                    {directory?.administrator && (
-                                        <>
-                                            {summary.pending > 0 &&
-                                                serviceFilter !== "pending" && (
-                                                    <Banner
-                                                        status="warning"
-                                                        title={`有 ${summary.pending} 项上架或更新申请待审批`}
-                                                        description="核对镜像地址与摘要后，可在列表或详情抽屉中直接批准或拒绝。"
-                                                        endContent={
-                                                            <Button
-                                                                label="仅看待审批"
-                                                                size="sm"
-                                                                variant="secondary"
-                                                                onClick={() =>
-                                                                    setServiceFilter(
-                                                                        "pending",
-                                                                    )
-                                                                }
-                                                            />
-                                                        }
-                                                    />
-                                                )}
-
-                                            <ServiceSummaryStrip
-                                                summary={summary}
-                                            />
-
-                                            <VStack gap={3}>
-                                                <TextInput
-                                                    type="search"
-                                                    label="搜索服务"
-                                                    isLabelHidden
-                                                    placeholder="按服务名称、应用标识、镜像或审批人搜索…"
-                                                    startIcon="search"
-                                                    hasClear
-                                                    value={query}
-                                                    onChange={setQuery}
-                                                />
-                                                <HStack
-                                                    hAlign="between"
-                                                    vAlign="center"
-                                                    gap={3}
-                                                >
-                                                    <StackItem size="fill">
-                                                        <VStack>
-                                                            <ToggleButtonGroup
-                                                                label="按状态筛选服务"
-                                                                value={
-                                                                    serviceFilter
-                                                                }
-                                                                onChange={(
-                                                                    value,
-                                                                ) =>
-                                                                    setServiceFilter(
-                                                                        (value as ServiceFilter) ??
-                                                                            "all",
-                                                                    )
-                                                                }
-                                                            >
-                                                                <OverflowList
-                                                                    gap={1.5}
-                                                                    behavior="observeParent"
-                                                                    overflowRenderer={(
-                                                                        overflowItems,
-                                                                    ) => (
-                                                                        <DropdownMenu
-                                                                            button={{
-                                                                                label: `+${overflowItems.length}`,
-                                                                                variant:
-                                                                                    "ghost",
-                                                                                size: "sm",
-                                                                            }}
-                                                                            items={overflowItems.map(
-                                                                                ({
-                                                                                    index,
-                                                                                }) => {
-                                                                                    const key =
-                                                                                        SERVICE_FILTER_ORDER[
-                                                                                            index
-                                                                                        ];
-                                                                                    return {
-                                                                                        id: key,
-                                                                                        label: filterLabels[
-                                                                                            key
-                                                                                        ],
-                                                                                        onClick:
-                                                                                            () =>
-                                                                                                setServiceFilter(
-                                                                                                    key,
-                                                                                                ),
-                                                                                    };
-                                                                                },
-                                                                            )}
-                                                                        />
-                                                                    )}
-                                                                >
-                                                                    {SERVICE_FILTER_ORDER.map(
-                                                                        (
-                                                                            key,
-                                                                        ) => (
-                                                                            <ToggleButton
-                                                                                key={
-                                                                                    key
-                                                                                }
-                                                                                value={
-                                                                                    key
-                                                                                }
-                                                                                size="sm"
-                                                                                label={
-                                                                                    filterLabels[
-                                                                                        key
-                                                                                    ]
-                                                                                }
-                                                                            />
-                                                                        ),
-                                                                    )}
-                                                                </OverflowList>
-                                                            </ToggleButtonGroup>
-                                                        </VStack>
-                                                    </StackItem>
-                                                    <Text
-                                                        type="supporting"
-                                                        size="xsm"
-                                                        color="secondary"
-                                                        hasTabularNumbers
-                                                    >
-                                                        显示{" "}
-                                                        {visibleServices.length}{" "}
-                                                        / {allServices.length}
-                                                    </Text>
-                                                </HStack>
-                                            </VStack>
-                                        </>
-                                    )}
-
-                                    {renderManageContent()}
-                                </VStack>
+                                <ServicesPage
+                                    services={services}
+                                    query={query}
+                                    filter={filter}
+                                    onFilter={setFilter}
+                                    loading={!directory && !loadError}
+                                    busyId={busyId}
+                                    onInspect={(service) =>
+                                        setServiceId(service.app_id)
+                                    }
+                                    onToggle={toggle}
+                                    onReview={review}
+                                    onRemove={removeService}
+                                    onClear={() => {
+                                        setQuery("");
+                                        setFilter("all");
+                                    }}
+                                />
                             )}
                         </VStack>
                     </LayoutContent>
                 }
             />
-
-            <DiscoverDetailDrawer
-                item={detailDiscoverApp}
-                administrator={Boolean(directory?.administrator)}
-                onClose={() => setDetailDiscoverApp(null)}
-                onOpenManage={(searchKey) =>
-                    navigate("manage", { query: searchKey })
-                }
-            />
-
             <ServiceDetailDrawer
                 service={detailService}
-                busy={changing}
-                onClose={() => setDetailServiceId(null)}
-                onToggleEnabled={handleServiceToggle}
-                onReview={handleServiceReview}
-                onRequestRemove={(service) => setRemoveTargetId(service.app_id)}
+                busy={!!busyId}
+                onClose={() => setServiceId(undefined)}
+                onToggleEnabled={toggle}
+                onReview={review}
+                onRequestRemove={removeService}
             />
-
-            {disableTarget && (
+            {confirmation && (
                 <AlertDialog
                     isOpen
-                    title={`停用「${serviceDisplayName(disableTarget)}」？`}
-                    description="应用将结束所有用户的在途任务并停止容器。已写入应用数据库的数据和工作目录里的文件会保留。"
-                    actionLabel="停用"
+                    title={confirmation.title}
+                    description={confirmation.detail}
+                    actionLabel={confirmation.label}
                     cancelLabel="取消"
-                    actionVariant="destructive"
-                    isActionLoading={changing}
-                    onOpenChange={(open) => {
-                        if (!open && !changing) setDisableTargetId("");
-                    }}
-                    onAction={() =>
-                        void performServiceChange(
-                            "app-center.set",
-                            {
-                                app_id: disableTarget.app_id,
-                                enabled: false,
-                            },
-                            disableTarget.app_id,
-                            `已提交停用「${serviceDisplayName(disableTarget)}」`,
-                        )
+                    actionVariant={
+                        confirmation.destructive ? "destructive" : "primary"
                     }
-                />
-            )}
-
-            {removeTarget && (
-                <AlertDialog
-                    isOpen
-                    title={`下架「${serviceDisplayName(removeTarget)}」？`}
-                    description={`应用标识：${removeTarget.app_id}。应用将结束在途任务并移除容器，工作卷会保留，再次上架需要重新提交申请。`}
-                    actionLabel="下架应用"
-                    cancelLabel="取消"
-                    actionVariant="destructive"
-                    isActionLoading={changing}
+                    isActionLoading={!!busyId}
                     onOpenChange={(open) => {
-                        if (!open && !changing) setRemoveTargetId("");
+                        if (!open && !busyId) setConfirmation(undefined);
                     }}
                     onAction={() =>
-                        void performServiceChange(
-                            "app-center.remove",
-                            { app_id: removeTarget.app_id },
-                            removeTarget.app_id,
-                            `已下架「${serviceDisplayName(removeTarget)}」`,
+                        void perform(
+                            confirmation.id,
+                            confirmation.run,
+                            currentPage === "services" ? "remote" : "local",
                         )
                     }
                 />

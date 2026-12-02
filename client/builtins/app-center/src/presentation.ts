@@ -1,9 +1,21 @@
 import type { AppSummary } from "@skynet/contracts";
 
-export interface OnlineNode {
+export interface ClientPackage {
+    version: string;
+    build: string;
+    digest: string;
+    size: number;
+    description?: string;
+    permissions: string[];
+    network_origins: string[];
+}
+
+export interface CatalogEntry {
     app_id: string;
     name: string;
     version: string;
+    online: boolean;
+    client?: ClientPackage;
 }
 
 export interface ServiceVersion {
@@ -13,6 +25,7 @@ export interface ServiceVersion {
     image_id: string;
     accepted: boolean;
     reviewer: string;
+    client?: ClientPackage;
 }
 
 export interface Service {
@@ -29,23 +42,27 @@ export interface Service {
 }
 
 export interface Directory {
-    names: string[];
-    online?: OnlineNode[];
+    catalog: CatalogEntry[];
     services: Service[];
     administrator: boolean;
 }
 
-export interface DiscoverApp {
+export interface StoreApp {
     key: string;
     name: string;
-    appId?: string;
+    appId: string;
     version?: string;
     cover?: string;
+    /** Installed copy that belongs to this listing (built-in or from the current gateway). */
     localApp?: AppSummary;
-    isPlatformCore: boolean;
+    /** Same ID installed from a dev package or another gateway; this listing cannot replace it. */
+    conflict?: AppSummary;
+    /** Installed from another gateway's App Center. */
+    foreign?: boolean;
+    client?: ClientPackage;
+    online?: boolean;
+    listed: boolean;
 }
-
-export type DiscoverSort = "default" | "name-asc" | "name-desc";
 
 export type ServiceFilter =
     "all" | "pending" | "running" | "stopped" | "attention";
@@ -76,17 +93,8 @@ const COVERS_BY_ID = new Map<string, string>([
     ["app-center", "./covers/app-center.webp"],
 ]);
 
-const COVERS_BY_NAME = new Map<string, string>([
-    ["Agent", "./covers/agent.webp"],
-    ["应用中心", "./covers/app-center.webp"],
-]);
-
-export function coverForApp(name: string, appId?: string): string | undefined {
-    if (appId) {
-        const byId = COVERS_BY_ID.get(appId);
-        if (byId) return byId;
-    }
-    return COVERS_BY_NAME.get(name);
+export function coverForApp(appId: string): string | undefined {
+    return COVERS_BY_ID.get(appId);
 }
 
 export function formatVersionBadge(version?: string): string {
@@ -120,53 +128,110 @@ function matchesTokens(
     return tokens.every((token) => haystack.includes(token));
 }
 
-export function buildDiscoverCatalog(
+function fromGateway(app: AppSummary, gateway?: string): boolean {
+    return (
+        app.source === "builtin" ||
+        (app.source === "catalog" &&
+            gateway !== undefined &&
+            app.distributor === gateway)
+    );
+}
+
+export function buildStoreApps(
     directory?: Directory,
     localApps: AppSummary[] = [],
-): DiscoverApp[] {
+    gateway?: string,
+): StoreApp[] {
     if (!directory) return [];
-    const unusedOnline = [...(directory.online ?? [])];
     const localById = new Map(localApps.map((item) => [item.id, item]));
-    const localByName = new Map(localApps.map((item) => [item.name, item]));
+    return (directory.catalog ?? []).map(
+        ({ app_id: appId, name, version, client, online }) => {
+            const local = localById.get(appId);
+            const owned = local && fromGateway(local, gateway);
+            return {
+                key: appId,
+                name,
+                appId,
+                version,
+                client,
+                online,
+                cover: coverForApp(appId),
+                localApp: owned ? local : undefined,
+                conflict: owned ? undefined : local,
+                listed: true,
+            };
+        },
+    );
+}
 
-    return directory.names.map((name, index) => {
-        const onlineIndex = unusedOnline.findIndex(
-            (node) => node.name === name,
-        );
-        const onlineNode =
-            onlineIndex >= 0
-                ? unusedOnline.splice(onlineIndex, 1)[0]
-                : undefined;
-        const appId = onlineNode?.app_id;
-        const localApp =
-            (appId ? localById.get(appId) : undefined) ?? localByName.get(name);
-        const resolvedId = appId ?? localApp?.id;
+export function filterStoreApps(items: StoreApp[], query: string): StoreApp[] {
+    const tokens = tokenizeQuery(query);
+    return items.filter((item) =>
+        matchesTokens(tokens, [
+            item.name,
+            item.appId,
+            item.version,
+            item.client?.description,
+            item.client?.version,
+        ]),
+    );
+}
+
+export function installedStoreApps(
+    catalog: StoreApp[],
+    apps: AppSummary[],
+    gateway?: string,
+): StoreApp[] {
+    const listed = new Map(catalog.map((app) => [app.appId, app]));
+    return apps.map((app) => {
+        const item = listed.get(app.id);
+        if (item?.localApp === app) return item;
         return {
-            key: resolvedId ? `${resolvedId}-${index}` : `${name}-${index}`,
-            name,
-            appId: resolvedId,
-            version: onlineNode?.version,
-            cover: coverForApp(name, resolvedId),
-            localApp,
-            isPlatformCore: resolvedId === "app-center" || name === "应用中心",
+            key: app.id,
+            appId: app.id,
+            name: app.name,
+            localApp: app,
+            cover: coverForApp(app.id),
+            foreign: app.source === "catalog" && app.distributor !== gateway,
+            listed: false,
         };
     });
 }
 
-export function filterAndSortDiscoverApps(
-    items: DiscoverApp[],
-    query: string,
-    sort: DiscoverSort = "default",
-): DiscoverApp[] {
-    const tokens = tokenizeQuery(query);
-    const filtered = items.filter((item) =>
-        matchesTokens(tokens, [item.name, item.appId, item.version]),
-    );
-    if (sort === "default") return filtered;
-    const sorted = [...filtered].sort((left, right) =>
-        left.name.localeCompare(right.name, "zh-CN"),
-    );
-    return sort === "name-desc" ? sorted.reverse() : sorted;
+export type StoreAction =
+    "get" | "update" | "open" | "browse" | "other-source" | "unavailable";
+
+export function storeAction(
+    app: StoreApp,
+    canInstall: boolean,
+    sameDistributor: boolean,
+): StoreAction {
+    if (app.conflict) return "other-source";
+    if (app.localApp) {
+        if (
+            canInstall &&
+            sameDistributor &&
+            app.localApp.source === "catalog" &&
+            app.client &&
+            app.localApp.digest !== app.client.digest
+        )
+            return "update";
+        return "open";
+    }
+    if (!app.client) return "unavailable";
+    if (!canInstall) return "browse";
+    return sameDistributor ? "get" : "other-source";
+}
+
+export function addedGrants(client: ClientPackage, installed?: AppSummary) {
+    return {
+        permissions: (client.permissions ?? []).filter(
+            (value) => !installed?.permissions.includes(value),
+        ),
+        origins: (client.network_origins ?? []).filter(
+            (value) => !installed?.networkOrigins.includes(value),
+        ),
+    };
 }
 
 export function serviceStatusMeta(service: Service): ServiceStatusMeta {
@@ -345,17 +410,3 @@ export function serviceDisplayName(service: Service): string {
         service.app_id
     );
 }
-
-export function localStatusLabel(status?: AppSummary["status"]): string {
-    if (status === "running") return "本地运行中";
-    if (status === "starting") return "本地启动中";
-    if (status === "failed") return "本地异常";
-    if (status === "stopped") return "本地已内置";
-    return "服务器可用";
-}
-
-export const DISCOVER_SORT_LABELS: Record<DiscoverSort, string> = {
-    default: "默认排序",
-    "name-asc": "名称 A–Z",
-    "name-desc": "名称 Z–A",
-};

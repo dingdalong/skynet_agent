@@ -138,7 +138,11 @@ export class HostCore {
                 name: entry.name,
                 version: entry.version,
                 build: entry.build,
-                builtin: true,
+                source: "builtin",
+                digest: entry.digest,
+                size: entry.size,
+                description: entry.description,
+                networkOrigins: entry.networkOrigins,
                 permissions: entry.permissions,
                 actions: entry.actions,
                 pid: 0,
@@ -344,9 +348,9 @@ export class HostCore {
             return this.snapshot();
         }
         const id = typeof input.appId === "string" ? input.appId : "";
-        if (name === "restart" || name === "recover") {
+        if (name === "recover") {
             const old = this.#actors.get(id);
-            if (name === "recover" && !old?.error) return this.snapshot();
+            if (!old?.error) return this.snapshot();
             if (old) await this.stopActor(old);
             if (this.#account !== account)
                 throw new HostError("login", "会话已结束");
@@ -757,22 +761,27 @@ export class HostCore {
             case "preferences.set":
                 this.permission(actor, "host.preferences");
                 return this.serialize(() => this.savePreferences(actor, input));
-            case "apps.list":
+            case "apps.install":
+            case "apps.installLocal":
+            case "apps.remove":
                 this.permission(actor, "host.apps");
-                return { apps: this.summary() };
-            case "apps.restart":
+                throw new HostError(
+                    "capability",
+                    "此平台仅运行随安装包交付的内置应用",
+                );
+            case "apps.open":
                 this.permission(actor, "host.apps");
                 return this.serialize(async () => {
                     this.requireCurrent(actor);
-                    await this.applyCommand("restart", input);
+                    await this.applyCommand("open", input);
                     return {};
                 });
             case "settings.onlineVersions":
                 this.requireApp(actor, "settings");
                 return {
-                    online:
-                        (await this.gateway.request("AppCenterListReq", {}))
-                            .online ?? [],
+                    online: (await this.catalog()).catalog.filter(
+                        (item) => item.online === true,
+                    ),
                 };
             case "user-management.list":
             case "user-management.create":
@@ -795,6 +804,7 @@ export class HostCore {
             case "app-center.review":
             case "app-center.remove": {
                 this.requireApp(actor, "app-center");
+                if (kind === "app-center.list") return this.catalog();
                 const name = kind.slice("app-center.".length);
                 return this.gateway.request(
                     "AppCenter" + name[0].toUpperCase() + name.slice(1) + "Req",
@@ -843,6 +853,35 @@ export class HostCore {
             }
             default:
                 throw new HostError("capability", "Web 不支持此应用请求");
+        }
+    }
+
+    private async catalog() {
+        const catalog: Record<string, unknown>[] = [];
+        const services: Record<string, unknown>[] = [];
+        let administrator: boolean | undefined;
+        // 分页总时长短于应用侧等待，保证由宿主给出明确结论。
+        const deadline = Date.now() + 45_000;
+        for (let after = ""; ;) {
+            if (Date.now() >= deadline)
+                throw new HostError("timeout", "应用中心目录读取超时，请重试");
+            const page = await this.gateway.request("AppCenterListReq", {
+                after_app_id: after,
+            });
+            const current = page.administrator === true;
+            if (administrator !== undefined && administrator !== current)
+                throw new HostError("catalog", "应用中心权限已变更，请刷新");
+            administrator = current;
+            if (Array.isArray(page.catalog))
+                catalog.push(...page.catalog.map(object));
+            if (Array.isArray(page.services))
+                services.push(...page.services.map(object));
+            const next = page.next_app_id;
+            if (typeof next !== "string" || !next)
+                return { catalog, services, administrator };
+            if (next <= after)
+                throw new HostError("catalog", "应用中心目录游标无效");
+            after = next;
         }
     }
 

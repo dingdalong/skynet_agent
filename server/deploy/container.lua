@@ -1,14 +1,16 @@
 #!./3rd/skynet/3rd/lua/lua
 package.cpath = "./luaclib/?.so;" .. package.cpath
-package.path = "./src/lualib/?.lua;" .. package.path
+package.path = "./?.lua;./src/lualib/?.lua;./src/service/app/?.lua;" .. package.path
 local engine = require("docker.engine")
 local compose = require("docker.compose")
 local json = require("cjson")
 -- Compose 使用 YAML 读取 JSON 覆盖，保留 URL 中的斜杠。
 json.encode_escape_forward_slash(false)
-local action, app, image = table.unpack(arg)
+local action, app, image, root, result_file = table.unpack(arg)
 local project = assert(os.getenv("APP_PROJECT"))
-assert(project:match("^[a-z0-9][a-z0-9_-]*$") and app:match("^[a-z][a-z0-9-]*$") and #app <= 63, "项目或应用 ID 无效")
+local Frame = require("network.frame")
+assert(project:match("^[a-z0-9][a-z0-9_-]*$") and (Frame.valid_app(app) or
+    (action == "package-cleanup" and app == "")), "项目或应用 ID 无效")
 local name = project .. "-app-" .. app
 local labels = { ["io.skynet.project"] = project, ["io.skynet.app"] = app }
 local function inspect()
@@ -102,7 +104,13 @@ local function start(record)
 end
 
 local function operate()
-    if action == "resolve" then return { image_id = engine.image_id(image) } end
+    if action == "package" then
+        return require("deploy.client_package_extract").package(project, app, image, assert(root))
+    end
+    if action == "package-cleanup" then
+        require("deploy.client_package_extract").cleanup(project, app ~= "" and app or nil)
+        return {}
+    end
     if action == "retain" then
         -- containerd 镜像存储会删除失去全部标签的镜像。已批准的版本由应用专用标签保留，重建同名镜像不影响它。
         engine.tag(image, name, "approved")
@@ -138,4 +146,10 @@ local function operate()
     return { exit_code = 0 }
 end
 
-print(json.encode(operate()))
+if result_file then
+    local ok, value = pcall(operate)
+    local output <close> = assert(io.open(result_file, "wb"))
+    assert(output:write(json.encode(ok and { value = value } or { error = tostring(value):sub(1, 1024) })))
+else
+    print(json.encode(operate()))
+end

@@ -7,22 +7,29 @@ import XCTest
 final class ProcessTests: XCTestCase {
     var directory: URL!
     var host: HostCore!
+    var managerLease: UUID!
+    var builtins: URL!
+    var launcher: URL!
+    var runtime: URL!
 
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "skynet-\(UUID().uuidString)")
-        let builtins = directory.appendingPathComponent("builtins")
+        builtins = directory.appendingPathComponent("builtins")
         try FileManager.default.createDirectory(at: builtins, withIntermediateDirectories: true)
         let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let runtime = native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime")
+        runtime = native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime")
+        launcher = native.appendingPathComponent(".build/c-core/process_launcher")
         try FileManager.default.copyItem(
             at: native.deletingLastPathComponent().appendingPathComponent("dist/builtins/gateway.js"),
             to: builtins.appendingPathComponent("gateway.js"))
+        let manager = try package("app-center", code: counter, permissions: ["host.apps"])
+        try FileManager.default.moveItem(at: manager, to: builtins.appendingPathComponent("app-center.skapp"))
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: runtime.path))
         host = try HostCore(
             dataRoot: directory.appendingPathComponent("data"), builtins: builtins,
-            launcher: native.appendingPathComponent(".build/c-core/process_launcher"), executable: runtime)
+            launcher: launcher, executable: runtime)
         let online = expectation(description: "宿主已登录")
         let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
         host.workspace(
@@ -33,6 +40,7 @@ final class ProcessTests: XCTestCase {
             online.fulfill()
         }
         wait(for: [online], timeout: 5)
+        managerLease = host.attach(appId: "app-center") { _ in }
     }
 
     override func tearDownWithError() throws {
@@ -70,7 +78,7 @@ final class ProcessTests: XCTestCase {
     func install(_ root: URL, permissions: [String] = [], succeeds: Bool = true) -> [String: Any] {
         let done = expectation(description: "install")
         var response: [String: Any] = [:]
-        host.install(source: root, approvedPermissions: permissions) { result in
+        func complete(_ result: Result<[String: Any], Error>) {
             switch result {
             case .success(let value):
                 XCTAssertTrue(succeeds)
@@ -78,6 +86,18 @@ final class ProcessTests: XCTestCase {
             case .failure(let error): XCTAssertFalse(succeeds, "\(error)")
             }
             done.fulfill()
+        }
+        host.stageLocal(root, lease: managerLease) { result in
+            switch result {
+            case .failure(let error): complete(.failure(error))
+            case .success(let staged):
+                guard Set(staged.manifest.permissions) == Set(permissions) else {
+                    self.host.cancelLocal(staged.token)
+                    complete(.failure(failure("permission", "未确认暂存清单")))
+                    return
+                }
+                self.host.commitLocal(staged.token, completion: complete)
+            }
         }
         wait(for: [done], timeout: 8)
         return response
@@ -94,11 +114,355 @@ final class ProcessTests: XCTestCase {
         };
         """
 
+    func testCatalogInstallUpdateAndReinstallOnMinimumGatewayLimit() throws {
+        func call(_ command: (@escaping HostCore.Reply) -> Void) throws -> [String: Any] {
+            let done = expectation(description: "host reply")
+            var response: Result<[String: Any], Error>?
+            command {
+                response = $0
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 10)
+            return try XCTUnwrap(response).get()
+        }
+        _ = try call { host.workspace("logout", completion: $0) }
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        _ = try call {
+            host.workspace(
+                "login",
+                input: ["url": url, "username": "catalog-fixture", "password": "native-fixture-password"],
+                completion: $0)
+        }
+        managerLease = host.attach(appId: "app-center") { _ in }
+        func request(_ kind: String, _ input: [String: Any] = [:]) throws -> [String: Any] {
+            try call { host.request(lease: managerLease, kind: kind, input: input, completion: $0) }
+        }
+        func package(_ id: String) throws -> [String: Any] {
+            let catalog = try XCTUnwrap(try request("app-center.list")["catalog"] as? [[String: Any]])
+            return try XCTUnwrap(catalog.first { $0["app_id"] as? String == id }?["client"] as? [String: Any])
+        }
+        func install(_ id: String, _ value: [String: Any], _ base: String = "", origins: [String]? = nil)
+            throws -> [String: Any]
+        {
+            try request(
+                "apps.install",
+                [
+                    "appId": id, "digest": try XCTUnwrap(value["digest"] as? String),
+                    "baseDigest": base, "permissions": try XCTUnwrap(value["permissions"] as? [String]),
+                    "networkOrigins": origins ?? (value["network_origins"] as? [String] ?? []),
+                ])
+        }
+        func nextCount() throws -> Int {
+            _ = try request("apps.open", ["appId": "calendar"])
+            let lease = host.attach(appId: "calendar") { _ in }
+            defer { host.detach(lease) }
+            return try XCTUnwrap(
+                try call {
+                    host.request(lease: lease, kind: "command", input: ["name": "increment"], completion: $0)
+                }["result"] as? Int)
+        }
+        let first = try package("calendar")
+        XCTAssertEqual(try install("calendar", first)["source"] as? String, "catalog")
+        XCTAssertEqual(try nextCount(), 1)
+        _ = try request(
+            "app-center.review", ["app_id": "calendar", "request_id": "calendar-next", "approve": true])
+        let second = try package("calendar")
+        let base = try XCTUnwrap(first["digest"] as? String)
+        XCTAssertThrowsError(try install("calendar", second)) {
+            XCTAssertEqual(($0 as? HostError)?.code, "stale")
+        }
+        XCTAssertThrowsError(
+            try install("calendar", second, base, origins: first["network_origins"] as? [String]))
+        XCTAssertEqual(try nextCount(), 2)
+        XCTAssertEqual(try install("calendar", second, base)["version"] as? String, "1.0.1")
+        XCTAssertEqual(try nextCount(), 3)
+        XCTAssertThrowsError(try install("broken", package("broken")))
+        _ = try request("apps.remove", ["appId": "calendar"])
+        XCTAssertThrowsError(try install("calendar", second, base))
+        _ = try install("calendar", second)
+        XCTAssertEqual(try nextCount(), 4)
+    }
+
+    func testPackageLibraryLoadsOnlyCommittedReferenceAndKeepsSourceBoundState() throws {
+        let root = directory.appendingPathComponent("package-probe")
+        let builtins = directory.appendingPathComponent("builtins")
+        let catalog = try AppCatalog(root: root, builtins: builtins)
+        try catalog.loadInstalled([:])
+        let id = "test-reference"
+        func prepare(_ library: AppCatalog, _ version: String, _ origins: [String]) throws -> (
+            InstalledApp, URL
+        ) {
+            let input = try package(
+                id, code: counter, version: version, permissions: ["network"], origins: origins)
+            let (manifest, stage) = try library.stage(input)
+            let record = InstalledApp(
+                digest: try XCTUnwrap(manifest.digest), permissions: manifest.permissions,
+                networkOrigins: origins, source: .catalog, distributor: "wss://a.example.test/agent")
+            return (record, try library.prepare(manifest, staging: stage, record: record).root)
+        }
+        let old = try prepare(catalog, "1.0.0", ["wss://old.example.test"])
+        let uncommitted = try prepare(catalog, "1.0.1", ["wss://new.example.test"])
+        let restarted = try AppCatalog(root: root, builtins: builtins)
+        try restarted.loadInstalled([id: old.0])
+        XCTAssertEqual(restarted.entries[id]?.installation, old.0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uncommitted.1.path))
+        let committed = try prepare(restarted, "1.0.1", ["wss://new.example.test"])
+        let recovered = try AppCatalog(root: root, builtins: builtins)
+        try recovered.loadInstalled([id: committed.0])
+        XCTAssertEqual(recovered.entries[id]?.installation, committed.0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.1.path))
+        XCTAssertEqual(old.0.stateKey(id), committed.0.stateKey(id))
+        let other = InstalledApp(
+            digest: committed.0.digest, permissions: [], networkOrigins: [], source: .catalog,
+            distributor: "wss://b.example.test/agent")
+        let local = InstalledApp(
+            digest: committed.0.digest, permissions: [], networkOrigins: [], source: .local,
+            distributor: nil)
+        XCTAssertNotEqual(other.stateKey(id), committed.0.stateKey(id))
+        XCTAssertNotEqual(local.stateKey(id), committed.0.stateKey(id))
+        // A damaged package drops its record, so it neither pins a distributor nor lingers unremovable.
+        try FileManager.default.removeItem(at: committed.1.appendingPathComponent("runtime.js"))
+        let damaged = try AppCatalog(root: root, builtins: builtins)
+        XCTAssertEqual(try damaged.loadInstalled([id: committed.0]), [:])
+        XCTAssertNil(damaged.entries[id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: committed.1.path))
+    }
+
+    func testGatewayAddressHasOneSpelling() throws {
+        XCTAssertEqual(try ServerOrigin.gateway("ws://localhost:80/agent/"), "ws://localhost/agent")
+        XCTAssertEqual(try ServerOrigin.gateway("wss://Example.TEST:443/agent"), "wss://example.test/agent")
+        XCTAssertEqual(
+            try ServerOrigin.gateway("wss://example.test:8443/agent"), "wss://example.test:8443/agent")
+        XCTAssertThrowsError(try ServerOrigin.gateway("ws://example.test/agent"))
+    }
+
+    /// The fixture stalls file chunks of the second calendar version for catalog-slow.
+    func testCatalogTransactionsNeverCommitAfterFailureOrAcrossDistributors() throws {
+        let stopped = expectation(description: "默认宿主已关闭")
+        host.shutdown { stopped.fulfill() }
+        wait(for: [stopped], timeout: 5)
+        host = try HostCore(
+            dataRoot: directory.appendingPathComponent("transactions"), builtins: builtins,
+            launcher: launcher, executable: runtime,
+            installTimeouts: .init(idle: .milliseconds(800), total: .seconds(60)))
+        let socket = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let primary = socket + "/agent"
+        // Another path on the same loopback address is another gateway, without relying on
+        // how `localhost` resolves; the fixture serves every path except its wire probe.
+        let other = socket + "/agent-b"
+
+        func call(_ command: (@escaping HostCore.Reply) -> Void) -> Result<[String: Any], Error> {
+            let done = expectation(description: "宿主回复")
+            var response: Result<[String: Any], Error>?
+            command {
+                response = $0
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 10)
+            return response ?? .failure(failure("test", "宿主没有回复"))
+        }
+        func code(_ result: Result<[String: Any], Error>) -> String? {
+            guard case .failure(let error) = result else { return nil }
+            return (error as? HostError)?.code
+        }
+        func login(_ url: String) throws {
+            _ = try call {
+                self.host.workspace(
+                    "login",
+                    input: ["url": url, "username": "catalog-slow", "password": "native-fixture-password"],
+                    completion: $0)
+            }.get()
+            managerLease = host.attach(appId: "app-center") { _ in }
+        }
+        func logout() throws {
+            _ = try call { self.host.workspace("logout", completion: $0) }.get()
+        }
+        func request(_ kind: String, _ input: [String: Any] = [:]) -> Result<[String: Any], Error> {
+            call { self.host.request(lease: self.managerLease, kind: kind, input: input, completion: $0) }
+        }
+        func client() throws -> [String: Any] {
+            let catalog = try XCTUnwrap(try request("app-center.list").get()["catalog"] as? [[String: Any]])
+            let entry = catalog.first { $0["app_id"] as? String == "calendar" }
+            return try XCTUnwrap(entry?["client"] as? [String: Any])
+        }
+        func install(_ value: [String: Any], base: String) throws -> [String: Any] {
+            [
+                "appId": "calendar", "digest": try XCTUnwrap(value["digest"] as? String), "baseDigest": base,
+                "permissions": try XCTUnwrap(value["permissions"] as? [String]),
+                "networkOrigins": try XCTUnwrap(value["network_origins"] as? [String]),
+            ]
+        }
+        func installed() throws -> [String: Any]? {
+            let apps = try XCTUnwrap(try request("snapshot").get()["apps"] as? [[String: Any]])
+            return apps.first { $0["id"] as? String == "calendar" }
+        }
+        func increment() throws -> Int {
+            _ = try request("apps.open", ["appId": "calendar"]).get()
+            let lease = host.attach(appId: "calendar") { _ in }
+            defer { host.detach(lease) }
+            let reply = try call {
+                self.host.request(lease: lease, kind: "command", input: ["name": "increment"], completion: $0)
+            }.get()
+            return try XCTUnwrap(reply["result"] as? Int)
+        }
+        func downloads() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(
+                atPath: directory.appendingPathComponent("transactions/apps").path
+            ).filter { $0.hasPrefix(".download-") }
+        }
+
+        try login(primary)
+        let first = try client()
+        let base = try XCTUnwrap(first["digest"] as? String)
+        _ = try request("apps.install", install(first, base: "")).get()
+        XCTAssertEqual(try increment(), 1)
+        _ = try request(
+            "app-center.review", ["app_id": "calendar", "request_id": "calendar-next", "approve": true]
+        ).get()
+        let second = try client()
+
+        // No chunk arrives within the idle timeout: the update fails and late chunks never commit it.
+        XCTAssertEqual(code(request("apps.install", try install(second, base: base))), "timeout")
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertEqual(try installed()?["digest"] as? String, base)
+        XCTAssertEqual(try downloads(), [])
+
+        // Operations on one app share a lock; logging out ends the download without replacing the package.
+        let interrupted = expectation(description: "下载中途退出登录")
+        var outcome: Result<[String: Any], Error>?
+        host.request(lease: managerLease, kind: "apps.install", input: try install(second, base: base)) {
+            outcome = $0
+            interrupted.fulfill()
+        }
+        XCTAssertEqual(code(request("apps.remove", ["appId": "calendar"])), "busy")
+        XCTAssertEqual(code(request("apps.install", try install(second, base: base))), "busy")
+        try logout()
+        wait(for: [interrupted], timeout: 5)
+        XCTAssertNotNil(code(try XCTUnwrap(outcome)))
+        Thread.sleep(forTimeInterval: 2)
+        try login(primary)
+        XCTAssertEqual(try installed()?["digest"] as? String, base)
+        XCTAssertEqual(try increment(), 2)
+        XCTAssertEqual(try downloads(), [])
+
+        // Another gateway address is another distributor: it can neither replace nor update the install.
+        XCTAssertNotEqual(try ServerOrigin.gateway(primary), try ServerOrigin.gateway(other))
+        try logout()
+        try login(other)
+        XCTAssertEqual(code(request("apps.install", try install(client(), base: base))), "source")
+        XCTAssertEqual(try installed()?["distributor"] as? String, primary)
+        XCTAssertEqual(try increment(), 1)
+        _ = try request("apps.remove", ["appId": "calendar"]).get()
+        XCTAssertNil(try installed())
+        _ = try request("apps.install", install(client(), base: "")).get()
+        XCTAssertEqual(try installed()?["distributor"] as? String, other)
+        // Same account, new distributor: the earlier distributor's state is not inherited.
+        XCTAssertEqual(try increment(), 1)
+    }
+
+    func testLiveEchoCatalogLifecycle() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let credential = env["SKYNET_LIVE_ECHO_CREDENTIAL"],
+            let checkpoint = env["SKYNET_LIVE_ECHO_CHECKPOINT"]
+        else { throw XCTSkip("真实 Gateway 验收需要显式启动") }
+        let gateway = try XCTUnwrap(env["SKYNET_LIVE_ECHO_GATEWAY"])
+        let username = try XCTUnwrap(env["SKYNET_LIVE_ECHO_USERNAME"])
+        let password = try String(contentsOfFile: credential, encoding: .utf8).trimmingCharacters(
+            in: .newlines)
+        let firstImage = try XCTUnwrap(env["SKYNET_LIVE_ECHO_FIRST_IMAGE"])
+        let secondImage = try XCTUnwrap(env["SKYNET_LIVE_ECHO_SECOND_IMAGE"])
+
+        func call(_ action: (@escaping HostCore.Reply) -> Void) throws -> [String: Any] {
+            let done = expectation(description: "宿主请求完成")
+            var result: Result<[String: Any], Error>?
+            action {
+                result = $0
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 15)
+            return try XCTUnwrap(result).get()
+        }
+        _ = try call { host.workspace("logout", completion: $0) }
+        _ = try call {
+            host.workspace(
+                "login", input: ["url": gateway, "username": username, "password": password], completion: $0)
+        }
+        managerLease = host.attach(appId: "app-center") { _ in }
+        func request(_ kind: String, _ input: [String: Any] = [:]) throws -> [String: Any] {
+            try call { host.request(lease: managerLease, kind: kind, input: input, completion: $0) }
+        }
+        func approve(_ image: String, version: String) throws -> [String: Any] {
+            let deadline = Date().addingTimeInterval(50)
+            repeat {
+                let list = try request("app-center.list")
+                XCTAssertEqual(list["administrator"] as? Bool, true)
+                let service = (list["services"] as? [[String: Any]])?.first {
+                    $0["app_id"] as? String == "echo"
+                }
+                let pending = service?["pending"] as? [String: Any]
+                if let pending, pending["image"] as? String == image {
+                    let client = try XCTUnwrap(pending["client"] as? [String: Any])
+                    XCTAssertEqual(client["version"] as? String, version)
+                    _ = try request(
+                        "app-center.review",
+                        [
+                            "app_id": "echo",
+                            "request_id": try XCTUnwrap(pending["request_id"] as? String), "approve": true,
+                        ])
+                    print("已审批 Echo \(version)，构建 \(client["build"] as? String ?? "")")
+                    return client
+                }
+                Thread.sleep(forTimeInterval: 0.3)
+            } while Date() < deadline
+            throw failure("fixture", "未找到预期的 Echo 待审镜像")
+        }
+        func install(_ client: [String: Any], base: String = "", origins: [String]? = nil) throws -> [String:
+            Any]
+        {
+            try request(
+                "apps.install",
+                [
+                    "appId": "echo", "digest": try XCTUnwrap(client["digest"] as? String),
+                    "baseDigest": base, "permissions": try XCTUnwrap(client["permissions"] as? [String]),
+                    "networkOrigins": origins ?? (client["network_origins"] as? [String] ?? []),
+                ])
+        }
+        func changeCount() throws -> Int {
+            _ = try request("apps.open", ["appId": "echo"])
+            let lease = host.attach(appId: "echo") { _ in }
+            defer { host.detach(lease) }
+            _ = try call {
+                host.request(lease: lease, kind: "command", input: ["name": "increment"], completion: $0)
+            }
+            let reply = try call { host.request(lease: lease, kind: "snapshot", input: [:], completion: $0) }
+            return try XCTUnwrap(dictionary(reply["state"])["count"] as? Int)
+        }
+
+        let first = try approve(firstImage, version: "1.0.0")
+        XCTAssertEqual(try install(first)["version"] as? String, "1.0.0")
+        XCTAssertEqual(try changeCount(), 1)
+        try Data("v1-verified\n".utf8).write(to: URL(fileURLWithPath: checkpoint), options: .atomic)
+        let second = try approve(secondImage, version: "1.0.1")
+        let base = try XCTUnwrap(first["digest"] as? String)
+        XCTAssertThrowsError(try install(second)) { XCTAssertEqual(($0 as? HostError)?.code, "stale") }
+        XCTAssertThrowsError(try install(second, base: base, origins: first["network_origins"] as? [String]))
+        XCTAssertEqual(try changeCount(), 2)
+        XCTAssertEqual(try install(second, base: base)["version"] as? String, "1.0.1")
+        XCTAssertEqual(try changeCount(), 3)
+        _ = try request("apps.remove", ["appId": "echo"])
+        let apps = try XCTUnwrap(try request("snapshot")["apps"] as? [[String: Any]])
+        XCTAssertFalse(apps.contains { $0["id"] as? String == "echo" })
+        _ = try install(second)
+        XCTAssertEqual(try changeCount(), 4)
+        _ = try request("apps.remove", ["appId": "echo"])
+        print("真实 Gateway：获取、更新授权差异、保留状态、卸载和重装均已验证")
+    }
+
     func testActualHelperSerialMailboxAndViewReload() throws {
-        install(try package("test.counter", code: counter))
+        install(try package("test-counter", code: counter))
         let started = expectation(description: "runtime ready")
         var fulfilled = false
-        let first = host.attach(appId: "test.counter") { value in
+        let first = host.attach(appId: "test-counter") { value in
             if value["revision"] as? Int ?? 0 > 0, !fulfilled {
                 fulfilled = true
                 started.fulfill()
@@ -124,7 +488,7 @@ final class ProcessTests: XCTestCase {
         host.detach(first)
         let reloaded = expectation(description: "new view has durable state")
         var reloadFulfilled = false
-        let second = host.attach(appId: "test.counter") { value in
+        let second = host.attach(appId: "test-counter") { value in
             if dictionary(value["state"])["count"] as? Int == 32, !reloadFulfilled {
                 reloadFulfilled = true
                 reloaded.fulfill()
@@ -135,8 +499,8 @@ final class ProcessTests: XCTestCase {
     }
 
     func testCollapsedAppRetainsItsProcessAndCommittedState() throws {
-        install(try package("test.left", code: counter))
-        install(try package("test.right", code: counter))
+        install(try package("test-left", code: counter))
+        install(try package("test-right", code: counter))
         func apply(_ command: String, _ input: [String: Any]) -> [String: Any] {
             let done = expectation(description: command)
             var snapshot: [String: Any] = [:]
@@ -147,10 +511,10 @@ final class ProcessTests: XCTestCase {
             wait(for: [done], timeout: 4)
             return snapshot
         }
-        _ = apply("open", ["appId": "test.left"])
-        _ = apply("split", ["appId": "test.left", "edge": "left"])
-        _ = apply("open", ["appId": "test.right"])
-        let lease = host.attach(appId: "test.left") { _ in }
+        _ = apply("open", ["appId": "test-left"])
+        _ = apply("split", ["appId": "test-left", "edge": "left"])
+        _ = apply("open", ["appId": "test-right"])
+        let lease = host.attach(appId: "test-left") { _ in }
         let incremented = expectation(description: "left app commits state")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 1)
@@ -159,15 +523,15 @@ final class ProcessTests: XCTestCase {
         wait(for: [incremented], timeout: 4)
         let before = apply("resize", ["ratio": 1.0 / 3])
         let collapsed = apply("collapse", ["edge": "left"])
-        XCTAssertEqual(dictionary(collapsed["workspace"])["panes"] as? [String], ["test.right"])
+        XCTAssertEqual(dictionary(collapsed["workspace"])["panes"] as? [String], ["test-right"])
         let beforeApps = before["apps"] as? [[String: Any]] ?? []
         let afterApps = collapsed["apps"] as? [[String: Any]] ?? []
-        let beforePid = beforeApps.first { $0["id"] as? String == "test.left" }?["pid"] as? Int
-        let afterPid = afterApps.first { $0["id"] as? String == "test.left" }?["pid"] as? Int
+        let beforePid = beforeApps.first { $0["id"] as? String == "test-left" }?["pid"] as? Int
+        let afterPid = afterApps.first { $0["id"] as? String == "test-left" }?["pid"] as? Int
         XCTAssertGreaterThan(beforePid ?? 0, 0)
         XCTAssertEqual(afterPid, beforePid)
         host.detach(lease)
-        let background = host.attach(appId: "test.left") { _ in }
+        let background = host.attach(appId: "test-left") { _ in }
         let resumed = expectation(description: "collapsed app continues in the same process")
         host.request(lease: background, kind: "command", input: ["name": "increment"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 2)
@@ -178,12 +542,12 @@ final class ProcessTests: XCTestCase {
     }
 
     func testHungAppDoesNotBlockAnotherAppAndIsTerminated() throws {
-        install(try package("test.hang", code: counter))
-        install(try package("test.healthy", code: counter))
+        install(try package("test-hang", code: counter))
+        install(try package("test-healthy", code: counter))
         let failed = expectation(description: "deadline kills hung helper")
         let healthy = expectation(description: "other app responds while first is hung")
-        let first = host.attach(appId: "test.hang") { _ in }
-        let second = host.attach(appId: "test.healthy") { _ in }
+        let first = host.attach(appId: "test-hang") { _ in }
+        let second = host.attach(appId: "test-healthy") { _ in }
         host.request(lease: first, kind: "command", input: ["name": "hang"]) { result in
             if case .success = result { XCTFail("Hung app should time out") }
             failed.fulfill()
@@ -199,14 +563,14 @@ final class ProcessTests: XCTestCase {
     }
 
     func testFailedUpdateRetainsOldVersionAndData() throws {
-        install(try package("test.update", code: counter))
-        let lease = host.attach(appId: "test.update") { _ in }
+        install(try package("test-update", code: counter))
+        let lease = host.attach(appId: "test-update") { _ in }
         let incremented = expectation(description: "old version committed")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { _ in incremented.fulfill()
         }
         wait(for: [incremented], timeout: 4)
         install(
-            try package("test.update", code: "throw Error('broken update')", version: "2.0.0"),
+            try package("test-update", code: "throw Error('broken update')", version: "2.0.0"),
             succeeds: false)
         let checked = expectation(description: "old app remains usable")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in
@@ -218,13 +582,13 @@ final class ProcessTests: XCTestCase {
     }
 
     func testPermissionDenialAndManifestIntegrity() throws {
-        let root = try package("test.denied", code: counter, permissions: ["network"])
+        let root = try package("test-denied", code: counter, permissions: ["network"])
         install(root, succeeds: false)
         try Data("tampered".utf8).write(to: root.appendingPathComponent("runtime.js"))
         install(root, permissions: ["network"], succeeds: false)
-        let valid = try package("test.lease", code: counter)
+        let valid = try package("test-lease", code: counter)
         install(valid)
-        let lease = host.attach(appId: "test.lease") { _ in }
+        let lease = host.attach(appId: "test-lease") { _ in }
         let denied = expectation(description: "unprivileged view cannot mutate host")
         host.request(lease: lease, kind: "preferences.set", input: ["appearance": "dark"]) { result in
             if case .success = result { XCTFail("Missing permission accepted") }
@@ -259,14 +623,14 @@ final class ProcessTests: XCTestCase {
               }
             };
             """
-        install(try package("test.target", code: target, actions: actions))
-        let permissions = ["apps.call:test.target:add", "apps.call:test.target:bad"]
-        install(try package("test.caller", code: counter, permissions: permissions), permissions: permissions)
-        let lease = host.attach(appId: "test.caller") { _ in }
+        install(try package("test-target", code: target, actions: actions))
+        let permissions = ["apps.call:test-target:add", "apps.call:test-target:bad"]
+        install(try package("test-caller", code: counter, permissions: permissions), permissions: permissions)
+        let lease = host.attach(appId: "test-caller") { _ in }
         let called = expectation(description: "brokered action")
         host.request(
             lease: lease, kind: "action",
-            input: ["target": "test.target", "name": "add", "input": ["amount": 3]]
+            input: ["target": "test-target", "name": "add", "input": ["amount": 3]]
         ) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 3)
             called.fulfill()
@@ -276,14 +640,14 @@ final class ProcessTests: XCTestCase {
         denied.expectedFulfillmentCount = 2
         host.request(
             lease: lease, kind: "action",
-            input: ["target": "test.target", "name": "add", "input": ["amount": "invalid"]]
+            input: ["target": "test-target", "name": "add", "input": ["amount": "invalid"]]
         ) { result in
             if case .success = result { XCTFail("Invalid action input accepted") }
             denied.fulfill()
         }
         host.request(
             lease: lease, kind: "action",
-            input: ["target": "test.target", "name": "undeclared", "input": [:]]
+            input: ["target": "test-target", "name": "undeclared", "input": [:]]
         ) { result in
             if case .success = result { XCTFail("Undeclared action accepted") }
             denied.fulfill()
@@ -292,7 +656,7 @@ final class ProcessTests: XCTestCase {
         let invalid = expectation(description: "invalid output not committed")
         host.request(
             lease: lease, kind: "action",
-            input: ["target": "test.target", "name": "bad", "input": ["amount": 1]]
+            input: ["target": "test-target", "name": "bad", "input": ["amount": 1]]
         ) { result in
             if case .success = result { XCTFail("Bad action result accepted") }
             invalid.fulfill()
@@ -300,7 +664,7 @@ final class ProcessTests: XCTestCase {
         wait(for: [invalid], timeout: 3)
         let unchanged = expectation(description: "state only changed by valid action")
         var fulfilled = false
-        let targetLease = host.attach(appId: "test.target") { snapshot in
+        let targetLease = host.attach(appId: "test-target") { snapshot in
             if dictionary(snapshot["state"])["count"] as? Int == 3, !fulfilled {
                 fulfilled = true
                 unchanged.fulfill()
@@ -330,12 +694,12 @@ final class ProcessTests: XCTestCase {
             };
             """
         install(
-            try package("test.socket", code: code, permissions: ["network"], origins: [url]),
+            try package("test-socket", code: code, permissions: ["network"], origins: [url]),
             permissions: ["network"])
         var nativeConnection = ""
         let connected = expectation(description: "native socket owned by host")
         var connectedOnce = false
-        let first = host.attach(appId: "test.socket") { value in
+        let first = host.attach(appId: "test-socket") { value in
             if let id = dictionary(value["state"])["connectionId"] as? String, !id.isEmpty, !connectedOnce {
                 connectedOnce = true
                 nativeConnection = id
@@ -347,7 +711,7 @@ final class ProcessTests: XCTestCase {
         host.detach(first)
         let received = expectation(description: "same native and server connection after reload")
         var receivedOnce = false
-        let second = host.attach(appId: "test.socket") { value in
+        let second = host.attach(appId: "test-socket") { value in
             let state = dictionary(value["state"])
             if let messages = state["messages"] as? [String], messages.count == 2, !receivedOnce {
                 receivedOnce = true
@@ -369,8 +733,8 @@ final class ProcessTests: XCTestCase {
               reduce(state){return {state:{...state,count:state.count+1},result:state.count+1}}
             };
             """
-        install(try package("test.frames", code: code))
-        let lease = host.attach(appId: "test.frames") { _ in }
+        install(try package("test-frames", code: code))
+        let lease = host.attach(appId: "test-frames") { _ in }
         defer { host.detach(lease) }
         for index in 1...512 {
             let done = expectation(description: "bounded transition \(index)")
@@ -395,8 +759,8 @@ final class ProcessTests: XCTestCase {
               }
             };
             """
-        install(try package("test.memory", code: code))
-        let lease = host.attach(appId: "test.memory") { _ in }
+        install(try package("test-memory", code: code))
+        let lease = host.attach(appId: "test-memory") { _ in }
         let failed = expectation(description: "supervisor terminates memory growth")
         host.request(lease: lease, kind: "command", input: ["name": "allocate"]) { result in
             if case .success = result { XCTFail("Unbounded allocation accepted") }
@@ -440,11 +804,11 @@ final class ProcessTests: XCTestCase {
             };
             """
         install(
-            try package("test.binary", code: code, permissions: ["network"], origins: [url]),
+            try package("test-binary", code: code, permissions: ["network"], origins: [url]),
             permissions: ["network"])
         let connected = expectation(description: "startup owns binary socket")
         var once = false
-        let lease = host.attach(appId: "test.binary") { snapshot in
+        let lease = host.attach(appId: "test-binary") { snapshot in
             if let id = dictionary(snapshot["state"])["connectionId"] as? String, !id.isEmpty, !once {
                 once = true
                 connected.fulfill()
@@ -457,7 +821,7 @@ final class ProcessTests: XCTestCase {
         host.detach(lease)
         let received = expectation(description: "native resources outlive presentation")
         var receivedOnce = false
-        let second = host.attach(appId: "test.binary") { snapshot in
+        let second = host.attach(appId: "test-binary") { snapshot in
             let state = dictionary(snapshot["state"])
             if state["data"] as? String == "AP9/gA==", state["timer"] as? Bool == true, !receivedOnce {
                 receivedOnce = true
@@ -467,7 +831,7 @@ final class ProcessTests: XCTestCase {
         wait(for: [received], timeout: 5)
         let rejected = expectation(description: "malformed resource operations rejected independently")
         var rejectedOnce = false
-        let third = host.attach(appId: "test.binary") { snapshot in
+        let third = host.attach(appId: "test-binary") { snapshot in
             let events = dictionary(snapshot["state"])["events"] as? [[String: Any]] ?? []
             let errors = events.filter { $0["error"] is String }
             if errors.count == 4, !rejectedOnce {
@@ -479,7 +843,7 @@ final class ProcessTests: XCTestCase {
         wait(for: [rejected], timeout: 5)
         let settled = expectation(description: "closing a socket also settles its pending sends")
         var settledOnce = false
-        let closing = host.attach(appId: "test.binary") { snapshot in
+        let closing = host.attach(appId: "test-binary") { snapshot in
             let events = dictionary(snapshot["state"])["events"] as? [[String: Any]] ?? []
             if events.contains(where: { $0["id"] as? String == "closed-send" }), !settledOnce {
                 settledOnce = true
@@ -587,8 +951,8 @@ final class ProcessTests: XCTestCase {
     }
 
     func testInstalledAppCannotAccessBuiltinToolsOrRegistry() throws {
-        install(try package("test.untrusted", code: counter))
-        let lease = host.attach(appId: "test.untrusted") { _ in }
+        install(try package("test-untrusted", code: counter))
+        let lease = host.attach(appId: "test-untrusted") { _ in }
         let denied = expectation(description: "native Agent capabilities remain builtin-only")
         let operations = [
             "agent.directory.choose", "agent.remote.set", "app-center.list",
@@ -612,11 +976,11 @@ final class ProcessTests: XCTestCase {
 
     func testLogoutRevokesAppAccessAndRequiresNewGatewayIdentity() throws {
         install(
-            try package("test.account", code: counter, permissions: ["user.identity"]),
+            try package("test-account", code: counter, permissions: ["user.identity"]),
             permissions: ["user.identity"])
         let first = expectation(description: "first user")
         var received = false
-        let oldLease = host.attach(appId: "test.account") { value in
+        let oldLease = host.attach(appId: "test-account") { value in
             if !received, dictionary(value["user"])["username"] as? String == "native-agent" {
                 received = true
                 first.fulfill()
@@ -635,7 +999,7 @@ final class ProcessTests: XCTestCase {
             if case .success = response { XCTFail("access remained after logout") }
             denied.fulfill()
         }
-        host.workspace("open", input: ["appId": "test.account"], completion: reject)
+        host.workspace("open", input: ["appId": "test-account"], completion: reject)
         host.request(lease: oldLease, kind: "snapshot", input: [:], completion: reject)
         wait(for: [denied], timeout: 5)
         let login = expectation(description: "second user")
@@ -652,7 +1016,7 @@ final class ProcessTests: XCTestCase {
 
     func testLoginSessionOwnsWorkspacePagesAndPrivateAppData() throws {
         let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
-        let appId = "test.personal"
+        let appId = "test-personal"
         let source = try package(
             appId,
             code: """
@@ -693,7 +1057,7 @@ final class ProcessTests: XCTestCase {
         _ = try command("open", ["appId": appId])
         _ = try previousState(["page": "detail", "draft": "account A"])
         let key = AccountSession.key(gateway: url, identity: "native")
-        let file = directory.appendingPathComponent("data/accounts/\(key)/state/\(appId).json")
+        let file = directory.appendingPathComponent("data/accounts/\(key)/state/local-\(appId).json")
         let saved = dictionary(try jsonObject(Data(contentsOf: file))["state"])
         XCTAssertEqual(saved as? [String: String], ["draft": "account A"])
         for background in [true, false] {
@@ -710,7 +1074,8 @@ final class ProcessTests: XCTestCase {
             "login", ["url": url, "username": "another-user", "password": "native-fixture-password"])
         XCTAssertThrowsError(
             try response {
-                host.install(source: source, approvedPermissions: [], lease: expired, completion: $0)
+                let finish = $0
+                host.stageLocal(source, lease: expired) { result in finish(result.map { _ in [:] }) }
             }
         ) { XCTAssertEqual(($0 as? HostError)?.code, "lease") }
         XCTAssertEqual(dictionary(second["workspace"])["mode"] as? String, "desktop")
@@ -725,15 +1090,15 @@ final class ProcessTests: XCTestCase {
     }
 
     func testProcessCrashAndRestartPreserveCommittedState() throws {
-        install(try package("test.crash", code: counter))
+        install(try package("test-crash", code: counter))
         let ready = expectation(description: "committed before crash")
         var processId: Int32 = 0
         var readyOnce = false
-        let lease = host.attach(appId: "test.crash") { snapshot in
+        let lease = host.attach(appId: "test-crash") { snapshot in
             if dictionary(snapshot["state"])["count"] as? Int == 1, !readyOnce {
                 readyOnce = true
                 let apps = snapshot["apps"] as? [[String: Any]] ?? []
-                processId = Int32(apps.first { $0["id"] as? String == "test.crash" }?["pid"] as? Int ?? 0)
+                processId = Int32(apps.first { $0["id"] as? String == "test-crash" }?["pid"] as? Int ?? 0)
                 ready.fulfill()
             }
         }
@@ -743,7 +1108,7 @@ final class ProcessTests: XCTestCase {
         XCTAssertEqual(Darwin.kill(processId, SIGKILL), 0)
         let stopped = expectation(description: "native supervisor reports crash")
         var stoppedOnce = false
-        let crashedView = host.attach(appId: "test.crash") { snapshot in
+        let crashedView = host.attach(appId: "test-crash") { snapshot in
             if snapshot["error"] is String, !stoppedOnce {
                 stoppedOnce = true
                 stopped.fulfill()
@@ -751,7 +1116,8 @@ final class ProcessTests: XCTestCase {
         }
         wait(for: [stopped], timeout: 3)
         let restarted = expectation(description: "restart")
-        host.workspace("restart", input: ["appId": "test.crash"]) { result in
+        host.workspace("close", input: ["appId": "test-crash"])
+        host.workspace("open", input: ["appId": "test-crash"]) { result in
             if case .failure(let error) = result { XCTFail("\(error)") }
             restarted.fulfill()
         }
@@ -767,13 +1133,13 @@ final class ProcessTests: XCTestCase {
     }
 
     func testSuccessfulUpdateRestartsRuntimeWithoutLosingState() throws {
-        install(try package("test.upgrade", code: counter))
-        let lease = host.attach(appId: "test.upgrade") { _ in }
+        install(try package("test-upgrade", code: counter))
+        let lease = host.attach(appId: "test-upgrade") { _ in }
         let initial = expectation(description: "old app state")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { _ in initial.fulfill() }
         wait(for: [initial], timeout: 4)
         let upgraded = counter.replacingOccurrences(of: "state.count+1", with: "state.count+10")
-        install(try package("test.upgrade", code: upgraded, version: "2.0.0"))
+        install(try package("test-upgrade", code: upgraded, version: "2.0.0"))
         let checked = expectation(description: "updated app uses saved state")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 11)
@@ -784,10 +1150,10 @@ final class ProcessTests: XCTestCase {
     }
 
     func testFailedStorageDoesNotPublishUncommittedState() throws {
-        install(try package("test.storage", code: counter))
+        install(try package("test-storage", code: counter))
         let ready = expectation(description: "initial state persisted")
         var fulfilled = false
-        let lease = host.attach(appId: "test.storage") { snapshot in
+        let lease = host.attach(appId: "test-storage") { snapshot in
             // Both load and start commit state. Inject the write failure after startup finishes.
             if dictionary(snapshot["state"])["count"] as? Int == 0, (snapshot["revision"] as? Int ?? 0) >= 2,
                 !fulfilled
@@ -799,7 +1165,7 @@ final class ProcessTests: XCTestCase {
         wait(for: [ready], timeout: 4)
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
         let account = AccountSession.key(gateway: gateway, identity: "native")
-        let file = directory.appendingPathComponent("data/accounts/\(account)/state/test.storage.json")
+        let file = directory.appendingPathComponent("data/accounts/\(account)/state/local-test-storage.json")
         try FileManager.default.removeItem(at: file)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         let rejected = expectation(description: "failed state write rejects command")
@@ -829,7 +1195,7 @@ final class ProcessTests: XCTestCase {
             globalThis.SkynetApp = {
               initialState(){return {events:[]}},
               reduce(state,command){
-                if(command.type==="start") return {state,effects:[{id:"work",kind:"apps.call",input:{target:"test.slow",name:"run",input:{}}}]};
+                if(command.type==="start") return {state,effects:[{id:"work",kind:"apps.call",input:{target:"test-slow",name:"run",input:{}}}]};
                 if(command.type==="$effect") return {state:{events:[...state.events,command.payload]}};
                 return {state};
               }
@@ -837,11 +1203,11 @@ final class ProcessTests: XCTestCase {
             """
         install(
             try package(
-                "test.slow", code: slow,
+                "test-slow", code: slow,
                 actions: ["run": ["title": "Run", "input": schema, "output": ["type": "integer"]]]))
-        let permissions = ["apps.call:test.slow:run"]
-        install(try package("test.tasks", code: caller, permissions: permissions), permissions: permissions)
-        let lease = host.attach(appId: "test.tasks") { _ in }
+        let permissions = ["apps.call:test-slow:run"]
+        install(try package("test-tasks", code: caller, permissions: permissions), permissions: permissions)
+        let lease = host.attach(appId: "test-tasks") { _ in }
         let started = expectation(description: "task started")
         host.request(lease: lease, kind: "command", input: ["name": "start"]) { _ in started.fulfill() }
         wait(for: [started], timeout: 4)
@@ -852,7 +1218,7 @@ final class ProcessTests: XCTestCase {
         }
         wait(for: [cancelled], timeout: 3)
         let drained = expectation(description: "target finished its prior action")
-        let target = host.attach(appId: "test.slow") { _ in }
+        let target = host.attach(appId: "test-slow") { _ in }
         host.request(lease: target, kind: "command", input: ["name": "barrier"]) { _ in drained.fulfill() }
         wait(for: [drained], timeout: 4)
         let checked = expectation(description: "late success cannot overwrite cancellation")
@@ -868,27 +1234,22 @@ final class ProcessTests: XCTestCase {
     }
 
     func testFailedRemovalRestoresPackageAndRuntime() throws {
-        install(try package("test.remove", code: counter))
-        let transaction = expectation(description: "failed metadata commit rolls back package removal")
-        host.queue.async {
-            do {
-                try self.host.appCatalog.remove("test.remove") {
-                    throw failure("storage", "injected disk failure")
-                }
-                XCTFail("Removal should fail when metadata cannot commit")
-            } catch {
-                XCTAssertEqual((error as? HostError)?.code, "storage")
-            }
-            do {
-                let entry = try XCTUnwrap(self.host.appCatalog.entries["test.remove"])
-                _ = try self.host.appCatalog.verify(entry.root)
-            } catch {
-                XCTFail("Rolled-back package failed verification: \(error)")
-            }
-            transaction.fulfill()
+        install(try package("test-remove", code: counter))
+        let file = directory.appendingPathComponent("data/host.json")
+        let backup = directory.appendingPathComponent("data/host.backup")
+        try FileManager.default.moveItem(at: file, to: backup)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        defer {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.moveItem(at: backup, to: file)
         }
-        wait(for: [transaction], timeout: 3)
-        let lease = host.attach(appId: "test.remove") { _ in }
+        let denied = expectation(description: "metadata failure retains the active app")
+        host.request(lease: managerLease, kind: "apps.remove", input: ["appId": "test-remove"]) { result in
+            if case .success = result { XCTFail("Removal committed without a writable host.json") }
+            denied.fulfill()
+        }
+        wait(for: [denied], timeout: 3)
+        let lease = host.attach(appId: "test-remove") { _ in }
         let usable = expectation(description: "rolled-back application remains usable")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 1)
@@ -921,7 +1282,7 @@ final class ProcessTests: XCTestCase {
         let vector = try JSONDecoder().decode(
             Vector.self, from: Data(contentsOf: root.appendingPathComponent("commit.json")))
         let source = try String(contentsOf: root.appendingPathComponent("runtime.js"), encoding: .utf8)
-        let id = "test.commit-vector"
+        let id = "test-commit-vector"
         install(try package(id, code: source))
         func state(_ snapshot: [String: Any]) -> State? {
             guard let data = try? jsonData(snapshot["state"] ?? NSNull()) else { return nil }
@@ -938,7 +1299,7 @@ final class ProcessTests: XCTestCase {
         wait(for: [ready], timeout: 4)
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
         let account = AccountSession.key(gateway: gateway, identity: "native")
-        let file = directory.appendingPathComponent("data/accounts/\(account)/state/\(id).json")
+        let file = directory.appendingPathComponent("data/accounts/\(account)/state/local-\(id).json")
         let backup = file.appendingPathExtension("saved")
         try FileManager.default.moveItem(at: file, to: backup)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
@@ -974,13 +1335,14 @@ final class ProcessTests: XCTestCase {
                 restored.fulfill()
             }
         }
-        host.workspace("restart", input: ["appId": id])
+        host.workspace("close", input: ["appId": id])
+        host.workspace("open", input: ["appId": id])
         wait(for: [restored], timeout: 4)
         host.detach(lease)
         host.detach(reloaded)
     }
 
-    func testRestartReportsInterruptedTaskWithoutReplay() throws {
+    func testCloseAndOpenReportsInterruptedTaskWithoutReplay() throws {
         let schema: [String: Any] = ["type": "object", "properties": [:], "additionalProperties": false]
         let slow = """
             globalThis.SkynetApp = {
@@ -992,7 +1354,7 @@ final class ProcessTests: XCTestCase {
             globalThis.SkynetApp = {
               initialState(){return {events:[]}},
               reduce(state,command){
-                if(command.type==="start") return {state,effects:[{id:"work",kind:"apps.call",input:{target:"test.interrupted-target",name:"run",input:{}}}]};
+                if(command.type==="start") return {state,effects:[{id:"work",kind:"apps.call",input:{target:"test-interrupted-target",name:"run",input:{}}}]};
                 if(command.type==="$interrupted") return {state:{events:[...state.events,"interrupted"]}};
                 if(command.type==="$effect") return {state:{events:[...state.events,"completed"]}};
                 return {state};
@@ -1001,26 +1363,27 @@ final class ProcessTests: XCTestCase {
             """
         install(
             try package(
-                "test.interrupted-target", code: slow,
+                "test-interrupted-target", code: slow,
                 actions: ["run": ["title": "Run", "input": schema, "output": ["type": "integer"]]]))
-        let permissions = ["apps.call:test.interrupted-target:run"]
+        let permissions = ["apps.call:test-interrupted-target:run"]
         install(
-            try package("test.interrupted", code: caller, permissions: permissions), permissions: permissions)
-        let lease = host.attach(appId: "test.interrupted") { _ in }
+            try package("test-interrupted", code: caller, permissions: permissions), permissions: permissions)
+        let lease = host.attach(appId: "test-interrupted") { _ in }
         let started = expectation(description: "durable pending task")
         host.request(lease: lease, kind: "command", input: ["name": "start"]) { _ in started.fulfill() }
         wait(for: [started], timeout: 4)
         let interrupted = expectation(description: "new runtime receives interruption")
         var fulfilled = false
-        let reloaded = host.attach(appId: "test.interrupted") { snapshot in
+        let reloaded = host.attach(appId: "test-interrupted") { snapshot in
             if dictionary(snapshot["state"])["events"] as? [String] == ["interrupted"], !fulfilled {
                 fulfilled = true
                 interrupted.fulfill()
             }
         }
-        host.workspace("restart", input: ["appId": "test.interrupted"])
+        host.workspace("close", input: ["appId": "test-interrupted"])
+        host.workspace("open", input: ["appId": "test-interrupted"])
         wait(for: [interrupted], timeout: 4)
-        let target = host.attach(appId: "test.interrupted-target") { _ in }
+        let target = host.attach(appId: "test-interrupted-target") { _ in }
         let finished = expectation(description: "only the original action executes")
         host.request(lease: target, kind: "command", input: ["name": "read"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 1)

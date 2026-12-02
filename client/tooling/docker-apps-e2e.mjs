@@ -12,6 +12,7 @@ import WebSocket from "ws";
 import protobuf from "protobufjs";
 import { createCodec } from "../packages/app-sdk/src/protocol.ts";
 import { loadProtocol } from "./load-protocol.mjs";
+import { verifyClientPackages } from "./app-center-package-e2e.mjs";
 
 const run = promisify(execFile);
 const repository = process.env.SKYNET_E2E_REPOSITORY;
@@ -140,19 +141,11 @@ const approvedImage = async (id) =>
             `${container(id)}:approved`,
         )
     ).stdout.trim();
-const submit = async (id, name) =>
+const submit = async (id, name, image = `${project}-${id}:test`) =>
     (
         await run(
             "./server/appctl",
-            [
-                "submit",
-                "--app-id",
-                id,
-                "--name",
-                name,
-                "--image",
-                `${project}-${id}:test`,
-            ],
+            ["submit", "--app-id", id, "--name", name, "--image", image],
             options,
         )
     ).stdout.trim();
@@ -190,7 +183,7 @@ async function until(check, label) {
 }
 let socket;
 try {
-    await compose("build");
+    await compose("build", "gateway", "app-center");
     await run("./server/deploy/build-agent.sh", [], {
         ...options,
         env: { ...environment, AGENT_BUILD_IMAGE: `${project}-agent:test` },
@@ -1203,7 +1196,7 @@ try {
         ask("AppCenterListReq"),
     );
     assert.deepEqual(publicDirectory.services, []);
-    assert.ok(!publicDirectory.online.some((node) => node.app_id === "echo"));
+    assert.ok(!publicDirectory.catalog.some((node) => node.app_id === "echo"));
     const packagedCenter = await compose(
         "exec",
         "-T",
@@ -1221,16 +1214,19 @@ try {
         ["app-center", packagedCenter],
         ["agent", packagedAgent],
     ]) {
-        const node = publicDirectory.online.find((node) => node.app_id === id);
+        const node = publicDirectory.catalog.find((node) => node.app_id === id);
         assert.equal(node.version, packaged.stdout.trim());
         assert.match(node.version, /^\d+\.\d+\.\d+\+[0-9a-f]{12}$/);
+        assert.equal(node.client, null);
         assert.deepEqual(Object.keys(node).sort(), [
             "app_id",
+            "client",
             "name",
+            "online",
             "version",
         ]);
     }
-    assert.ok(!publicDirectory.names.includes("Echo"));
+    assert.ok(!publicDirectory.catalog.some(({ name }) => name === "Echo"));
     await withAccount("docker-reader", async (ask) => {
         assert.notEqual(
             (
@@ -1696,9 +1692,9 @@ try {
         );
     }, "应用中心从数据库恢复停用状态和下架结果");
     assert.deepEqual(
-        (await request("AppCenterListReq")).body.online.map(
-            (node) => node.app_id,
-        ),
+        (await request("AppCenterListReq")).body.catalog
+            .filter((node) => node.online)
+            .map((node) => node.app_id),
         ["app-center"],
     );
     const remaining = await docker(
@@ -1732,7 +1728,9 @@ try {
     assert.ok(!pendingRelist.approved);
     assert.equal(pendingRelist.can_set_enabled, false);
     assert.ok(
-        !(await request("AppCenterListReq")).body.names.includes("Echo 新名称"),
+        !(await request("AppCenterListReq")).body.catalog.some(
+            ({ name }) => name === "Echo 新名称",
+        ),
     );
     assert.equal((await request("EchoRepeatReq")).name, "RoutingError");
     assert.equal((await review("echo", relisted, true)).ret, 1);
@@ -1743,22 +1741,34 @@ try {
     );
     await probeDatabase("echo", agentDb.name, "insert");
     assert.ok(
-        (await request("AppCenterListReq")).body.names.includes("Echo 新名称"),
+        (await request("AppCenterListReq")).body.catalog.some(
+            ({ name }) => name === "Echo 新名称",
+        ),
     );
     assert.deepEqual((await request("EchoRepeatReq", payload)).body, payload);
-    // Replace only this project's test image, then log in to its new container.
-    const changedMaximum = 512 * 1024;
-    const gatewayImage = `${project}-gateway`;
-    const rebuild = docker("build", "-t", gatewayImage, "-");
-    rebuild.child.stdin.end(
-        `FROM ${gatewayImage}\nRUN sed -i 's/max_message_bytes = [^,]*,/max_message_bytes = ${changedMaximum},/' etc/cfg/common.lua\n`,
-    );
-    await rebuild;
-    await compose("up", "-d", "--no-deps", "--no-build", "gateway");
+    // Lower only this project's Gateway limit, then log in to its new container.
+    const changedMaximum = 64 * 1024;
+    environment.GATEWAY_MAX_MESSAGE_BYTES = String(changedMaximum);
+    await compose("up", "-d", "--wait", "--no-deps", "--no-build", "gateway");
     assert.equal(
         (await loginOnce(ownerName)).max_message_bytes,
         changedMaximum,
     );
+    socket.terminate();
+    await listen();
+    await loginAdmin();
+    await verifyClientPackages({
+        project,
+        docker,
+        compose,
+        mongo,
+        submit,
+        review,
+        request,
+        withAccount,
+        until,
+        maximum,
+    });
     console.log(
         "Docker 应用接入、数据库隔离与归档、审批恢复、通知、沙盒和容器启停通过",
     );
@@ -1773,7 +1783,7 @@ try {
     await compose("down", "--volumes", "--rmi", "local");
     await agentStack("down", "--volumes");
     for (const id of ["agent", "echo"]) {
-        await docker("rm", "-f", container(id)).catch(() => {});
+        await docker("rm", "-fv", container(id)).catch(() => {});
         await docker("image", "rm", `${project}-${id}:test`).catch(() => {});
         await docker("image", "rm", `${container(id)}:approved`).catch(
             () => {},

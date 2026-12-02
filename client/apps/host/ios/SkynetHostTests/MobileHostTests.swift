@@ -50,10 +50,10 @@ final class MobileHostTests: XCTestCase {
         let more = "\(agentBar)?.querySelector('button[aria-label=\"更多\"]')"
         try await waitForWeb(shell, "\(more)?.getBoundingClientRect().width > 0")
         let managementTab =
-            "Array.from(document.querySelectorAll('button')).find(item => item.getAttribute('aria-label') === '应用管理' || item.textContent.trim() === '应用管理')"
+            "Array.from(document.querySelectorAll('button')).find(item => item.getAttribute('aria-label') === '应用' || item.textContent.trim() === '应用')"
         try await waitForWeb(retainedSettings, "!!(\(managementTab))")
         _ = try await retainedSettings.evaluateJavaScript("\(managementTab).click()")
-        try await waitForWeb(retainedSettings, "document.querySelector('h1')?.textContent === '应用管理'")
+        try await waitForWeb(retainedSettings, "document.querySelector('h1')?.textContent === '应用'")
         shell.frame.size.width = 390
         try await eventually("窄窗口未显示最近使用的应用") {
             agent.isHidden && !settings.isHidden && abs(settings.frame.width - 390) < 2

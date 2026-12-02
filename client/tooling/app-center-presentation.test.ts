@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { AppSummary } from "@skynet/contracts";
 import {
-    buildDiscoverCatalog,
+    addedGrants,
+    buildStoreApps,
+    installedStoreApps,
+    storeAction,
     coverForApp,
-    filterAndSortDiscoverApps,
+    filterStoreApps,
     filterServices,
     formatVersionBadge,
-    localStatusLabel,
     serviceDisplayName,
     serviceStatusMeta,
     shortImageId,
@@ -20,7 +22,9 @@ const localApps: AppSummary[] = [
         id: "agent",
         name: "Agent",
         version: "1.1.0",
-        builtin: true,
+        source: "builtin",
+        size: 0,
+        networkOrigins: [],
         permissions: ["network", "user.identity"],
         status: "running",
         pid: 1001,
@@ -30,7 +34,9 @@ const localApps: AppSummary[] = [
         id: "app-center",
         name: "应用中心",
         version: "1.1.0",
-        builtin: true,
+        source: "builtin",
+        size: 0,
+        networkOrigins: [],
         permissions: ["user.identity"],
         status: "stopped",
         pid: 0,
@@ -51,10 +57,10 @@ function makeService(partial: Partial<Service> & { app_id: string }): Service {
 }
 
 describe("app-center presentation helpers", () => {
-    it("resolves covers by appId first and falls back to name", () => {
-        expect(coverForApp("自定义名", "agent")).toBe("./covers/agent.webp");
-        expect(coverForApp("应用中心")).toBe("./covers/app-center.webp");
-        expect(coverForApp("日历", "calendar")).toBeUndefined();
+    it("resolves covers by stable app ID", () => {
+        expect(coverForApp("agent")).toBe("./covers/agent.webp");
+        expect(coverForApp("app-center")).toBe("./covers/app-center.webp");
+        expect(coverForApp("calendar")).toBeUndefined();
     });
 
     it("formats version badges and shortens long docker digests", () => {
@@ -75,29 +81,43 @@ describe("app-center presentation helpers", () => {
 
     it("builds discover catalog merging online metadata and local apps", () => {
         const directory: Directory = {
-            names: ["Agent", "应用中心", "日历"],
-            online: [
-                { app_id: "agent", name: "Agent", version: "1.1.0" },
-                { app_id: "app-center", name: "应用中心", version: "0.4.0" },
-                { app_id: "calendar", name: "日历", version: "0.1.0" },
+            catalog: [
+                {
+                    app_id: "agent",
+                    name: "Agent",
+                    online: true,
+                    version: "1.1.0",
+                },
+                {
+                    app_id: "app-center",
+                    name: "应用中心",
+                    online: true,
+                    version: "0.4.0",
+                },
+                {
+                    app_id: "calendar",
+                    name: "日历",
+                    online: true,
+                    version: "0.1.0",
+                },
             ],
             services: [],
             administrator: false,
         };
-        const items = buildDiscoverCatalog(directory, localApps);
+        const items = buildStoreApps(directory, localApps);
         expect(items).toHaveLength(3);
         expect(items[0]).toMatchObject({
             name: "Agent",
             appId: "agent",
             version: "1.1.0",
             cover: "./covers/agent.webp",
-            isPlatformCore: false,
+            listed: true,
         });
         expect(items[0].localApp?.status).toBe("running");
         expect(items[1]).toMatchObject({
             name: "应用中心",
             appId: "app-center",
-            isPlatformCore: true,
+            listed: true,
         });
         expect(items[2]).toMatchObject({
             name: "日历",
@@ -108,47 +128,182 @@ describe("app-center presentation helpers", () => {
         });
     });
 
-    it("handles discover catalog when online list is absent", () => {
+    it("lists paused approved apps by ID", () => {
         const directory: Directory = {
-            names: ["Agent", "日历"],
-            services: [],
-            administrator: false,
-        };
-        const items = buildDiscoverCatalog(directory, localApps);
-        expect(items[0].appId).toBe("agent");
-        expect(items[0].cover).toBe("./covers/agent.webp");
-        expect(items[1].appId).toBeUndefined();
-        expect(items[1].cover).toBeUndefined();
-    });
-
-    it("filters with multi-token search and sorts without mutating input", () => {
-        const directory: Directory = {
-            names: ["应用中心", "Agent", "日历"],
-            online: [
-                { app_id: "app-center", name: "应用中心", version: "1.1.0" },
-                { app_id: "agent", name: "Agent", version: "2.3.0" },
-                { app_id: "calendar", name: "日历", version: "0.9.0" },
+            catalog: [
+                { app_id: "agent", name: "Agent", online: false, version: "" },
+                {
+                    app_id: "calendar",
+                    name: "日历",
+                    online: false,
+                    version: "",
+                },
             ],
             services: [],
             administrator: false,
         };
-        const catalog = buildDiscoverCatalog(directory, localApps);
+        const items = buildStoreApps(directory, localApps);
+        expect(items[0].appId).toBe("agent");
+        expect(items[0].cover).toBe("./covers/agent.webp");
+        expect(items[1].appId).toBe("calendar");
+        expect(items[1].cover).toBeUndefined();
+    });
+
+    it("filters with multi-token search and preserves catalog order", () => {
+        const directory: Directory = {
+            catalog: [
+                {
+                    app_id: "app-center",
+                    name: "应用中心",
+                    online: true,
+                    version: "1.1.0",
+                },
+                {
+                    app_id: "agent",
+                    name: "Agent",
+                    online: true,
+                    version: "2.3.0",
+                },
+                {
+                    app_id: "calendar",
+                    name: "日历",
+                    online: true,
+                    version: "0.9.0",
+                },
+            ],
+            services: [],
+            administrator: false,
+        };
+        const catalog = buildStoreApps(directory, localApps);
         expect(
-            filterAndSortDiscoverApps(catalog, "agent 2.3").map((x) => x.name),
+            filterStoreApps(catalog, "agent 2.3").map((x) => x.name),
         ).toEqual(["Agent"]);
-        const asc = filterAndSortDiscoverApps(catalog, "", "name-asc").map(
-            (x) => x.name,
-        );
-        const desc = filterAndSortDiscoverApps(catalog, "", "name-desc").map(
-            (x) => x.name,
-        );
-        expect(asc.indexOf("日历")).toBeLessThan(asc.indexOf("应用中心"));
-        expect(desc).toEqual([...asc].reverse());
         expect(catalog.map((x) => x.name)).toEqual([
             "应用中心",
             "Agent",
             "日历",
         ]);
+    });
+
+    it("distinguishes available builds, local packages, and restricted platforms", () => {
+        const client = {
+            version: "1.0.1",
+            build: "new",
+            digest: "new",
+            size: 128,
+            permissions: ["network"],
+            network_origins: [
+                "wss://existing.example.test",
+                "wss://new.example.test",
+            ],
+        };
+        const directory: Directory = {
+            catalog: [
+                {
+                    app_id: "calendar",
+                    name: "日历",
+                    online: false,
+                    version: "",
+                    client,
+                },
+            ],
+            administrator: false,
+            services: [],
+        };
+        const [entry] = buildStoreApps(directory, localApps);
+        expect(storeAction(entry, true, true)).toBe("get");
+        expect(storeAction(entry, false, true)).toBe("browse");
+        expect(storeAction(entry, true, false)).toBe("other-source");
+        const gateway = "wss://a.example.test/agent";
+        const local: AppSummary = {
+            ...localApps[0],
+            id: "calendar",
+            source: "catalog",
+            distributor: gateway,
+            digest: "old",
+            permissions: ["network"],
+            networkOrigins: ["wss://existing.example.test"],
+        };
+        const [installed] = buildStoreApps(directory, [local], gateway);
+        expect(storeAction(installed, true, true)).toBe("update");
+        expect(storeAction(installed, true, false)).toBe("open");
+        expect(
+            storeAction(
+                { ...installed, localApp: { ...local, source: "local" } },
+                true,
+                true,
+            ),
+        ).toBe("open");
+        expect(addedGrants(client, local)).toEqual({
+            permissions: [],
+            origins: ["wss://new.example.test"],
+        });
+        expect(installedStoreApps([], [local], gateway)[0]).toMatchObject({
+            appId: "calendar",
+            listed: false,
+            foreign: false,
+            localApp: local,
+        });
+        expect(installedStoreApps([installed], [local], gateway)[0]).toBe(
+            installed,
+        );
+    });
+
+    it("pairs a listing only with an install from the same source", () => {
+        const directory: Directory = {
+            catalog: [
+                {
+                    app_id: "calendar",
+                    name: "日历",
+                    online: true,
+                    version: "1.0.0",
+                    client: {
+                        version: "1.0.0",
+                        build: "b".repeat(12),
+                        digest: "b".repeat(64),
+                        size: 1,
+                        permissions: [],
+                        network_origins: [],
+                    },
+                },
+            ],
+            administrator: false,
+            services: [],
+        };
+        const other: AppSummary = {
+            ...localApps[0],
+            id: "calendar",
+            name: "旧日历",
+            source: "catalog",
+            distributor: "wss://b.example.test/agent",
+        };
+        const gateway = "wss://a.example.test/agent";
+        const [listing] = buildStoreApps(directory, [other], gateway);
+        expect(listing.localApp).toBeUndefined();
+        expect(listing.conflict).toBe(other);
+        expect(storeAction(listing, true, true)).toBe("other-source");
+        const [installed] = installedStoreApps([listing], [other], gateway);
+        expect(installed).toMatchObject({
+            name: "旧日历",
+            listed: false,
+            foreign: true,
+            localApp: other,
+        });
+        expect(installed.client).toBeUndefined();
+        const dev: AppSummary = {
+            ...other,
+            source: "local",
+            distributor: undefined,
+        };
+        const [devListing] = buildStoreApps(directory, [dev], gateway);
+        expect(storeAction(devListing, true, true)).toBe("other-source");
+        expect(
+            installedStoreApps([devListing], [dev], gateway)[0].foreign,
+        ).toBe(false);
+        const [builtin] = buildStoreApps(directory, [
+            { ...localApps[0], id: "calendar" },
+        ]);
+        expect(storeAction(builtin, true, true)).toBe("open");
     });
 
     it("computes service status metadata across all transitions", () => {
@@ -289,7 +444,5 @@ describe("app-center presentation helpers", () => {
             filterServices(services, "bob 故障", "all").map((s) => s.app_id),
         ).toEqual(["broken"]);
         expect(serviceDisplayName(services[2])).toBe("回显服务");
-        expect(localStatusLabel("running")).toBe("本地运行中");
-        expect(localStatusLabel(undefined)).toBe("服务器可用");
     });
 });

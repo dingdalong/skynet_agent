@@ -41,6 +41,7 @@ services:
     environment:
       <<: *cluster
       APP_PROJECT: ${COMPOSE_PROJECT_NAME:-skynet-agent}
+      CLIENT_PACKAGE_ROOT: /client-packages
       AGENT_STORAGE_LIMIT_MIB: ${AGENT_STORAGE_LIMIT_MIB:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
@@ -50,6 +51,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - cluster-key:/cluster
+      - client-packages:/client-packages
   gateway:
     <<: *node
     build: { context: ., dockerfile: server/Dockerfile, target: gateway }
@@ -58,6 +60,7 @@ services:
     environment:
       <<: *cluster
       GATEWAY_PORT: ${GATEWAY_PORT:-18787}
+      GATEWAY_MAX_MESSAGE_BYTES: ${GATEWAY_MAX_MESSAGE_BYTES:-4194304}
     volumes:
       - cluster-key:/cluster:ro
   web-client:
@@ -75,3 +78,4 @@ services:
 volumes:
   mongo-data: {}
   cluster-key: {}
+  client-packages: {}

@@ -73,3 +73,19 @@ Verified · Seen: 1× (2026-11-14)
 任务在完成或取消的那一刻结束，二者只投递其一，不等提交成功才清除。邮箱溢出只丢弃当前事件，不判定整个应用失败。截止时间按应用帧上限选择，恢复登录只在服务端明确拒绝时清除令牌。新宿主用原生实现逐项对照，并为每条语义补行为测试。 [host-core.ts](../../client/packages/web-host/src/host-core.ts)、[web-host-core.test.ts](../../client/tooling/web-host-core.test.ts)、[HostCore.swift](../../client/native/apple/Sources/SkynetHostCore/HostCore.swift)
 
 Verified · Seen: 1× (2026-12-02)
+
+<a id="l-137"></a>
+
+### L-137 安装类操作由宿主给出唯一结论，页面超时不代表操作结束
+
+页面超时只结束页面等待，宿主仍可能在稍后完成替换。获取、更新、开发包安装和卸载由宿主按应用互斥，宿主掌管无进展超时和总时长，提交前复核令牌、账号、租约和 Gateway 会话；一旦回复失败就不再提交。验收覆盖慢下载超时与下载中途退出登录。 [HostCore.swift](../../client/native/apple/Sources/SkynetHostCore/HostCore.swift)、[bridge.ts](../../client/packages/app-sdk/src/bridge.ts)、[ProcessTests.swift](../../client/native/apple/Tests/SkynetHostCoreTests/ProcessTests.swift)
+
+Verified · Seen: 1× (2026-12-02)
+
+<a id="l-138"></a>
+
+### L-138 授权、活跃包引用和数据归属要在同一个提交点里对齐
+
+确认只比较权限名会漏掉新增网络来源；先存授权再换包，中途退出会得到旧包配新授权；状态只按应用 ID 存，换来源的同名应用会读到旧数据。确认覆盖权限和网络来源并由宿主按摘要锁定的清单复核，不可变包库加原子写入的安装记录作为唯一提交点，状态键带上发布来源。加载失败的记录要移除，否则会卡住分发来源且无法卸载。 [AppCatalog.swift](../../client/native/apple/Sources/SkynetHostCore/AppCatalog.swift)、[HostCore.swift](../../client/native/apple/Sources/SkynetHostCore/HostCore.swift)、[CLIENT_RUNTIME.md](../../docs/architecture/CLIENT_RUNTIME.md)
+
+Verified · Seen: 1× (2026-12-02)

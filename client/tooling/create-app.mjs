@@ -7,9 +7,9 @@ const destination = path.resolve(
     process.argv[3] ??
         fileURLToPath(new URL(`../local-apps/${id}`, import.meta.url)),
 );
-if (!id || !/^[a-z][a-z0-9.-]{2,63}$/.test(id))
+if (!id || id.length > 63 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id))
     throw new Error(
-        "Usage: node tooling/create-app.mjs com.example.app [directory]",
+        "Usage: node tooling/create-app.mjs example-app [directory]",
     );
 await mkdir(path.join(destination, "src"), { recursive: true });
 const manifest = {

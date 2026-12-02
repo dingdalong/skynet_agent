@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "minimumHostVersion": 1,
+  "stateVersion": 1,
+  "id": "echo",
+  "name": "Echo",
+  "version": "1.0.0",
+  "description": "用于验证更新和重新安装后数据保留的计数器。",
+  "permissions": ["storage", "network"],
+  "networkOrigins": ["wss://echo.example.test"],
+  "actions": {}
+}

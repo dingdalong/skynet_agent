@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import {
-    Badge,
     Button,
     ClickableCard,
     EmptyState,
@@ -70,7 +69,6 @@ export function SettingsSideNav({
     onCollapsedChange,
     onSelectSection,
     failedAppCount,
-    installedAppCount,
     canManageUsers,
     snapshot,
 }: {
@@ -79,7 +77,6 @@ export function SettingsSideNav({
     onCollapsedChange: (collapsed: boolean) => void;
     onSelectSection: (section: Section) => void;
     failedAppCount: number;
-    installedAppCount: number;
     canManageUsers: boolean;
     snapshot?: Pick<AppSnapshot, "about" | "capabilities">;
 }) {
@@ -254,10 +251,6 @@ export function SettingsSideNav({
                                         <StatusDot
                                             variant="error"
                                             label={`${failedAppCount} 个应用运行异常`}
-                                        />
-                                    ) : installedAppCount > 0 ? (
-                                        <Badge
-                                            label={String(installedAppCount)}
                                         />
                                     ) : undefined
                                 ) : undefined;

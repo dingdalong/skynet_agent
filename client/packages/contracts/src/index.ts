@@ -14,12 +14,49 @@ export interface AppSummary {
     name: string;
     version: string;
     build?: string;
-    builtin: boolean;
+    digest?: string;
+    description?: string;
+    source: "builtin" | "catalog" | "local";
+    distributor?: string;
+    size: number;
+    networkOrigins: string[];
     permissions: string[];
     status: "stopped" | "starting" | "running" | "failed";
     error?: string;
     pid: number;
     actions: Record<string, { title: string; input: Json; output: Json }>;
+}
+
+const permissionLabels: Record<string, string> = {
+    storage: "保存应用数据",
+    network: "网络访问",
+    "user.identity": "读取当前用户身份",
+    "host.preferences": "修改工作区偏好",
+    "host.apps": "管理已安装应用",
+};
+
+export function permissionLabel(permission: string): string {
+    const [, target, action] =
+        /^apps\.call:([^:]+):([^:]+)$/.exec(permission) ?? [];
+    if (target && action) return `调用 ${target} 的 ${action} 动作`;
+    return Object.hasOwn(permissionLabels, permission)
+        ? permissionLabels[permission]
+        : permission;
+}
+
+export function formatPackageSize(size: number): string {
+    if (!Number.isFinite(size) || size < 0) return "—";
+    const units = ["B", "KiB", "MiB", "GiB"];
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) {
+        size /= 1024;
+        unit += 1;
+    }
+    return `${Math.round(size * 10) / 10} ${units[unit]}`;
+}
+
+export function appSourceLabel(source: AppSummary["source"]): string {
+    return { builtin: "内置", catalog: "应用中心", local: "开发包" }[source];
 }
 
 export interface Workspace {
@@ -79,8 +116,7 @@ export type WorkspaceCommandName =
     | "resize"
     | "dock"
     | "undock"
-    | "collapse"
-    | "restart";
+    | "collapse";
 
 export type WorkspaceRect = {
     x: number;
@@ -186,6 +222,7 @@ export interface Manifest {
     id: string;
     name: string;
     version: string;
+    description?: string;
     permissions: string[];
     networkOrigins: string[];
     actions: Record<string, { title: string; input: Json; output: Json }>;

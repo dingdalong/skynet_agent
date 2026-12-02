@@ -27,9 +27,19 @@ const pending = new Map<
     {
         resolve(value: Record<string, Json>): void;
         reject(error: Error): void;
-        timer: ReturnType<typeof setTimeout>;
+        timer?: ReturnType<typeof setTimeout>;
     }
 >();
+const hostTransaction = new Set([
+    "apps.install",
+    "apps.installLocal",
+    "apps.remove",
+]);
+// 目录选择等待用户操作；应用目录由宿主分页并限制总时长，页面等待略长于宿主，避免先报失败后完成。
+const longRequests = new Map([
+    ["agent.directory.choose", 300_000],
+    ["app-center.list", 60_000],
+]);
 
 window.addEventListener("skynet:message", (event) => {
     const message = (event as CustomEvent).detail;
@@ -69,13 +79,15 @@ export function request(
             return;
         }
         const requestId = crypto.randomUUID();
-        const timer = setTimeout(
-            () => {
-                pending.delete(requestId);
-                reject(new Error(`请求超时：${kind}`));
-            },
-            kind === "agent.directory.choose" ? 300_000 : 15_000,
-        );
+        const timer = hostTransaction.has(kind)
+            ? undefined
+            : setTimeout(
+                  () => {
+                      pending.delete(requestId);
+                      reject(new Error(`请求超时：${kind}`));
+                  },
+                  longRequests.get(kind) ?? 15_000,
+              );
         pending.set(requestId, { resolve, reject, timer });
         try {
             handler.postMessage({
@@ -107,9 +119,23 @@ export const app = {
         request("action", { target, name, input }),
     setPreferences: (value: Record<string, Json>) =>
         request("preferences.set", value),
-    install: () => request("apps.install"),
+    install: (
+        appId: string,
+        digest: string,
+        baseDigest: string,
+        permissions: string[],
+        networkOrigins: string[],
+    ) =>
+        request("apps.install", {
+            appId,
+            digest,
+            baseDigest,
+            permissions,
+            networkOrigins,
+        }),
+    installLocal: () => request("apps.installLocal"),
     remove: (appId: string) => request("apps.remove", { appId }),
-    restart: (appId: string) => request("apps.restart", { appId }),
+    open: (appId: string) => request("apps.open", { appId }),
     cancelTask: (taskId: string) => request("task.cancel", { taskId }),
 };
 

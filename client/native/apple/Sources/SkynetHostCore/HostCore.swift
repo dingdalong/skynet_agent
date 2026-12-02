@@ -16,7 +16,9 @@ public final class HostCore {
     private var suspended = false
     private var suspendedApps: [String] = []
     private var suspendedUser: [String: Any]?
-    private var grants: [String: [String]]
+    private struct InstallDocument: Codable { let apps: [String: InstalledApp] }
+    private var installedApps: [String: InstalledApp]
+    private var appOperations: [String: AppOperation] = [:]
     private var account: AccountSession?
     private var revision = 0
     private var observers: [UUID: Observer] = [:]
@@ -34,6 +36,9 @@ public final class HostCore {
     private lazy var gateway = GatewaySession(builtins: builtins, queue: queue) { [weak self] event in
         guard let self else { return }
         if event == "logout" {
+            for operation in Array(self.appOperations.values) {
+                self.finish(operation, .failure(failure("lease", "网关连接已结束")))
+            }
             self.systemRole = "user"
             for id in Array(self.apps.keys) { self.stopApp(id) }
             if !self.suspended { self.endAccount() }
@@ -82,7 +87,51 @@ public final class HostCore {
         }
     }
 
-    public init(dataRoot: URL, builtins: URL, launcher: URL? = nil, executable: URL? = nil) throws {
+    /// Installs fail when no chunk arrives for `idle`, and never run past `total`.
+    /// Small gateway frames need many round trips, so progress, not size, keeps a download alive.
+    public struct InstallTimeouts {
+        public var idle: DispatchTimeInterval
+        public var total: DispatchTimeInterval
+        public init(idle: DispatchTimeInterval = .seconds(30), total: DispatchTimeInterval = .seconds(1800)) {
+            self.idle = idle
+            self.total = total
+        }
+    }
+
+    public struct LocalAppStage {
+        public let token: UUID
+        public let manifest: AppManifest
+    }
+
+    private final class AppOperation {
+        let token = UUID()
+        let appId: String
+        let account: AccountSession
+        let lease: UUID?
+        let generation: Int
+        var deadline: DispatchTime?
+        var idle: DispatchWorkItem?
+        var reply: Reply?
+        var staging: URL?
+        var manifest: AppManifest?
+        var prepared: AppCatalog.Entry?
+        var probe: BusinessRuntime?
+
+        init(appId: String, account: AccountSession, lease: UUID?, generation: Int) {
+            self.appId = appId
+            self.account = account
+            self.lease = lease
+            self.generation = generation
+        }
+    }
+
+    private let installTimeouts: InstallTimeouts
+
+    public init(
+        dataRoot: URL, builtins: URL, launcher: URL? = nil, executable: URL? = nil,
+        installTimeouts: InstallTimeouts = InstallTimeouts()
+    ) throws {
+        self.installTimeouts = installTimeouts
         self.dataRoot = dataRoot
         self.builtins = builtins
         try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
@@ -102,26 +151,24 @@ public final class HostCore {
             self.makeRuntime = { EmbeddedRuntime(queue: $0, generation: $1, maximumFrame: $2) }
         #endif
         self.documentURL = dataRoot.appendingPathComponent("host.json")
+        self.appCatalog = try AppCatalog(root: dataRoot.appendingPathComponent("apps"), builtins: builtins)
+        installedApps = [:]
         #if os(macOS)
-            self.appCatalog = try AppCatalog(
-                root: dataRoot.appendingPathComponent("apps"), builtins: builtins)
-        #else
-            self.appCatalog = try AppCatalog(
-                root: dataRoot.appendingPathComponent("apps"), builtins: builtins, allowInstalled: false)
-        #endif
-        if FileManager.default.fileExists(atPath: documentURL.path) {
-            let metadata = try jsonObject(Data(contentsOf: documentURL))
-            guard let installed = metadata["grants"] as? [String: [String]] else {
-                throw failure("storage", "应用安装权限无效")
+            if FileManager.default.fileExists(atPath: documentURL.path) {
+                let data = try Data(contentsOf: documentURL)
+                if try jsonObject(data)["grants"] != nil {
+                    try JSONEncoder().encode(InstallDocument(apps: [:])).write(
+                        to: documentURL, options: .atomic)
+                } else {
+                    installedApps = try JSONDecoder().decode(InstallDocument.self, from: data).apps
+                }
             }
-            grants = installed
-            if metadata.count > 1 {
-                try jsonData(["grants": installed]).write(to: documentURL, options: .atomic)
+            let loaded = try appCatalog.loadInstalled(installedApps)
+            if loaded != installedApps {
+                try JSONEncoder().encode(InstallDocument(apps: loaded)).write(
+                    to: documentURL, options: .atomic)
+                installedApps = loaded
             }
-        } else {
-            grants = [:]
-        }
-        #if os(macOS)
             // The profile is generated by the trusted host, never supplied by apps.
             func escaped(_ path: String) -> String {
                 path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
@@ -143,12 +190,15 @@ public final class HostCore {
         logger.info("HostCore initialized; apps=\(self.appCatalog.entries.count), runtime=JavaScriptCore")
     }
 
-    private func saveGrants(_ candidate: [String: [String]]) throws {
-        try jsonData(["grants": candidate]).write(to: documentURL, options: .atomic)
-        grants = candidate
+    private func saveInstallations(_ candidate: [String: InstalledApp]) throws {
+        try JSONEncoder().encode(InstallDocument(apps: candidate)).write(to: documentURL, options: .atomic)
+        installedApps = candidate
     }
 
     private func endAccount() {
+        for operation in Array(appOperations.values) {
+            finish(operation, .failure(failure("lease", "安装会话已结束")))
+        }
         leases.removeAll()
         suspendedUser = nil
         suspendedApps.removeAll()
@@ -187,7 +237,14 @@ public final class HostCore {
         }
         return lease
     }
-    public func detach(_ lease: UUID) { queue.async { self.leases[lease] = nil } }
+    public func detach(_ lease: UUID) {
+        queue.async {
+            self.leases[lease] = nil
+            for operation in Array(self.appOperations.values) where operation.lease == lease {
+                self.finish(operation, .failure(failure("lease", "安装请求已过期")))
+            }
+        }
+    }
 
     public func package(appId: String, completion: @escaping (AppCatalog.Entry?) -> Void) {
         queue.async { completion(self.appCatalog.entries[appId]) }
@@ -227,8 +284,12 @@ public final class HostCore {
                     guard appId == "settings", self.appCatalog.entries[appId]?.builtin == true else {
                         throw failure("permission", "需要内置设置应用")
                     }
-                    self.gateway.request("AppCenterListReq", input: [:]) { result in
-                        reply(result.map { ["online": $0["online"] ?? []] })
+                    self.gateway.catalog { result in
+                        reply(
+                            result.map {
+                                let entries = $0["catalog"] as? [[String: Any]] ?? []
+                                return ["online": entries.filter { $0["online"] as? Bool == true }]
+                            })
                     }
                 case "user-management.list", "user-management.create", "user-management.setSystemRole",
                     "user-management.setAppAdmin", "user-management.registration",
@@ -250,8 +311,11 @@ public final class HostCore {
                     guard appId == "app-center", self.appCatalog.entries[appId]?.builtin == true,
                         self.gateway.user != nil
                     else { throw failure("permission", "需要登录应用中心") }
+                    if kind == "app-center.list" {
+                        self.gateway.catalog(completion: reply)
+                        return
+                    }
                     let messages = [
-                        "app-center.list": "AppCenterListReq",
                         "app-center.set": "AppCenterSetReq", "app-center.review": "AppCenterReviewReq",
                         "app-center.remove": "AppCenterRemoveReq",
                     ]
@@ -319,19 +383,21 @@ public final class HostCore {
                     try self.require(appId, "host.preferences")
                     try self.setPreferences(input)
                     reply(.success(self.preferences()))
-                case "apps.list":
+                case "apps.install":
                     try self.require(appId, "host.apps")
-                    reply(.success(["apps": self.appCatalog.entries.values.map { self.summary($0) }]))
+                    try self.installFromCatalog(input, lease: lease, reply: reply)
+                case "apps.installLocal":
+                    try self.require(appId, "host.apps")
+                    throw failure("capability", "此操作需要 macOS 应用的原生文件选择器")
                 case "apps.remove":
                     try self.require(appId, "host.apps")
                     guard let target = input["appId"] as? String else { throw failure("app", "App required") }
                     try self.remove(target)
                     reply(.success([:]))
-                case "apps.restart":
+                case "apps.open":
                     try self.require(appId, "host.apps")
                     guard let target = input["appId"] as? String else { throw failure("app", "App required") }
-                    try self.restart(target)
-                    reply(.success([:]))
+                    self.workspace("open", input: ["appId": target]) { reply($0.map { _ in [:] }) }
                 default: throw failure("bridge", "Unsupported bridge operation")
                 }
             } catch {
@@ -346,8 +412,9 @@ public final class HostCore {
             do {
                 if ["login", "register", "registration.status"].contains(command) {
                     guard !self.loggingIn, self.gateway.user == nil, !self.suspended, !self.stopped,
-                        let url = input["url"] as? String
+                        let raw = input["url"] as? String
                     else { throw failure("login", "无法开始登录") }
+                    let url = try ServerOrigin.gateway(raw)
                     let username = (input["username"] as? String ?? "").trimmingCharacters(
                         in: CharacterSet(charactersIn: " \t\r\n\u{0b}\u{0c}"))
                     let status = command == "registration.status"
@@ -420,12 +487,6 @@ public final class HostCore {
                     }
                     return
                 }
-                if command == "restart" {
-                    guard let id = input["appId"] as? String else { throw failure("app", "App required") }
-                    try self.restart(id)
-                    completion?(.success(self.snapshot()))
-                    return
-                }
                 guard let account = self.account else { throw failure("login", "请先登录宿主应用") }
                 try account.apply(command, input, knownApps: Set(self.appCatalog.entries.keys))
                 if let id = input["appId"] as? String,
@@ -454,7 +515,7 @@ public final class HostCore {
         let generation = (generations[id] ?? 0) + 1
         generations[id] = generation
         let actor = AppActor(entry: entry, generation: generation)
-        if let saved = try account.store.read(id) {
+        if let saved = try account.store.read(entry.stateKey) {
             actor.state = saved["state"] ?? NSNull()
             if var state = actor.state as? [String: Any], let defaults = entry.manifest.sessionDefaults {
                 for (key, initial) in defaults { state[key] = account.pages[id]?[key] ?? initial.object }
@@ -599,7 +660,7 @@ public final class HostCore {
             stored = object
         }
         try account.store.write(
-            id,
+            actor.entry.stateKey,
             ["state": stored, "revision": next, "pendingTasks": Array(pending.keys)],
             maximum: actor.maximumFrame)
         account.pages[id] = page.isEmpty ? nil : page
@@ -649,7 +710,9 @@ public final class HostCore {
                 } else {
                     try resources.request(
                         appId: appId, generation: actor.generation, kind: kind, input: input,
-                        origins: actor.entry.manifest.networkOrigins, completion: complete)
+                        origins: actor.entry.installation?.networkOrigins
+                            ?? actor.entry.manifest.networkOrigins,
+                        completion: complete)
                 }
             case "agent.socket.authenticate":
                 try requireBuiltinAgent(appId)
@@ -709,7 +772,7 @@ public final class HostCore {
 
     private func require(_ appId: String, _ permission: String) throws {
         guard let entry = appCatalog.entries[appId], entry.manifest.permissions.contains(permission),
-            entry.builtin || (grants[appId] ?? []).contains(permission)
+            entry.builtin || entry.installation?.permissions.contains(permission) == true
         else {
             throw failure("permission", "\(appId) lacks \(permission)")
         }
@@ -764,7 +827,8 @@ public final class HostCore {
     private func summary(_ entry: AppCatalog.Entry) -> [String: Any] {
         var result = entry.manifest.summary
         let actor = apps[entry.manifest.id]
-        result["builtin"] = entry.builtin
+        result["source"] = entry.installation?.source.rawValue ?? "builtin"
+        result["distributor"] = entry.installation?.distributor
         result["status"] =
             actor?.error != nil || quarantined[entry.manifest.id] != nil
             ? "failed" : actor?.ready == true ? "running" : actor == nil ? "stopped" : "starting"
@@ -825,92 +889,240 @@ public final class HostCore {
         if id == "agent" { agentServices.close() }
         for (_, reply) in actor.mailbox { reply(.failure(failure("stopped", "App closed"))) }
     }
-    private func restart(_ id: String) throws {
-        if let error = quarantined[id] { throw failure("runtime", error) }
-        stopApp(id)
-        _ = try ensureApp(id)
-        publish()
-    }
     private func remove(_ id: String) throws {
-        guard let account else { throw failure("login", "登录已结束") }
-        var candidate = grants
+        try requireInstallationCapability()
+        guard let account, let old = appCatalog.entries[id], !old.builtin else {
+            throw failure("app", "只能卸载已安装的应用")
+        }
+        guard appOperations[id] == nil else { throw failure("busy", "该应用正在安装或更新") }
+        var candidate = installedApps
         candidate[id] = nil
-        try appCatalog.remove(id) { try saveGrants(candidate) }
+        try saveInstallations(candidate)
+        appCatalog.set(id, entry: nil)
         let known = Set(appCatalog.entries.keys)
         account.preferences.workspace.reconcileLaunchers(knownApps: known)
         account.preferences.workspace.recent.removeAll { $0 == id }
         account.preferences.workspace.panes = account.preferences.workspace.panes.map { $0 == id ? nil : $0 }
         account.pages[id] = nil
         stopApp(id)
+        appCatalog.discard(old)
         publish()
     }
 
-    /// Called from the trusted native file picker after presenting the manifest
-    /// permissions. Probe runs before touching the active app or its data.
-    public func install(
-        source: URL, approvedPermissions: [String], lease: UUID? = nil, completion: @escaping Reply
+    private func requireInstallationCapability() throws {
+        guard capabilities["installApplications"] as? Bool == true else {
+            throw failure("capability", "此平台仅运行随安装包交付的内置应用")
+        }
+    }
+
+    private func checkSource(_ id: String, _ source: InstalledApp.Source, _ distributor: String?) throws {
+        guard appCatalog.entries[id]?.builtin != true else {
+            throw failure("builtin", "不能替换内置应用")
+        }
+        if let old = installedApps[id], old.source != source || old.distributor != distributor {
+            throw failure("source", "应用来源不同，请先卸载原有应用")
+        }
+        if source == .catalog,
+            let current = installedApps.values.first(where: { $0.source == .catalog })?.distributor,
+            current != distributor
+        {
+            throw failure("source", "本机应用由 \(current) 分发")
+        }
+    }
+
+    private func beginOperation(_ id: String, lease: UUID?) throws -> AppOperation {
+        try requireInstallationCapability()
+        guard let account, gateway.user != nil, !stopped, !suspended else {
+            throw failure("login", "登录已结束")
+        }
+        if let lease {
+            guard let owner = leases[lease]?.0 else { throw failure("lease", "安装请求已过期") }
+            try require(owner, "host.apps")
+        }
+        guard appOperations[id] == nil else { throw failure("busy", "该应用正在安装或更新") }
+        let operation = AppOperation(
+            appId: id, account: account, lease: lease, generation: gateway.generation)
+        appOperations[id] = operation
+        return operation
+    }
+
+    private func startDeadline(_ operation: AppOperation, reply: @escaping Reply) {
+        let deadline = DispatchTime.now() + installTimeouts.total
+        operation.deadline = deadline
+        operation.reply = reply
+        queue.asyncAfter(deadline: deadline) { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.finish(operation, .failure(failure("timeout", "应用安装超时")))
+        }
+    }
+
+    /// Each received chunk restarts the download's idle timer; probing afterwards is bounded by `total` only.
+    private func progress(_ operation: AppOperation) {
+        guard appOperations[operation.appId] === operation else { return }
+        operation.idle?.cancel()
+        let idle = DispatchWorkItem { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.finish(operation, .failure(failure("timeout", "应用安装长时间没有进展")))
+        }
+        operation.idle = idle
+        queue.asyncAfter(deadline: .now() + installTimeouts.idle, execute: idle)
+    }
+
+    private func checkOperation(_ operation: AppOperation) throws {
+        guard appOperations[operation.appId] === operation,
+            account === operation.account, gateway.user != nil, gateway.generation == operation.generation,
+            !stopped, !suspended, operation.lease.map({ leases[$0] != nil }) ?? true
+        else { throw failure("lease", "安装请求已过期") }
+        if let deadline = operation.deadline, DispatchTime.now() >= deadline {
+            throw failure("timeout", "应用安装超时")
+        }
+    }
+
+    private func finish(_ operation: AppOperation, _ result: Result<[String: Any], Error>) {
+        guard appOperations[operation.appId] === operation else { return }
+        appOperations[operation.appId] = nil
+        operation.idle?.cancel()
+        operation.idle = nil
+        let respond = operation.reply
+        operation.reply = nil
+        operation.probe?.stop()
+        operation.probe = nil
+        if let staging = operation.staging { try? FileManager.default.removeItem(at: staging) }
+        appCatalog.discard(operation.prepared)
+        if case .failure(let error) = result { report(error, appId: operation.appId) }
+        respond?(result)
+    }
+
+    private func installFromCatalog(_ input: [String: Any], lease: UUID, reply: @escaping Reply) throws {
+        try requireInstallationCapability()
+        guard let id = input["appId"] as? String, AppCatalog.validID(id),
+            let digest = input["digest"] as? String, AppCatalog.validDigest(digest),
+            let base = input["baseDigest"] as? String, base.isEmpty || AppCatalog.validDigest(base),
+            let permissions = input["permissions"] as? [String],
+            let origins = input["networkOrigins"] as? [String],
+            let distributor = gateway.user?["url"] as? String
+        else { throw failure("package", "应用安装参数无效") }
+        try checkSource(id, .catalog, distributor)
+        let operation = try beginOperation(id, lease: lease)
+        startDeadline(operation, reply: reply)
+        do {
+            // The UI's grant delta is only valid against this installed version.
+            guard (appCatalog.entries[id]?.manifest.digest ?? "") == base else {
+                throw failure("stale", "已装版本发生变化，请刷新后重新确认")
+            }
+            let folder = try appCatalog.downloadDirectory()
+            operation.staging = folder
+            let downloader = ClientPackageDownload(
+                id: id, digest: digest, folder: folder, messageLimit: gateway.maximum,
+                request: { args, answer in
+                    self.gateway.request("AppCenterClientPackageFileReq", input: args, completion: answer)
+                },
+                active: { (try? self.checkOperation(operation)) != nil },
+                progress: { self.progress(operation) })
+            progress(operation)
+            downloader.run(permissions: permissions, origins: origins) { result in
+                operation.idle?.cancel()
+                operation.idle = nil
+                do {
+                    try self.checkOperation(operation)
+                    try result.get()
+                    let manifest = try self.appCatalog.verify(folder)
+                    guard manifest.digest == digest else { throw failure("integrity", "客户端包摘要不符") }
+                    try self.probeInstall(
+                        operation, manifest: manifest, source: .catalog, distributor: distributor)
+                } catch { self.finish(operation, .failure(error)) }
+            }
+        } catch { finish(operation, .failure(error)) }
+    }
+
+    /// The native file picker presents the already-staged manifest before committing its token.
+    public func stageLocal(
+        _ source: URL, lease: UUID, completion: @escaping (Result<LocalAppStage, Error>) -> Void
     ) {
         queue.async {
-            guard self.capabilities["installApplications"] as? Bool == true else {
-                completion(.failure(failure("capability", "此平台仅运行随安装包交付的内置应用")))
-                return
-            }
-            var staged: URL?
+            var operation: AppOperation?
             do {
-                guard let account = self.account, self.gateway.user != nil else {
-                    throw failure("login", "登录已结束")
-                }
-                if let lease {
-                    guard let (appId, _) = self.leases[lease] else { throw failure("lease", "安装请求已过期") }
-                    try self.require(appId, "host.apps")
-                }
+                try self.requireInstallationCapability()
+                guard let owner = self.leases[lease]?.0 else { throw failure("lease", "安装请求已过期") }
+                try self.require(owner, "host.apps")
+                let id = try self.appCatalog.verify(source).id
+                try self.checkSource(id, .local, nil)
+                let pending = try self.beginOperation(id, lease: lease)
+                operation = pending
                 let (manifest, staging) = try self.appCatalog.stage(source)
-                staged = staging
-                guard Set(manifest.permissions) == Set(approvedPermissions) else {
-                    try? FileManager.default.removeItem(at: staging)
-                    throw failure("permission", "App permissions were not approved")
-                }
-                let generation = (self.generations[manifest.id] ?? 0) + 1
-                let saved = try account.store.read(manifest.id)?["state"] ?? NSNull()
-                let code = try String(
-                    contentsOf: staging.appendingPathComponent("runtime.js"), encoding: .utf8)
-                let probe = try self.makeRuntime(self.queue, generation, 1_048_576)
-                probe.request(["type": "load", "code": code, "state": saved]) { result in
-                    defer {
-                        probe.stop()
-                        try? FileManager.default.removeItem(at: staging)
-                    }
-                    do {
-                        _ = try result.get()
-                        // Permissions are committed before activation. If moving
-                        // the package fails, restore the exact previous grants.
-                        guard self.account === account, self.gateway.user != nil else {
-                            throw failure("lease", "安装请求已过期")
-                        }
-                        if let lease, self.leases[lease] == nil { throw failure("lease", "安装请求已过期") }
-                        let previous = self.grants
-                        var candidate = previous
-                        candidate[manifest.id] = approvedPermissions
-                        try self.saveGrants(candidate)
-                        do { _ = try self.appCatalog.activate(manifest, staging: staging) } catch {
-                            try self.saveGrants(previous)
-                            throw error
-                        }
-                        account.preferences.workspace.reconcileLaunchers(
-                            knownApps: Set(self.appCatalog.entries.keys))
-                        self.stopApp(manifest.id)
-                        self.publish()
-                        completion(.success(manifest.summary))
-                    } catch {
-                        self.report(error, appId: manifest.id)
-                        completion(.failure(error))
-                    }
-                }
+                pending.staging = staging
+                guard manifest.id == id else { throw failure("package", "暂存期间应用标识发生变化") }
+                pending.manifest = manifest
+                completion(.success(LocalAppStage(token: pending.token, manifest: manifest)))
             } catch {
-                if let staged { try? FileManager.default.removeItem(at: staged) }
-                self.report(error)
+                if let operation { self.finish(operation, .failure(error)) }
                 completion(.failure(error))
             }
+        }
+    }
+
+    public func cancelLocal(_ token: UUID) {
+        queue.async {
+            if let operation = self.appOperations.values.first(where: {
+                $0.token == token && $0.deadline == nil
+            }) {
+                self.finish(operation, .success(["cancelled": true]))
+            }
+        }
+    }
+
+    public func commitLocal(_ token: UUID, completion: @escaping Reply) {
+        queue.async {
+            guard
+                let operation = self.appOperations.values.first(where: {
+                    $0.token == token && $0.deadline == nil
+                }),
+                let manifest = operation.manifest
+            else {
+                completion(.failure(failure("lease", "安装请求已过期")))
+                return
+            }
+            self.startDeadline(operation, reply: completion)
+            do {
+                try self.probeInstall(operation, manifest: manifest, source: .local, distributor: nil)
+            } catch { self.finish(operation, .failure(error)) }
+        }
+    }
+
+    private func probeInstall(
+        _ operation: AppOperation, manifest: AppManifest, source: InstalledApp.Source, distributor: String?
+    ) throws {
+        try checkOperation(operation)
+        let id = operation.appId
+        guard manifest.id == id, let digest = manifest.digest, let staging = operation.staging else {
+            throw failure("package", "安装包无效")
+        }
+        let record = InstalledApp(
+            digest: digest, permissions: manifest.permissions, networkOrigins: manifest.networkOrigins,
+            source: source, distributor: distributor)
+        let entry = try appCatalog.prepare(manifest, staging: staging, record: record)
+        operation.prepared = entry
+        let saved = try operation.account.store.read(entry.stateKey)?["state"] ?? NSNull()
+        let code = try String(contentsOf: entry.root.appendingPathComponent("runtime.js"), encoding: .utf8)
+        let probe = try makeRuntime(queue, (generations[id] ?? 0) + 1, 1_048_576)
+        operation.probe = probe
+        probe.request(["type": "load", "code": code, "state": saved]) { result in
+            do {
+                try self.checkOperation(operation)
+                _ = try result.get()
+                try self.checkSource(id, source, distributor)
+                let old = self.appCatalog.entries[id]
+                var candidate = self.installedApps
+                candidate[id] = record
+                try self.saveInstallations(candidate)
+                self.appCatalog.set(id, entry: entry)
+                operation.account.preferences.workspace.reconcileLaunchers(
+                    knownApps: Set(self.appCatalog.entries.keys))
+                self.stopApp(id)
+                self.appCatalog.discard(old)
+                self.publish()
+                self.finish(operation, .success(self.summary(entry)))
+            } catch { self.finish(operation, .failure(error)) }
         }
     }
 

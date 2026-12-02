@@ -1,3 +1,4 @@
+import { formatPackageSize, permissionLabel } from "@skynet/contracts";
 import { useEffect, useState } from "react";
 import {
     AspectRatio,
@@ -5,7 +6,6 @@ import {
     Banner,
     Button,
     Card,
-    Center,
     Drawer,
     DrawerHeader,
     Heading,
@@ -17,7 +17,6 @@ import {
     LayoutFooter,
     MetadataList,
     MetadataListItem,
-    Section,
     StatusDot,
     Text,
     Thumbnail,
@@ -25,20 +24,13 @@ import {
     useToast,
 } from "@astryxdesign/core";
 import { useClipboard } from "@astryxdesign/core/hooks";
-import {
-    AdjustmentsHorizontalIcon,
-    CheckIcon,
-    ClipboardDocumentIcon,
-    CubeIcon,
-} from "@heroicons/react/24/outline";
+import { CheckIcon, ClipboardDocumentIcon } from "@heroicons/react/24/outline";
 import {
     coverForApp,
-    formatVersionBadge,
-    localStatusLabel,
     serviceDisplayName,
     serviceStatusMeta,
-    type DiscoverApp,
     type Service,
+    type ClientPackage,
 } from "./presentation";
 
 function CopyableValue({
@@ -108,180 +100,32 @@ function CopyableValue({
     );
 }
 
-export function DiscoverDetailDrawer({
-    item,
-    administrator,
-    onClose,
-    onOpenManage,
-}: {
-    item: DiscoverApp | null;
-    administrator: boolean;
-    onClose: () => void;
-    onOpenManage: (query: string) => void;
-}) {
-    const [cached, setCached] = useState<DiscoverApp | null>(item);
-    useEffect(() => {
-        if (item) setCached(item);
-    }, [item]);
-
-    const active = item ?? cached;
-    const versionLabel = formatVersionBadge(active?.version);
-
+function PackageInfo({ client }: { client?: ClientPackage }) {
+    if (!client)
+        return <MetadataListItem label="客户端包">仅服务端</MetadataListItem>;
     return (
-        <Drawer
-            isOpen={Boolean(item)}
-            onOpenChange={(open) => {
-                if (!open) onClose();
-            }}
-            side="end"
-            width={420}
-            label={active ? `${active.name} 应用详情` : "应用详情"}
-        >
-            {active && (
-                <Layout
-                    height="fill"
-                    header={
-                        <DrawerHeader
-                            title={active.name}
-                            subtitle={active.appId ?? "已启用应用"}
-                            endContent={
-                                versionLabel ? (
-                                    <Badge
-                                        variant="neutral"
-                                        label={versionLabel}
-                                    />
-                                ) : undefined
-                            }
-                            hasDivider
-                            onOpenChange={(open) => {
-                                if (!open) onClose();
-                            }}
-                        />
-                    }
-                    content={
-                        <LayoutContent isScrollable>
-                            <VStack gap={5}>
-                                <Card padding={0} elevation="none">
-                                    <AspectRatio
-                                        ratio={3 / 2}
-                                        aria-hidden="true"
-                                    >
-                                        {active.cover ? (
-                                            <Thumbnail
-                                                src={active.cover}
-                                                alt=""
-                                                style={{
-                                                    width: "100%",
-                                                    height: "100%",
-                                                    borderRadius: 0,
-                                                }}
-                                            />
-                                        ) : (
-                                            <Section
-                                                variant="muted"
-                                                width="100%"
-                                                height="100%"
-                                                padding={0}
-                                            >
-                                                <Center
-                                                    axis="both"
-                                                    height="100%"
-                                                >
-                                                    <Icon
-                                                        icon={CubeIcon}
-                                                        size="lg"
-                                                        color="secondary"
-                                                    />
-                                                </Center>
-                                            </Section>
-                                        )}
-                                    </AspectRatio>
-                                </Card>
-
-                                <MetadataList title="目录信息">
-                                    <MetadataListItem label="应用名称">
-                                        {active.name}
-                                    </MetadataListItem>
-                                    <MetadataListItem label="运行状态">
-                                        <HStack gap={1.5} vAlign="center">
-                                            <StatusDot
-                                                variant="success"
-                                                label="已启用"
-                                            />
-                                            <Text type="supporting">
-                                                已在服务器启用
-                                            </Text>
-                                        </HStack>
-                                    </MetadataListItem>
-                                    {active.appId && (
-                                        <MetadataListItem label="应用标识">
-                                            <CopyableValue
-                                                value={active.appId}
-                                                copyLabel="应用标识"
-                                                toastLabel="应用标识"
-                                            />
-                                        </MetadataListItem>
-                                    )}
-                                    {versionLabel && (
-                                        <MetadataListItem label="线上版本">
-                                            <Text hasTabularNumbers>
-                                                {versionLabel}
-                                            </Text>
-                                        </MetadataListItem>
-                                    )}
-                                    <MetadataListItem label="当前设备">
-                                        {localStatusLabel(
-                                            active.localApp?.status,
-                                        )}
-                                    </MetadataListItem>
-                                    {active.isPlatformCore && (
-                                        <MetadataListItem label="服务类别">
-                                            平台核心内置服务
-                                        </MetadataListItem>
-                                    )}
-                                </MetadataList>
-                            </VStack>
-                        </LayoutContent>
-                    }
-                    footer={
-                        <LayoutFooter hasDivider>
-                            <HStack hAlign="between" vAlign="center" gap={2}>
-                                {administrator ? (
-                                    <Button
-                                        label="在服务管理中查看"
-                                        variant="primary"
-                                        icon={
-                                            <Icon
-                                                icon={AdjustmentsHorizontalIcon}
-                                            />
-                                        }
-                                        onClick={() => {
-                                            onClose();
-                                            onOpenManage(
-                                                active.appId ?? active.name,
-                                            );
-                                        }}
-                                    />
-                                ) : (
-                                    <Text
-                                        type="supporting"
-                                        size="xsm"
-                                        color="secondary"
-                                    >
-                                        完整容器详情仅对应用中心管理员开放
-                                    </Text>
-                                )}
-                                <Button
-                                    label="关闭"
-                                    variant="ghost"
-                                    onClick={onClose}
-                                />
-                            </HStack>
-                        </LayoutFooter>
-                    }
+        <>
+            <MetadataListItem label="客户端版本">
+                {client.version} · {client.build} ·{" "}
+                {formatPackageSize(client.size)}
+            </MetadataListItem>
+            <MetadataListItem label="客户端包摘要">
+                <CopyableValue
+                    value={client.digest}
+                    copyLabel="客户端包摘要"
+                    toastLabel="客户端包摘要"
                 />
-            )}
-        </Drawer>
+            </MetadataListItem>
+            <MetadataListItem label="客户端权限">
+                {(client.permissions ?? []).map(permissionLabel).join("、") ||
+                    "无"}
+            </MetadataListItem>
+            <MetadataListItem label="客户端网络来源">
+                <Text type="supporting" wordBreak="break-all">
+                    {(client.network_origins ?? []).join("、") || "无"}
+                </Text>
+            </MetadataListItem>
+        </>
     );
 }
 
@@ -308,7 +152,7 @@ export function ServiceDetailDrawer({
     const active = service ?? cached;
     const status = active ? serviceStatusMeta(active) : null;
     const displayName = active ? serviceDisplayName(active) : "服务详情";
-    const cover = active ? coverForApp(displayName, active.app_id) : undefined;
+    const cover = active ? coverForApp(active.app_id) : undefined;
 
     return (
         <Drawer
@@ -425,6 +269,11 @@ export function ServiceDetailDrawer({
                                                         toastLabel="镜像摘要"
                                                     />
                                                 </MetadataListItem>
+                                                <PackageInfo
+                                                    client={
+                                                        active.pending.client
+                                                    }
+                                                />
                                             </MetadataList>
                                             <HStack gap={2} hAlign="end">
                                                 <Button
@@ -507,6 +356,9 @@ export function ServiceDetailDrawer({
                                                 toastLabel="镜像摘要"
                                             />
                                         </MetadataListItem>
+                                        <PackageInfo
+                                            client={active.approved.client}
+                                        />
                                     </MetadataList>
                                 )}
 
@@ -545,6 +397,9 @@ export function ServiceDetailDrawer({
                                                 />
                                             </MetadataListItem>
                                         )}
+                                        <PackageInfo
+                                            client={active.last.client}
+                                        />
                                     </MetadataList>
                                 )}
                             </VStack>

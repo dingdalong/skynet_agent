@@ -32,17 +32,6 @@ export interface OnlineNode {
     version: string;
 }
 
-export type AppFilter =
-    "all" | "running" | "builtin" | "third-party" | "failed";
-
-export interface AppSummaryMetrics {
-    total: number;
-    running: number;
-    builtin: number;
-    thirdParty: number;
-    failed: number;
-}
-
 export interface AboutAppRow {
     id: string;
     name: string;
@@ -117,21 +106,15 @@ export const SETTINGS_SECTIONS: ReadonlyArray<SectionMeta> = [
     },
     {
         id: "apps",
-        label: "应用管理",
+        label: "应用",
         group: "system",
-        description:
-            "查看已安装应用的运行状态、权限清单与导出动作，支持重启或移除",
+        description: "只读查看各应用的权限、网络访问、共享动作与版本",
         keywords: [
             "应用管理",
             "已安装应用",
-            "安装应用",
-            "重启",
-            "移除",
             "权限",
             "进程",
             "apps",
-            "install",
-            "restart",
             "permissions",
         ],
     },
@@ -216,17 +199,9 @@ export const SETTING_SEARCH_ENTRIES: ReadonlyArray<SettingSearchEntry> = [
         id: "installed-apps",
         section: "apps",
         label: "已安装应用与权限",
-        sectionLabel: "应用管理",
-        description: "安装、重启、移除应用并检查声明的权限",
-        keywords: [
-            "应用管理",
-            "安装",
-            "重启",
-            "移除",
-            "权限",
-            "apps",
-            "permissions",
-        ],
+        sectionLabel: "应用",
+        description: "查看已安装应用及其声明的权限",
+        keywords: ["应用管理", "权限", "apps", "permissions"],
     },
     {
         id: "about-versions",
@@ -372,64 +347,11 @@ export function appStatusMeta(status: AppSummary["status"]): {
     }
 }
 
-const PERMISSION_LABELS: Record<string, string> = {
-    "host.preferences": "读写外观与系统偏好",
-    "host.apps": "管理本地已安装应用",
-    "user.identity": "读取当前登录用户身份",
-};
-
-export function permissionLabel(permission: string): string {
-    return PERMISSION_LABELS[permission] ?? permission;
-}
-
-export function summarizeInstalledApps(
-    apps: ReadonlyArray<AppSummary>,
-): AppSummaryMetrics {
-    let running = 0;
-    let builtin = 0;
-    let thirdParty = 0;
-    let failed = 0;
-    for (const entry of apps) {
-        if (entry.status === "running") running += 1;
-        if (entry.builtin) builtin += 1;
-        else thirdParty += 1;
-        if (entry.status === "failed") failed += 1;
-    }
+export function groupApps(apps: ReadonlyArray<AppSummary>) {
     return {
-        total: apps.length,
-        running,
-        builtin,
-        thirdParty,
-        failed,
+        builtin: apps.filter((entry) => entry.source === "builtin"),
+        installed: apps.filter((entry) => entry.source !== "builtin"),
     };
-}
-
-export function filterInstalledApps(
-    apps: ReadonlyArray<AppSummary>,
-    filter: AppFilter,
-    query: string,
-): AppSummary[] {
-    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return apps.filter((entry) => {
-        if (filter === "running" && entry.status !== "running") return false;
-        if (filter === "builtin" && !entry.builtin) return false;
-        if (filter === "third-party" && entry.builtin) return false;
-        if (filter === "failed" && entry.status !== "failed") return false;
-        if (!tokens.length) return true;
-        const haystack = [
-            entry.name,
-            entry.id,
-            entry.version,
-            entry.build ?? "",
-            appStatusMeta(entry.status).label,
-            entry.builtin ? "内置" : "扩展 第三方",
-            ...entry.permissions,
-            ...entry.permissions.map(permissionLabel),
-        ]
-            .join(" ")
-            .toLowerCase();
-        return tokens.every((token) => haystack.includes(token));
-    });
 }
 
 export function platformLabel(platform?: HostCapabilities["platform"]): string {

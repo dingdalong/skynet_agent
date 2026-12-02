@@ -161,3 +161,11 @@ Verified · Seen: 1× (2026-11-06)
 入口校验 `Req`，绑定后仅从已登记的 `REQUEST` 表按短消息名查找。保留表引用，每次分发时查函数，以便热修对已有用户生效。 [隐式约定.md](../../server/隐式约定.md)、[client_service_spec.lua](../../server/tests/unit/client_service_spec.lua)
 
 Verified · Seen: 1× (2026-11-07)
+
+<a id="l-139"></a>
+
+### L-139 服务端审批的客户端包不能比宿主的安装校验更宽
+
+服务端只看 `actions` 是否为 table，JSON 数组也会通过，宿主却按对象解码而失败；只差大小写的路径在 macOS 默认文件系统上会冲突。提交时用区分数组与对象的解码器，按宿主的 schema 子集校验动作，路径限定为可移植名称并按大小写不敏感去重。包清理区分「确定没写入」和「回执丢失」，状态不确定时保留包，对账后再清。 [client_package_extract.lua](../../server/deploy/client_package_extract.lua)、[app_catalog.lua](../../server/src/service/app/app_center/app_catalog.lua)、[app-center-package-e2e.mjs](../../client/tooling/app-center-package-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-02)

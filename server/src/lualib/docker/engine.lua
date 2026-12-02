@@ -50,8 +50,19 @@ function M.start(id)
     M.request("POST", "/containers/" .. escape(id) .. "/start")
 end
 
-function M.remove(id, force, missing)
-    M.request("DELETE", "/containers/" .. escape(id) .. (force and "?force=1" or ""), nil, missing)
+function M.archive(id, path, dest, limit)
+    local url = "http://localhost" .. M.api .. "/containers/" .. escape(id) .. "/archive?path=" .. escape(path)
+    local status = assert(command.run({ "curl", "-q", "--silent", "--show-error", "--noproxy", "*",
+        "--max-time", "30", "--max-filesize", tostring(limit), "--output", dest, "--write-out", "%{http_code}",
+        "--unix-socket", M.socket, url }), "容器归档读取失败或超出限额")
+    if status == "404" and M.inspect(id, true) then return false end
+    assert(status == "200", "容器归档读取失败 HTTP " .. status)
+    return true
+end
+
+function M.remove(id, force, missing, volumes)
+    M.request("DELETE", "/containers/" .. escape(id) .. "?force=" .. (force and "1" or "0")
+        .. "&v=" .. (volumes and "1" or "0"), nil, missing)
 end
 
 return M

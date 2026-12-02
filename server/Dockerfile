@@ -49,8 +49,14 @@ COPY server/src/service/database ./src/service/database
 COPY server/src/service/init.lua ./src/service/init.lua
 ENTRYPOINT ["./3rd/skynet/skynet"]
 
+FROM build AS app-center-build
+RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev && rm -rf /var/lib/apt/lists/*
+COPY server/deploy/native/package_archive.c ./deploy/native/
+RUN cc -O2 -Wall -Wextra -Werror -shared -fPIC -I3rd/skynet/3rd/lua \
+    -o luaclib/package_archive.so deploy/native/package_archive.c -larchive
+
 FROM runtime AS app-center
-RUN apt-get update && apt-get install -y --no-install-recommends curl docker-cli docker-compose && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends curl docker-cli docker-compose libarchive13t64 && rm -rf /var/lib/apt/lists/*
 COPY common/proto/common.proto ../common/proto/
 COPY common/proto/app_center ../common/proto/app_center
 RUN --mount=type=bind,from=build,source=/opt/skynet/server/3rd/skynet/3rd/lua/lua,target=/tmp/lua \
@@ -61,7 +67,9 @@ COPY server/3rd/luaposix/LICENSE /usr/share/doc/luaposix/copyright
 COPY server/src/center_main.lua server/src/submit_app.lua ./src/
 COPY server/src/service/app/app_center ./src/service/app/app_center
 COPY --from=build /opt/skynet/server/3rd/skynet/3rd/lua/lua ./3rd/skynet/3rd/lua/lua
-COPY server/deploy/container.lua ./deploy/
+COPY --from=build /opt/skynet/server/bin/process_launcher ./bin/
+COPY --from=app-center-build /opt/skynet/server/luaclib/package_archive.so ./luaclib/
+COPY server/deploy/container.lua server/deploy/client_package_extract.lua ./deploy/
 COPY server/deploy/agent/compose.yaml ./deploy/agent/compose.yaml
 RUN --mount=type=bind,source=server/deploy/stamp-version.sh,target=/tmp/stamp-version.sh \
     sh /tmp/stamp-version.sh src/service/app/app_center/VERSION

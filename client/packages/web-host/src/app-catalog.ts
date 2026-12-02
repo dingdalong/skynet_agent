@@ -7,6 +7,10 @@ export type AppEntry = {
     name: string;
     version: string;
     build: string;
+    digest?: string;
+    description?: string;
+    size: number;
+    networkOrigins: string[];
     permissions: string[];
     defaults: Record<string, unknown>;
     actions: AppSummary["actions"];
@@ -55,6 +59,13 @@ export async function loadCatalog() {
                 manifest.minimumHostVersion !== 1 ||
                 typeof manifest.name !== "string" ||
                 typeof manifest.version !== "string" ||
+                (manifest.description !== undefined &&
+                    (typeof manifest.description !== "string" ||
+                        [...manifest.description].length > 120)) ||
+                !Array.isArray(manifest.networkOrigins) ||
+                !manifest.networkOrigins.every(
+                    (value) => typeof value === "string",
+                ) ||
                 !Array.isArray(manifest.permissions) ||
                 !manifest.permissions.every(
                     (value) => typeof value === "string",
@@ -62,20 +73,41 @@ export async function loadCatalog() {
             )
                 throw new HostError("asset", "内置应用清单无效：" + id);
             const files = object(manifest.files);
+            let size = raw.byteLength;
             async function read(path: string) {
                 const bytes = await (await asset(root + path)).arrayBuffer();
+                size += bytes.byteLength;
                 if ((await digest(bytes)) !== files[path])
                     throw new HostError(
                         "asset",
                         "内置资源摘要不一致：" + id + "/" + path,
                     );
-                return new TextDecoder().decode(bytes);
+                return [path, bytes] as const;
             }
-            const [html, runtime, sha] = await Promise.all([
-                read("ui/index.html"),
-                read("runtime.js"),
+            const paths = Object.keys(files);
+            if (
+                !paths.includes("ui/index.html") ||
+                !paths.includes("runtime.js") ||
+                paths.some(
+                    (path) =>
+                        path
+                            .split("/")
+                            .some(
+                                (part) =>
+                                    !part || part === "." || part === "..",
+                            ) || /[\\?#]/.test(path),
+                )
+            ) {
+                throw new HostError("asset", "内置应用文件路径无效：" + id);
+            }
+            const [contents, sha] = await Promise.all([
+                Promise.all(paths.map(read)),
                 digest(raw),
             ]);
+            const resources = new Map(contents);
+            const decoder = new TextDecoder();
+            const html = decoder.decode(resources.get("ui/index.html"));
+            const runtime = decoder.decode(resources.get("runtime.js"));
             const actions = object(manifest.actions);
             for (const [action, value] of Object.entries(actions)) {
                 const definition = object(value);
@@ -93,6 +125,10 @@ export async function loadCatalog() {
                 name: manifest.name,
                 version: manifest.version,
                 build: sha.slice(0, 12),
+                digest: sha,
+                size,
+                description: manifest.description,
+                networkOrigins: manifest.networkOrigins as string[],
                 permissions: manifest.permissions as string[],
                 defaults: object(manifest.sessionDefaults),
                 actions: actions as AppSummary["actions"],

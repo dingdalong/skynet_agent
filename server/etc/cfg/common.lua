@@ -54,10 +54,13 @@ return {
         gateway_port = tonumber(os.getenv("GATEWAY_CLUSTER_PORT") or "18082"),
         key_file = os.getenv("CLUSTER_KEY_FILE") or "./gateway.key",
         agent_storage_limit_mib = math.tointeger(storage_limit),
+        client_package_root = os.getenv("CLIENT_PACKAGE_ROOT") or "/tmp/skynet-client-packages",
+        client_package_timeout_ticks = 4500,
+        project = os.getenv("APP_PROJECT") or "skynet-agent",
     },
     agent_gateway = {
         socket = {
-            max_message_bytes = 4 * 1024 * 1024,
+            max_message_bytes = tonumber(os.getenv("GATEWAY_MAX_MESSAGE_BYTES") or "4194304"),
             host = os.getenv("GATEWAY_HOST") or "127.0.0.1",
             path = "/agent",
         },

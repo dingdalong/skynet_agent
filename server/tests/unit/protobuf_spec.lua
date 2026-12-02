@@ -28,6 +28,21 @@ local function load_protocol_vectors()
     return cjson.decode(content)
 end
 
+describe("客户端包二进制响应", function()
+    it("保留零和非 UTF-8 字节", function()
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load(AGENT_PROTO_DIR))
+        protocol:init()
+        local frame = decode_hex(load_protocol_vectors().frames.client_package_bytes)
+        local id, name, payload = protocol:decode_msg(frame)
+        assert.are.equal(7, id)
+        assert.are.equal("AppCenterClientPackageFileRes", name)
+        assert.are.equal(string.char(0, 255, 0, 65), payload.data)
+        assert.are.equal(4, payload.size)
+    end)
+end)
+
 ---@return string
 local function temporary_directory()
     local path = os.tmpname()

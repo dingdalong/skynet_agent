@@ -169,6 +169,7 @@ export function createCodec(applications: AppProtocol[]) {
                 defaults: true,
                 arrays: true,
                 longs: Number,
+                bytes: String,
             }),
         };
     }

@@ -6,7 +6,7 @@ final class GatewaySession {
     private let queue: DispatchQueue
     private let event: (String) -> Void
     private var codec: JSContext?
-    private var generation = 0
+    private(set) var generation = 0
     private var nextId = 1
     private var connected = false
     private var pending: [Int: (String, HostCore.Reply)] = [:]
@@ -143,6 +143,43 @@ final class GatewaySession {
                 self.pending.removeValue(forKey: id)?.1(.failure(failure("timeout", "网关请求超时")))
             }
         } catch { completion(.failure(error)) }
+    }
+
+    /// Pages through the catalog within 45 s; the app's own wait for `app-center.list` is longer.
+    func catalog(completion: @escaping HostCore.Reply) {
+        var catalog: [[String: Any]] = []
+        var services: [[String: Any]] = []
+        var administrator: Bool?
+        let deadline = Date().addingTimeInterval(45)
+        func page(_ after: String) {
+            guard Date() < deadline else {
+                completion(.failure(failure("timeout", "应用中心目录读取超时，请重试")))
+                return
+            }
+            request("AppCenterListReq", input: ["after_app_id": after]) { result in
+                do {
+                    let body = try result.get()
+                    let allowed = body["administrator"] as? Bool ?? false
+                    guard administrator == nil || administrator == allowed else {
+                        throw failure("catalog", "应用中心权限已变更，请刷新")
+                    }
+                    administrator = allowed
+                    catalog += body["catalog"] as? [[String: Any]] ?? []
+                    services += body["services"] as? [[String: Any]] ?? []
+                    let next = body["next_app_id"] as? String ?? ""
+                    if next.isEmpty {
+                        completion(
+                            .success(["catalog": catalog, "services": services, "administrator": allowed]))
+                    } else {
+                        guard next > after && AppCatalog.validID(next) else {
+                            throw failure("catalog", "应用中心目录游标无效")
+                        }
+                        page(next)
+                    }
+                } catch { completion(.failure(error)) }
+            }
+        }
+        page("")
     }
 
     func loginLimit(_ data: String) throws -> Int? {

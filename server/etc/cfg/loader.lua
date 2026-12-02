@@ -31,6 +31,9 @@ local Loader = {}
 ---@field gateway_port integer
 ---@field key_file string
 ---@field agent_storage_limit_mib integer
+---@field client_package_root string
+---@field client_package_timeout_ticks integer
+---@field project string
 
 ---@class server.SocketConfig
 ---@field host string
@@ -125,6 +128,12 @@ local function validate(config)
     string_field(protocol.agent_gateway_schema_dir, "protocol.agent_gateway_schema_dir")
     integer_field(config.application.instances, "application.instances", 1, 32)
     integer_field(config.app_center.agent_storage_limit_mib, "app_center.agent_storage_limit_mib", 1, 0xffffffff)
+    local package_root = string_field(config.app_center.client_package_root, "app_center.client_package_root")
+    assert(package_root:match("^/[%w_./-]+$") and not package_root:find("..", 1, true),
+        "服务器配置 app_center.client_package_root 必须是安全的绝对路径")
+    integer_field(config.app_center.client_package_timeout_ticks, "app_center.client_package_timeout_ticks", 100, 12000)
+    assert(string_field(config.app_center.project, "app_center.project"):match("^[a-z0-9][a-z0-9_-]*$"),
+        "服务器配置 app_center.project 无效")
 
     local gateway = table_field(config.agent_gateway, "agent_gateway")
     local socket = table_field(gateway.socket, "agent_gateway.socket")
