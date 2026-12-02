@@ -46,6 +46,7 @@ cp server/.env.example server/.env
 ## 文档
 
 - [开发指南](docs/DEVELOPMENT.md)：环境、运行、构建、测试与服务管理。
+- [验收手册](docs/ACCEPTANCE.md)：回归命令、日常与独立部署验收、测试资源回收和交付报告。
 - [配置说明](docs/CONFIGURATION.md)：渠道、模型、工具权限与偏好。
 - [客户端运行时](docs/architecture/CLIENT_RUNTIME.md)：表现分离、Actor、生命周期与并发规则。
 - [网关架构](docs/architecture/AGENT_GATEWAY.md)：服务、会话、协议与工具执行。

@@ -2,9 +2,9 @@
 set -eu
 
 server_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
-case "${1:-server}" in server|web) scenario=${1:-server} ;; *) exit 2 ;; esac
+case "${1:-server}" in server|web) scenario=${1:-server} ;; *) printf '未知验收场景 %s，可选 server 或 web\n' "$1" >&2; exit 2 ;; esac
 cd "$server_root/.."
-export COMPOSE_PROJECT_NAME="skynet-live-$(date +%s)-$$"
+export COMPOSE_PROJECT_NAME="skynet-test-live-$(date +%s)-$$"
 export AGENT_BUILD_IMAGE="$COMPOSE_PROJECT_NAME-agent:test"
 MONGO_ROOT_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
 export MONGO_HOST=127.0.0.1 MONGO_ROOT_PASSWORD

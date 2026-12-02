@@ -44,6 +44,23 @@ describe("platform build preflight", () => {
         const run = (...args: string[]) =>
             spawnSync("sh", [script, ...args], { encoding: "utf8" });
 
+        for (const [host, target] of [
+            ["Linux", "web"],
+            ["Darwin", "macos"],
+        ]) {
+            const result = run("live", host, "", "undefined");
+            expect(result.status, result.stderr).toBe(0);
+            expect(result.stdout).toBe(target + "\n");
+        }
+        for (const [host, target] of [
+            ["Darwin", "ios"],
+            ["Linux", "macos"],
+        ]) {
+            const result = run("live", host, target, "command line");
+            expect(result.status, result.stderr).toBe(2);
+            expect(result.stdout).toBe("");
+        }
+
         const linux = run("build", "Linux", "", "undefined");
         expect(linux.status, linux.stderr).toBe(0);
         expect(linux.stdout).toBe("web\n");

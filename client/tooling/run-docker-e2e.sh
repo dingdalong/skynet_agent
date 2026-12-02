@@ -8,7 +8,8 @@ socket=/var/run/docker.sock
 socket_mount="type=bind,src=$socket,dst=$socket"
 # 由 Docker 引擎那边读取组号，兼容 Linux 和 Mac 的 Docker VM。
 socket_gid=$(docker run --rm --network none --mount "$socket_mount,readonly" "$image" stat -c %g "$socket")
-exec docker run --rm --init --network host \
+runner="skynet-e2e-runner-$(date +%s)-$$"
+exec docker run --name "$runner" -e "SKYNET_E2E_RUNNER=$runner" --rm --init --network host \
     --user "$(id -u):$(id -g)" --group-add "$socket_gid" \
     -e HOME=/tmp -e "SKYNET_E2E_REPOSITORY=$repository" \
     --mount "$socket_mount" \

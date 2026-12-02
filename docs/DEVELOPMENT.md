@@ -148,13 +148,7 @@ Agent 的项目执行服务和临时容器如何协作，见[工具执行与权�
 
 ### 验证日常 Agent 版本
 
-Agent 更新后运行 `make -C server test-live`。通过环境变量 `SKYNET_TEST_ADMIN_USERNAME`、`SKYNET_TEST_ADMIN_PASSWORD` 提供独立的应用中心管理员验收账号，通过 `SKYNET_TEST_USERNAME`、`SKYNET_TEST_PASSWORD` 提供独立的普通验收账号。它构建当前工作区的 Agent，连接当前 Compose 项目正在使用的 Gateway，列出本次构建、已批准、运行中的镜像 ID，以及待审申请编号和对应的镜像 ID。版本一致后，用普通验收账号打开会话、读取最近一页并请求更早的消息。首次没有历史时会用真实模型创建一轮样本，后续复用同一用户的数据。测试结束后服务继续运行。涉及模型调用时，用专用账号发送一条新消息验证本次版本。交付时记录实际 Gateway 地址、版本及客户端打开方式；完成手动验收后可用 `./server/control.sh stop` 停止日常服务。
-
-完成 Agent 端到端验收还需执行 `make macos-test-app`，通过 Computer Use 直接打开 `client/test-artifacts/macos/skynet agent test.app`，登录上一步输出的 Gateway 地址并操作本次改动涉及的功能。例如验收历史分页时，选择有多页历史的专用测试账号，打开会话，确认首屏显示最近的消息，再向上翻到开头，核对更早的消息和分页终点。记录实际看到的结果。
-
-要专门验证 Agent 重启前后的真实模型续聊，在仓库根目录执行 `server/tests/integration/live_smoke.sh`。该脚本使用独立的 Compose 项目和测试端口；结束时只清理本轮资源。
-
-若本次镜像尚未提交，使用上面的 `appctl submit` 命令。若待审申请指向本次镜像，在应用中心批准它。若待审的是其他镜像，先核对那条申请的用途，再决定是否驳回。
+按[验收手册](ACCEPTANCE.md#5-agent-交付)核对镜像并完成实际界面验收。
 
 ## 接入新应用
 
@@ -203,41 +197,4 @@ dbgcmd .client_1 HOTFIX client client.user
 
 ## 测试与验收
 
-验收频率遵循[编码与协作规范](../编码与协作规范.md#测试用例)。
-
-| 命令 | 覆盖 |
-| --- | --- |
-| `make format` | 格式化本次改动的自有 Lua、proto 和共享客户端源码，更新协议和令牌生成文件。Mac 另处理 Swift，Linux 跳过 Swift |
-| `make format SCOPE=all` | 格式化全部共享源码，跳过第三方库和构建产物 |
-| `make -C server check-format` | 检查服务端文件和公共协议的行尾格式，不覆盖仓库根目录或 `docs/` 下的文档 |
-| `make check` | 自动格式化本次共享改动并运行两端基础检查。生成文件只检查，不重写。Mac 默认运行 Swift 与原生测试，Linux 默认运行 Chromium 夹具 |
-| `make -C server check` | 服务端格式检查、容器内单元测试和集成测试 |
-| `make client-check` | 格式、TypeScript、协议和令牌生成文件、导入边界、共享逻辑和 C++ 核心。Mac 另做 Swift 严格检查与原生测试 |
-| `make client-test` | 实际 JSC 子进程、权限、更新、故障、任务与本地 WebSocket 生命周期。macOS 同时运行公共 C 核心测试 |
-| `make client-test PLATFORM=ios` | 模拟器内独立 JSC VM、移动权限、前后台恢复与真实 WebKit 触控布局 |
-| `make client-test PLATFORM=web` | 独立项目内的 Linux Chromium、夹具 Gateway、面板重载与登录恢复 |
-| `make web-test-live` | 用 `SKYNET_TEST_USERNAME` 与 `SKYNET_TEST_PASSWORD` 在日常部署验收 Web 和真实模型 |
-| `sh server/tests/integration/live_smoke.sh web` | 以空库和独立端口在 Web 注册、审批、创建普通账号，完成真实任务并验证恢复 |
-| `make client-e2e` | 用独立 Compose 项目验证应用登记、请求与通知、协议冲突、停用和故障恢复 |
-| `make macos-test-app` | 构建固定标识的 macOS 测试 App，供实际界面验收 |
-| `make check-full` | 两个平台都运行基础回归、服务端集成及 Docker 跨应用验收。Mac 另运行原生集成，Linux 跳过 Swift 和原生测试 |
-| `make -C server test-live` | 容器内的网关探针核对 Agent 镜像、登录和历史分页；界面步骤通过 Computer Use 执行 |
-| `make build` | 构建服务端镜像和默认客户端。Mac 构建原生 App，Linux 导出 Web 产物 |
-
-服务端集成覆盖 Protobuf 跨 VM、生命周期、RPC、管理命令、热修、工具进程与假模型网关。
-运行 `make client-e2e` 做 Docker 跨应用验收。它使用开发镜像里的 Docker CLI、Compose、jq 和 OpenSSL，需要本地 Docker socket 和 host 网络，不依赖宿主安装这些工具或 Node.js。验收容器以宿主用户身份只读挂载仓库，使用独立的 Compose 项目和端口，结束时回收测试项目的容器和卷。
-网络探针与 HTTP/SSE 假模型均使用 Lua，运行在独立 Skynet 进程，通过真实网络访问被测服务。
-Shell 包装负责启动、日志与进程回收；自动热修测试只修改临时源码副本。
-仅修改服务端测试或脚本时，验收相应服务端流程，无需运行客户端 E2E。
-`make -C server test-probe-support` 单独验证探针的响应等待、超时恢复、断线与消息编号边界。
-真实模型探针读取 `server/.env` 或 `SKYNET_ENV_FILE`，使用已有模型配置并产生实际用量。
-缺少凭据、供应商失败或协议不兼容时明确失败，不回退假模型。
-
-工作区 E2E 不代表真实聊天已验收。
-连接生命周期测试使用独立回环 WebSocket 服务核对物理连接身份，不依赖真实模型。
-Agent 业务按规范从页面连接真实网关、模型并检查结果页面。
-其他平台首次支持时分别验收；共享界面的日常体验以 macOS App 为主。
-
-同一客户端工作区的依赖安装和原生构建串行执行。
-使用 `make macos-test-app` 构建的 `skynet agent test.app`，通过 Computer Use 验收工作区交互、WebView 和偏好持久化。
-截图、性能报告与脱敏证据统一写入被忽略的 `client/test-artifacts/`，不维护像素基线。
+命令、适用平台和交付要求见[验收手册](ACCEPTANCE.md)。

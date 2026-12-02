@@ -155,11 +155,7 @@ Web worker 或错误边界不能描述成与 macOS 进程及沙盒相同的隔�
 
 ## 检查与调试
 
-`make client-check` 检查格式、类型、令牌、依赖边界、几何规则及原生集成。
-`make client-test` 使用实际 JSC helper 和回环 WebSocket 检查串行状态、界面重订阅、
-连接身份、超时、崩溃、内存、权限、更新、存储失败和取消后迟到结果。
-使用 Computer Use 在 `make macos-test-app` 构建的 `skynet agent test.app` 上验收原生工作区和 WebView 交互。
-这些检查不等于真实聊天和其他平台已验收。
+原生工作区、Web 生命周期和真实聊天的验收方式见[验收手册](../ACCEPTANCE.md)。
 
 原生错误写入统一日志并带应用身份；业务异常保留 JSC 错误，监督器报告超时、退出或内存原因。
 排查时核对应用 ID、代次、提交序号和任务 ID，不记录凭据与聊天正文。

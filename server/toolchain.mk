@@ -64,7 +64,7 @@ BUSTED_CPATH := ./luaclib/?.so
 
 # 集成测试共用网关端口，构建也会重写 C 模块，不能并行调度这些目标。
 .NOTPARALLEL:
-.PHONY: help build test test-integration test-probe-support test-protobuf-shared test-agent-gateway test-hotfix-watch test-hotfix-runtime test-service-runtime test-service-control test-tool-process test-live \
+.PHONY: help build test test-integration test-probe-support test-protobuf-shared test-agent-gateway test-hotfix-watch test-hotfix-runtime test-service-runtime test-service-control test-tool-process \
 	cjson protobuf lfs process filesystem native test-native linux macosx freebsd mingw check-openssl mingw-cjson mingw-protobuf mingw-lfs mingw-tls \
 	clean cleanall
 
@@ -88,7 +88,6 @@ help:
 		"  make test-agent-gateway    运行假模型与网关聊天测试" \
 		"  make test-service-runtime  验证服务命令、RPC 超时与热修" \
 		"  make test-service-control  验证状态查询和进程关闭" \
-		"  make test-live  核对日常使用的 Agent 镜像并通过本机网关验证历史分页" \
 		"" \
 		"清理:" \
 		"  make clean      删除编译产物" \
@@ -223,9 +222,6 @@ test-agent-gateway:
 
 test-probe-support:
 	@"$(PROJECT_ROOT)/tests/integration/run_probe.sh" probe_support_probe
-
-test-live:
-	@sh "$(PROJECT_ROOT)/tests/integration/local_agent_smoke.sh"
 
 test-hotfix-watch: build
 	@"$(PROJECT_ROOT)/tests/integration/hotfix_watch_smoke.sh"

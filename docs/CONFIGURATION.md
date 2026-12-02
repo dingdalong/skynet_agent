@@ -11,7 +11,11 @@
 | 变量                   | 用途与可用值                                                                             |
 | ---------------------- | ---------------------------------------------------------------------------------------- |
 | `SKYNET_ENV_FILE`      | 启动脚本读取的环境文件路径；未指定时读取 `server/.env`，需在启动脚本前设置               |
-| `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent` |
+| `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent`；`skynet-test-` 前缀留给测试 |
+| `SKYNET_TEST_ADMIN_USERNAME` | 具有应用中心管理权限的验收账号 |
+| `SKYNET_TEST_ADMIN_PASSWORD` | 管理员验收密码 |
+| `SKYNET_TEST_USERNAME` | 用于对话与历史验收的普通账号 |
+| `SKYNET_TEST_PASSWORD` | 普通验收账号密码 |
 | `SKYNET_CFG_CHANNEL`   | 渠道文件名，省略时使用 `develop`；以字母开头，仅含字母、数字、下划线，且渠道文件必须存在 |
 | `DEEPSEEK_API_KEY`     | App Center 在创建内置 Agent 容器时传入的模型密钥 |
 | `DEEPSEEK_BASE_URL`    | 开发渠道的模型服务地址                                                                   |
@@ -27,6 +31,8 @@
 
 密钥由服务端持有，不传给客户端。当前接入 DeepSeek；模型服务需要支持项目使用的 Responses API、
 流式输出与工具调用，不能仅凭 OpenAI 兼容的声明判断可用性。
+
+验收账号支持 Compose 环境文件引号规则，显式导出的同名变量优先。含特殊字符的值见[验收手册](ACCEPTANCE.md#4-准备验收账号)。
 
 ### 进程和镜像环境变量
 

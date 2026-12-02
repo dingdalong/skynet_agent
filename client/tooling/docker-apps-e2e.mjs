@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { randomInt, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { resolve, sep } from "node:path";
@@ -21,6 +22,12 @@ const root = repository
     : fileURLToPath(new URL("../../", import.meta.url));
 const protocolRoot = `${root}common/proto`;
 const project = `skynet-test-${randomUUID().slice(0, 8)}`;
+console.error(
+    "跨应用验收运行器",
+    process.env.SKYNET_E2E_RUNNER ?? "-",
+    "测试项目",
+    project,
+);
 const ports = await Promise.all(
     Array.from({ length: 4 }, async () => {
         for (;;) {
@@ -198,11 +205,18 @@ try {
         `${project}-echo:test`,
         ".",
     );
-    await run(
+    const workspaceTest = run(
         "./server/tests/integration/project_containers.sh",
         [`${project}-agent:test`],
         options,
     );
+    createInterface({ input: workspaceTest.child.stderr }).on(
+        "line",
+        (line) => {
+            if (line.startsWith("跨应用验收运行器 ")) console.error(line);
+        },
+    );
+    await workspaceTest;
     await compose("up", "-d", "--wait", "mongodb");
     const agentImage = (
         await docker(
@@ -1254,7 +1268,14 @@ try {
     assert.equal((await echoService()).can_set_enabled, false);
     const approvedRequest = await submit("echo", "Echo");
     assert.notEqual(approvedRequest, firstRequest);
-    await docker("create", "--name", container("echo"), `${project}-echo:test`);
+    await docker(
+        "create",
+        "--label",
+        `io.skynet.test-project=${project}`,
+        "--name",
+        container("echo"),
+        `${project}-echo:test`,
+    );
     await mongo(`
         const res = apps.getDB().runCommand({collMod: "app_center", validator: {
             $or: [{_id: {$ne: "echo"}}, {database: {$exists: false}}]

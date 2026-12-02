@@ -2,7 +2,7 @@
 # 验证真实 Compose 项目、账号子目录挂载、交互输入、回收及改名。
 set -eu
 cd "$(dirname "$0")/../../.."
-APP_PROJECT="skynet-work-test-$(openssl rand -hex 5)"
+APP_PROJECT="skynet-test-work-$(openssl rand -hex 5)"
 AGENT_BUILD_IMAGE=${1:?需要 Agent 测试镜像}
 export APP_PROJECT AGENT_BUILD_IMAGE
 app="$APP_PROJECT-app-agent"
@@ -40,6 +40,7 @@ shell_task() {
     task "$1" "$job"
 }
 
+printf '跨应用验收运行器 %s 测试项目 %s 子项目 %s\n' "${SKYNET_E2E_RUNNER:--}" "${COMPOSE_PROJECT_NAME:--}" "$APP_PROJECT" >&2
 docker volume create "$volume" >/dev/null
 compose build project-executor
 jq -n --arg fixture "$PWD/server/tests/integration/" \
@@ -96,7 +97,7 @@ echo '{"release":true,"directory":"aa/projects/测试呀","project_id":"cloud/�
 test "$(workers | wc -w)" -eq 1
 test "$(shell_task bb 'cat marker')" = bb
 prefix="$APP_PROJECT-api-ce-shi-ya-"
-blocker=$(docker create --name "$prefix$(printf %.4s "$key")" "$AGENT_BUILD_IMAGE")
+blocker=$(docker create --label "io.skynet.test-project=$APP_PROJECT" --name "$prefix$(printf %.4s "$key")" "$AGENT_BUILD_IMAGE")
 test "$(shell_task aa 'cat marker')" = aa
 docker inspect "$prefix$(printf %.8s "$key")" | jq -e --arg key "$key" --arg name "$display_aa" \
     '.[0].Config.Labels | .["io.skynet.project-name"] == $name and .["io.skynet.workspace"] == $key' >/dev/null

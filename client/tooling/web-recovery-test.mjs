@@ -9,7 +9,7 @@ import {
 } from "./web-test-support.mjs";
 
 const project = process.env.SKYNET_WEB_RECOVERY_PROJECT;
-assert(/^skynet-live-\d+-\d+$/.test(project ?? ""), "禁止重启日常服务");
+assert(/^skynet-test-live-\d+-\d+$/.test(project ?? ""), "禁止重启日常服务");
 const run = promisify(execFile);
 const docker = (args) =>
     run("docker", args, { timeout: 45_000 }).then(({ stdout }) =>

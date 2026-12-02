@@ -27,7 +27,8 @@ if [ "$status" != supported ]; then
 fi
 [ -z "$required" ] || [ "$required" = "$host" ] || fail "$name 需要 $required 构建环境，当前为 $host"
 case "$action/$name" in
-    archive/ios|test-app/macos) ;;
+    archive/ios|test-app/macos|live/macos|live/web) ;;
+    live/*) fail 'test-live 仅支持 macos 与 web' ;;
     archive/*) fail '归档入口仅支持 iOS，请指定 PLATFORM=ios' ;;
     test-app/*) fail '固定的 skynet agent test.app 仅支持 macOS' ;;
 esac
