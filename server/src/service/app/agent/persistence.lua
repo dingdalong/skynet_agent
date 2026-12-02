@@ -5,7 +5,7 @@ local error_code = require("error_code")
 local enum = require("enum")
 local log = require("log")
 local Session = require("agent.session")
-local config = require("etc.cfg").agent
+local crypt = require("skynet.crypt")
 local Store = {}
 
 -- 两次尝试共 1.8 秒，给网关的 3 秒业务请求留出返回错误的时间。
@@ -18,6 +18,30 @@ local function database(command, collection, ...)
     end
     assert(code == error_code.succ, "数据库操作未确认")
     return result
+end
+
+function Store.model_provider()
+    local doc = database("find_one", "app_settings", { _id = "model_provider" })
+    assert(not doc or doc.schema_version == 1, "模型服务配置版本无效")
+    return doc
+end
+
+function Store.save_model_provider(base, doc)
+    doc._id, doc.schema_version = "model_provider", 1
+    doc.revision = crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
+    local ok, count
+    if base == "" then
+        ok, count = pcall(database, "insert", "app_settings", doc)
+    else
+        ok, count = pcall(database, "replace_one", "app_settings", { _id = doc._id, revision = base }, doc)
+    end
+    if ok and count == 1 then return true end
+    -- 超时与重复写的结果以实际文档为准。
+    local current = Store.model_provider()
+    local revision = current and current.revision or ""
+    if revision == doc.revision then return true end
+    if revision ~= base then return false end
+    error("模型服务配置写入未确认", 0)
 end
 
 function Store.append(session, kind, data)
@@ -298,7 +322,7 @@ local function apply(s, state, kind, d)
 end
 
 local function restore_session(chat, id, rows)
-    local s = Session:new(chat, config.default_model_id, nil, id)
+    local s = Session:new(chat, "", nil, id)
     s.updated_at = 0
     local state = { calls = {}, results = {}, resolved = {}, seen = {} }
     table.sort(rows, function(a, b)
@@ -436,7 +460,7 @@ function Store.restore(app)
             local target = decoded and type(binding) == "table"
                 and valid_target(binding.target) and binding.target or nil
             if (cloud_project ~= nil) ~= (target ~= nil) then
-                local session = Session:new(app.chat, config.default_model_id, target, id, cloud_project)
+                local session = Session:new(app.chat, "", target, id, cloud_project)
                 session.project_id = binding.project_id
                 local ok, ask = pcall(json.decode, row.question)
                 if not ok or type(ask) ~= "table" then ask = {} end

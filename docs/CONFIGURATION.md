@@ -3,44 +3,31 @@
 服务端配置位于 `server/etc/cfg/`。客户端在宿主登录页填写网关地址、用户名和密码。首次启动时可注册首个超级管理员。
 本文说明配置方式、可用值与生效条件；首次启动见[项目首页](../README.md#快速开始)。
 
-## 环境文件
+## 部署配置（compose.yaml）
 
-将 `server/.env.example` 复制为 `server/.env`，填写模型 API Key，并设置 MongoDB 实例管理员的密码。
-`server/start.sh` 将它作为 Compose 环境文件读取。只有 Compose 或部署脚本明确传递的变量才会进入相应容器。不提交真实密钥。
+渠道和数据库连接由根目录的 Compose 清单配置。正式部署在启动前设置独立的 MongoDB root 口令。已有数据卷每次启动都要提供原口令。带变量表达式的端口和口令可以用同名 shell 变量覆盖。
 
 | 变量                   | 用途与可用值                                                                             |
 | ---------------------- | ---------------------------------------------------------------------------------------- |
-| `SKYNET_ENV_FILE`      | 启动脚本读取的环境文件路径；未指定时读取 `server/.env`，需在启动脚本前设置               |
 | `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent`；`skynet-test-` 前缀留给测试 |
-| `SKYNET_TEST_ADMIN_USERNAME` | 具有应用中心管理权限的验收账号 |
-| `SKYNET_TEST_ADMIN_PASSWORD` | 管理员验收密码 |
-| `SKYNET_TEST_USERNAME` | 用于对话与历史验收的普通账号 |
-| `SKYNET_TEST_PASSWORD` | 普通验收账号密码 |
-| `SKYNET_CFG_CHANNEL`   | 渠道文件名，省略时使用 `develop`；以字母开头，仅含字母、数字、下划线，且渠道文件必须存在 |
-| `DEEPSEEK_API_KEY`     | App Center 在创建内置 Agent 容器时传入的模型密钥 |
-| `DEEPSEEK_BASE_URL`    | 开发渠道的模型服务地址                                                                   |
-| `DEEPSEEK_MODEL`       | 开发渠道的模型名称及新会话默认模型 ID；该 ID 必须存在于模型清单                          |
+| `SKYNET_CFG_CHANNEL` | 渠道可选 `develop`、`release`、`test`。在 Compose 清单中指定，开发渠道开启热修监听。 |
 | `AGENT_STORAGE_LIMIT_MIB` | 所有账号统一适用的默认云端存储上限，单位 MiB，范围 1–4294967295。每个账号分别统计用量。 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | 两个基础节点的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
-| `MONGO_HOST`、`MONGO_PORT` | Gateway、App Center 与业务 App 使用的 MongoDB 实例地址，默认 `127.0.0.1:18083`。 |
+| `MONGO_PORT` | MongoDB 在主机回环地址上的端口，默认 18083。Compose 部署中 Gateway 与 App Center 固定通过 `127.0.0.1` 连接。 |
 | `MONGO_ROOT_PASSWORD` | 实例管理员 `root` 的密码，认证库为 `admin`。Compose 将此密码提供给 MongoDB、Gateway 和 App Center。 |
 | `APP_INSTANCES` | 内置 Agent 的 Actor 数量，范围 1–32。自定义应用可在镜像中单独设置。 |
 | `AGENT_TOOL_TCP_PORTS` | 容器内默认沙盒工具可连接的 TCP 端口，逗号分隔，默认 `53,80,443`。预留节点控制与 Cluster 端口 `18000,18081,18082`。 |
 
-密钥由服务端持有，不传给客户端。当前接入 DeepSeek；模型服务需要支持项目使用的 Responses API、
-流式输出与工具调用，不能仅凭 OpenAI 兼容的声明判断可用性。
-
-验收账号支持 Compose 环境文件引号规则，显式导出的同名变量优先。含特殊字符的值见[验收手册](ACCEPTANCE.md#4-准备验收账号)。
-
 ### 进程和镜像环境变量
 
-以下变量不会从 `server/.env` 传入日常部署的容器。以原生方式运行时，在对应进程的环境中设置。自定义容器部署时，由镜像或编排显式传入。
+以下变量由使用它们的节点或构建镜像按需设置。以原生方式运行时，在对应进程的环境中设置。自定义容器部署时，由镜像或编排显式传入。
 
 | 变量 | 用途与生效范围 |
 | --- | --- |
-| `GATEWAY_HOST` | Gateway 的监听地址，未设置时为 `127.0.0.1`。日常 Compose 不从环境文件覆盖它。 |
+| `GATEWAY_HOST` | Gateway 的监听地址，未设置时为 `127.0.0.1`。日常 Compose 使用回环监听。 |
+| `MONGO_HOST` | 平台节点连接 MongoDB 的地址，未设置时为 `127.0.0.1`。日常 Compose 固定为回环地址，原生运行时可在进程环境中设置。 |
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径。日常部署用镜像设置的 `/work`，该路径挂载项目工作卷。 |
 | `AGENT_SANDBOX_BACKEND` | 取 `native` 或 `landlock`。通用配置回退到 `native`，日常 Agent 镜像使用 `landlock`。 |
 | `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由部署脚本注入，`APP_SCHEMA` 在应用镜像中设置。 |
@@ -48,7 +35,7 @@
 ## 渠道与配置加载
 
 `server/etc/cfg/init.lua` 根据渠道选择 `channel/<name>.lua`，与 `common.lua` 深度合并并统一校验。
-渠道中的 `agent.models` 整体替换公共模型清单。配置在进程启动时加载，变更后重启。
+配置在进程启动时加载，变更后重启。
 环境变量的读取仅在配置初始化层进行，业务代码通过配置模块获取值。
 
 Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例数未指定时取工作线程数，
@@ -72,7 +59,7 @@ Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例�
 | `agent_gateway.instance.websocket`  | 1–32 的整数                          |
 | `agent_gateway.login_timeout_ticks` | 正整数；未完成登录连接的存活时间     |
 
-平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和环境文件。`cluster-key` 卷供 App Center 和 Gateway 使用。
+平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和启动环境。`cluster-key` 卷供 App Center 和 Gateway 使用。
 
 App Center 使用 `client-packages` 卷保存待审和已批准的客户端包。容器内卷挂载位置由 `CLIENT_PACKAGE_ROOT` 指向，必须是安全的绝对路径。归档提取截止时间由 `app_center.client_package_timeout_ticks` 控制。
 Gateway 通过 `GATEWAY_MAX_MESSAGE_BYTES` 配置已登录会话的单条业务消息上限，最小为 65536 字节。
@@ -102,18 +89,22 @@ flowchart LR
 
 | 配置                                   | 可用值与含义                                                    |
 | -------------------------------------- | --------------------------------------------------------------- |
-| `agent.llm.api_key`                    | 模型密钥；设置时须为非空字符串                                  |
-| `agent.llm.base_url`                   | 非空模型服务地址                                                |
-| `agent.llm.model`                      | 非空模型名称                                                    |
 | `agent.llm.request_timeout_ticks`      | 正整数；覆盖发送到流结束的请求总时长                            |
-| `agent.models`                         | 有序模型清单，每项提供非空的 `id`、`name`、`model`，ID 不可重复 |
-| `agent.default_model_id`               | 模型清单中的 ID，指定新会话默认模型                             |
 | `agent.max_message_length`             | 正整数；客户端输入文本长度上限                                  |
 | `agent.session_title_length`           | 正整数；会话标题长度上限                                        |
 | `agent.project_instructions_max_bytes` | 非负整数；根项目规则的字节上限，`0` 关闭自动加载                |
 
-模型清单的每项可覆盖 `agent.llm` 的连接默认值。客户端只获得公开模型描述，可按会话选择模型。
-运行中的模型请求继续使用已取得的配置，后续请求使用新选择；权限模型由下文配置决定。
+#### 模型服务
+
+Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API、流式输出和工具调用的服务。
+填写 HTTP 或 HTTPS 基础地址，可含路径前缀，请求时追加 `/responses`。首次配置和变更地址时须填写 API Key。
+地址不变时留空沿用已存密钥。模型清单包含 1–32 个唯一 ID 和显示名称，分别最多为 256 和 128 个 UTF-8 字节。
+默认模型必须在清单中，权限判断模型可从清单选择或跟随会话模型。
+
+设置保存在 Agent 专属库，管理界面只显示密钥配置状态。两人同时编辑时，后保存的一方重新加载后再提交。
+新会话优先使用仍可用的个人偏好。已有会话在下一轮读取新配置，原模型移除后需重新选择。
+首次配置前可以查看历史。管理员保存后，用户打开输入框下方的模型菜单，点顶栏右侧的「刷新模型」即可获取新清单。
+
 对话与模型生命周期见[会话模型与思考流](architecture/AGENT_GATEWAY.md#会话模型与思考流)，
 根规则选择、超限与读取失败行为见[项目规则](architecture/PROMPTS.md#项目规则)。
 
@@ -127,7 +118,6 @@ flowchart LR
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |
 | `agent.permission.rules_enabled` | `true` 或 `false`；是否启用规则拦截                            |
 | `agent.permission.deny_patterns` | 可选字符串数组；每项为有效 Lua pattern，用于禁止规则           |
-| `agent.permission.model_id`      | 可选模型清单 ID；省略时跟随会话模型                            |
 | `agent.permission.timeout_ticks` | 1–12000 的整数；独立权限判断超时                               |
 
 所有 `_ticks` 字段单位为厘秒，工具执行的 `timeout_ms` 单位为毫秒。工具调用次数不设上限。
@@ -160,10 +150,10 @@ macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录�
 
 ## 部署边界
 
-Chromium Web 随 `server/start.sh` 启动，也可用 `make dev PLATFORM=web` 单独重建。沿用服务端的 `SKYNET_ENV_FILE`、`COMPOSE_PROJECT_NAME` 和 Gateway 端口。nginx 只监听 Web 回环端口，接入现有 Gateway，不接收数据库或模型凭据。远端开发只需转发 Web 页面端口的 SSH 隧道。
+Chromium Web 随 `server/start.sh` 启动，也可用 `make dev PLATFORM=web` 单独重建。沿用服务端的 `COMPOSE_PROJECT_NAME` 和 Gateway 端口。nginx 只监听 Web 回环端口，接入现有 Gateway，不接收数据库或模型凭据。远端开发只需转发 Web 页面端口的 SSH 隧道。
 
 本机回环连接可使用 `ws://`，其他地址使用 `wss://`，由反向代理终止 TLS 后转发到网关。
-模型密钥只由服务端使用，不写入客户端环境文件。
+模型密钥保存在 Agent 专属库中，管理员表单仅支持写入。
 
 Gateway 使用密码认证，限制密码尝试，并在服务端校验系统角色和应用管理权限。
 密码尝试限流不是公网连接配额。面向公网发布前仍需补充连接配额、防滥用措施和安全审计。

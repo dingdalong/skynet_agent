@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package skynet.agent.v1;
+
+import "common.proto";
+import "agent/types.proto";
+
+message AgentModelProvider {
+  string revision = 1;
+  string base_url = 2;
+  bool api_key_configured = 3;
+  repeated ModelOption models = 4;
+  string default_model_id = 5;
+  string permission_model_id = 6;
+}
+
+message AgentModelProviderGetReq {}
+message AgentModelProviderGetRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  AgentModelProvider model_provider = 3;
+}
+
+message AgentModelProviderSetReq {
+  string revision = 1;
+  string base_url = 2;
+  string api_key = 3;
+  repeated ModelOption models = 4;
+  string default_model_id = 5;
+  string permission_model_id = 6;
+}
+message AgentModelProviderSetRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}

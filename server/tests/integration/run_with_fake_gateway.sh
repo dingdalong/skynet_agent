@@ -94,7 +94,6 @@ fi
 env_file="$temp_dir/env"
 cat >"$env_file" <<EOF
 SKYNET_CFG_CHANNEL=$channel
-DEEPSEEK_API_KEY=e2e-test-key
 AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
 EOF
 
@@ -142,6 +141,8 @@ wait_for_gateway() {
 }
 wait_for_gateway approve_agent
 wait_for_gateway
+AGENT_WS_URL="$gateway_url" AGENT_TEST_SERVER_LOG="$server_log" \
+    "$project_root/tests/integration/run_probe.sh" agent_gateway_probe configure_fixture
 
 set +e
 AGENT_WS_URL="$gateway_url" AGENT_FAKE_LLM_URL="$fake_llm_url" \

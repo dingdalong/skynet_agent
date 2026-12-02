@@ -121,3 +121,11 @@ Verified · Seen: 1× (2026-11-14)
 检查 Swift 包、WebView 及官方组件的最低系统要求，再同步 Xcode 工程和平台支持文档。 [CLIENT_PLATFORMS.md](../../docs/architecture/CLIENT_PLATFORMS.md)、[Package.swift](../../client/native/Package.swift)
 
 Verified · Seen: 1× (2026-11-14)
+
+<a id="l-140"></a>
+
+### L-140 按镜像 ID 比对的构建要关闭构建证明
+
+Docker 使用 containerd 镜像存储时，BuildKit 默认附带的构建证明含构建时间，同样的输入每次构建都得到新的镜像 ID，交付探针因此认为本次构建尚未提交。参与审批比对的镜像构建加 `--provenance=false`，用连续两次构建得到相同 ID 验证。 [build-agent.sh](../../server/deploy/build-agent.sh)
+
+Verified · Seen: 1× (2026-12-02)

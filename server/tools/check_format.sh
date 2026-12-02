@@ -65,8 +65,7 @@ $(find "$project_root" \
 		-o -name build -o -name coverage \) -prune -o \
 	-type f ! -name '._*' \( -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name '*.json' \
 		-o -name '*.md' -o -name '*.config' -o -name 'makefile' \
-		-o -name 'Makefile' -o -name '*.mk' -o -name 'Dockerfile' -o -name '.editorconfig' -o -name '.gitignore' \
-		-o -name '.env.example' \) -print | sort)
+		-o -name 'Makefile' -o -name '*.mk' -o -name 'Dockerfile' -o -name '.editorconfig' -o -name '.gitignore' \) -print | sort)
 EOF
 
 while IFS= read -r file; do

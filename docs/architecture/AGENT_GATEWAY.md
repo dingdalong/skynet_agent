@@ -297,7 +297,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 `resume_token` 仅恢复 Gateway 内存中未过期的登录会话，不延长原有效期。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
 `AgentSnapshot.chat_sessions` 是 `ChatSession` 列表，允许为空。每项的 `session` 为 `SessionState`，
-包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；`model_id`、`permission_model_id` 为该会话的实际模型 ID。
+包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。
 快照的 `models` 提供公开模型清单，`default_model_id` 用于新草稿；快照中的 `permission_model_id`
 为空时表示权限模型跟随会话选择，否则使用指定模型。
 
@@ -337,7 +337,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 
 ## 安全与验证
 
-控制台仅在回环地址监听。WebSocket 路径在握手阶段校验，模型密钥不进入客户端。
+控制台仅在回环地址监听。WebSocket 路径在握手阶段校验，模型密钥只通过管理员设置请求写入，不随响应或快照返回。
 Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。远程接入由反向代理提供 WSS 并管理证书，直接使用 WS 时仅监听本机回环。
 
 测试入口、真实模型凭据和产物位置见[测试与验收](../DEVELOPMENT.md#测试与验收)，
@@ -390,7 +390,7 @@ Web 与原生核心均检查版本连续性，出现缺口重新获取当前会�
 
 ## 会话模型与思考流
 
-模型清单由 config 提供。Agent 快照只包含公开模型描述。`AgentSessionModelSetReq/Res` 按会话设置模型，
+模型清单、默认模型和服务凭据由 Agent 管理员配置，保存在 Agent 专属库的 `app_settings` 集合中。Agent 快照只包含公开模型描述。`AgentSessionModelSetReq/Res` 按会话设置模型，
 `ChatSession` 包装同时返回当前模型和实际权限模型 ID。切换不取消正在进行的模型请求，后续请求获取最新配置快照。
 `agent.llm.base` 统一管理模型配置、客户端生命周期、流式响应、思考通知与用量日志。
 Agent 在自己的 Lua VM 内安装 `service/app/agent/llm/openai/` 中的传输和流解析适配，再加载第三方 `lua-openai` SDK。

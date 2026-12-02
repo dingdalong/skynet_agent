@@ -10,10 +10,8 @@ case "$project" in
     *) echo '只允许回收 skynet-test- 开头的测试项目' >&2; exit 2 ;;
 esac
 
-env_file=${SKYNET_ENV_FILE:-server/.env}
-if [ -z "${SKYNET_ENV_FILE:-}" ] && [ ! -e "$env_file" ]; then env_file=/dev/null; fi
 # 只输出 name，不把包含连接凭据的配置写入临时文件。
-daily=$(docker compose --env-file "$env_file" config --format json | sed -n 's/^  "name": "\([a-z0-9_-]*\)",*$/\1/p')
+daily=$(docker compose config --format json | sed -n 's/^  "name": "\([a-z0-9_-]*\)",*$/\1/p')
 [ -n "$daily" ] || { echo '无法确定日常 Compose 项目' >&2; exit 1; }
 if [ "$project" = "$daily" ] || [ "$project" = "$daily-app-agent" ] || [ "$project-app-agent" = "$daily" ]; then
     echo '与日常部署重叠，拒绝回收' >&2

@@ -155,13 +155,15 @@ function FakeModel:_handle(request)
         json_response(id, 404, { error = "not found" })
         return
     end
-    if not headers.authorization then
-        json_response(id, 401, { error = { message = "缺少 Authorization" } })
-        return
-    end
     local ok, payload = pcall(cjson.decode, body)
     if not ok or type(payload) ~= "table" or payload.stream ~= true or type(payload.input) ~= "table" then
         json_response(id, 400, { error = { message = "仅支持 Responses 流式请求" } })
+        return
+    end
+    local expected = last_input(payload.input) == "[e2e:before-rotation]" and "first-fixture-key" or
+        "rotated-fixture-key"
+    if headers.authorization ~= "Bearer " .. expected then
+        json_response(id, 401, { error = { message = "测试密钥不匹配" } })
         return
     end
     self.request_count = self.request_count + 1

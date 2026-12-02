@@ -1,9 +1,5 @@
 local skynet = require("skynet")
 
-local api_key = os.getenv("DEEPSEEK_API_KEY")
-if api_key == "" then
-    api_key = nil
-end
 local storage_limit = os.getenv("AGENT_STORAGE_LIMIT_MIB")
 if not storage_limit or storage_limit == "" then storage_limit = "10240" end
 
@@ -61,6 +57,7 @@ return {
     agent_gateway = {
         socket = {
             max_message_bytes = tonumber(os.getenv("GATEWAY_MAX_MESSAGE_BYTES") or "4194304"),
+            port = tonumber(os.getenv("GATEWAY_PORT") or "18787"),
             host = os.getenv("GATEWAY_HOST") or "127.0.0.1",
             path = "/agent",
         },
@@ -80,13 +77,7 @@ return {
         permission = { rules_enabled = true, timeout_ticks = 3000 },
         max_message_length = 20000,
         session_title_length = 24,
-        default_model_id = os.getenv("DEEPSEEK_MODEL") or "deepseek-flash",
-        models = {
-            { id = "deepseek-flash",  name = "DeepSeek Flash", model = "deepseek-flash" },
-            { id = "deepseek-v4-pro", name = "DeepSeek Pro",   model = "deepseek-v4-pro" },
-        },
         llm = {
-            api_key = api_key,
             request_timeout_ticks = 12000,
         },
     },

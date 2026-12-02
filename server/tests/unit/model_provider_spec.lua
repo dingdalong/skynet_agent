@@ -1,0 +1,92 @@
+local Provider = require("agent.model_provider")
+local Scope = require("tests.support.modules")
+local error_code = require("error_code")
+
+local function form()
+    return {
+        base_url = "HTTPS://MODEL.EXAMPLE:443/v1/",
+        api_key = "fixture-key",
+        models = { { id = "fast", name = "快速" }, { id = "review", name = "复核" } },
+        default_model_id = "fast",
+        permission_model_id = "review"
+    }
+end
+
+describe("Agent 模型服务", function()
+    local scope
+    after_each(function()
+        if scope then
+            scope:restore(); scope = nil
+        end
+    end)
+
+    it("绑定规范化的地址与密钥，管理视图只显示配置状态", function()
+        local args = form()
+        local first = assert(Provider.validate(args))
+        assert.equal("https://model.example/v1", first.base_url)
+        args.base_url, args.api_key = "https://model.example/v1", ""
+        assert.equal(first.api_key, assert(Provider.validate(args, first)).api_key)
+        assert.is_nil(Provider.validate(args))
+        args.base_url = args.base_url .. "/other"
+        assert.is_nil(Provider.validate(args, first))
+        first.models[1].internal = "private metadata"
+        assert.same({ { id = "fast", name = "快速" }, { id = "review", name = "复核" } }, Provider.public(first))
+        assert.same({}, Provider.public(nil))
+        local view = Provider.admin_view(first)
+        assert.same(Provider.public(first), view.models)
+        assert.is_nil(view.api_key)
+        assert.is_true(view.api_key_configured)
+        assert.is_false(Provider.admin_view(nil).api_key_configured)
+        assert.has_error(function() Provider.resolve(first, "missing") end)
+    end)
+
+    it("拒绝不可用的地址、模型清单和越界的模型选择", function()
+        for _, address in ipairs({ "ftp://example", "https://a@b", "https://model/x?key=1", "https://model/#x",
+            "http://", "http://host:65536", "http://bad host", "https://a\\b", string.rep("a", 2049) }) do
+            local args = form()
+            args.base_url = address
+            assert.is_nil(Provider.validate(args))
+        end
+        for _, change in ipairs({
+            { models = {} }, { models = { { id = "fast", name = "a" }, { id = "fast", name = "b" } } },
+            { models = { { id = string.rep("i", 257), name = "fast" } } },
+            { models = { { id = "fast", name = string.rep("名", 43) } } },
+            { default_model_id = "unknown" }, { permission_model_id = "unknown" }, { api_key = "a\nb" },
+        }) do
+            local args = form()
+            for field, value in pairs(change) do args[field] = value end
+            assert.is_nil(Provider.validate(args))
+        end
+        local args = form()
+        for i = 3, 33 do args.models[i] = { id = tostring(i), name = tostring(i) } end
+        assert.is_nil(Provider.validate(args))
+    end)
+
+    it("根据写入后的实际版本区分重复写、冲突与未确认", function()
+        local behavior, persisted, attempts
+        scope = Scope.new({
+            ["agent.session"] = {},
+            ["log"] = {},
+            ["agent.persistence"] = false,
+            ["rpc"] = {
+                call_timeout = function(_, _, cmd, _, ...)
+                    if cmd == "find_one" then return error_code.succ, persisted end
+                    attempts = attempts + 1
+                    local doc = cmd == "insert" and (...) or select(2, ...)
+                    if behavior == "committed" and attempts == 1 then persisted = doc end
+                    if behavior == "committed" and attempts == 2 then return error_code.succ, 0 end
+                    return error_code.timeout
+                end
+            },
+            ["skynet.crypt"] = { randomkey = function() return "new" end, hexencode = function(s) return s end },
+        })
+        local store = require("agent.persistence")
+        behavior, attempts = "committed", 0
+        assert.is_true(store.save_model_provider("", {}))
+        persisted = { revision = "other", schema_version = 1 }
+        behavior, attempts = "conflict", 0
+        assert.is_false(store.save_model_provider("", {}))
+        assert.is_false(store.save_model_provider("old", {}))
+        assert.has_error(function() store.save_model_provider("other", {}) end)
+    end)
+end)

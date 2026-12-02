@@ -49,7 +49,7 @@ message ReasoningBlock {
 message ModelOption {
   string id = 1;
   string name = 2;
-  string model = 3;
+  reserved 3;
 }
 
 message PatchFileDiff {

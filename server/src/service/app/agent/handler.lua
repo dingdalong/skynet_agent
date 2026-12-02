@@ -1,6 +1,7 @@
 local error_code = require("error_code")
 local log = require("log")
 local Client = require("agent.tools.runtime.client")
+local Provider = require("agent.model_provider")
 local REQUEST = {}
 
 function REQUEST:AgentSnapshotReq()
@@ -31,12 +32,40 @@ end
 
 function REQUEST:AgentPreferenceSetReq(args)
     local store = require("agent.persistence")
-    if not pcall(require("agent.models").resolve, require("etc.cfg").agent, args.model_id) then
+    if not Provider.contains(self.model_provider, args.model_id) then
         return { ret = error_code.invalid_param, error = { message = "模型不可用" } }
     end
     store.settings(self, "model", { model_id = args.model_id })
     self.default_model = args.model_id
     return { ret = error_code.succ, model_id = args.model_id }
+end
+
+function REQUEST:AgentModelProviderGetReq(_, _, administrator)
+    return { ret = error_code.succ, model_provider = administrator and Provider.admin_view(self.model_provider) or nil }
+end
+
+-- 日志只记录账号、版本和清单规模，不记录地址与密钥。
+function REQUEST:AgentModelProviderSetReq(args, _, administrator)
+    local user = self.identity.user_id
+    if not administrator then return { ret = error_code.fail, error = { message = "需要 Agent 管理员权限" } } end
+    local base = args.revision or ""
+    local conflict = { ret = error_code.fail, error = { message = "模型服务配置已被修改，请重新加载" } }
+    if base ~= (self.model_provider and self.model_provider.revision or "") then
+        log.info("agent.model_provider", "set", "版本冲突 user=%s base=%s", user, base)
+        return conflict
+    end
+    local doc, err = Provider.validate(args, self.model_provider)
+    if not doc then
+        log.info("agent.model_provider", "set", "配置无效 user=%s reason=%s", user, err)
+        return { ret = error_code.invalid_param, error = { message = err } }
+    end
+    if not require("agent.persistence").save_model_provider(base, doc) then
+        log.info("agent.model_provider", "set", "写入时版本冲突 user=%s base=%s", user, base)
+        return conflict
+    end
+    self.model_provider = doc
+    log.info("agent.model_provider", "set", "已更新 user=%s revision=%s models=%d", user, doc.revision, #doc.models)
+    return { ret = error_code.succ }
 end
 
 local function attempt(method, owner, args, connection)

@@ -323,6 +323,61 @@ local function desktop_flow(login, app_log)
     phone:close()
 end
 
+local function configure_fixture(admin, login, config)
+    local get, set = "AgentModelProviderGetReq", "AgentModelProviderSetReq"
+    local empty = admin:request(get).model_provider
+    support.equal(empty.revision or "", "")
+    assert(not empty.api_key_configured)
+    local user, snapshot = login("provider-history")
+    support.equal(#(snapshot.models or {}), 0)
+    assert(not user:request(get).model_provider)
+    support.equal(user:request("AgentChatReq", { text = "问题" }).error.message, "Agent 管理员尚未配置模型服务")
+    local create = {
+        base_url = config.model_url,
+        api_key = "first-fixture-key",
+        models = {
+            { id = "e2e-test-model", name = "测试 Flash" }, { id = "e2e-second-model", name = "测试 Pro" },
+        },
+        default_model_id = "e2e-test-model"
+    }
+    local function rejected(client, args, message)
+        local response = client:request(set, args)
+        assert(response.ret ~= 1)
+        support.equal(response.error.message, message)
+    end
+    rejected(user, create, "需要 Agent 管理员权限")
+    rejected(admin, {}, "请输入有效的 HTTP 或 HTTPS 基础地址，不含用户信息、查询或片段")
+    rejected(admin, { base_url = create.base_url, models = create.models, default_model_id = create.default_model_id },
+        "首次配置时请输入 API Key")
+    support.equal(admin:request(set, create).ret, 1)
+    local first = user:send_message(nil, "[e2e:before-rotation]")
+    support.equal(last(first).content, "E2E 成功")
+    local peer, identity = login("provider-admin")
+    support.equal(admin:request("UserManagementSetAppAdminReq", {
+        user_id = identity.user_id, app_id = "agent", enabled = true }).ret, 1)
+    local view = peer:request(get).model_provider
+    assert(view.api_key_configured and not view.api_key)
+    local rotated = { base_url = create.base_url, models = create.models, default_model_id = create.default_model_id }
+    rotated.revision, rotated.api_key = view.revision, "rotated-fixture-key"
+    support.equal(admin:request(set, rotated).ret, 1)
+    rotated.api_key = ""
+    rejected(peer, rotated, "模型服务配置已被修改，请重新加载")
+    rotated.revision = peer:request(get).model_provider.revision
+    rotated.base_url = config.model_url .. "/other"
+    rejected(peer, rotated, "服务地址已变更，请重新输入 API Key")
+    rotated.base_url = config.model_url
+    support.equal(peer:request(set, rotated).ret, 1)
+    support.equal(last(user:send_message(first.id, "[e2e:success]")).content, "E2E 成功")
+    support.equal(user:request("AgentPreferenceSetReq", { model_id = "e2e-second-model" }).ret, 1)
+    local removed = user:send_message(nil, "[e2e:success]")
+    support.equal(last(removed).content, "E2E 成功")
+    rotated.revision = admin:request(get).model_provider.revision
+    rotated.models = { create.models[1] }
+    support.equal(admin:request(set, rotated).ret, 1)
+    support.equal(user:request("AgentSnapshotReq").snapshot.default_model_id, "e2e-test-model")
+    support.equal(last(user:send_message(nil, "[e2e:success]")).content, "E2E 成功")
+end
+
 function M.run(config)
     local clients = {}
     local function connect()
@@ -341,6 +396,17 @@ function M.run(config)
         return admin
     end
     local ok, failure = xpcall(function()
+        if config.mode == "configure_fixture" then
+            configure_fixture(fixture_admin(), login, config)
+            return
+        end
+        if config.mode == "configure_models" then
+            local admin = fixture_admin()
+            local args = assert(require("cjson").decode(io.read("a")))
+            args.revision = admin:request("AgentModelProviderGetReq").model_provider.revision
+            support.equal(admin:request("AgentModelProviderSetReq", args).ret, 1)
+            return
+        end
         if config.mode == "enable_agent" or config.mode == "disable_agent" then
             local admin = fixture_admin()
             local enabled = config.mode == "enable_agent"
@@ -391,10 +457,44 @@ function M.run(config)
             support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = true }).ret, 1)
             support.equal(admin:request("AppCenterListReq").services[1].instances, 2)
             support.equal(#admin:request("AgentSnapshotReq").snapshot.chat_sessions, 0)
+            local provider = admin:request("AgentModelProviderGetReq").model_provider
+            assert(provider.api_key_configured and provider.models[1].id == "e2e-test-model")
+            local user, snapshot = login("provider-history")
+            local removed, retained = false, false
+            for _, summary in ipairs(snapshot.chat_sessions) do
+                assert((summary.recovery_notice or "") == "")
+                local chat = user:request("AgentSessionHistoryReq", { session_id = summary.session.id }).chat_session
+                if chat.model_id == "e2e-second-model" then
+                    support.equal(chat.recovery_notice, "原模型不可用，请重新选择")
+                    support.equal(user:request("AgentSessionModelSetReq", {
+                        session_id = chat.session.id, model_id = "e2e-test-model" }).ret, 1)
+                    removed = true
+                else
+                    assert((chat.recovery_notice or "") == "")
+                    retained = true
+                end
+                support.equal(last(user:send_message(chat.session.id, "[e2e:success]")).content, "E2E 成功")
+            end
+            assert(removed and retained)
             print("真实节点重启后保持零实例，重新上线按配置注册成功")
             return
         end
         if config.mode == "live_tools" then
+            local admin = fixture_admin()
+            local provider = admin:request("AgentModelProviderGetReq").model_provider
+            local original = provider.permission_model_id or ""
+            local function permission_model(id)
+                local settings = admin:request("AgentModelProviderGetReq").model_provider
+                settings.permission_model_id = id
+                support.equal(admin:request("AgentModelProviderSetReq", settings).ret, 1)
+            end
+            local alternate
+            for _, option in ipairs(provider.models) do
+                if option.id ~= provider.default_model_id then
+                    alternate = option.id; break
+                end
+            end
+            if alternate then permission_model(alternate) end
             local client = login()
             local prompt = "请按顺序在此会话目录实际调用三个工具。先用 apply_patch 新建 probe.txt，正文为 dispatch-ok。" ..
                 "再用 exec_command 启动 cat probe.txt && read -r line && echo got-$line，设置 tty=true、yield_time_ms=1。" ..
@@ -405,7 +505,15 @@ function M.run(config)
             local calls = {}
             for _, call in ipairs(result.tool_calls) do
                 assert(call.status == "completed", call.name .. " " .. call.status .. " " .. (call.error or ""))
+                assert(call.permission_allowed, "缺少工具的权限判断")
                 calls[call.name] = call
+            end
+            if alternate then
+                local history = client:request("AgentSessionHistoryReq", { session_id = session.id }).chat_session
+                support.equal(history.model_id, provider.default_model_id)
+                support.equal(history.permission_model_id, alternate)
+                permission_model(original)
+                print("独立权限模型运行 " .. result.run_id)
             end
             local patch = assert(calls.apply_patch, "缺少补丁记录")
             assert(table.concat(patch.changed_files, "\n"):find("probe.txt", 1, true), "缺少实际修改的文件")

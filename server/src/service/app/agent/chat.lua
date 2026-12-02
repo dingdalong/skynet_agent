@@ -1,9 +1,8 @@
 local class = require("class")
 local AgentSession = require("agent.session")
 local error_code = require("error_code")
-local models = require("agent.models")
+local Provider = require("agent.model_provider")
 local log = require("log")
-local config = require("etc.cfg").agent
 
 ---@class agent.Chat
 ---@field app agent.App
@@ -58,13 +57,11 @@ function Chat:chat(args, connection)
     if not AgentSession.valid_text(args.text) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
+    if not self.app.model_provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
     local model_id = args.model_id
-    if not model_id or model_id == "" then model_id = self.app.default_model end
-    if not pcall(models.resolve, config, model_id) then
+    if not model_id or model_id == "" then model_id = self.app:default_model_id() end
+    if not Provider.contains(self.app.model_provider, model_id) then
         return failure(error_code.invalid_param, "模型不在可选清单中")
-    end
-    if type(config.llm.api_key) ~= "string" or config.llm.api_key == "" then
-        return failure(error_code.call_fail, "模型配置未加载", true)
     end
     local valid, target = pcall(self.app.desktop_connections.validate_target, self.app.desktop_connections,
         args.execution_target, connection)

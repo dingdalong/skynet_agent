@@ -10,7 +10,7 @@ project="skynet-test-mongo-$(random_hex 8)"
 export MONGO_HOST=127.0.0.1 MONGO_PORT=0
 MONGO_ROOT_PASSWORD=$(random_hex 24)
 export MONGO_ROOT_PASSWORD
-compose() { docker compose --env-file /dev/null -p "$project" "$@"; }
+compose() { docker compose -p "$project" "$@"; }
 
 cleanup() {
     result=$?

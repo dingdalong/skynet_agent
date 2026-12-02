@@ -50,11 +50,9 @@ local Loader = {}
 ---@field project_instructions_max_bytes integer
 ---@field max_message_length integer
 ---@field session_title_length integer
----@field default_model_id string
----@field models {id: string, name: string, model: string}[]
 ---@field tools agent.ToolConfig
 ---@field permission agent.PermissionConfig
----@field llm { api_key: string?, base_url: string, model: string, request_timeout_ticks: integer }
+---@field llm { request_timeout_ticks: integer }
 
 ---@param target table
 ---@param source table
@@ -174,22 +172,7 @@ local function validate(config)
             assert(pcall(string.match, "", pattern), "权限规则必须是有效的 Lua pattern")
         end
     end
-    local ids = {}
-    for _, model in ipairs(table_field(agent.models, "agent.models")) do
-        string_field(model.id, "agent.models[].id")
-        string_field(model.name, "agent.models[].name")
-        string_field(model.model, "agent.models[].model")
-        assert(not ids[model.id], "模型 ID 重复")
-        ids[model.id] = true
-    end
-    assert(ids[agent.default_model_id], "默认模型 ID 不在清单中")
-    assert(not permission.model_id or ids[permission.model_id], "权限模型 ID 不在清单中")
     local llm = table_field(agent.llm, "agent.llm")
-    if llm.api_key ~= nil then
-        string_field(llm.api_key, "agent.llm.api_key")
-    end
-    string_field(llm.base_url, "agent.llm.base_url")
-    string_field(llm.model, "agent.llm.model")
     integer_field(llm.request_timeout_ticks, "agent.llm.request_timeout_ticks", 1)
 end
 
@@ -203,9 +186,6 @@ function Loader.build(common, channel_config, channel_name)
 
     local config = table.deep_copy(common)
     merge(config, channel_config)
-    if channel_config.agent and channel_config.agent.models then
-        config.agent.models = table.deep_copy(channel_config.agent.models)
-    end
     config.channel = channel_name
     config.worker_thread = common.worker_thread
     config.application.instances = common.application.instances or config.application.instances or config.worker_thread

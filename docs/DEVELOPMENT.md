@@ -41,7 +41,7 @@ Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装
 进入工作区前先在宿主登录可用网关。Agent 和应用中心复用本次登录的用户身份。
 业务接入边界和并发模型见[客户端运行时](architecture/CLIENT_RUNTIME.md)。
 
-服务端独立执行 `make -C server build` 与 `./server/start.sh`；模型密钥按配置文档准备。
+服务端独立执行 `make -C server build` 与 `./server/start.sh`；Agent 上线后由管理员配置模型服务。
 修改公共 C 核心后重新构建并重启；Lua 的兼容方法修复可使用下文热更新。
 
 `make client-build PLATFORM=macos` 构建 macOS App，`make build` 同时构建服务端镜像。
@@ -81,7 +81,7 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 } | rsync -ar --from0 --files-from=- ./ <目标目录>/
 ```
 
-源码副本需要单独准备 `server/.env` 才能启动日常服务。
+启动源码副本前核对 Compose 项目名、端口及 MongoDB 口令。
 macOS 复制工具可能在 Linux 上留下 `._*` 元数据文件，格式化和 Docker 构建会忽略它们，无需先清理。
 
 Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端集成测试由宿主启动独立的 MongoDB，结束时回收测试卷。
@@ -103,7 +103,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。接入已有部署时，先确认 Agent 已批准并运行。首次部署可从 Web [首次创建账号](#首次创建账号)，再按[首次部署 Agent](#首次部署-agent)通过 Web 应用中心批准 Agent。
 
-Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `SKYNET_ENV_FILE` 和 `COMPOSE_PROJECT_NAME`。从仓库根目录运行 `docker compose --env-file "${SKYNET_ENV_FILE:-server/.env}" stop web-client` 只停止 Web；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。
+Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PROJECT_NAME`。从仓库根目录运行 `docker compose stop web-client` 只停止 Web；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。
 
 ```bash
 ./server/control.sh status
@@ -123,11 +123,11 @@ Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `SKYNET_ENV_
 
 ### 首次创建账号
 
-首次启动后，用 `docker compose --env-file server/.env logs gateway` 查看日志中的「首次超管注册 key」。客户端检测到 Gateway 尚未初始化时会显示「注册账号」。填写用户名、密码和「超级管理员 key」即可。密码长度须为 6–256 个 UTF-8 字节。第一个注册成功的账号是超级管理员。未完成注册就重启时，以最新启动日志为准。
+首次启动后，用 `docker compose logs gateway` 查看日志中的「首次超管注册 key」。客户端检测到 Gateway 尚未初始化时会显示「注册账号」。填写用户名、密码和「超级管理员 key」即可。密码长度须为 6–256 个 UTF-8 字节。第一个注册成功的账号是超级管理员。未完成注册就重启时，以最新启动日志为准。
 
 登录后在「设置 → 用户管理」管理账号。系统角色有普通用户、系统管理员和超级管理员。超级管理员可以调整系统角色、分配应用管理权限和开关公开注册。系统会保留至少一名超级管理员。系统管理员只能管理普通用户，可以创建普通账号并给这些账号授予应用管理权限。公开注册默认关闭。开启后，新用户可用用户名和密码自行注册。
 
-应用管理权限单独授予。应用中心管理员负责应用审批和启停，Agent 管理员负责设置统一适用的云端存储上限，两项权限互不替代。超级管理员自动拥有两项权限。
+应用管理权限单独授予。应用中心管理员负责应用审批和启停，Agent 管理员负责模型服务和云端存储上限，两项权限互不替代。超级管理员自动拥有两项权限。
 
 ### 首次部署 Agent
 
@@ -137,7 +137,7 @@ Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `SKYNET_ENV_
 ./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
-用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent 容器启动并注册后，网关开始转发请求。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
+用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent 容器启动并注册后，网关开始转发请求。Agent 管理员首次在「Agent 设置 → 模型服务」保存配置后即可对话。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
 
 ### 停用与下架
 

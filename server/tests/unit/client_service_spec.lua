@@ -8,12 +8,22 @@ local enum = require("enum")
 
 describe("用户与客户端服务", function()
     local scope, service, tasks, events, model, next_id, random_id, templates, template_loads, workspaces
-    local apps, instances, agent_addresses, timers
+    local apps, instances, agent_addresses, timers, provider, provider_unavailable
     before_each(function()
         tasks, events, next_id, random_id, workspaces = {}, {}, 0, 0, {}
         instances, agent_addresses, timers = {}, { 1 }, {}
         templates, template_loads = { base = "测试基础提示", permission_judge = "测试权限提示" }, 0
         model = { text = "回答" }
+        provider_unavailable = false
+        provider = {
+            revision = "initial",
+            schema_version = 1,
+            api_key = "test",
+            base_url = "http://localhost",
+            default_model_id = "test",
+            permission_model_id = "",
+            models = { { id = "test", name = "测试" }, { id = "pro", name = "Pro" } }
+        }
         local Agent = require("class")()
         function Agent:ctor(_, prompt_templates, options)
             self.messages = {}
@@ -92,15 +102,10 @@ describe("用户与客户端服务", function()
             ["etc.cfg"] = {
                 agent_gateway = { instance = { client = 1, logind = 1, websocket = 3 } },
                 agent = {
-                    llm = { api_key = "test" },
+                    llm = { request_timeout_ticks = 100 },
                     project_instructions_max_bytes = 32768,
                     tools = { workspace_root = "/test" },
                     permission = {},
-                    default_model_id = "test",
-                    models = {
-                        { id = "test", name = "测试", model = "test" },
-                        { id = "pro", name = "Pro", model = "pro" },
-                    },
                     max_message_length = 100,
                     session_title_length = 24
                 }
@@ -124,7 +129,11 @@ describe("用户与客户端服务", function()
             ["skynet.codecache"] = { clear = function() end },
             log = { info = function() end, failure = function() end },
             rpc = {
-                call_timeout = function(_, _, cmd)
+                call_timeout = function(_, _, cmd, collection)
+                    if cmd == "find_one" and collection == "app_settings" then
+                        if provider_unavailable then return error_code.timeout end
+                        return error_code.succ, provider
+                    end
                     return error_code.succ, (cmd == "find" or cmd == "aggregate") and {} or 1
                 end,
                 call = function(address, command, _, identity, id, body, draining)
@@ -457,11 +466,11 @@ describe("用户与客户端服务", function()
 
     it("模型配置与 Agent 构造失败不登记会话，修复后首发可成功", function()
         open("a", 100, "alice")
-        local config = require("etc.cfg").agent
-        config.llm.api_key = nil
-        assert.are.equal(error_code.call_fail, send(nil, "问题").ret)
+        local saved = provider
+        provider = nil
+        assert.are.equal("Agent 管理员尚未配置模型服务", send(nil, "问题").error.message)
         assert.are.equal(0, #workspaces)
-        config.llm.api_key = "test"
+        provider = saved
         model.create_fail = true
         assert.are.equal(error_code.call_fail, send(nil, "问题").ret)
         assert.same({}, apps.alice:snapshot().chat_sessions)
@@ -487,7 +496,7 @@ describe("用户与客户端服务", function()
         assert.are.equal("test", switched.chat_session.permission_model_id)
         assert.are.equal(run, session.run)
         assert.are.equal("test", session.agent.llm_config.model)
-        require("etc.cfg").agent.permission.model_id = "pro"
+        provider.permission_model_id = "pro"
         request(4, "AgentSessionModelSetReq", { session_id = session.id, model_id = "test" })
         assert.are.equal("pro", session.agent.permission_config.model)
         assert.are.equal("pro", user:snapshot().permission_model_id)
@@ -497,6 +506,43 @@ describe("用户与客户端服务", function()
         assert.are.equal(error_code.fail, request(6, "AgentSessionModelSetReq", {
             session_id = "unknown", model_id = "pro" }).ret)
         assert.is_true(coroutine.resume(tasks[1]))
+    end)
+
+    it("模型服务配置读取失败时返回可重试错误，历史分页沿用已读取的配置", function()
+        open("a", 100, "alice")
+        local created = first("首轮")
+        assert.is_true(coroutine.resume(tasks[1]))
+        provider_unavailable = true
+        for _, name in ipairs({ "AgentSnapshotReq", "AgentChatReq" }) do
+            local args = name == "AgentChatReq" and { session_id = created.id, text = "继续" } or {}
+            local response = request(5, name, args)
+            assert.are.equal(error_code.call_fail, response.ret)
+            assert.are.equal("模型服务配置读取失败，请重试", response.error.message)
+            assert.is_true(response.error.retryable)
+        end
+        local protobuf = require("helper.protobuf")
+        protobuf.load("../common/proto", "agent/schema.proto")
+        local schema = Scope.new({ ["helper.protobuf"] = { attach = function() end, encode = protobuf.encode } })
+        local history = request(6, "AgentSessionHistoryReq", { session_id = created.id })
+        schema:restore()
+        assert.are.equal(error_code.succ, history.ret)
+        assert.is_nil(history.chat_session.recovery_notice)
+        provider_unavailable = false
+        assert.are.equal(error_code.succ, send(created.id, "继续").ret)
+    end)
+
+    it("下轮发送时按新的配置版本重建主模型和独立权限模型", function()
+        open("a", 100, "alice")
+        local created = first("首轮")
+        local session = apps.alice.chat.sessions[created.id]
+        assert.is_true(coroutine.resume(tasks[1]))
+        provider.revision, provider.api_key, provider.permission_model_id = "second", "rotated", "pro"
+        assert.are.equal(error_code.succ, send(created.id, "继续").ret)
+        assert.are.equal("test", session.agent.llm_config.model)
+        assert.are.equal("pro", session.agent.permission_config.model)
+        assert.are.equal("rotated", session.agent.llm_config.api_key)
+        assert.are.equal("rotated", session.agent.permission_config.api_key)
+        assert.are.equal("second", session.provider_revision)
     end)
 
     it("按协议原名分发业务请求并关联响应", function()

@@ -20,7 +20,6 @@ local log = require("log")
 ---@field rules_enabled boolean
 ---@field timeout_ticks integer
 ---@field deny_patterns string[]?
----@field model_id string?
 
 ---@class agent.ToolCall
 ---@field id string

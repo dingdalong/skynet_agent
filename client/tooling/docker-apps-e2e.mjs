@@ -55,13 +55,9 @@ const environment = {
     COMPOSE_PROJECT_NAME: project,
     GATEWAY_PORT: String(gatewayPort),
     APP_CENTER_PORT: String(centerPort),
-    MONGO_HOST: "127.0.0.1",
     MONGO_PORT: String(mongoPort),
     MONGO_ROOT_PASSWORD: randomUUID(),
-    SKYNET_ENV_FILE: "/dev/null",
     GATEWAY_CLUSTER_PORT: String(clusterPort),
-    DEEPSEEK_API_KEY: "docker-fixture",
-    DEEPSEEK_BASE_URL: "http://127.0.0.1:1",
     AGENT_STORAGE_LIMIT_MIB: "64",
 };
 const options = { cwd: root, env: environment, maxBuffer: 16 * 1024 * 1024 };
@@ -829,6 +825,26 @@ try {
         );
     });
     console.log("账号、首次注册、系统角色、在线授权及 Agent 会话隔离通过");
+    const emptySnapshot = (await request("AgentSnapshotReq")).body.snapshot;
+    assert.deepEqual(emptySnapshot.models, []);
+    assert.equal(
+        (await request("AgentChatReq", { text: "尚未配置" })).body.error
+            .message,
+        "Agent 管理员尚未配置模型服务",
+    );
+    const fixtureProvider = {
+        base_url: "http://127.0.0.1:1",
+        api_key: "docker-fixture",
+        models: [
+            { id: "fixture", name: "测试模型" },
+            { id: "second", name: "第二模型" },
+        ],
+        default_model_id: "fixture",
+    };
+    assert.equal(
+        (await request("AgentModelProviderSetReq", fixtureProvider)).body.ret,
+        1,
+    );
     const initialSnapshot = (await request("AgentSnapshotReq")).body.snapshot;
     const initialUsage = (await request("AgentStorageUsageReq")).body;
     assert.equal(initialUsage.ret, 1, JSON.stringify(initialUsage.error));
@@ -1082,6 +1098,11 @@ try {
     await until(agentReady, "整套服务重启后恢复已启用的 Agent");
     const restoredSnapshot = (await request("AgentSnapshotReq")).body.snapshot;
     assert.equal(restoredSnapshot.default_model_id, preferred);
+    const restoredProvider = (await request("AgentModelProviderGetReq")).body
+        .model_provider;
+    assert.equal(restoredProvider.api_key_configured, true);
+    assert.equal(restoredProvider.api_key, undefined);
+    assert.deepEqual(restoredProvider.models, fixtureProvider.models);
     assert.equal(
         (await docker("exec", container("agent"), "cat", projectFile)).stdout,
         "kept",

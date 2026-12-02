@@ -106,6 +106,48 @@
                     "session_id": { "id": 1, "type": "string" }
                   }
                 },
+                "AgentModelProvider": {
+                  "fields": {
+                    "api_key_configured": { "id": 3, "type": "bool" },
+                    "base_url": { "id": 2, "type": "string" },
+                    "default_model_id": { "id": 5, "type": "string" },
+                    "models": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "ModelOption"
+                    },
+                    "permission_model_id": { "id": 6, "type": "string" },
+                    "revision": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentModelProviderGetReq": { "fields": {} },
+                "AgentModelProviderGetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "model_provider": { "id": 3, "type": "AgentModelProvider" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentModelProviderSetReq": {
+                  "fields": {
+                    "api_key": { "id": 3, "type": "string" },
+                    "base_url": { "id": 2, "type": "string" },
+                    "default_model_id": { "id": 5, "type": "string" },
+                    "models": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "ModelOption"
+                    },
+                    "permission_model_id": { "id": 6, "type": "string" },
+                    "revision": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentModelProviderSetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AgentPreferenceSetReq": {
                   "fields": { "model_id": { "id": 1, "type": "string" } }
                 },
@@ -385,9 +427,9 @@
                 "ModelOption": {
                   "fields": {
                     "id": { "id": 1, "type": "string" },
-                    "model": { "id": 3, "type": "string" },
                     "name": { "id": 2, "type": "string" }
-                  }
+                  },
+                  "reserved": [[3, 3]]
                 },
                 "PatchFileDiff": {
                   "fields": {

@@ -4,7 +4,7 @@ local error_code = require("error_code")
 local enum = require("enum")
 local skynet = require("skynet")
 local Run = require("agent.run")
-local models = require("agent.models")
+local Provider = require("agent.model_provider")
 local crypt = require("skynet.crypt")
 local log = require("log")
 local config = require("etc.cfg").agent
@@ -32,6 +32,7 @@ local config = require("etc.cfg").agent
 ---@field messages agent.session.Message[]
 ---@field agent agent
 ---@field model_id string
+---@field provider_revision string?
 ---@field run agent.Run?
 ---@field pending_runs table<agent.Run, boolean>
 ---@field pending_delta table? 尚未广播的同一消息块增量
@@ -82,11 +83,19 @@ function AgentSession:ctor(owner, model_id, target, existing_id, cloud_project)
     self.revision = 0
     self.messages = {}
     self.model_id = model_id
+    self.provider_revision = nil
     self.run = nil
     self.pending_runs = owner.pending_runs
     self.agent = nil
     self.execution_target = target
     if not existing_id then self:open_agent() end
+end
+
+function AgentSession:permission_model_id(model_id)
+    local provider = self.owner.app.model_provider
+    local id = provider and provider.permission_model_id
+    if id and id ~= "" then return id end
+    return model_id
 end
 
 function AgentSession:open_agent()
@@ -104,7 +113,7 @@ function AgentSession:open_agent()
             workspace = "/workspace"
         end
     end
-    self.agent = Agent:new(models.resolve(config, model_id), owner.prompt_templates, {
+    self.agent = Agent:new(Provider.resolve(owner.app.model_provider, model_id), owner.prompt_templates, {
         execution_target = target,
         workspace = workspace,
         container_project = container_project,
@@ -112,11 +121,12 @@ function AgentSession:open_agent()
         tools = config.tools,
         tool_registry = owner.app.tool_registry,
         project_instructions_max_bytes = config.project_instructions_max_bytes,
-        permission_llm = models.resolve(config, config.permission.model_id or model_id),
+        permission_llm = Provider.resolve(owner.app.model_provider, self:permission_model_id(model_id)),
         permission = config.permission,
         owner = self,
         session_id = self.id,
     })
+    self.provider_revision = owner.app.model_provider.revision
     local previous = self.saved_project
     if container_project and previous and previous.workspace ~= workspace then
         -- 已有会话的规则快照使用旧的物理目录，继续会话时按当前挂载点比较来源。
@@ -193,7 +203,7 @@ function AgentSession:snapshot(start, finish)
     local messages = {}
     for i = start + 1, finish do messages[#messages + 1] = table.deep_copy(self.messages[i]) end
     local notice = self.recovery_notice
-    if not notice and not pcall(models.resolve, config, self.model_id) then
+    if not notice and not self.unloaded and not Provider.contains(self.owner.app.model_provider, self.model_id) then
         notice = "原模型不可用，请重新选择"
     end
     if not notice and self.needs_workspace then notice = "原项目目录不可用，请恢复原目录或新建会话" end
@@ -214,7 +224,7 @@ function AgentSession:snapshot(start, finish)
         execution_target = self.execution_target,
         cloud_project = self.cloud_project,
         model_id = self.model_id,
-        permission_model_id = config.permission.model_id or self.model_id,
+        permission_model_id = self:permission_model_id(self.model_id),
     }
 end
 
@@ -244,13 +254,15 @@ end
 ---@param model_id string
 ---@return table
 function AgentSession:set_model(model_id)
-    local ok, main, permission = pcall(function()
-        return models.resolve(config, model_id), models.resolve(config, config.permission.model_id or model_id)
-    end)
-    if not ok then return failure(error_code.invalid_param, "模型不在可选清单中") end
+    local provider = self.owner.app.model_provider
+    if not Provider.contains(provider, model_id) then return failure(error_code.invalid_param, "模型不在可选清单中") end
     if self.read_only or self.storage_failed then return failure(error_code.fail, "会话仅可阅读") end
     self:record("model", { model_id = model_id })
-    if self.agent then self.agent:set_llm(main, permission) end
+    if self.agent and (not self.run or self.provider_revision == provider.revision) then
+        self.agent:set_llm(Provider.resolve(provider, model_id),
+            Provider.resolve(provider, self:permission_model_id(model_id)))
+        self.provider_revision = provider.revision
+    end
     self.model_id = model_id
     self:_publish()
     return { ret = error_code.succ, chat_session = self:snapshot() }
@@ -264,6 +276,17 @@ end
 ---@return table
 function AgentSession:send_message(args, connection)
     if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
+    if self.run then return failure(error_code.server_busy, "该会话仍在生成", true) end
+    local provider = self.owner.app.model_provider
+    if not provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
+    if not Provider.contains(provider, self.model_id) then
+        return failure(error_code.invalid_param, "原模型不可用，请重新选择")
+    end
+    if self.agent and self.provider_revision ~= provider.revision then
+        self.agent:set_llm(Provider.resolve(provider, self.model_id),
+            Provider.resolve(provider, self:permission_model_id(self.model_id)))
+        self.provider_revision = provider.revision
+    end
     if self.sequence > 0 and self.cloud_project then
         self.needs_workspace = not pcall(require("agent.projects").cloud, self.owner.app, self.cloud_project,
             self.project_id)
@@ -272,7 +295,6 @@ function AgentSession:send_message(args, connection)
         return failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
     end
     local text = args.text
-    if self.run then return failure(error_code.server_busy, "该会话仍在生成", true) end
     if self.execution_target then
         local ok, err = pcall(self.owner.app.desktop_connections.available, self.owner.app.desktop_connections,
             self.execution_target, connection and connection.device_id)

@@ -16,6 +16,7 @@ import {
 import type { AgentState } from "@skynet/agent-client/types";
 import type { Send } from "./Composer";
 import { formatStorageBytes } from "./format";
+import { ModelProviderSettings } from "./ModelProviderSettings";
 import { StorageLimitSettings } from "./StorageLimitSettings";
 
 export function AgentSettings({
@@ -40,7 +41,10 @@ export function AgentSettings({
         ),
     );
     useEffect(() => {
-        if (online) void send("storage.load");
+        if (online) {
+            void send("storage.load");
+            void send("model_provider.load");
+        }
     }, [online, send]);
 
     const limit = (usage?.limit_mib ?? 0) * 1024 * 1024;
@@ -57,7 +61,7 @@ export function AgentSettings({
                 header={
                     <DialogHeader
                         title="Agent 设置"
-                        subtitle="管理 Agent 的云端项目存储"
+                        subtitle="管理 Agent 的模型服务与云端项目存储"
                         hasDivider
                         onOpenChange={close}
                     />
@@ -65,6 +69,28 @@ export function AgentSettings({
                 content={
                     <LayoutContent isScrollable>
                         <VStack gap={4} width="100%">
+                            {online && state.modelProvider.settings && (
+                                <ModelProviderSettings
+                                    key={state.modelProvider.settings.revision}
+                                    settings={state.modelProvider.settings}
+                                    send={send}
+                                    busy={pending.some((r) =>
+                                        r.name.startsWith("AgentModelProvider"),
+                                    )}
+                                />
+                            )}
+                            {state.modelProvider.error && (
+                                <Banner
+                                    status="error"
+                                    title="模型服务操作未完成"
+                                    description={state.modelProvider.error}
+                                />
+                            )}
+                            {state.modelProvider.notice && (
+                                <Text role="status">
+                                    {state.modelProvider.notice}
+                                </Text>
+                            )}
                             <HStack
                                 gap={2}
                                 wrap="wrap"

@@ -34,10 +34,8 @@ help:
 
 build:
 	@cd "$(REPOSITORY)" && sh server/deploy/check-submodules.sh && \
-		env_file="$${SKYNET_ENV_FILE:-server/.env}" && \
-		if [ -z "$${SKYNET_ENV_FILE:-}" ] && [ ! -f "$$env_file" ]; then env_file=/dev/null; fi && \
-		SKYNET_ENV_FILE="$$env_file" ./server/deploy/build-agent.sh && \
-		docker compose --env-file "$$env_file" build
+		./server/deploy/build-agent.sh && \
+		docker compose build
 
 dev-image:
 	@cd "$(REPOSITORY)" && sh server/deploy/check-submodules.sh && \

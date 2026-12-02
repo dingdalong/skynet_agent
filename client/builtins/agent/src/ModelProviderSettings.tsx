@@ -1,0 +1,254 @@
+import { useRef, useState, type SubmitEvent } from "react";
+import {
+    Banner,
+    Button,
+    Card,
+    Heading,
+    HStack,
+    Icon,
+    IconButton,
+    Selector,
+    TextInput,
+    VStack,
+} from "@astryxdesign/core";
+import { TrashIcon } from "@heroicons/react/24/outline";
+import type {
+    AgentModelProvider,
+    ModelOption,
+} from "@skynet/agent-client/types";
+import type { Send } from "./Composer";
+
+function normalizedAddress(value: string) {
+    if (/[\s?#\\]/.test(value) || new TextEncoder().encode(value).length > 2048)
+        return "";
+    try {
+        const url = new URL(value);
+        if (
+            !["http:", "https:"].includes(url.protocol) ||
+            url.username ||
+            url.password
+        )
+            return "";
+        const parts =
+            /^https?:\/\/(\[[\da-f:.]+\]|[\da-z.-]+)(?::\d+)?(\/.*)?$/i.exec(
+                value,
+            );
+        if (!parts) return "";
+        return (
+            url.protocol +
+            "//" +
+            parts[1].toLowerCase() +
+            (url.port ? ":" + url.port : "") +
+            (parts[2] ?? "").replace(/\/+$/, "")
+        );
+    } catch {
+        return "";
+    }
+}
+
+function validText(value: string, limit: number) {
+    return (
+        value.length > 0 &&
+        value === value.trim() &&
+        !/[\u0000-\u001f\u007f]/.test(value) &&
+        new TextEncoder().encode(value).length <= limit
+    );
+}
+
+export function ModelProviderSettings({
+    settings,
+    busy,
+    send,
+}: {
+    settings: AgentModelProvider;
+    busy: boolean;
+    send: Send;
+}) {
+    const [address, setAddress] = useState(settings.base_url);
+    const [key, setKey] = useState("");
+    const sequence = useRef(settings.models.length || 1);
+    const [models, setModels] = useState(() =>
+        (settings.models.length ? settings.models : [{ id: "", name: "" }]).map(
+            (item, index) => ({ ...item, row: index }),
+        ),
+    );
+    const [defaultId, setDefault] = useState(settings.default_model_id);
+    const [permission, setPermission] = useState(settings.permission_model_id);
+    const [error, setError] = useState("");
+    const normalized = normalizedAddress(address);
+    const needsKey =
+        !settings.api_key_configured || normalized !== settings.base_url;
+    const options = models
+        .filter((item) => item.id)
+        .map((item) => ({ value: item.id, label: item.name || item.id }));
+
+    function edit(row: number, field: keyof ModelOption, value: string) {
+        const old = models.find((item) => item.row === row)!;
+        setModels(
+            models.map((item) =>
+                item.row === row ? { ...item, [field]: value } : item,
+            ),
+        );
+        if (field === "id") {
+            if (defaultId === old.id) setDefault(value);
+            if (permission && permission === old.id) setPermission(value);
+        }
+    }
+
+    function remove(row: number) {
+        const next = models.filter((item) => item.row !== row);
+        setModels(next);
+        if (!next.some((item) => item.id === defaultId))
+            setDefault(next[0]?.id ?? "");
+        if (!next.some((item) => item.id === permission)) setPermission("");
+    }
+
+    function submit(event: SubmitEvent<HTMLFormElement>) {
+        event.preventDefault();
+        if (busy) return;
+        const ids = new Set(models.map((item) => item.id));
+        if (!normalized)
+            return setError(
+                "请输入有效的 HTTP 或 HTTPS 基础地址，不含用户信息、查询或片段",
+            );
+        if (
+            (needsKey && !key) ||
+            (key && (!validText(key, 4096) || /\s/.test(key)))
+        )
+            return setError("请输入有效的 API Key");
+        if (
+            models.some(
+                (item) =>
+                    !validText(item.id, 256) || !validText(item.name, 128),
+            )
+        )
+            return setError(
+                "模型 ID 和显示名称最多为 256 和 128 字节，首尾不能有空格",
+            );
+        if (ids.size !== models.length) return setError("模型 ID 不能重复");
+        if (!ids.has(defaultId) || (permission && !ids.has(permission)))
+            return setError("请从模型清单中选择默认模型和权限判断模型");
+        setError("");
+        void send("model_provider.set", {
+            revision: settings.revision,
+            base_url: normalized,
+            api_key: key,
+            models: models.map(({ id, name }) => ({ id, name })),
+            default_model_id: defaultId,
+            permission_model_id: permission,
+        });
+    }
+
+    return (
+        <Card padding={4} width="100%">
+            <VStack
+                as="form"
+                aria-label="模型服务"
+                gap={3}
+                onSubmit={submit}
+                onChange={() => setError("")}
+            >
+                <Heading level={2}>模型服务</Heading>
+                <TextInput
+                    label="服务地址"
+                    value={address}
+                    onChange={setAddress}
+                    type="url"
+                    isRequired
+                    autoCapitalize="none"
+                    hasAutoCorrect={false}
+                    hasSpellCheck={false}
+                    description="支持 Responses API 的基础地址，请求时追加 /responses。"
+                />
+                <TextInput
+                    label="API Key"
+                    type="password"
+                    autoComplete="new-password"
+                    value={key}
+                    onChange={setKey}
+                    isRequired={needsKey}
+                    description={
+                        needsKey
+                            ? settings.api_key_configured
+                                ? "服务地址已变更，请重新输入 API Key"
+                                : "首次配置需要 API Key"
+                            : "留空保持不变"
+                    }
+                />
+                {models.map((item, i) => (
+                    <HStack key={item.row} gap={2} vAlign="end" wrap="wrap">
+                        <TextInput
+                            label={`模型 ID ${i + 1}`}
+                            isRequired
+                            value={item.id}
+                            onChange={(v) => edit(item.row, "id", v)}
+                            autoCapitalize="none"
+                            hasAutoCorrect={false}
+                            hasSpellCheck={false}
+                        />
+                        <TextInput
+                            label={`显示名称 ${i + 1}`}
+                            isRequired
+                            value={item.name}
+                            onChange={(v) => edit(item.row, "name", v)}
+                        />
+                        <IconButton
+                            label={`移除模型 ${i + 1}`}
+                            icon={<Icon icon={TrashIcon} size="sm" />}
+                            tooltip="移除模型"
+                            isDisabled={models.length <= 1}
+                            onClick={() => remove(item.row)}
+                            variant="ghost"
+                        />
+                    </HStack>
+                ))}
+                <Button
+                    type="button"
+                    label="添加模型"
+                    isDisabled={models.length >= 32}
+                    variant="secondary"
+                    onClick={() =>
+                        setModels([
+                            ...models,
+                            { id: "", name: "", row: sequence.current++ },
+                        ])
+                    }
+                />
+                <Selector
+                    label="默认模型"
+                    options={options}
+                    value={defaultId || undefined}
+                    onChange={(v) => setDefault(v ?? "")}
+                />
+                <Selector
+                    label="权限判断模型"
+                    options={[{ value: "", label: "跟随会话模型" }, ...options]}
+                    value={permission}
+                    onChange={(v) => setPermission(v ?? "")}
+                />
+                {error && (
+                    <Banner
+                        status="error"
+                        title="请检查模型服务配置"
+                        description={error}
+                    />
+                )}
+                <HStack gap={2} wrap="wrap">
+                    <Button
+                        type="submit"
+                        label="保存模型服务"
+                        variant="primary"
+                        isDisabled={busy}
+                    />
+                    <Button
+                        type="button"
+                        label="重新加载配置"
+                        variant="secondary"
+                        isDisabled={busy}
+                        onClick={() => void send("model_provider.load")}
+                    />
+                </HStack>
+            </VStack>
+        </Card>
+    );
+}

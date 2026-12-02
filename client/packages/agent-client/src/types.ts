@@ -80,7 +80,14 @@ export interface ChatSession {
 export interface ModelOption {
     id: string;
     name: string;
-    model: string;
+}
+export interface AgentModelProvider {
+    revision: string;
+    base_url: string;
+    api_key_configured: boolean;
+    models: ModelOption[];
+    default_model_id: string;
+    permission_model_id: string;
 }
 export interface AgentProject {
     id: string;
@@ -205,4 +212,9 @@ export interface AgentState {
     projectPreferences: Record<string, ProjectPreference>;
     desktops: DesktopDevice[];
     cloudStorage: CloudStorage;
+    modelProvider: {
+        settings: AgentModelProvider | null;
+        error: string;
+        notice: string;
+    };
 }

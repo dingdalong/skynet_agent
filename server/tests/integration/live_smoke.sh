@@ -4,25 +4,58 @@ set -eu
 server_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
 case "${1:-server}" in server|web) scenario=${1:-server} ;; *) printf '未知验收场景 %s，可选 server 或 web\n' "$1" >&2; exit 2 ;; esac
 cd "$server_root/.."
+daily_project=$(docker compose config --format json | sed -n 's/^  "name": "\([a-z0-9_-]*\)",*$/\1/p')
+test -n "$daily_project" || { echo '无法确定日常部署项目' >&2; exit 1; }
+model_settings=$(sh "$server_root/tests/integration/daily_model_provider.sh" "$daily_project")
+daily_provider() { printf '%s\n' "$model_settings"; }
 export COMPOSE_PROJECT_NAME="skynet-test-live-$(date +%s)-$$"
 export AGENT_BUILD_IMAGE="$COMPOSE_PROJECT_NAME-agent:test"
 MONGO_ROOT_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
-export MONGO_HOST=127.0.0.1 MONGO_ROOT_PASSWORD
-env_file=${SKYNET_ENV_FILE:-"$server_root/.env"}
-compose() { docker compose --env-file "$env_file" "$@"; }
+export MONGO_ROOT_PASSWORD
+compose() { docker compose "$@"; }
 run_in_dev_image() { sh "$server_root/tests/integration/run_in_dev_image.sh" "$@"; }
 probe() { run_in_dev_image tests/integration/run_probe.sh "$@"; }
 
-test -r "$env_file" || { printf '找不到服务端配置 %s\n' "$env_file" >&2; exit 1; }
 make -C "$server_root" dev-image
 
 ready=0
-startup_log=$(mktemp)
+evidence=$(mktemp -d)
+startup_log="$evidence/startup.log"
+exec 3>&1 4>&2 >"$evidence/scenario.log" 2>&1
+check_evidence() {
+    compose logs --no-color >"$evidence/platform.log" || return 1
+    app_ids=$(docker ps -aq --filter "label=io.skynet.project=$COMPOSE_PROJECT_NAME") || return 1
+    for id in $app_ids; do docker logs "$id" >"$evidence/$id.log" 2>&1 || return 1; done
+    set -- --mount "type=bind,src=$evidence,dst=/evidence,readonly"
+    if [ "$scenario" = web ] && [ -d "$PWD/client/test-artifacts/web" ]; then
+        set -- "$@" --mount "type=bind,src=$PWD/client/test-artifacts/web,dst=/web,readonly"
+    fi
+    leaked=$(daily_provider | docker run -i --rm --network none "$@" skynet-agent-server-dev:local sh -eu -c '
+        key=$(jq -er ".api_key | select(length > 0)")
+        set -- /evidence
+        if [ -d /web ]; then set -- "$@" /web; fi
+        # grep 从 stdin 取匹配模式，只输出有命中的文件名；无命中返回 1，不算检查失败。
+        printf "%s\n" "$key" | grep -arlF -f - "$@" || test "$?" = 1') || return 1
+    test -n "$leaked" || return 0
+    # 证据目录随清理删除；Web 产物留在仓库目录，命中时一并删除，避免密钥留在本机。
+    printf '%s\n' "$leaked" | sed -n "s#^/web/#$PWD/client/test-artifacts/web/#p" | while IFS= read -r file; do
+        rm -f -- "$file"
+        printf '已删除含密钥的 Web 产物 %s\n' "$file" >&2
+    done
+    return 1
+}
 cleanup() {
     result=$?
     trap - EXIT
     cleanup_failed=0
-    if [ "$result" -ne 0 ]; then compose logs --tail 30 gateway app-center >&2 || :; fi
+    exec 1>&3 2>&4
+    if check_evidence; then
+        cat "$evidence/scenario.log"
+        if [ "$result" -ne 0 ]; then tail -30 "$evidence/platform.log" >&2; fi
+    else
+        echo '密钥检查未通过，已停止输出测试日志' >&2
+        result=1
+    fi
     if [ "$ready" -eq 1 ]; then "$server_root/control.sh" stop || cleanup_failed=1; fi
     APP_PROJECT="$COMPOSE_PROJECT_NAME" docker compose -p "$COMPOSE_PROJECT_NAME-app-agent" \
         -f server/deploy/agent/compose.yaml down --volumes || cleanup_failed=1
@@ -30,7 +63,7 @@ cleanup() {
     docker volume rm "${COMPOSE_PROJECT_NAME}_agent-work" >/dev/null 2>&1 || true
     compose down --volumes --rmi local || cleanup_failed=1
     docker image rm "$AGENT_BUILD_IMAGE" "$COMPOSE_PROJECT_NAME-app-agent:approved" >/dev/null 2>&1 || true
-    rm -f "$startup_log"
+    rm -rf "$evidence"
     if [ "$result" -eq 0 ]; then result=$cleanup_failed; fi
     exit "$result"
 }
@@ -38,7 +71,6 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-export SKYNET_ENV_FILE="$env_file"
 for attempt in 1 2 3; do
     output=$(probe allocate_ports)
     ports=$(printf '%s\n' "$output" | grep -Ex '[0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+') || { printf '%s\n' "$output" >&2; exit 1; }
@@ -75,7 +107,7 @@ if [ "$scenario" = web ]; then
     SKYNET_TEST_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
     export SKYNET_TEST_ADMIN_PASSWORD SKYNET_TEST_PASSWORD
     export SKYNET_WEB_BOOTSTRAP_KEY="$AGENT_TEST_BOOTSTRAP_KEY" SKYNET_WEB_REQUEST_ID="$agent_request"
-    sh client/tooling/web.sh test-first
+    daily_provider | sh client/tooling/web.sh test-first
     exit 0
 fi
 attempt=0
@@ -90,5 +122,16 @@ until probe agent_gateway_probe ready >/dev/null 2>&1; do
     [ "$attempt" -lt 60 ] || { echo "Agent 已批准但尚未就绪" >&2; exit 1; }
     sleep 0.5
 done
-probe agent_gateway_probe live_tools
+daily_provider | probe agent_gateway_probe configure_models
+if ! probe agent_gateway_probe live_tools >"$evidence/tools.log" 2>&1; then cat "$evidence/tools.log"; exit 1; fi
+cat "$evidence/tools.log"
+permission_run=$(sed -n 's/.*独立权限模型运行 \(run-[a-zA-Z0-9-]*\)$/\1/p' "$evidence/tools.log")
+if grep -q '独立权限模型运行' "$evidence/tools.log"; then
+    test -n "$permission_run"
+    docker logs "$COMPOSE_PROJECT_NAME-app-agent" >"$evidence/llm.log" 2>&1
+    awk -v run="run=$permission_run" '
+        { for (i=2; i<NF; i++) if ($i==run && $(i+1) ~ /^model=/) models[$(i-1)]=$(i+1) }
+        END { exit !(models["purpose=main"] && models["purpose=permission"] && models["purpose=main"]!=models["purpose=permission"]) }
+    ' "$evidence/llm.log" || { echo '同一轮对话的独立权限模型用量记录校验失败' >&2; exit 1; }
+fi
 probe agent_gateway_probe live

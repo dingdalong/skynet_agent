@@ -21,20 +21,20 @@ make install
 make check
 ```
 
-使用本机网关时，先准备配置并启动服务端。首次配置可从示例文件开始：
+使用本机网关时，在仓库根目录启动服务端并提交 Agent 镜像。
 
 ```bash
-cp server/.env.example server/.env
-# 在 server/.env 中填写模型 API Key 和 MongoDB 管理员密码 MONGO_ROOT_PASSWORD
 ./server/start.sh
 # 首次部署 Agent 时提交本地镜像，命令会返回申请编号
 ./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
+正式部署前将 `compose.yaml` 中的 `SKYNET_CFG_CHANNEL` 改为 `release`，并在启动环境中导出自己的 `MONGO_ROOT_PASSWORD`。已有 MongoDB 数据卷须使用原口令。
+
 在另一终端运行 `make dev`。Mac 打开原生客户端，Linux 使用 Chromium 打开命令打印的本机 Web 地址，默认是 `http://127.0.0.1:18788`。
 原生端的本机默认网关是 `ws://127.0.0.1:18787/agent`。Web 固定使用页面同源的 `/agent`，只需填写账号和密码。Agent 自动使用这份身份。
 网关尚未初始化时，按[首次创建账号](docs/DEVELOPMENT.md#首次创建账号)从 Gateway 日志获取注册 key，注册首个超级管理员。
-用该账号打开「应用中心 → 服务管理」，批准待审的 Agent 申请。状态变为「运行中」后即可使用 Agent。
+用该账号打开「应用中心 → 服务管理」，批准待审的 Agent 申请。状态变为「运行中」后，由 Agent 管理员在「Agent 设置 → 模型服务」保存服务地址、API Key 和模型清单。其他用户点击「刷新模型」即可开始对话。
 空库启动时，MongoDB、App Center、Gateway 和 Web 会启动，Agent 尚未运行。应用目录、审批和期望启停状态保存在 MongoDB 中，重启会恢复之前的选择。其他应用使用相同的提交流程，见[接入新应用](docs/DEVELOPMENT.md#接入新应用)。
 服务管理使用 `./server/control.sh status|stop|force-stop`。macOS 客户端通过系统菜单或 `⌘Q` 退出。
 连接配置、权限范围与恢复规则见 [Agent 客户端](docs/architecture/CLIENT_AGENT.md)。

@@ -1,4 +1,5 @@
 name: skynet-agent
+x-mongo-root-password: &mongo-root-password ${MONGO_ROOT_PASSWORD:-df0ccd7295651ac94c1a9e01c1388abce77d7fe62257fa73404cd4dd340179ea}
 x-node: &node
   network_mode: host
   init: true
@@ -8,14 +9,14 @@ x-node: &node
     timeout: 2s
     retries: 30
   environment: &cluster
-    MONGO_HOST: ${MONGO_HOST:-127.0.0.1}
+    MONGO_HOST: 127.0.0.1
     MONGO_PORT: ${MONGO_PORT:-18083}
-    MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-}
+    MONGO_ROOT_PASSWORD: *mongo-root-password
     APP_CENTER_PORT: ${APP_CENTER_PORT:-18081}
     GATEWAY_CLUSTER_PORT: ${GATEWAY_CLUSTER_PORT:-18082}
     CLUSTER_KEY_FILE: /cluster/gateway.key
     NODE_CONTROL_FILES: "1"
-    SKYNET_CFG_CHANNEL: ${SKYNET_CFG_CHANNEL:-develop}
+    SKYNET_CFG_CHANNEL: develop # 正式部署改为 release
 services:
   mongodb:
     image: mongo:8.0
@@ -23,7 +24,7 @@ services:
     ports: ["127.0.0.1:${MONGO_PORT:-18083}:27017"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: root
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-}
+      MONGO_INITDB_ROOT_PASSWORD: *mongo-root-password
     entrypoint: ["/bin/bash", "/mongo-start.sh"]
     volumes:
       - mongo-data:/data/db
@@ -43,9 +44,6 @@ services:
       APP_PROJECT: ${COMPOSE_PROJECT_NAME:-skynet-agent}
       CLIENT_PACKAGE_ROOT: /client-packages
       AGENT_STORAGE_LIMIT_MIB: ${AGENT_STORAGE_LIMIT_MIB:-}
-      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
-      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       AGENT_TOOL_TCP_PORTS: ${AGENT_TOOL_TCP_PORTS:-53,80,443}
       APP_INSTANCES: ${APP_INSTANCES:-}
     volumes:

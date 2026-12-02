@@ -9,7 +9,7 @@ app="$APP_PROJECT-app-agent"
 volume="${APP_PROJECT}_agent-work"
 tmp=$(mktemp -d)
 blocker=
-compose() { docker compose --env-file /dev/null -p "$app" -f server/deploy/agent/compose.yaml "$@"; }
+compose() { docker compose -p "$app" -f server/deploy/agent/compose.yaml "$@"; }
 workers() { docker ps -q --filter "label=io.skynet.project-executor=$APP_PROJECT" "$@"; }
 cleanup() {
     result=$?
@@ -82,7 +82,7 @@ jq -e --arg app "$app" 'all(.[]; .Config.Labels as $l | (.Name | split("-") | la
     ($l["io.skynet.workspace"] | startswith($suffix)) and
     .HostConfig.ReadonlyRootfs and .HostConfig.CapDrop == ["ALL"] and
     [.Mounts[].Destination] == ["/workspace"] and
-    all(.Config.Env[]; test("^(APP_DATABASE_CONFIG|APP_REGISTRATION_KEY|DEEPSEEK_API_KEY)=") | not))
+    all(.Config.Env[]; test("^(APP_DATABASE_CONFIG|APP_REGISTRATION_KEY)=") | not))
     and ([.[].HostConfig.Mounts[0].VolumeOptions.Subpath] | sort) == ["aa/projects/测试呀","bb/projects/测试呀"]' "$tmp/workers" >/dev/null
 test "$(compose --profile workspace ps -aq workspace | cut -c1-12 | sort)" = "$(workers | sort)"
 docker stop "$1" >/dev/null

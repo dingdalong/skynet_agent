@@ -51,20 +51,11 @@ flowchart TD
 | `make live-smoke` / `make live-smoke SCENARIO=web` | 独立部署的服务端或浏览器业务验收。 |
 | `make test-clean` | 列出测试资源。指定项目的回收步骤见第 7 节。 |
 
-真实模型探针使用 `server/.env` 或 `SKYNET_ENV_FILE` 中的模型配置，会产生实际用量。缺凭据、供应商不可用或协议错误时记录失败。假模型用于确定性的集成回归。
+真实模型验收使用日常 Agent 已保存的配置，会产生实际用量。独立部署将该配置通过标准输入交给首次配置探针或 Web 表单。退出前检查本轮日志和 Web 产物中的密钥泄漏。缺少配置或服务不可用时报告失败。
 
 ## 4. 准备验收账号
 
-在本机的 `server/.env`（或 `SKYNET_ENV_FILE`）填写四个字段。管理员需要应用中心管理权限；普通账号专供对话、工作区与历史验收。账号创建入口见[首次创建账号](DEVELOPMENT.md#首次创建账号)。
-
-```dotenv
-SKYNET_TEST_ADMIN_USERNAME=
-SKYNET_TEST_ADMIN_PASSWORD=
-SKYNET_TEST_USERNAME=
-SKYNET_TEST_PASSWORD=
-```
-
-Shell 中已导出的同名值优先。含美元符号、井号、空格或换行的值可用单引号包裹，内部单引号写作 `\'`。未加引号或使用双引号的值会进行变量插值。验收报告只写账号用途和结果。
+仅在回环开发部署中创建固定账号。`skynet-test-admin` 需要应用中心和 Agent 两项应用管理权限，`skynet-test-user` 为普通用户。账号和密码见[验收脚本](../server/tests/integration/test_accounts.sh)。在「设置 → 用户管理」创建并授权，见[首次创建账号](DEVELOPMENT.md#首次创建账号)。
 
 ## 5. Agent 交付
 
@@ -85,7 +76,10 @@ Shell 中已导出的同名值优先。含美元符号、井号、空格或换�
 
 ## 6. 独立部署验收
 
-停服、重启、下架、空库、故障注入和卷清理在独立 Compose 项目执行。`make live-smoke` 从空库验证服务端和真实模型工具链路；`make live-smoke SCENARIO=web` 额外从浏览器首次注册、审批、创建普通账号，验证真实任务和 Agent、Gateway 重启后的恢复。两种入口均自行分配测试端口，正常结束会回收资源。
+停服、重启、下架、空库、故障注入和卷清理在独立 Compose 项目执行。两种入口都分配独立端口，从日常 Agent 读取模型配置，经标准输入完成测试部署的首次保存。退出前扫描探针输出、容器日志，以及 Web 场景的浏览器产物，再回收本次资源。
+
+- `make live-smoke` 验证真实模型调用工具和重启后继续对话。清单中有第二个模型时，将它临时设为权限判断模型，按同一次运行的用量记录核对两个模型都实际收到了请求。
+- `make live-smoke SCENARIO=web` 从浏览器首次注册、审批、创建普通账号，并通过「Agent 设置 → 模型服务」保存配置，再验证真实任务和 Agent、Gateway 重启后的恢复。
 
 ## 7. 测试资源与清理
 

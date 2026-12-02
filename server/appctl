@@ -25,4 +25,4 @@ done
 [ "${app_id+x}${name+x}${image+x}" = xxx ] || invalid
 cd "$(dirname "$0")/.."
 printf '%s\0' "$app_id" "$name" "$image" |
-    docker compose --env-file "${SKYNET_ENV_FILE:-server/.env}" exec -T app-center ./3rd/skynet/skynet etc/config.submit
+    docker compose exec -T app-center ./3rd/skynet/skynet etc/config.submit

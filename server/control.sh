@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compose() { docker compose --env-file "${SKYNET_ENV_FILE:-server/.env}" "$@"; }
+compose() { docker compose "$@"; }
 # Compose 输出的顶级 name 已包含项目名覆盖和规范化。
 project=$(compose config | sed -n '/^name: /{s/^name: //;s/^"//;s/"$//;p;}')
 case "$project" in ''|*[!a-z0-9_-]*) echo '无法读取 Compose 项目名' >&2; exit 1 ;; esac

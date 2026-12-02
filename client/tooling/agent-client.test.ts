@@ -101,7 +101,7 @@ class Client {
                 ...chat,
                 session: { ...chat.session, messages: [] },
             })),
-            models: [{ id: "model1", name: "模型一", model: "model1" }],
+            models: [{ id: "model1", name: "模型一" }],
             default_model_id: "model1",
         };
     }
@@ -170,6 +170,76 @@ const nativeContext = {
 };
 
 describe("native Agent development", () => {
+    it("loads model service permissions, preserves the revision on conflicts and refreshes the catalog", () => {
+        const client = new Client();
+        client.login();
+        const load = () => client.command("model_provider.load");
+        const get = (settings?: object) =>
+            client.resource(
+                "AgentModelProviderGetRes",
+                { ret: 1, model_provider: settings },
+                client.pending("AgentModelProviderGetReq"),
+            );
+        load();
+        get();
+        expect(client.state.modelProvider.settings).toBeNull();
+        client.resource("UserManagementChangedNtf", {});
+        get({});
+        expect(client.state.modelProvider.settings?.api_key_configured).toBe(
+            false,
+        );
+        const request = {
+            revision: "one",
+            base_url: "https://example.org",
+            api_key: "test-only-key",
+            models: [{ id: "fast", name: "快速" }],
+            default_model_id: "fast",
+            permission_model_id: "",
+        };
+        load();
+        get({ ...request, api_key: undefined });
+        load();
+        expect(client.state.modelProvider.settings).toBeNull();
+        get({ ...request, api_key: undefined });
+        const result = client.command("model_provider.set", request);
+        const wire = result.effects?.find(
+            (effect) => effect.kind === "socket.send",
+        );
+        expect(wire).toBeTruthy();
+        expect(JSON.stringify(client.state)).not.toContain(request.api_key);
+        client.resource(
+            "AgentModelProviderSetRes",
+            { ret: 2, error: { message: "模型服务配置已被修改，请重新加载" } },
+            client.pending("AgentModelProviderSetReq"),
+        );
+        expect(client.state.modelProvider.error).toContain("重新加载");
+        expect(client.state.modelProvider.settings?.revision).toBe("one");
+        client.command("model_provider.set", request);
+        client.resource(
+            "AgentModelProviderSetRes",
+            { ret: 1 },
+            client.pending("AgentModelProviderSetReq"),
+        );
+        expect(client.state.modelProvider.notice).toBe("模型服务已更新");
+        expect(client.pending("AgentModelProviderGetReq")).toBeGreaterThan(0);
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    ...client.snapshot(),
+                    models: [],
+                    default_model_id: "",
+                },
+            },
+            client.pending("AgentSnapshotReq"),
+        );
+        client.command("chat.send", { target: "", text: "测试" });
+        expect(client.state.error).toBe("Agent 管理员尚未配置模型服务");
+        client.command("models.refresh");
+        expect(client.pending("AgentSnapshotReq")).toBeGreaterThan(0);
+    });
+
     it("loads personal usage, refreshes on authorization changes and changes the cloud threshold on the Agent connection", () => {
         const client = new Client();
         client.login();
@@ -358,7 +428,6 @@ describe("native Agent development", () => {
         client.state.models.push({
             id: "model2",
             name: "Model 2",
-            model: "model2",
         });
         client.command("model.select", { id: "model2" });
         const next = client.state.connection.nextId;

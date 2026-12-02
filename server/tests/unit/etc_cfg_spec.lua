@@ -40,8 +40,6 @@ local function common_config()
             login_timeout_ticks = 1000,
         },
         agent = {
-            default_model_id = "e2e-test-model",
-            models = { { id = "e2e-test-model", name = "测试模型", model = "e2e-test-model" } },
             project_instructions_max_bytes = 32768,
             tools = {
                 workspace_root = "./work_dir",
@@ -53,7 +51,6 @@ local function common_config()
             max_message_length = 20000,
             session_title_length = 24,
             llm = {
-                api_key = "test-api-key",
                 request_timeout_ticks = 12000,
             },
         },
@@ -73,12 +70,6 @@ local function channel_config()
                 websocket = 2,
             },
         },
-        agent = {
-            llm = {
-                base_url = "http://127.0.0.1:18792",
-                model = "e2e-test-model",
-            },
-        },
     }
 end
 
@@ -95,17 +86,6 @@ local function assert_build_error(build, mutate, expected)
 end
 
 describe("etc.cfg", function()
-    it("模型清单解析私有配置，公开快照只包含模型标识和名称", function()
-        local config = loader.build(common_config(), channel_config(), "test").agent
-        local models = require("agent.models")
-        local resolved = models.resolve(config, config.default_model_id)
-        assert.are.equal("test-api-key", resolved.api_key)
-        assert.are.equal("e2e-test-model", resolved.model)
-        assert.are.same({ { id = "e2e-test-model", name = "测试模型", model = "e2e-test-model" } },
-            models.public(config))
-        assert.has_error(function() models.resolve(config, "unknown") end)
-    end)
-
     local original_skynet
 
     before_each(function()
@@ -142,18 +122,13 @@ describe("etc.cfg", function()
         assert.are.equal(2, config.agent_gateway.instance.client)
         assert.are.equal(2, config.agent_gateway.instance.logind)
         assert.are.equal(2, config.agent_gateway.instance.websocket)
-        assert.are.equal("test-api-key", config.agent.llm.api_key)
-        assert.are.equal("e2e-test-model", config.agent.llm.model)
+        assert.are.equal(300, config.agent.llm.request_timeout_ticks)
     end)
 
-    it("允许未配置 API Key", function()
-        local common = common_config()
-        local channel = channel_config()
-        common.agent.llm.api_key = nil
-
-        local config = loader.build(common, channel, "test")
-
-        assert.is_nil(config.agent.llm.api_key)
+    it("正式渠道使用公共网关端口", function()
+        local common = require("etc.cfg.common")
+        local config = loader.build(common, require("etc.cfg.channel.release"), "release")
+        assert.are.equal(tonumber(os.getenv("GATEWAY_PORT") or "18787"), config.agent_gateway.socket.port)
     end)
 
     it("允许通过零字节上限关闭项目规则自动读取", function()
@@ -261,14 +236,8 @@ describe("etc.cfg", function()
         assert_build_error(loader.build, function(common)
             common.agent.session_title_length = 0
         end, "agent.session_title_length")
-        assert_build_error(loader.build, function(_, channel)
-            channel.agent.llm.base_url = ""
-        end, "agent.llm.base_url")
-        assert_build_error(loader.build, function(_, channel)
-            channel.agent.llm.model = ""
-        end, "agent.llm.model")
         assert_build_error(loader.build, function(common)
-            common.agent.llm.api_key = ""
-        end, "agent.llm.api_key")
+            common.agent.llm.request_timeout_ticks = 0
+        end, "agent.llm.request_timeout_ticks")
     end)
 end)

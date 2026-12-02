@@ -3,9 +3,8 @@ set -eu
 cd "$(dirname "$0")/../.."
 
 test_image=skynet-agent-web-test:local
-env_file=${SKYNET_ENV_FILE:-server/.env}
 artifacts="$PWD/client/test-artifacts/web"
-compose() { docker compose --env-file "$env_file" "$@"; }
+compose() { docker compose "$@"; }
 test_image_build() {
     docker buildx build --load -f client/Dockerfile --target web-test -t "$test_image" .
 }
@@ -54,13 +53,11 @@ case "${1:-}" in
     test)
         test_image_build
         test_project="skynet-test-web-$(date +%s)-$$"
-        env_file=$(mktemp)
-        test_compose() { docker compose --env-file "$env_file" -p "$test_project" "$@"; }
+        test_compose() { docker compose -p "$test_project" "$@"; }
         cleanup() {
             result=$?
             trap - EXIT
             test_compose down --volumes --rmi local || result=1
-            rm -f "$env_file"
             exit "$result"
         }
         trap cleanup EXIT
@@ -74,8 +71,7 @@ case "${1:-}" in
             .then(ports=>{console.log(ports.join(" "));servers.forEach(s=>s.close());});
         ')
         set -- $ports
-        unset WEB_CLIENT_PORT GATEWAY_PORT
-        printf 'WEB_CLIENT_PORT=%s\nGATEWAY_PORT=%s\n' "$1" "$2" > "$env_file"
+        export WEB_CLIENT_PORT=$1 GATEWAY_PORT=$2
         test_compose up --build -d --wait web-client
         export SKYNET_WEB_ADDRESS="http://127.0.0.1:$(test_compose exec -T web-client printenv WEB_CLIENT_PORT)"
         export SKYNET_WEB_GATEWAY_PORT="$(test_compose exec -T web-client printenv GATEWAY_PORT)"
@@ -83,10 +79,7 @@ case "${1:-}" in
         ;;
     test-live)
         make -C server dev-image
-        accounts=$(sh server/tests/integration/test_accounts.sh "$env_file") || exit
-        eval "$accounts"
-        : "${SKYNET_TEST_USERNAME:?请设置 Web 验收账号 SKYNET_TEST_USERNAME}"
-        : "${SKYNET_TEST_PASSWORD:?请设置 Web 验收密码 SKYNET_TEST_PASSWORD}"
+        . server/tests/integration/test_accounts.sh
         build_web
         update_web
         online=$(verify_web_version) || exit
@@ -103,9 +96,9 @@ case "${1:-}" in
         recovery_project="${COMPOSE_PROJECT_NAME:?需要隔离的恢复测试项目}"
         case "$recovery_project" in skynet-test-live-*) ;; *) echo '恢复测试只允许独立测试项目' >&2; exit 2 ;; esac
         label="io.skynet.test-project=$recovery_project"
-        running_addresses
-        test_image_build
-        run_browser web-first-run-test.mjs --label "$label" -e SKYNET_WEB_BOOTSTRAP_KEY -e SKYNET_WEB_REQUEST_ID \
+        running_addresses </dev/null
+        test_image_build </dev/null
+        run_browser web-first-run-test.mjs -i --label "$label" -e SKYNET_WEB_BOOTSTRAP_KEY -e SKYNET_WEB_REQUEST_ID \
             -e SKYNET_TEST_ADMIN_USERNAME -e SKYNET_TEST_ADMIN_PASSWORD
         export SKYNET_WEB_RECOVERY_PROJECT="$recovery_project"
         run_browser web-live-test.mjs --label "$label" -e SKYNET_WEB_RECOVERY_PROJECT

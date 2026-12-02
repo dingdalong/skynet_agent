@@ -12,6 +12,7 @@ import type {
     ReasoningBlock,
     ToolCall,
     AgentSnapshot,
+    AgentModelProvider,
     CloudStorage,
     CloudStorageLimit,
     CloudStorageUsage,
@@ -25,6 +26,10 @@ import {
     creatingProject,
     isLocalDirectoryUnavailable,
 } from "./selectors";
+
+function emptyModelProvider(): AgentState["modelProvider"] {
+    return { settings: null, error: "", notice: "" };
+}
 
 function emptyStorage(): CloudStorage {
     return {
@@ -79,6 +84,7 @@ export function initialAgentState(): AgentState {
         projectPreferences: {},
         desktops: [],
         cloudStorage: emptyStorage(),
+        modelProvider: emptyModelProvider(),
     };
 }
 
@@ -131,6 +137,7 @@ class Turn {
         this.state.revocationRequest = "";
         this.state.localEffects = {};
         this.state.cloudStorage = emptyStorage();
+        this.state.modelProvider = emptyModelProvider();
         if (this.state.supportsLocal) {
             this.state.localRequest = this.emit("agent.context", {});
             return;
@@ -167,6 +174,7 @@ class Turn {
         this.state.localEffects = {};
         this.state.error = message;
         this.state.cloudStorage = emptyStorage();
+        this.state.modelProvider = emptyModelProvider();
         if (retry && this.state.configuration.enabled) {
             connection.status = "retrying";
             connection.attempt++;
@@ -226,7 +234,7 @@ class Turn {
         });
         this.clock("watch");
     }
-    storageRequest(name: string, body: object = {}) {
+    onlineRequest(name: string, body: object = {}) {
         if (this.state.connection.status !== "online")
             throw Error("请先连接 Agent 服务");
         if (
@@ -431,6 +439,7 @@ class Turn {
         this.state.syncing = false;
         this.state.error = "";
         this.state.cloudStorage = emptyStorage();
+        this.state.modelProvider = emptyModelProvider();
     }
     notification(packet: Packet) {
         const connection = this.state.connection;
@@ -443,9 +452,17 @@ class Turn {
                             "AgentStoragePolicyGetReq",
                     ) ?? ""
                 ];
+                for (const [id, request] of Object.entries(
+                    connection.pending,
+                )) {
+                    if (request.name === "AgentModelProviderGetReq")
+                        delete connection.pending[id];
+                }
+                this.state.modelProvider = emptyModelProvider();
+                this.onlineRequest("AgentModelProviderGetReq");
                 this.state.cloudStorage.policy = null;
                 this.state.cloudStorage.notice = "";
-                this.storageRequest("AgentStoragePolicyGetReq");
+                this.onlineRequest("AgentStoragePolicyGetReq");
             }
             return;
         }
@@ -654,6 +671,16 @@ class Turn {
         if (packet.body.ret !== 1) {
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
+            if (
+                pending.name === "AgentModelProviderGetReq" ||
+                pending.name === "AgentModelProviderSetReq"
+            ) {
+                this.state.modelProvider.error = message;
+                this.state.modelProvider.notice = "";
+                if (pending.name === "AgentModelProviderGetReq")
+                    this.state.modelProvider.settings = null;
+                return;
+            }
             if (pending.name === "AgentStorageUsageReq") {
                 this.state.cloudStorage.usageError = message;
                 return;
@@ -698,6 +725,18 @@ class Turn {
                     packet.body as unknown as CloudStorageUsage;
                 this.state.cloudStorage.usageError = "";
                 break;
+            case "AgentModelProviderGetReq":
+                this.state.modelProvider.settings =
+                    (packet.body.model_provider as AgentModelProvider | null) ??
+                    null;
+                this.state.modelProvider.error = "";
+                break;
+            case "AgentModelProviderSetReq":
+                this.state.modelProvider.notice = "模型服务已更新";
+                this.state.modelProvider.error = "";
+                this.onlineRequest("AgentModelProviderGetReq");
+                this.request("AgentSnapshotReq", {});
+                break;
             case "AgentStoragePolicyGetReq":
                 this.state.cloudStorage.policy =
                     (packet.body.storage_limit as CloudStorageLimit | null) ??
@@ -706,8 +745,8 @@ class Turn {
                 break;
             case "AgentStoragePolicySetReq":
                 this.state.cloudStorage.notice = "个人云端存储上限已更新";
-                this.storageRequest("AgentStoragePolicyGetReq");
-                this.storageRequest("AgentStorageUsageReq");
+                this.onlineRequest("AgentStoragePolicyGetReq");
+                this.onlineRequest("AgentStorageUsageReq");
                 break;
             case "LoginReq": {
                 const identity = packet.body.identity as {
@@ -942,6 +981,7 @@ export function startAgent(
     turn.state.localEffects = {};
     turn.state.localRequest = "";
     turn.state.cloudStorage = emptyStorage();
+    turn.state.modelProvider = emptyModelProvider();
     return turn.finish();
 }
 
@@ -1020,11 +1060,25 @@ export function reduceAgent(
                 turn.request(name, body);
                 break;
             }
+            case "models.refresh":
+                turn.onlineRequest("AgentSnapshotReq");
+                break;
+            case "model_provider.load":
+                state.modelProvider = emptyModelProvider();
+                turn.onlineRequest("AgentModelProviderGetReq");
+                break;
+            case "model_provider.set":
+                if (!state.modelProvider.settings)
+                    throw Error("需要 Agent 管理员权限");
+                state.modelProvider.error = "";
+                state.modelProvider.notice = "";
+                turn.onlineRequest("AgentModelProviderSetReq", body);
+                break;
             case "storage.load":
                 state.cloudStorage.usageError = "";
                 state.cloudStorage.adminError = "";
-                turn.storageRequest("AgentStorageUsageReq");
-                turn.storageRequest("AgentStoragePolicyGetReq");
+                turn.onlineRequest("AgentStorageUsageReq");
+                turn.onlineRequest("AgentStoragePolicyGetReq");
                 break;
             case "storage.limit.set": {
                 if (!state.cloudStorage.policy)
@@ -1043,7 +1097,7 @@ export function reduceAgent(
                     throw Error("个人云端存储上限无效");
                 state.cloudStorage.adminError = "";
                 state.cloudStorage.notice = "";
-                turn.storageRequest("AgentStoragePolicySetReq", change);
+                turn.onlineRequest("AgentStoragePolicySetReq", change);
                 break;
             }
             case "project.select":
@@ -1300,7 +1354,11 @@ export function reduceAgent(
                         : (state.drafts[state.selectedId] ?? "");
                 if (text.length > 32_000)
                     throw Error("输入不能超过 32000 字符");
+                if (!state.models.length)
+                    throw Error("Agent 管理员尚未配置模型服务");
                 const modelId = session?.model_id || state.defaultModelId;
+                if (!state.models.some((model) => model.id === modelId))
+                    throw Error("原模型不可用，请重新选择");
                 const last = session?.session.messages.at(-1);
                 const retry = command.type === "chat.retry";
                 if (

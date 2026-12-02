@@ -60,7 +60,7 @@ local function start(record)
     }
     local host = { NetworkMode = "host", Init = true, CapDrop = { "ALL" }, SecurityOpt = { "no-new-privileges:true" } }
     if app == "agent" then
-        for _, key in ipairs({ "APP_INSTANCES", "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL", "AGENT_TOOL_TCP_PORTS" }) do
+        for _, key in ipairs({ "APP_INSTANCES", "AGENT_TOOL_TCP_PORTS" }) do
             env[key] = os.getenv(key)
         end
     end

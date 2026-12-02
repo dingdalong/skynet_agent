@@ -21,6 +21,8 @@ const names = [
     "UserManagementSelfReq",
     "AppCenterSetReq",
     "AgentSnapshotReq",
+    "AgentModelProviderGetReq",
+    "AgentModelProviderSetReq",
     "AgentSessionHistoryReq",
     "AgentDesktopRegisterReq",
     "AgentCloudProjectCreateReq",
@@ -106,6 +108,17 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     const sessions = new Map();
     const savedChats = new Map();
     const requests = [];
+    let provider = {
+        revision: "fixture",
+        base_url: "http://localhost",
+        api_key_configured: true,
+        models: [
+            { id: "fixture", name: "Fixture" },
+            { id: "fixture2", name: "Fixture 2" },
+        ],
+        default_model_id: "fixture",
+        permission_model_id: "",
+    };
     const tickets = new Map();
     server.on("connection", (socket, upgrade) => {
         const receive = receiver();
@@ -124,11 +137,6 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         const snapshot = {
             username: "native-agent",
             user_id: "native",
-            models: [
-                { id: "fixture", name: "Fixture", model: "fixture" },
-                { id: "fixture2", name: "Fixture 2", model: "fixture2" },
-            ],
-            default_model_id: "fixture",
             chat_sessions: [],
             cloud_projects: ["原生验收项目"],
         };
@@ -382,6 +390,30 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 });
                 return;
             }
+            if (name === "AgentModelProviderGetReq") {
+                send(socket, "AgentModelProviderGetRes", requestId, {
+                    ret: 1,
+                    model_provider: administrator ? provider : undefined,
+                });
+                return;
+            }
+            if (name === "AgentModelProviderSetReq") {
+                const allowed =
+                    administrator && provider.revision === request.revision;
+                if (allowed)
+                    provider = {
+                        revision: randomUUID(),
+                        base_url: request.base_url,
+                        models: request.models,
+                        api_key_configured: true,
+                        default_model_id: request.default_model_id,
+                        permission_model_id: request.permission_model_id,
+                    };
+                send(socket, "AgentModelProviderSetRes", requestId, {
+                    ret: allowed ? 1 : 2,
+                });
+                return;
+            }
             if (name === "AgentSnapshotReq") {
                 const summaries = snapshot.chat_sessions.map((chat) => ({
                     ...chat,
@@ -389,7 +421,12 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 }));
                 send(socket, "AgentSnapshotRes", requestId, {
                     ret: 1,
-                    snapshot: { ...snapshot, chat_sessions: summaries },
+                    snapshot: {
+                        ...snapshot,
+                        models: provider.models,
+                        default_model_id: provider.default_model_id,
+                        chat_sessions: summaries,
+                    },
                 });
                 return;
             }

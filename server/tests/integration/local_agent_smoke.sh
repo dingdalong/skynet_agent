@@ -2,16 +2,10 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 
-env_file=${SKYNET_ENV_FILE:-server/.env}
 make -C server dev-image
-accounts=$(sh server/tests/integration/test_accounts.sh "$env_file") || exit
-eval "$accounts"
-: "${SKYNET_TEST_ADMIN_USERNAME:?请设置验收管理员账号}"
-: "${SKYNET_TEST_ADMIN_PASSWORD:?请设置验收管理员密码}"
-: "${SKYNET_TEST_USERNAME:?请设置普通验收账号}"
-: "${SKYNET_TEST_PASSWORD:?请设置普通验收密码}"
+. server/tests/integration/test_accounts.sh
 
-compose() { docker compose --env-file "$env_file" "$@"; }
+compose() { docker compose "$@"; }
 port=$(compose exec -T gateway printenv GATEWAY_PORT)
 project=$(compose exec -T app-center printenv APP_PROJECT)
 

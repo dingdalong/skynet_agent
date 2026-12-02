@@ -10,12 +10,14 @@ import {
     ChatComposerInput,
     ChatComposerDrawer,
     ChatSendButton,
+    DropdownMenu,
     HStack,
-    Selector,
+    Icon,
+    IconButton,
     Text,
     type ChatComposerInputHandle,
 } from "@astryxdesign/core";
-import { CpuChipIcon } from "@heroicons/react/24/outline";
+import { ArrowPathIcon, CpuChipIcon } from "@heroicons/react/24/outline";
 import { ProjectPicker } from "./ProjectPicker";
 import {
     creatingProject,
@@ -78,7 +80,11 @@ export function Composer({
     );
     const online = state.connection.status === "online";
     const coarsePointer = matchMedia("(pointer: coarse)").matches;
+    const modelAvailable = state.models.some(
+        (model) => model.id === (session?.model_id || state.defaultModelId),
+    );
     const canSend =
+        modelAvailable &&
         online &&
         !session?.read_only &&
         !session?.needs_workspace &&
@@ -88,51 +94,61 @@ export function Composer({
         (!!session || (!!project.id && !creating)) &&
         !active &&
         !!draft.trim();
-    const composerStatus = workspaceError
-        ? {
-              type: "error" as const,
-              message: `选择本地项目失败：${workspaceError}`,
-          }
-        : session?.read_only
-          ? {
-                type: "warning" as const,
-                message: "当前会话为只读模式，可浏览历史或新建会话继续。",
-            }
-          : session?.needs_workspace
+    const composerStatus =
+        online && !state.models.length
             ? {
                   type: "warning" as const,
-                  message: "原项目目录不可用，可在上方重建项目目录或新建会话。",
+                  message: "Agent 管理员尚未配置模型服务",
               }
-            : localDirectoryMissing
+            : workspaceError
               ? {
-                    type: "warning" as const,
-                    message:
-                        "原本地目录尚未授权，可在上方重新授权目录或新建会话。",
+                    type: "error" as const,
+                    message: `选择本地项目失败：${workspaceError}`,
                 }
-              : missingProject && (projectHint || !!draft.trim())
+              : session?.read_only
                 ? {
                       type: "warning" as const,
-                      message: creating
-                          ? "正在创建云端项目，请稍候…"
-                          : project.location === "local"
-                            ? "请先在上方选择或授权本地项目，再发送消息。"
-                            : "请先在上方选择或新建云端项目，再发送消息。",
+                      message: "当前会话为只读模式，可浏览历史或新建会话继续。",
                   }
-                : draft.length >= 30_000
+                : session?.needs_workspace
                   ? {
                         type: "warning" as const,
-                        message: `输入字数已接近上限（${draft.length.toLocaleString()} / 32,000）`,
+                        message:
+                            "原项目目录不可用，可在上方重建项目目录或新建会话。",
                     }
-                  : undefined;
+                  : localDirectoryMissing
+                    ? {
+                          type: "warning" as const,
+                          message:
+                              "原本地目录尚未授权，可在上方重新授权目录或新建会话。",
+                      }
+                    : missingProject && (projectHint || !!draft.trim())
+                      ? {
+                            type: "warning" as const,
+                            message: creating
+                                ? "正在创建云端项目，请稍候…"
+                                : project.location === "local"
+                                  ? "请先在上方选择或授权本地项目，再发送消息。"
+                                  : "请先在上方选择或新建云端项目，再发送消息。",
+                        }
+                      : draft.length >= 30_000
+                        ? {
+                              type: "warning" as const,
+                              message: `输入字数已接近上限（${draft.length.toLocaleString()} / 32,000）`,
+                          }
+                        : undefined;
+    const currentModelId =
+        changingModel?.text || session?.model_id || state.defaultModelId;
+    const currentModel = state.models.find(
+        (model) => model.id === currentModelId,
+    );
     const modelDisabledMessage = session?.read_only
         ? "只读会话不可切换模型"
         : !online
           ? "未连接时无法切换模型"
-          : !state.models.length
-            ? "暂无可用模型"
-            : changingModel
-              ? "正在切换模型…"
-              : undefined;
+          : changingModel
+            ? "正在切换模型…"
+            : undefined;
     function submit() {
         if (canSend) {
             setProjectHint(false);
@@ -250,41 +266,91 @@ export function Composer({
             }
             footerActions={
                 <HStack className="composer-options" gap={1} wrap="wrap">
-                    <Selector
-                        label="选择模型"
-                        id="agent-model"
-                        isLabelHidden
-                        size="sm"
-                        variant="ghost"
+                    <DropdownMenu
                         presentation="adaptive"
                         placement="above"
-                        startIcon={CpuChipIcon}
-                        isLoading={!!changingModel}
-                        disabledMessage={modelDisabledMessage}
-                        placeholder="等待模型"
-                        options={state.models.map((model) => ({
-                            value: model.id,
-                            label: model.name,
-                            description:
-                                model.model && model.model !== model.name
-                                    ? model.model
-                                    : undefined,
-                        }))}
-                        value={
-                            changingModel?.text ||
-                            session?.model_id ||
-                            state.defaultModelId
+                        button={{
+                            // 手机底部面板以此为标题；当前模型由按钮文字和菜单勾选标出。
+                            label: "选择模型",
+                            children:
+                                currentModel?.name ??
+                                (state.models.length
+                                    ? "请选择模型"
+                                    : "等待模型"),
+                            icon: (
+                                <Icon
+                                    icon={CpuChipIcon}
+                                    size="sm"
+                                    color="secondary"
+                                />
+                            ),
+                            endContent: (
+                                <Icon
+                                    icon="chevronDown"
+                                    size="sm"
+                                    color="secondary"
+                                />
+                            ),
+                            size: "sm",
+                            variant: "ghost",
+                            tooltip: modelDisabledMessage,
+                            isLoading: !!changingModel,
+                            isDisabled:
+                                !!session?.read_only ||
+                                !!changingModel ||
+                                !online,
+                        }}
+                        header={
+                            <HStack
+                                gap={2}
+                                hAlign="between"
+                                vAlign="center"
+                                paddingInline={3}
+                                paddingBlock={1}
+                            >
+                                <Text type="supporting" color="secondary">
+                                    模型
+                                </Text>
+                                <IconButton
+                                    label="刷新模型"
+                                    tooltip="刷新模型"
+                                    icon={
+                                        <Icon icon={ArrowPathIcon} size="sm" />
+                                    }
+                                    size="sm"
+                                    variant="ghost"
+                                    isDisabled={state.syncing}
+                                    onClick={() => void send("models.refresh")}
+                                />
+                            </HStack>
                         }
-                        isDisabled={
-                            !!session?.read_only ||
-                            !!changingModel ||
-                            !state.models.length ||
-                            !online
+                        items={
+                            state.models.length
+                                ? state.models.map((model) => ({
+                                      id: model.id,
+                                      label: model.name,
+                                      description:
+                                          model.id !== model.name
+                                              ? model.id
+                                              : undefined,
+                                      endContent:
+                                          model.id === currentModelId ? (
+                                              <Icon
+                                                  icon="check"
+                                                  size="sm"
+                                                  color="accent"
+                                                  label="当前模型"
+                                              />
+                                          ) : undefined,
+                                      onClick: () => {
+                                          if (model.id !== currentModelId)
+                                              void send("model.select", {
+                                                  id: model.id,
+                                              });
+                                      },
+                                  }))
+                                : [{ label: "暂无可用模型", isDisabled: true }]
                         }
-                        onClick={(event) =>
-                            event.currentTarget.focus({ preventScroll: true })
-                        }
-                        onChange={(id) => void send("model.select", { id })}
                     />
                 </HStack>
             }
