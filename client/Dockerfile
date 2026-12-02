@@ -1,5 +1,7 @@
-FROM node:26.7.0-trixie-slim AS deps
+FROM node:26.7.0-trixie-slim AS client-node
 WORKDIR /opt/skynet/client
+
+FROM client-node AS deps
 COPY client/package.json client/pnpm-lock.yaml client/pnpm-workspace.yaml ./
 COPY client/apps/host/package.json ./apps/host/package.json
 RUN npm install --global "$(node -p 'require("./package.json").packageManager')"
@@ -43,11 +45,17 @@ FROM nginx:1.27.5-alpine AS web
 COPY --from=web-package /opt/skynet/client/dist/web /usr/share/nginx/html
 COPY client/apps/host/web/nginx/default.conf.template /etc/nginx/templates/default.conf.template
 
-FROM mcr.microsoft.com/playwright:v1.64.1-noble AS web-test
-WORKDIR /opt/skynet/client
+FROM client-node AS web-test
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+COPY --from=deps /opt/skynet/client/node_modules/playwright-core ./node_modules/playwright-core
+RUN node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:28.5.2-cli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=deps /opt/skynet/client/node_modules ./node_modules
-COPY client ./
+# Web 夹具使用 ws 和 protobufjs；锁文件中的 protobufjs 依赖 long。
+COPY --from=deps /opt/skynet/client/node_modules/ws ./node_modules/ws
+COPY --from=deps /opt/skynet/client/node_modules/protobufjs ./node_modules/protobufjs
+COPY --from=deps /opt/skynet/client/node_modules/long ./node_modules/long
+COPY client/tooling ./tooling
 COPY common/proto ../common/proto
 
 FROM deps AS check
