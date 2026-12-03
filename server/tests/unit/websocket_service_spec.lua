@@ -161,7 +161,8 @@ describe("websocket", function()
         assert.is_nil(payload.cookie_token)
         assert.is_nil(payload.resume_token)
         assert.are.equal(
-            "skynet_session=" .. string.rep("b", 64) .. "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800; Secure",
+            "skynet_session=" ..
+            string.rep("b", 64) .. "; Path=/auth/; HttpOnly; SameSite=Strict; Max-Age=604800; Secure",
             logged.header["set-cookie"])
 
         -- 服务端临时异常不清除 Cookie。
@@ -180,15 +181,22 @@ describe("websocket", function()
         })
         assert.are.equal(200, expired.status)
         assert.are.equal("rejected", cjson.decode(expired.body).state)
-        assert.are.equal("skynet_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+        assert.are.equal("skynet_session=; Path=/auth/; HttpOnly; SameSite=Strict; Max-Age=0",
             expired.header["set-cookie"])
+
+        local previous_call = call_timeout
+        call_timeout = function() return error_code.call_fail end
+        local failed_logout = http_call(58, "/auth/logout", "POST", { ["x-skynet-auth"] = "1" })
+        assert.are.equal(503, failed_logout.status)
+        assert.is_nil(failed_logout.header["set-cookie"])
+        call_timeout = previous_call
 
         local out = http_call(57, "/auth/logout", "POST", {
             ["x-skynet-auth"] = "1",
             cookie = "skynet_session=" .. string.rep("b", 64),
         })
         assert.are.equal(200, out.status)
-        assert.are.equal("skynet_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+        assert.are.equal("skynet_session=; Path=/auth/; HttpOnly; SameSite=Strict; Max-Age=0",
             out.header["set-cookie"])
     end)
 

@@ -103,7 +103,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。接入已有部署时，先确认 Agent 已批准并运行。首次部署可从 Web [首次创建账号](#首次创建账号)，再按[首次部署 Agent](#首次部署-agent)通过 Web 应用中心批准 Agent。
 
-Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PROJECT_NAME`。从仓库根目录运行 `docker compose stop web-client` 只停止 Web；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。
+Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PROJECT_NAME`。从仓库根目录运行 `docker compose stop web-client` 只停止 Web；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。浏览器打开回环入口后会跳到该入口端口专属的 skynet-端口号.localhost 主机名，各部署分别保存登录 Cookie。
 
 ```bash
 ./server/control.sh status

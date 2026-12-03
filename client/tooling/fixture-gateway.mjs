@@ -132,7 +132,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     const buildCookie = (value, maxAge) => {
         const parts = [
             `skynet_session=${value}`,
-            "Path=/",
+            "Path=/auth/",
             "HttpOnly",
             "SameSite=Strict",
         ];

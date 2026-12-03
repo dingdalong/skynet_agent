@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { agentDocument, login, openAgent } from "./web-test-support.mjs";
 
 // The deliberately timed-out page is not watched; its runtime failure is the assertion.
-export async function verifyReleaseLimits(context, url, watch) {
+export async function verifyReleaseLimits(context, url, origin, watch) {
     const history = await context.newPage();
     const unwatch = watch(history);
     try {
@@ -45,6 +45,7 @@ export async function verifyReleaseLimits(context, url, watch) {
 
     // The probe supplies an isolated, correctly hashed fixture, never a runtime branch.
     const root = url + "/builtins/agent.skapp/";
+    const browserRoot = origin + "/builtins/agent.skapp/";
     const original = await fetch(root + "runtime.js").then((response) =>
         response.text(),
     );
@@ -65,10 +66,10 @@ export async function verifyReleaseLimits(context, url, watch) {
     manifest.files["runtime.js"] = createHash("sha256")
         .update(runtime)
         .digest("hex");
-    await context.route(root + "runtime.js", (route) =>
+    await context.route(browserRoot + "runtime.js", (route) =>
         route.fulfill({ body: runtime, contentType: "text/javascript" }),
     );
-    await context.route(root + "manifest.json", (route) =>
+    await context.route(browserRoot + "manifest.json", (route) =>
         route.fulfill({ json: manifest }),
     );
     const timed = await context.newPage();
@@ -102,7 +103,7 @@ export async function verifyReleaseLimits(context, url, watch) {
         );
     } finally {
         await timed.close();
-        await context.unroute(root + "runtime.js");
-        await context.unroute(root + "manifest.json");
+        await context.unroute(browserRoot + "runtime.js");
+        await context.unroute(browserRoot + "manifest.json");
     }
 }

@@ -22,6 +22,7 @@ Database.commands = {
     store_fields = "store_fields",
     append_once = "append_once",
     insert_user_account = "insert_user_account",
+    touch_user_session = "touch_user_session",
     insert_user_session = "insert_user_session",
     replace_user_session = "replace_user_session",
     delete_user_session = "delete_user_session",
@@ -64,13 +65,6 @@ function Database:init()
         assert(reply.ok == 1 and not reply.writeConcernError, "无法创建用户账号唯一索引")
         ensure_collection(self.db, "user_sessions")
         local sessions = self.db:runCommand("createIndexes", "user_sessions", "indexes", {
-            { key = { token_hash = 1 },      name = "token_hash",      unique = true },
-            {
-                key = { previous_token_hash = 1 },
-                name = "previous_token_hash",
-                unique = true,
-                partialFilterExpression = { previous_token_hash = { ["$type"] = "string" } }
-            },
             { key = { user_id = 1 },         name = "user_id" },
             { key = { expires_at_date = 1 }, name = "expires_at_date", expireAfterSeconds = 0 },
         }, "writeConcern", { w = 1, j = true })
@@ -231,6 +225,15 @@ function Database:replace_user_session(context, filter, document)
     assert_user_manager(context)
     return write(self.db, "update", "user_sessions", "updates",
         { q = filter, u = with_session_ttl(document), multi = false })
+end
+
+function Database:touch_user_session(context, id, now, expires)
+    assert_user_manager(context)
+    return write(self.db, "update", "user_sessions", "updates", {
+        q = { _id = id, expires_at = { ["$gt"] = now } },
+        u = { ["$max"] = { last_used_at = now, expires_at = expires, expires_at_date = bson.date(expires) } },
+        multi = false,
+    })
 end
 
 function Database:delete_user_session(context, filter)

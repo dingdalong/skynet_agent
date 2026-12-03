@@ -136,7 +136,12 @@ export function createCookieAuthClient(
             }),
         resume: () => post("resume"),
         logout: async () => {
-            await post("logout");
+            const result = await post("logout");
+            if (!result.ok)
+                throw new HostError(
+                    "logout",
+                    result.message ?? "退出未确认，请重试",
+                );
         },
     };
 }

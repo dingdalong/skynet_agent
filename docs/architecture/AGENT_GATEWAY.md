@@ -294,7 +294,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 
 按[登录协议](../../common/proto/login.proto)，`LoginReq` 需要从 `password`、`registration`、`resume_token`、`agent_ticket` 和 `session_ticket` 中选一种凭据，并可通过 `remember_me` 指定是否持久化免登录。
-持久化会话记录在平台库 `user_sessions`（仅保存令牌 SHA-256 摘要，7 天无活动过期、30 天绝对上限，单账号最多保留 32 条并淘汰最久未使用会话）；每次恢复都会轮换新令牌，为旧令牌保留 30 秒单次宽限以应对握手断网，超时或重复使用旧令牌会直接吊销会话。Web 端通过同源 HTTP 端点 `/auth/login`、`/auth/register`、`/auth/resume`、`/auth/logout` 读写 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie 并换取一次性 `session_ticket` 接入 WebSocket，防止持久化令牌进入浏览器脚本。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
+持久化会话记录在平台库 `user_sessions`（仅保存令牌 SHA-256 摘要，已认证业务请求和恢复登录均更新活动时间，7 天无活动过期、30 天绝对上限，单账号最多保留 32 条并淘汰最久未使用会话）；每次恢复都会轮换新令牌，为旧令牌保留 30 秒单次宽限以应对握手断网，超时或重复使用旧令牌会直接吊销会话。Web 端通过同源 HTTP 端点 `/auth/login`、`/auth/register`、`/auth/resume`、`/auth/logout` 读写 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie（仅发送到部署专属主机的 /auth/ 路径，浏览器最长保留至绝对期限，空闲期限由 Gateway 校验）并换取一次性 `session_ticket` 接入 WebSocket，防止持久化令牌进入浏览器脚本。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
 `AgentSnapshot.chat_sessions` 是 `ChatSession` 列表，允许为空。每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。

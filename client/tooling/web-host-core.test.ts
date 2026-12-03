@@ -437,15 +437,21 @@ describe("browser host restore", () => {
         expect(fixture.host.snapshot().user?.username).toBe("fixture");
         expect(fixture.host.snapshot().auth?.status).toBe("idle");
 
+        logout.mockRejectedValueOnce(new Error("退出未确认"));
+        await expect(fixture.host.command("logout", {})).rejects.toThrow(
+            "退出未确认",
+        );
+        expect(fixture.host.snapshot().user?.username).toBe("fixture");
+
         await fixture.host.command("logout", {});
-        expect(logout).toHaveBeenCalledTimes(1);
+        expect(logout).toHaveBeenCalledTimes(2);
         expect(fixture.host.snapshot().user).toBeNull();
 
         mode = "unavailable";
         await fixture.host.restore();
         expect(fixture.host.snapshot().auth?.status).toBe("retry");
         await fixture.host.command("auth.forget", {});
-        expect(logout).toHaveBeenCalledTimes(2);
+        expect(logout).toHaveBeenCalledTimes(3);
         expect(fixture.host.snapshot().auth?.status).toBe("idle");
 
         mode = "rejected";

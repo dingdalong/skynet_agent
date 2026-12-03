@@ -42,7 +42,7 @@ end
 local function build_cookie(value, max_age, secure)
     local parts = {
         COOKIE_NAME .. "=" .. (value or ""),
-        "Path=/",
+        "Path=/auth/",
         "HttpOnly",
         "SameSite=Strict",
     }
@@ -328,7 +328,11 @@ function Websocket:_handle_auth_http(fd, method, path, header, body)
         return
     end
     if action == "logout" then
-        rpc.call_timeout(180, ".user_manager", "http_auth", "logout", { token = cookie_token })
+        local code, result = rpc.call_timeout(180, ".user_manager", "http_auth", "logout", { token = cookie_token })
+        if code ~= error_code.succ or not result or result.ret ~= error_code.succ then
+            write_json(fd, 503, { ok = false, state = "unavailable", retryable = true, message = "退出未确认，请重试" })
+            return
+        end
         write_json(fd, 200, { ok = true }, build_cookie("", 0, secure))
         return
     end

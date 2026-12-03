@@ -619,12 +619,16 @@ public final class HostCore {
                 guard self.gateway.user != nil else { throw failure("login", "请先登录宿主应用") }
                 if command == "logout" {
                     self.loggingOut = true
-                    self.rememberSession = false
-                    self.credentials.clear()
-                    self.authState = ["status": "idle"]
-                    self.gateway.request("LoginLogoutReq", input: [:]) { _ in
+                    self.gateway.request("LoginLogoutReq", input: [:]) { result in
+                        defer { self.loggingOut = false }
+                        if case .failure(let error) = result {
+                            completion?(.failure(error))
+                            return
+                        }
+                        self.rememberSession = false
+                        self.credentials.clear()
+                        self.authState = ["status": "idle"]
                         self.gateway.close()
-                        self.loggingOut = false
                         completion?(.success(self.snapshot()))
                     }
                     return

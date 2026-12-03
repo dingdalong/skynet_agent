@@ -378,9 +378,7 @@ export class HostCore {
         }
         if (name === "auth.forget") {
             if (this.#account) return this.snapshot();
-            await this.auth
-                .logout()
-                .catch((error) => this.report("logout", error));
+            await this.auth.logout();
             this.#lastUsername = undefined;
             this.#auth = { status: "idle" };
             this.publish();
@@ -426,21 +424,15 @@ export class HostCore {
         if (!account) throw new HostError("login", "请先登录");
         if (name === "logout") {
             this.#loggingOut = true;
-            this.#lastUsername = undefined;
-            this.#auth = { status: "idle" };
-            const closing = this.endAccount();
             try {
-                await this.gateway.request("LoginLogoutReq", {});
-            } catch (error) {
-                this.report("logout", error);
-            } finally {
+                await this.auth.logout();
+                this.#lastUsername = undefined;
+                this.#auth = { status: "idle" };
                 this.gateway.close();
-                await this.auth
-                    .logout()
-                    .catch((error) => this.report("logout", error));
+                await this.endAccount();
+            } finally {
                 this.#loggingOut = false;
             }
-            await closing;
             return this.snapshot();
         }
         const id = typeof input.appId === "string" ? input.appId : "";

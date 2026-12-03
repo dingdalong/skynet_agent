@@ -102,6 +102,12 @@ describe("user_manager 持久化免登录会话", function()
                         sessions[doc._id] = table.deep_copy(doc)
                         return error_code.succ, 1
                     end
+                    if command == "touch_user_session" then
+                        local doc = sessions[args[1]]
+                        if not doc or doc.expires_at <= args[2] then return error_code.succ, 0 end
+                        doc.last_used_at, doc.expires_at = args[2], args[3]
+                        return error_code.succ, 1
+                    end
                     if command == "replace_user_session" then
                         local filter, doc = args[1], args[2]
                         local existing = sessions[filter._id]
@@ -253,7 +259,7 @@ describe("user_manager 持久化免登录会话", function()
         })
         assert.are.equal(error_code.succ, web.ret)
         assert.is_true(web.persistent)
-        assert.are.equal(7 * 86400, web.max_age)
+        assert.are.equal(30 * 86400, web.max_age)
         assert.are.equal(64, #web.cookie_token)
         assert.are.equal(64, #web.ticket)
 
@@ -284,6 +290,19 @@ describe("user_manager 持久化免登录会话", function()
         local oldest
         for index = 1, 33 do
             now_sec = now_sec + 1
+            if index == 33 then
+                local rpc = require("rpc")
+                local original = rpc.call_no_timeout
+                rpc.call_no_timeout = function(address, command, ...)
+                    if command == "insert_user_session" then return error_code.call_fail end
+                    return original(address, command, ...)
+                end
+                assert.is_false(pcall(manager.login, manager, { source = 20 }, "alice", {
+                    password = "secret-password", remember_me = true,
+                }))
+                assert.is_table(sessions[oldest])
+                rpc.call_no_timeout = original
+            end
             local created = manager:login({ source = 20 }, "alice", {
                 password = "secret-password",
                 remember_me = true,
@@ -295,5 +314,55 @@ describe("user_manager 持久化免登录会话", function()
         local count = 0
         for _ in pairs(sessions) do count = count + 1 end
         assert.are.equal(32, count)
+    end)
+
+    it("跨多次轮换仍识别旧令牌，拒绝并关闭绑定的会话", function()
+        local first = manager:login({ source = 20 }, "alice", { password = "secret-password", remember_me = true })
+        local function resume(token)
+            return manager:login({ source = 20 }, "alice", { resume_token = token })
+        end
+        local second = resume(first.resume_token)
+        assert.are.equal(error_code.succ, resume(second.resume_token).ret)
+        assert.are_not.equal(error_code.succ, resume(first.resume_token).ret)
+        assert.is_nil(sessions[first.session])
+    end)
+
+    it("轮换确认丢失后从持久记录恢复，删除失败保留退出重试能力", function()
+        local first = manager:login({ source = 20 }, "alice", { password = "secret-password", remember_me = true })
+        local rpc = require("rpc")
+        local original = rpc.call_no_timeout
+        rpc.call_no_timeout = function(address, command, ...)
+            local code, value = original(address, command, ...)
+            if command == "replace_user_session" then return error_code.call_fail end
+            return code, value
+        end
+        local function resume()
+            return manager:login({ source = 20 }, "alice", { resume_token = first.resume_token })
+        end
+        assert.is_false(pcall(resume))
+        rpc.call_no_timeout = original
+        assert.are.equal(error_code.succ, resume().ret)
+        local function logout()
+            return manager:platform_request({ source = 40 }, first.session, "LoginLogoutReq", {})
+        end
+        rpc.call_no_timeout = function(address, command, ...)
+            if command == "delete_user_session" then return error_code.call_fail end
+            return original(address, command, ...)
+        end
+        assert.is_false(pcall(logout))
+        rpc.call_no_timeout = original
+        assert.are.equal(error_code.succ, logout().ret)
+        assert.is_nil(sessions[first.session])
+    end)
+
+    it("业务请求延长空闲期且保留绝对上限", function()
+        local first = manager:login({ source = 20 }, "alice", { password = "secret-password", remember_me = true })
+        for _ = 1, 29 do
+            now_sec = now_sec + 86400
+            assert.is_true(manager:session({ source = 40 }, first.session, "agent"))
+            assert.are.equal(now_sec, sessions[first.session].last_used_at)
+        end
+        now_sec = now_sec + 86400
+        assert.is_false(manager:session({ source = 40 }, first.session, "agent"))
     end)
 end)
