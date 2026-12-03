@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
     Badge,
     Banner,
@@ -19,6 +19,7 @@ import {
     StatusDot,
     Switch,
     Text,
+    TextInput,
     VStack,
     useToast,
 } from "@astryxdesign/core";
@@ -43,6 +44,8 @@ export function Connection({
 }) {
     const [error, setError] = useState("");
     const [choosingDirectory, setChoosingDirectory] = useState(false);
+    const [workspaceQuery, setWorkspaceQuery] = useState("");
+    const [desktopQuery, setDesktopQuery] = useState("");
     const showToast = useToast();
     const connection = connectionStatusMeta(
         state.connection.status,
@@ -58,6 +61,23 @@ export function Connection({
         "retrying",
     ].includes(state.connection.status);
     const workspaces = state.local?.workspaces ?? [];
+    const visibleWorkspaces = useMemo(() => {
+        const needle = workspaceQuery.trim().toLowerCase();
+        if (!needle) return workspaces;
+        return workspaces.filter((workspace) =>
+            workspace.directory.toLowerCase().includes(needle),
+        );
+    }, [workspaces, workspaceQuery]);
+    const visibleDesktops = useMemo(() => {
+        const needle = desktopQuery.trim().toLowerCase();
+        if (!needle) return state.desktops;
+        return state.desktops.filter((desktop) =>
+            `${desktop.name ?? ""} ${desktop.id}`
+                .toLowerCase()
+                .includes(needle),
+        );
+    }, [state.desktops, desktopQuery]);
+
     const authorizeDirectory = async () => {
         setError("");
         setChoosingDirectory(true);
@@ -97,7 +117,7 @@ export function Connection({
                     />
                 }
                 content={
-                    <LayoutContent>
+                    <LayoutContent isScrollable>
                         <VStack gap={4}>
                             <Card variant="muted" padding={3}>
                                 <VStack gap={3}>
@@ -208,7 +228,7 @@ export function Connection({
                                         </HStack>
                                         <Switch
                                             label="允许其他设备使用本机工作目录"
-                                            description="开启后，其他在线客户端可通过服务器在已授权的本机目录中执行任务。"
+                                            description="开启后，其他在线客户端可在已授权目录中执行任务。"
                                             value={state.local.remoteEnabled}
                                             onChange={(enabled) => {
                                                 setError("");
@@ -223,51 +243,90 @@ export function Connection({
                                             }}
                                         />
                                         {workspaces.length > 0 ? (
-                                            <VStack gap={1.5}>
-                                                <Text
-                                                    type="supporting"
-                                                    color="secondary"
+                                            <VStack gap={2}>
+                                                <HStack
+                                                    hAlign="between"
+                                                    vAlign="center"
+                                                    gap={2}
+                                                    wrap="wrap"
                                                 >
-                                                    已授权目录（
-                                                    {workspaces.length}）
-                                                </Text>
-                                                <List
-                                                    density="compact"
-                                                    edge="flush"
-                                                    hasDividers
-                                                >
-                                                    {workspaces.map(
-                                                        (workspace) => (
-                                                            <ListItem
-                                                                key={
-                                                                    workspace.workspace_id
-                                                                }
-                                                                startContent={
-                                                                    <Icon
-                                                                        icon={
-                                                                            FolderIcon
-                                                                        }
-                                                                        size="sm"
-                                                                        color="secondary"
-                                                                    />
-                                                                }
-                                                                label={directoryBasename(
-                                                                    workspace.directory,
-                                                                )}
-                                                                description={
-                                                                    workspace.directory
-                                                                }
-                                                            />
-                                                        ),
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                    >
+                                                        已授权目录（
+                                                        {workspaces.length}）
+                                                    </Text>
+                                                    {workspaces.length > 8 && (
+                                                        <TextInput
+                                                            type="search"
+                                                            label="搜索已授权目录"
+                                                            isLabelHidden
+                                                            size="sm"
+                                                            placeholder="搜索目录…"
+                                                            startIcon="search"
+                                                            hasClear
+                                                            width={180}
+                                                            value={
+                                                                workspaceQuery
+                                                            }
+                                                            onChange={
+                                                                setWorkspaceQuery
+                                                            }
+                                                        />
                                                     )}
-                                                </List>
+                                                </HStack>
+                                                <VStack
+                                                    width="100%"
+                                                    style={
+                                                        visibleWorkspaces.length >
+                                                        6
+                                                            ? {
+                                                                  maxHeight: 240,
+                                                                  overflowY:
+                                                                      "auto",
+                                                              }
+                                                            : undefined
+                                                    }
+                                                >
+                                                    <List
+                                                        density="compact"
+                                                        edge="flush"
+                                                        hasDividers
+                                                    >
+                                                        {visibleWorkspaces.map(
+                                                            (workspace) => (
+                                                                <ListItem
+                                                                    key={
+                                                                        workspace.workspace_id
+                                                                    }
+                                                                    startContent={
+                                                                        <Icon
+                                                                            icon={
+                                                                                FolderIcon
+                                                                            }
+                                                                            size="sm"
+                                                                            color="secondary"
+                                                                        />
+                                                                    }
+                                                                    label={directoryBasename(
+                                                                        workspace.directory,
+                                                                    )}
+                                                                    description={
+                                                                        workspace.directory
+                                                                    }
+                                                                />
+                                                            ),
+                                                        )}
+                                                    </List>
+                                                </VStack>
                                             </VStack>
                                         ) : (
                                             <Text
                                                 type="supporting"
                                                 color="secondary"
                                             >
-                                                尚未授权本机目录，可点击上方按钮添加项目目录。
+                                                尚未授权本机目录。
                                             </Text>
                                         )}
                                     </VStack>
@@ -277,59 +336,94 @@ export function Connection({
                             {state.desktops.length > 0 && (
                                 <Card padding={3}>
                                     <VStack gap={2}>
-                                        <Heading level={4}>
-                                            可用桌面设备（
-                                            {state.desktops.length}）
-                                        </Heading>
-                                        <List
-                                            density="compact"
-                                            edge="flush"
-                                            hasDividers
+                                        <HStack
+                                            hAlign="between"
+                                            vAlign="center"
+                                            gap={2}
+                                            wrap="wrap"
                                         >
-                                            {state.desktops.map((desktop) => (
-                                                <ListItem
-                                                    key={desktop.id}
-                                                    startContent={
-                                                        <Icon
-                                                            icon={
-                                                                ComputerDesktopIcon
-                                                            }
-                                                            size="sm"
-                                                            color="secondary"
-                                                        />
-                                                    }
-                                                    label={
-                                                        desktop.name ||
-                                                        desktop.id
-                                                    }
-                                                    endContent={
-                                                        <HStack
-                                                            gap={1.5}
-                                                            vAlign="center"
-                                                        >
-                                                            {desktop.remote_enabled && (
-                                                                <Badge
-                                                                    variant="info"
-                                                                    label="远程可用"
-                                                                />
-                                                            )}
-                                                            <StatusDot
-                                                                variant={
-                                                                    desktop.online
-                                                                        ? "success"
-                                                                        : "neutral"
-                                                                }
-                                                                label={
-                                                                    desktop.online
-                                                                        ? "在线"
-                                                                        : "离线"
-                                                                }
-                                                            />
-                                                        </HStack>
-                                                    }
+                                            <Heading level={4}>
+                                                可用桌面设备（
+                                                {state.desktops.length}）
+                                            </Heading>
+                                            {state.desktops.length > 8 && (
+                                                <TextInput
+                                                    type="search"
+                                                    label="搜索桌面设备"
+                                                    isLabelHidden
+                                                    size="sm"
+                                                    placeholder="搜索设备…"
+                                                    startIcon="search"
+                                                    hasClear
+                                                    width={180}
+                                                    value={desktopQuery}
+                                                    onChange={setDesktopQuery}
                                                 />
-                                            ))}
-                                        </List>
+                                            )}
+                                        </HStack>
+                                        <VStack
+                                            width="100%"
+                                            style={
+                                                visibleDesktops.length > 6
+                                                    ? {
+                                                          maxHeight: 240,
+                                                          overflowY: "auto",
+                                                      }
+                                                    : undefined
+                                            }
+                                        >
+                                            <List
+                                                density="compact"
+                                                edge="flush"
+                                                hasDividers
+                                            >
+                                                {visibleDesktops.map(
+                                                    (desktop) => (
+                                                        <ListItem
+                                                            key={desktop.id}
+                                                            startContent={
+                                                                <Icon
+                                                                    icon={
+                                                                        ComputerDesktopIcon
+                                                                    }
+                                                                    size="sm"
+                                                                    color="secondary"
+                                                                />
+                                                            }
+                                                            label={
+                                                                desktop.name ||
+                                                                desktop.id
+                                                            }
+                                                            endContent={
+                                                                <HStack
+                                                                    gap={1.5}
+                                                                    vAlign="center"
+                                                                >
+                                                                    {desktop.remote_enabled && (
+                                                                        <Badge
+                                                                            variant="info"
+                                                                            label="远程可用"
+                                                                        />
+                                                                    )}
+                                                                    <StatusDot
+                                                                        variant={
+                                                                            desktop.online
+                                                                                ? "success"
+                                                                                : "neutral"
+                                                                        }
+                                                                        label={
+                                                                            desktop.online
+                                                                                ? "在线"
+                                                                                : "离线"
+                                                                        }
+                                                                    />
+                                                                </HStack>
+                                                            }
+                                                        />
+                                                    ),
+                                                )}
+                                            </List>
+                                        </VStack>
                                     </VStack>
                                 </Card>
                             )}

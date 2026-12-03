@@ -79,11 +79,77 @@ describe("browser runtime and presentation", () => {
         expect(toolbarItems("agent", [{ id: "new", label: "新建" }])).toEqual([
             { id: "new", label: "新建" },
         ]);
+        expect(
+            toolbarItems("agent", [
+                {
+                    id: "sidebar",
+                    label: "会话列表",
+                    icon: "sidebar",
+                    placement: "start",
+                    selected: true,
+                },
+                {
+                    id: "refresh",
+                    label: "刷新",
+                    icon: "refresh",
+                    placement: "end",
+                    spinning: true,
+                    badge: 2,
+                },
+            ]),
+        ).toEqual([
+            {
+                id: "sidebar",
+                label: "会话列表",
+                icon: "sidebar",
+                placement: "start",
+                selected: true,
+            },
+            {
+                id: "refresh",
+                label: "刷新",
+                icon: "refresh",
+                placement: "end",
+                spinning: true,
+                badge: 2,
+            },
+        ]);
+        expect(() =>
+            toolbarItems("agent", [
+                { id: "bad", label: "坏图标", icon: "hack" },
+            ]),
+        ).toThrow();
+        expect(() =>
+            toolbarItems("agent", [
+                { id: "bad", label: "坏位置", placement: "middle" },
+            ]),
+        ).toThrow();
         expect(() =>
             toolbarItems("agent", [
                 { id: "new", label: "新建", privileged: true },
             ]),
         ).toThrow();
+        const styledHtml = appPresentation(
+            source,
+            "current",
+            {
+                appId: "agent",
+                state: null,
+                revision: 1,
+                generation: 1,
+                apps: [],
+                error: null,
+                preferences: {
+                    appearance: "light",
+                    wallpaper: "coast",
+                    reduceMotion: false,
+                },
+            },
+            "http://127.0.0.1:18788",
+            "body { color: inherit; }",
+        );
+        expect(styledHtml).toContain('<style id="skynet-app-styles">');
+        expect(styledHtml).toContain("body { color: inherit; }");
     });
 
     it("clips non-top-layer overlays in the owning pane without clipping the modal", () => {

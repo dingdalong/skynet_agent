@@ -204,6 +204,7 @@ export class HostCore {
             throw new HostError("app", "应用视图已失效");
         return {
             html: actor.entry.html,
+            styles: actor.entry.styles ?? "",
             name: actor.entry.name,
             snapshot: this.appSnapshot(actor),
         };

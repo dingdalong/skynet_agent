@@ -12,12 +12,16 @@ export function useLauncherMotion(
     root: RefObject<HTMLElement | null>,
     reduceMotion: boolean,
     layoutKey: string,
+    skipDockFlip = false,
 ) {
     const positions = useRef(new Map<string, Position>());
     const landing = useRef<{ id: string; x: number; y: number } | null>(null);
+    const wasSkippingDock = useRef(false);
     useLayoutEffect(() => {
         const screen = root.current;
         if (!screen) return;
+        let justFinishedDockGap = wasSkippingDock.current && !skipDockFlip;
+        wasSkippingDock.current = skipDockFlip;
         const measure = () => {
             const seen = new Set<string>();
             const reduced =
@@ -29,6 +33,7 @@ export function useLauncherMotion(
                 const id = slot.dataset.launcher!;
                 const element = slot.firstElementChild as HTMLElement;
                 const rect = slot.getBoundingClientRect();
+                const inDock = slot.hasAttribute("data-dock-slot");
                 const scroll =
                     slot.closest<HTMLElement>("[data-drop-area]")?.scrollTop ??
                     0;
@@ -53,12 +58,21 @@ export function useLauncherMotion(
                         : createAnimator(element);
                 positions.current.set(id, { x, y, element, animator });
                 if (from) landing.current = null;
+                // While Dock slots are smoothly expanding/collapsing their gap width—and on
+                // the settle commit right after that transition completes—keep Dock icons synced
+                // to their CSS flex coordinates instead of re-running FLIP from the old position.
+                if (inDock && (skipDockFlip || justFinishedDockGap) && !from) {
+                    if (skipDockFlip) animator.set({ x: 0, y: 0 });
+                    continue;
+                }
                 if (!reduced && (from || last)) {
-                    const button = element.querySelector("button")!;
+                    const button = element.querySelector("button");
                     animator.set({
                         x: from ? from.x - x : last!.x + (offset?.x ?? 0) - x,
                         y: from
-                            ? from.y - rect.top - button.offsetHeight / 2
+                            ? from.y -
+                              rect.top -
+                              (button?.offsetHeight ?? 60) / 2
                             : last!.y + (offset?.y ?? 0) - y,
                     });
                     void animator.animate({ x: 0, y: 0 });
@@ -73,10 +87,11 @@ export function useLauncherMotion(
             }
         };
         measure();
+        justFinishedDockGap = false;
         const observer = new ResizeObserver(measure);
         observer.observe(screen);
         return () => observer.disconnect();
-    }, [root, layoutKey, reduceMotion]);
+    }, [root, layoutKey, reduceMotion, skipDockFlip]);
     useLayoutEffect(
         () => () => {
             for (const position of positions.current.values())

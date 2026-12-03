@@ -16,6 +16,10 @@ import { InternationalizationProvider } from "@astryxdesign/core/i18n";
 import chinese from "@astryxdesign/core/locales/zh-CN.generated.js";
 import { neutralTheme } from "@astryxdesign/theme-neutral/built";
 import { createHostStore } from "../../../packages/host-bridge/src";
+import {
+    collectShellOverlays,
+    OVERLAY_SELECTOR,
+} from "../../../packages/workspace/src/overlays";
 import { Workspace } from "../../../packages/workspace/src/Workspace";
 import { Login, type GatewayInput } from "./Login";
 import type {
@@ -24,6 +28,7 @@ import type {
     WorkspaceHostMessage,
 } from "@skynet/contracts";
 import { tokens, hostTheme } from "@skynet/tokens";
+import { installAutoHideScrollbars } from "../../../packages/tokens/scrollbars";
 import "@astryxdesign/core/reset.css";
 import "@astryxdesign/core/astryx.css";
 import "@astryxdesign/theme-neutral/theme.css";
@@ -43,8 +48,7 @@ async function readRegistrationStatus(post: HostPost, url: string) {
         return status;
     throw Error("服务器未返回有效注册状态");
 }
-const overlaySelector =
-    'dialog[open], [role="menu"], [data-toast-id], [data-workspace-overlay]';
+
 function createWorkspaceStore(post: HostPost) {
     return createHostStore({
         async command(name, input) {
@@ -101,12 +105,20 @@ export function WorkspaceShell({
     const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [toolbars, setToolbars] = useState<Record<string, PaneToolbar>>({});
+    const [previews, setPreviews] = useState<Record<string, string>>({});
+
+    useEffect(() => installAutoHideScrollbars(), []);
+
     useLayoutEffect(() => {
         const surfaces = (event: Event) =>
             setErrors((event as CustomEvent<Record<string, string>>).detail);
         const controls = (event: Event) =>
             setToolbars(
                 (event as CustomEvent<Record<string, PaneToolbar>>).detail,
+            );
+        const previewUpdate = (event: Event) =>
+            setPreviews(
+                (event as CustomEvent<Record<string, string>>).detail ?? {},
             );
         const windowControls = (event: Event) => {
             const { end, height } = (
@@ -121,16 +133,47 @@ export function WorkspaceShell({
                 `${height}px`,
             );
         };
+        const safeArea = (event: Event) => {
+            const detail = (
+                event as CustomEvent<{
+                    top?: number;
+                    bottom?: number;
+                    left?: number;
+                    right?: number;
+                }>
+            ).detail;
+            if (!detail) return;
+            document.documentElement.style.setProperty(
+                "--safe-area-top",
+                `${detail.top ?? 0}px`,
+            );
+            document.documentElement.style.setProperty(
+                "--safe-area-bottom",
+                `${detail.bottom ?? 0}px`,
+            );
+            document.documentElement.style.setProperty(
+                "--safe-area-left",
+                `${detail.left ?? 0}px`,
+            );
+            document.documentElement.style.setProperty(
+                "--safe-area-right",
+                `${detail.right ?? 0}px`,
+            );
+        };
         window.addEventListener("workspace:errors", surfaces);
         window.addEventListener("workspace:toolbars", controls);
+        window.addEventListener("workspace:previews", previewUpdate);
         window.addEventListener("workspace:windowControls", windowControls);
+        window.addEventListener("workspace:safeArea", safeArea);
         return () => {
             window.removeEventListener("workspace:errors", surfaces);
             window.removeEventListener("workspace:toolbars", controls);
+            window.removeEventListener("workspace:previews", previewUpdate);
             window.removeEventListener(
                 "workspace:windowControls",
                 windowControls,
             );
+            window.removeEventListener("workspace:safeArea", safeArea);
         };
     }, []);
     useLayoutEffect(() => {
@@ -139,6 +182,10 @@ export function WorkspaceShell({
         document.documentElement.dataset.reduceMotion = String(
             preferences.reduceMotion,
         );
+        if (snapshot.capabilities?.platform) {
+            document.documentElement.dataset.platform =
+                snapshot.capabilities.platform;
+        }
         const media = matchMedia("(prefers-color-scheme: dark)");
         const sync = () => {
             const frames: Record<string, DOMRect> = {};
@@ -160,56 +207,7 @@ export function WorkspaceShell({
                 )
                     .filter((rect) => rect.width > 0 && rect.height > 0)
                     .map((rect) => rect.toJSON());
-            const matchedOverlays = Array.from(
-                document.querySelectorAll<HTMLElement>(overlaySelector),
-            ).filter((element) => {
-                const rect = element.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0;
-            });
-            const topOverlays = matchedOverlays.filter(
-                (element) =>
-                    !matchedOverlays.some(
-                        (other) => other !== element && other.contains(element),
-                    ),
-            );
-            const overlays = topOverlays.flatMap((element) => {
-                const outer = element.getBoundingClientRect();
-                const surface = element.matches("[data-toast-id]")
-                    ? (element.querySelector<HTMLElement>(".astryx-toast") ??
-                      element)
-                    : element;
-                const inner =
-                    surface === element
-                        ? outer
-                        : surface.getBoundingClientRect();
-                const x = Math.max(outer.x, inner.x);
-                const y = Math.max(outer.y, inner.y);
-                const width = Math.min(outer.right, inner.right) - x;
-                const height = Math.min(outer.bottom, inner.bottom) - y;
-                if (width <= 0 || height <= 0) return [];
-                const radius =
-                    parseFloat(getComputedStyle(surface).borderTopLeftRadius) ||
-                    0;
-                return [
-                    {
-                        x,
-                        y,
-                        width,
-                        height,
-                        radius,
-                        capture: element.matches('dialog[open], [role="menu"]'),
-                        // Only showModal() dialogs and open popovers render above iframes.
-                        topLayer:
-                            (CSS.supports("selector(:modal)") &&
-                                element.matches(":modal")) ||
-                            (CSS.supports("selector(:popover-open)") &&
-                                !!element.closest(":popover-open")),
-                    },
-                ];
-            });
-            const modal = topOverlays.some((element) =>
-                element.matches("dialog[open]"),
-            );
+            const { overlays, modal } = collectShellOverlays(document);
             void post({
                 kind: "layout",
                 frames,
@@ -236,12 +234,16 @@ export function WorkspaceShell({
                 observer.observe(slot),
             );
             document
-                .querySelectorAll(overlaySelector)
+                .querySelectorAll(OVERLAY_SELECTOR)
                 .forEach((overlay) => observer.observe(overlay));
             document
                 .querySelectorAll("[data-toast-id] .astryx-toast")
                 .forEach((toast) => observer.observe(toast));
             sync();
+        };
+        const onToggle = () => {
+            observe();
+            requestAnimationFrame(sync);
         };
         const mutation = new MutationObserver((records) => {
             if (
@@ -264,18 +266,22 @@ export function WorkspaceShell({
                 "aria-expanded",
                 "open",
                 "class",
+                "popover",
+                "role",
                 "data-toast-id",
                 "data-workspace-overlay",
             ],
         });
         observe();
         media.addEventListener("change", sync);
+        document.addEventListener("toggle", onToggle, true);
         document.addEventListener("transitionend", sync, true);
         document.addEventListener("animationend", sync, true);
         return () => {
             observer.disconnect();
             mutation.disconnect();
             media.removeEventListener("change", sync);
+            document.removeEventListener("toggle", onToggle, true);
             document.removeEventListener("transitionend", sync, true);
             document.removeEventListener("animationend", sync, true);
         };
@@ -315,6 +321,7 @@ export function WorkspaceShell({
                             snapshot={snapshot}
                             errors={errors}
                             toolbars={toolbars}
+                            previews={previews}
                             activate={(appId, presentationId, action) => {
                                 void post({
                                     kind: "toolbarAction",

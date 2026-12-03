@@ -24,6 +24,7 @@ import "@astryxdesign/core/astryx.css";
 import "@astryxdesign/theme-neutral/theme.css";
 import "./viewport.css";
 import type { AppSnapshot, Json, PaneToolbarItem } from "@skynet/contracts";
+import { installAutoHideScrollbars } from "../../tokens/scrollbars";
 import { getSnapshot, refreshSnapshot, request, subscribe } from "./bridge";
 
 let presentationReady = false;
@@ -93,11 +94,16 @@ export function usePaneToolbar(
 
 export function AppBoundary({ children }: { children: ReactNode }) {
     const snapshot = useSyncExternalStore(subscribe, getSnapshot);
+    useEffect(() => installAutoHideScrollbars(), []);
     useLayoutEffect(() => {
         document.documentElement.dataset.reduceMotion = String(
             snapshot?.preferences.reduceMotion ?? false,
         );
-    }, [snapshot?.preferences.reduceMotion]);
+        if (snapshot?.capabilities?.platform) {
+            document.documentElement.dataset.platform =
+                snapshot.capabilities.platform;
+        }
+    }, [snapshot?.preferences.reduceMotion, snapshot?.capabilities?.platform]);
     return (
         <Theme
             theme={neutralTheme}

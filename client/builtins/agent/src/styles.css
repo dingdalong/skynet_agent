@@ -95,7 +95,6 @@
     }
 }
 @media (max-height: 320px) {
-    .agent-conversation-header,
     .agent-welcome-subtitle,
     .agent-welcome-badges,
     .agent-welcome-cards {

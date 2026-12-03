@@ -1,7 +1,9 @@
-import type { ReactNode } from "react";
-import { Banner, Button, EmptyState, VStack } from "@astryxdesign/core";
+import { useEffect, useState, type ReactNode } from "react";
+import { Banner, Button, EmptyState, HStack, VStack } from "@astryxdesign/core";
 import { AppGallery, DiscoverSkeletonGrid } from "./AppCenterViews";
 import type { StoreApp } from "./presentation";
+
+const PAGE_SIZE = 24;
 
 export function DiscoverPage({
     items,
@@ -22,6 +24,13 @@ export function DiscoverPage({
     onSelect: (item: StoreApp) => void;
     action: (item: StoreApp) => ReactNode;
 }) {
+    const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+    useEffect(() => {
+        setVisibleLimit(PAGE_SIZE);
+    }, [query]);
+    const visibleItems = items.slice(0, visibleLimit);
+    const remaining = items.length - visibleItems.length;
+
     return (
         <VStack gap={4} width="100%">
             {updates > 0 && (
@@ -41,14 +50,30 @@ export function DiscoverPage({
             {loading ? (
                 <DiscoverSkeletonGrid />
             ) : items.length ? (
-                <AppGallery items={items} onSelect={onSelect} action={action} />
+                <VStack gap={4} width="100%">
+                    <AppGallery
+                        items={visibleItems}
+                        onSelect={onSelect}
+                        action={action}
+                    />
+                    {remaining > 0 && (
+                        <HStack hAlign="center" width="100%">
+                            <Button
+                                label={`显示更多（剩余 ${remaining} 项）`}
+                                size="sm"
+                                variant="secondary"
+                                onClick={() =>
+                                    setVisibleLimit((n) => n + PAGE_SIZE)
+                                }
+                            />
+                        </HStack>
+                    )}
+                </VStack>
             ) : (
                 <EmptyState
                     title={query ? "没有找到匹配的应用" : "暂无可探索的应用"}
                     description={
-                        query
-                            ? "试试更换名称、简介或版本关键词。"
-                            : "获批的应用会出现在这里。"
+                        query ? "试试更换关键词。" : "获批的应用会出现在这里。"
                     }
                     actions={
                         query && (

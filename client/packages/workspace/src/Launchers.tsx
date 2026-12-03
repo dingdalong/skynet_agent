@@ -1,4 +1,10 @@
-import { useRef, useState, type PointerEvent } from "react";
+import {
+    useEffect,
+    useLayoutEffect,
+    useRef,
+    useState,
+    type PointerEvent,
+} from "react";
 import {
     Avatar,
     Button,
@@ -40,13 +46,14 @@ import { useLauncherMotion } from "./useLauncherMotion";
 import "./launcher.css";
 
 const launcherIconSize = 60;
+const dockSlotHalfGap = 6;
 
 export function AppArtwork({
     app,
     size = launcherIconSize,
 }: {
     app: AppSummary;
-    size?: 24 | typeof launcherIconSize;
+    size?: number;
 }) {
     const agent = app.source === "builtin" && app.id === "agent";
     const glyph = agent
@@ -80,12 +87,57 @@ type Gesture = {
     centerAt: ReturnType<typeof launcherDragCenter>;
     active: boolean;
 };
+type DockSlotPhase =
+    "entering" | "opening" | "present" | "leaving-hold" | "leaving";
+type DockSlot = { id: string; phase: DockSlotPhase };
+
+function reconcileDockSlots(
+    previous: DockSlot[],
+    target: string[],
+    reduceMotion: boolean,
+): DockSlot[] {
+    if (reduceMotion) {
+        return target.map((id) => ({ id, phase: "present" }));
+    }
+    const targetSet = new Set(target);
+    const prevById = new Map(previous.map((slot) => [slot.id, slot]));
+    const nextPresent: DockSlot[] = target.map((id) => {
+        const existing = prevById.get(id);
+        if (!existing) return { id, phase: "entering" };
+        if (existing.phase === "leaving" || existing.phase === "leaving-hold") {
+            return { id, phase: "opening" };
+        }
+        return existing;
+    });
+
+    // Keep vacated Dock slots in place briefly as blank space, then smoothly collapse them
+    // so remaining icons and the glass pill move together in lockstep like macOS Dock.
+    const result = [...nextPresent];
+    previous.forEach((slot, index) => {
+        if (targetSet.has(slot.id)) return;
+        const nextPhase: DockSlotPhase =
+            slot.phase === "leaving" ? "leaving" : "leaving-hold";
+        let insertAt = result.length;
+        for (let i = index + 1; i < previous.length; i += 1) {
+            const anchorIndex = result.findIndex(
+                (item) => item.id === previous[i].id,
+            );
+            if (anchorIndex >= 0) {
+                insertAt = anchorIndex;
+                break;
+            }
+        }
+        result.splice(insertAt, 0, { id: slot.id, phase: nextPhase });
+    });
+    return result;
+}
 
 export function Launchers({
     snapshot,
     execute,
     embedded = false,
     compact = false,
+    animateEnter = false,
     onOpenPalette,
     onRequestLogout,
 }: {
@@ -96,12 +148,14 @@ export function Launchers({
     ) => Promise<boolean>;
     embedded?: boolean;
     compact?: boolean;
+    animateEnter?: boolean;
     onOpenPalette?: () => void;
     onRequestLogout?: () => void;
 }) {
     const { apps, workspace, preferences } = snapshot;
     const hasSettings = apps.some((entry) => entry.id === "settings");
     const root = useRef<HTMLElement>(null);
+    const dockRowRef = useRef<HTMLElement>(null);
     const gesture = useRef<Gesture | null>(null);
     const suppressClick = useRef(false);
     const [placement, setPlacement] = useState<Placement | null>(null);
@@ -111,16 +165,119 @@ export function Launchers({
         y: number;
     } | null>(null);
     const [notice, setNotice] = useState("");
+    const [dockRowWidth, setDockRowWidth] = useState(0);
+
     const layout = placement
         ? previewPlacement(workspace, placement.id, placement)
         : workspace;
     const desktop = embedded
         ? [...workspace.desktop, ...workspace.dock]
         : layout.desktop;
+
+    const systemReduceMotion =
+        typeof matchMedia === "function" &&
+        matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduceMotion = preferences.reduceMotion || systemReduceMotion;
+
+    const [dockSlots, setDockSlots] = useState<DockSlot[]>(() =>
+        layout.dock.map((id) => ({ id, phase: "present" })),
+    );
+    const dockKey = layout.dock.join("\0");
+
+    useLayoutEffect(() => {
+        setDockSlots((previous) =>
+            reconcileDockSlots(previous, layout.dock, reduceMotion),
+        );
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- dockKey captures layout.dock order/items
+    }, [dockKey, reduceMotion]);
+
+    const dockPhaseKey = dockSlots
+        .map((slot) => `${slot.id}:${slot.phase}`)
+        .join(",");
+
+    useEffect(() => {
+        const hasPendingFrame = dockSlots.some(
+            (slot) =>
+                slot.phase === "entering" || slot.phase === "leaving-hold",
+        );
+        if (!hasPendingFrame) return;
+        let frame2 = 0;
+        const frame1 = requestAnimationFrame(() => {
+            frame2 = requestAnimationFrame(() => {
+                setDockSlots((previous) =>
+                    previous.map((slot) =>
+                        slot.phase === "entering"
+                            ? { ...slot, phase: "opening" }
+                            : slot.phase === "leaving-hold"
+                              ? { ...slot, phase: "leaving" }
+                              : slot,
+                    ),
+                );
+            });
+        });
+        return () => {
+            cancelAnimationFrame(frame1);
+            cancelAnimationFrame(frame2);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- dockPhaseKey captures every slot phase transition
+    }, [dockPhaseKey]);
+
+    useEffect(() => {
+        const hasTransitioning = dockSlots.some(
+            (slot) => slot.phase === "opening" || slot.phase === "leaving",
+        );
+        if (!hasTransitioning) return;
+        const timer = window.setTimeout(() => {
+            setDockSlots((previous) =>
+                previous
+                    .filter((slot) => slot.phase !== "leaving")
+                    .map((slot) =>
+                        slot.phase === "opening"
+                            ? { ...slot, phase: "present" }
+                            : slot,
+                    ),
+            );
+        }, 260);
+        return () => window.clearTimeout(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- dockPhaseKey captures every slot phase transition
+    }, [dockPhaseKey]);
+
+    useLayoutEffect(() => {
+        const row = dockRowRef.current;
+        if (!row) return;
+        const measure = () => setDockRowWidth(row.clientWidth);
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(row);
+        return () => observer.disconnect();
+    }, [embedded]);
+
+    const visibleDockCount = Math.max(
+        1,
+        dockSlots.filter((slot) => slot.phase !== "leaving").length,
+    );
+    // Shrink Dock tiles automatically when many apps are pinned, just like macOS Dock,
+    // so the Dock never overflows or shows scrollbars.
+    const dockIconSize =
+        dockRowWidth > 0
+            ? Math.max(
+                  36,
+                  Math.min(
+                      launcherIconSize,
+                      Math.floor(
+                          (dockRowWidth - 20 - visibleDockCount * 12) /
+                              visibleDockCount,
+                      ),
+                  ),
+              )
+            : launcherIconSize;
+
+    const dockAnimatingGap = dockSlots.some((slot) => slot.phase !== "present");
     const landing = useLauncherMotion(
         root,
         preferences.reduceMotion,
-        JSON.stringify([desktop, layout.dock, lifted?.app.id]),
+        JSON.stringify([desktop, dockPhaseKey, lifted?.app.id]),
+        dockAnimatingGap,
     );
     const byId = new Map(apps.map((app) => [app.id, app]));
     const move = (id: string, destination: Destination) => {
@@ -201,16 +358,36 @@ export function Launchers({
         if (root.current?.hasPointerCapture(source.pointer))
             root.current.releasePointerCapture(source.pointer);
     };
-    const launcher = (id: string, docked: boolean) => {
+    const launcher = (
+        id: string,
+        docked: boolean,
+        slotPhase: DockSlotPhase = "present",
+    ) => {
         const app = byId.get(id);
         if (!app) return null;
         const running = docked && workspace.recent.includes(id);
+        const isLeaving =
+            slotPhase === "leaving" || slotPhase === "leaving-hold";
+        const isCollapsed = slotPhase === "entering" || slotPhase === "leaving";
+        const size = docked ? dockIconSize : launcherIconSize;
         return (
             <VStack
                 key={id}
-                data-launcher={id}
+                data-launcher={isLeaving ? undefined : id}
+                data-dock-slot={docked ? slotPhase : undefined}
                 align="center"
-                width={docked ? launcherIconSize : 78}
+                width={docked ? (isCollapsed ? 0 : size) : 78}
+                style={
+                    docked
+                        ? {
+                              flexShrink: 0,
+                              marginInline: isCollapsed
+                                  ? 0
+                                  : `${dockSlotHalfGap}px`,
+                              pointerEvents: isLeaving ? "none" : undefined,
+                          }
+                        : undefined
+                }
             >
                 <VStack
                     as={docked ? "div" : "label"}
@@ -218,20 +395,24 @@ export function Launchers({
                     gap={docked ? 1 : 2}
                     style={{
                         visibility:
-                            lifted?.app.id === id ? "hidden" : undefined,
+                            lifted?.app.id === id ||
+                            isLeaving ||
+                            slotPhase === "entering"
+                                ? "hidden"
+                                : undefined,
                     }}
                 >
                     <Button
-                        data-launcher-button=""
+                        data-launcher-button={isLeaving ? undefined : ""}
                         label={app.name}
                         tooltip={docked ? app.name : undefined}
                         aria-description={running ? "已打开" : undefined}
                         variant="ghost"
                         elevation="low"
-                        width={launcherIconSize}
+                        width={size}
                         isDisabled={embedded && workspace.panes.includes(id)}
                         style={{
-                            height: launcherIconSize,
+                            height: size,
                             padding: 0,
                             touchAction: embedded ? undefined : "none",
                         }}
@@ -253,7 +434,7 @@ export function Launchers({
                                     event.currentTarget.getBoundingClientRect(),
                                     event.clientX,
                                     event.clientY,
-                                    launcherIconSize,
+                                    size,
                                 ),
                                 active: false,
                             };
@@ -266,7 +447,7 @@ export function Launchers({
                                 void execute("open", { appId: id });
                         }}
                     >
-                        <AppArtwork app={app} />
+                        <AppArtwork app={app} size={size} />
                     </Button>
                     {docked ? (
                         <HStack
@@ -290,9 +471,12 @@ export function Launchers({
     return (
         <VStack
             ref={root}
+            className={
+                !embedded && animateEnter ? "skynet-pane-enter" : undefined
+            }
             height="100%"
-            gap={3}
-            padding={3}
+            gap={embedded ? 3 : 0}
+            padding={embedded ? 3 : 0}
             style={{
                 minHeight: 0,
                 background: `var(--wallpaper-${preferences.wallpaper})`,
@@ -319,6 +503,14 @@ export function Launchers({
             {!embedded && (
                 <Toolbar
                     label="桌面"
+                    style={{
+                        paddingBlockStart:
+                            "var(--safe-area-top, env(safe-area-inset-top, 0px))",
+                        paddingInlineStart:
+                            "var(--safe-area-left, env(safe-area-inset-left, 0px))",
+                        paddingInlineEnd:
+                            "var(--safe-area-right, env(safe-area-inset-right, 0px))",
+                    }}
                     onFocus={(event) => {
                         const target = event.target as HTMLElement;
                         if (
@@ -469,60 +661,85 @@ export function Launchers({
                 />
             )}
             <VStack
-                aria-label={embedded ? "选择应用" : "主屏幕"}
-                role="group"
-                align="center"
-                paddingBlock={4}
-                isScrollable
-                style={{ flex: 1, minHeight: 0 }}
-                data-drop-area="desktop"
+                gap={3}
+                style={{
+                    flex: 1,
+                    minHeight: 0,
+                    paddingBlockStart: embedded
+                        ? undefined
+                        : "var(--spacing-3)",
+                    paddingBlockEnd: embedded
+                        ? undefined
+                        : "max(var(--spacing-3), var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
+                    paddingInlineStart: embedded
+                        ? undefined
+                        : "max(var(--spacing-3), var(--safe-area-left, env(safe-area-inset-left, 0px)))",
+                    paddingInlineEnd: embedded
+                        ? undefined
+                        : "max(var(--spacing-3), var(--safe-area-right, env(safe-area-inset-right, 0px)))",
+                }}
             >
-                <Grid
-                    width="100%"
-                    style={{ maxWidth: "58rem" }}
-                    columns={{ minWidth: 94, max: 6, repeat: "fill" }}
-                    gap={3}
-                    rowGap={6}
-                    justify="center"
+                <VStack
+                    aria-label={embedded ? "选择应用" : "主屏幕"}
+                    role="group"
+                    align="center"
+                    paddingBlock={4}
+                    isScrollable
+                    style={{ flex: 1, minHeight: 0 }}
+                    data-drop-area="desktop"
                 >
-                    {desktop.map((id) => launcher(id, false))}
-                </Grid>
-            </VStack>
-            {!embedded && (
-                <HStack
-                    justify="center"
-                    paddingBlockEnd={2}
-                    style={{ containerType: "inline-size" }}
-                >
-                    <Card
-                        role="group"
-                        aria-label="Dock"
-                        padding={2}
-                        variant="transparent"
-                        elevation="med"
-                        width={
-                            layout.dock.length
-                                ? `calc(2 * var(--dock-inset) + ${layout.dock.length * launcherIconSize}px + ${layout.dock.length - 1} * var(--spacing-3))`
-                                : "4.5rem"
-                        }
-                        maxWidth="100%"
-                        data-drop-area="dock"
+                    <Grid
+                        width="100%"
+                        style={{ maxWidth: "58rem" }}
+                        columns={{ minWidth: 94, max: 6, repeat: "fill" }}
+                        gap={3}
+                        rowGap={6}
+                        justify="center"
                     >
-                        <HStack
-                            justify="center"
-                            align="center"
-                            gap={3}
-                            wrap="wrap"
-                            width="max-content"
-                            maxWidth="calc(100cqw - 2 * var(--dock-inset))"
-                            paddingBlockStart={layout.dock.length ? 2 : 0}
-                            style={{ minHeight: 64 }}
+                        {desktop.map((id) => launcher(id, false))}
+                    </Grid>
+                </VStack>
+                {!embedded && (
+                    <HStack
+                        ref={dockRowRef}
+                        justify="center"
+                        paddingBlockEnd={2}
+                        width="100%"
+                        style={{ overflow: "visible" }}
+                    >
+                        <Card
+                            role="group"
+                            aria-label="Dock"
+                            padding={2}
+                            variant="transparent"
+                            elevation="med"
+                            width="fit-content"
+                            maxWidth="100%"
+                            data-drop-area="dock"
+                            style={{ overflow: "visible" }}
                         >
-                            {layout.dock.map((id) => launcher(id, true))}
-                        </HStack>
-                    </Card>
-                </HStack>
-            )}
+                            <HStack
+                                justify="center"
+                                align="end"
+                                gap={0}
+                                wrap="nowrap"
+                                width="fit-content"
+                                paddingBlockStart={2}
+                                style={{
+                                    minWidth:
+                                        dockIconSize + dockSlotHalfGap * 2,
+                                    minHeight: dockIconSize + 16,
+                                    overflow: "visible",
+                                }}
+                            >
+                                {dockSlots.map((slot) =>
+                                    launcher(slot.id, true, slot.phase),
+                                )}
+                            </HStack>
+                        </Card>
+                    </HStack>
+                )}
+            </VStack>
             {lifted && (
                 <HStack
                     aria-hidden="true"

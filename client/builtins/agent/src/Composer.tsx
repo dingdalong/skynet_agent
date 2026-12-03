@@ -315,7 +315,15 @@ export function Composer({
                                     label="刷新模型"
                                     tooltip="刷新模型"
                                     icon={
-                                        <Icon icon={ArrowPathIcon} size="sm" />
+                                        <Icon
+                                            icon={ArrowPathIcon}
+                                            size="sm"
+                                            className={
+                                                state.syncing
+                                                    ? "skynet-spin"
+                                                    : undefined
+                                            }
+                                        />
                                     }
                                     size="sm"
                                     variant="ghost"

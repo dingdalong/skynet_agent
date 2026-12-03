@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
     Button,
     EmptyState,
@@ -12,6 +13,8 @@ import {
 import { appSourceLabel, formatPackageSize } from "@skynet/contracts";
 import { AppMoreMenu, StoreActionButton } from "./AppPage";
 import type { StoreApp } from "./presentation";
+
+const PAGE_SIZE = 24;
 
 export function InstalledPage({
     items,
@@ -30,12 +33,16 @@ export function InstalledPage({
     onDetails: (item: StoreApp) => void;
     onRemove: (item: StoreApp) => void;
 }) {
+    const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+    const visibleItems = items.slice(0, visibleLimit);
+    const remaining = items.length - visibleItems.length;
+
     return (
         <VStack gap={5} width="100%">
             {updates.length > 0 && (
                 <VStack gap={2}>
                     <Heading level={2}>可用更新</Heading>
-                    <List aria-label="可用更新">
+                    <List aria-label="可用更新" density="compact" hasDividers>
                         {updates.map((item) => (
                             <ListItem
                                 key={item.appId}
@@ -60,67 +67,91 @@ export function InstalledPage({
                 </VStack>
             )}
             {items.length ? (
-                <List aria-label="已安装的应用">
-                    {items.map((item) => {
-                        const local = item.localApp!;
-                        const status =
-                            local.status === "failed"
-                                ? "运行异常，可关闭后重新打开"
-                                : item.foreign
-                                  ? "由其他服务器分发"
-                                  : local.source === "catalog" && !item.listed
-                                    ? "已下架"
-                                    : item.listed && item.online === false
-                                      ? "服务已暂停"
-                                      : "";
-                        return (
-                            <ListItem
-                                key={item.appId}
-                                label={local.name}
-                                startContent={
-                                    local.status === "failed" && (
-                                        <StatusDot
-                                            label="运行异常"
-                                            variant="error"
-                                        />
-                                    )
-                                }
-                                description={
-                                    <Text type="supporting" color="secondary">
-                                        {[
-                                            local.version,
-                                            appSourceLabel(local.source),
-                                            formatPackageSize(local.size),
-                                            status,
-                                        ]
-                                            .filter(Boolean)
-                                            .join(" · ")}
-                                    </Text>
-                                }
-                                endContent={
-                                    <HStack gap={1} vAlign="center">
-                                        <Button
-                                            label="打开"
-                                            size="sm"
-                                            variant="secondary"
-                                            onClick={() => onOpen(item)}
-                                        />
-                                        <AppMoreMenu
-                                            label={local.name + " 更多操作"}
-                                            onDetails={() => onDetails(item)}
-                                            onRemove={
-                                                local.source !== "builtin"
-                                                    ? () => onRemove(item)
-                                                    : undefined
-                                            }
-                                            disabled={busyId === item.appId}
-                                        />
-                                    </HStack>
+                <VStack gap={3} width="100%">
+                    <List
+                        aria-label="已安装的应用"
+                        density="compact"
+                        hasDividers
+                    >
+                        {visibleItems.map((item) => {
+                            const local = item.localApp!;
+                            const status =
+                                local.status === "failed"
+                                    ? "运行异常，可关闭后重新打开"
+                                    : item.foreign
+                                      ? "由其他服务器分发"
+                                      : local.source === "catalog" &&
+                                          !item.listed
+                                        ? "已下架"
+                                        : item.listed && item.online === false
+                                          ? "服务已暂停"
+                                          : "";
+                            return (
+                                <ListItem
+                                    key={item.appId}
+                                    label={local.name}
+                                    startContent={
+                                        local.status === "failed" && (
+                                            <StatusDot
+                                                label="运行异常"
+                                                variant="error"
+                                            />
+                                        )
+                                    }
+                                    description={
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            {[
+                                                local.version,
+                                                appSourceLabel(local.source),
+                                                formatPackageSize(local.size),
+                                                status,
+                                            ]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                        </Text>
+                                    }
+                                    endContent={
+                                        <HStack gap={1} vAlign="center">
+                                            <Button
+                                                label="打开"
+                                                size="sm"
+                                                variant="secondary"
+                                                onClick={() => onOpen(item)}
+                                            />
+                                            <AppMoreMenu
+                                                label={local.name + " 更多操作"}
+                                                onDetails={() =>
+                                                    onDetails(item)
+                                                }
+                                                onRemove={
+                                                    local.source !== "builtin"
+                                                        ? () => onRemove(item)
+                                                        : undefined
+                                                }
+                                                disabled={busyId === item.appId}
+                                            />
+                                        </HStack>
+                                    }
+                                />
+                            );
+                        })}
+                    </List>
+                    {remaining > 0 && (
+                        <HStack hAlign="center" width="100%">
+                            <Button
+                                label={`显示更多（剩余 ${remaining} 项）`}
+                                size="sm"
+                                variant="secondary"
+                                onClick={() =>
+                                    setVisibleLimit((n) => n + PAGE_SIZE)
                                 }
                             />
-                        );
-                    })}
-                </List>
+                        </HStack>
+                    )}
+                </VStack>
             ) : (
                 <EmptyState
                     title="暂无已安装应用"

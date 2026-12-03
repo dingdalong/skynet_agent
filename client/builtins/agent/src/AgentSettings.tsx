@@ -1,18 +1,21 @@
-import { useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
     Banner,
-    Button,
     Dialog,
     DialogHeader,
     Heading,
     HStack,
+    Icon,
+    IconButton,
     Layout,
     LayoutContent,
     List,
     ListItem,
     Text,
+    TextInput,
     VStack,
 } from "@astryxdesign/core";
+import { ArrowPathIcon } from "@heroicons/react/24/outline";
 import type { AgentState } from "@skynet/agent-client/types";
 import type { Send } from "./Composer";
 import { formatStorageBytes } from "./format";
@@ -40,12 +43,24 @@ export function AgentSettings({
             request.name,
         ),
     );
+    const [projectQuery, setProjectQuery] = useState("");
     useEffect(() => {
         if (online) {
             void send("storage.load");
             void send("model_provider.load");
         }
     }, [online, send]);
+
+    const visibleProjects = useMemo(() => {
+        const list = usage?.projects ?? [];
+        const needle = projectQuery.trim().toLowerCase();
+        if (!needle) return list;
+        return list.filter(
+            (project) =>
+                project.name.toLowerCase().includes(needle) ||
+                project.project_id.toLowerCase().includes(needle),
+        );
+    }, [usage?.projects, projectQuery]);
 
     const limit = (usage?.limit_mib ?? 0) * 1024 * 1024;
     return (
@@ -61,7 +76,7 @@ export function AgentSettings({
                 header={
                     <DialogHeader
                         title="Agent 设置"
-                        subtitle="管理 Agent 的模型服务与云端项目存储"
+                        subtitle="模型服务与云端存储"
                         hasDivider
                         onOpenChange={close}
                     />
@@ -98,13 +113,24 @@ export function AgentSettings({
                                 vAlign="center"
                                 width="100%"
                             >
-                                <Heading level={2}>云端存储空间</Heading>
-                                <Button
+                                <Heading level={2}>云端存储</Heading>
+                                <IconButton
                                     label="刷新用量"
+                                    tooltip="刷新用量"
                                     size="sm"
-                                    variant="secondary"
-                                    isLoading={loading}
-                                    isDisabled={!online || adminBusy}
+                                    variant="ghost"
+                                    icon={
+                                        <Icon
+                                            icon={ArrowPathIcon}
+                                            size="sm"
+                                            className={
+                                                loading
+                                                    ? "skynet-spin"
+                                                    : undefined
+                                            }
+                                        />
+                                    }
+                                    isDisabled={!online || adminBusy || loading}
                                     onClick={() => void send("storage.load")}
                                 />
                             </HStack>
@@ -127,46 +153,88 @@ export function AgentSettings({
                                 <>
                                     <Text hasTabularNumbers>
                                         已用{" "}
-                                        {formatStorageBytes(usage.used_bytes)} /
-                                        新建项目上限 {formatStorageBytes(limit)}
+                                        {formatStorageBytes(usage.used_bytes)} /{" "}
+                                        {formatStorageBytes(limit)}
                                     </Text>
                                     {usage.used_bytes >= limit && (
                                         <Banner
                                             status="warning"
-                                            title="已达到上限，无法新建云端项目"
-                                            description="已有项目仍可正常使用。清理文件或移除不需要的项目后，可以再次新建。"
+                                            title="已达新建上限"
+                                            description="已有项目不受影响，清理后可新建云端项目。"
                                         />
                                     )}
-                                    <Heading level={2}>各项目占用</Heading>
-                                    {usage.projects.length ? (
-                                        <List
-                                            hasDividers
-                                            edge="flush"
-                                            density="compact"
+                                    <HStack
+                                        hAlign="between"
+                                        vAlign="center"
+                                        gap={2}
+                                        wrap="wrap"
+                                        width="100%"
+                                    >
+                                        <Heading level={2}>各项目占用</Heading>
+                                        {usage.projects.length > 8 && (
+                                            <TextInput
+                                                type="search"
+                                                label="搜索云端项目"
+                                                isLabelHidden
+                                                size="sm"
+                                                placeholder="搜索项目…"
+                                                startIcon="search"
+                                                hasClear
+                                                width={200}
+                                                value={projectQuery}
+                                                onChange={setProjectQuery}
+                                            />
+                                        )}
+                                    </HStack>
+                                    {visibleProjects.length ? (
+                                        <VStack
+                                            width="100%"
+                                            style={
+                                                visibleProjects.length > 6
+                                                    ? {
+                                                          maxHeight: 260,
+                                                          overflowY: "auto",
+                                                      }
+                                                    : undefined
+                                            }
                                         >
-                                            {usage.projects.map((project) => (
-                                                <ListItem
-                                                    key={project.project_id}
-                                                    label={project.name}
-                                                    endContent={
-                                                        <Text hasTabularNumbers>
-                                                            {formatStorageBytes(
-                                                                project.used_bytes,
-                                                            )}
-                                                        </Text>
-                                                    }
-                                                />
-                                            ))}
-                                        </List>
+                                            <List
+                                                hasDividers
+                                                edge="flush"
+                                                density="compact"
+                                            >
+                                                {visibleProjects.map(
+                                                    (project) => (
+                                                        <ListItem
+                                                            key={
+                                                                project.project_id
+                                                            }
+                                                            label={project.name}
+                                                            endContent={
+                                                                <Text
+                                                                    hasTabularNumbers
+                                                                >
+                                                                    {formatStorageBytes(
+                                                                        project.used_bytes,
+                                                                    )}
+                                                                </Text>
+                                                            }
+                                                        />
+                                                    ),
+                                                )}
+                                            </List>
+                                        </VStack>
                                     ) : (
                                         <Text color="secondary">
-                                            没有云端项目。
+                                            {usage.projects.length
+                                                ? "没有匹配的项目。"
+                                                : "暂无云端项目。"}
                                         </Text>
                                     )}
                                 </>
                             )}
-                            <Text color="secondary">
-                                只统计云端项目文件，不含本机文件和聊天历史。达到上限只影响新建云端项目。
+                            <Text type="supporting" color="secondary">
+                                仅统计云端项目文件，不含本机文件与对话历史。
                             </Text>
                             {online && policy && (
                                 <StorageLimitSettings

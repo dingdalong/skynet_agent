@@ -430,3 +430,67 @@ export function filterWorkspaceCommands(
         return tokens.every((token) => haystack.includes(token));
     });
 }
+
+export type OverviewFilter = "all" | "split" | "running" | "failed";
+
+export function isOverviewSplitApp(
+    workspace: Workspace,
+    appId: string,
+): boolean {
+    return workspace.panes.length === 2 && workspace.panes.includes(appId);
+}
+
+export function overviewFilterCounts(
+    apps: ReadonlyArray<AppSummary>,
+    workspace: Workspace,
+): Record<OverviewFilter, number> {
+    let split = 0;
+    let running = 0;
+    let failed = 0;
+    for (const app of apps) {
+        if (isOverviewSplitApp(workspace, app.id)) split += 1;
+        if (app.status === "running" || app.status === "starting") running += 1;
+        if (app.status === "failed") failed += 1;
+    }
+    return { all: apps.length, split, running, failed };
+}
+
+export function filterAndSortOverviewApps(
+    apps: ReadonlyArray<AppSummary>,
+    workspace: Workspace,
+    query: string,
+    filter: OverviewFilter,
+): AppSummary[] {
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const filtered = apps.filter((app) => {
+        if (filter === "split" && !isOverviewSplitApp(workspace, app.id))
+            return false;
+        if (
+            filter === "running" &&
+            app.status !== "running" &&
+            app.status !== "starting"
+        )
+            return false;
+        if (filter === "failed" && app.status !== "failed") return false;
+        if (!tokens.length) return true;
+        const haystack =
+            `${app.name} ${app.id} ${app.description ?? ""}`.toLowerCase();
+        return tokens.every((token) => haystack.includes(token));
+    });
+    // Pin active split-screen pair at the front while keeping MRU order inside each bucket.
+    return [...filtered].sort((left, right) => {
+        const leftSplit = isOverviewSplitApp(workspace, left.id) ? 0 : 1;
+        const rightSplit = isOverviewSplitApp(workspace, right.id) ? 0 : 1;
+        return leftSplit - rightSplit;
+    });
+}
+
+export type OverviewViewMode = "cards" | "list" | "carousel" | "grid";
+
+export function defaultOverviewViewMode(
+    count: number,
+    compact: boolean,
+): OverviewViewMode {
+    if (compact) return count >= 9 ? "grid" : "carousel";
+    return count >= 9 ? "list" : "cards";
+}

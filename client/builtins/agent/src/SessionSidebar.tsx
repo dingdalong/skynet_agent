@@ -15,16 +15,18 @@ import {
     SideNavHeading,
     SideNavItem,
     SideNavSection,
+    StackItem,
     StatusDot,
     Text,
     TextInput,
+    ToggleButton,
     VStack,
 } from "@astryxdesign/core";
 import {
     CloudIcon,
+    Cog6ToothIcon,
     ComputerDesktopIcon,
     FolderIcon,
-    PencilSquareIcon,
     SignalIcon,
     SparklesIcon,
 } from "@heroicons/react/24/outline";
@@ -42,6 +44,7 @@ import {
 import { ProjectActions, SessionActions } from "./SidebarActions";
 
 const VISIBLE_SESSIONS_LIMIT = 5;
+const VISIBLE_PROJECTS_LIMIT = 20;
 
 export interface ProjectTarget {
     location: "local" | "cloud";
@@ -52,9 +55,9 @@ interface SidebarSharedProps {
     state: AgentState;
     sessions: ChatSession[];
     onSelectSession: (sessionId: string) => void;
-    onCreateSession: () => void;
     onCreateSessionInProject: (project: ProjectTarget) => void;
     onOpenConnection: () => void;
+    onOpenSettings: () => void;
 }
 
 function projectGroupIcon(kind: ProjectGroupKind) {
@@ -112,6 +115,7 @@ function SessionGroups({
     state,
     selectedId,
     query,
+    runningOnly,
     onClearQuery,
     onSelectSession,
     onCreateSessionInProject,
@@ -121,32 +125,45 @@ function SessionGroups({
     state: AgentState;
     selectedId: string;
     query: string;
+    runningOnly: boolean;
     onClearQuery: () => void;
     onSelectSession: (sessionId: string) => void;
     onCreateSessionInProject: (project: ProjectTarget) => void;
     isCollapsed: boolean;
 }) {
-    const groups = useMemo(
+    const filteredSessions = useMemo(
         () =>
-            groupSessionsByProject(
-                sessions,
-                state.cloudProjects,
-                state.local?.workspaces ?? [],
-                query,
-                state.local?.deviceId,
-                state.desktops,
-                state.projects,
-            ),
-        [
-            sessions,
+            runningOnly
+                ? sessions.filter(
+                      (chat) =>
+                          sessionStatusKind(chat, state.local) === "running",
+                  )
+                : sessions,
+        [runningOnly, sessions, state.local],
+    );
+    const groups = useMemo(() => {
+        const all = groupSessionsByProject(
+            filteredSessions,
             state.cloudProjects,
-            state.local,
+            state.local?.workspaces ?? [],
+            query,
+            state.local?.deviceId,
             state.desktops,
             state.projects,
-            query,
-        ],
-    );
-    const searching = query.trim().length > 0;
+        );
+        return runningOnly
+            ? all.filter((group) => group.sessions.length > 0)
+            : all;
+    }, [
+        filteredSessions,
+        runningOnly,
+        state.cloudProjects,
+        state.local,
+        state.desktops,
+        state.projects,
+        query,
+    ]);
+    const searching = query.trim().length > 0 || runningOnly;
     const activeGroupKey = groups.find((group) =>
         group.sessions.some((chat) => chat.session.id === selectedId),
     )?.key;
@@ -176,19 +193,25 @@ function SessionGroups({
     const [expandedLists, setExpandedLists] = useState<Record<string, boolean>>(
         {},
     );
+    const [showAllProjects, setShowAllProjects] = useState(false);
+
     useEffect(() => {
         setSearchCollapsed({});
-    }, [query]);
+    }, [query, runningOnly]);
     useEffect(() => {
         if (!activeGroupKey) return;
+        const activeIndex = groups.findIndex(
+            (group) => group.key === activeGroupKey,
+        );
+        if (activeIndex >= VISIBLE_PROJECTS_LIMIT) {
+            setShowAllProjects(true);
+        }
         setExpanded((previous) =>
             previous[activeGroupKey]
                 ? previous
                 : { ...previous, [activeGroupKey]: true },
         );
-        const activeGroup = groups.find(
-            (group) => group.key === activeGroupKey,
-        );
+        const activeGroup = groups[activeIndex];
         const selectedIndex = activeGroup
             ? activeGroup.sessions.findIndex(
                   (chat) => chat.session.id === selectedId,
@@ -232,16 +255,24 @@ function SessionGroups({
         return (
             <EmptyState
                 isCompact
-                title={searching ? "未找到匹配项目或会话" : "暂无项目"}
+                title={
+                    runningOnly
+                        ? "暂无运行中的会话"
+                        : searching
+                          ? "未找到匹配项目或会话"
+                          : "暂无项目"
+                }
                 description={
-                    searching
-                        ? "试试其他项目名或会话标题。"
-                        : "在输入栏上方选择或创建项目。"
+                    runningOnly
+                        ? "当前没有进行中的任务。"
+                        : searching
+                          ? "试试其他关键词。"
+                          : "在输入栏上方选择或创建项目。"
                 }
                 actions={
                     searching ? (
                         <Button
-                            label="清除搜索"
+                            label="重置筛选"
                             size="sm"
                             variant="ghost"
                             onClick={onClearQuery}
@@ -252,9 +283,19 @@ function SessionGroups({
         );
     }
 
+    const limitProjects =
+        !searching &&
+        !isCollapsed &&
+        !showAllProjects &&
+        groups.length > VISIBLE_PROJECTS_LIMIT;
+    const visibleGroups = limitProjects
+        ? groups.slice(0, VISIBLE_PROJECTS_LIMIT)
+        : groups;
+    const hiddenProjectCount = groups.length - visibleGroups.length;
+
     return (
         <SideNavSection title="项目">
-            {groups.map((group) => {
+            {visibleGroups.map((group) => {
                 const hasSessions = group.sessions.length > 0;
                 const isGroupExpanded = searching
                     ? !searchCollapsed[group.key]
@@ -398,46 +439,124 @@ function SessionGroups({
                     </SideNavItem>
                 );
             })}
+            {hiddenProjectCount > 0 && (
+                <SideNavItem
+                    key="projects:more"
+                    label="展开更多项目"
+                    endContent={
+                        <Text type="supporting" color="secondary">
+                            +{hiddenProjectCount}
+                        </Text>
+                    }
+                    onClick={() => setShowAllProjects(true)}
+                />
+            )}
+            {showAllProjects &&
+                !searching &&
+                !isCollapsed &&
+                groups.length > VISIBLE_PROJECTS_LIMIT && (
+                    <SideNavItem
+                        key="projects:less"
+                        label="收起多余项目"
+                        onClick={() => setShowAllProjects(false)}
+                    />
+                )}
         </SideNavSection>
+    );
+}
+
+function SidebarFilterBar({
+    hasProjects,
+    runningCount,
+    searchQuery,
+    runningOnly,
+    onSearchChange,
+    onRunningOnlyChange,
+}: {
+    hasProjects: boolean;
+    runningCount: number;
+    searchQuery: string;
+    runningOnly: boolean;
+    onSearchChange: (value: string) => void;
+    onRunningOnlyChange: (value: boolean) => void;
+}) {
+    if (!hasProjects) return null;
+    return (
+        <HStack gap={1.5} vAlign="center" width="100%">
+            <StackItem size="fill">
+                <TextInput
+                    type="search"
+                    label="搜索项目或会话"
+                    isLabelHidden
+                    size="sm"
+                    placeholder="搜索项目或会话…"
+                    startIcon="search"
+                    hasClear
+                    width="100%"
+                    value={searchQuery}
+                    onChange={onSearchChange}
+                />
+            </StackItem>
+            {(runningCount > 0 || runningOnly) && (
+                <ToggleButton
+                    label={`运行中 ${runningCount}`}
+                    size="sm"
+                    isPressed={runningOnly}
+                    onPressedChange={onRunningOnlyChange}
+                />
+            )}
+        </HStack>
     );
 }
 
 function ConnectionFooterCard({
     state,
     onOpenConnection,
+    onOpenSettings,
 }: {
     state: AgentState;
     onOpenConnection: () => void;
+    onOpenSettings: () => void;
 }) {
     const connection = connectionStatusMeta(
         state.connection.status,
         state.syncing,
     );
     return (
-        <ClickableCard
-            label={`连接与设备：${connection.label}`}
-            variant="muted"
-            padding={2}
-            width="100%"
-            onClick={onOpenConnection}
-        >
-            <HStack gap={2} vAlign="center" width="100%">
-                <StatusDot
-                    variant={connection.dotVariant}
-                    isPulsing={connection.pulsing}
-                    label={connection.label}
-                />
-                <VStack gap={0} style={{ flex: 1, minWidth: 0 }}>
-                    <Text type="label" weight="semibold" maxLines={1}>
-                        {connection.label}
-                    </Text>
-                    <Text type="supporting" color="secondary" maxLines={1}>
-                        {state.configuration.username || "查看连接与设备"}
-                    </Text>
-                </VStack>
-                <Icon icon={SignalIcon} size="sm" color="secondary" />
-            </HStack>
-        </ClickableCard>
+        <HStack gap={1.5} vAlign="center" width="100%">
+            <ClickableCard
+                label={`连接与设备：${connection.label}`}
+                variant="muted"
+                padding={2}
+                style={{ flex: 1, minWidth: 0 }}
+                onClick={onOpenConnection}
+            >
+                <HStack gap={2} vAlign="center" width="100%">
+                    <StatusDot
+                        variant={connection.dotVariant}
+                        isPulsing={connection.pulsing}
+                        label={connection.label}
+                    />
+                    <VStack gap={0} style={{ flex: 1, minWidth: 0 }}>
+                        <Text type="label" weight="semibold" maxLines={1}>
+                            {connection.label}
+                        </Text>
+                        <Text type="supporting" color="secondary" maxLines={1}>
+                            {state.configuration.username || "连接与设备"}
+                        </Text>
+                    </VStack>
+                    <Icon icon={SignalIcon} size="sm" color="secondary" />
+                </HStack>
+            </ClickableCard>
+            <IconButton
+                label="Agent 设置"
+                tooltip="Agent 设置"
+                variant="ghost"
+                size="sm"
+                icon={<Icon icon={Cog6ToothIcon} size="sm" />}
+                onClick={onOpenSettings}
+            />
+        </HStack>
     );
 }
 
@@ -447,17 +566,30 @@ export function SessionSideNav({
     isCollapsed,
     onCollapsedChange,
     onSelectSession,
-    onCreateSession,
     onCreateSessionInProject,
     onOpenConnection,
+    onOpenSettings,
 }: SidebarSharedProps & {
     isCollapsed: boolean;
     onCollapsedChange: (collapsed: boolean) => void;
 }) {
     const [searchQuery, setSearchQuery] = useState("");
+    const [runningOnly, setRunningOnly] = useState(false);
     const connection = connectionStatusMeta(
         state.connection.status,
         state.syncing,
+    );
+    const hasProjects =
+        sessions.length > 0 ||
+        Boolean(state.projects?.some((project) => !project.removed)) ||
+        state.cloudProjects.length > 0 ||
+        Boolean(state.local?.workspaces.length);
+    const runningCount = useMemo(
+        () =>
+            sessions.filter(
+                (chat) => sessionStatusKind(chat, state.local) === "running",
+            ).length,
+        [sessions, state.local],
     );
 
     return (
@@ -468,72 +600,53 @@ export function SessionSideNav({
                     heading="Agent"
                     subheading={
                         sessions.length
-                            ? `共 ${sessions.length} 个会话`
-                            : "智能体工作区"
+                            ? `${sessions.length} 个会话`
+                            : undefined
                     }
                     icon={<Icon icon={SparklesIcon} size="md" />}
                 />
             }
             topContent={
-                isCollapsed ? (
-                    <IconButton
-                        label="新建会话"
-                        tooltip="新建会话"
-                        variant="primary"
-                        size="sm"
-                        icon={<Icon icon={PencilSquareIcon} size="sm" />}
-                        onClick={onCreateSession}
+                !isCollapsed ? (
+                    <SidebarFilterBar
+                        hasProjects={hasProjects}
+                        runningCount={runningCount}
+                        searchQuery={searchQuery}
+                        runningOnly={runningOnly}
+                        onSearchChange={setSearchQuery}
+                        onRunningOnlyChange={setRunningOnly}
                     />
-                ) : (
-                    <VStack gap={2} width="100%">
-                        <Button
-                            label="新建会话"
-                            variant="primary"
-                            size="sm"
-                            width="100%"
-                            icon={<Icon icon={PencilSquareIcon} size="sm" />}
-                            onClick={onCreateSession}
-                        />
-                        {(sessions.length > 0 ||
-                            state.projects?.some(
-                                (project) => !project.removed,
-                            ) ||
-                            state.cloudProjects.length > 0 ||
-                            !!state.local?.workspaces.length) && (
-                            <TextInput
-                                type="search"
-                                label="搜索项目或会话"
-                                isLabelHidden
-                                size="sm"
-                                placeholder="搜索项目或会话…"
-                                startIcon="search"
-                                hasClear
-                                width="100%"
-                                value={searchQuery}
-                                onChange={setSearchQuery}
-                            />
-                        )}
-                    </VStack>
-                )
+                ) : undefined
             }
             footer={
                 !isCollapsed ? (
                     <ConnectionFooterCard
                         state={state}
                         onOpenConnection={onOpenConnection}
+                        onOpenSettings={onOpenSettings}
                     />
                 ) : undefined
             }
             footerIcons={
                 isCollapsed ? (
-                    <IconButton
-                        label={`连接与设备（${connection.label}）`}
-                        tooltip={`连接与设备 · ${connection.label}`}
-                        variant="ghost"
-                        size="sm"
-                        icon={<Icon icon={SignalIcon} size="sm" />}
-                        onClick={onOpenConnection}
-                    />
+                    <>
+                        <IconButton
+                            label={`连接与设备（${connection.label}）`}
+                            tooltip={`连接与设备 · ${connection.label}`}
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={SignalIcon} size="sm" />}
+                            onClick={onOpenConnection}
+                        />
+                        <IconButton
+                            label="Agent 设置"
+                            tooltip="Agent 设置"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={Cog6ToothIcon} size="sm" />}
+                            onClick={onOpenSettings}
+                        />
+                    </>
                 ) : undefined
             }
             collapsible={{
@@ -554,7 +667,11 @@ export function SessionSideNav({
                 state={state}
                 selectedId={state.selectedId}
                 query={searchQuery}
-                onClearQuery={() => setSearchQuery("")}
+                runningOnly={runningOnly}
+                onClearQuery={() => {
+                    setSearchQuery("");
+                    setRunningOnly(false);
+                }}
                 onSelectSession={onSelectSession}
                 onCreateSessionInProject={onCreateSessionInProject}
                 isCollapsed={isCollapsed}
@@ -569,16 +686,30 @@ export function SessionDrawer({
     isOpen,
     onOpenChange,
     onSelectSession,
-    onCreateSession,
     onCreateSessionInProject,
     onOpenConnection,
+    onOpenSettings,
 }: SidebarSharedProps & {
     isOpen: boolean;
     onOpenChange: (open: boolean) => void;
 }) {
     const [searchQuery, setSearchQuery] = useState("");
+    const [runningOnly, setRunningOnly] = useState(false);
 
     const drawerRef = useRef<HTMLDialogElement>(null);
+    const hasProjects =
+        sessions.length > 0 ||
+        Boolean(state.projects?.some((project) => !project.removed)) ||
+        state.cloudProjects.length > 0 ||
+        Boolean(state.local?.workspaces.length);
+    const runningCount = useMemo(
+        () =>
+            sessions.filter(
+                (chat) => sessionStatusKind(chat, state.local) === "running",
+            ).length,
+        [sessions, state.local],
+    );
+
     return (
         <Drawer
             ref={drawerRef}
@@ -594,8 +725,8 @@ export function SessionDrawer({
                         title="会话列表"
                         subtitle={
                             sessions.length
-                                ? `共 ${sessions.length} 个会话`
-                                : "开始一个新任务"
+                                ? `${sessions.length} 个会话`
+                                : undefined
                         }
                         hasDivider
                         onOpenChange={onOpenChange}
@@ -604,49 +735,25 @@ export function SessionDrawer({
                 content={
                     <LayoutContent>
                         <VStack gap={3}>
-                            <VStack gap={2}>
-                                <Button
-                                    label="新建会话"
-                                    variant="primary"
-                                    width="100%"
-                                    icon={
-                                        <Icon
-                                            icon={PencilSquareIcon}
-                                            size="sm"
-                                        />
-                                    }
-                                    onClick={() => {
-                                        onCreateSession();
-                                        onOpenChange(false);
-                                    }}
-                                />
-                                {(sessions.length > 0 ||
-                                    state.projects?.some(
-                                        (project) => !project.removed,
-                                    ) ||
-                                    state.cloudProjects.length > 0 ||
-                                    !!state.local?.workspaces.length) && (
-                                    <TextInput
-                                        type="search"
-                                        label="搜索项目或会话"
-                                        isLabelHidden
-                                        size="sm"
-                                        placeholder="搜索项目或会话…"
-                                        startIcon="search"
-                                        hasClear
-                                        width="100%"
-                                        value={searchQuery}
-                                        onChange={setSearchQuery}
-                                    />
-                                )}
-                            </VStack>
+                            <SidebarFilterBar
+                                hasProjects={hasProjects}
+                                runningCount={runningCount}
+                                searchQuery={searchQuery}
+                                runningOnly={runningOnly}
+                                onSearchChange={setSearchQuery}
+                                onRunningOnlyChange={setRunningOnly}
+                            />
                             <VStack as="nav" aria-label="会话列表" gap={2}>
                                 <SessionGroups
                                     sessions={sessions}
                                     state={state}
                                     selectedId={state.selectedId}
                                     query={searchQuery}
-                                    onClearQuery={() => setSearchQuery("")}
+                                    runningOnly={runningOnly}
+                                    onClearQuery={() => {
+                                        setSearchQuery("");
+                                        setRunningOnly(false);
+                                    }}
                                     onSelectSession={(sessionId) => {
                                         onSelectSession(sessionId);
                                         onOpenChange(false);
@@ -680,6 +787,10 @@ export function SessionDrawer({
                             onOpenConnection={() => {
                                 onOpenChange(false);
                                 onOpenConnection();
+                            }}
+                            onOpenSettings={() => {
+                                onOpenChange(false);
+                                onOpenSettings();
                             }}
                         />
                     </LayoutFooter>

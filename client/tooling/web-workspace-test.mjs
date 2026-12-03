@@ -16,7 +16,7 @@ export async function verifyWorkspace(page) {
     await page.getByText("与 设置 并排分屏", { exact: true }).click();
     const settings = page.frameLocator('iframe[title="设置"]');
     await settings
-        .getByRole("heading", { name: "外观模式", exact: true })
+        .getByRole("heading", { name: "外观与显示", exact: true })
         .waitFor();
     const agentToolbar = page.getByRole("toolbar", {
         name: "Agent工具栏",
@@ -26,6 +26,14 @@ export async function verifyWorkspace(page) {
         name: "设置工具栏",
         exact: true,
     });
+    // Hovering the home icon button shows a tooltip that is never occluded by the iframe below.
+    await agentToolbar
+        .getByRole("button", { name: "返回桌面", exact: true })
+        .hover();
+    await page
+        .locator('[role="tooltip"]')
+        .first()
+        .waitFor({ state: "visible" });
     await page.waitForFunction(
         () =>
             document.querySelector('[data-pane-toolbar="settings"]')?.dataset
@@ -52,7 +60,7 @@ export async function verifyWorkspace(page) {
     await page.reload();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await settings
-        .getByRole("heading", { name: "外观模式", exact: true })
+        .getByRole("heading", { name: "外观与显示", exact: true })
         .waitFor();
     const reopened = await (
         await page.locator('iframe[title="设置"]').elementHandle()

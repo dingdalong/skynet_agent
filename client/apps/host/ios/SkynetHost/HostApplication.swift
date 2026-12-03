@@ -124,25 +124,39 @@ private final class WorkspaceController: UIViewController {
     @objc private func openCommandPalette() {
         (content as? WorkspaceHost)?.toggleCommandPalette()
     }
-    @objc private func goHome() { HostServices.core.workspace("home") }
-    @objc private func openOverview() { HostServices.core.workspace("overview") }
+    @objc private func goHome() {
+        (content as? WorkspaceHost)?.captureVisiblePreviews()
+        HostServices.core.workspace("home")
+    }
+    @objc private func openOverview() {
+        (content as? WorkspaceHost)?.captureVisiblePreviews()
+        HostServices.core.workspace("overview")
+    }
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         view.layer.insertSublayer(chrome, at: 0)
         content.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(content)
-        // The native root owns safe areas and keyboard avoidance. Web content
-        // receives the actual remaining viewport instead of a second inset.
+        // Extend the workspace canvas edge-to-edge into top/bottom safe areas so
+        // mobile wallpapers span the entire screen seamlessly, while forwarding
+        // safe-area insets to the shell for interactive chrome padding.
+        if #available(iOS 17.0, *) {
+            view.keyboardLayoutGuide.usesBottomSafeArea = false
+        }
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            content.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            content.topAnchor.constraint(equalTo: view.topAnchor),
+            content.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             content.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
     }
     override var preferredStatusBarStyle: UIStatusBarStyle {
         lightStatus ? .lightContent : .darkContent
+    }
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        (content as? WorkspaceHost)?.updateSafeAreaInsets(view.safeAreaInsets)
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -150,6 +164,7 @@ private final class WorkspaceController: UIViewController {
         CATransaction.setDisableActions(true)
         chrome.frame = view.bounds
         CATransaction.commit()
+        (content as? WorkspaceHost)?.updateSafeAreaInsets(view.safeAreaInsets)
     }
     func updateChrome(_ colors: [String], lightContent: Bool) {
         let colors = colors.count == 1 ? colors + colors : colors

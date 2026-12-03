@@ -1,14 +1,18 @@
 import {
     Badge,
+    Drawer,
+    DrawerHeader,
     Icon,
+    Layout,
+    LayoutContent,
+    LayoutFooter,
     SideNav,
     SideNavHeading,
     SideNavItem,
     SideNavSection,
-    Tab,
-    TabList,
     Text,
     TextInput,
+    VStack,
 } from "@astryxdesign/core";
 import {
     ArrowDownTrayIcon,
@@ -44,6 +48,7 @@ export function StoreSearch({
             label={label}
             placeholder={label}
             isLabelHidden
+            size="sm"
             hasClear
             startIcon="search"
             width="100%"
@@ -53,20 +58,7 @@ export function StoreSearch({
     );
 }
 
-export function AppCenterNav({
-    wide,
-    page,
-    administrator,
-    username,
-    updates,
-    pending,
-    query,
-    onSearch,
-    onNavigate,
-    collapsed,
-    onCollapse,
-}: {
-    wide: boolean;
+interface NavSharedProps {
     page: StorePage;
     administrator: boolean;
     username?: string;
@@ -75,9 +67,18 @@ export function AppCenterNav({
     query: string;
     onSearch: (query: string) => void;
     onNavigate: (page: StorePage) => void;
-    collapsed: boolean;
-    onCollapse: (value: boolean) => void;
-}) {
+}
+
+function renderNavSections({
+    page,
+    administrator,
+    updates,
+    pending,
+    onNavigate,
+}: Pick<
+    NavSharedProps,
+    "page" | "administrator" | "updates" | "pending" | "onNavigate"
+>) {
     const choices = tabs.filter(
         (item) => item.id !== "services" || administrator,
     );
@@ -86,26 +87,6 @@ export function AppCenterNav({
             id === "installed" ? updates : id === "services" ? pending : 0;
         return number > 0 ? <Badge label={number} /> : undefined;
     };
-    if (!wide)
-        return (
-            <TabList
-                size="sm"
-                aria-label="应用中心导航"
-                value={page}
-                onChange={(value) => onNavigate(value as StorePage)}
-            >
-                {choices.map((item) => (
-                    <Tab
-                        key={item.id}
-                        value={item.id}
-                        label={item.label}
-                        aria-label={item.label}
-                        icon={<Icon icon={item.icon} size="sm" />}
-                        endContent={count(item.id)}
-                    />
-                ))}
-            </TabList>
-        );
     const item = (entry: (typeof tabs)[number]) => (
         <SideNavItem
             key={entry.id}
@@ -117,6 +98,33 @@ export function AppCenterNav({
             onClick={() => onNavigate(entry.id)}
         />
     );
+    return (
+        <>
+            <SideNavSection title="应用">
+                {choices.filter((entry) => entry.id !== "services").map(item)}
+            </SideNavSection>
+            {administrator && (
+                <SideNavSection title="管理">{item(tabs[2])}</SideNavSection>
+            )}
+        </>
+    );
+}
+
+export function AppCenterSideNav({
+    page,
+    administrator,
+    username,
+    updates,
+    pending,
+    query,
+    onSearch,
+    onNavigate,
+    collapsed,
+    onCollapse,
+}: NavSharedProps & {
+    collapsed: boolean;
+    onCollapse: (value: boolean) => void;
+}) {
     return (
         <SideNav
             aria-label="应用中心导航"
@@ -158,12 +166,91 @@ export function AppCenterNav({
                 onCollapseChange: onCollapse,
             }}
         >
-            <SideNavSection title="应用">
-                {choices.filter((entry) => entry.id !== "services").map(item)}
-            </SideNavSection>
-            {administrator && (
-                <SideNavSection title="管理">{item(tabs[2])}</SideNavSection>
-            )}
+            {renderNavSections({
+                page,
+                administrator,
+                updates,
+                pending,
+                onNavigate,
+            })}
         </SideNav>
+    );
+}
+
+export function AppCenterDrawer({
+    isOpen,
+    onOpenChange,
+    page,
+    administrator,
+    username,
+    updates,
+    pending,
+    query,
+    onSearch,
+    onNavigate,
+}: NavSharedProps & {
+    isOpen: boolean;
+    onOpenChange: (open: boolean) => void;
+}) {
+    return (
+        <Drawer
+            isOpen={isOpen}
+            onOpenChange={onOpenChange}
+            side="start"
+            width={280}
+            label="应用中心导航"
+        >
+            <Layout
+                header={
+                    <DrawerHeader
+                        title="应用中心"
+                        hasDivider
+                        onOpenChange={onOpenChange}
+                    />
+                }
+                content={
+                    <LayoutContent>
+                        <VStack gap={3}>
+                            <StoreSearch
+                                query={query}
+                                onChange={onSearch}
+                                page={page}
+                            />
+                            <VStack
+                                as="nav"
+                                aria-label="应用中心导航"
+                                gap={2}
+                                width="100%"
+                            >
+                                {renderNavSections({
+                                    page,
+                                    administrator,
+                                    updates,
+                                    pending,
+                                    onNavigate: (next) => {
+                                        onNavigate(next);
+                                        onOpenChange(false);
+                                    },
+                                })}
+                            </VStack>
+                        </VStack>
+                    </LayoutContent>
+                }
+                footer={
+                    username ? (
+                        <LayoutFooter hasDivider>
+                            <Text
+                                type="supporting"
+                                color="secondary"
+                                maxLines={1}
+                            >
+                                {username} ·{" "}
+                                {administrator ? "管理员" : "普通用户"}
+                            </Text>
+                        </LayoutFooter>
+                    ) : undefined
+                }
+            />
+        </Drawer>
     );
 }

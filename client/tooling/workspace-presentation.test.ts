@@ -9,12 +9,17 @@ import {
 import {
     activePaneId,
     buildWorkspaceCommands,
+    defaultOverviewViewMode,
+    filterAndSortOverviewApps,
     filterWorkspaceCommands,
     formatServerHost,
+    isOverviewSplitApp,
+    overviewFilterCounts,
     overviewSplitPlan,
     splitRatioPercentages,
     validateLoginInput,
 } from "../packages/workspace/src/presentation";
+import { collectShellOverlays } from "../packages/workspace/src/overlays";
 
 const split: Workspace = {
     mode: "apps",
@@ -346,5 +351,147 @@ describe("workspace presentation", () => {
             ),
         ).toContain("app:split:settings");
         expect(filterWorkspaceCommands(commands, "不存在的命令")).toEqual([]);
+    });
+
+    it("filters, counts, and selects scalable overview view modes", () => {
+        const manyApps: AppSummary[] = [
+            ...apps,
+            {
+                id: "notes",
+                name: "笔记",
+                version: "1.0.0",
+                source: "catalog",
+                size: 1024,
+                networkOrigins: [],
+                permissions: [],
+                status: "failed",
+                pid: 0,
+                actions: {},
+            },
+        ];
+        expect(isOverviewSplitApp(split, "agent")).toBe(true);
+        expect(isOverviewSplitApp(split, "notes")).toBe(false);
+        expect(overviewFilterCounts(manyApps, split)).toEqual({
+            all: 4,
+            split: 2,
+            running: 2,
+            failed: 1,
+        });
+        expect(
+            filterAndSortOverviewApps(manyApps, split, "", "failed").map(
+                (a) => a.id,
+            ),
+        ).toEqual(["notes"]);
+        expect(
+            filterAndSortOverviewApps(manyApps, split, "设置", "split").map(
+                (a) => a.id,
+            ),
+        ).toEqual(["settings"]);
+        expect(defaultOverviewViewMode(4, false)).toBe("cards");
+        expect(defaultOverviewViewMode(9, false)).toBe("list");
+        expect(defaultOverviewViewMode(4, true)).toBe("carousel");
+        expect(defaultOverviewViewMode(9, true)).toBe("grid");
+    });
+
+    it("collects tooltip and dialog overlays with non-capturing tooltips", () => {
+        const makeEl = ({
+            tag = "DIV",
+            role = null as string | null,
+            popover = null as string | null,
+            popoverOpen = false,
+            rect = { left: 10, top: 20, width: 100, height: 32 },
+            radius = 8,
+        }) => {
+            const fullRect = {
+                ...rect,
+                x: rect.left,
+                y: rect.top,
+                right: rect.left + rect.width,
+                bottom: rect.top + rect.height,
+            };
+            return {
+                tagName: tag,
+                getAttribute: (name: string) =>
+                    name === "role"
+                        ? role
+                        : name === "popover"
+                          ? popover
+                          : null,
+                hasAttribute: (name: string) =>
+                    (name === "popover" && popover !== null) ||
+                    (name === "open" && tag === "DIALOG"),
+                contains: () => false,
+                querySelector: () => null,
+                closest: () => null,
+                matches: (sel: string) => {
+                    if (sel === ":popover-open") return popoverOpen;
+                    if (sel === "dialog[open]") return tag === "DIALOG";
+                    if (sel === 'dialog[open], [role="menu"]')
+                        return tag === "DIALOG" || role === "menu";
+                    if (sel === '[role="tooltip"], [data-toast-id]')
+                        return role === "tooltip";
+                    return false;
+                },
+                getBoundingClientRect: () => fullRect,
+                ownerDocument: {
+                    defaultView: {
+                        getComputedStyle: () => ({
+                            borderTopLeftRadius: `${radius}px`,
+                        }),
+                    },
+                },
+            } as unknown as Element;
+        };
+
+        const tooltip = makeEl({
+            role: "tooltip",
+            popover: "manual",
+            popoverOpen: true,
+        });
+        const closedPopover = makeEl({
+            role: "tooltip",
+            popover: "manual",
+            popoverOpen: false,
+        });
+        const dialog = makeEl({
+            tag: "DIALOG",
+            rect: { left: 100, top: 80, width: 320, height: 240 },
+            radius: 12,
+        });
+        const fakeDoc = {
+            querySelectorAll: () => [tooltip, closedPopover, dialog],
+            defaultView: {
+                getComputedStyle: (el: Element) =>
+                    (
+                        el as unknown as {
+                            ownerDocument: {
+                                defaultView: {
+                                    getComputedStyle: () => {
+                                        borderTopLeftRadius: string;
+                                    };
+                                };
+                            };
+                        }
+                    ).ownerDocument.defaultView.getComputedStyle(),
+            },
+        } as unknown as Document;
+
+        const { overlays, modal } = collectShellOverlays(fakeDoc);
+        expect(modal).toBe(true);
+        expect(overlays).toHaveLength(2);
+        expect(overlays[0]).toMatchObject({
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 32,
+            capture: false,
+        });
+        expect(overlays[1]).toMatchObject({
+            x: 100,
+            y: 80,
+            width: 320,
+            height: 240,
+            capture: true,
+        });
     });
 });

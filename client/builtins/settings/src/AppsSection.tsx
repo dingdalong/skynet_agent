@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+    Button,
     EmptyState,
     Heading,
     HStack,
@@ -7,7 +8,9 @@ import {
     List,
     ListItem,
     StatusDot,
-    Text,
+    TextInput,
+    ToggleButton,
+    ToggleButtonGroup,
     VStack,
 } from "@astryxdesign/core";
 import {
@@ -19,9 +22,12 @@ import {
 } from "@heroicons/react/24/outline";
 import { appSourceLabel, type AppSummary } from "@skynet/contracts";
 import { AppDetail } from "./AppDetail";
-import { groupApps } from "./presentation";
+import {
+    filterSettingsApps,
+    groupApps,
+    type SettingsAppFilter,
+} from "./presentation";
 
-// Map 只按自身键查找，开发包 ID 与对象原型属性同名时也回落到立方体图标。
 const icons = new Map([
     ["agent", SparklesIcon],
     ["settings", Cog6ToothIcon],
@@ -30,74 +36,154 @@ const icons = new Map([
 
 export function AppsSection({ apps }: { apps: AppSummary[] }) {
     const [selected, setSelected] = useState<string>();
+    const [query, setQuery] = useState("");
+    const [filter, setFilter] = useState<SettingsAppFilter>("all");
     const entry = apps.find((app) => app.id === selected);
     useEffect(() => {
         if (selected && !entry) setSelected(undefined);
     }, [selected, entry]);
+
+    const visibleApps = useMemo(
+        () => filterSettingsApps(apps, query, filter),
+        [apps, query, filter],
+    );
+    const failedCount = useMemo(
+        () => apps.filter((item) => item.status === "failed").length,
+        [apps],
+    );
+    const showControls = apps.length > 6 || Boolean(query) || filter !== "all";
+
     if (entry)
         return (
             <AppDetail entry={entry} onBack={() => setSelected(undefined)} />
         );
-    const { builtin, installed } = groupApps(apps);
+
+    const { builtin, installed } = groupApps(visibleApps);
     const groups = [
-        { label: "内置", items: builtin },
-        { label: "已安装", items: installed },
+        ...(filter !== "installed" ? [{ label: "内置", items: builtin }] : []),
+        ...(filter !== "builtin"
+            ? [{ label: "已安装", items: installed }]
+            : []),
     ];
+
     return (
         <VStack gap={4} width="100%">
-            {groups.map((group) => (
-                <VStack key={group.label} gap={2}>
-                    <Heading level={2}>{group.label}</Heading>
-                    {group.items.length > 0 ? (
-                        <List aria-label={group.label}>
-                            {group.items.map((item) => (
-                                <ListItem
-                                    key={item.id}
-                                    label={item.name}
-                                    description={
-                                        item.version +
-                                        " · " +
-                                        appSourceLabel(item.source)
-                                    }
-                                    startContent={
-                                        <Icon
-                                            icon={
-                                                icons.get(item.id) ?? CubeIcon
-                                            }
-                                        />
-                                    }
-                                    endContent={
-                                        <HStack gap={1.5} vAlign="center">
-                                            {item.status === "failed" && (
-                                                <StatusDot
-                                                    label="运行异常"
-                                                    variant="error"
-                                                />
-                                            )}
-                                            <Icon
-                                                icon={ChevronRightIcon}
-                                                size="sm"
-                                            />
-                                        </HStack>
-                                    }
-                                    onClick={() => setSelected(item.id)}
+            {showControls && (
+                <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
+                    <TextInput
+                        type="search"
+                        label="搜索应用"
+                        isLabelHidden
+                        size="sm"
+                        placeholder="搜索应用名称或版本…"
+                        startIcon="search"
+                        hasClear
+                        width={240}
+                        value={query}
+                        onChange={setQuery}
+                    />
+                    <ToggleButtonGroup
+                        label="筛选应用"
+                        value={filter}
+                        onChange={(value) =>
+                            setFilter((value ?? "all") as SettingsAppFilter)
+                        }
+                    >
+                        <HStack gap={1} wrap="wrap">
+                            <ToggleButton value="all" size="sm" label="全部" />
+                            <ToggleButton
+                                value="builtin"
+                                size="sm"
+                                label="内置"
+                            />
+                            <ToggleButton
+                                value="installed"
+                                size="sm"
+                                label="已安装"
+                            />
+                            {failedCount > 0 && (
+                                <ToggleButton
+                                    value="failed"
+                                    size="sm"
+                                    label={`异常 (${failedCount})`}
                                 />
-                            ))}
-                        </List>
-                    ) : (
-                        <EmptyState
-                            title={
-                                group.label === "内置"
-                                    ? "暂无内置应用"
-                                    : "暂无额外安装的应用"
-                            }
+                            )}
+                        </HStack>
+                    </ToggleButtonGroup>
+                </HStack>
+            )}
+            {visibleApps.length === 0 && (query || filter !== "all") ? (
+                <EmptyState
+                    isCompact
+                    title="没有匹配的应用"
+                    actions={
+                        <Button
+                            label="重置筛选"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => {
+                                setQuery("");
+                                setFilter("all");
+                            }}
                         />
-                    )}
-                </VStack>
-            ))}
-            <Text color="secondary" type="supporting">
-                安装、更新与卸载在应用中心进行。
-            </Text>
+                    }
+                />
+            ) : (
+                groups.map((group) => (
+                    <VStack key={group.label} gap={2}>
+                        <Heading level={2}>{group.label}</Heading>
+                        {group.items.length > 0 ? (
+                            <List
+                                aria-label={group.label}
+                                density="compact"
+                                hasDividers
+                                edge="flush"
+                            >
+                                {group.items.map((item) => (
+                                    <ListItem
+                                        key={item.id}
+                                        label={item.name}
+                                        description={`${item.version} · ${appSourceLabel(item.source)}`}
+                                        startContent={
+                                            <Icon
+                                                icon={
+                                                    icons.get(item.id) ??
+                                                    CubeIcon
+                                                }
+                                            />
+                                        }
+                                        endContent={
+                                            <HStack gap={1.5} vAlign="center">
+                                                {item.status === "failed" && (
+                                                    <StatusDot
+                                                        label="运行异常"
+                                                        variant="error"
+                                                    />
+                                                )}
+                                                <Icon
+                                                    icon={ChevronRightIcon}
+                                                    size="sm"
+                                                    color="secondary"
+                                                />
+                                            </HStack>
+                                        }
+                                        onClick={() => setSelected(item.id)}
+                                    />
+                                ))}
+                            </List>
+                        ) : (
+                            <EmptyState
+                                isCompact
+                                title={
+                                    group.label === "内置"
+                                        ? "暂无内置应用"
+                                        : "暂无额外安装的应用"
+                                }
+                            />
+                        )}
+                    </VStack>
+                ))
+            )}
         </VStack>
     );
 }

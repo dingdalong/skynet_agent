@@ -22,10 +22,24 @@ struct SkynetApplication: App {
             CommandGroup(after: .appInfo) {
                 Button("快捷命令") { appDelegate.workspace?.toggleCommandPalette() }.keyboardShortcut(
                     "k", modifiers: [.command])
-                Button("返回桌面") { appDelegate.core.workspace("home") }.keyboardShortcut(
-                    "h", modifiers: [.command, .shift])
-                Button("后台应用") { appDelegate.core.workspace("overview") }.keyboardShortcut(
-                    "e", modifiers: [.command])
+                Button("返回桌面") {
+                    if let workspace = appDelegate.workspace {
+                        workspace.captureVisiblePreviews {
+                            appDelegate.core.workspace("home")
+                        }
+                    } else {
+                        appDelegate.core.workspace("home")
+                    }
+                }.keyboardShortcut("h", modifiers: [.command, .shift])
+                Button("后台应用") {
+                    if let workspace = appDelegate.workspace {
+                        workspace.captureVisiblePreviews {
+                            appDelegate.core.workspace("overview")
+                        }
+                    } else {
+                        appDelegate.core.workspace("overview")
+                    }
+                }.keyboardShortcut("e", modifiers: [.command])
             }
             CommandGroup(replacing: .newItem) {}
             CommandMenu("工作空间") {

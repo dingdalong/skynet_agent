@@ -4,7 +4,10 @@ import {
     appStatusMeta,
     buildAboutAppRows,
     capabilitiesSummary,
+    filterAboutRows,
+    filterSettingsApps,
     formatDiagnosticSummary,
+    formatServerHost,
     formatVersion,
     isolationLabel,
     platformLabel,
@@ -38,19 +41,27 @@ describe("settings presentation helpers", () => {
             "appearance",
         ]);
         expect(searchSettings("暮色").map((item) => item.section)).toEqual([
-            "wallpaper",
+            "appearance",
         ]);
         expect(
             searchSettings("reduce motion").map((item) => item.section),
-        ).toEqual(["motion"]);
+        ).toEqual(["appearance"]);
         expect(searchSettings("权限").map((item) => item.section)).toEqual([
+            "apps",
+            "users",
+        ]);
+        expect(searchSettings("网络访问").map((item) => item.section)).toEqual([
             "apps",
         ]);
         expect(searchSettings("gateway").map((item) => item.section)).toEqual([
             "about",
         ]);
         expect(searchSettings("不存在的关键词")).toEqual([]);
+        expect(sectionMeta("appearance").label).toBe("外观与显示");
         expect(sectionMeta("apps").label).toBe("应用");
+        expect(formatServerHost("wss://gw.example.com/agent")).toBe(
+            "gw.example.com",
+        );
     });
 
     it("formats versions, status metadata, and human-friendly permission labels", () => {
@@ -120,6 +131,15 @@ describe("settings presentation helpers", () => {
             "notes",
             "timer",
         ]);
+        expect(
+            filterSettingsApps(apps, "", "failed").map((app) => app.id),
+        ).toEqual(["notes"]);
+        expect(
+            filterSettingsApps(apps, "计时", "installed").map((app) => app.id),
+        ).toEqual(["timer"]);
+        expect(
+            filterSettingsApps(apps, "agent", "builtin").map((app) => app.id),
+        ).toEqual(["agent"]);
     });
 
     it("describes platform capabilities and builds merged about version rows", () => {
@@ -246,5 +266,11 @@ describe("settings presentation helpers", () => {
         expect(diagnostics).toContain(
             "- Agent (agent): 客户端 1.1.0+a1 / 服务端 1.0.0+srv",
         );
+        expect(filterAboutRows(loadedRows, "云端").map((r) => r.id)).toEqual([
+            "remote-only",
+        ]);
+        expect(filterAboutRows(loadedRows, "1.1.0").map((r) => r.id)).toEqual([
+            "agent",
+        ]);
     });
 });

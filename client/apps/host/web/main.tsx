@@ -129,6 +129,21 @@ function run() {
                                     return Promise.resolve();
                                 case "retry":
                                     return workspace.retry(message.id);
+                                case "command":
+                                    if (
+                                        message.name === "overview" ||
+                                        message.name === "home"
+                                    ) {
+                                        return workspace
+                                            .captureVisiblePreviews()
+                                            .then(() =>
+                                                channel.call(
+                                                    message.kind,
+                                                    message,
+                                                ),
+                                            );
+                                    }
+                                    return channel.call(message.kind, message);
                                 default:
                                     return channel.call(message.kind, message);
                             }

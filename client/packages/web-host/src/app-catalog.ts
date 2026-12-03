@@ -15,6 +15,7 @@ export type AppEntry = {
     defaults: Record<string, unknown>;
     actions: AppSummary["actions"];
     html: string;
+    styles?: string;
     runtime: string;
 };
 
@@ -107,6 +108,12 @@ export async function loadCatalog() {
             const resources = new Map(contents);
             const decoder = new TextDecoder();
             const html = decoder.decode(resources.get("ui/index.html"));
+            const styles = [...resources.entries()]
+                .filter(
+                    ([file]) => file.startsWith("ui/") && file.endsWith(".css"),
+                )
+                .map(([, bytes]) => decoder.decode(bytes))
+                .join("\n");
             const runtime = decoder.decode(resources.get("runtime.js"));
             const actions = object(manifest.actions);
             for (const [action, value] of Object.entries(actions)) {
@@ -133,6 +140,7 @@ export async function loadCatalog() {
                 defaults: object(manifest.sessionDefaults),
                 actions: actions as AppSummary["actions"],
                 html,
+                styles,
                 runtime,
             } satisfies AppEntry;
         }),

@@ -1,8 +1,10 @@
+import { useEffect, useState } from "react";
 import {
     Banner,
     Button,
     DropdownMenu,
     EmptyState,
+    HStack,
     OverflowList,
     ToggleButton,
     ToggleButtonGroup,
@@ -19,6 +21,8 @@ import {
     type Service,
     type ServiceFilter,
 } from "./presentation";
+
+const PAGE_SIZE = 24;
 
 const filters: { id: ServiceFilter; label: string }[] = [
     { id: "all", label: "全部" },
@@ -53,8 +57,15 @@ export function ServicesPage({
     onRemove: (service: Service) => void;
     onClear: () => void;
 }) {
+    const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+    useEffect(() => {
+        setVisibleLimit(PAGE_SIZE);
+    }, [query, filter]);
     const summary = summarizeServices(services);
     const visible = filterServices(services, query, filter);
+    const paged = visible.slice(0, visibleLimit);
+    const remaining = visible.length - paged.length;
+
     return (
         <VStack gap={4} width="100%">
             <ServiceSummaryStrip summary={summary} />
@@ -111,18 +122,32 @@ export function ServicesPage({
             {loading ? (
                 <ServiceSkeletonList />
             ) : visible.length ? (
-                visible.map((service) => (
-                    <ServiceCard
-                        key={service.app_id}
-                        service={service}
-                        busy={!!busyId}
-                        rowBusy={busyId === service.app_id}
-                        onInspect={() => onInspect(service)}
-                        onChange={(enable) => onToggle(service, enable)}
-                        onReview={(accept) => onReview(service, accept)}
-                        onRemove={() => onRemove(service)}
-                    />
-                ))
+                <VStack gap={3} width="100%">
+                    {paged.map((service) => (
+                        <ServiceCard
+                            key={service.app_id}
+                            service={service}
+                            busy={!!busyId}
+                            rowBusy={busyId === service.app_id}
+                            onInspect={() => onInspect(service)}
+                            onChange={(enable) => onToggle(service, enable)}
+                            onReview={(accept) => onReview(service, accept)}
+                            onRemove={() => onRemove(service)}
+                        />
+                    ))}
+                    {remaining > 0 && (
+                        <HStack hAlign="center" width="100%">
+                            <Button
+                                label={`显示更多（剩余 ${remaining} 项）`}
+                                size="sm"
+                                variant="secondary"
+                                onClick={() =>
+                                    setVisibleLimit((n) => n + PAGE_SIZE)
+                                }
+                            />
+                        </HStack>
+                    )}
+                </VStack>
             ) : (
                 <EmptyState
                     title="没有找到匹配的服务"

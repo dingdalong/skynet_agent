@@ -1,38 +1,40 @@
 import { useMemo, useState } from "react";
 import {
+    Avatar,
     Button,
+    Card,
     ClickableCard,
+    Drawer,
+    DrawerHeader,
     EmptyState,
     HStack,
     Icon,
     IconButton,
+    Layout,
+    LayoutContent,
+    LayoutFooter,
     SideNav,
     SideNavHeading,
     SideNavItem,
     SideNavSection,
     StatusDot,
-    Tab,
-    TabList,
     Text,
     TextInput,
     VStack,
 } from "@astryxdesign/core";
 import {
+    ArrowRightStartOnRectangleIcon,
     Cog6ToothIcon,
     ComputerDesktopIcon,
     DevicePhoneMobileIcon,
     InformationCircleIcon,
     MagnifyingGlassIcon,
-    PhotoIcon,
-    SparklesIcon,
     Squares2X2Icon,
     SwatchIcon,
     UserGroupIcon,
 } from "@heroicons/react/24/outline";
 import {
     InformationCircleIcon as InformationCircleSolidIcon,
-    PhotoIcon as PhotoSolidIcon,
-    SparklesIcon as SparklesSolidIcon,
     Squares2X2Icon as Squares2X2SolidIcon,
     SwatchIcon as SwatchSolidIcon,
     UserGroupIcon as UserGroupSolidIcon,
@@ -42,8 +44,8 @@ import type { Section } from "./runtime";
 import {
     SETTINGS_GROUPS,
     SETTINGS_SECTIONS,
+    formatServerHost,
     formatVersion,
-    isolationLabel,
     platformLabel,
     searchSettings,
 } from "./presentation";
@@ -53,8 +55,6 @@ const SECTION_ICONS: Record<
     { outline: typeof SwatchIcon; solid: typeof SwatchSolidIcon }
 > = {
     appearance: { outline: SwatchIcon, solid: SwatchSolidIcon },
-    wallpaper: { outline: PhotoIcon, solid: PhotoSolidIcon },
-    motion: { outline: SparklesIcon, solid: SparklesSolidIcon },
     apps: { outline: Squares2X2Icon, solid: Squares2X2SolidIcon },
     users: { outline: UserGroupIcon, solid: UserGroupSolidIcon },
     about: {
@@ -63,24 +63,102 @@ const SECTION_ICONS: Record<
     },
 };
 
-export function SettingsSideNav({
-    section,
-    isCollapsed,
-    onCollapsedChange,
-    onSelectSection,
-    failedAppCount,
-    canManageUsers,
+function AccountFooter({
     snapshot,
+    onSelectAbout,
+    onRequestLogout,
+}: {
+    snapshot?: Pick<AppSnapshot, "about" | "capabilities" | "user">;
+    onSelectAbout: () => void;
+    onRequestLogout: () => void;
+}) {
+    const platform = platformLabel(snapshot?.capabilities?.platform);
+    const clientVersion = formatVersion(snapshot?.about?.clientVersion);
+    const PlatformIcon =
+        snapshot?.capabilities?.platform === "ios"
+            ? DevicePhoneMobileIcon
+            : ComputerDesktopIcon;
+
+    return (
+        <VStack gap={2} width="100%">
+            {snapshot?.user && (
+                <Card variant="muted" padding={2} width="100%">
+                    <HStack gap={2} vAlign="center" hAlign="between">
+                        <HStack
+                            gap={2}
+                            vAlign="center"
+                            style={{ flex: 1, minWidth: 0 }}
+                        >
+                            <Avatar name={snapshot.user.username} size={32} />
+                            <VStack gap={0} style={{ flex: 1, minWidth: 0 }}>
+                                <Text
+                                    type="label"
+                                    weight="semibold"
+                                    maxLines={1}
+                                >
+                                    {snapshot.user.username}
+                                </Text>
+                                <Text
+                                    type="supporting"
+                                    size="xsm"
+                                    color="secondary"
+                                    maxLines={1}
+                                >
+                                    {formatServerHost(snapshot.user.url)}
+                                </Text>
+                            </VStack>
+                        </HStack>
+                        <IconButton
+                            label="退出登录"
+                            tooltip="退出登录"
+                            variant="ghost"
+                            size="sm"
+                            icon={
+                                <Icon
+                                    icon={ArrowRightStartOnRectangleIcon}
+                                    size="sm"
+                                />
+                            }
+                            onClick={onRequestLogout}
+                        />
+                    </HStack>
+                </Card>
+            )}
+            <ClickableCard
+                label={`${platform} · ${clientVersion}`}
+                variant="muted"
+                padding={2}
+                width="100%"
+                onClick={onSelectAbout}
+            >
+                <HStack gap={2} vAlign="center" width="100%">
+                    <Icon icon={PlatformIcon} size="sm" color="secondary" />
+                    <Text type="supporting" size="xsm" maxLines={1}>
+                        {platform} · {clientVersion}
+                    </Text>
+                </HStack>
+            </ClickableCard>
+        </VStack>
+    );
+}
+
+function SettingsNavSections({
+    section,
+    canManageUsers,
+    failedAppCount,
+    searchQuery,
+    isCollapsed,
+    onSelectSection,
+    onClearSearch,
 }: {
     section: Section;
-    isCollapsed: boolean;
-    onCollapsedChange: (collapsed: boolean) => void;
-    onSelectSection: (section: Section) => void;
-    failedAppCount: number;
     canManageUsers: boolean;
-    snapshot?: Pick<AppSnapshot, "about" | "capabilities">;
+    failedAppCount: number;
+    searchQuery: string;
+    isCollapsed: boolean;
+    onSelectSection: (section: Section) => void;
+    onClearSearch: () => void;
 }) {
-    const [searchQuery, setSearchQuery] = useState("");
     const trimmedQuery = searchQuery.trim();
     const matches = useMemo(
         () =>
@@ -91,8 +169,116 @@ export function SettingsSideNav({
                 : [],
         [canManageUsers, trimmedQuery],
     );
+
+    if (trimmedQuery && !isCollapsed) {
+        return matches.length > 0 ? (
+            <SideNavSection title={`搜索结果 (${matches.length})`}>
+                {matches.map((entry) => {
+                    const icons = SECTION_ICONS[entry.section];
+                    return (
+                        <SideNavItem
+                            key={entry.id}
+                            label={entry.label}
+                            icon={icons.outline}
+                            selectedIcon={icons.solid}
+                            isSelected={section === entry.section}
+                            endContent={
+                                <Text
+                                    type="supporting"
+                                    size="xsm"
+                                    color="secondary"
+                                >
+                                    {entry.sectionLabel}
+                                </Text>
+                            }
+                            onClick={() => {
+                                onSelectSection(entry.section);
+                                onClearSearch();
+                            }}
+                        />
+                    );
+                })}
+            </SideNavSection>
+        ) : (
+            <EmptyState
+                isCompact
+                icon={
+                    <Icon
+                        icon={MagnifyingGlassIcon}
+                        size="md"
+                        color="secondary"
+                    />
+                }
+                title="没有匹配的设置项"
+                actions={
+                    <Button
+                        label="清除搜索"
+                        variant="ghost"
+                        size="sm"
+                        onClick={onClearSearch}
+                    />
+                }
+            />
+        );
+    }
+
+    return (
+        <>
+            {SETTINGS_GROUPS.map((group) => (
+                <SideNavSection key={group.id} title={group.title}>
+                    {SETTINGS_SECTIONS.filter(
+                        (item) =>
+                            item.group === group.id &&
+                            (item.id !== "users" || canManageUsers),
+                    ).map((item) => {
+                        const icons = SECTION_ICONS[item.id];
+                        const endContent =
+                            item.id === "apps" && failedAppCount > 0 ? (
+                                <StatusDot
+                                    variant="error"
+                                    label={`${failedAppCount} 个应用运行异常`}
+                                />
+                            ) : undefined;
+                        return (
+                            <SideNavItem
+                                key={item.id}
+                                label={item.label}
+                                aria-label={item.label}
+                                icon={icons.outline}
+                                selectedIcon={icons.solid}
+                                isSelected={section === item.id}
+                                endContent={endContent}
+                                onClick={() => onSelectSection(item.id)}
+                            />
+                        );
+                    })}
+                </SideNavSection>
+            ))}
+        </>
+    );
+}
+
+export function SettingsSideNav({
+    section,
+    isCollapsed,
+    onCollapsedChange,
+    onSelectSection,
+    onRequestLogout,
+    failedAppCount,
+    canManageUsers,
+    snapshot,
+}: {
+    section: Section;
+    isCollapsed: boolean;
+    onCollapsedChange: (collapsed: boolean) => void;
+    onSelectSection: (section: Section) => void;
+    onRequestLogout: () => void;
+    failedAppCount: number;
+    canManageUsers: boolean;
+    snapshot?: Pick<AppSnapshot, "about" | "capabilities" | "user">;
+}) {
+    const [searchQuery, setSearchQuery] = useState("");
     const platform = platformLabel(snapshot?.capabilities?.platform);
-    const isolation = isolationLabel(snapshot?.capabilities?.runtimeIsolation);
     const clientVersion = formatVersion(snapshot?.about?.clientVersion);
     const PlatformIcon =
         snapshot?.capabilities?.platform === "ios"
@@ -105,7 +291,6 @@ export function SettingsSideNav({
             header={
                 <SideNavHeading
                     heading="设置"
-                    subheading="偏好与系统"
                     icon={<Icon icon={Cog6ToothIcon} size="md" />}
                 />
             }
@@ -116,7 +301,7 @@ export function SettingsSideNav({
                         label="搜索设置"
                         isLabelHidden
                         size="sm"
-                        placeholder="搜索设置项…"
+                        placeholder="搜索设置…"
                         startIcon="search"
                         hasClear
                         width="100%"
@@ -127,50 +312,40 @@ export function SettingsSideNav({
             }
             footer={
                 !isCollapsed ? (
-                    <ClickableCard
-                        label={`${platform} · ${clientVersion}，查看关于`}
-                        variant="muted"
-                        padding={2}
-                        width="100%"
-                        onClick={() => onSelectSection("about")}
-                    >
-                        <HStack gap={2} vAlign="center" width="100%">
-                            <Icon
-                                icon={PlatformIcon}
-                                size="sm"
-                                color="secondary"
-                            />
-                            <VStack gap={0} style={{ flex: 1, minWidth: 0 }}>
-                                <Text
-                                    type="label"
-                                    weight="semibold"
-                                    maxLines={1}
-                                >
-                                    {platform} · {clientVersion}
-                                </Text>
-                                <Text
-                                    type="supporting"
-                                    size="xsm"
-                                    color="secondary"
-                                    maxLines={1}
-                                >
-                                    {isolation}
-                                </Text>
-                            </VStack>
-                        </HStack>
-                    </ClickableCard>
+                    <AccountFooter
+                        snapshot={snapshot}
+                        onSelectAbout={() => onSelectSection("about")}
+                        onRequestLogout={onRequestLogout}
+                    />
                 ) : undefined
             }
             footerIcons={
                 isCollapsed ? (
-                    <IconButton
-                        label={`关于本机（${platform} · ${clientVersion}）`}
-                        tooltip={`${platform} · ${clientVersion}`}
-                        variant="ghost"
-                        size="sm"
-                        icon={<Icon icon={PlatformIcon} size="sm" />}
-                        onClick={() => onSelectSection("about")}
-                    />
+                    <VStack gap={1} align="center">
+                        {snapshot?.user && (
+                            <IconButton
+                                label="退出登录"
+                                tooltip="退出登录"
+                                variant="ghost"
+                                size="sm"
+                                icon={
+                                    <Icon
+                                        icon={ArrowRightStartOnRectangleIcon}
+                                        size="sm"
+                                    />
+                                }
+                                onClick={onRequestLogout}
+                            />
+                        )}
+                        <IconButton
+                            label={`关于（${platform} · ${clientVersion}）`}
+                            tooltip={`${platform} · ${clientVersion}`}
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={PlatformIcon} size="sm" />}
+                            onClick={() => onSelectSection("about")}
+                        />
+                    </VStack>
                 ) : undefined
             }
             collapsible={{
@@ -178,143 +353,111 @@ export function SettingsSideNav({
                 buttonLabel: isCollapsed ? "展开设置导航" : "收起设置导航",
             }}
             resizable={{
-                defaultWidth: 240,
-                minWidth: 210,
-                maxWidth: 320,
+                defaultWidth: 236,
+                minWidth: 204,
+                maxWidth: 310,
                 autoSaveId: "skynet.settings.sidebar",
                 isCollapsed,
                 onCollapseChange: onCollapsedChange,
             }}
         >
-            {trimmedQuery && !isCollapsed ? (
-                matches.length > 0 ? (
-                    <SideNavSection title={`搜索结果 (${matches.length})`}>
-                        {matches.map((entry) => {
-                            const icons = SECTION_ICONS[entry.section];
-                            return (
-                                <SideNavItem
-                                    key={entry.id}
-                                    label={entry.label}
-                                    icon={icons.outline}
-                                    selectedIcon={icons.solid}
-                                    isSelected={section === entry.section}
-                                    endContent={
-                                        <Text
-                                            type="supporting"
-                                            size="xsm"
-                                            color="secondary"
-                                        >
-                                            {entry.sectionLabel}
-                                        </Text>
-                                    }
-                                    onClick={() => {
-                                        onSelectSection(entry.section);
-                                        setSearchQuery("");
-                                    }}
-                                />
-                            );
-                        })}
-                    </SideNavSection>
-                ) : (
-                    <EmptyState
-                        icon={
-                            <Icon
-                                icon={MagnifyingGlassIcon}
-                                size="md"
-                                color="secondary"
-                            />
-                        }
-                        title="没有匹配的设置项"
-                        description="试试搜索外观、壁纸、动态效果、应用或版本"
-                        actions={
-                            <Button
-                                label="清除搜索"
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => setSearchQuery("")}
-                            />
-                        }
-                    />
-                )
-            ) : (
-                SETTINGS_GROUPS.map((group) => (
-                    <SideNavSection key={group.id} title={group.title}>
-                        {SETTINGS_SECTIONS.filter(
-                            (item) =>
-                                item.group === group.id &&
-                                (item.id !== "users" || canManageUsers),
-                        ).map((item) => {
-                            const icons = SECTION_ICONS[item.id];
-                            const endContent =
-                                item.id === "apps" ? (
-                                    failedAppCount > 0 ? (
-                                        <StatusDot
-                                            variant="error"
-                                            label={`${failedAppCount} 个应用运行异常`}
-                                        />
-                                    ) : undefined
-                                ) : undefined;
-                            return (
-                                <SideNavItem
-                                    key={item.id}
-                                    label={item.label}
-                                    aria-label={item.label}
-                                    icon={icons.outline}
-                                    selectedIcon={icons.solid}
-                                    isSelected={section === item.id}
-                                    endContent={endContent}
-                                    onClick={() => onSelectSection(item.id)}
-                                />
-                            );
-                        })}
-                    </SideNavSection>
-                ))
-            )}
+            <SettingsNavSections
+                section={section}
+                canManageUsers={canManageUsers}
+                failedAppCount={failedAppCount}
+                searchQuery={searchQuery}
+                isCollapsed={isCollapsed}
+                onSelectSection={onSelectSection}
+                onClearSearch={() => setSearchQuery("")}
+            />
         </SideNav>
     );
 }
 
-export function SettingsTabBar({
+export function SettingsDrawer({
     section,
-    canManageUsers,
-    failedAppCount,
+    isOpen,
+    onOpenChange,
     onSelectSection,
+    onRequestLogout,
+    failedAppCount,
+    canManageUsers,
+    snapshot,
 }: {
     section: Section;
-    canManageUsers: boolean;
-    failedAppCount: number;
+    isOpen: boolean;
+    onOpenChange: (open: boolean) => void;
     onSelectSection: (section: Section) => void;
+    onRequestLogout: () => void;
+    failedAppCount: number;
+    canManageUsers: boolean;
+    snapshot?: Pick<AppSnapshot, "about" | "capabilities" | "user">;
 }) {
+    const [searchQuery, setSearchQuery] = useState("");
     return (
-        <TabList
-            aria-label="设置分类"
-            size="sm"
-            value={section}
-            onChange={(value) => onSelectSection(value as Section)}
+        <Drawer
+            isOpen={isOpen}
+            onOpenChange={onOpenChange}
+            side="start"
+            width={288}
+            label="设置导航"
         >
-            {SETTINGS_SECTIONS.filter(
-                (item) => item.id !== "users" || canManageUsers,
-            ).map((item) => {
-                const icons = SECTION_ICONS[item.id];
-                return (
-                    <Tab
-                        key={item.id}
-                        value={item.id}
-                        label={item.label}
-                        aria-label={item.label}
-                        icon={<Icon icon={icons.outline} size="sm" />}
-                        selectedIcon={<Icon icon={icons.solid} size="sm" />}
-                        endContent={
-                            item.id === "apps" && failedAppCount > 0 ? (
-                                <StatusDot
-                                    variant="error"
-                                    label={`${failedAppCount} 个应用运行异常`}
-                                />
-                            ) : undefined
-                        }
+            <Layout
+                header={
+                    <DrawerHeader
+                        title="设置"
+                        hasDivider
+                        onOpenChange={onOpenChange}
                     />
-                );
-            })}
-        </TabList>
+                }
+                content={
+                    <LayoutContent>
+                        <VStack gap={3}>
+                            <TextInput
+                                type="search"
+                                label="搜索设置"
+                                isLabelHidden
+                                size="sm"
+                                placeholder="搜索设置…"
+                                startIcon="search"
+                                hasClear
+                                width="100%"
+                                value={searchQuery}
+                                onChange={setSearchQuery}
+                            />
+                            <VStack as="nav" aria-label="设置导航" gap={2}>
+                                <SettingsNavSections
+                                    section={section}
+                                    canManageUsers={canManageUsers}
+                                    failedAppCount={failedAppCount}
+                                    searchQuery={searchQuery}
+                                    isCollapsed={false}
+                                    onSelectSection={(next) => {
+                                        onSelectSection(next);
+                                        onOpenChange(false);
+                                    }}
+                                    onClearSearch={() => setSearchQuery("")}
+                                />
+                            </VStack>
+                        </VStack>
+                    </LayoutContent>
+                }
+                footer={
+                    <LayoutFooter hasDivider>
+                        <AccountFooter
+                            snapshot={snapshot}
+                            onSelectAbout={() => {
+                                onSelectSection("about");
+                                onOpenChange(false);
+                            }}
+                            onRequestLogout={() => {
+                                onOpenChange(false);
+                                onRequestLogout();
+                            }}
+                        />
+                    </LayoutFooter>
+                }
+            />
+        </Drawer>
     );
 }

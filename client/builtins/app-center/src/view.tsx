@@ -11,8 +11,6 @@ import {
     Layout,
     LayoutContent,
     LayoutHeader,
-    Spinner,
-    Text,
     VStack,
     useToast,
 } from "@astryxdesign/core";
@@ -29,7 +27,8 @@ import {
     type PaneToolbarItem,
 } from "@skynet/contracts";
 import {
-    AppCenterNav,
+    AppCenterDrawer,
+    AppCenterSideNav,
     StoreSearch,
     storePageLabel,
     type StorePage,
@@ -71,6 +70,7 @@ function AppCenter() {
     const [selected, setSelected] = useState<string>();
     const [serviceId, setServiceId] = useState<string>();
     const [collapsed, setCollapsed] = useState(false);
+    const [drawerOpen, setDrawerOpen] = useState(false);
     const [filter, setFilter] = useState<ServiceFilter>("all");
     const [query, setQuery] = useState("");
     const [directory, setDirectory] = useState<Directory>();
@@ -143,21 +143,28 @@ function AppCenter() {
 
     const toolbar: PaneToolbarItem[] = useMemo(
         () => [
-            ...(wide
-                ? [
-                      {
-                          id: "sidebar",
-                          label: "应用中心导航",
-                          selected: !collapsed,
-                      },
-                  ]
-                : []),
-            { id: "refresh", label: "刷新" },
+            {
+                id: "sidebar",
+                label: "应用中心导航",
+                icon: "sidebar",
+                placement: "start",
+                selected: wide ? !collapsed : drawerOpen,
+            },
+            {
+                id: "refresh",
+                label: "刷新",
+                icon: "refresh",
+                placement: "end",
+                spinning: refreshing,
+            },
         ],
-        [wide, collapsed],
+        [wide, collapsed, drawerOpen, refreshing],
     );
     usePaneToolbar(toolbar, (id) => {
-        if (id === "sidebar") setCollapsed((value) => !value);
+        if (id === "sidebar") {
+            if (wide) setCollapsed((value) => !value);
+            else setDrawerOpen((value) => !value);
+        }
         if (id === "refresh") setReload((value) => value + 1);
     });
 
@@ -319,21 +326,7 @@ function AppCenter() {
         });
     }
 
-    const nav = (
-        <AppCenterNav
-            wide={wide}
-            page={currentPage}
-            administrator={administrator}
-            username={user?.username}
-            updates={updates.length}
-            pending={services.filter((service) => service.pending).length}
-            query={query}
-            onSearch={setQuery}
-            onNavigate={navigate}
-            collapsed={collapsed}
-            onCollapse={setCollapsed}
-        />
-    );
+    const pendingCount = services.filter((service) => service.pending).length;
     const packageAction = (item: StoreApp) => (
         <StoreActionButton
             action={actionFor(item)}
@@ -343,219 +336,251 @@ function AppCenter() {
     );
 
     return (
-        <AppShell
-            variant="section"
-            height="fill"
-            mobileNav={{ breakpoint: "none" }}
-            sideNav={wide ? nav : undefined}
-        >
-            <Layout
+        <>
+            <AppShell
+                variant="section"
                 height="fill"
-                contentWidth="68rem"
-                header={
-                    <LayoutHeader hasDivider padding={wide ? 6 : 4}>
-                        <VStack gap={3} width="100%">
-                            {!wide && nav}
-                            <HStack
-                                gap={3}
-                                wrap="wrap"
-                                hAlign="between"
-                                vAlign="center"
-                            >
-                                {visibleApp ? (
-                                    <Button
-                                        label={
-                                            "返回" + storePageLabel(currentPage)
-                                        }
-                                        variant="ghost"
-                                        onClick={() => setSelected(undefined)}
-                                    />
-                                ) : (
-                                    <VStack gap={1}>
+                mobileNav={{ breakpoint: "none" }}
+                sideNav={
+                    wide ? (
+                        <AppCenterSideNav
+                            page={currentPage}
+                            administrator={administrator}
+                            username={user?.username}
+                            updates={updates.length}
+                            pending={pendingCount}
+                            query={query}
+                            onSearch={setQuery}
+                            onNavigate={navigate}
+                            collapsed={collapsed}
+                            onCollapse={setCollapsed}
+                        />
+                    ) : undefined
+                }
+            >
+                <Layout
+                    height="fill"
+                    contentWidth="68rem"
+                    header={
+                        <LayoutHeader hasDivider padding={wide ? 5 : 4}>
+                            <VStack gap={3} width="100%">
+                                <HStack
+                                    gap={3}
+                                    wrap="wrap"
+                                    hAlign="between"
+                                    vAlign="center"
+                                >
+                                    {visibleApp ? (
+                                        <Button
+                                            label={
+                                                "返回" +
+                                                storePageLabel(currentPage)
+                                            }
+                                            variant="ghost"
+                                            onClick={() =>
+                                                setSelected(undefined)
+                                            }
+                                        />
+                                    ) : (
                                         <Heading level={1}>
                                             {storePageLabel(currentPage)}
                                         </Heading>
-                                        <Text
-                                            color="secondary"
-                                            type="supporting"
-                                        >
-                                            {currentPage === "explore"
-                                                ? "发现获批应用，查看用途和权限后再获取。"
-                                                : currentPage === "installed"
-                                                  ? "查看此设备的应用、更新和来源。"
-                                                  : "核对镜像与客户端包，审批申请并管理线上服务。"}
-                                        </Text>
-                                    </VStack>
-                                )}
-                                {refreshing && (
-                                    <Spinner size="sm" label="正在刷新目录" />
-                                )}
-                                {!visibleApp &&
-                                    currentPage === "installed" &&
-                                    canInstall && (
-                                        <Button
-                                            label="安装开发包…"
-                                            variant="secondary"
-                                            isDisabled={!!busyId}
-                                            onClick={() =>
-                                                void perform(
-                                                    "local",
-                                                    app.installLocal,
-                                                    "local",
-                                                )
-                                            }
-                                        />
                                     )}
-                            </HStack>
-                            {!visibleApp && (!wide || collapsed) && (
-                                <StoreSearch
-                                    query={query}
-                                    onChange={setQuery}
-                                    page={currentPage}
-                                />
-                            )}
-                        </VStack>
-                    </LayoutHeader>
-                }
-                content={
-                    <LayoutContent isScrollable padding={wide ? 6 : 4}>
-                        <VStack gap={4} width="100%">
-                            {loadError && (
-                                <Banner
-                                    status="error"
-                                    title="目录加载失败"
-                                    description={loadError}
-                                    endContent={
-                                        <Button
-                                            label="重试"
-                                            size="sm"
-                                            onClick={() =>
-                                                setReload((value) => value + 1)
-                                            }
-                                        />
-                                    }
-                                />
-                            )}
-                            {currentPage !== "services" &&
-                                (!canInstall || !sameDistributor) && (
+                                    {!visibleApp &&
+                                        currentPage === "installed" &&
+                                        canInstall && (
+                                            <Button
+                                                label="安装开发包…"
+                                                variant="secondary"
+                                                size="sm"
+                                                isDisabled={!!busyId}
+                                                onClick={() =>
+                                                    void perform(
+                                                        "local",
+                                                        app.installLocal,
+                                                        "local",
+                                                    )
+                                                }
+                                            />
+                                        )}
+                                </HStack>
+                                {!visibleApp && (!wide || collapsed) && (
+                                    <StoreSearch
+                                        query={query}
+                                        onChange={setQuery}
+                                        page={currentPage}
+                                    />
+                                )}
+                            </VStack>
+                        </LayoutHeader>
+                    }
+                    content={
+                        <LayoutContent isScrollable padding={wide ? 6 : 4}>
+                            <VStack gap={4} width="100%">
+                                {loadError && (
                                     <Banner
-                                        status="info"
-                                        title={
-                                            !canInstall
-                                                ? "此设备仅浏览"
-                                                : "分发来源不同"
-                                        }
-                                        description={
-                                            !canInstall
-                                                ? "请在 macOS 客户端获取应用。随宿主交付的内置应用仍可打开。"
-                                                : "本机应用由 " +
-                                                  distributor +
-                                                  " 分发。请在该服务器上获取和更新。"
+                                        status="error"
+                                        title="目录加载失败"
+                                        description={loadError}
+                                        endContent={
+                                            <Button
+                                                label="重试"
+                                                size="sm"
+                                                onClick={() =>
+                                                    setReload(
+                                                        (value) => value + 1,
+                                                    )
+                                                }
+                                            />
                                         }
                                     />
                                 )}
-                            {visibleApp ? (
-                                <AppPage
-                                    item={visibleApp}
-                                    action={actionFor(visibleApp)}
-                                    busy={busyId === visibleApp.appId}
-                                    onAction={() => handleAction(visibleApp)}
-                                    onOpen={() => open(visibleApp)}
-                                    onRemove={
-                                        visibleApp.localApp &&
-                                        visibleApp.localApp.source !== "builtin"
-                                            ? () => remove(visibleApp)
-                                            : undefined
-                                    }
-                                    onService={
-                                        administrator && visibleApp.listed
-                                            ? () =>
-                                                  navigate(
-                                                      "services",
-                                                      visibleApp.appId,
-                                                  )
-                                            : undefined
-                                    }
-                                />
-                            ) : currentPage === "explore" ? (
-                                <DiscoverPage
-                                    items={filterStoreApps(catalog, query)}
-                                    loading={!directory && !loadError}
-                                    query={query}
-                                    updates={updates.length}
-                                    onUpdates={() => navigate("installed")}
-                                    onClear={() => setQuery("")}
-                                    onSelect={(item) => setSelected(item.appId)}
-                                    action={packageAction}
-                                />
-                            ) : currentPage === "installed" ? (
-                                <InstalledPage
-                                    items={filterStoreApps(installed, query)}
-                                    updates={filterStoreApps(updates, query)}
-                                    busyId={busyId}
-                                    onUpdate={install}
-                                    onOpen={open}
-                                    onDetails={(item) =>
-                                        setSelected(item.appId)
-                                    }
-                                    onRemove={remove}
-                                />
-                            ) : (
-                                <ServicesPage
-                                    services={services}
-                                    query={query}
-                                    filter={filter}
-                                    onFilter={setFilter}
-                                    loading={!directory && !loadError}
-                                    busyId={busyId}
-                                    onInspect={(service) =>
-                                        setServiceId(service.app_id)
-                                    }
-                                    onToggle={toggle}
-                                    onReview={review}
-                                    onRemove={removeService}
-                                    onClear={() => {
-                                        setQuery("");
-                                        setFilter("all");
-                                    }}
-                                />
-                            )}
-                        </VStack>
-                    </LayoutContent>
-                }
-            />
-            <ServiceDetailDrawer
-                service={detailService}
-                busy={!!busyId}
-                onClose={() => setServiceId(undefined)}
-                onToggleEnabled={toggle}
-                onReview={review}
-                onRequestRemove={removeService}
-            />
-            {confirmation && (
-                <AlertDialog
-                    isOpen
-                    title={confirmation.title}
-                    description={confirmation.detail}
-                    actionLabel={confirmation.label}
-                    cancelLabel="取消"
-                    actionVariant={
-                        confirmation.destructive ? "destructive" : "primary"
-                    }
-                    isActionLoading={!!busyId}
-                    onOpenChange={(open) => {
-                        if (!open && !busyId) setConfirmation(undefined);
-                    }}
-                    onAction={() =>
-                        void perform(
-                            confirmation.id,
-                            confirmation.run,
-                            currentPage === "services" ? "remote" : "local",
-                        )
+                                {currentPage !== "services" &&
+                                    (!canInstall || !sameDistributor) && (
+                                        <Banner
+                                            status="info"
+                                            title={
+                                                !canInstall
+                                                    ? "此设备仅浏览"
+                                                    : "分发来源不同"
+                                            }
+                                            description={
+                                                !canInstall
+                                                    ? "请在 macOS 客户端获取应用。随宿主交付的内置应用仍可打开。"
+                                                    : "本机应用由 " +
+                                                      distributor +
+                                                      " 分发。请在该服务器上获取和更新。"
+                                            }
+                                        />
+                                    )}
+                                {visibleApp ? (
+                                    <AppPage
+                                        item={visibleApp}
+                                        action={actionFor(visibleApp)}
+                                        busy={busyId === visibleApp.appId}
+                                        onAction={() =>
+                                            handleAction(visibleApp)
+                                        }
+                                        onOpen={() => open(visibleApp)}
+                                        onRemove={
+                                            visibleApp.localApp &&
+                                            visibleApp.localApp.source !==
+                                                "builtin"
+                                                ? () => remove(visibleApp)
+                                                : undefined
+                                        }
+                                        onService={
+                                            administrator && visibleApp.listed
+                                                ? () =>
+                                                      navigate(
+                                                          "services",
+                                                          visibleApp.appId,
+                                                      )
+                                                : undefined
+                                        }
+                                    />
+                                ) : currentPage === "explore" ? (
+                                    <DiscoverPage
+                                        items={filterStoreApps(catalog, query)}
+                                        loading={!directory && !loadError}
+                                        query={query}
+                                        updates={updates.length}
+                                        onUpdates={() => navigate("installed")}
+                                        onClear={() => setQuery("")}
+                                        onSelect={(item) =>
+                                            setSelected(item.appId)
+                                        }
+                                        action={packageAction}
+                                    />
+                                ) : currentPage === "installed" ? (
+                                    <InstalledPage
+                                        items={filterStoreApps(
+                                            installed,
+                                            query,
+                                        )}
+                                        updates={filterStoreApps(
+                                            updates,
+                                            query,
+                                        )}
+                                        busyId={busyId}
+                                        onUpdate={install}
+                                        onOpen={open}
+                                        onDetails={(item) =>
+                                            setSelected(item.appId)
+                                        }
+                                        onRemove={remove}
+                                    />
+                                ) : (
+                                    <ServicesPage
+                                        services={services}
+                                        query={query}
+                                        filter={filter}
+                                        onFilter={setFilter}
+                                        loading={!directory && !loadError}
+                                        busyId={busyId}
+                                        onInspect={(service) =>
+                                            setServiceId(service.app_id)
+                                        }
+                                        onToggle={toggle}
+                                        onReview={review}
+                                        onRemove={removeService}
+                                        onClear={() => {
+                                            setQuery("");
+                                            setFilter("all");
+                                        }}
+                                    />
+                                )}
+                            </VStack>
+                        </LayoutContent>
                     }
                 />
+                <ServiceDetailDrawer
+                    service={detailService}
+                    busy={!!busyId}
+                    onClose={() => setServiceId(undefined)}
+                    onToggleEnabled={toggle}
+                    onReview={review}
+                    onRequestRemove={removeService}
+                />
+                {confirmation && (
+                    <AlertDialog
+                        isOpen
+                        title={confirmation.title}
+                        description={confirmation.detail}
+                        actionLabel={confirmation.label}
+                        cancelLabel="取消"
+                        actionVariant={
+                            confirmation.destructive ? "destructive" : "primary"
+                        }
+                        isActionLoading={!!busyId}
+                        onOpenChange={(open) => {
+                            if (!open && !busyId) setConfirmation(undefined);
+                        }}
+                        onAction={() =>
+                            void perform(
+                                confirmation.id,
+                                confirmation.run,
+                                currentPage === "services" ? "remote" : "local",
+                            )
+                        }
+                    />
+                )}
+            </AppShell>
+            {!wide && (
+                <AppCenterDrawer
+                    isOpen={drawerOpen}
+                    onOpenChange={setDrawerOpen}
+                    page={currentPage}
+                    administrator={administrator}
+                    username={user?.username}
+                    updates={updates.length}
+                    pending={pendingCount}
+                    query={query}
+                    onSearch={setQuery}
+                    onNavigate={navigate}
+                />
             )}
-        </AppShell>
+        </>
     );
 }
 

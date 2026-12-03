@@ -9,6 +9,7 @@ export function appPresentation(
     id: string,
     snapshot: AppSnapshot,
     origin: string,
+    styles = "",
 ) {
     const base = new URL(
         "/builtins/" + encodeURIComponent(snapshot.appId) + ".skapp/ui/",
@@ -34,6 +35,11 @@ export function appPresentation(
         "frame-src 'none'",
         "object-src 'none'",
     ].join("; ");
+    const inlineStyles = styles
+        ? '<style id="skynet-app-styles">' +
+          styles.replaceAll("</style", "<\\/style") +
+          "</style>"
+        : "";
     const prelude =
         '<meta http-equiv="Content-Security-Policy" content="' +
         policy +
@@ -41,6 +47,7 @@ export function appPresentation(
         '<base href="' +
         base.href +
         '">' +
+        inlineStyles +
         '<script type="application/json" id="skynet-bootstrap-data">' +
         data +
         "</script>" +

@@ -42,7 +42,6 @@ import type { AgentState } from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
 import { AgentSettings } from "./AgentSettings";
 import { Connection } from "./Connection";
-import { ConversationHeader } from "./ConversationHeader";
 import { MessageRow } from "./Messages";
 import {
     SessionDrawer,
@@ -163,25 +162,25 @@ function Agent() {
         void send("session.select", { id: sessionId });
     };
     usePaneToolbar(
-        state?.version === 1 && connection
+        state?.version === 1
             ? [
                   {
                       id: "sidebar",
                       label: "会话列表",
+                      icon: "sidebar",
+                      placement: "start",
                       selected: wide ? !sidebarCollapsed : drawerOpen,
                   },
-                  { id: "new", label: "新建会话" },
                   {
-                      id: "connection",
-                      label: `连接与设备 · ${connection.label}`,
+                      id: "new",
+                      label: "新建会话",
+                      icon: "newChat",
+                      placement: "end",
                   },
-                  { id: "settings", label: "Agent 设置" },
               ]
             : [],
         (id) => {
-            if (id === "connection") setConnectionOpen(true);
-            else if (id === "settings") setSettingsOpen(true);
-            else if (id === "new") createSession();
+            if (id === "new") createSession();
             else if (id === "sidebar") toggleSidebar();
         },
     );
@@ -261,7 +260,11 @@ function Agent() {
         });
     };
     const reduceMotion = snapshot?.preferences.reduceMotion ?? false;
-    const showConversationHeader = !!session || !wide;
+    const showOfflineBanner =
+        !!session && !online && !error && !state.notice && !!connection;
+    const canReconnectBanner = ["offline", "error", "retrying"].includes(
+        state.connection.status,
+    );
     return (
         <Fragment>
             <AppShell
@@ -276,9 +279,9 @@ function Agent() {
                             isCollapsed={sidebarCollapsed}
                             onCollapsedChange={setSidebarCollapsed}
                             onSelectSession={selectSession}
-                            onCreateSession={createSession}
                             onCreateSessionInProject={createSessionInProject}
                             onOpenConnection={() => setConnectionOpen(true)}
+                            onOpenSettings={() => setSettingsOpen(true)}
                         />
                     ) : undefined
                 }
@@ -287,14 +290,28 @@ function Agent() {
                     padding={0}
                     header={
                         <LayoutHeader padding={0}>
-                            {showConversationHeader && (
-                                <ConversationHeader
-                                    state={state}
-                                    session={session}
-                                    showSidebarToggle={!wide}
-                                    onToggleSidebar={toggleSidebar}
-                                    onReconnect={() =>
-                                        void send("connection.reconnect")
+                            {showOfflineBanner && (
+                                <Banner
+                                    status={
+                                        state.connection.status === "error"
+                                            ? "error"
+                                            : "warning"
+                                    }
+                                    title={connection.label}
+                                    description={connection.description}
+                                    endContent={
+                                        canReconnectBanner ? (
+                                            <Button
+                                                label="重新连接"
+                                                variant="secondary"
+                                                size="sm"
+                                                onClick={() =>
+                                                    void send(
+                                                        "connection.reconnect",
+                                                    )
+                                                }
+                                            />
+                                        ) : undefined
                                     }
                                 />
                             )}
@@ -511,9 +528,9 @@ function Agent() {
                     isOpen={drawerOpen}
                     onOpenChange={setDrawerOpen}
                     onSelectSession={selectSession}
-                    onCreateSession={createSession}
                     onCreateSessionInProject={createSessionInProject}
                     onOpenConnection={() => setConnectionOpen(true)}
+                    onOpenSettings={() => setSettingsOpen(true)}
                 />
             )}
             {connectionOpen && (

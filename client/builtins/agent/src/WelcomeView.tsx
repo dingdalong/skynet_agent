@@ -103,7 +103,7 @@ export function WelcomeView({
                     justify="center"
                     className="agent-welcome-subtitle"
                 >
-                    选择下方快捷模板填入草稿，或直接在输入框中描述你的需求。
+                    选个模板，或直接描述你的任务
                 </Text>
                 <HStack
                     gap={1.5}

@@ -7,12 +7,18 @@ import { appPresentation } from "./app-presentation";
 import type { HostChannel } from "./host-channel";
 import { toolbarItems } from "./surface-toolbar";
 
-type Presentation = { html: string; name: string; snapshot: AppSnapshot };
+type Presentation = {
+    html: string;
+    styles?: string;
+    name: string;
+    snapshot: AppSnapshot;
+};
 type FrameMessage = {
     channel?: string;
     presentationId?: string;
     kind?: string;
     requestId?: string;
+    dataUrl?: string;
     input?: Record<string, unknown>;
 };
 
@@ -25,9 +31,12 @@ export class AppSurface {
     #attached = false;
     #unloaded = false;
     #active = false;
+    #wasShown = false;
     #blocked = false;
     #disposed = false;
     #loading?: ReturnType<typeof setTimeout>;
+    #previewTimer?: ReturnType<typeof setTimeout>;
+    #previewWaiters: Array<() => void> = [];
     #toolbar: PaneToolbar["items"] = [];
 
     constructor(
@@ -37,8 +46,10 @@ export class AppSurface {
         private readonly output: {
             toolbar(value?: PaneToolbar): void;
             error(value?: string): void;
+            preview(dataUrl?: string): void;
             activate(): void;
             palette(): void;
+            requestLogout(): void;
         },
     ) {
         // Let React handle submit events. Child CSP still blocks every form navigation.
@@ -50,6 +61,7 @@ export class AppSurface {
             border: "0",
             display: "block",
             colorScheme: "normal",
+            transformOrigin: "center center",
         });
         this.renderVisibility();
         layer.append(this.frame);
@@ -58,10 +70,14 @@ export class AppSurface {
     async reload() {
         if (this.#disposed) return;
         clearTimeout(this.#loading);
+        clearTimeout(this.#previewTimer);
+        for (const finish of this.#previewWaiters.splice(0)) finish();
         this.#loading = undefined;
+        this.#previewTimer = undefined;
         this.#ready = false;
         this.#attached = false;
         this.#unloaded = false;
+        this.#wasShown = false;
         const old = this.#lease;
         const lease = (this.#lease = crypto.randomUUID());
         this.#id = "";
@@ -97,6 +113,7 @@ export class AppSurface {
                 this.#id,
                 snapshot,
                 location.origin,
+                presentation.styles ?? "",
             );
             this.updateTimer();
         } catch (error) {
@@ -126,8 +143,30 @@ export class AppSurface {
         } else this.send("message", { kind: "snapshot", value: snapshot });
     }
 
+    capturePreview(): Promise<void> {
+        if (!this.#active || !this.#ready || this.#disposed || this.#unloaded) {
+            return Promise.resolve();
+        }
+        return new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve();
+            };
+            const timer = setTimeout(finish, 180);
+            this.#previewWaiters.push(finish);
+            this.send("preview", {});
+        });
+    }
+
     layout(rect: WorkspaceRect | undefined, blocked: boolean, clip = "") {
-        this.#active = !!rect && rect.width > 0 && rect.height > 0;
+        const nextActive = !!rect && rect.width > 0 && rect.height > 0;
+        if (this.#active && !nextActive && this.#ready) {
+            this.capturePreview();
+        }
+        this.#active = nextActive;
         this.#blocked = blocked;
         if (this.frame.style.clipPath !== clip)
             this.frame.style.clipPath = clip;
@@ -148,17 +187,45 @@ export class AppSurface {
         this.updateTimer();
     }
 
+    private playOpenTransition() {
+        const reduced =
+            this.#snapshot?.preferences.reduceMotion ||
+            matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (reduced || typeof this.frame.animate !== "function") return;
+        this.frame.animate(
+            [
+                {
+                    filter: "blur(14px) brightness(0.93) drop-shadow(0 12px 28px rgba(0, 0, 0, 0.18))",
+                    opacity: 0.55,
+                },
+                {
+                    filter: "blur(0px) brightness(1) drop-shadow(0 0 0 rgba(0, 0, 0, 0))",
+                    opacity: 1,
+                },
+            ],
+            {
+                duration: 220,
+                easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            },
+        );
+    }
+
     private renderVisibility() {
+        const shown = this.#active && this.#ready;
         this.frame.style.visibility = this.#active ? "visible" : "hidden";
         this.frame.style.transition =
             this.#snapshot?.preferences.reduceMotion ||
             matchMedia("(prefers-reduced-motion: reduce)").matches
                 ? "none"
                 : "opacity 140ms ease";
-        this.frame.style.opacity = this.#ready && this.#active ? "1" : "0";
+        this.frame.style.opacity = shown ? "1" : "0";
         this.frame.style.pointerEvents =
-            this.#active && this.#ready && !this.#blocked ? "auto" : "none";
-        this.frame.inert = !(this.#active && this.#ready) || this.#blocked;
+            shown && !this.#blocked ? "auto" : "none";
+        this.frame.inert = !shown || this.#blocked;
+        if (shown && !this.#wasShown) {
+            this.playOpenTransition();
+        }
+        this.#wasShown = shown;
     }
 
     private updateTimer() {
@@ -250,6 +317,18 @@ export class AppSurface {
                 this.output.palette();
             return;
         }
+        if (kind === "document.preview") {
+            if (
+                typeof received.dataUrl === "string" &&
+                received.dataUrl.startsWith("data:image/jpeg;base64,") &&
+                received.dataUrl.length <= 1_048_576
+            ) {
+                this.output.preview(received.dataUrl);
+            }
+            const waiters = this.#previewWaiters.splice(0);
+            for (const finish of waiters) finish();
+            return;
+        }
         if (
             !requestId ||
             typeof requestId !== "string" ||
@@ -272,6 +351,11 @@ export class AppSurface {
                 this.renderVisibility();
                 this.updateTimer();
                 this.output.error();
+                clearTimeout(this.#previewTimer);
+                this.#previewTimer = setTimeout(
+                    () => this.capturePreview(),
+                    280,
+                );
                 reply({});
             } else if (kind === "view.toolbar") {
                 this.#toolbar = toolbarItems(this.appId, input?.items);
@@ -279,6 +363,11 @@ export class AppSurface {
                     presentationId: from,
                     items: this.#toolbar,
                 });
+                reply({});
+            } else if (kind === "view.logout") {
+                if (this.appId !== "settings")
+                    throw Error("该应用无权请求退出登录");
+                this.output.requestLogout();
                 reply({});
             } else if (kind === "apps.install") {
                 throw Error("Web 不支持安装应用");
@@ -304,6 +393,8 @@ export class AppSurface {
     dispose() {
         this.#disposed = true;
         clearTimeout(this.#loading);
+        clearTimeout(this.#previewTimer);
+        for (const finish of this.#previewWaiters.splice(0)) finish();
         if (this.#lease)
             void this.channel
                 .call("detach", { leaseId: this.#lease })
@@ -311,5 +402,6 @@ export class AppSurface {
         this.frame.remove();
         this.output.toolbar();
         this.output.error();
+        this.output.preview();
     }
 }

@@ -2,6 +2,10 @@ import AppKit
 import SkynetHostCore
 import WebKit
 
+private final class LaunchVeilView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class WeakHandler: NSObject, WKScriptMessageHandler {
     weak var target: AppSurface?
     init(_ target: AppSurface) { self.target = target }
@@ -40,12 +44,20 @@ final class AppSurface: NSView, WKNavigationDelegate {
     }
     required init?(coder: NSCoder) { nil }
     @objc var reducedMotion: Bool = false {
-        didSet { if reducedMotion { web?.layer?.removeAnimation(forKey: "surface.ready") } }
+        didSet {
+            if reducedMotion {
+                web?.layer?.removeAnimation(forKey: "surface.ready")
+                layer?.removeAnimation(forKey: "surface.open")
+                blurOverlay?.removeFromSuperview()
+                blurOverlay = nil
+            }
+        }
     }
-    @objc var revealDurationMs: Double = 140
+    @objc var revealDurationMs: Double = 220
     let toolbar = SurfaceToolbar()
     private(set) var web: WKWebView?
     private var cover: NSView?
+    private var blurOverlay: NSVisualEffectView?
     private var readinessTimeout: DispatchWorkItem?
     private var lease: UUID?
     private var session = UUID()
@@ -54,6 +66,8 @@ final class AppSurface: NSView, WKNavigationDelegate {
     /// Digest of the package this view was created from; updates replace the package folder.
     private var packageDigest: String?
     var onFailure: ((String) -> Void)?
+    var onPreview: ((String) -> Void)?
+    var onRequestLogout: (() -> Void)?
     private var failed = false
     private let core = HostServices.core
     private var loadStarted = ProcessInfo.processInfo.systemUptime
@@ -197,6 +211,15 @@ final class AppSurface: NSView, WKNavigationDelegate {
             } catch { reply(.failure(error)) }
             return
         }
+        if kind == "view.logout" {
+            guard appId == "settings" else {
+                reply(.failure(HostError("permission", "该应用无权请求退出登录")))
+                return
+            }
+            onRequestLogout?()
+            reply(.success([:]))
+            return
+        }
         if kind == "view.ready" {
             guard body["presentationId"] as? String == presentationId else { return }
             readinessTimeout?.cancel()
@@ -206,14 +229,13 @@ final class AppSurface: NSView, WKNavigationDelegate {
                 cover = nil
                 // Web content becomes accessible asynchronously after the native layout has settled.
                 NSAccessibility.post(element: window ?? self, notification: .layoutChanged)
-                if !reducedMotion, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-                    revealDurationMs > 0
-                {
-                    let fade = CABasicAnimation(keyPath: "opacity")
-                    fade.fromValue = 0
-                    fade.toValue = 1
-                    fade.duration = min(revealDurationMs, 1000) / 1000
-                    web?.layer?.add(fade, forKey: "surface.ready")
+                playOpenTransition()
+                let capturedSession = session
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, self.session == capturedSession, !self.isHidden else { return }
+                    self.capturePreview { dataUrl in
+                        if let dataUrl { self.onPreview?(dataUrl) }
+                    }
                 }
             }
             reply(.success([:]))
@@ -347,6 +369,77 @@ final class AppSurface: NSView, WKNavigationDelegate {
         failed = true
         onFailure?(message)
     }
+    func capturePreview(completion: @escaping (String?) -> Void) {
+        guard let web, !failed, cover == nil, web.bounds.width > 1, web.bounds.height > 1 else {
+            completion(nil)
+            return
+        }
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = NSNumber(value: min(960.0, Double(web.bounds.width)))
+        config.afterScreenUpdates = false
+        web.takeSnapshot(with: config) { image, _ in
+            guard let image, let tiff = image.tiffRepresentation,
+                let bitmap = NSBitmapImageRep(data: tiff),
+                let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.82])
+            else {
+                completion(nil)
+                return
+            }
+            completion("data:image/jpeg;base64,\(jpeg.base64EncodedString())")
+        }
+    }
+
+    func playOpenTransition() {
+        guard !failed, cover == nil, !reducedMotion,
+            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            revealDurationMs > 0, bounds.width > 1, bounds.height > 1
+        else { return }
+        wantsLayer = true
+        let duration = min(revealDurationMs, 400) / 1000
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+        if let targetLayer = layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.55
+            fade.toValue = 1.0
+            fade.duration = duration
+            fade.timingFunction = timing
+            targetLayer.add(fade, forKey: "surface.open")
+        }
+        blurOverlay?.removeFromSuperview()
+        let blur = LaunchVeilView(frame: bounds)
+        blur.autoresizingMask = [.width, .height]
+        blur.material = .hudWindow
+        blur.blendingMode = .withinWindow
+        blur.state = .active
+        blur.wantsLayer = true
+        blur.alphaValue = 1
+
+        let shade = NSView(frame: blur.bounds)
+        shade.autoresizingMask = [.width, .height]
+        let gradient = CAGradientLayer()
+        gradient.frame = blur.bounds
+        gradient.colors = [
+            NSColor.black.withAlphaComponent(0.14).cgColor,
+            NSColor.black.withAlphaComponent(0.04).cgColor,
+            NSColor.black.withAlphaComponent(0.11).cgColor,
+        ]
+        gradient.locations = [0, 0.45, 1]
+        shade.layer = gradient
+        shade.wantsLayer = true
+        blur.addSubview(shade)
+
+        addSubview(blur)
+        blurOverlay = blur
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = timing
+            blur.animator().alphaValue = 0
+        } completionHandler: { [weak self, weak blur] in
+            blur?.removeFromSuperview()
+            if self?.blurOverlay === blur { self?.blurOverlay = nil }
+        }
+    }
+
     func reloadView() { loadApp() }
     deinit {
         readinessTimeout?.cancel()

@@ -4,15 +4,22 @@ import {
     Button,
     Card,
     Center,
+    Field,
     FormLayout,
     Heading,
     HStack,
     Icon,
+    IconButton,
     Text,
     TextInput,
     VStack,
 } from "@astryxdesign/core";
-import { GlobeAltIcon, UserIcon } from "@heroicons/react/24/outline";
+import {
+    EyeIcon,
+    EyeSlashIcon,
+    GlobeAltIcon,
+    UserIcon,
+} from "@heroicons/react/24/outline";
 import { SparklesIcon } from "@heroicons/react/24/solid";
 import { validateLoginInput } from "../../../packages/workspace/src/presentation";
 
@@ -384,35 +391,11 @@ export function Login({
                                             hasAutoCorrect={false}
                                             hasSpellCheck={false}
                                         />
-                                        <TextInput
-                                            ref={passwordRef}
-                                            id="gateway-password"
-                                            htmlName="password"
+                                        <Field
                                             label="密码"
+                                            inputID="gateway-password"
                                             isRequired
                                             isDisabled={busy}
-                                            type={
-                                                showPassword
-                                                    ? "text"
-                                                    : "password"
-                                            }
-                                            size="lg"
-                                            value={password}
-                                            onChange={(next) => {
-                                                setPassword(next);
-                                                setFieldErrors((prev) => ({
-                                                    ...prev,
-                                                    password: undefined,
-                                                }));
-                                            }}
-                                            autoComplete={
-                                                registration
-                                                    ? "new-password"
-                                                    : "current-password"
-                                            }
-                                            autoCapitalize="none"
-                                            hasAutoCorrect={false}
-                                            hasSpellCheck={false}
                                             status={
                                                 fieldErrors.password
                                                     ? {
@@ -422,21 +405,102 @@ export function Login({
                                                       }
                                                     : undefined
                                             }
-                                        />
-                                        <Button
-                                            label={
-                                                showPassword
-                                                    ? "隐藏密码"
-                                                    : "显示密码"
-                                            }
-                                            type="button"
-                                            aria-pressed={showPassword}
-                                            variant="ghost"
-                                            size="sm"
-                                            onClick={() =>
-                                                setShowPassword(!showPassword)
-                                            }
-                                        />
+                                        >
+                                            <HStack
+                                                width="100%"
+                                                vAlign="center"
+                                                style={{ position: "relative" }}
+                                            >
+                                                <TextInput
+                                                    ref={passwordRef}
+                                                    id="gateway-password"
+                                                    htmlName="password"
+                                                    label="密码"
+                                                    isLabelHidden
+                                                    isRequired
+                                                    isDisabled={busy}
+                                                    type={
+                                                        showPassword
+                                                            ? "text"
+                                                            : "password"
+                                                    }
+                                                    size="lg"
+                                                    width="100%"
+                                                    controlStyle={{
+                                                        paddingInlineEnd:
+                                                            "var(--spacing-10)",
+                                                    }}
+                                                    status={
+                                                        fieldErrors.password
+                                                            ? {
+                                                                  type: "error",
+                                                                  message: "",
+                                                              }
+                                                            : undefined
+                                                    }
+                                                    value={password}
+                                                    onChange={(next) => {
+                                                        setPassword(next);
+                                                        setFieldErrors(
+                                                            (prev) => ({
+                                                                ...prev,
+                                                                password:
+                                                                    undefined,
+                                                            }),
+                                                        );
+                                                    }}
+                                                    autoComplete={
+                                                        registration
+                                                            ? "new-password"
+                                                            : "current-password"
+                                                    }
+                                                    autoCapitalize="none"
+                                                    hasAutoCorrect={false}
+                                                    hasSpellCheck={false}
+                                                />
+                                                <IconButton
+                                                    type="button"
+                                                    label={
+                                                        showPassword
+                                                            ? "隐藏密码"
+                                                            : "显示密码"
+                                                    }
+                                                    tooltip={
+                                                        showPassword
+                                                            ? "隐藏密码"
+                                                            : "显示密码"
+                                                    }
+                                                    aria-pressed={showPassword}
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    isDisabled={busy}
+                                                    style={{
+                                                        position: "absolute",
+                                                        insetInlineEnd:
+                                                            "var(--spacing-1)",
+                                                        top: "50%",
+                                                        transform:
+                                                            "translateY(-50%)",
+                                                        zIndex: 1,
+                                                    }}
+                                                    icon={
+                                                        <Icon
+                                                            icon={
+                                                                showPassword
+                                                                    ? EyeSlashIcon
+                                                                    : EyeIcon
+                                                            }
+                                                            size="sm"
+                                                        />
+                                                    }
+                                                    onClick={() =>
+                                                        setShowPassword(
+                                                            !showPassword,
+                                                        )
+                                                    }
+                                                />
+                                            </HStack>
+                                        </Field>
                                         {needsAdmin && (
                                             <VStack gap={1}>
                                                 <TextInput

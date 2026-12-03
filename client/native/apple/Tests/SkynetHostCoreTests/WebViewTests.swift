@@ -54,7 +54,7 @@ final class WebViewTests: XCTestCase {
                             ...snapshot, revision:2, workspace:{...snapshot.workspace, mode:'overview'}
                         }}))
                         """)
-                    selector = ".astryx-card button:first-child svg"
+                    selector = "[data-overview-card] [data-overview-header] [data-app-artwork] svg"
                 } else {
                     selector = "[data-drop-area='\(area)'] [data-launcher-button] svg"
                 }
@@ -68,7 +68,8 @@ final class WebViewTests: XCTestCase {
                     return Array.from(document.querySelectorAll(selector), glyph => {
                         const tile = glyph.parentElement.getBoundingClientRect();
                         const icon = glyph.getBoundingClientRect();
-                        const button = glyph.closest('button').getBoundingClientRect();
+                        const buttonEl = glyph.closest('button');
+                        const button = buttonEl ? buttonEl.getBoundingClientRect() : tile;
                         return [tile.width, tile.height, icon.width, icon.height,
                             icon.x - tile.x + (icon.width - tile.width) / 2,
                             icon.y - tile.y + (icon.height - tile.height) / 2,
@@ -83,6 +84,51 @@ final class WebViewTests: XCTestCase {
                     if area != "overview" { expected += [0, 0, size, size] }
                     for (value, target) in zip(actual, expected) {
                         XCTAssertEqual(value, target, accuracy: 0.1, "\(area) at \(width): \(actual)")
+                    }
+                }
+                if area == "overview" {
+                    let previewDataUrl =
+                        "data:image/svg+xml;base64,"
+                        + Data(
+                            "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='200'><rect width='320' height='200' fill='#2b6cb0'/></svg>"
+                                .utf8
+                        ).base64EncodedString()
+                    _ = try await web.evaluateJavaScript(
+                        """
+                        window.dispatchEvent(new CustomEvent('workspace:previews', {detail:{
+                            agent:'\(previewDataUrl)', settings:'\(previewDataUrl)'
+                        }}))
+                        """)
+                    for _ in 0..<60 {
+                        if (try? await web.evaluateJavaScript(
+                            "document.querySelectorAll('[data-overview-preview] img').length === 2"
+                        )) as? Bool == true {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    let rawPreviewBoxes =
+                        try await web.evaluateJavaScript(
+                            """
+                            Array.from(document.querySelectorAll('[data-overview-preview]'), box => {
+                                const r = box.getBoundingClientRect();
+                                const img = box.querySelector('img')?.getBoundingClientRect();
+                                return [r.width, r.height, img ? img.width : 0, img ? img.height : 0];
+                            })
+                            """) as? [[Double]]
+                    let previewBoxes = try XCTUnwrap(rawPreviewBoxes)
+                    XCTAssertEqual(previewBoxes.count, 2, "Overview preview cards at \(width)")
+                    let expectedRatio = width < 600 ? (9.0 / 14.0) : (16.0 / 10.0)
+                    for box in previewBoxes {
+                        XCTAssertGreaterThan(box[0], 240, "Overview preview width at \(width): \(box)")
+                        XCTAssertGreaterThan(box[1], 240, "Overview preview height at \(width): \(box)")
+                        XCTAssertEqual(
+                            box[0] / box[1], expectedRatio, accuracy: 0.05,
+                            "Overview preview aspect ratio at \(width): \(box)")
+                        XCTAssertEqual(
+                            box[2], box[0], accuracy: 1.0, "Preview image fills width at \(width): \(box)")
+                        XCTAssertEqual(
+                            box[3], box[1], accuracy: 1.0, "Preview image fills height at \(width): \(box)")
                     }
                 }
                 if area == "dock" {
@@ -131,6 +177,39 @@ final class WebViewTests: XCTestCase {
                             """) as? Bool
                     XCTAssertEqual(
                         aligned, true, "The illuminated tile and its hover surface share one contour")
+                    if width < 600 {
+                        let rawSingleSize =
+                            try await web.evaluateJavaScript(
+                                "(() => { const r = document.querySelector('[data-drop-area=dock]').getBoundingClientRect(); return [r.width, r.height]; })()"
+                            ) as? [Double]
+                        let singleSize = try XCTUnwrap(rawSingleSize)
+                        _ = try await web.evaluateJavaScript(
+                            """
+                            window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail:{
+                                ...snapshot,
+                                workspace:{...snapshot.workspace, desktop:apps.map(app=>app.id), dock:[]}
+                            }}))
+                            """)
+                        for _ in 0..<60 {
+                            if (try? await web.evaluateJavaScript(
+                                "document.querySelectorAll('[data-drop-area=dock] [data-launcher-button]').length === 0"
+                            )) as? Bool == true {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                        let rawEmptySize =
+                            try await web.evaluateJavaScript(
+                                "(() => { const r = document.querySelector('[data-drop-area=dock]').getBoundingClientRect(); return [r.width, r.height]; })()"
+                            ) as? [Double]
+                        let emptySize = try XCTUnwrap(rawEmptySize)
+                        XCTAssertEqual(
+                            emptySize[0], singleSize[0], accuracy: 0.1,
+                            "Empty Dock keeps at least one app width")
+                        XCTAssertEqual(
+                            emptySize[1], singleSize[1], accuracy: 0.1,
+                            "Empty Dock keeps single-app height")
+                    }
                 }
             }
         }
@@ -328,11 +407,36 @@ final class WebViewTests: XCTestCase {
             message: "Non-ws URL rejected client-side")
         _ = try await web.evaluateJavaScript("window.__fill('#gateway-url', 'ws://127.0.0.1:18787/agent')")
         try await until("document.querySelector('button[type=submit]')?.textContent.trim() === '登录'")
+        let toggleInsideInput =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const input = document.querySelector('#gateway-password');
+                    const wrapper = input?.parentElement?.getBoundingClientRect();
+                    const toggle = document.querySelector('button[aria-label="显示密码"]')?.getBoundingClientRect();
+                    return Boolean(wrapper && toggle && toggle.left >= wrapper.left && toggle.right <= wrapper.right + 1
+                        && toggle.top >= wrapper.top - 1 && toggle.bottom <= wrapper.bottom + 1);
+                })()
+                """) as? Bool
+        XCTAssertEqual(
+            toggleInsideInput, true, "Password visibility toggle sits inside the password input box")
         _ = try await web.evaluateJavaScript("window.__fill('#gateway-password', 'native-fixture-password')")
         _ = try await web.evaluateJavaScript("document.querySelector('button[type=submit]').click()")
         try await until(
             "document.querySelector('[data-drop-area=desktop]') !== null",
             message: "Desktop rendered after login")
+        func toolbarRect(_ selector: String = "[role=toolbar]") async throws -> [Double] {
+            let values =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const r = document.querySelector(\(String(data: try jsonData(selector), encoding: .utf8)!))?.getBoundingClientRect();
+                        return r ? [r.top, r.left, r.right, r.height] : null;
+                    })()
+                    """) as? [Double]
+            return try XCTUnwrap(values, "Missing toolbar rect for \(selector)")
+        }
+        let desktopToolbar = try await toolbarRect("[role=toolbar][aria-label=\"桌面\"]")
 
         // 2. Account menu & logout confirmation dialog (cancel preserves session)
         _ = try await web.evaluateJavaScript(
@@ -380,8 +484,20 @@ final class WebViewTests: XCTestCase {
         try await until(
             "document.querySelector('dialog[open]') === null && document.querySelector('[role=toolbar][aria-label=\"后台应用\"]') !== null",
             message: "CommandPalette navigated to overview")
+        let overviewToolbar = try await toolbarRect("[role=toolbar][aria-label=\"后台应用\"]")
+        for idx in 0..<4 {
+            XCTAssertEqual(
+                desktopToolbar[idx], overviewToolbar[idx], accuracy: 0.5,
+                "Desktop and Overview toolbars must share identical geometry (index \(idx))")
+        }
 
-        // 4. Overview one-click split, active pane switching, empty split cancel
+        // 4. Overview compact list one-click split, active pane switching, empty split cancel
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('button[aria-label=\"切换为紧凑列表\"]').click()"
+        )
+        try await until(
+            "document.querySelector('button[aria-label=\"分屏打开设置\"]') !== null",
+            message: "Overview compact list exposes one-click split")
         _ = try await web.evaluateJavaScript(
             "document.querySelector('button[aria-label=\"分屏打开设置\"]').click()"
         )
@@ -394,6 +510,33 @@ final class WebViewTests: XCTestCase {
         try await until(
             "document.querySelector('[data-pane-id=agent]').dataset.paneActive === 'true' && document.querySelector('[data-pane-id=settings]').dataset.paneActive === 'false'",
             message: "Clicking inactive split pane switched active indicator via restore")
+
+        // Hovering a toolbar icon reports a non-capturing tooltip overlay so native child WKWebViews never occlude it.
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const home = document.querySelector('[data-pane-toolbar="agent"] button[aria-label="返回桌面"]');
+                home.dispatchEvent(new PointerEvent('pointerenter', {bubbles: true, pointerType: 'mouse'}));
+                home.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
+            })()
+            """)
+        try await until(
+            """
+            (() => {
+                const tip = document.querySelector('[role="tooltip"]:popover-open');
+                const last = window.__layouts.at(-1);
+                return Boolean(tip && last?.modal === false && last?.overlays?.some(o => o.capture === false && o.width > 10 && o.height > 10));
+            })()
+            """,
+            message: "Toolbar tooltip reports a non-capturing overlay for native WebView cutout")
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const home = document.querySelector('[data-pane-toolbar="agent"] button[aria-label="返回桌面"]');
+                home.dispatchEvent(new PointerEvent('pointerleave', {bubbles: true, pointerType: 'mouse'}));
+                home.dispatchEvent(new MouseEvent('mouseleave', {bubbles: true}));
+            })()
+            """)
 
         // Empty split pane cancel
         _ = try await web.evaluateJavaScript(
@@ -408,12 +551,72 @@ final class WebViewTests: XCTestCase {
         try await until(
             "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '取消分屏')",
             message: "Empty split toolbar rendered cancel button")
+        let splitAppToolbar = try await toolbarRect("[role=toolbar][aria-label=\"Agent工具栏\"]")
+        let splitEmptyToolbar = try await toolbarRect("[role=toolbar][aria-label=\"分屏选择工具栏\"]")
+        XCTAssertEqual(
+            splitAppToolbar[0], splitEmptyToolbar[0], accuracy: 0.5,
+            "Split app toolbar and empty split picker toolbar must align vertically")
+        XCTAssertEqual(
+            splitAppToolbar[3], splitEmptyToolbar[3], accuracy: 0.5,
+            "Split app toolbar and empty split picker toolbar must share identical height")
         _ = try await web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '取消分屏').click()"
         )
         try await until(
             "window.__commands.some(c => c.name === 'collapse' && c.input.edge === 'right') && document.querySelector('[data-pane-id=empty]') === null",
             message: "Cancel split collapsed empty slot")
+        let appToolbar = try await toolbarRect("[role=toolbar][aria-label=\"Agent工具栏\"]")
+        for idx in 0..<4 {
+            XCTAssertEqual(
+                desktopToolbar[idx], appToolbar[idx], accuracy: 0.5,
+                "Desktop and App toolbars must share identical geometry (index \(idx))")
+        }
+
+        // Overview card acts as a single draggable whole (only Close button inside); swiping up from preview dismisses it.
+        _ = try await web.evaluateJavaScript(
+            """
+            window.__commands = [];
+            window.__snapshot = {
+                ...window.__snapshot,
+                revision: window.__snapshot.revision + 1,
+                workspace: {...window.__snapshot.workspace, mode:'overview', recent:['agent', 'settings']}
+            };
+            window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+            """)
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('button[aria-label=\"切换为卡片预览\"]')?.click()"
+        )
+        try await until(
+            "document.querySelector('[data-overview-preview=agent]') !== null",
+            message: "Overview preview card ready for whole-card swipe")
+        let onlyCloseButtons =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const card = document.querySelector('[data-overview-card=agent]');
+                    const visibleButtons = Array.from(card.querySelectorAll('button')).filter(b => {
+                        const r = b.getBoundingClientRect();
+                        return r.width > 4 && r.height > 4;
+                    });
+                    return visibleButtons.length === 1 && visibleButtons[0].hasAttribute('data-overview-close');
+                })()
+                """) as? Bool
+        XCTAssertEqual(onlyCloseButtons, true, "Overview card exposes only the close button inside")
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const preview = document.querySelector('[data-overview-preview=agent]');
+                const r = preview.getBoundingClientRect();
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                preview.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, pointerId: 1, isPrimary: true, button: 0, clientX: cx, clientY: cy}));
+                preview.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, pointerId: 1, isPrimary: true, button: 0, clientX: cx, clientY: cy - 110}));
+                preview.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, pointerId: 1, isPrimary: true, button: 0, clientX: cx, clientY: cy - 110}));
+            })()
+            """)
+        try await until(
+            "window.__commands.some(c => c.name === 'close' && c.input.appId === 'agent')",
+            message: "Swiping up on the Overview card preview area closes the app")
 
         // 5. Overview close-all + empty state + Toast
         _ = try await web.evaluateJavaScript(
@@ -426,14 +629,32 @@ final class WebViewTests: XCTestCase {
             window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
             """)
         try await until(
-            "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '全部关闭')",
+            "document.querySelector('button[aria-label=\"全部关闭\"]') !== null",
             message: "Overview close-all button visible")
         _ = try await web.evaluateJavaScript(
-            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '全部关闭').click()"
+            "document.querySelector('button[aria-label=\"全部关闭\"]').click()"
         )
         try await until(
             "document.body.innerText.includes('暂无后台应用') && Array.from(document.querySelectorAll('[data-toast-id]')).some(n => n.textContent.includes('已关闭全部后台应用') && n.closest('[popover]')?.matches(':popover-open') === true)",
             message: "Close-all showed empty state and toast")
+
+        // Clicking empty Overview backdrop outside cards returns to desktop (with enter transition class)
+        _ = try await web.evaluateJavaScript(
+            """
+            window.__snapshot = {
+                ...window.__snapshot,
+                revision: window.__snapshot.revision + 1,
+                workspace: {...window.__snapshot.workspace, mode:'overview', recent:['agent']}
+            };
+            window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+            """)
+        try await until(
+            "document.querySelector('[data-overview-backdrop].skynet-pane-enter') !== null",
+            message: "Overview backdrop ready with enter transition")
+        _ = try await web.evaluateJavaScript("document.querySelector('[data-overview-backdrop]').click()")
+        try await until(
+            "document.querySelector('[data-drop-area=desktop]') !== null && document.querySelector('.skynet-pane-enter') !== null",
+            message: "Clicking non-card Overview backdrop returns to desktop with transition")
 
         // 6. Narrow viewport (390px) has no horizontal overflow across desktop, overview, and login
         web.frame = CGRect(x: 0, y: 0, width: 390, height: 760)
@@ -513,9 +734,9 @@ final class WebViewTests: XCTestCase {
             core.shutdown()
             try? FileManager.default.removeItem(at: data)
         }
-        try await harness.untilToolbar("connection", labelContaining: "连接与设备 · 已连接")
         try await harness.untilToolbar("sidebar", labelContaining: "会话列表")
         try await harness.untilToolbar("new", labelContaining: "新建会话")
+        try await harness.until("document.querySelector('button[aria-label=\"连接与设备：已连接\"]') !== null")
         try await harness.until("document.body.innerText.includes('与 Agent 开始一个新任务')")
         try await harness.until("document.body.innerText.includes('请先选择项目')")
         try await harness.click("选择项目")
@@ -638,7 +859,7 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "(document.querySelector('nav[aria-label=\"会话列表\"]')?.getBoundingClientRect().width ?? 0) >= 200"
         )
-        try await harness.activateToolbar("connection")
+        try await harness.click("连接与设备：已连接")
         try await harness.until(
             """
             (() => {
@@ -650,6 +871,7 @@ final class WebViewTests: XCTestCase {
         )
         try await harness.click("完成")
         try await harness.until("!document.querySelector('dialog[open]')")
+        try await harness.until("document.querySelector('button[aria-label=\"Agent 设置\"]') !== null")
         _ = try await harness.web.evaluateJavaScript(
             """
             (()=>{const e=document.querySelector('.agent-chat');
@@ -662,15 +884,16 @@ final class WebViewTests: XCTestCase {
             try await harness.web.evaluateJavaScript(
                 "document.querySelector('.agent-chat').scrollTop") as! Double
         XCTAssertGreaterThan(before, 0)
-        _ = try await harness.web.evaluateJavaScript("document.getElementById('agent-model').click()")
+        try await harness.click("选择模型")
         try await harness.until(
-            "Array.from(document.querySelectorAll('[role=option]')).some(e=>e.textContent.includes('Fixture 2'))"
+            "Array.from(document.querySelectorAll('[role=menuitem]')).some(e=>e.textContent.includes('Fixture 2'))"
         )
         _ = try await harness.web.evaluateJavaScript(
-            "Array.from(document.querySelectorAll('[role=option]')).find(e=>e.textContent.includes('Fixture 2')).click()"
+            "Array.from(document.querySelectorAll('[role=menuitem]')).find(e=>e.textContent.includes('Fixture 2')).click()"
         )
         try await harness.until(
-            "document.getElementById('agent-model').textContent.includes('Fixture 2')")
+            "document.querySelector('button[aria-label=\"选择模型\"]')?.textContent.includes('Fixture 2') === true"
+        )
         try await Task.sleep(for: .milliseconds(250))
         let after =
             try await harness.web.evaluateJavaScript(
@@ -737,8 +960,7 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.body.innerText.includes('已取消') && !document.body.innerText.includes('正在生成')")
         harness.web.setFrameSize(NSSize(width: 420, height: 300))
-        try await harness.until(
-            "getComputedStyle(document.querySelector('.agent-conversation-header')).display === 'none'")
+        try await harness.until("document.querySelector('.agent-conversation-header') === null")
         _ = try await harness.web.evaluateJavaScript(
             "(()=>{ document.querySelector('#agent-message [contenteditable]')?.focus(); return true; })()")
         try await harness.until(
@@ -769,7 +991,7 @@ final class WebViewTests: XCTestCase {
             username: "fragment-history")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
         defer { harness.close() }
-        try await harness.untilToolbar("connection", labelContaining: "连接与设备 · 已连接")
+        try await harness.until("document.querySelector('button[aria-label=\"连接与设备：已连接\"]') !== null")
         try await harness.until(
             "Array.from(document.querySelectorAll('nav[aria-label=\"会话列表\"] button')).some(button => button.textContent.trim() === '大消息验收')"
         )
@@ -847,9 +1069,15 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('dialog[open]') === null && document.body.innerText.includes('打开')")
         try await harness.click("返回探索")
+        try await harness.activateToolbar("sidebar")
+        try await harness.until("document.querySelector('dialog[open]') !== null")
         try await harness.click("已安装")
+        try await harness.until("document.querySelector('dialog[open]') === null")
         try await harness.until("document.querySelector('[aria-label=\"已安装的应用\"]')?.innerText.includes('日历')")
+        try await harness.activateToolbar("sidebar")
+        try await harness.until("document.querySelector('dialog[open]') !== null")
         try await harness.click("探索")
+        try await harness.until("document.querySelector('dialog[open]') === null")
         try await harness.until("document.querySelectorAll('article').length === 3")
 
         // Discover search filters results and clear restores catalog.
@@ -872,7 +1100,10 @@ final class WebViewTests: XCTestCase {
             """)
         try await harness.until("document.querySelectorAll('article').length === 3")
 
+        try await harness.activateToolbar("sidebar")
+        try await harness.until("document.querySelector('dialog[open]') !== null")
         try await harness.click("服务管理")
+        try await harness.until("document.querySelector('dialog[open]') === null")
         try await harness.until("document.querySelectorAll('article').length === 6")
         try await harness.until(
             "document.body.innerText.includes('2 项上架申请待处理')")
@@ -930,10 +1161,10 @@ final class WebViewTests: XCTestCase {
             core.shutdown()
             try? FileManager.default.removeItem(at: data)
         }
-        try await harness.until("document.body.innerText.includes('外观模式')")
+        try await harness.until("document.body.innerText.includes('外观与显示')")
         try await harness.until("typeof window.__skynetTransport?.postMessage === 'function'")
         try await harness.waitForPresentation(1)
-        XCTAssertEqual(harness.presentations[0]["section"] as? String, "外观")
+        XCTAssertEqual(harness.presentations[0]["section"] as? String, "外观与显示")
         try await harness.untilToolbar("sidebar", labelContaining: "设置导航")
         try await harness.until(
             "document.documentElement.dataset.astryxTheme==='neutral'"
@@ -942,33 +1173,38 @@ final class WebViewTests: XCTestCase {
             "parseFloat(getComputedStyle(document.querySelector('.astryx-card')).borderRadius)>0")
         try await harness.click("深色")
         try await harness.until("document.documentElement.dataset.theme==='dark'")
-        try await harness.click("壁纸")
-        try await harness.until(
-            "document.querySelector('h1')?.textContent==='壁纸' && document.body.innerText.includes('选择壁纸')"
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('input[aria-label=\"暮色\"]').click()"
         )
-        try await harness.click("暮色")
         try await harness.until(
-            "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim()==='暮色' && b.getAttribute('aria-pressed')==='true')"
+            "document.querySelector('input[aria-label=\"暮色\"]')?.checked === true"
         )
         try await harness.capture(client.appendingPathComponent("test-artifacts/settings-webkit.png"))
         harness.web.setFrameSize(NSSize(width: 420, height: 700))
-        try await harness.until("document.querySelector('[aria-label=\"设置分类\"]') !== null")
         try await harness.until(
             "document.querySelector('[data-settings-content]').clientWidth <= innerWidth"
         )
         let overflowing =
             try await harness.web.evaluateJavaScript("document.documentElement.scrollWidth > 420") as? Bool
         XCTAssertEqual(overflowing, false)
+        try await harness.activateToolbar("sidebar")
+        try await harness.until(
+            "document.querySelector('dialog[open]')?.innerText.includes('外观与显示') === true"
+        )
+        try await harness.activateToolbar("sidebar")
+        try await harness.until("document.querySelector('dialog[open]') === null")
         try await harness.capture(client.appendingPathComponent("test-artifacts/settings-narrow-webkit.png"))
         harness.web.reload()
         try await harness.until(
-            "document.body.innerText.includes('选择壁纸') && document.documentElement.dataset.theme==='dark'")
+            "document.body.innerText.includes('桌面壁纸') && document.documentElement.dataset.theme==='dark'")
         try await harness.waitForPresentation(2)
-        XCTAssertEqual(harness.presentations[1]["section"] as? String, "壁纸")
+        XCTAssertEqual(harness.presentations[1]["section"] as? String, "外观与显示")
         XCTAssertEqual(harness.presentations[1]["dark"] as? Bool, true)
         try await harness.until(
-            "window.__skynetInitialSnapshot.state.section==='wallpaper' && document.querySelector('[data-wallpaper-preview]').style.background.includes('--wallpaper-')"
+            "window.__skynetInitialSnapshot.state.section==='appearance' && document.querySelector('[data-wallpaper-preview]').style.background.includes('--wallpaper-')"
         )
+        try await harness.until(
+            "document.querySelector('input[role=switch]').parentElement.getBoundingClientRect().width>=28")
         harness.web.setFrameSize(NSSize(width: 240, height: 700))
         try await harness.until(
             "getComputedStyle(document.querySelector('[data-wallpaper-choices]')).gridTemplateColumns.split(' ').length===1"
@@ -976,14 +1212,10 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('[data-settings-content]').scrollWidth <= document.querySelector('[data-settings-content]').clientWidth"
         )
-        try await harness.click("动态效果")
-        try await harness.until(
-            "document.querySelector('h1')?.textContent==='动态效果' && document.body.innerText.includes('减少动态效果')"
-        )
-        try await harness.until(
-            "document.querySelector('input[role=switch]').parentElement.getBoundingClientRect().width>=28")
         harness.web.setFrameSize(NSSize(width: 1200, height: 780))
-        try await harness.until("document.querySelector('[aria-label=\"设置导航\"]') !== null")
+        try await harness.until(
+            "Array.from(document.querySelectorAll('nav[aria-label=\"设置导航\"] button')).some(b => !b.closest('dialog:not([open])') && b.getClientRects().length > 0 && b.textContent.trim() === '应用')"
+        )
         try await harness.click("应用")
         try await harness.until(
             "document.querySelector('h1')?.textContent==='应用' && document.querySelector('ul[aria-label=\"内置\"]') !== null"
@@ -1004,10 +1236,10 @@ final class WebViewTests: XCTestCase {
         )
         try await harness.click("关于")
         try await harness.until(
-            "document.querySelector('h1')?.textContent==='关于' && document.body.innerText.includes('复制诊断信息')"
+            "document.querySelector('h1')?.textContent==='关于' && document.querySelector('button[aria-label=\"复制诊断信息\"]') !== null"
         )
         try await harness.until(
-            "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '刷新版本')"
+            "document.querySelector('button[aria-label=\"刷新版本\"]') !== null"
         )
         let agent = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
         defer { agent.close() }

@@ -8,16 +8,22 @@ import {
     Heading,
     HStack,
     Icon,
+    IconButton,
+    List,
+    ListItem,
     MetadataList,
     MetadataListItem,
     Skeleton,
     StatusDot,
+    Table,
     Text,
+    TextInput,
     VStack,
     useToast,
 } from "@astryxdesign/core";
-import { useClipboard } from "@astryxdesign/core/hooks";
+import { useClipboard, useMediaQuery } from "@astryxdesign/core/hooks";
 import {
+    ArrowPathIcon,
     CheckIcon,
     ClipboardDocumentIcon,
     SparklesIcon,
@@ -27,28 +33,32 @@ import type { AppSnapshot } from "@skynet/contracts";
 import {
     buildAboutAppRows,
     capabilitiesSummary,
+    filterAboutRows,
     formatDiagnosticSummary,
     formatVersion,
     isolationLabel,
     platformLabel,
+    type AboutAppRow,
     type OnlineNode,
 } from "./presentation";
 
 export function About({
     snapshot,
-    refreshToken,
+    refreshToken = 0,
     onLoadingChange,
 }: {
     snapshot: Pick<AppSnapshot, "apps" | "about" | "capabilities">;
-    refreshToken: number;
+    refreshToken?: number;
     onLoadingChange?: (loading: boolean) => void;
 }) {
     const { about, apps, capabilities } = snapshot;
     const showToast = useToast();
+    const wideTable = useMediaQuery("(min-width: 560px)");
     const { copy, isCopied } = useClipboard({
         announce: "已复制版本与环境信息",
     });
     const [localRefresh, setLocalRefresh] = useState(0);
+    const [query, setQuery] = useState("");
     const [online, setOnline] = useState<OnlineNode[]>();
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
@@ -109,6 +119,11 @@ export function About({
         [apps, online, loading, error],
     );
 
+    const visibleRows = useMemo(
+        () => filterAboutRows(rows, query),
+        [rows, query],
+    );
+
     const handleCopyDiagnostics = async () => {
         const summary = formatDiagnosticSummary({ about, capabilities, rows });
         const copied = await copy(summary);
@@ -131,10 +146,59 @@ export function About({
     const clientVersion = formatVersion(about?.clientVersion, about?.build);
     const gatewayVersion = about?.gatewayVersion?.trim() || "未上报";
 
+    const columns = useMemo(
+        () => [
+            {
+                key: "name",
+                header: "应用",
+                renderCell: (row: AboutAppRow) => (
+                    <VStack gap={0}>
+                        <Text type="label" weight="semibold" maxLines={1}>
+                            {row.name}
+                        </Text>
+                        <Text type="supporting" size="xsm" color="secondary">
+                            {row.id}
+                        </Text>
+                    </VStack>
+                ),
+            },
+            {
+                key: "localVersion",
+                header: "客户端",
+                renderCell: (row: AboutAppRow) => (
+                    <Text size="sm" hasTabularNumbers>
+                        {row.localVersion}
+                    </Text>
+                ),
+            },
+            {
+                key: "serverVersion",
+                header: "服务端",
+                renderCell: (row: AboutAppRow) => (
+                    <Text size="sm" hasTabularNumbers>
+                        {row.serverVersion}
+                    </Text>
+                ),
+            },
+            {
+                key: "statusLabel",
+                header: "状态",
+                align: "end" as const,
+                renderCell: (row: AboutAppRow) => (
+                    <Badge
+                        variant={row.statusVariant}
+                        label={row.statusLabel}
+                    />
+                ),
+            },
+        ],
+        [],
+    );
+
     return (
         <VStack gap={4} width="100%">
             <Card padding={4} width="100%">
-                <VStack gap={4}>
+                <VStack gap={3}>
                     <HStack
                         hAlign="between"
                         vAlign="center"
@@ -159,40 +223,66 @@ export function About({
                                 </HStack>
                                 <Text
                                     type="supporting"
-                                    size="sm"
+                                    size="xsm"
                                     color="secondary"
                                 >
-                                    跨端智能体工作区宿主与运行时
+                                    {platformLabel(capabilities?.platform)} ·{" "}
+                                    {isolationLabel(
+                                        capabilities?.runtimeIsolation,
+                                    )}
                                 </Text>
                             </VStack>
                         </HStack>
-                        <Button
-                            label={isCopied ? "已复制信息" : "复制诊断信息"}
-                            variant="secondary"
-                            size="sm"
-                            icon={
-                                <Icon
-                                    icon={
-                                        isCopied
-                                            ? CheckIcon
-                                            : ClipboardDocumentIcon
-                                    }
-                                    size="sm"
-                                />
-                            }
-                            onClick={() => void handleCopyDiagnostics()}
-                        />
+                        <HStack gap={1} vAlign="center">
+                            <IconButton
+                                label="刷新版本"
+                                tooltip="刷新版本"
+                                variant="ghost"
+                                size="sm"
+                                icon={
+                                    <Icon
+                                        icon={ArrowPathIcon}
+                                        size="sm"
+                                        className={
+                                            loading ? "skynet-spin" : undefined
+                                        }
+                                    />
+                                }
+                                isDisabled={loading}
+                                onClick={() =>
+                                    setLocalRefresh((value) => value + 1)
+                                }
+                            />
+                            <IconButton
+                                label={isCopied ? "已复制信息" : "复制诊断信息"}
+                                tooltip={
+                                    isCopied ? "已复制信息" : "复制诊断信息"
+                                }
+                                variant="secondary"
+                                size="sm"
+                                icon={
+                                    <Icon
+                                        icon={
+                                            isCopied
+                                                ? CheckIcon
+                                                : ClipboardDocumentIcon
+                                        }
+                                        size="sm"
+                                        color={isCopied ? "success" : undefined}
+                                        className={
+                                            isCopied ? "skynet-pop" : undefined
+                                        }
+                                    />
+                                }
+                                onClick={() => void handleCopyDiagnostics()}
+                            />
+                        </HStack>
                     </HStack>
 
                     <Divider />
 
                     <MetadataList>
-                        <MetadataListItem label="宿主客户端">
-                            <Text type="body" size="sm" hasTabularNumbers>
-                                {clientVersion}
-                            </Text>
-                        </MetadataListItem>
-                        <MetadataListItem label="Gateway 服务端">
+                        <MetadataListItem label="Gateway">
                             <HStack gap={1.5} vAlign="center">
                                 <StatusDot
                                     variant={
@@ -207,13 +297,7 @@ export function About({
                                 </Text>
                             </HStack>
                         </MetadataListItem>
-                        <MetadataListItem label="运行平台">
-                            {platformLabel(capabilities?.platform)}
-                        </MetadataListItem>
-                        <MetadataListItem label="隔离模式">
-                            {isolationLabel(capabilities?.runtimeIsolation)}
-                        </MetadataListItem>
-                        <MetadataListItem label="系统能力">
+                        <MetadataListItem label="能力">
                             {capabilitiesSummary(capabilities)}
                         </MetadataListItem>
                     </MetadataList>
@@ -221,15 +305,24 @@ export function About({
             </Card>
 
             <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                <Heading level={2}>子应用版本</Heading>
-                <Text
-                    type="supporting"
-                    size="sm"
-                    color="secondary"
-                    hasTabularNumbers
-                >
-                    共 {rows.length} 项
-                </Text>
+                <HStack gap={2} vAlign="center">
+                    <Heading level={2}>子应用版本</Heading>
+                    <Badge variant="neutral" label={`${rows.length}`} />
+                </HStack>
+                {rows.length > 8 && (
+                    <TextInput
+                        type="search"
+                        label="搜索子应用版本"
+                        isLabelHidden
+                        size="sm"
+                        placeholder="搜索应用名或版本…"
+                        startIcon="search"
+                        hasClear
+                        width={220}
+                        value={query}
+                        onChange={setQuery}
+                    />
+                )}
             </HStack>
 
             {error && (
@@ -251,76 +344,53 @@ export function About({
             )}
 
             {loading && online === undefined && rows.length === 0 ? (
-                <VStack gap={3} width="100%">
-                    {[0, 1, 2].map((index) => (
-                        <Card key={index} padding={4}>
-                            <VStack gap={2}>
-                                <Skeleton
-                                    width="35%"
-                                    height={20}
-                                    radius={1}
-                                    index={index}
-                                />
-                                <Skeleton
-                                    width="70%"
-                                    height={14}
-                                    radius={1}
-                                    index={index}
-                                />
-                            </VStack>
-                        </Card>
-                    ))}
-                </VStack>
+                <Card padding={4} width="100%">
+                    <VStack gap={2}>
+                        {[0, 1, 2].map((index) => (
+                            <Skeleton
+                                key={index}
+                                width="100%"
+                                height={24}
+                                radius={1}
+                                index={index}
+                            />
+                        ))}
+                    </VStack>
+                </Card>
+            ) : wideTable ? (
+                <Card padding={0} width="100%">
+                    <Table
+                        data={visibleRows}
+                        idKey="id"
+                        columns={columns}
+                        density="compact"
+                        textOverflow="truncate"
+                        hasHover
+                    />
+                </Card>
             ) : (
-                <VStack gap={3} width="100%">
-                    {rows.map((row) => (
-                        <Card key={row.id} padding={4} width="100%">
-                            <VStack gap={3}>
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                    wrap="wrap"
-                                >
-                                    <HStack gap={2} vAlign="center" wrap="wrap">
-                                        <Heading level={3}>{row.name}</Heading>
-                                        <Text
-                                            type="supporting"
-                                            size="sm"
-                                            color="secondary"
-                                        >
-                                            {row.id}
-                                        </Text>
-                                    </HStack>
+                <Card padding={2} width="100%">
+                    <List
+                        aria-label="子应用版本"
+                        density="compact"
+                        hasDividers
+                        edge="flush"
+                    >
+                        {visibleRows.map((row) => (
+                            <ListItem
+                                key={row.id}
+                                label={row.name}
+                                description={`客户端 ${row.localVersion} · 服务端 ${row.serverVersion}`}
+                                endContent={
                                     <Badge
                                         variant={row.statusVariant}
                                         label={row.statusLabel}
                                     />
-                                </HStack>
-                                <MetadataList>
-                                    <MetadataListItem label="客户端">
-                                        <Text
-                                            type="body"
-                                            size="sm"
-                                            hasTabularNumbers
-                                        >
-                                            {row.localVersion}
-                                        </Text>
-                                    </MetadataListItem>
-                                    <MetadataListItem label="服务端">
-                                        <Text
-                                            type="body"
-                                            size="sm"
-                                            hasTabularNumbers
-                                        >
-                                            {row.serverVersion}
-                                        </Text>
-                                    </MetadataListItem>
-                                </MetadataList>
-                            </VStack>
-                        </Card>
-                    ))}
-                </VStack>
+                                }
+                            />
+                        ))}
+                    </List>
+                </Card>
             )}
         </VStack>
     );

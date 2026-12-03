@@ -13,6 +13,7 @@ export class WorkspaceHost {
     #surfaces = new Map<string, AppSurface>();
     #toolbars = new Map<string, PaneToolbar>();
     #errors = new Map<string, string>();
+    #previews = new Map<string, string>();
     #snapshot?: HostSnapshot;
     #revision = 0;
 
@@ -32,9 +33,26 @@ export class WorkspaceHost {
         for (const surface of this.#surfaces.values()) surface.receive(event);
     };
 
+    private emitPreviews() {
+        window.dispatchEvent(
+            new CustomEvent("workspace:previews", {
+                detail: Object.fromEntries(this.#previews),
+            }),
+        );
+    }
+
+    captureVisiblePreviews(): Promise<void> {
+        return Promise.all(
+            Array.from(this.#surfaces.values(), (surface) =>
+                surface.capturePreview(),
+            ),
+        ).then(() => {});
+    }
+
     private remove(id: string) {
         this.#surfaces.get(id)?.dispose();
         this.#surfaces.delete(id);
+        if (this.#previews.delete(id)) this.emitPreviews();
     }
 
     workspace(value: HostSnapshot) {
@@ -92,6 +110,15 @@ export class WorkspaceHost {
                     window.dispatchEvent(
                         new CustomEvent("workspace:commandPalette"),
                     ),
+                requestLogout: () =>
+                    window.dispatchEvent(
+                        new CustomEvent("workspace:requestLogout"),
+                    ),
+                preview: (dataUrl) => {
+                    if (dataUrl) this.#previews.set(id, dataUrl);
+                    else this.#previews.delete(id);
+                    this.emitPreviews();
+                },
                 toolbar: (value) => {
                     if (value) this.#toolbars.set(id, value);
                     else this.#toolbars.delete(id);

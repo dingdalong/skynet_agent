@@ -83,10 +83,17 @@ export interface HostUser {
     url: string;
 }
 
+export type PaneToolbarIcon =
+    "sidebar" | "newChat" | "refresh" | "settings" | "connection" | "search";
+
 export type PaneToolbarItem = {
     id: string;
     label: string;
+    icon?: PaneToolbarIcon;
+    placement?: "start" | "end";
+    badge?: string | number;
     selected?: boolean;
+    spinning?: boolean;
     choices?: { id: string; label: string; selected?: boolean }[];
 };
 

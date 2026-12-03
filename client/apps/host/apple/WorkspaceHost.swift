@@ -52,21 +52,39 @@ final class SurfaceToolbar {
             let input = body["input"] as? [String: Any], let items = input["items"] as? [[String: Any]],
             items.count <= 16
         else { throw HostError("toolbar", "工具栏声明无效") }
+        let allowedIcons: Set<String> = ["sidebar", "newChat", "refresh", "settings", "connection", "search"]
         var ids = Set<String>()
-        func validate(_ item: [String: Any]) throws -> String {
-            guard let id = item["id"] as? String, !id.isEmpty, let label = item["label"] as? String,
-                !label.isEmpty, item["selected"] == nil || item["selected"] is Bool,
-                Set(item.keys).isSubset(of: ["id", "label", "choices", "selected"])
+        func validBadge(_ value: Any?) -> Bool {
+            guard let value else { return true }
+            if value is Bool { return false }
+            if let text = value as? String { return !text.isEmpty && text.count <= 24 }
+            if let num = value as? Int { return num >= 0 && num <= 9999 }
+            return false
+        }
+        func validate(_ item: [String: Any], allowExtended: Bool) throws -> String {
+            let allowedKeys: Set<String> =
+                allowExtended
+                ? ["id", "label", "icon", "placement", "badge", "selected", "spinning", "choices"]
+                : ["id", "label", "selected"]
+            guard let id = item["id"] as? String, !id.isEmpty, id.count <= 128,
+                let label = item["label"] as? String, !label.isEmpty, label.count <= 128,
+                item["selected"] == nil || item["selected"] is Bool,
+                item["spinning"] == nil || item["spinning"] is Bool,
+                item["icon"] == nil || (item["icon"] as? String).map({ allowedIcons.contains($0) }) == true,
+                item["placement"] == nil
+                    || ["start", "end"].contains(item["placement"] as? String ?? ""),
+                validBadge(item["badge"]),
+                Set(item.keys).isSubset(of: allowedKeys)
             else { throw HostError("toolbar", "工具栏选项无效") }
             return id
         }
         for item in items {
-            let id = try validate(item)
+            let id = try validate(item, allowExtended: true)
             if let choices = item["choices"] {
-                guard let choices = choices as? [[String: Any]] else {
+                guard let choices = choices as? [[String: Any]], choices.count <= 16 else {
                     throw HostError("toolbar", "工具栏选项无效")
                 }
-                for choice in choices { ids.insert(try validate(choice)) }
+                for choice in choices { ids.insert(try validate(choice, allowExtended: false)) }
             } else {
                 ids.insert(id)
             }
@@ -113,9 +131,13 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
     private var surfaces: [String: AppSurface] = [:]
     private var dimmers: [String: ModalDimView] = [:]
     private var errors: [String: String] = [:]
+    private var previews: [String: String] = [:]
     private var overlays: [OverlaySurface] = []
     private var modal = false
     private var darkAppearance = false
+    #if os(iOS)
+        private var safeAreaInsetsCache: UIEdgeInsets = .zero
+    #endif
     #if os(macOS)
         private var titlebars: [CGRect] = []
         private var buttons: [CGRect] = []
@@ -210,8 +232,13 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             web.autoresizingMask = [.width, .height]
         #else
             web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            web.isOpaque = false
+            web.backgroundColor = .clear
+            web.scrollView.backgroundColor = .clear
             web.scrollView.contentInsetAdjustmentBehavior = .never
             web.scrollView.isScrollEnabled = false
+            web.scrollView.showsVerticalScrollIndicator = false
+            web.scrollView.showsHorizontalScrollIndicator = false
             web.allowsLinkPreview = false
             web.accessibilityIdentifier = "workspace-shell"
         #endif
@@ -238,6 +265,49 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
         #endif
         send("workspace:commandPalette", [:])
     }
+    func captureVisiblePreviews(completion: (() -> Void)? = nil) {
+        let visible = surfaces.filter { !$0.value.isHidden }
+        guard !visible.isEmpty else {
+            completion?()
+            return
+        }
+        var remaining = visible.count
+        var finished = false
+        let finish = {
+            guard !finished else { return }
+            finished = true
+            completion?()
+        }
+        if completion != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: finish)
+        }
+        for (id, surface) in visible {
+            surface.capturePreview { [weak self] dataUrl in
+                if let self, let dataUrl, self.surfaces[id] != nil {
+                    self.previews[id] = dataUrl
+                    self.send("workspace:previews", self.previews)
+                }
+                remaining -= 1
+                if remaining <= 0 { finish() }
+            }
+        }
+    }
+    #if os(iOS)
+        func updateSafeAreaInsets(_ insets: UIEdgeInsets) {
+            safeAreaInsetsCache = insets
+            sendSafeArea()
+        }
+        private func sendSafeArea() {
+            send(
+                "workspace:safeArea",
+                [
+                    "top": Double(safeAreaInsetsCache.top),
+                    "bottom": Double(safeAreaInsetsCache.bottom),
+                    "left": Double(safeAreaInsetsCache.left),
+                    "right": Double(safeAreaInsetsCache.right),
+                ])
+        }
+    #endif
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { reload() }
     func webView(
         _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -259,9 +329,12 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
         case "initial":
             reply(snapshot, nil)
             send("workspace:errors", errors)
+            send("workspace:previews", previews)
             sendToolbars()
             #if os(macOS)
                 updateWindowControls(force: true)
+            #else
+                sendSafeArea()
             #endif
         case "toolbarAction":
             guard let id = body["appId"] as? String, let surface = surfaces[id], !surface.isHidden,
@@ -277,13 +350,25 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
                 reply(nil, "缺少命令")
                 return
             }
-            core.workspace(name, input: body["input"] as? [String: Any] ?? [:]) { result in
-                DispatchQueue.main.async {
-                    switch result {
-                    case .success(let next): reply(next, nil)
-                    case .failure(let error): reply(nil, String(describing: error))
+            let input = body["input"] as? [String: Any] ?? [:]
+            let dispatch = { [weak self] in
+                guard let self else {
+                    reply(nil, "工作区已关闭")
+                    return
+                }
+                self.core.workspace(name, input: input) { result in
+                    DispatchQueue.main.async {
+                        switch result {
+                        case .success(let next): reply(next, nil)
+                        case .failure(let error): reply(nil, String(describing: error))
+                        }
                     }
                 }
+            }
+            if name == "overview" || name == "home" {
+                captureVisiblePreviews(completion: dispatch)
+            } else {
+                dispatch()
             }
         case "layout":
             if let frames = body["frames"] as? [String: [String: Double]],
@@ -339,6 +424,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
         for id in surfaces.keys.filter({ !recent.contains($0) }) {
             surfaces.removeValue(forKey: id)?.removeFromSuperview()
             dimmers.removeValue(forKey: id)?.removeFromSuperview()
+            if previews.removeValue(forKey: id) != nil { send("workspace:previews", previews) }
             sendToolbars()
             if errors.removeValue(forKey: id) != nil { send("workspace:errors", errors) }
         }
@@ -357,7 +443,16 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             surface.reducedMotion = preferences?["reduceMotion"] as? Bool == true
             if surfaces[id] == nil {
                 surfaces[id] = surface
+                surface.isHidden = true
                 surface.toolbar.onChange = { [weak self] in self?.sendToolbars() }
+                surface.onPreview = { [weak self] dataUrl in
+                    guard let self, self.surfaces[id] != nil else { return }
+                    self.previews[id] = dataUrl
+                    self.send("workspace:previews", self.previews)
+                }
+                surface.onRequestLogout = { [weak self] in
+                    self?.send("workspace:requestLogout", [:])
+                }
                 #if os(iOS)
                     surface.accessibilityIdentifier = "app-scene-\(id)"
                 #endif
@@ -471,8 +566,19 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
         send("workspace:toolbars", surfaces.compactMapValues { $0.toolbar.publication })
     }
     private func visibility(_ id: String, _ surface: AppSurface, _ visible: Bool) {
+        let wasHidden = surface.isHidden
+        if !visible && !wasHidden {
+            surface.capturePreview { [weak self] dataUrl in
+                guard let self, let dataUrl, self.surfaces[id] != nil else { return }
+                self.previews[id] = dataUrl
+                self.send("workspace:previews", self.previews)
+            }
+        }
         if surface.active != visible { surface.active = visible }
         surface.isHidden = !visible
+        if visible && wasHidden {
+            surface.playOpenTransition()
+        }
         if !visible { dimmers[id]?.isHidden = true }
         #if os(iOS)
             surface.accessibilityElementsHidden = !visible

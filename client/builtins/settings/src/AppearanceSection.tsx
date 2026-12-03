@@ -1,30 +1,30 @@
 import {
+    AspectRatio,
     Badge,
-    Button,
     Card,
-    Divider,
+    Grid,
     Heading,
     HStack,
     Icon,
-    MetadataList,
-    MetadataListItem,
     SegmentedControl,
     SegmentedControlItem,
+    SelectableCard,
     StatusDot,
+    Switch,
     Text,
     VStack,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
+    CheckIcon,
     ComputerDesktopIcon,
     MoonIcon,
-    PhotoIcon,
     SunIcon,
 } from "@heroicons/react/24/outline";
-import type { Appearance, Preferences } from "@skynet/contracts";
+import type { Appearance, Preferences, Wallpaper } from "@skynet/contracts";
 import {
     APPEARANCE_OPTIONS,
-    appearanceMeta,
+    WALLPAPER_OPTIONS,
     wallpaperMeta,
 } from "./presentation";
 
@@ -39,16 +39,18 @@ export function AppearanceSection({
     busy,
     compact,
     onChangeAppearance,
-    onOpenWallpaper,
+    onChangeWallpaper,
+    onChangeReduceMotion,
 }: {
     preferences: Preferences;
     busy: boolean;
     compact: boolean;
     onChangeAppearance: (appearance: Appearance) => void;
-    onOpenWallpaper: () => void;
+    onChangeWallpaper: (wallpaper: Wallpaper) => void;
+    onChangeReduceMotion: (reduceMotion: boolean) => void;
 }) {
     const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
-    const activeAppearance = appearanceMeta(preferences.appearance);
+    const systemReduced = useMediaQuery("(prefers-reduced-motion: reduce)");
     const activeWallpaper = wallpaperMeta(preferences.wallpaper);
     const effectiveDark =
         preferences.appearance === "dark" ||
@@ -59,7 +61,7 @@ export function AppearanceSection({
         <VStack gap={4} width="100%">
             <Card padding={0} elevation="low" width="100%">
                 <VStack
-                    padding={compact ? 3 : 5}
+                    padding={compact ? 3 : 4}
                     gap={3}
                     width="100%"
                     aria-hidden="true"
@@ -67,64 +69,43 @@ export function AppearanceSection({
                         background: `var(--wallpaper-${preferences.wallpaper})`,
                     }}
                 >
-                    <Card padding={3} elevation="med" width="100%">
-                        <VStack gap={2}>
-                            <HStack hAlign="between" vAlign="center" gap={2}>
-                                <HStack gap={1.5} vAlign="center">
-                                    <StatusDot
-                                        variant="accent"
-                                        label="预览状态"
-                                    />
-                                    <Text type="label" weight="semibold">
-                                        工作区实时预览
-                                    </Text>
-                                </HStack>
-                                <Badge label={`${effectiveLabel}主题`} />
+                    <HStack
+                        hAlign="between"
+                        vAlign="center"
+                        gap={2}
+                        wrap="wrap"
+                    >
+                        <Card padding={2} elevation="med">
+                            <HStack gap={2} vAlign="center">
+                                <StatusDot
+                                    variant={
+                                        effectiveDark ? "accent" : "success"
+                                    }
+                                    label={effectiveLabel}
+                                />
+                                <Text type="label" weight="semibold" size="sm">
+                                    {activeWallpaper.label} · {effectiveLabel}
+                                </Text>
                             </HStack>
-                            <Text type="supporting" size="sm" color="secondary">
-                                当前组合：{activeAppearance.label}外观 ·{" "}
-                                {activeWallpaper.label}壁纸
-                            </Text>
-                        </VStack>
-                    </Card>
-                </VStack>
-                <HStack
-                    padding={3}
-                    hAlign="between"
-                    vAlign="center"
-                    gap={2}
-                    wrap="wrap"
-                >
-                    <HStack gap={2} vAlign="center">
-                        <Icon icon={PhotoIcon} size="sm" color="secondary" />
-                        <Text type="supporting" size="sm" color="secondary">
-                            当前壁纸：{activeWallpaper.label}（
-                            {activeWallpaper.description}）
-                        </Text>
+                        </Card>
+                        <Card padding={1.5} elevation="med">
+                            <HStack gap={1.5} vAlign="center">
+                                <StatusDot variant="accent" label="Agent" />
+                                <StatusDot variant="success" label="应用中心" />
+                                <StatusDot variant="neutral" label="设置" />
+                            </HStack>
+                        </Card>
                     </HStack>
-                    <Button
-                        label="更换壁纸"
-                        variant="ghost"
-                        size="sm"
-                        onClick={onOpenWallpaper}
-                    />
-                </HStack>
+                </VStack>
             </Card>
 
             <Card padding={4} width="100%">
-                <VStack gap={4}>
-                    <VStack gap={1}>
-                        <Heading level={2}>外观模式</Heading>
-                        <Text type="supporting" size="sm" color="secondary">
-                            {activeAppearance.summary}
-                        </Text>
-                    </VStack>
-
+                <VStack gap={3}>
+                    <Heading level={2}>外观模式</Heading>
                     <SegmentedControl
                         label="外观模式"
                         size={compact ? "sm" : "md"}
                         value={preferences.appearance}
-                        isDisabled={busy}
                         onChange={(value) =>
                             onChangeAppearance(value as Appearance)
                         }
@@ -143,29 +124,113 @@ export function AppearanceSection({
                             />
                         ))}
                     </SegmentedControl>
+                </VStack>
+            </Card>
 
-                    <Divider />
-
-                    <MetadataList>
-                        <MetadataListItem label="当前生效">
-                            <HStack gap={1.5} vAlign="center">
-                                <StatusDot
-                                    variant={
-                                        effectiveDark ? "accent" : "success"
+            <Card padding={4} width="100%">
+                <VStack gap={3}>
+                    <Heading level={2}>桌面壁纸</Heading>
+                    <Grid
+                        data-wallpaper-choices
+                        columns={{ minWidth: 140, max: 3 }}
+                        gap={3}
+                        width="100%"
+                    >
+                        {WALLPAPER_OPTIONS.map((option) => {
+                            const selected =
+                                preferences.wallpaper === option.value;
+                            return (
+                                <SelectableCard
+                                    key={option.value}
+                                    label={option.label}
+                                    isSelected={selected}
+                                    isDisabled={busy}
+                                    padding={0}
+                                    elevation={selected ? "low" : "none"}
+                                    onChange={() =>
+                                        onChangeWallpaper(option.value)
                                     }
-                                    label={`当前生效${effectiveLabel}主题`}
-                                />
-                                <Text type="body" size="sm">
-                                    {preferences.appearance === "system"
-                                        ? `跟随系统（当前为${effectiveLabel}）`
-                                        : `${effectiveLabel}模式`}
-                                </Text>
-                            </HStack>
-                        </MetadataListItem>
-                        <MetadataListItem label="同步范围">
-                            宿主工作区、顶部工具栏及全部运行中的子应用
-                        </MetadataListItem>
-                    </MetadataList>
+                                >
+                                    <VStack gap={0} width="100%">
+                                        <AspectRatio
+                                            ratio={2.1}
+                                            children={null}
+                                            data-wallpaper-preview
+                                            aria-hidden="true"
+                                            style={{
+                                                background: `var(--wallpaper-${option.value})`,
+                                            }}
+                                        />
+                                        <HStack
+                                            padding={2}
+                                            hAlign="between"
+                                            vAlign="center"
+                                            gap={1.5}
+                                        >
+                                            <Text
+                                                type="label"
+                                                weight={
+                                                    selected
+                                                        ? "semibold"
+                                                        : "medium"
+                                                }
+                                            >
+                                                {option.label}
+                                            </Text>
+                                            {selected && (
+                                                <Icon
+                                                    icon={CheckIcon}
+                                                    size="sm"
+                                                    color="accent"
+                                                    className="skynet-pop"
+                                                />
+                                            )}
+                                        </HStack>
+                                    </VStack>
+                                </SelectableCard>
+                            );
+                        })}
+                    </Grid>
+                </VStack>
+            </Card>
+
+            <Card padding={4} width="100%">
+                <VStack gap={2}>
+                    <HStack
+                        hAlign="between"
+                        vAlign="center"
+                        gap={2}
+                        wrap="wrap"
+                    >
+                        <HStack gap={2} vAlign="center">
+                            <Heading level={2}>动态效果</Heading>
+                            <Badge
+                                variant={
+                                    systemReduced
+                                        ? "info"
+                                        : preferences.reduceMotion
+                                          ? "success"
+                                          : "neutral"
+                                }
+                                label={
+                                    systemReduced
+                                        ? "系统优先"
+                                        : preferences.reduceMotion
+                                          ? "已减少"
+                                          : "标准"
+                                }
+                            />
+                        </HStack>
+                    </HStack>
+                    <Switch
+                        label="减少动态效果"
+                        description="关闭缩放和位移动画（系统设置优先）"
+                        labelPosition="start"
+                        labelSpacing="spread"
+                        value={preferences.reduceMotion}
+                        isDisabled={busy}
+                        onChange={onChangeReduceMotion}
+                    />
                 </VStack>
             </Card>
         </VStack>

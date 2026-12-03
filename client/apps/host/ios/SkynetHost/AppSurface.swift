@@ -22,12 +22,22 @@ final class AppSurface: UIView, WKNavigationDelegate {
             cover?.backgroundColor = backgroundColor
         }
     }
-    @objc var reducedMotion = false
-    @objc var revealDurationMs: Double = 140
+    @objc var reducedMotion = false {
+        didSet {
+            if reducedMotion {
+                blurOverlay?.removeFromSuperview()
+                blurOverlay = nil
+            }
+        }
+    }
+    @objc var revealDurationMs: Double = 220
     let toolbar = SurfaceToolbar()
     private(set) var web: WKWebView?
     private var cover: UIView?
+    private var blurOverlay: UIVisualEffectView?
     var onFailure: ((String) -> Void)?
+    var onPreview: ((String) -> Void)?
+    var onRequestLogout: (() -> Void)?
     private var failed = false
     private var lease: UUID?
     private var session = UUID()
@@ -110,6 +120,8 @@ final class AppSurface: UIView, WKNavigationDelegate {
         // The native root already provides the keyboard's remaining viewport.
         // Only the app's inner scroll regions should move, not the document.
         web.scrollView.isScrollEnabled = false
+        web.scrollView.showsVerticalScrollIndicator = false
+        web.scrollView.showsHorizontalScrollIndicator = false
         web.scrollView.keyboardDismissMode = .interactive
         web.scrollView.bounces = false
         web.allowsLinkPreview = false
@@ -172,6 +184,15 @@ final class AppSurface: UIView, WKNavigationDelegate {
             } catch { reply(.failure(error)) }
             return
         }
+        if kind == "view.logout" {
+            guard appId == "settings" else {
+                reply(.failure(HostError("permission", "该应用无权请求退出登录")))
+                return
+            }
+            onRequestLogout?()
+            reply(.success([:]))
+            return
+        }
         if kind == "view.ready" {
             guard body["presentationId"] as? String == presentationId else { return }
             timeout?.cancel()
@@ -180,12 +201,13 @@ final class AppSurface: UIView, WKNavigationDelegate {
                 cover?.removeFromSuperview()
                 cover = nil
                 UIAccessibility.post(notification: .layoutChanged, argument: web)
-                if !reducedMotion, !UIAccessibility.isReduceMotionEnabled {
-                    let fade = CABasicAnimation(keyPath: "opacity")
-                    fade.fromValue = 0
-                    fade.toValue = 1
-                    fade.duration = min(revealDurationMs, 1000) / 1000
-                    web?.layer.add(fade, forKey: "surface.ready")
+                playOpenTransition()
+                let capturedSession = session
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, self.session == capturedSession, !self.isHidden else { return }
+                    self.capturePreview { dataUrl in
+                        if let dataUrl { self.onPreview?(dataUrl) }
+                    }
                 }
             }
             reply(.success([:]))
@@ -258,6 +280,57 @@ final class AppSurface: UIView, WKNavigationDelegate {
         failed = true
         onFailure?(message)
     }
+    func capturePreview(completion: @escaping (String?) -> Void) {
+        guard let web, !failed, cover == nil, web.bounds.width > 1, web.bounds.height > 1 else {
+            completion(nil)
+            return
+        }
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = NSNumber(value: min(960.0, Double(web.bounds.width)))
+        config.afterScreenUpdates = false
+        web.takeSnapshot(with: config) { image, _ in
+            guard let image, let jpeg = image.jpegData(compressionQuality: 0.82) else {
+                completion(nil)
+                return
+            }
+            completion("data:image/jpeg;base64,\(jpeg.base64EncodedString())")
+        }
+    }
+
+    func playOpenTransition() {
+        guard !failed, cover == nil, !reducedMotion, !UIAccessibility.isReduceMotionEnabled,
+            revealDurationMs > 0, bounds.width > 1, bounds.height > 1
+        else { return }
+        let duration = min(revealDurationMs, 400) / 1000
+        blurOverlay?.removeFromSuperview()
+        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+        blur.frame = bounds
+        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        blur.isUserInteractionEnabled = false
+        blur.alpha = 1
+        let gradient = CAGradientLayer()
+        gradient.frame = blur.bounds
+        gradient.colors = [
+            UIColor.black.withAlphaComponent(0.14).cgColor,
+            UIColor.black.withAlphaComponent(0.04).cgColor,
+            UIColor.black.withAlphaComponent(0.11).cgColor,
+        ]
+        gradient.locations = [0, 0.45, 1]
+        blur.contentView.layer.addSublayer(gradient)
+        addSubview(blur)
+        blurOverlay = blur
+        alpha = 0.55
+        UIView.animate(
+            withDuration: duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction]
+        ) {
+            self.alpha = 1
+            blur.alpha = 0
+        } completion: { [weak self, weak blur] _ in
+            blur?.removeFromSuperview()
+            if self?.blurOverlay === blur { self?.blurOverlay = nil }
+        }
+    }
+
     func reloadView() { loadApp() }
     deinit {
         timeout?.cancel()
