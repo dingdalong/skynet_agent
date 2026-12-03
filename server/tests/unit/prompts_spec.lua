@@ -34,7 +34,7 @@ describe("Agent 提示词装配", function()
             platform = "macos",
             tools = { { name = "exec_command" }, { name = "apply_patch" } },
             permission = { rules_enabled = false },
-            tool_config = { timeout_ms = 1000, max_processes = 3, max_output_bytes = 4096 },
+            tool_config = { timeout_ms = 1000, max_processes = 3, max_output_bytes = 4096, web_host_port = 18788 },
         })
         assert.are.equal(4, #messages)
         assert.are.equal(templates.base, messages[1].content)
@@ -47,7 +47,8 @@ describe("Agent 提示词装配", function()
         local environment = messages[4].content
         for _, field in ipairs({ "工作目录: /workspace", "操作系统: macos",
             "可用工具: exec_command, apply_patch", "单个命令最长执行毫秒: 1000",
-            "会话进程数量上限: 3", "进程输出字节上限: 4096", "拒绝规则: 关闭" }) do
+            "会话进程数量上限: 3", "进程输出字节上限: 4096",
+            "Web 宿主地址: http://127.0.0.1:18788", "拒绝规则: 关闭" }) do
             assert.is_not_nil(environment:find(field, 1, true), field)
         end
     end)

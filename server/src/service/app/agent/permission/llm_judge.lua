@@ -38,9 +38,15 @@ local function append_content(parts, name, content)
         append_field(parts, name, content)
     elseif type(content) == "table" then
         for _, part in ipairs(content) do
-            append_field(parts, name, part.type)
-            append_field(parts, "text", part.text)
-            append_field(parts, "refusal", part.refusal)
+            if type(part) == "table" then
+                if part.type == "input_image" then
+                    append_field(parts, name, "[页面截图]")
+                else
+                    append_field(parts, name, part.type)
+                    append_field(parts, "text", part.text)
+                    append_field(parts, "refusal", part.refusal)
+                end
+            end
         end
     end
 end
@@ -57,13 +63,14 @@ local function permission_input(action, context)
         append_field(parts, "call_id", item.call_id)
         append_field(parts, "name", item.name)
         append_field(parts, "arguments", item.arguments)
-        append_field(parts, "output", item.output)
+        append_content(parts, "output", item.output)
     end
     append_field(parts, "当前用户目标", context.user_input)
     parts[#parts + 1] = "\n本次动作\n"
     append_field(parts, "工具", action.name)
     append_field(parts, "工作区", action.workspace)
     append_field(parts, "实际工作目录", action.cwd)
+    append_field(parts, "目标网址", action.browser_url)
     append_field(parts, "权限模式", action.mode)
     for _, path in ipairs(action.paths or {}) do append_field(parts, "目标路径", path) end
     for _, argument in ipairs(action.launch_argv or {}) do append_field(parts, "已有进程参数", argument) end

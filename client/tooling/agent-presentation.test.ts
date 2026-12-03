@@ -758,6 +758,68 @@ describe("agent UI presentation helpers", () => {
         expect(stdinPoll.target).toBe("读取输出 · 会话 term-7");
         expect(stdinPoll.detailCode).toBeUndefined();
 
+        const browserNav = presentToolCall(
+            makeToolCall({
+                name: "browser",
+                arguments: JSON.stringify({
+                    action: "navigate",
+                    url: "web-host",
+                }),
+            }),
+        );
+        expect(browserNav).toMatchObject({
+            node: "浏览器",
+            target: "打开 web-host",
+            detailCode: {
+                title: "浏览器操作",
+                language: "json",
+            },
+        });
+
+        const browserClick = presentToolCall(
+            makeToolCall({
+                name: "browser",
+                arguments: JSON.stringify({
+                    action: "click",
+                    ref: "e3",
+                    frame: "Agent",
+                }),
+            }),
+        );
+        expect(browserClick).toMatchObject({
+            node: "浏览器 · Agent",
+            target: "点击 @e3",
+        });
+
+        const browserEval = presentToolCall(
+            makeToolCall({
+                name: "browser",
+                arguments: JSON.stringify({
+                    action: "evaluate",
+                    script: "document.title",
+                }),
+            }),
+        );
+        expect(browserEval).toMatchObject({
+            target: "执行页面脚本",
+            detailCode: {
+                title: "页面脚本",
+                language: "javascript",
+                code: "document.title",
+            },
+        });
+
+        const browserShot = presentToolCall(
+            makeToolCall({
+                name: "browser",
+                arguments: JSON.stringify({
+                    action: "screenshot",
+                    path: "shots/preview.jpg",
+                }),
+            }),
+        );
+        expect(browserShot.target).toBe("截取截图 → shots/preview.jpg");
+
         const malformed = presentToolCall(
             makeToolCall({
                 name: "custom_tool",

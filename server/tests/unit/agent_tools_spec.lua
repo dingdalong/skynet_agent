@@ -82,12 +82,12 @@ describe("Agent 工作区与内置工具", function()
             if scope then scope:restore() end
         end)
 
-        it("第四个模块按文件名排序，按声明名调度且执行时读取当前方法", function()
+        it("新增模块按文件名排序，按声明名调度且执行时读取当前方法", function()
             filesystem.atomic_write(directory .. "middle.lua", fixture, true)
             local registry = Tools.discover()
             local names = {}
             for _, spec in ipairs(registry.specs) do names[#names + 1] = spec.name end
-            assert.are.same({ "apply_patch", "exec_command", "probe", "write_stdin" }, names)
+            assert.are.same({ "apply_patch", "browser", "exec_command", "probe", "write_stdin" }, names)
             local tools = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
             local call = { name = "probe", arguments = "{}" }
             assert.are.equal(root, tools:execute(call, {}, {}, {}).output)
@@ -115,6 +115,95 @@ describe("Agent 工作区与内置工具", function()
             local result = tools:execute({ name = "apply_patch", arguments = args }, {}, {}, record)
             assert.are.same({ ok = true, changed_files = { "notes.md" } }, result)
             assert.are.same(files, record.patch_diffs)
+        end)
+
+        it("浏览器工具校验参数、保存工作区截图并输出多模态模型结果", function()
+            local json = require("cjson")
+            local received_task
+            local tools = Tools:new({
+                tool_registry = Tools.discover(),
+                workspace = root,
+                session_id = "sess-browser",
+                tools = {
+                    timeout_ms = 300000,
+                    browser_handler = function(task)
+                        received_task = task
+                        if task.action == "screenshot" then
+                            return {
+                                ok = true,
+                                action = "screenshot",
+                                url = "http://127.0.0.1:4173/",
+                                title = "预览",
+                                mime_type = "image/jpeg",
+                                width = 1280,
+                                height = 800,
+                                bytes = 4,
+                                image_base64 = "AQIDBA=="
+                            }
+                        end
+                        return {
+                            ok = true,
+                            action = task.action,
+                            url = "http://127.0.0.1:4173/",
+                            title = "预览",
+                            snapshot = "[frame 0 · main]\n- @e1 button \"提交\""
+                        }
+                    end
+                },
+                permission = { rules_enabled = true }
+            }, {})
+
+            local nav_record = {}
+            local nav_result = tools:execute({
+                name = "browser",
+                arguments = json.encode({ action = "navigate", url = "web-host" })
+            }, {}, {}, nav_record)
+            assert.is_true(nav_result.ok)
+            assert.are.equal("sess-browser", received_task.session_id)
+            assert.are.equal("completed", nav_record.status)
+            assert.matches("@e1 button", nav_record.output, 1, true)
+            assert.is_string(Tools.format_model_output(nav_result))
+
+            local shot_record = {}
+            local shot_result = tools:execute({
+                name = "browser",
+                arguments = json.encode({ action = "screenshot", path = "shots/home.jpg" })
+            }, {}, {}, shot_record)
+            assert.is_true(shot_result.ok)
+            assert.are.equal("shots/home.jpg", shot_result.path)
+            assert.is_nil(shot_result.image_base64)
+            assert.are.equal("data:image/jpeg;base64,AQIDBA==", shot_result._image_url)
+            assert.are.same({ "shots/home.jpg" }, shot_record.changed_files)
+            assert.is_nil(shot_record.output:find("AQIDBA==", 1, true))
+            assert.are.equal("\1\2\3\4", filesystem.read_file(root .. "/shots/home.jpg", 16))
+
+            local multimodal = Tools.format_model_output(shot_result)
+            assert.are.equal("table", type(multimodal))
+            assert.are.equal("input_text", multimodal[1].type)
+            assert.is_nil(multimodal[1].text:find("AQIDBA==", 1, true))
+            assert.are.equal("input_image", multimodal[2].type)
+            assert.are.equal("data:image/jpeg;base64,AQIDBA==", multimodal[2].image_url)
+
+            local no_img_result = tools:execute({
+                name = "browser",
+                arguments = json.encode({ action = "screenshot", include_image = false })
+            }, {}, {}, {})
+            assert.is_nil(no_img_result._image_url)
+            assert.is_string(Tools.format_model_output(no_img_result))
+
+            for _, bad in ipairs({
+                { action = "navigate",   url = "file:///etc/passwd" },
+                { action = "navigate",   url = "http://127.0.0.1:18083/" },
+                { action = "click" },
+                { action = "fill",       ref = "e1" },
+                { action = "viewport",   width = 100,                    height = 800 },
+                { action = "screenshot", path = "../escape.jpg" },
+                { action = "navigate", url = "https://example.com", sandbox_permissions = "require_escalated",
+                    justification = "越权" },
+            }) do
+                local bad_res = tools:execute({ name = "browser", arguments = json.encode(bad) }, {}, {}, {})
+                assert.is_false(bad_res.ok)
+            end
         end)
 
         for _, invalid in ipairs({
@@ -360,6 +449,14 @@ describe("Agent 权限判断", function()
             },
             { type = "function_call", call_id = "call-1", name = "exec_command", arguments = arguments },
             { type = "function_call_output", call_id = "call-1", output = '{"output":"已执行"}' },
+            {
+                type = "function_call_output",
+                call_id = "call-2",
+                output = {
+                    { type = "input_text",  text = '{"ok":true,"action":"screenshot"}' },
+                    { type = "input_image", image_url = "data:image/jpeg;base64,SECRETBASE64" }
+                }
+            },
         }
         local original = table.deep_copy(history)
         local judge = require("agent.permission.llm_judge"):new({ model = "main" }, { timeout_ticks = 10 }, templates)
@@ -372,19 +469,37 @@ describe("Agent 权限判断", function()
         assert.are.equal(captured[1]:sub(1, history_end), captured[2]:sub(1, history_end))
         for _, text in ipairs({ "source:\napp\n", "source:\nproject\n", "source:\nuser\n", "项目规则",
             "第一行\n引号\"和反斜线\\", "思考正文", "思考摘要", "助手正文",
-            "拒绝正文", "call-1", '{"output":"已执行"}', "工作区:\n/workspace\n",
+            "拒绝正文", "call-1", '{"output":"已执行"}', "[页面截图]", "工作区:\n/workspace\n",
             "实际工作目录:\n/workspace/sub\n", "权限模式:\nrequire_escalated\n",
             "目标路径:\n/workspace/a\n", "目标路径:\n/workspace/b\n",
             "已有进程参数:\n/bin/bash\n", '已有进程参数:\nprintf "中文"\n\n',
             "执行超时毫秒:\n1000\n", "等待毫秒:\n100\n", "输出 token 上限:\n4000\n" }) do
             assert.is_not_nil(captured[1]:find(text, 1, true), text)
         end
+        assert.is_nil(captured[1]:find("SECRETBASE64", 1, true))
         assert.are.equal(arguments .. "\n", captured[2]:sub(- #arguments - 1))
         -- 同样的字段以不同顺序写入 table，提示文本保持不变。
         history[#history] = { content = "追加消息", source = "user", role = "user" }
         assert.is_true(judge:decide(action, context, require("agent.run"):new()))
         assert.are.equal(captured[2], captured[3])
         scope:restore()
+    end)
+
+    it("浏览器权限规则阻止受限协议和平台内部端口", function()
+        assert.is_true(rules.check({ name = "browser", args = { action = "navigate", url = "web-host" } },
+            { rules_enabled = true }))
+        assert.is_true(rules.check({ name = "browser", args = { action = "navigate", url = "http://127.0.0.1:5173/" } },
+            { rules_enabled = true }))
+        local ok_scheme, reason_scheme = rules.check(
+            { name = "browser", args = { action = "navigate", url = "file:///etc/passwd" } },
+            { rules_enabled = true })
+        assert.is_false(ok_scheme)
+        assert.matches("协议", reason_scheme)
+        local ok_port, reason_port = rules.check(
+            { name = "browser", args = { action = "navigate", url = "http://127.0.0.1:18083/" } },
+            { rules_enabled = true })
+        assert.is_false(ok_port)
+        assert.matches("内部端口", reason_port)
     end)
 
     for _, scenario in ipairs({ "allow", "deny", "invalid", "error", "cancelled" }) do

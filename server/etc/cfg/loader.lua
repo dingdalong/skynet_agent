@@ -159,6 +159,9 @@ local function validate(config)
     integer_field(agent.session_title_length, "agent.session_title_length", 1)
     local tools = table_field(agent.tools, "agent.tools")
     string_field(tools.workspace_root, "agent.tools.workspace_root")
+    if tools.web_host_port ~= nil then
+        integer_field(tools.web_host_port, "agent.tools.web_host_port", 1, 65535)
+    end
     integer_field(tools.timeout_ms, "agent.tools.timeout_ms", 1, 3600000)
     integer_field(tools.max_processes, "agent.tools.max_processes", 1, 64)
     integer_field(tools.max_output_bytes, "agent.tools.max_output_bytes", 4096, 4194304)

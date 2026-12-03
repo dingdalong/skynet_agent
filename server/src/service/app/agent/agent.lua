@@ -192,10 +192,11 @@ function Agent:_chat(user_input, on_text_delta, run)
                     tool = records[#records] and records[#records].id == call.call_id and records[#records] or nil
                 })
             end
+            local format_output = require("agent.tools").format_model_output
             turn.messages[#turn.messages + 1] = {
                 type = "function_call_output",
                 call_id = call.call_id,
-                output = cjson.encode(result),
+                output = format_output and format_output(result) or cjson.encode(result),
                 source = "tool"
             }
             run.context_count = #turn.messages

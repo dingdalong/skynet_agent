@@ -69,6 +69,7 @@ return {
             project_containers = true,
             sandbox_backend = os.getenv("AGENT_SANDBOX_BACKEND") or "native",
             tcp_ports = os.getenv("AGENT_TOOL_TCP_PORTS"),
+            web_host_port = math.tointeger(os.getenv("WEB_CLIENT_PORT") or ""),
             workspace_root = os.getenv("AGENT_WORKSPACE_ROOT") or "./work_dir",
             timeout_ms = 300000,
             max_processes = 8,

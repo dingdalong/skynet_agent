@@ -270,10 +270,11 @@ local function apply(s, state, kind, d)
             if tool.status == "interrupted" then tool.status = d.result.ok == false and "failed" or "completed" end
             if tool.status == "running" then tool.status, tool.error = "interrupted", interrupted() end
             state.results[d.id], state.resolved[d.id] = true, true
+            local format_output = require("agent.tools").format_model_output
             table.insert(s.saved_context, {
                 type = "function_call_output",
                 call_id = d.id,
-                output = json.encode(d.result),
+                output = format_output and format_output(d.result) or json.encode(d.result),
                 source = "tool"
             })
         elseif kind == "block" then

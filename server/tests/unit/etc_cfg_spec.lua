@@ -239,5 +239,8 @@ describe("etc.cfg", function()
         assert_build_error(loader.build, function(common)
             common.agent.llm.request_timeout_ticks = 0
         end, "agent.llm.request_timeout_ticks")
+        assert_build_error(loader.build, function(common)
+            common.agent.tools.web_host_port = 70000
+        end, "agent.tools.web_host_port")
     end)
 end)

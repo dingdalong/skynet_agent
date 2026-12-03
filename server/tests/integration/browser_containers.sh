@@ -187,6 +187,10 @@ browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","frame"
 browser_task aa '{"kind":"browser","session_id":"s1","action":"viewport","width":390,"height":844}' | jq -e '.ok == true and .viewport.width == 390 and .viewport.height == 844' >/dev/null
 shot=$(browser_task aa '{"kind":"browser","session_id":"s1","action":"screenshot"}')
 printf '%s\n' "$shot" | jq -e '.ok == true and .mime_type == "image/jpeg" and .width == 390 and .height == 844 and .bytes > 1000 and (.image_base64 | length) > 1000' >/dev/null
+shot_b64=$(printf '%s\n' "$shot" | jq -r '.image_base64')
+task aa "$(jq -cn --arg b64 "$shot_b64" '{kind:"write_binary",path:"shots/mobile.jpg",data_base64:$b64}')" | jq -e '.ok == true and .path == "shots/mobile.jpg" and .bytes > 1000' >/dev/null
+docker exec "$app" test -s /work/aa/projects/demo/shots/mobile.jpg
+task aa '{"kind":"write_binary","path":"../escape.jpg","data_base64":"AQID"}' | jq -e '.ok == false' >/dev/null
 
 # 4. 校验浏览器容器自身的安全加固与挂载边界（无 /workspace、只读根文件系统、降权、共享所属 workspace 网络）。
 browser_cid=$(docker ps -q --filter "label=io.skynet.project-executor=$APP_PROJECT" --filter "label=com.docker.compose.service=browser")

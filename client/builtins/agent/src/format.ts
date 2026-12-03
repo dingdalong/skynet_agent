@@ -635,6 +635,81 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         };
     }
 
+    if (tool.name === "browser" && typeof parsed?.action === "string") {
+        const action = parsed.action;
+        const frame =
+            typeof parsed.frame === "string" && parsed.frame.trim()
+                ? parsed.frame.trim()
+                : undefined;
+        const ref =
+            typeof parsed.ref === "string" && parsed.ref.trim()
+                ? parsed.ref.trim().startsWith("@")
+                    ? parsed.ref.trim()
+                    : `@${parsed.ref.trim()}`
+                : undefined;
+        const selector =
+            typeof parsed.selector === "string" && parsed.selector.trim()
+                ? truncateLine(parsed.selector.trim(), 48)
+                : undefined;
+        const element = ref || selector;
+        const browserLabels: Record<string, string> = {
+            navigate:
+                typeof parsed.url === "string"
+                    ? `打开 ${truncateLine(parsed.url, 64)}`
+                    : "打开网页",
+            snapshot: "查看页面快照",
+            click: element ? `点击 ${element}` : "点击元素",
+            fill: element ? `填写 ${element}` : "填写输入",
+            press:
+                typeof parsed.key === "string" ? `按键 ${parsed.key}` : "按键",
+            select:
+                typeof parsed.value === "string"
+                    ? `选择 ${truncateLine(parsed.value, 48)}`
+                    : "选择选项",
+            hover: element ? `悬停 ${element}` : "悬停元素",
+            scroll: element ? `滚动到 ${element}` : "滚动页面",
+            wait:
+                typeof parsed.text === "string"
+                    ? `等待文本「${truncateLine(parsed.text, 40)}」`
+                    : typeof parsed.selector === "string"
+                      ? `等待 ${truncateLine(parsed.selector, 48)}`
+                      : typeof parsed.url === "string"
+                        ? `等待网址 ${truncateLine(parsed.url, 48)}`
+                        : "等待页面",
+            screenshot:
+                typeof parsed.path === "string"
+                    ? `截取截图 → ${parsed.path}`
+                    : "截取页面截图",
+            console: "查看控制台日志",
+            evaluate: "执行页面脚本",
+            viewport:
+                typeof parsed.width === "number" &&
+                typeof parsed.height === "number"
+                    ? `调整视口 ${parsed.width}×${parsed.height}`
+                    : "调整视口",
+            close: "关闭浏览器会话",
+        };
+        const detailCode =
+            action === "evaluate" && typeof parsed.script === "string"
+                ? {
+                      title: "页面脚本",
+                      language: "javascript",
+                      code: parsed.script,
+                  }
+                : {
+                      title: "浏览器操作",
+                      language: "json",
+                      code: JSON.stringify(parsed, null, 2),
+                  };
+        return {
+            ...presentation,
+            node: frame ? `浏览器 · ${frame}` : "浏览器",
+            target: browserLabels[action] ?? `浏览器 · ${action}`,
+            justification,
+            detailCode,
+        };
+    }
+
     const fallbackTarget =
         (typeof parsed?.cmd === "string" && truncateLine(parsed.cmd)) ||
         (typeof parsed?.path === "string" && parsed.path) ||

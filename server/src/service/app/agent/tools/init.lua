@@ -11,6 +11,8 @@ local log = require("log")
 ---@class agent.ToolConfig
 ---@field sandbox_backend string?
 ---@field tcp_ports string?
+---@field web_host_port integer?
+---@field browser_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
 ---@field workspace_root string
 ---@field timeout_ms integer
 ---@field max_processes integer
@@ -178,6 +180,32 @@ function Tools:execute(call, context, run, record)
     end
     self:publish(run, record)
     return result
+end
+
+local MAX_IMAGE_DATA_URL_BYTES = 768 * 1024
+
+---将工具执行结果转为 OpenAI Responses API 的 function_call_output.output 格式。
+---带合法截图数据时返回多模态数组，普通结果返回 JSON 字符串，实时执行与历史恢复保持一致。
+---@param result table
+---@return string|table[]
+function Tools.format_model_output(result)
+    if type(result) ~= "table" then return cjson.encode(result) end
+    local image_url = result._image_url
+    if type(image_url) == "string" and #image_url <= MAX_IMAGE_DATA_URL_BYTES
+        and image_url:match("^data:image/[%w%+%-]+;base64,[A-Za-z0-9+/=]+$") then
+        local payload = table.copy(result)
+        payload._image_url = nil
+        return {
+            { type = "input_text",  text = cjson.encode(payload) },
+            { type = "input_image", image_url = image_url }
+        }
+    end
+    if image_url ~= nil then
+        local payload = table.copy(result)
+        payload._image_url = nil
+        return cjson.encode(payload)
+    end
+    return cjson.encode(result)
 end
 
 function Tools:close()
