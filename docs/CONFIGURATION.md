@@ -64,7 +64,7 @@ Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例�
 App Center 使用 `client-packages` 卷保存待审和已批准的客户端包。容器内卷挂载位置由 `CLIENT_PACKAGE_ROOT` 指向，必须是安全的绝对路径。归档提取截止时间由 `app_center.client_package_timeout_ticks` 控制。
 Gateway 通过 `GATEWAY_MAX_MESSAGE_BYTES` 配置已登录会话的单条业务消息上限，最小为 65536 字节。
 
-按 Agent 的 [Compose 清单](../server/deploy/agent/compose.yaml)，`<平台项目名>_agent-work` 卷挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，随应用组移除。临时项目容器见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+按 Agent 的 [Compose 清单](../server/deploy/agent/compose.yaml)，`<平台项目名>_agent-work` 卷挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，`web-host-bridge` 卷用于向隔离浏览器容器单向桥接本机 Web 宿主端口，两者均随应用组移除。临时项目与浏览器容器见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
 业务容器的数据库连接由部署脚本通过 `APP_DATABASE_CONFIG` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和归档专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
 
@@ -113,6 +113,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 | 配置                             | 可用值与含义                                                   |
 | -------------------------------- | -------------------------------------------------------------- |
 | `agent.tools.workspace_root`     | 非空路径；云端工作目录根路径，可由 `AGENT_WORKSPACE_ROOT` 提供 |
+| `agent.tools.web_host_port`      | 可选 1–65535 的整数；由 `WEB_CLIENT_PORT` 提供，供 `browser` 工具通过 `web-host` 访问本机 Web 宿主 |
 | `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
 | `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |
