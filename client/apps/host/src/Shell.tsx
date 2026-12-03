@@ -297,26 +297,49 @@ export function WorkspaceShell({
             >
                 <LayerProvider toast={{ position: "bottomEnd", maxVisible: 3 }}>
                     <ShellErrorToast />
-                    {snapshot && !snapshot.user ? (
+                    {!snapshot ||
+                    (!snapshot.user &&
+                        snapshot.auth?.status === "restoring") ? (
+                        <ShellFrame
+                            label={
+                                snapshot ? "正在恢复登录…" : "正在载入工作区"
+                            }
+                        />
+                    ) : !snapshot.user ? (
                         <Login
                             gateway={gateway}
-                            login={(url, username, password, bootstrapKey) =>
+                            auth={snapshot.auth}
+                            login={(
+                                url,
+                                username,
+                                password,
+                                rememberMe,
+                                bootstrapKey,
+                            ) =>
                                 bootstrapKey === undefined
                                     ? store.command("login", {
                                           url,
                                           username,
                                           password,
+                                          rememberMe,
                                       })
                                     : store.command("register", {
                                           url,
                                           username,
                                           password,
+                                          rememberMe,
                                           bootstrapKey,
                                       })
                             }
+                            retryAutoLogin={() =>
+                                store.command("auth.retry", {})
+                            }
+                            forgetSavedLogin={() =>
+                                store.command("auth.forget", {})
+                            }
                             registrationStatus={registrationStatus}
                         />
-                    ) : snapshot ? (
+                    ) : (
                         <Workspace
                             snapshot={snapshot}
                             errors={errors}
@@ -343,18 +366,20 @@ export function WorkspaceShell({
                                 );
                             }}
                         />
-                    ) : (
-                        <ShellFrame />
                     )}
                 </LayerProvider>
             </InternationalizationProvider>
         </Theme>
     );
 }
-export function ShellFrame() {
+export function ShellFrame({
+    label = "正在载入工作区",
+}: {
+    label?: string;
+} = {}) {
     return (
         <Center height="100dvh">
-            <Spinner label="正在载入工作区" />
+            <Spinner label={label} />
         </Center>
     );
 }

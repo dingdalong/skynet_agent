@@ -131,11 +131,21 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         (id) => !!window.__webTestSnapshot?.state?.sessions?.[id],
         sessionId,
     );
-    assert(
-        await page.evaluate(
-            () => !!sessionStorage.getItem("skynet-host.resume"),
-        ),
+    const storageAfterReload = await page.evaluate(() => ({
+        session: sessionStorage.getItem("skynet-host.resume"),
+        local: localStorage.getItem("skynet-host.resume"),
+        cookie: document.cookie,
+    }));
+    assert.deepEqual(storageAfterReload, {
+        session: null,
+        local: null,
+        cookie: "",
+    });
+    const sessionCookie = (await page.context().cookies(url)).find(
+        (item) => item.name === "skynet_session",
     );
+    assert.equal(sessionCookie?.httpOnly, true);
+    assert.equal(sessionCookie?.sameSite, "Strict");
     await page.screenshot({ path: artifacts + "/live-resume.png" });
     if (!process.env.SKYNET_WEB_RECOVERY_PROJECT) {
         const restored = frame(page);
@@ -162,6 +172,12 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     assert.equal(
         await page.evaluate(() => sessionStorage.getItem("skynet-host.resume")),
         null,
+    );
+    assert.equal(
+        (await page.context().cookies(url)).find(
+            (item) => item.name === "skynet_session",
+        ),
+        undefined,
     );
     console.log(
         "真实模型创建、读回和清理测试文件；面板重载、自动恢复及退出通过",

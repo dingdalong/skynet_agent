@@ -215,7 +215,8 @@ final class MobileHostTests: XCTestCase {
     func testPreferencesAndBuiltinStateSurviveDetachAndSystemSuspension() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let builtins = Bundle.main.resourceURL!.appendingPathComponent("builtins")
-        let core = try HostCore(dataRoot: root, builtins: builtins)
+        let core = try HostCore(
+            dataRoot: root, builtins: builtins, credentials: InMemoryCredentialStore())
         try await login(core)
         defer {
             core.shutdown()
@@ -224,10 +225,10 @@ final class MobileHostTests: XCTestCase {
         let lease = core.attach(appId: "settings") { _ in }
         try await ready(core, lease)
         _ = try await request(
-            core, lease, "command", ["name": "navigate", "payload": ["section": "wallpaper"]])
+            core, lease, "command", ["name": "navigate", "payload": ["section": "apps"]])
         _ = try await request(core, lease, "preferences.set", ["appearance": "dark"])
         let saved = try await request(core, lease, "snapshot")
-        XCTAssertEqual(object(saved["state"])["section"] as? String, "wallpaper")
+        XCTAssertEqual(object(saved["state"])["section"] as? String, "apps")
         let generation = saved["generation"] as! Int
         core.detach(lease)
         let reattached = core.attach(appId: "settings") { _ in }
@@ -241,7 +242,7 @@ final class MobileHostTests: XCTestCase {
         try await ready(core, reattached)
         let resumed = try await request(core, reattached, "snapshot")
         XCTAssertGreaterThan(resumed["generation"] as! Int, generation)
-        XCTAssertEqual(object(resumed["state"])["section"] as? String, "wallpaper")
+        XCTAssertEqual(object(resumed["state"])["section"] as? String, "apps")
         XCTAssertEqual(object(resumed["preferences"])["appearance"] as? String, "dark")
         core.detach(reattached)
     }
@@ -318,7 +319,8 @@ final class MobileHostTests: XCTestCase {
     func testMobileAuthorityAndAgentBootstrap() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let builtins = Bundle.main.resourceURL!.appendingPathComponent("builtins")
-        let core = try HostCore(dataRoot: root, builtins: builtins)
+        let core = try HostCore(
+            dataRoot: root, builtins: builtins, credentials: InMemoryCredentialStore())
         try await login(core)
         defer {
             core.shutdown()
@@ -349,7 +351,8 @@ final class MobileHostTests: XCTestCase {
     func testRealWebKitLoadsPackagedSettingsAndUsesMobileControls() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let core = try HostCore(
-            dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"))
+            dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"),
+            credentials: InMemoryCredentialStore())
         try await login(core)
         let lease = core.attach(appId: "settings") { _ in }
         defer {
@@ -396,7 +399,8 @@ final class MobileHostTests: XCTestCase {
     func testAgentResponsiveViewportKeepsContentSeparateAndInputReachable() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let core = try HostCore(
-            dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"))
+            dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"),
+            credentials: InMemoryCredentialStore())
         try await login(core)
         let lease = core.attach(appId: "agent") { _ in }
         defer {
@@ -481,7 +485,8 @@ final class MobileHostTests: XCTestCase {
     func testParallelDocumentLoadWaitsForInitializedStateBeforeRevealing() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let core = try HostCore(
-            dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"))
+            dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"),
+            credentials: InMemoryCredentialStore())
         try await login(core)
         let lease = core.attach(appId: "settings") { _ in }
         defer {
@@ -491,7 +496,7 @@ final class MobileHostTests: XCTestCase {
         }
         try await ready(core, lease)
         _ = try await request(
-            core, lease, "command", ["name": "navigate", "payload": ["section": "wallpaper"]])
+            core, lease, "command", ["name": "navigate", "payload": ["section": "apps"]])
         _ = try await request(core, lease, "preferences.set", ["appearance": "dark"])
         let initialized = try await request(core, lease, "snapshot")
         var starting = initialized
@@ -539,7 +544,7 @@ final class MobileHostTests: XCTestCase {
                         let dark =
                             try await web.evaluateJavaScript(
                                 "document.documentElement.dataset.theme==='dark'") as? Bool
-                        XCTAssertEqual(section, "壁纸")
+                        XCTAssertEqual(section, "应用")
                         XCTAssertEqual(dark, true)
                         XCTAssertEqual(handler.readyCount, 1)
                         return
@@ -552,6 +557,50 @@ final class MobileHostTests: XCTestCase {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         XCTFail("Parallel document did not load")
+    }
+
+    func testKeychainAutoLoginPersistsAndRotatesOnSimulator() async throws {
+        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let builtins = Bundle.main.resourceURL!.appendingPathComponent("builtins")
+        let store = KeychainCredentialStore(service: "app.skynet.agent.tests.\(UUID().uuidString)")
+        let firstRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let secondRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? store.clear()
+            try? FileManager.default.removeItem(at: firstRoot)
+            try? FileManager.default.removeItem(at: secondRoot)
+        }
+
+        let first = try HostCore(dataRoot: firstRoot, builtins: builtins, credentials: store)
+        _ = try await workspace(
+            first, "login",
+            [
+                "url": "\(endpoint)/agent", "username": "ios-auto", "password": "native-fixture-password",
+                "rememberMe": true,
+            ])
+        let initial = try XCTUnwrap(try store.load())
+        XCTAssertEqual(initial.username, "ios-auto")
+        first.shutdown()
+
+        let second = try HostCore(dataRoot: secondRoot, builtins: builtins, credentials: store)
+        defer { second.shutdown() }
+        var restoredUser: String?
+        let token = second.observe { snapshot in
+            if let user = snapshot["user"] as? [String: Any], let name = user["username"] as? String {
+                Task { @MainActor in restoredUser = name }
+            }
+        }
+        defer { second.unobserve(token) }
+        second.restore()
+        try await eventually("iOS 模拟器未能从 Keychain 自动登录") {
+            restoredUser == "ios-auto"
+        }
+        let rotated = try XCTUnwrap(try store.load())
+        XCTAssertEqual(rotated.username, "ios-auto")
+        XCTAssertNotEqual(rotated.token, initial.token)
+
+        _ = try await workspace(second, "logout")
+        XCTAssertNil(try store.load())
     }
 
     private func object(_ value: Any?) -> [String: Any] { value as? [String: Any] ?? [:] }

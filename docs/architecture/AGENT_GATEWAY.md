@@ -228,7 +228,7 @@ WebSocket 校验公共帧类别和请求编号。网关的 `app_routes` 从 App 
 管理员停用应用时，主服先撤回新请求的路由。已使用该代次的连接进入收尾状态，Agent 此时只接受已有连接的桌面工具回执。
 应用取消任务、确认最后的通知已投递后退出，App Center 通过 Docker 确认退出状态。再次启用时生成新的代次，沿用专属库和工作卷，Gateway 的登录会话不受影响。
 Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架后再批准分配新的空库，旧库和工作卷仍保留。
-应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 重启容器，等待新实例通过注册握手。单独重启 Gateway 会清除内存中的登录会话，需要重新登录，但不会停止运行中的 Agent。
+应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 重启容器，等待新实例通过注册握手。单独重启 Gateway 会清空内存中的临时会话，但勾选「保持登录状态」创建的持久化会话保存在平台库 `user_sessions` 中（仅存令牌 SHA-256 摘要），Gateway 恢复后客户端可自动免登录重连，且不会停止运行中的 Agent。
 
 Agent 服务校验路由来源和用户 ID，再从 `agent.handler.REQUEST` 动态查找方法。
 返回结果只发给请求连接。应用通知由 client 按来源服务和用户筛选订阅者，桌面工具通知还限定连接 ID。
@@ -293,8 +293,8 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 
-按[登录协议](../../common/proto/login.proto)，`LoginReq` 需要从 `password`、`registration`、`resume_token` 和 `agent_ticket` 中选一种凭据。
-`resume_token` 仅恢复 Gateway 内存中未过期的登录会话，不延长原有效期。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
+按[登录协议](../../common/proto/login.proto)，`LoginReq` 需要从 `password`、`registration`、`resume_token`、`agent_ticket` 和 `session_ticket` 中选一种凭据，并可通过 `remember_me` 指定是否持久化免登录。
+持久化会话记录在平台库 `user_sessions`（仅保存令牌 SHA-256 摘要，7 天无活动过期、30 天绝对上限，单账号最多保留 32 条并淘汰最久未使用会话）；每次恢复都会轮换新令牌，为旧令牌保留 30 秒单次宽限以应对握手断网，超时或重复使用旧令牌会直接吊销会话。Web 端通过同源 HTTP 端点 `/auth/login`、`/auth/register`、`/auth/resume`、`/auth/logout` 读写 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie 并换取一次性 `session_ticket` 接入 WebSocket，防止持久化令牌进入浏览器脚本。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
 `AgentSnapshot.chat_sessions` 是 `ChatSession` 列表，允许为空。每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。

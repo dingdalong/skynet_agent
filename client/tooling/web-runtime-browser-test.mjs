@@ -40,6 +40,7 @@ export async function verifyReleaseLimits(context, url, watch) {
         );
     } finally {
         await history.close();
+        await context.clearCookies();
     }
 
     // The probe supplies an isolated, correctly hashed fixture, never a runtime branch.

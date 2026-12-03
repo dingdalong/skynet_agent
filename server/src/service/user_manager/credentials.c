@@ -31,6 +31,19 @@ static int derive(lua_State *L) {
     return 1;
 }
 
+static int sha256(lua_State *L) {
+    size_t size;
+    const char *input = luaL_checklstring(L, 1, &size);
+    unsigned char digest[32];
+    unsigned int digest_size = 0;
+    if (EVP_Digest(input, size, digest, &digest_size, EVP_sha256(), NULL) != 1 ||
+        digest_size != sizeof(digest))
+        return luaL_error(L, "sha256 digest failed");
+    lua_pushlstring(L, (const char *)digest, sizeof(digest));
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return 1;
+}
+
 static int equals(lua_State *L) {
     size_t left_size, right_size;
     const char *left = luaL_checklstring(L, 1, &left_size);
@@ -41,7 +54,11 @@ static int equals(lua_State *L) {
 
 LUAMOD_API int luaopen_user_credentials(lua_State *L) {
     const luaL_Reg api[] = {
-        {"random_bytes", random_bytes}, {"derive", derive}, {"equals", equals}, {NULL, NULL},
+        {"random_bytes", random_bytes},
+        {"derive", derive},
+        {"sha256", sha256},
+        {"equals", equals},
+        {NULL, NULL},
     };
     luaL_newlib(L, api);
     return 1;

@@ -726,7 +726,8 @@ final class WebViewTests: XCTestCase {
         let core = try HostCore(
             dataRoot: data.appendingPathComponent("data"), builtins: builtins,
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"))
+            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            credentials: InMemoryCredentialStore())
         _ = try await login(core, url: url, username: "webkit-agent")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
         defer {
@@ -981,7 +982,8 @@ final class WebViewTests: XCTestCase {
             dataRoot: data,
             builtins: native.deletingLastPathComponent().appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"))
+            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            credentials: InMemoryCredentialStore())
         defer {
             core.shutdown()
             try? FileManager.default.removeItem(at: data)
@@ -1027,7 +1029,8 @@ final class WebViewTests: XCTestCase {
             dataRoot: data,
             builtins: native.deletingLastPathComponent().appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"))
+            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            credentials: InMemoryCredentialStore())
         defer {
             core.shutdown()
             try? FileManager.default.removeItem(at: data)
@@ -1150,7 +1153,8 @@ final class WebViewTests: XCTestCase {
         let core = try HostCore(
             dataRoot: data, builtins: client.appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"))
+            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            credentials: InMemoryCredentialStore())
         _ = try await login(
             core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]),
             username: "settings")

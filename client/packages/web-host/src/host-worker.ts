@@ -1,5 +1,4 @@
 import { asset, loadCatalog } from "./app-catalog";
-import type { ResumeCredential } from "./gateway-session";
 import { HostCore } from "./host-core";
 import { openDocumentStore } from "./indexed-db-store";
 import { HostError, message, object } from "./support";
@@ -17,9 +16,9 @@ function runHostWorker() {
     const leases = new Map<string, { appId: string; generation: number }>();
     let starting: Promise<HostCore> | undefined;
 
-    async function start(resume?: ResumeCredential) {
+    async function start() {
         const url = new URL("/agent", scope.location.href);
-        url.protocol = "ws:";
+        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
         const [entries, wasm, dispatcher, version] = await Promise.all([
             loadCatalog(),
             WebAssembly.compileStreaming(asset("/workspace.wasm")),
@@ -52,7 +51,7 @@ function runHostWorker() {
             emit,
             version,
         );
-        await core.restore(resume);
+        await core.restore();
         return core;
     }
 
@@ -69,7 +68,7 @@ function runHostWorker() {
         void (async () => {
             const body = object(input);
             if (kind === "start") {
-                starting ??= start(body.resume as ResumeCredential | undefined);
+                starting ??= start();
                 return (await starting).snapshot();
             }
             if (!starting) throw new HostError("host", "宿主未初始化");

@@ -68,8 +68,16 @@ export interface Workspace {
     desktop: string[];
 }
 
+export interface HostAuthState {
+    status: "idle" | "restoring" | "retry";
+    url?: string;
+    username?: string;
+    message?: string;
+}
+
 export interface HostSnapshot {
     user?: HostUser | null;
+    auth?: HostAuthState;
     revision: number;
     workspace: Workspace;
     preferences: Preferences;
@@ -114,6 +122,8 @@ export type WorkspaceCommandName =
     | "login"
     | "register"
     | "logout"
+    | "auth.retry"
+    | "auth.forget"
     | "home"
     | "overview"
     | "open"

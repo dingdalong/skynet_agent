@@ -3,7 +3,143 @@ import { decodePacket, encodePacket, ownerOf } from "@skynet/app-sdk/platform";
 import { GatewaySocket, type SocketFactory } from "./gateway-transport";
 import { deferred, HostError, object } from "./support";
 
-export type ResumeCredential = { username: string; token: string };
+export type AuthResult =
+    | { ok: true; username: string; userId: string; ticket: string }
+    | {
+          ok: false;
+          state: "none" | "rejected" | "unavailable";
+          message?: string;
+      };
+
+export interface AuthClient {
+    login(
+        username: string,
+        password: string,
+        rememberMe: boolean,
+    ): Promise<AuthResult>;
+    register(
+        username: string,
+        password: string,
+        bootstrapKey: string,
+        rememberMe: boolean,
+    ): Promise<AuthResult>;
+    resume(): Promise<AuthResult>;
+    logout(): Promise<void>;
+}
+
+export function createCookieAuthClient(
+    gatewayUrl: string,
+    fetcher: typeof fetch = fetch,
+): AuthClient {
+    const origin = new URL(gatewayUrl.replace(/^ws/, "http")).origin;
+    async function post(
+        action: "login" | "register" | "resume" | "logout",
+        payload?: Record<string, unknown>,
+    ): Promise<AuthResult> {
+        let response: Response;
+        try {
+            response = await fetcher(`${origin}/auth/${action}`, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Skynet-Auth": "1",
+                },
+                ...(payload ? { body: JSON.stringify(payload) } : {}),
+            });
+        } catch {
+            return {
+                ok: false,
+                state: "unavailable",
+                message: "暂时无法连接服务器，请稍后重试",
+            };
+        }
+        let body: Record<string, unknown> = {};
+        try {
+            body = object(await response.json());
+        } catch {
+            body = {};
+        }
+        if (response.status >= 500) {
+            return {
+                ok: false,
+                state: "unavailable",
+                message:
+                    typeof body.message === "string" && body.message
+                        ? body.message
+                        : "服务器暂时不可用，请稍后重试",
+            };
+        }
+        if (response.status >= 400) {
+            return {
+                ok: false,
+                state: "rejected",
+                message:
+                    typeof body.message === "string" && body.message
+                        ? body.message
+                        : "认证请求被拒绝",
+            };
+        }
+        if (body.ok === true) {
+            if (
+                action === "logout" ||
+                (typeof body.username === "string" &&
+                    typeof body.ticket === "string" &&
+                    body.username &&
+                    body.ticket)
+            ) {
+                return {
+                    ok: true,
+                    username:
+                        typeof body.username === "string" ? body.username : "",
+                    userId:
+                        typeof body.user_id === "string" ? body.user_id : "",
+                    ticket: typeof body.ticket === "string" ? body.ticket : "",
+                };
+            }
+            return {
+                ok: false,
+                state: "unavailable",
+                message: "服务器返回的登录凭证无效",
+            };
+        }
+        if (body.state === "none") return { ok: false, state: "none" };
+        if (body.state === "unavailable" || body.retryable === true) {
+            return {
+                ok: false,
+                state: "unavailable",
+                message:
+                    typeof body.message === "string" && body.message
+                        ? body.message
+                        : "暂时无法确认登录状态",
+            };
+        }
+        return {
+            ok: false,
+            state: "rejected",
+            message:
+                typeof body.message === "string" && body.message
+                    ? body.message
+                    : "登录会话已过期，请重新登录",
+        };
+    }
+
+    return {
+        login: (username, password, rememberMe) =>
+            post("login", { username, password, remember_me: rememberMe }),
+        register: (username, password, bootstrapKey, rememberMe) =>
+            post("register", {
+                username,
+                password,
+                bootstrap_key: bootstrapKey,
+                remember_me: rememberMe,
+            }),
+        resume: () => post("resume"),
+        logout: async () => {
+            await post("logout");
+        },
+    };
+}
 
 export class GatewaySession {
     user?: HostUser;
@@ -93,7 +229,7 @@ export class GatewaySession {
     async login(
         username: string,
         credential: Record<string, unknown>,
-    ): Promise<ResumeCredential> {
+    ): Promise<HostUser> {
         await this.open();
         try {
             const generation = this.generation;
@@ -110,15 +246,12 @@ export class GatewaySession {
                 !identity.user_id
             )
                 throw new HostError("protocol", "服务器返回的身份无效");
-            const token = body.resume_token || credential.resume_token;
-            if (typeof token !== "string" || !token)
-                throw new HostError("protocol", "服务器未返回有效会话");
             this.version =
                 typeof body.gateway_version === "string"
                     ? body.gateway_version
                     : "";
             this.user = { username, userId: identity.user_id, url: this.url };
-            return { username, token };
+            return this.user;
         } catch (error) {
             this.close();
             throw error;

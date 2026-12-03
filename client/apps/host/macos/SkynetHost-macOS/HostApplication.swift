@@ -66,10 +66,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 launcher: resources.deletingLastPathComponent().appendingPathComponent(
                     "Helpers/process_launcher"),
                 executable: resources.deletingLastPathComponent().appendingPathComponent(
-                    "Helpers/SkynetAppRuntime"))
+                    "Helpers/SkynetAppRuntime"),
+                credentials: KeychainCredentialStore())
         } catch { fatalError("HostCore initialization failed: \(error)") }
         super.init()
         HostServices.delegate = self
+        core.restore()
         appearanceObservation = core.observe { [weak self] snapshot in
             let appearance = (snapshot["preferences"] as? [String: Any])?["appearance"] as? String
             DispatchQueue.main.async {

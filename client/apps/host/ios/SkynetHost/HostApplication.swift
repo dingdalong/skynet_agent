@@ -11,6 +11,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     private(set) var core: HostCore!
     private weak var workspaceController: WorkspaceController?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var restored = false
 
     func application(
         _ application: UIApplication,
@@ -20,7 +21,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             .appendingPathComponent("Skynet Agent")
         do {
             core = try HostCore(
-                dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"))
+                dataRoot: root, builtins: Bundle.main.resourceURL!.appendingPathComponent("builtins"),
+                credentials: KeychainCredentialStore())
         } catch { fatalError("HostCore initialization failed: \(error)") }
         HostServices.delegate = self
         return true
@@ -47,6 +49,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completion(false) })
             alert.addAction(UIAlertAction(title: "允许连接", style: .default) { _ in completion(true) })
             controller.present(alert, animated: true)
+        }
+        if !restored {
+            restored = true
+            core.restore()
         }
         return window
     }

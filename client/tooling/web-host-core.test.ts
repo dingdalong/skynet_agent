@@ -5,6 +5,10 @@ import { encodePacket } from "@skynet/app-sdk/platform";
 import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
 import type { AppEntry } from "../packages/web-host/src/app-catalog";
 import {
+    createCookieAuthClient,
+    type AuthClient,
+} from "../packages/web-host/src/gateway-session";
+import {
     GatewayFrames,
     GatewaySocket,
 } from "../packages/web-host/src/gateway-transport";
@@ -94,9 +98,27 @@ const accepted = (id: number) =>
     encodePacket("LoginRes", id, {
         ret: 1,
         identity: { user_id: "fixture-id", username: "fixture" },
-        resume_token: "fixture-token",
         max_message_bytes: 65_536,
     });
+
+function defaultAuth(): AuthClient {
+    return {
+        login: async (username) => ({
+            ok: true,
+            username,
+            userId: "fixture-id",
+            ticket: "fixture-ticket",
+        }),
+        register: async (username) => ({
+            ok: true,
+            username,
+            userId: "fixture-id",
+            ticket: "fixture-ticket",
+        }),
+        resume: async () => ({ ok: false, state: "none" }),
+        logout: async () => {},
+    };
+}
 
 async function harness(
     reduce: (input: Input) => Transition | Promise<Transition>,
@@ -105,11 +127,13 @@ async function harness(
         records = new Map<string, unknown>(),
         login = accepted,
         catalog,
+        auth = defaultAuth(),
     }: {
         entry?: Partial<AppEntry>;
         records?: Map<string, unknown>;
         login?: (id: number) => string | Uint8Array;
         catalog?: (id: number) => string | Uint8Array;
+        auth?: AuthClient;
     } = {},
 ) {
     const path = process.env.SKYNET_WORKSPACE_WASM;
@@ -158,6 +182,7 @@ async function harness(
         network.factory,
         (kind) => events.push(kind),
         { version: "test", build: "fixture" },
+        auth,
     );
     const open = async () => {
         await host.command("login", {
@@ -350,15 +375,129 @@ describe("browser host restore", () => {
     };
 
     it.each([
-        ["a retryable failure", refused(true), false],
-        ["a routing error", routing, false],
-        ["a definitive rejection", refused(false), true],
-    ])("clears the resume token only for %s", async (_name, login, cleared) => {
-        vi.spyOn(console, "warn").mockImplementation(() => {});
-        const fixture = await harness(tasks(), { login });
-        await fixture.host.restore({ username: "fixture", token: "token" });
-        expect(fixture.events.includes("session.cleared")).toBe(cleared);
+        ["a retryable failure", refused(true), "retry"],
+        ["a routing error", routing, "retry"],
+        ["a definitive rejection", refused(false), "idle"],
+    ] as const)(
+        "transitions auth state appropriately for %s during ticket exchange",
+        async (_name, login, expectedStatus) => {
+            vi.spyOn(console, "warn").mockImplementation(() => {});
+            const auth = defaultAuth();
+            auth.resume = async () => ({
+                ok: true,
+                username: "fixture",
+                userId: "fixture-id",
+                ticket: "one-time-ticket",
+            });
+            const fixture = await harness(tasks(), { login, auth });
+            await fixture.host.restore();
+            expect(fixture.host.snapshot().user).toBeNull();
+            expect(fixture.host.snapshot().auth?.status).toBe(expectedStatus);
+        },
+    );
+
+    it("handles HttpOnly cookie resume states, retry, and forget cleanly", async () => {
+        const logout = vi.fn(async () => {});
+        let mode: "unavailable" | "ok" | "rejected" = "unavailable";
+        const auth: AuthClient = {
+            ...defaultAuth(),
+            logout,
+            resume: async () => {
+                if (mode === "unavailable")
+                    return {
+                        ok: false,
+                        state: "unavailable",
+                        message: "网关重启中",
+                    };
+                if (mode === "rejected")
+                    return {
+                        ok: false,
+                        state: "rejected",
+                        message: "登录会话已过期，请重新登录",
+                    };
+                return {
+                    ok: true,
+                    username: "fixture",
+                    userId: "fixture-id",
+                    ticket: "fresh-ticket",
+                };
+            },
+        };
+        const fixture = await harness(tasks(), { auth });
+        await fixture.host.restore();
         expect(fixture.host.snapshot().user).toBeNull();
+        expect(fixture.host.snapshot().auth).toMatchObject({
+            status: "retry",
+            message: "网关重启中",
+        });
+        expect(logout).not.toHaveBeenCalled();
+
+        mode = "ok";
+        await fixture.host.command("auth.retry", {});
+        expect(fixture.host.snapshot().user?.username).toBe("fixture");
+        expect(fixture.host.snapshot().auth?.status).toBe("idle");
+
+        await fixture.host.command("logout", {});
+        expect(logout).toHaveBeenCalledTimes(1);
+        expect(fixture.host.snapshot().user).toBeNull();
+
+        mode = "unavailable";
+        await fixture.host.restore();
+        expect(fixture.host.snapshot().auth?.status).toBe("retry");
+        await fixture.host.command("auth.forget", {});
+        expect(logout).toHaveBeenCalledTimes(2);
+        expect(fixture.host.snapshot().auth?.status).toBe("idle");
+
+        mode = "rejected";
+        await fixture.host.restore();
+        expect(fixture.host.snapshot().auth).toMatchObject({
+            status: "idle",
+            message: "登录会话已过期，请重新登录",
+        });
+    });
+
+    it("cookie auth client sends X-Skynet-Auth header and preserves transient errors", async () => {
+        const requests: Array<{ url: string; init?: RequestInit }> = [];
+        const client = createCookieAuthClient(url, (async (
+            input: string | URL | Request,
+            init?: RequestInit,
+        ) => {
+            requests.push({ url: String(input), init });
+            if (String(input).endsWith("/auth/resume")) {
+                return new Response(
+                    JSON.stringify({ ok: false, state: "none" }),
+                    { status: 200 },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    username: "alice",
+                    user_id: "u1",
+                    ticket: "t1",
+                }),
+                { status: 200 },
+            );
+        }) as typeof fetch);
+        expect(await client.resume()).toEqual({ ok: false, state: "none" });
+        expect(await client.login("alice", "secret123", true)).toEqual({
+            ok: true,
+            username: "alice",
+            userId: "u1",
+            ticket: "t1",
+        });
+        expect(requests[1].url).toBe("http://127.0.0.1:18788/auth/login");
+        expect(requests[1].init?.credentials).toBe("same-origin");
+        expect(
+            (requests[1].init?.headers as Record<string, string>)[
+                "X-Skynet-Auth"
+            ],
+        ).toBe("1");
+        expect(JSON.parse(String(requests[1].init?.body))).toEqual({
+            username: "alice",
+            password: "secret123",
+            remember_me: true,
+        });
     });
 });
 

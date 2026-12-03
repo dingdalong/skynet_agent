@@ -29,7 +29,7 @@ final class ProcessTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: runtime.path))
         host = try HostCore(
             dataRoot: directory.appendingPathComponent("data"), builtins: builtins,
-            launcher: launcher, executable: runtime)
+            launcher: launcher, executable: runtime, credentials: InMemoryCredentialStore())
         let online = expectation(description: "宿主已登录")
         let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
         host.workspace(
@@ -244,7 +244,8 @@ final class ProcessTests: XCTestCase {
         host = try HostCore(
             dataRoot: directory.appendingPathComponent("transactions"), builtins: builtins,
             launcher: launcher, executable: runtime,
-            installTimeouts: .init(idle: .milliseconds(800), total: .seconds(60)))
+            installTimeouts: .init(idle: .milliseconds(800), total: .seconds(60)),
+            credentials: InMemoryCredentialStore())
         let socket = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
         let primary = socket + "/agent"
         // Another path on the same loopback address is another gateway, without relying on
@@ -864,7 +865,8 @@ final class ProcessTests: XCTestCase {
             dataRoot: directory.appendingPathComponent("packaged-agent"),
             builtins: native.deletingLastPathComponent().appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"))
+            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            credentials: InMemoryCredentialStore())
         defer {
             let shutdown = expectation(description: "packaged Agent host shutdown")
             host.shutdown { shutdown.fulfill() }

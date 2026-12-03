@@ -129,3 +129,11 @@ Verified · Seen: 1× (2026-11-14)
 Docker 使用 containerd 镜像存储时，BuildKit 默认附带的构建证明含构建时间，同样的输入每次构建都得到新的镜像 ID，交付探针因此认为本次构建尚未提交。参与审批比对的镜像构建加 `--provenance=false`，用连续两次构建得到相同 ID 验证。 [build-agent.sh](../../server/deploy/build-agent.sh)
 
 Verified · Seen: 1× (2026-12-02)
+
+<a id="l-141"></a>
+
+### L-141 苹果 Data Protection Keychain 需要匹配签名与模拟器放行
+
+macOS 使用 `kSecUseDataProtectionKeychain` 时，ad-hoc 签名无法稳定继承凭据与系统权限，需要 Apple Development 自动签名、声明 `keychain-access-groups`，并在外层封签前用 `EXPANDED_CODE_SIGN_IDENTITY` 签名嵌入 helper；iOS 模拟器构建传 `CODE_SIGNING_ALLOWED=NO` 会触发 `OSStatus -34018`，需改用模拟器 ad-hoc 签名（`CODE_SIGN_IDENTITY=-`、`CODE_SIGNING_REQUIRED=NO`）。 [macos.mjs](../../client/tooling/macos.mjs)、[ios.mjs](../../client/tooling/ios.mjs)、[copy-resources.mjs](../../client/tooling/copy-resources.mjs)
+
+Verified · Seen: 1× (2026-12-03)

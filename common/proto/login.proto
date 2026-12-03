@@ -11,7 +11,9 @@ message LoginReq {
     LoginRegistration registration = 3;
     string resume_token = 4;
     string agent_ticket = 5;
+    string session_ticket = 6;
   }
+  bool remember_me = 7;
 }
 
 message LoginRegistration {

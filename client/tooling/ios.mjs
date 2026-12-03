@@ -94,9 +94,11 @@ try {
                 "DerivedData/Workspace",
                 "-jobs",
                 "4",
-                ...(archive && process.env.SKYNET_APPLE_TEAM
-                    ? [`DEVELOPMENT_TEAM=${process.env.SKYNET_APPLE_TEAM}`]
-                    : ["CODE_SIGNING_ALLOWED=NO"]),
+                ...(archive
+                    ? process.env.SKYNET_APPLE_TEAM
+                        ? [`DEVELOPMENT_TEAM=${process.env.SKYNET_APPLE_TEAM}`]
+                        : ["CODE_SIGNING_ALLOWED=NO"]
+                    : ["CODE_SIGN_IDENTITY=-", "CODE_SIGNING_REQUIRED=NO"]),
                 ...(archive
                     ? [
                           "-archivePath",

@@ -1,6 +1,7 @@
 import { receiver, sendGateway } from "./gateway-wire.mjs";
+import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { loadProtocol } from "./load-protocol.mjs";
 
 const schema = await loadProtocol();
@@ -100,11 +101,8 @@ const send = (socket, name, id, body) => {
 };
 
 export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
-    const server = new WebSocketServer({ host: "127.0.0.1", port });
-    await new Promise((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-    });
+    const httpServer = createServer();
+    const server = new WebSocketServer({ noServer: true });
     const sessions = new Map();
     const savedChats = new Map();
     const requests = [];
@@ -120,6 +118,168 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         permission_model_id: "",
     };
     const tickets = new Map();
+    const randomToken = () => randomBytes(32).toString("hex");
+    const parseCookie = (header, name) => {
+        if (!header) return undefined;
+        for (const part of header.split(";")) {
+            const index = part.indexOf("=");
+            if (index <= 0) continue;
+            if (part.slice(0, index).trim() === name)
+                return part.slice(index + 1).trim();
+        }
+        return undefined;
+    };
+    const buildCookie = (value, maxAge) => {
+        const parts = [
+            `skynet_session=${value}`,
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+        ];
+        if (maxAge !== undefined) parts.push(`Max-Age=${maxAge}`);
+        return parts.join("; ");
+    };
+    const readJson = async (req) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        if (!chunks.length) return {};
+        return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    };
+    const sendJson = (res, status, payload, setCookie) => {
+        const headers = {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+        };
+        if (setCookie) headers["set-cookie"] = setCookie;
+        res.writeHead(status, headers);
+        res.end(JSON.stringify(payload));
+    };
+
+    httpServer.on("request", async (req, res) => {
+        const path = (req.url ?? "").split("?")[0];
+        if (
+            ![
+                "/auth/login",
+                "/auth/register",
+                "/auth/resume",
+                "/auth/logout",
+            ].includes(path)
+        ) {
+            res.writeHead(404);
+            res.end();
+            return;
+        }
+        if (req.method !== "POST") {
+            sendJson(res, 405, {
+                ok: false,
+                state: "rejected",
+                message: "仅支持 POST 请求",
+            });
+            return;
+        }
+        if (req.headers["x-skynet-auth"] !== "1") {
+            sendJson(res, 403, {
+                ok: false,
+                state: "rejected",
+                message: "缺少认证请求头",
+            });
+            return;
+        }
+        const cookieToken = parseCookie(req.headers.cookie, "skynet_session");
+        if (path === "/auth/logout") {
+            if (cookieToken) sessions.delete(cookieToken);
+            sendJson(res, 200, { ok: true }, buildCookie("", 0));
+            return;
+        }
+        if (path === "/auth/resume") {
+            if (!cookieToken) {
+                sendJson(res, 200, { ok: false, state: "none" });
+                return;
+            }
+            const existing = sessions.get(cookieToken);
+            if (!existing) {
+                sendJson(
+                    res,
+                    200,
+                    {
+                        ok: false,
+                        state: "rejected",
+                        message: "登录会话已过期，请重新登录",
+                    },
+                    buildCookie("", 0),
+                );
+                return;
+            }
+            sessions.delete(cookieToken);
+            const rotated = randomToken();
+            sessions.set(rotated, existing);
+            const ticket = randomToken();
+            tickets.set(ticket, {
+                token: rotated,
+                kind: "host",
+                resumed: true,
+            });
+            sendJson(
+                res,
+                200,
+                {
+                    ok: true,
+                    username: existing.username,
+                    user_id: existing.userId,
+                    ticket,
+                },
+                buildCookie(rotated, existing.persistent ? 604800 : undefined),
+            );
+            return;
+        }
+        let body;
+        try {
+            body = await readJson(req);
+        } catch {
+            sendJson(res, 400, {
+                ok: false,
+                state: "rejected",
+                message: "请求格式无效",
+            });
+            return;
+        }
+        const username =
+            typeof body.username === "string" ? body.username.trim() : "";
+        const password = body.password;
+        if (!username || password !== "native-fixture-password") {
+            sendJson(res, 200, {
+                ok: false,
+                state: "rejected",
+                message: "用户名或密码不正确",
+            });
+            return;
+        }
+        const userId =
+            username === "native-agent" ? "native" : "user-" + username;
+        const persistent = body.remember_me === true;
+        const nextToken = randomToken();
+        sessions.set(nextToken, { username, userId, persistent });
+        const ticket = randomToken();
+        tickets.set(ticket, { token: nextToken, kind: "host", resumed: false });
+        sendJson(
+            res,
+            200,
+            { ok: true, username, user_id: userId, ticket },
+            buildCookie(nextToken, persistent ? 604800 : undefined),
+        );
+    });
+
+    httpServer.on("upgrade", (request, socket, head) => {
+        server.handleUpgrade(request, socket, head, (ws) => {
+            server.emit("connection", ws, request);
+        });
+    });
+
+    await new Promise((resolve, reject) => {
+        httpServer.once("listening", resolve);
+        httpServer.once("error", reject);
+        httpServer.listen(port, "127.0.0.1");
+    });
     server.on("connection", (socket, upgrade) => {
         const receive = receiver();
         if (upgrade.url === "/gateway-wire") {
@@ -177,8 +337,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "LoginAgentTicketReq") {
-                const ticket = randomUUID();
-                if (sessions.has(token)) tickets.set(ticket, token);
+                const ticket = randomToken();
+                if (sessions.has(token))
+                    tickets.set(ticket, { token, kind: "agent" });
                 send(socket, "LoginAgentTicketRes", requestId, {
                     ret: tickets.has(ticket) ? 1 : 2,
                     ticket,
@@ -198,25 +359,70 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "LoginReq") {
+                let emitResumeToken = true;
                 if (
                     request.password === "native-fixture-password" ||
                     request.registration?.password === "native-fixture-password"
                 ) {
-                    token = randomUUID();
-                    sessions.set(token, request.username);
-                } else {
-                    token = request.agent_ticket
-                        ? tickets.get(request.agent_ticket)
-                        : request.resume_token;
-                    if (request.agent_ticket)
-                        tickets.delete(request.agent_ticket);
-                    if (!token || sessions.get(token) !== request.username) {
+                    token = randomToken();
+                    const userId =
+                        request.username === "native-agent"
+                            ? "native"
+                            : "user-" + request.username;
+                    sessions.set(token, {
+                        username: request.username,
+                        userId,
+                        persistent: request.remember_me === true,
+                    });
+                } else if (request.session_ticket) {
+                    const entry = tickets.get(request.session_ticket);
+                    tickets.delete(request.session_ticket);
+                    token = entry?.kind === "host" ? entry.token : undefined;
+                    emitResumeToken = false;
+                    if (entry?.resumed) requests.at(-1).resumed = true;
+                    if (
+                        !token ||
+                        sessions.get(token)?.username !== request.username
+                    ) {
                         send(socket, "LoginRes", requestId, {
                             ret: 2,
-                            error: { message: "用户名或密码不正确" },
+                            error: { message: "登录会话已过期，请重新登录" },
                         });
                         return;
                     }
+                } else if (request.agent_ticket) {
+                    const entry = tickets.get(request.agent_ticket);
+                    tickets.delete(request.agent_ticket);
+                    token = entry?.kind === "agent" ? entry.token : undefined;
+                    emitResumeToken = false;
+                    if (
+                        !token ||
+                        sessions.get(token)?.username !== request.username
+                    ) {
+                        send(socket, "LoginRes", requestId, {
+                            ret: 2,
+                            error: { message: "登录会话已过期，请重新登录" },
+                        });
+                        return;
+                    }
+                } else if (request.resume_token) {
+                    const existing = sessions.get(request.resume_token);
+                    if (!existing || existing.username !== request.username) {
+                        send(socket, "LoginRes", requestId, {
+                            ret: 2,
+                            error: { message: "登录会话已过期，请重新登录" },
+                        });
+                        return;
+                    }
+                    sessions.delete(request.resume_token);
+                    token = randomToken();
+                    sessions.set(token, existing);
+                } else {
+                    send(socket, "LoginRes", requestId, {
+                        ret: 2,
+                        error: { message: "用户名或密码不正确" },
+                    });
+                    return;
                 }
                 administrator = request.username === "app-center-test";
                 snapshot.username = request.username;
@@ -263,7 +469,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     max_message_bytes: request.username.startsWith("catalog-")
                         ? 65536
                         : 3 * 1024 * 1024,
-                    resume_token: request.agent_ticket ? undefined : token,
+                    resume_token: emitResumeToken ? token : undefined,
                     ret: 1,
                     identity: {
                         username: request.username,
@@ -730,12 +936,13 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         });
     });
     return {
-        port: server.address().port,
+        port: httpServer.address().port,
         requests,
         expireSessions: () => sessions.clear(),
         close: async () => {
             for (const client of server.clients) client.terminate();
             await new Promise((resolve) => server.close(resolve));
+            await new Promise((resolve) => httpServer.close(resolve));
         },
     };
 }

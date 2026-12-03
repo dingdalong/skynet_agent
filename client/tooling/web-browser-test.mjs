@@ -42,6 +42,14 @@ try {
                 headers: { origin: "http://localhost:1" },
             });
             assert.equal(refused.status, 403);
+            const refusedAuth = await fetch(url + "/auth/resume", {
+                method: "POST",
+                headers: {
+                    origin: "http://localhost:1",
+                    "X-Skynet-Auth": "1",
+                },
+            });
+            assert.equal(refusedAuth.status, 403);
             const badHost = await new Promise((resolve, reject) =>
                 get(
                     url + "/",
@@ -56,6 +64,22 @@ try {
             const username = "native-agent";
             await login(page, url, username, "native-fixture-password");
             assert.equal(await page.locator("#gateway-url").count(), 0);
+            // HttpOnly Cookie 与宿主隔离：页面 JS 读不到 Cookie，也不写入 sessionStorage / localStorage。
+            assert.deepEqual(
+                await page.evaluate(() => ({
+                    cookie: document.cookie,
+                    session: sessionStorage.getItem("skynet-host.resume"),
+                    local: localStorage.getItem("skynet-host.resume"),
+                })),
+                { cookie: "", session: null, local: null },
+            );
+            const initialCookies = await context.cookies(url);
+            const sessionCookie = initialCookies.find(
+                (item) => item.name === "skynet_session",
+            );
+            assert(sessionCookie);
+            assert.equal(sessionCookie.httpOnly, true);
+            assert.equal(sessionCookie.sameSite, "Strict");
             const app = await openAgent(page);
             await app.getByRole("button", { name: "选择项目" }).click();
             await app.getByRole("menuitem", { name: "原生验收项目" }).click();
@@ -123,10 +147,14 @@ try {
             await other
                 .getByRole("button", { name: "重试", exact: true })
                 .click();
-            await other
-                .getByRole("button", { name: "登录", exact: true })
-                .waitFor();
-            await login(other, url, username, "native-fixture-password");
+            // 关闭旧标签页后，新标签页通过同源 HttpOnly Cookie 自动免登录并轮换令牌。
+            await launcher(other).waitFor();
+            const rotatedCookie = (await context.cookies(url)).find(
+                (item) => item.name === "skynet_session",
+            );
+            assert(
+                rotatedCookie && rotatedCookie.value !== sessionCookie.value,
+            );
 
             gateway.expireSessions();
             await other.reload();
@@ -134,19 +162,19 @@ try {
                 .getByRole("button", { name: "登录", exact: true })
                 .waitFor();
             assert.equal(
-                await other.evaluate(() =>
-                    sessionStorage.getItem("skynet-host.resume"),
+                (await context.cookies(url)).find(
+                    (item) => item.name === "skynet_session",
                 ),
-                null,
+                undefined,
             );
             await login(other, url, username, "native-fixture-password");
             await verifyWorkspace(other);
             await logout(other, username);
             assert.equal(
-                await other.evaluate(() =>
-                    sessionStorage.getItem("skynet-host.resume"),
+                (await context.cookies(url)).find(
+                    (item) => item.name === "skynet_session",
                 ),
-                null,
+                undefined,
             );
             await other.reload();
             await other

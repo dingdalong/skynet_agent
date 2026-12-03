@@ -63,16 +63,22 @@ await browserTest(async ({ page, url }) => {
         session,
         { timeout: 45_000 },
     );
-    assert(
-        await page.evaluate(
-            () => !!sessionStorage.getItem("skynet-host.resume"),
-        ),
+    assert.equal(
+        await page
+            .evaluate(() => ({
+                cookie: document.cookie,
+                session: sessionStorage.getItem("skynet-host.resume"),
+            }))
+            .then((v) => v.cookie === "" && v.session === null),
+        true,
     );
     console.log("Agent 独立重启后保持登录、恢复历史且不续跑任务");
 
     await docker(["restart", "--timeout", "15", gateway]);
     await page
-        .getByRole("button", { name: "登录", exact: true })
+        .getByRole("button", { name: "重试自动登录", exact: true })
+        .or(page.getByRole("button", { name: "登录", exact: true }))
+        .first()
         .waitFor({ timeout: 45_000 });
     await page.waitForFunction(
         () =>
@@ -90,11 +96,11 @@ await browserTest(async ({ page, url }) => {
         { timeout: 45_000, polling: 300 },
     );
     await page.reload();
-    await page.getByRole("button", { name: "登录", exact: true }).waitFor();
-    assert.equal(
-        await page.evaluate(() => sessionStorage.getItem("skynet-host.resume")),
-        null,
+    await page
+        .getByRole("button", { name: "Agent", exact: true })
+        .first()
+        .waitFor({ timeout: 45_000 });
+    console.log(
+        "Gateway 独立重启后通过持久会话与 HttpOnly Cookie 自动免登录恢复",
     );
-    await login(page, url, username, password);
-    console.log("Gateway 独立重启后拒绝旧令牌，Web 清除令牌并要求重新登录");
 });

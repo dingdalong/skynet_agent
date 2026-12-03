@@ -17,6 +17,7 @@ final class GatewaySession {
     private(set) var maximum = GatewayTransport.chunk
     private(set) var user: [String: Any]?
     private var resumeToken: String?
+    var currentResumeToken: String? { resumeToken }
 
     init(builtins: URL, queue: DispatchQueue, event: @escaping (String) -> Void) {
         self.codecURL = builtins.appendingPathComponent("gateway.js")
@@ -62,19 +63,22 @@ final class GatewaySession {
     }
 
     func login(
-        url: String, username: String, credential: [String: Any]? = nil, completion: @escaping HostCore.Reply
+        url: String, username: String, credential: [String: Any]? = nil, rememberMe: Bool? = nil,
+        completion: @escaping HostCore.Reply
     )
         throws
     {
         guard let input = credential ?? resumeToken.map({ ["resume_token": $0] }) else {
-            throw failure("login", "登录已过期，请重新输入密码")
+            throw failure("rejected", "登录已过期，请重新输入密码")
         }
         try open(url: url) { result in
             guard case .success = result else {
                 completion(result)
                 return
             }
-            self.request("LoginReq", input: input.merging(["username": username]) { _, trusted in trusted }) {
+            var payload = input.merging(["username": username]) { _, trusted in trusted }
+            if let rememberMe { payload["remember_me"] = rememberMe }
+            self.request("LoginReq", input: payload) {
                 response in
                 do {
                     let body = try response.get()
@@ -221,7 +225,10 @@ final class GatewaySession {
         else { return }
         pending.removeValue(forKey: id)
         guard expected == name, body["ret"] as? Int == 1 else {
-            reply(.failure(failure("gateway", dictionary(body["error"])["message"] as? String ?? "服务器拒绝请求")))
+            let err = dictionary(body["error"])
+            let message = err["message"] as? String ?? "服务器拒绝请求"
+            let code = err["retryable"] as? Bool == true ? "unavailable" : "rejected"
+            reply(.failure(failure(code, message)))
             return
         }
         reply(.success(body))

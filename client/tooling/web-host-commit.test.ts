@@ -129,6 +129,22 @@ it("waits for an in-flight commit on close and does not execute the old effects"
                 order.push("snapshot");
         },
         { version: "test", build: "fixture" },
+        {
+            login: async (username) => ({
+                ok: true,
+                username,
+                userId: "fixture",
+                ticket: "fixture-ticket",
+            }),
+            register: async (username) => ({
+                ok: true,
+                username,
+                userId: "fixture",
+                ticket: "fixture-ticket",
+            }),
+            resume: async () => ({ ok: false, state: "none" }),
+            logout: async () => {},
+        },
     );
     await host.command("login", {
         url,

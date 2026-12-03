@@ -179,7 +179,9 @@
                     "agent_ticket": { "id": 5, "type": "string" },
                     "password": { "id": 2, "type": "string" },
                     "registration": { "id": 3, "type": "LoginRegistration" },
+                    "remember_me": { "id": 7, "type": "bool" },
                     "resume_token": { "id": 4, "type": "string" },
+                    "session_ticket": { "id": 6, "type": "string" },
                     "username": { "id": 1, "type": "string" }
                   },
                   "oneofs": {
@@ -188,7 +190,8 @@
                         "password",
                         "registration",
                         "resume_token",
-                        "agent_ticket"
+                        "agent_ticket",
+                        "session_ticket"
                       ]
                     }
                   }

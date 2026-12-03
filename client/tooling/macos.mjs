@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { cp, mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -24,6 +24,45 @@ const environment = {
         "/Applications/Xcode.app/Contents/Developer",
     MACOSX_DEPLOYMENT_TARGET: "14.0",
 };
+
+function detectAppleTeam() {
+    if (process.env.SKYNET_APPLE_TEAM) {
+        return process.env.SKYNET_APPLE_TEAM === "none"
+            ? null
+            : process.env.SKYNET_APPLE_TEAM;
+    }
+    try {
+        const identities = execFileSync(
+            "security",
+            ["find-identity", "-v", "-p", "codesigning"],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+        );
+        const matches = [
+            ...identities.matchAll(
+                /^\s*\d+\)\s+[0-9A-F]{40}\s+"(Apple Development:[^"]+)"$/gm,
+            ),
+        ];
+        if (matches.length !== 1) return null;
+        const pem = execFileSync(
+            "security",
+            ["find-certificate", "-c", matches[0][1], "-p"],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+        );
+        const subject = execFileSync(
+            "openssl",
+            ["x509", "-noout", "-subject"],
+            {
+                input: pem,
+                encoding: "utf8",
+                stdio: ["pipe", "pipe", "ignore"],
+            },
+        );
+        return subject.match(/\bOU=([A-Z0-9]{10})\b/)?.[1] ?? null;
+    } catch {
+        return null;
+    }
+}
+
 async function run(executable, args, cwd = root, env = environment) {
     await new Promise((resolve, reject) => {
         const child = spawn(executable, args, { cwd, env, stdio: "inherit" });
@@ -35,6 +74,7 @@ async function run(executable, args, cwd = root, env = environment) {
         );
     });
 }
+
 if (command !== "install") {
     const cBuild = `${native}/.build/c-core`;
     const cSource = `${repository}/common/native/agent_runtime`;
@@ -50,6 +90,7 @@ if (command !== "install") {
     if (command === "test") {
         await run("node", [`${root}tooling/test-native.mjs`, ...swiftArgs]);
     } else {
+        const team = detectAppleTeam();
         await run("node", [`${root}tooling/host-version.mjs`]);
         await run("swift", [
             "build",
@@ -57,6 +98,22 @@ if (command !== "install") {
             configuration.toLowerCase(),
             ...swiftArgs,
         ]);
+        const signingArgs = team
+            ? [
+                  "CODE_SIGN_STYLE=Automatic",
+                  `DEVELOPMENT_TEAM=${team}`,
+                  "CODE_SIGN_IDENTITY=Apple Development",
+                  "CODE_SIGN_ENTITLEMENTS=SkynetHost-macOS/SkynetHost.entitlements",
+                  "-allowProvisioningUpdates",
+              ]
+            : ["CODE_SIGNING_ALLOWED=NO"];
+        if (team) {
+            console.log(`macOS 使用 Apple Development 签名 (Team ${team})`);
+        } else {
+            console.warn(
+                "未检测到 Apple Development 签名团队，使用 ad-hoc 签名（Data Protection Keychain 不可用）",
+            );
+        }
         await run(
             "xcodebuild",
             [
@@ -77,32 +134,35 @@ if (command !== "install") {
                     : []),
                 `ARCHS=${process.arch === "arm64" ? "arm64" : "x86_64"}`,
                 "ONLY_ACTIVE_ARCH=YES",
-                "CODE_SIGNING_ALLOWED=NO",
+                ...signingArgs,
                 "build",
             ],
             host,
         );
         const app = `${products}/${productName}.app`;
-        // Sign nested executables first; the source build is local and ad hoc.
-        await run("codesign", [
-            "--force",
-            "--sign",
-            "-",
-            `${app}/Contents/Helpers/SkynetAppRuntime`,
-        ]);
-        await run("codesign", [
-            "--force",
-            "--sign",
-            "-",
-            `${app}/Contents/Helpers/process_launcher`,
-        ]);
-        await run("codesign", [
-            "--force",
-            "--sign",
-            "-",
-            `${app}/Contents/Helpers/agent_worker`,
-        ]);
-        await run("codesign", ["--force", "--deep", "--sign", "-", app]);
+        if (!team) {
+            // Local fallback when no Apple Development certificate is available.
+            await run("codesign", [
+                "--force",
+                "--sign",
+                "-",
+                `${app}/Contents/Helpers/SkynetAppRuntime`,
+            ]);
+            await run("codesign", [
+                "--force",
+                "--sign",
+                "-",
+                `${app}/Contents/Helpers/process_launcher`,
+            ]);
+            await run("codesign", [
+                "--force",
+                "--sign",
+                "-",
+                `${app}/Contents/Helpers/agent_worker`,
+            ]);
+            await run("codesign", ["--force", "--deep", "--sign", "-", app]);
+        }
+        await run("codesign", ["--verify", "--deep", "--strict", app]);
         if (testApp) console.log(app);
         else if (command === "dev") await run("open", ["-n", app]);
         else {

@@ -115,7 +115,7 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
     expect(events).not.toHaveBeenCalled();
 });
 
-it("resumes without replacing the token and rejects expired or mismatched requests", async () => {
+it("authenticates with session tickets and rejects expired or mismatched requests", async () => {
     vi.useFakeTimers();
     const fixture = fixtureSockets();
     const notify = vi.fn();
@@ -126,12 +126,12 @@ it("resumes without replacing the token and rejects expired or mismatched reques
         max_message_bytes: 131_072,
     });
     const wrongIdentity = expect(
-        session.login("fixture", { resume_token: "previous" }),
+        session.login("fixture", { session_ticket: "ticket-1" }),
     ).rejects.toThrow("身份无效");
     await vi.advanceTimersByTimeAsync(0);
     fixture.receive(fixture.sockets[0], "LoginRes", 1, loginResponse("other"));
     await wrongIdentity;
-    const login = session.login("fixture", { resume_token: "previous" });
+    const login = session.login("fixture", { session_ticket: "ticket-2" });
     await vi.advanceTimersByTimeAsync(0);
     fixture.receive(
         fixture.sockets[1],
@@ -141,7 +141,8 @@ it("resumes without replacing the token and rejects expired or mismatched reques
     );
     await expect(login).resolves.toEqual({
         username: "fixture",
-        token: "previous",
+        userId: "fixture-id",
+        url,
     });
     expect(session.maximum).toBe(131_072);
     fixture.receive(fixture.sockets[1], "UserManagementChangedNtf", 0, {});

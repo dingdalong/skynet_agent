@@ -22,6 +22,9 @@ Database.commands = {
     store_fields = "store_fields",
     append_once = "append_once",
     insert_user_account = "insert_user_account",
+    insert_user_session = "insert_user_session",
+    replace_user_session = "replace_user_session",
+    delete_user_session = "delete_user_session",
     provision = "provision",
     revoke = "revoke"
 }
@@ -59,6 +62,19 @@ function Database:init()
             },
         }, "writeConcern", { w = 1, j = true })
         assert(reply.ok == 1 and not reply.writeConcernError, "无法创建用户账号唯一索引")
+        ensure_collection(self.db, "user_sessions")
+        local sessions = self.db:runCommand("createIndexes", "user_sessions", "indexes", {
+            { key = { token_hash = 1 },      name = "token_hash",      unique = true },
+            {
+                key = { previous_token_hash = 1 },
+                name = "previous_token_hash",
+                unique = true,
+                partialFilterExpression = { previous_token_hash = { ["$type"] = "string" } }
+            },
+            { key = { user_id = 1 },         name = "user_id" },
+            { key = { expires_at_date = 1 }, name = "expires_at_date", expireAfterSeconds = 0 },
+        }, "writeConcern", { w = 1, j = true })
+        assert(sessions.ok == 1 and not sessions.writeConcernError, "无法创建登录会话索引")
     end
     log.info("database", "init", "已连接 host=%s port=%d database=%s", database.host, database.port, database.name)
 end
@@ -192,6 +208,35 @@ function Database:delete_session(_, collection, user, session)
     assert(collection == "history" and type(user) == "string" and user ~= "" and type(session) == "string"
         and session ~= "", "会话归属无效")
     return write(self.db, "delete", collection, "deletes", { q = { user_id = user, session_id = session }, limit = 0 })
+end
+
+local function assert_user_manager(context)
+    assert(config.database.platform_collection == "user_accounts"
+        and context.source == skynet.localname(".user_manager"), "登录会话写入来源无效")
+end
+
+local function with_session_ttl(document)
+    local expires = assert(math.tointeger(document.expires_at), "登录会话缺少过期时间")
+    local copy = table.copy(document)
+    copy.expires_at_date = bson.date(expires)
+    return copy
+end
+
+function Database:insert_user_session(context, document)
+    assert_user_manager(context)
+    return write(self.db, "insert", "user_sessions", "documents", with_session_ttl(document))
+end
+
+function Database:replace_user_session(context, filter, document)
+    assert_user_manager(context)
+    return write(self.db, "update", "user_sessions", "updates",
+        { q = filter, u = with_session_ttl(document), multi = false })
+end
+
+function Database:delete_user_session(context, filter)
+    assert_user_manager(context)
+    assert(type(filter) == "table" and next(filter) ~= nil, "登录会话删除条件无效")
+    return write(self.db, "delete", "user_sessions", "deletes", { q = filter, limit = 0 })
 end
 
 function Database:insert(_, collection, document)

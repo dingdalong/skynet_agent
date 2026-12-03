@@ -1,6 +1,6 @@
 local Scope = require("tests.support.modules")
 local error_code = require("error_code")
-local hash = require("helper.hash")
+local cjson = require("cjson")
 local protobuf = require("helper.protobuf")
 local Protocol = require("tests.support.wire_protocol")
 
@@ -10,21 +10,33 @@ codec:init()
 local login = codec:encode_body("LoginRes", { ret = 1 })
 
 describe("websocket", function()
-    local scope, instance, handles, timers, sent, writes, closed, call, fail_write, wait_write, next_id, raw_closed
-    local function accept(fd)
+    local scope, instance, handles, timers, sent, writes, closed, call, call_timeout
+    local fail_write, wait_write, next_id, raw_closed, http_requests, http_responses
+
+    local function accept(fd, request)
+        http_requests[fd] = request or { 200, "/agent", "GET", { upgrade = "websocket" }, "" }
         local co = coroutine.create(function() instance:accept({}, fd, "local", 20) end)
         assert.same({ true, "accepting" }, { coroutine.resume(co) })
-        handles[fd].handshake(fd, {}, "/agent")
+        handles[fd].handshake(fd, http_requests[fd][4], http_requests[fd][2])
         return instance.connections[instance.fds[fd]], co
     end
+
+    local function http_call(fd, url, method, header, body)
+        http_requests[fd] = { 200, url, method, header or {}, body or "" }
+        instance:accept({}, fd, "local", 20)
+        return http_responses[#http_responses]
+    end
+
     local function message(fd, id, name)
         handles[fd].message(fd, codec:encode_msg(id, name or "LoginReq", {}), "binary")
     end
+
     before_each(function()
         handles, timers, sent, writes, closed = {}, {}, {}, {}, {}
-        raw_closed = {}
+        raw_closed, http_requests, http_responses = {}, {}, {}
         fail_write, wait_write, next_id = false, false, 0
         call = function() return error_code.succ, true end
+        call_timeout = function() return error_code.succ, { ret = error_code.succ } end
         scope = Scope.new({
             ["skynet.crypt"] = { randomkey = function() return "salt" end, hexencode = tostring },
             ["websocket"] = false,
@@ -49,11 +61,32 @@ describe("websocket", function()
                 end
             end,
             ["skynet.socket"] = {
+                start = function() return true end,
                 close_fd = function(fd) raw_closed[#raw_closed + 1] = fd end,
                 close = function(fd) raw_closed[#raw_closed + 1] = fd end,
             },
+            ["http.sockethelper"] = {
+                readfunc = function(fd) return fd end,
+                writefunc = function(fd) return fd end,
+            },
+            ["http.httpd"] = {
+                read_request = function(fd)
+                    local req = http_requests[fd] or { 200, "/agent", "GET", { upgrade = "websocket" }, "" }
+                    return table.unpack(req)
+                end,
+                write_response = function(fd, status, body, header)
+                    http_responses[#http_responses + 1] = {
+                        fd = fd,
+                        status = status,
+                        body = body,
+                        header = header,
+                    }
+                    return true
+                end,
+            },
             ["rpc"] = {
                 call = function(...) return call(...) end,
+                call_timeout = function(...) return call_timeout(...) end,
                 send = function(...)
                     sent[#sent + 1] = { ... }; return error_code.succ
                 end,
@@ -74,6 +107,90 @@ describe("websocket", function()
         instance:init()
     end)
     after_each(function() scope:restore() end)
+
+    it("HTTP 认证端点签发 HttpOnly SameSite=Strict Cookie 且防御 CSRF", function()
+        local bad_method = http_call(50, "/auth/login", "GET", { ["x-skynet-auth"] = "1" })
+        assert.are.equal(405, bad_method.status)
+
+        local no_header = http_call(51, "/auth/login", "POST", {}, "{}")
+        assert.are.equal(403, no_header.status)
+
+        local cross_site = http_call(52, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            ["sec-fetch-site"] = "cross-site",
+        }, "{}")
+        assert.are.equal(403, cross_site.status)
+
+        local no_cookie = http_call(53, "/auth/resume", "POST", { ["x-skynet-auth"] = "1" })
+        assert.are.equal(200, no_cookie.status)
+        assert.same({ ok = false, state = "none" }, cjson.decode(no_cookie.body))
+        assert.is_nil(no_cookie.header["set-cookie"])
+
+        call_timeout = function(_, address, command, action, args)
+            assert.are.equal(".user_manager", address)
+            assert.are.equal("http_auth", command)
+            if action == "login" then
+                assert.are.equal("alice", args.username)
+                return error_code.succ, {
+                    ret = error_code.succ,
+                    identity = { username = "alice", user_id = "u1" },
+                    ticket = string.rep("a", 64),
+                    cookie_token = string.rep("b", 64),
+                    persistent = true,
+                    max_age = 604800,
+                }
+            end
+            if action == "resume" and args.token == "transient" then
+                return error_code.call_fail
+            end
+            if action == "resume" and args.token == "expired" then
+                return error_code.succ, { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
+            end
+            return error_code.succ, { ret = error_code.succ }
+        end
+
+        local logged = http_call(54, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            ["x-forwarded-proto"] = "https",
+        }, cjson.encode({ username = "alice", password = "secret", remember_me = true }))
+        assert.are.equal(200, logged.status)
+        local payload = cjson.decode(logged.body)
+        assert.is_true(payload.ok)
+        assert.are.equal("alice", payload.username)
+        assert.are.equal(string.rep("a", 64), payload.ticket)
+        assert.is_nil(payload.cookie_token)
+        assert.is_nil(payload.resume_token)
+        assert.are.equal(
+            "skynet_session=" .. string.rep("b", 64) .. "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800; Secure",
+            logged.header["set-cookie"])
+
+        -- 服务端临时异常不清除 Cookie。
+        local transient = http_call(55, "/auth/resume", "POST", {
+            ["x-skynet-auth"] = "1",
+            cookie = "skynet_session=transient",
+        })
+        assert.are.equal(200, transient.status)
+        assert.are.equal("unavailable", cjson.decode(transient.body).state)
+        assert.is_nil(transient.header["set-cookie"])
+
+        -- 服务端明确拒绝时主动清除 Cookie。
+        local expired = http_call(56, "/auth/resume", "POST", {
+            ["x-skynet-auth"] = "1",
+            cookie = "skynet_session=expired",
+        })
+        assert.are.equal(200, expired.status)
+        assert.are.equal("rejected", cjson.decode(expired.body).state)
+        assert.are.equal("skynet_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+            expired.header["set-cookie"])
+
+        local out = http_call(57, "/auth/logout", "POST", {
+            ["x-skynet-auth"] = "1",
+            cookie = "skynet_session=" .. string.rep("b", 64),
+        })
+        assert.are.equal(200, out.status)
+        assert.are.equal("skynet_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+            out.header["set-cookie"])
+    end)
 
     it("未绑定同步路由，绑定后直接转发且忽略重复帧", function()
         local connection = accept(1)
@@ -171,9 +288,10 @@ describe("websocket", function()
     it("旧超时、关闭事件和响应不影响相同 fd 的新连接", function()
         local old = accept(1)
         local old_handle = handles[1]
+        local old_timer_count = #timers
         instance:close_connection({}, old.id, 1000, "close")
         local current = accept(1)
-        timers[1]()
+        for index = 1, old_timer_count do timers[index]() end
         old_handle.close()
         assert.is_false(instance:send_response({ source = 20 }, old.id, 1, "login", 2, login))
         assert.are.equal(current, instance.connections[current.id])
@@ -222,8 +340,7 @@ describe("websocket", function()
         local first = accept(1)
         accept(2)
         instance:bind_client({}, first.id, 30)
-        timers[1]()
-        timers[2]()
+        for _, timer in ipairs(timers) do timer() end
         assert.same({ { 2, 1008 } }, closed)
     end)
     it("路由失败关闭，迟到 accept 返回不移除新连接", function()

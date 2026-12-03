@@ -7,9 +7,8 @@ import { WorkspaceHost } from "./workspace-host";
 
 function run() {
     const root = createRoot(document.getElementById("root")!);
-    const tokenKey = "skynet-host.resume";
     const gateway = {
-        url: new URL("/agent", location.href).href.replace(/^http:/, "ws:"),
+        url: new URL("/agent", location.href).href.replace(/^http/, "ws"),
         isFixed: true,
     };
     let active = false;
@@ -22,7 +21,7 @@ function run() {
         "indexedDB" in globalThis &&
         !!crypto.subtle &&
         typeof WebAssembly === "object" &&
-        location.protocol === "http:";
+        (location.protocol === "http:" || location.protocol === "https:");
     if (!supported) {
         root.render(<HostUnavailable state="unsupported" retry={reload} />);
         return;
@@ -31,17 +30,6 @@ function run() {
     window.addEventListener("pageshow", (event) => {
         if (event.persisted) reload();
     });
-
-    function session(value: unknown, kind: string) {
-        try {
-            if (kind === "session.saved")
-                sessionStorage.setItem(tokenKey, JSON.stringify(value));
-            else if (kind === "session.cleared")
-                sessionStorage.removeItem(tokenKey);
-        } catch {
-            console.warn("[web-host] session storage unavailable");
-        }
-    }
 
     function obtain() {
         if (active) return;
@@ -69,16 +57,6 @@ function run() {
                                 "[web-host] persistent storage unavailable",
                             ),
                     );
-                    let resume: unknown;
-                    try {
-                        resume = JSON.parse(
-                            sessionStorage.getItem(tokenKey) ?? "null",
-                        );
-                    } catch {
-                        console.warn(
-                            "[web-host] session restore data unavailable",
-                        );
-                    }
                     let release!: () => void;
                     const held = new Promise<void>((resolve) => {
                         release = resolve;
@@ -90,7 +68,6 @@ function run() {
                                 workspace.workspace(value as HostSnapshot);
                             else if (kind === "app")
                                 workspace.app(value as AppSnapshot);
-                            else session(value, kind);
                         },
                         (error) => {
                             console.error("[web-host]", error.message);
@@ -112,7 +89,7 @@ function run() {
                     try {
                         const first = await channel.call<HostSnapshot>(
                             "start",
-                            { resume },
+                            {},
                         );
                         workspace.workspace(first);
                         const post: HostPost = (message) => {

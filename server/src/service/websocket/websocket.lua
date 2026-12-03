@@ -3,6 +3,9 @@ local skynet = require("skynet")
 local queue = require("skynet.queue")
 local socket = require("skynet.socket")
 local websocket = require("http.websocket")
+local httpd = require("http.httpd")
+local sockethelper = require("http.sockethelper")
+local cjson = require("cjson")
 local Fragments = require("network.fragments")
 local Frame = require("network.frame")
 local crypt = require("skynet.crypt")
@@ -10,6 +13,60 @@ local rpc = require("rpc")
 local log = require("log")
 local error_code = require("error_code")
 local config = require("etc.cfg").agent_gateway
+
+local COOKIE_NAME = "skynet_session"
+local MAX_AUTH_BODY_BYTES = 8192
+local AUTH_ROUTES = {
+    ["/auth/login"] = "login",
+    ["/auth/register"] = "register",
+    ["/auth/resume"] = "resume",
+    ["/auth/logout"] = "logout",
+}
+
+local function extract_cookie(cookie_header, name)
+    if type(cookie_header) ~= "string" then return nil end
+    for part in cookie_header:gmatch("[^;]+") do
+        local key, value = part:match("^%s*([^=%s]+)%s*=%s*(.-)%s*$")
+        if key == name then return value end
+    end
+    return nil
+end
+
+local function is_secure_request(header)
+    local proto = header and header["x-forwarded-proto"]
+    if type(proto) ~= "string" then return false end
+    local first = proto:match("^%s*([^,%s]+)")
+    return first ~= nil and first:lower() == "https"
+end
+
+local function build_cookie(value, max_age, secure)
+    local parts = {
+        COOKIE_NAME .. "=" .. (value or ""),
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Strict",
+    }
+    if max_age ~= nil then
+        parts[#parts + 1] = "Max-Age=" .. tostring(max_age)
+    end
+    if secure then
+        parts[#parts + 1] = "Secure"
+    end
+    return table.concat(parts, "; ")
+end
+
+local function write_json(fd, status, payload, set_cookie)
+    local headers = {
+        ["content-type"] = "application/json; charset=utf-8",
+        ["cache-control"] = "no-store",
+        ["pragma"] = "no-cache",
+        ["connection"] = "close",
+    }
+    if set_cookie then
+        headers["set-cookie"] = set_cookie
+    end
+    httpd.write_response(sockethelper.writefunc(fd), status, cjson.encode(payload), headers)
+end
 
 ---@class network.Connection
 ---@field id string
@@ -24,7 +81,8 @@ local config = require("etc.cfg").agent_gateway
 ---@field new fun(self: websocket.Websocket): websocket.Websocket
 ---@field connections table<string, network.Connection>
 ---@field fds table<integer, string>
----@field protocol network.Protocol
+---@field handshakes table<integer, table>
+---@field boot_id string?
 ---@field closing boolean
 local Websocket = class()
 
@@ -39,6 +97,7 @@ Websocket.closing_commands = { accept = true, close_connection = true }
 function Websocket:ctor()
     self.connections = {}
     self.fds = {}
+    self.handshakes = {}
     self.boot_id = nil
     self.closing = false
 end
@@ -211,17 +270,153 @@ function Websocket:_handle_message(connection, message, message_type)
     end
 end
 
+---@param fd integer
+---@param method string
+---@param path string
+---@param header table<string, string>
+---@param body string
+function Websocket:_handle_auth_http(fd, method, path, header, body)
+    local action = AUTH_ROUTES[path]
+    if method ~= "POST" then
+        write_json(fd, 405, { ok = false, state = "rejected", message = "仅支持 POST 请求" })
+        return
+    end
+    if header["x-skynet-auth"] ~= "1" then
+        write_json(fd, 403, { ok = false, state = "rejected", message = "缺少认证请求头" })
+        return
+    end
+    local fetch_site = header["sec-fetch-site"]
+    if fetch_site and fetch_site ~= "same-origin" and fetch_site ~= "none" then
+        write_json(fd, 403, { ok = false, state = "rejected", message = "拒绝跨站认证请求" })
+        return
+    end
+    local secure = is_secure_request(header)
+    local cookie_token = extract_cookie(header["cookie"], COOKIE_NAME)
+    if action == "resume" then
+        if not cookie_token or cookie_token == "" then
+            write_json(fd, 200, { ok = false, state = "none" })
+            return
+        end
+        local code, result = rpc.call_timeout(180, ".user_manager", "http_auth", "resume", { token = cookie_token })
+        if code ~= error_code.succ or not result then
+            write_json(fd, 200, {
+                ok = false,
+                state = "unavailable",
+                retryable = true,
+                message = "暂时无法确认登录状态",
+            })
+            return
+        end
+        if result.ret ~= error_code.succ then
+            local retryable = result.error and result.error.retryable == true
+            local clear_cookie = not retryable and build_cookie("", 0, secure) or nil
+            write_json(fd, 200, {
+                ok = false,
+                state = retryable and "unavailable" or "rejected",
+                retryable = retryable,
+                message = result.error and result.error.message or "登录会话已过期，请重新登录",
+            }, clear_cookie)
+            return
+        end
+        local set_cookie = build_cookie(result.cookie_token, result.persistent and result.max_age or nil, secure)
+        write_json(fd, 200, {
+            ok = true,
+            username = result.identity.username,
+            user_id = result.identity.user_id,
+            ticket = result.ticket,
+        }, set_cookie)
+        return
+    end
+    if action == "logout" then
+        rpc.call_timeout(180, ".user_manager", "http_auth", "logout", { token = cookie_token })
+        write_json(fd, 200, { ok = true }, build_cookie("", 0, secure))
+        return
+    end
+    local ok, parsed = pcall(cjson.decode, body or "")
+    if not ok or type(parsed) ~= "table" then
+        write_json(fd, 400, { ok = false, state = "rejected", message = "请求格式无效" })
+        return
+    end
+    local code, result = rpc.call_timeout(180, ".user_manager", "http_auth", action, parsed)
+    if code ~= error_code.succ or not result then
+        write_json(fd, 200, {
+            ok = false,
+            state = "unavailable",
+            retryable = true,
+            message = "暂时无法确认用户身份",
+        })
+        return
+    end
+    if result.ret ~= error_code.succ then
+        local retryable = result.error and result.error.retryable == true
+        write_json(fd, 200, {
+            ok = false,
+            state = retryable and "unavailable" or "rejected",
+            retryable = retryable,
+            message = result.error and result.error.message or "账号操作未完成",
+        })
+        return
+    end
+    local set_cookie = build_cookie(result.cookie_token, result.persistent and result.max_age or nil, secure)
+    write_json(fd, 200, {
+        ok = true,
+        username = result.identity.username,
+        user_id = result.identity.user_id,
+        ticket = result.ticket,
+    }, set_cookie)
+end
+
 ---@param _ base.CommandContext
 ---@param fd integer
 ---@param addr string
 ---@param logind_address integer
 function Websocket:accept(_, fd, addr, logind_address)
-    if self.fds[fd] then
+    if self.fds[fd] or self.handshakes[fd] then
         log.info("websocket", "accept", "重复接入 fd=%d", fd)
         return
     end
     if self.closing then
         socket.close_fd(fd)
+        return
+    end
+    local started, start_err = socket.start(fd)
+    if not started then
+        log.failure("websocket", "start fd=" .. tostring(fd), start_err)
+        return
+    end
+    local token = {}
+    self.handshakes[fd] = token
+    skynet.timeout(config.login_timeout_ticks, function()
+        if self.handshakes[fd] == token then
+            self.handshakes[fd] = nil
+            socket.close(fd)
+        end
+    end)
+    local code, url, method, header, body = httpd.read_request(sockethelper.readfunc(fd), MAX_AUTH_BODY_BYTES)
+    local alive = self.handshakes[fd] == token
+    self.handshakes[fd] = nil
+    if not alive or not code or self.closing then
+        socket.close(fd)
+        return
+    end
+    if code ~= 200 then
+        pcall(httpd.write_response, sockethelper.writefunc(fd), code)
+        socket.close(fd)
+        return
+    end
+    local path = tostring(url):match("^([^?]*)")
+    if AUTH_ROUTES[path] then
+        local ok, err = pcall(self._handle_auth_http, self, fd, method, path, header, body)
+        if not ok then
+            log.failure("websocket", "http_auth path=" .. path, err)
+        end
+        socket.close(fd)
+        return
+    end
+    if path ~= config.socket.path or method ~= "GET" then
+        log.info("websocket", "handshake", "拒绝路径 path=%s method=%s", tostring(path), tostring(method))
+        pcall(httpd.write_response, sockethelper.writefunc(fd), path == config.socket.path and 405 or 404)
+        socket.close(fd)
         return
     end
     local connection = {
@@ -241,13 +436,8 @@ function Websocket:accept(_, fd, addr, logind_address)
         end
     end)
     local handle = {}
-    function handle.handshake(_, _, url)
+    function handle.handshake(_, _, _)
         if self.connections[connection.id] ~= connection then
-            return
-        end
-        if tostring(url):match("^([^?]*)") ~= config.socket.path then
-            log.info("websocket", "handshake", "拒绝路径 connection=%s", connection.id)
-            self:_close(connection, error_code.websocket_policy_violation, "无效的 WebSocket 路径")
             return
         end
         log.info("websocket", "handshake", "connection=%s addr=%s", connection.id, addr)
@@ -266,7 +456,9 @@ function Websocket:accept(_, fd, addr, logind_address)
         self:_detach(connection)
     end
 
-    local accepted, ok, err = pcall(websocket.accept, fd, handle, "ws", addr)
+    local accepted, ok, err = pcall(websocket.accept, fd, handle, "ws", addr, {
+        upgrade = { method = method, url = url, header = header },
+    })
     if not accepted or not ok then
         log.failure("websocket", "accept connection=" .. connection.id, accepted and err or ok)
     end
@@ -275,6 +467,12 @@ end
 
 function Websocket:close()
     self.closing = true
+    while true do
+        local fd = next(self.handshakes)
+        if not fd then break end
+        self.handshakes[fd] = nil
+        socket.close(fd)
+    end
     while true do
         local _, connection = next(self.connections)
         if not connection then

@@ -2,6 +2,8 @@ local gateway = require("integration.gateway_socket")
 local support = require("integration.support")
 local enum = require("enum")
 local crypt = require("skynet.crypt")
+local httpc = require("http.httpc")
+local cjson = require("cjson")
 
 local M = {}
 
@@ -157,6 +159,80 @@ local function app_center_flow(login, config)
     change.enabled = false
     support.equal(admin:request("AppCenterSetReq", change).ret, 1)
     support.control(config, "stop")
+end
+
+local function persistent_auth_flow(connect, gateway_url)
+    local host = assert(gateway_url:match("^ws://([^/]+)"))
+    local username = "persist-" .. crypt.hexencode(crypt.randomkey())
+
+    -- 1. 原生客户端路径：注册 + remember_me -> resume_token 自动重连并轮换 -> 退出吊销。
+    local first = connect()
+    local reg = first:request("LoginReq", {
+        username = username,
+        registration = { password = gateway.fixture_password },
+        remember_me = true,
+    })
+    support.equal(reg.ret, 1)
+    assert(type(reg.resume_token) == "string" and #reg.resume_token == 64)
+    first:close()
+
+    local second = connect()
+    local resumed = second:request("LoginReq", { username = username, resume_token = reg.resume_token })
+    support.equal(resumed.ret, 1)
+    assert(type(resumed.resume_token) == "string" and #resumed.resume_token == 64)
+    assert(resumed.resume_token ~= reg.resume_token, "恢复登录后应轮换新令牌")
+    support.equal(second:request("LoginLogoutReq").ret, 1)
+    second:wait_for_close()
+
+    local revoked = connect()
+    assert(revoked:request("LoginReq", { username = username, resume_token = resumed.resume_token }).ret ~= 1)
+    revoked:wait_for_close()
+
+    -- 2. Web HttpOnly Cookie 路径：POST /auth/login -> session_ticket 建连 -> /auth/resume 轮换 -> /auth/logout。
+    local function post_auth(path, payload, cookie)
+        local recv = {}
+        local headers = {
+            ["content-type"] = "application/json",
+            ["x-skynet-auth"] = "1",
+        }
+        if cookie then headers.cookie = cookie end
+        local status, body = httpc.request("POST", host, path, recv, headers,
+            payload and cjson.encode(payload) or "")
+        return status, cjson.decode(body), recv["set-cookie"]
+    end
+
+    local login_status, login_body, login_cookie = post_auth("/auth/login", {
+        username = username,
+        password = gateway.fixture_password,
+        remember_me = true,
+    })
+    support.equal(login_status, 200)
+    assert(login_body.ok == true and type(login_body.ticket) == "string" and #login_body.ticket == 64)
+    assert(type(login_cookie) == "string" and login_cookie:find("HttpOnly", 1, true))
+    assert(login_cookie:find("SameSite=Strict", 1, true))
+    local first_cookie = assert(login_cookie:match("(skynet_session=%x+)"))
+
+    local web_socket = connect()
+    local ticket_res = web_socket:request("LoginReq", { username = username, session_ticket = login_body.ticket })
+    support.equal(ticket_res.ret, 1)
+    assert((ticket_res.resume_token or "") == "", "Web 票据登录不得向脚本回传持久令牌")
+    web_socket:close()
+
+    local resume_status, resume_body, resume_cookie = post_auth("/auth/resume", nil, first_cookie)
+    support.equal(resume_status, 200)
+    assert(resume_body.ok == true and resume_body.username == username)
+    local rotated_cookie = assert(resume_cookie:match("(skynet_session=%x+)"))
+    assert(rotated_cookie ~= first_cookie, "HTTP 恢复应轮换 HttpOnly Cookie")
+
+    local logout_status, logout_body, cleared_cookie = post_auth("/auth/logout", nil, rotated_cookie)
+    support.equal(logout_status, 200)
+    assert(logout_body.ok == true)
+    assert(type(cleared_cookie) == "string" and cleared_cookie:find("Max-Age=0", 1, true))
+
+    local dead_status, dead_body, dead_cookie = post_auth("/auth/resume", nil, rotated_cookie)
+    support.equal(dead_status, 200)
+    support.equal(dead_body.state, "rejected")
+    assert(type(dead_cookie) == "string" and dead_cookie:find("Max-Age=0", 1, true))
 end
 
 local function protocol_flow(connect)
@@ -559,6 +635,7 @@ function M.run(config)
             return
         end
         protocol_flow(connect)
+        persistent_auth_flow(connect, config.gateway_url)
         chat_flow(login, config.app_log)
         multi_user_flow(login)
         project_flow(login)

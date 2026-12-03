@@ -4,6 +4,7 @@ import {
     Button,
     Card,
     Center,
+    CheckboxInput,
     Field,
     FormLayout,
     Heading,
@@ -14,6 +15,7 @@ import {
     TextInput,
     VStack,
 } from "@astryxdesign/core";
+import type { HostAuthState } from "@skynet/contracts";
 import {
     EyeIcon,
     EyeSlashIcon,
@@ -43,21 +45,31 @@ function discoveryMode(url: string): "local" | "remote" | undefined {
 
 export function Login({
     gateway,
+    auth,
     login,
+    retryAutoLogin,
+    forgetSavedLogin,
     registrationStatus,
 }: {
     gateway: GatewayInput;
+    auth?: HostAuthState;
     login(
         url: string,
         username: string,
         password: string,
+        rememberMe: boolean,
         registrationKey?: string,
     ): Promise<void>;
+    retryAutoLogin(): Promise<unknown>;
+    forgetSavedLogin(): Promise<unknown>;
     registrationStatus(url: string): Promise<RegistrationStatus>;
 }) {
-    const [url, setUrl] = useState(gateway.url);
-    const [username, setUsername] = useState("");
+    const [url, setUrl] = useState(
+        !gateway.isFixed && auth?.url ? auth.url : gateway.url,
+    );
+    const [username, setUsername] = useState(auth?.username ?? "");
     const [password, setPassword] = useState("");
+    const [rememberMe, setRememberMe] = useState(true);
     const [showPassword, setShowPassword] = useState(false);
     const [registering, setRegistering] = useState(false);
     const [checked, setChecked] = useState<{
@@ -78,6 +90,7 @@ export function Login({
     const passwordRef = useRef<HTMLInputElement>(null);
     const keyRef = useRef<HTMLInputElement>(null);
     const probe = useRef(Promise.resolve());
+    const retrying = auth?.status === "retry";
     const address = url.trim();
     const status = checked?.url === address ? checked.status : undefined;
     const needsAdmin = status === "setup_required";
@@ -85,9 +98,14 @@ export function Login({
     const registrationClosed = registration && status === "closed";
     const discovery =
         checked?.url !== address ? discoveryMode(address) : undefined;
-    const checking = discovery === "local";
+    const checking = !retrying && discovery === "local";
     const connecting = discovery === "remote";
     const action = registration ? "注册账号" : "登录";
+
+    useEffect(() => {
+        if (!gateway.isFixed && auth?.url) setUrl(auth.url);
+        if (auth?.username) setUsername(auth.username);
+    }, [auth?.url, auth?.username, gateway.isFixed]);
 
     useEffect(() => {
         if (!checking) return;
@@ -195,388 +213,515 @@ export function Login({
                         </Text>
                     </VStack>
                     <Card padding={6} width="100%" elevation="low">
-                        <VStack
-                            as="form"
-                            {...{ noValidate: true }}
-                            gap={4}
-                            hAlign="stretch"
-                            onSubmit={async (event) => {
-                                event.preventDefault();
-                                if (busy || checking || registrationClosed)
-                                    return;
-                                const check = validateLoginInput(url, username);
-                                if (connecting) {
+                        {retrying ? (
+                            <VStack gap={4} hAlign="stretch">
+                                <VStack gap={1} hAlign="center">
+                                    <Heading
+                                        level={2}
+                                        accessibilityLevel={1}
+                                        justify="center"
+                                    >
+                                        无法自动恢复登录
+                                    </Heading>
+                                    <Text
+                                        color="secondary"
+                                        size="sm"
+                                        justify="center"
+                                    >
+                                        {auth?.username
+                                            ? `已保留 ${auth.username} 的本地登录状态`
+                                            : "已保留本地登录状态，网络恢复后可重试"}
+                                    </Text>
+                                </VStack>
+                                <Banner
+                                    status="warning"
+                                    title="暂时无法连接服务器"
+                                    description={
+                                        error ||
+                                        auth?.message ||
+                                        "请检查网络或服务器状态后重试。"
+                                    }
+                                    container="card"
+                                />
+                                {auth?.url && !gateway.isFixed && (
+                                    <Text
+                                        color="secondary"
+                                        size="sm"
+                                        justify="center"
+                                    >
+                                        服务器地址 {auth.url}
+                                    </Text>
+                                )}
+                                <Button
+                                    type="button"
+                                    label={busy ? "正在重连…" : "重试自动登录"}
+                                    variant="primary"
+                                    size="lg"
+                                    width="100%"
+                                    isLoading={busy}
+                                    onClick={async () => {
+                                        setBusy(true);
+                                        setError("");
+                                        try {
+                                            await retryAutoLogin();
+                                        } catch (failure) {
+                                            setError(
+                                                failure instanceof Error
+                                                    ? failure.message
+                                                    : String(failure),
+                                            );
+                                        } finally {
+                                            setBusy(false);
+                                        }
+                                    }}
+                                />
+                                <Button
+                                    type="button"
+                                    label="使用其他账号登录"
+                                    variant="ghost"
+                                    isDisabled={busy}
+                                    onClick={async () => {
+                                        setBusy(true);
+                                        setError("");
+                                        try {
+                                            await forgetSavedLogin();
+                                        } catch (failure) {
+                                            setError(
+                                                failure instanceof Error
+                                                    ? failure.message
+                                                    : String(failure),
+                                            );
+                                        } finally {
+                                            setBusy(false);
+                                        }
+                                    }}
+                                />
+                            </VStack>
+                        ) : (
+                            <VStack
+                                as="form"
+                                {...{ noValidate: true }}
+                                gap={4}
+                                hAlign="stretch"
+                                onSubmit={async (event) => {
+                                    event.preventDefault();
+                                    if (busy || checking || registrationClosed)
+                                        return;
+                                    const check = validateLoginInput(
+                                        url,
+                                        username,
+                                    );
+                                    if (connecting) {
+                                        setBusy(true);
+                                        setError("");
+                                        try {
+                                            await checkStatus(check.url);
+                                        } catch (failure) {
+                                            setError(
+                                                failure instanceof Error
+                                                    ? failure.message
+                                                    : String(failure),
+                                            );
+                                        } finally {
+                                            setBusy(false);
+                                        }
+                                        return;
+                                    }
+                                    const errors: typeof fieldErrors = {
+                                        ...check.errors,
+                                    };
+                                    const passwordBytes =
+                                        new TextEncoder().encode(
+                                            password,
+                                        ).length;
+                                    if (
+                                        passwordBytes < 6 ||
+                                        passwordBytes > 256
+                                    )
+                                        errors.password =
+                                            "密码长度须为 6–256 字节";
+                                    if (needsAdmin && !key.trim())
+                                        errors.key = "请输入超级管理员 key";
+                                    setFieldErrors(errors);
+                                    if (Object.values(errors).some(Boolean)) {
+                                        if (errors.url) urlRef.current?.focus();
+                                        else if (errors.username)
+                                            usernameRef.current?.focus();
+                                        else if (errors.password)
+                                            passwordRef.current?.focus();
+                                        else keyRef.current?.focus();
+                                        return;
+                                    }
                                     setBusy(true);
                                     setError("");
                                     try {
-                                        await checkStatus(check.url);
+                                        await probe.current;
+                                        await login(
+                                            check.url,
+                                            check.username,
+                                            password,
+                                            rememberMe,
+                                            registration
+                                                ? key.trim()
+                                                : undefined,
+                                        );
                                     } catch (failure) {
                                         setError(
                                             failure instanceof Error
                                                 ? failure.message
                                                 : String(failure),
                                         );
+                                        if (needsAdmin) {
+                                            const latest = await checkStatus(
+                                                check.url,
+                                            ).catch(() => undefined);
+                                            if (
+                                                latest &&
+                                                latest !== "setup_required"
+                                            ) {
+                                                setRegistering(false);
+                                                setKey("");
+                                            }
+                                        }
                                     } finally {
                                         setBusy(false);
                                     }
-                                    return;
-                                }
-                                const errors: typeof fieldErrors = {
-                                    ...check.errors,
-                                };
-                                const passwordBytes = new TextEncoder().encode(
-                                    password,
-                                ).length;
-                                if (passwordBytes < 6 || passwordBytes > 256)
-                                    errors.password = "密码长度须为 6–256 字节";
-                                if (needsAdmin && !key.trim())
-                                    errors.key = "请输入超级管理员 key";
-                                setFieldErrors(errors);
-                                if (Object.values(errors).some(Boolean)) {
-                                    if (errors.url) urlRef.current?.focus();
-                                    else if (errors.username)
-                                        usernameRef.current?.focus();
-                                    else if (errors.password)
-                                        passwordRef.current?.focus();
-                                    else keyRef.current?.focus();
-                                    return;
-                                }
-                                setBusy(true);
-                                setError("");
-                                try {
-                                    await probe.current;
-                                    await login(
-                                        check.url,
-                                        check.username,
-                                        password,
-                                        registration ? key.trim() : undefined,
-                                    );
-                                } catch (failure) {
-                                    setError(
-                                        failure instanceof Error
-                                            ? failure.message
-                                            : String(failure),
-                                    );
-                                    if (needsAdmin) {
-                                        const latest = await checkStatus(
-                                            check.url,
-                                        ).catch(() => undefined);
-                                        if (
-                                            latest &&
-                                            latest !== "setup_required"
-                                        ) {
-                                            setRegistering(false);
-                                            setKey("");
-                                        }
-                                    }
-                                } finally {
-                                    setBusy(false);
-                                }
-                            }}
-                        >
-                            <VStack gap={1} hAlign="center">
-                                <Heading
-                                    level={2}
-                                    accessibilityLevel={1}
-                                    justify="center"
-                                >
-                                    {discovery
-                                        ? "连接服务器"
-                                        : registration
-                                          ? action
-                                          : "登录工作区"}
-                                </Heading>
-                                <Text
-                                    color="secondary"
-                                    size="sm"
-                                    justify="center"
-                                    role="status"
-                                >
-                                    {checking
-                                        ? "正在检查注册状态…"
-                                        : "连接受信任的服务器以进入工作空间"}
-                                </Text>
-                            </VStack>
-                            {error && (
-                                <Banner
-                                    status="error"
-                                    title="账号操作未完成"
-                                    description={error}
-                                    container="card"
-                                />
-                            )}
-                            <FormLayout defaultOptionality="required">
-                                {gateway.isFixed ? (
-                                    <Text>服务器地址 {gateway.url}</Text>
-                                ) : (
-                                    <TextInput
-                                        ref={urlRef}
-                                        label="服务器地址"
-                                        id="gateway-url"
-                                        htmlName="url"
-                                        type="text"
-                                        inputMode="url"
-                                        size="lg"
-                                        isRequired
-                                        isDisabled={busy}
-                                        value={url}
-                                        placeholder={gateway.url}
-                                        description="仅连接你信任的服务器，应用将使用该服务器上的用户身份。"
-                                        startIcon={GlobeAltIcon}
-                                        status={
-                                            fieldErrors.url
-                                                ? {
-                                                      type: "error",
-                                                      message: fieldErrors.url,
-                                                  }
-                                                : undefined
-                                        }
-                                        onChange={(next) => {
-                                            setUrl(next);
-                                            setKey("");
-                                            setRegistering(false);
-                                            if (next.trim() !== address) {
-                                                setChecked(undefined);
-                                                setError("");
-                                                setFieldErrors((prev) => ({
-                                                    ...prev,
-                                                    url: undefined,
-                                                    key: undefined,
-                                                }));
-                                            }
-                                        }}
-                                        autoCapitalize="none"
-                                        hasAutoCorrect={false}
-                                        hasSpellCheck={false}
+                                }}
+                            >
+                                <VStack gap={1} hAlign="center">
+                                    <Heading
+                                        level={2}
+                                        accessibilityLevel={1}
+                                        justify="center"
+                                    >
+                                        {discovery
+                                            ? "连接服务器"
+                                            : registration
+                                              ? action
+                                              : "登录工作区"}
+                                    </Heading>
+                                    <Text
+                                        color="secondary"
+                                        size="sm"
+                                        justify="center"
+                                        role="status"
+                                    >
+                                        {checking
+                                            ? "正在检查注册状态…"
+                                            : "连接受信任的服务器以进入工作空间"}
+                                    </Text>
+                                </VStack>
+                                {error ? (
+                                    <Banner
+                                        status="error"
+                                        title="账号操作未完成"
+                                        description={error}
+                                        container="card"
                                     />
-                                )}
-                                {discovery ? null : registrationClosed ? (
+                                ) : auth?.message ? (
                                     <Banner
                                         status="info"
-                                        title="服务器未开放注册"
-                                        description="请联系管理员创建账号，或使用已有账号登录。"
+                                        title="请重新登录"
+                                        description={auth.message}
+                                        container="card"
                                     />
-                                ) : (
-                                    <>
+                                ) : null}
+                                <FormLayout defaultOptionality="required">
+                                    {gateway.isFixed ? (
+                                        <Text>服务器地址 {gateway.url}</Text>
+                                    ) : (
                                         <TextInput
-                                            ref={usernameRef}
-                                            label="用户名"
+                                            ref={urlRef}
+                                            label="服务器地址"
+                                            id="gateway-url"
+                                            htmlName="url"
+                                            type="text"
+                                            inputMode="url"
+                                            size="lg"
                                             isRequired
                                             isDisabled={busy}
-                                            id="gateway-username"
-                                            htmlName="username"
-                                            size="lg"
-                                            value={username}
-                                            placeholder="输入用户名"
-                                            startIcon={UserIcon}
+                                            value={url}
+                                            placeholder={gateway.url}
+                                            description="仅连接你信任的服务器，应用将使用该服务器上的用户身份。"
+                                            startIcon={GlobeAltIcon}
                                             status={
-                                                fieldErrors.username
+                                                fieldErrors.url
                                                     ? {
                                                           type: "error",
                                                           message:
-                                                              fieldErrors.username,
+                                                              fieldErrors.url,
                                                       }
                                                     : undefined
                                             }
                                             onChange={(next) => {
-                                                setUsername(next);
-                                                if (fieldErrors.username)
+                                                setUrl(next);
+                                                setKey("");
+                                                setRegistering(false);
+                                                if (next.trim() !== address) {
+                                                    setChecked(undefined);
+                                                    setError("");
                                                     setFieldErrors((prev) => ({
                                                         ...prev,
-                                                        username: undefined,
+                                                        url: undefined,
+                                                        key: undefined,
                                                     }));
+                                                }
                                             }}
-                                            autoComplete="username"
                                             autoCapitalize="none"
                                             hasAutoCorrect={false}
                                             hasSpellCheck={false}
                                         />
-                                        <Field
-                                            label="密码"
-                                            inputID="gateway-password"
-                                            isRequired
-                                            isDisabled={busy}
-                                            status={
-                                                fieldErrors.password
-                                                    ? {
-                                                          type: "error",
-                                                          message:
-                                                              fieldErrors.password,
-                                                      }
-                                                    : undefined
-                                            }
-                                        >
-                                            <HStack
-                                                width="100%"
-                                                vAlign="center"
-                                                style={{ position: "relative" }}
-                                            >
-                                                <TextInput
-                                                    ref={passwordRef}
-                                                    id="gateway-password"
-                                                    htmlName="password"
-                                                    label="密码"
-                                                    isLabelHidden
-                                                    isRequired
-                                                    isDisabled={busy}
-                                                    type={
-                                                        showPassword
-                                                            ? "text"
-                                                            : "password"
-                                                    }
-                                                    size="lg"
-                                                    width="100%"
-                                                    controlStyle={{
-                                                        paddingInlineEnd:
-                                                            "var(--spacing-10)",
-                                                    }}
-                                                    status={
-                                                        fieldErrors.password
-                                                            ? {
-                                                                  type: "error",
-                                                                  message: "",
-                                                              }
-                                                            : undefined
-                                                    }
-                                                    value={password}
-                                                    onChange={(next) => {
-                                                        setPassword(next);
+                                    )}
+                                    {discovery ? null : registrationClosed ? (
+                                        <Banner
+                                            status="info"
+                                            title="服务器未开放注册"
+                                            description="请联系管理员创建账号，或使用已有账号登录。"
+                                        />
+                                    ) : (
+                                        <>
+                                            <TextInput
+                                                ref={usernameRef}
+                                                label="用户名"
+                                                isRequired
+                                                isDisabled={busy}
+                                                id="gateway-username"
+                                                htmlName="username"
+                                                size="lg"
+                                                value={username}
+                                                placeholder="输入用户名"
+                                                startIcon={UserIcon}
+                                                status={
+                                                    fieldErrors.username
+                                                        ? {
+                                                              type: "error",
+                                                              message:
+                                                                  fieldErrors.username,
+                                                          }
+                                                        : undefined
+                                                }
+                                                onChange={(next) => {
+                                                    setUsername(next);
+                                                    if (fieldErrors.username)
                                                         setFieldErrors(
                                                             (prev) => ({
                                                                 ...prev,
-                                                                password:
+                                                                username:
                                                                     undefined,
                                                             }),
                                                         );
-                                                    }}
-                                                    autoComplete={
-                                                        registration
-                                                            ? "new-password"
-                                                            : "current-password"
-                                                    }
-                                                    autoCapitalize="none"
-                                                    hasAutoCorrect={false}
-                                                    hasSpellCheck={false}
-                                                />
-                                                <IconButton
-                                                    type="button"
-                                                    label={
-                                                        showPassword
-                                                            ? "隐藏密码"
-                                                            : "显示密码"
-                                                    }
-                                                    tooltip={
-                                                        showPassword
-                                                            ? "隐藏密码"
-                                                            : "显示密码"
-                                                    }
-                                                    aria-pressed={showPassword}
-                                                    variant="ghost"
-                                                    size="sm"
-                                                    isDisabled={busy}
+                                                }}
+                                                autoComplete="username"
+                                                autoCapitalize="none"
+                                                hasAutoCorrect={false}
+                                                hasSpellCheck={false}
+                                            />
+                                            <Field
+                                                label="密码"
+                                                inputID="gateway-password"
+                                                isRequired
+                                                isDisabled={busy}
+                                                status={
+                                                    fieldErrors.password
+                                                        ? {
+                                                              type: "error",
+                                                              message:
+                                                                  fieldErrors.password,
+                                                          }
+                                                        : undefined
+                                                }
+                                            >
+                                                <HStack
+                                                    width="100%"
+                                                    vAlign="center"
                                                     style={{
-                                                        position: "absolute",
-                                                        insetInlineEnd:
-                                                            "var(--spacing-1)",
-                                                        top: "50%",
-                                                        transform:
-                                                            "translateY(-50%)",
-                                                        zIndex: 1,
+                                                        position: "relative",
                                                     }}
-                                                    icon={
-                                                        <Icon
-                                                            icon={
-                                                                showPassword
-                                                                    ? EyeSlashIcon
-                                                                    : EyeIcon
-                                                            }
-                                                            size="sm"
-                                                        />
-                                                    }
-                                                    onClick={() =>
-                                                        setShowPassword(
-                                                            !showPassword,
-                                                        )
-                                                    }
-                                                />
-                                            </HStack>
-                                        </Field>
-                                        {needsAdmin && (
-                                            <VStack gap={1}>
-                                                <TextInput
-                                                    ref={keyRef}
-                                                    id="gateway-bootstrap-key"
-                                                    htmlName="bootstrap-key"
-                                                    label="超级管理员 key"
-                                                    aria-describedby="gateway-bootstrap-key-hint"
-                                                    isRequired
-                                                    isDisabled={busy}
-                                                    type="password"
-                                                    value={key}
-                                                    onChange={(next) => {
-                                                        setKey(next);
-                                                        setFieldErrors(
-                                                            (prev) => ({
-                                                                ...prev,
-                                                                key: undefined,
-                                                            }),
-                                                        );
-                                                    }}
-                                                    autoComplete="one-time-code"
-                                                    hasAutoCorrect={false}
-                                                    autoCapitalize="none"
-                                                    status={
-                                                        fieldErrors.key
-                                                            ? {
-                                                                  type: "error",
-                                                                  message:
-                                                                      fieldErrors.key,
-                                                              }
-                                                            : undefined
-                                                    }
-                                                />
-                                                <Text
-                                                    id="gateway-bootstrap-key-hint"
-                                                    color="secondary"
-                                                    size="sm"
                                                 >
-                                                    在 Gateway
-                                                    启动日志中查找「首次超管注册
-                                                    key」。
-                                                </Text>
-                                            </VStack>
-                                        )}
-                                    </>
+                                                    <TextInput
+                                                        ref={passwordRef}
+                                                        id="gateway-password"
+                                                        htmlName="password"
+                                                        label="密码"
+                                                        isLabelHidden
+                                                        isRequired
+                                                        isDisabled={busy}
+                                                        type={
+                                                            showPassword
+                                                                ? "text"
+                                                                : "password"
+                                                        }
+                                                        size="lg"
+                                                        width="100%"
+                                                        controlStyle={{
+                                                            paddingInlineEnd:
+                                                                "var(--spacing-10)",
+                                                        }}
+                                                        status={
+                                                            fieldErrors.password
+                                                                ? {
+                                                                      type: "error",
+                                                                      message:
+                                                                          "",
+                                                                  }
+                                                                : undefined
+                                                        }
+                                                        value={password}
+                                                        onChange={(next) => {
+                                                            setPassword(next);
+                                                            setFieldErrors(
+                                                                (prev) => ({
+                                                                    ...prev,
+                                                                    password:
+                                                                        undefined,
+                                                                }),
+                                                            );
+                                                        }}
+                                                        autoComplete={
+                                                            registration
+                                                                ? "new-password"
+                                                                : "current-password"
+                                                        }
+                                                        autoCapitalize="none"
+                                                        hasAutoCorrect={false}
+                                                        hasSpellCheck={false}
+                                                    />
+                                                    <IconButton
+                                                        type="button"
+                                                        label={
+                                                            showPassword
+                                                                ? "隐藏密码"
+                                                                : "显示密码"
+                                                        }
+                                                        tooltip={
+                                                            showPassword
+                                                                ? "隐藏密码"
+                                                                : "显示密码"
+                                                        }
+                                                        aria-pressed={
+                                                            showPassword
+                                                        }
+                                                        variant="ghost"
+                                                        size="sm"
+                                                        isDisabled={busy}
+                                                        style={{
+                                                            position:
+                                                                "absolute",
+                                                            insetInlineEnd:
+                                                                "var(--spacing-1)",
+                                                            top: "50%",
+                                                            transform:
+                                                                "translateY(-50%)",
+                                                            zIndex: 1,
+                                                        }}
+                                                        icon={
+                                                            <Icon
+                                                                icon={
+                                                                    showPassword
+                                                                        ? EyeSlashIcon
+                                                                        : EyeIcon
+                                                                }
+                                                                size="sm"
+                                                            />
+                                                        }
+                                                        onClick={() =>
+                                                            setShowPassword(
+                                                                !showPassword,
+                                                            )
+                                                        }
+                                                    />
+                                                </HStack>
+                                            </Field>
+                                            {needsAdmin && (
+                                                <VStack gap={1}>
+                                                    <TextInput
+                                                        ref={keyRef}
+                                                        id="gateway-bootstrap-key"
+                                                        htmlName="bootstrap-key"
+                                                        label="超级管理员 key"
+                                                        aria-describedby="gateway-bootstrap-key-hint"
+                                                        isRequired
+                                                        isDisabled={busy}
+                                                        type="password"
+                                                        value={key}
+                                                        onChange={(next) => {
+                                                            setKey(next);
+                                                            setFieldErrors(
+                                                                (prev) => ({
+                                                                    ...prev,
+                                                                    key: undefined,
+                                                                }),
+                                                            );
+                                                        }}
+                                                        autoComplete="one-time-code"
+                                                        hasAutoCorrect={false}
+                                                        autoCapitalize="none"
+                                                        status={
+                                                            fieldErrors.key
+                                                                ? {
+                                                                      type: "error",
+                                                                      message:
+                                                                          fieldErrors.key,
+                                                                  }
+                                                                : undefined
+                                                        }
+                                                    />
+                                                    <Text
+                                                        id="gateway-bootstrap-key-hint"
+                                                        color="secondary"
+                                                        size="sm"
+                                                    >
+                                                        在 Gateway
+                                                        启动日志中查找「首次超管注册
+                                                        key」。
+                                                    </Text>
+                                                </VStack>
+                                            )}
+                                            <CheckboxInput
+                                                label="保持登录状态"
+                                                description="7 天内自动免登录，30 天后需重新验证密码"
+                                                htmlName="remember-me"
+                                                isOptional
+                                                isDisabled={busy}
+                                                value={rememberMe}
+                                                onChange={(checked) =>
+                                                    setRememberMe(checked)
+                                                }
+                                            />
+                                        </>
+                                    )}
+                                </FormLayout>
+                                {!checking && !registrationClosed && (
+                                    <Button
+                                        type="submit"
+                                        label={
+                                            busy
+                                                ? "正在连接…"
+                                                : connecting
+                                                  ? "连接服务器"
+                                                  : action
+                                        }
+                                        variant="primary"
+                                        size="lg"
+                                        width="100%"
+                                        isLoading={busy}
+                                    />
                                 )}
-                            </FormLayout>
-                            {!checking && !registrationClosed && (
-                                <Button
-                                    type="submit"
-                                    label={
-                                        busy
-                                            ? "正在连接…"
-                                            : connecting
-                                              ? "连接服务器"
-                                              : action
-                                    }
-                                    variant="primary"
-                                    size="lg"
-                                    width="100%"
-                                    isLoading={busy}
-                                />
-                            )}
-                            {!discovery && !needsAdmin && (
-                                <Button
-                                    type="button"
-                                    label={
-                                        registration ? "返回登录" : "注册账号"
-                                    }
-                                    variant="ghost"
-                                    onClick={() => void switchMode()}
-                                    isDisabled={busy}
-                                />
-                            )}
-                        </VStack>
+                                {!discovery && !needsAdmin && (
+                                    <Button
+                                        type="button"
+                                        label={
+                                            registration
+                                                ? "返回登录"
+                                                : "注册账号"
+                                        }
+                                        variant="ghost"
+                                        onClick={() => void switchMode()}
+                                        isDisabled={busy}
+                                    />
+                                )}
+                            </VStack>
+                        )}
                     </Card>
                 </VStack>
             </Center>

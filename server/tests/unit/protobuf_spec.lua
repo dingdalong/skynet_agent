@@ -98,7 +98,10 @@ describe("protobuf", function()
         assert.is_true(protobuf.load(AGENT_PROTO_DIR))
         protocol:init()
 
-        assert_round_trip("skynet.agent.v1.LoginReq", { username = "alice" }, { username = "alice" })
+        assert_round_trip(
+            "skynet.agent.v1.LoginReq",
+            { username = "alice" },
+            { username = "alice", remember_me = false })
         assert_round_trip("skynet.agent.v1.AgentChatReq", {
             session_id = "session-1",
             text = "你好",

@@ -13,6 +13,7 @@ public final class HostCore {
     private let documentURL: URL
     private let makeRuntime: (DispatchQueue, Int, Int) throws -> BusinessRuntime
     private let agentServices: AgentServices
+    private let credentials: CredentialStore
     private var suspended = false
     private var suspendedApps: [String] = []
     private var suspendedUser: [String: Any]?
@@ -31,6 +32,9 @@ public final class HostCore {
     private let builtins: URL
     private var catalogRevision = 0
     private var loggingIn = false
+    private var loggingOut = false
+    private var rememberSession = false
+    private var authState: [String: Any] = ["status": "idle"]
     private var systemRole = "user"
     private var permissionsRevision = 0
     private lazy var gateway = GatewaySession(builtins: builtins, queue: queue) { [weak self] event in
@@ -41,7 +45,22 @@ public final class HostCore {
             }
             self.systemRole = "user"
             for id in Array(self.apps.keys) { self.stopApp(id) }
-            if !self.suspended { self.endAccount() }
+            if !self.suspended && !self.stopped {
+                if !self.loggingOut {
+                    if let saved = self.credentials.load() {
+                        self.authState = [
+                            "status": "retry",
+                            "url": saved.url,
+                            "username": saved.username,
+                            "message": "与服务器的连接已断开",
+                        ]
+                    } else {
+                        self.authState = ["status": "idle"]
+                    }
+                }
+                self.rememberSession = false
+                self.endAccount()
+            }
         } else if event == "UserManagementChangedNtf" {
             self.refreshSystemRole()
         }
@@ -129,9 +148,11 @@ public final class HostCore {
 
     public init(
         dataRoot: URL, builtins: URL, launcher: URL? = nil, executable: URL? = nil,
-        installTimeouts: InstallTimeouts = InstallTimeouts()
+        installTimeouts: InstallTimeouts = InstallTimeouts(),
+        credentials: CredentialStore = KeychainCredentialStore()
     ) throws {
         self.installTimeouts = installTimeouts
+        self.credentials = credentials
         self.dataRoot = dataRoot
         self.builtins = builtins
         try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
@@ -407,9 +428,117 @@ public final class HostCore {
         }
     }
 
+    private func persistResumeToken(url: String, username: String) {
+        guard let token = gateway.currentResumeToken, !token.isEmpty else { return }
+        do {
+            try credentials.save(SavedLogin(url: url, username: username, token: token))
+        } catch {
+            report(error)
+        }
+    }
+
+    public func restore(completion: (() -> Void)? = nil) {
+        queue.async {
+            guard !self.stopped, !self.suspended, !self.loggingIn, self.gateway.user == nil else {
+                completion?()
+                return
+            }
+            guard let saved = self.credentials.load() else {
+                self.authState = ["status": "idle"]
+                self.publish()
+                completion?()
+                return
+            }
+            guard let url = try? ServerOrigin.gateway(saved.url),
+                let origin = try? ServerOrigin.parse(url)
+            else {
+                self.credentials.clear()
+                self.authState = ["status": "idle"]
+                self.publish()
+                completion?()
+                return
+            }
+            self.loggingIn = true
+            self.authState = ["status": "restoring", "url": url, "username": saved.username]
+            self.publish()
+            let finish: Reply = { result in
+                self.loggingIn = false
+                do {
+                    let user = try result.get()
+                    guard !self.stopped, !self.suspended else {
+                        throw failure("login", "登录已中断")
+                    }
+                    try self.beginAccount(user)
+                    self.rememberSession = true
+                    self.persistResumeToken(url: url, username: saved.username)
+                    self.authState = ["status": "idle"]
+                    self.refreshSystemRole()
+                    self.publish()
+                    completion?()
+                } catch {
+                    self.gateway.close()
+                    if (error as? HostError)?.code == "rejected" {
+                        self.credentials.clear()
+                        self.authState = [
+                            "status": "idle",
+                            "url": url,
+                            "username": saved.username,
+                            "message": String(describing: error),
+                        ]
+                    } else {
+                        self.authState = [
+                            "status": "retry",
+                            "url": url,
+                            "username": saved.username,
+                            "message": String(describing: error),
+                        ]
+                    }
+                    self.report(error)
+                    self.publish()
+                    completion?()
+                }
+            }
+            let connect: Reply = { approval in
+                self.queue.async {
+                    do {
+                        _ = try approval.get()
+                        guard !self.stopped, !self.suspended else { throw failure("login", "登录已中断") }
+                        try self.gateway.login(
+                            url: url, username: saved.username,
+                            credential: ["resume_token": saved.token], completion: finish)
+                    } catch { finish(.failure(error)) }
+                }
+            }
+            if origin.hasPrefix("wss://") {
+                self.agentServices.authorize(url, completion: connect)
+            } else {
+                connect(.success([:]))
+            }
+        }
+    }
+
     public func workspace(_ command: String, input: [String: Any] = [:], completion: Reply? = nil) {
         queue.async {
             do {
+                if command == "auth.retry" {
+                    if self.gateway.user != nil {
+                        completion?(.success(self.snapshot()))
+                        return
+                    }
+                    self.restore { completion?(.success(self.snapshot())) }
+                    return
+                }
+                if command == "auth.forget" {
+                    if self.gateway.user != nil {
+                        completion?(.success(self.snapshot()))
+                        return
+                    }
+                    self.credentials.clear()
+                    self.authState = ["status": "idle"]
+                    self.publish()
+                    completion?(.success(self.snapshot()))
+                    return
+                }
                 if ["login", "register", "registration.status"].contains(command) {
                     guard !self.loggingIn, self.gateway.user == nil, !self.suspended, !self.stopped,
                         let raw = input["url"] as? String
@@ -419,6 +548,7 @@ public final class HostCore {
                         in: CharacterSet(charactersIn: " \t\r\n\u{0b}\u{0c}"))
                     let status = command == "registration.status"
                     let password = input["password"] as? String ?? ""
+                    let rememberMe = (input["rememberMe"] as? Bool) ?? true
                     guard status || (1...32).contains(username.unicodeScalars.count) else {
                         throw failure("login", "用户名须为 1–32 个字符")
                     }
@@ -441,6 +571,13 @@ public final class HostCore {
                                         return
                                     }
                                     try self.beginAccount(user)
+                                    self.rememberSession = rememberMe
+                                    if rememberMe {
+                                        self.persistResumeToken(url: url, username: username)
+                                    } else {
+                                        self.credentials.clear()
+                                    }
+                                    self.authState = ["status": "idle"]
                                     self.refreshSystemRole()
                                     self.publish()
                                     completion?(.success(self.snapshot()))
@@ -467,7 +604,7 @@ public final class HostCore {
                                         : ["password": password]
                                     try self.gateway.login(
                                         url: url, username: username, credential: credential,
-                                        completion: finished)
+                                        rememberMe: rememberMe, completion: finished)
                                 }
                             } catch { finished(.failure(error)) }
                         }
@@ -481,8 +618,13 @@ public final class HostCore {
                 }
                 guard self.gateway.user != nil else { throw failure("login", "请先登录宿主应用") }
                 if command == "logout" {
+                    self.loggingOut = true
+                    self.rememberSession = false
+                    self.credentials.clear()
+                    self.authState = ["status": "idle"]
                     self.gateway.request("LoginLogoutReq", input: [:]) { _ in
                         self.gateway.close()
+                        self.loggingOut = false
                         completion?(.success(self.snapshot()))
                     }
                     return
@@ -867,6 +1009,7 @@ public final class HostCore {
             "preferences": preferences(),
             "capabilities": capabilities,
             "user": gateway.user as Any? ?? NSNull(),
+            "auth": authState,
             "apps": appCatalog.entries.values.sorted { $0.manifest.id < $1.manifest.id }.map(summary),
         ]
     }
@@ -1187,12 +1330,39 @@ public final class HostCore {
                     {
                         self.suspendedUser = nil
                         self.suspendedApps.removeAll()
+                        if self.rememberSession {
+                            self.persistResumeToken(url: url, username: username)
+                        }
+                        self.authState = ["status": "idle"]
                         self.refreshSystemRole()
                         for id in apps {
                             do { _ = try self.ensureApp(id) } catch { self.report(error, appId: id) }
                         }
                     } else {
                         self.gateway.close()
+                        if case .failure(let error) = result {
+                            if (error as? HostError)?.code == "rejected" {
+                                self.credentials.clear()
+                                self.authState = [
+                                    "status": "idle",
+                                    "url": url,
+                                    "username": username,
+                                    "message": String(describing: error),
+                                ]
+                            } else if self.rememberSession {
+                                self.authState = [
+                                    "status": "retry",
+                                    "url": url,
+                                    "username": username,
+                                    "message": String(describing: error),
+                                ]
+                            } else {
+                                self.authState = ["status": "idle"]
+                            }
+                        } else {
+                            self.authState = ["status": "idle"]
+                        }
+                        self.rememberSession = false
                         self.endAccount()
                     }
                     self.publish()

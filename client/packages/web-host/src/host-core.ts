@@ -1,6 +1,7 @@
 import type {
     AppSnapshot,
     AppSummary,
+    HostAuthState,
     HostCapabilities,
     HostSnapshot,
     Json,
@@ -10,7 +11,11 @@ import type {
 } from "@skynet/contracts";
 import { encodePacket } from "@skynet/app-sdk/platform";
 import { digest, type AppEntry } from "./app-catalog";
-import { GatewaySession, type ResumeCredential } from "./gateway-session";
+import {
+    createCookieAuthClient,
+    GatewaySession,
+    type AuthClient,
+} from "./gateway-session";
 import type { SocketFactory } from "./gateway-transport";
 import type { DocumentStore } from "./indexed-db-store";
 import { ResourceBroker } from "./resource-broker";
@@ -95,6 +100,10 @@ export class HostCore {
     #systemRole: SystemRole = "user";
     #permissionsRevision = 0;
     #catalogRevision = 0;
+    #auth: HostAuthState = { status: "idle" };
+    #loggingOut = false;
+    #lastUsername?: string;
+    private readonly auth: AuthClient;
 
     constructor(
         url: string,
@@ -105,10 +114,22 @@ export class HostCore {
         private readonly makeSocket: SocketFactory,
         private readonly emit: HostEvent,
         private readonly version: { version: string; build: string },
+        auth?: AuthClient,
     ) {
+        this.auth = auth ?? createCookieAuthClient(url);
         this.#workspace = initialWorkspace(this.known());
         this.gateway = new GatewaySession(url, makeSocket, (name) => {
-            if (name === "logout") void this.endAccount();
+            if (name === "logout") {
+                if (!this.#loggingOut && this.#account) {
+                    this.#auth = {
+                        status: "retry",
+                        url: this.gateway.url,
+                        username: this.#lastUsername,
+                        message: "与服务器的连接已断开",
+                    };
+                }
+                void this.endAccount();
+            }
             if (name === "UserManagementChangedNtf") void this.refreshRole();
             if (
                 name === "AppCenterChangedNtf" ||
@@ -161,6 +182,7 @@ export class HostCore {
     snapshot(): HostSnapshot {
         return {
             user: this.#account ? (this.gateway.user ?? null) : null,
+            auth: this.#auth,
             revision: this.#revision,
             workspace: this.#workspace,
             preferences: this.#preferences,
@@ -214,22 +236,59 @@ export class HostCore {
         this.emit("app", this.appSnapshot(actor));
     }
 
-    async restore(credential?: ResumeCredential) {
-        if (!credential?.username || !credential.token) return;
+    async restore() {
+        this.#auth = { status: "restoring" };
+        this.publish();
         try {
-            await this.startAccount(credential.username, {
-                resume_token: credential.token,
-            });
+            const result = await this.auth.resume();
+            if (result.ok) {
+                await this.startAccount(result.username, {
+                    session_ticket: result.ticket,
+                });
+                return;
+            }
+            if (result.state === "none") {
+                this.#auth = { status: "idle" };
+            } else if (result.state === "rejected") {
+                this.#lastUsername = undefined;
+                this.#auth = {
+                    status: "idle",
+                    url: this.gateway.url,
+                    message: result.message,
+                };
+            } else {
+                this.#auth = {
+                    status: "retry",
+                    url: this.gateway.url,
+                    username: this.#lastUsername,
+                    message: result.message ?? "暂时无法连接服务器，请稍后重试",
+                };
+            }
+            this.publish();
         } catch (error) {
-            if (error instanceof HostError && error.kind === "rejected")
-                this.emit("session.cleared", null);
+            if (error instanceof HostError && error.kind === "rejected") {
+                this.#lastUsername = undefined;
+                this.#auth = {
+                    status: "idle",
+                    url: this.gateway.url,
+                    message: message(error),
+                };
+            } else {
+                this.#auth = {
+                    status: "retry",
+                    url: this.gateway.url,
+                    username: this.#lastUsername,
+                    message: message(error),
+                };
+            }
             this.report("restore", error);
+            this.publish();
         }
     }
 
     private async startAccount(username: string, credential: Data) {
         await this.#accountClosing;
-        const token = await this.gateway.login(username, credential);
+        await this.gateway.login(username, credential);
         const user = this.gateway.user;
         const generation = this.gateway.generation;
         try {
@@ -243,6 +302,8 @@ export class HostCore {
             if (generation !== this.gateway.generation)
                 throw new HostError("network", "登录连接已中断");
             this.#account = { key, generation };
+            this.#lastUsername = username;
+            this.#auth = { status: "idle" };
             this.#preferences = saved
                 ? {
                       appearance: saved.appearance,
@@ -251,7 +312,6 @@ export class HostCore {
                   }
                 : { ...defaults };
             this.#workspace = initialWorkspace(this.known(), saved);
-            if (!credential.resume_token) this.emit("session.saved", token);
             this.publish();
             void this.refreshRole();
         } catch (error) {
@@ -311,6 +371,21 @@ export class HostCore {
     }
 
     private async applyCommand(name: string, input: Data) {
+        if (name === "auth.retry") {
+            if (this.#account) return this.snapshot();
+            await this.restore();
+            return this.snapshot();
+        }
+        if (name === "auth.forget") {
+            if (this.#account) return this.snapshot();
+            await this.auth
+                .logout()
+                .catch((error) => this.report("logout", error));
+            this.#lastUsername = undefined;
+            this.#auth = { status: "idle" };
+            this.publish();
+            return this.snapshot();
+        }
         if (["login", "register", "registration.status"].includes(name)) {
             if (input.url !== this.gateway.url)
                 throw new HostError("network", "Web 只能连接当前页面的网关");
@@ -321,22 +396,38 @@ export class HostCore {
                 typeof input.password !== "string"
             )
                 throw new HostError("login", "请填写用户名和密码");
-            const credential =
+            const rememberMe = input.rememberMe !== false;
+            const auth =
                 name === "register"
-                    ? {
-                          registration: {
-                              password: input.password,
-                              bootstrap_key: input.bootstrapKey ?? "",
-                          },
-                      }
-                    : { password: input.password };
-            await this.startAccount(input.username, credential);
+                    ? await this.auth.register(
+                          input.username,
+                          input.password,
+                          typeof input.bootstrapKey === "string"
+                              ? input.bootstrapKey
+                              : "",
+                          rememberMe,
+                      )
+                    : await this.auth.login(
+                          input.username,
+                          input.password,
+                          rememberMe,
+                      );
+            if (!auth.ok)
+                throw new HostError(
+                    auth.state === "unavailable" ? "unavailable" : "rejected",
+                    auth.message ?? "账号操作未完成",
+                );
+            await this.startAccount(auth.username, {
+                session_ticket: auth.ticket,
+            });
             return this.snapshot();
         }
         const account = this.#account;
         if (!account) throw new HostError("login", "请先登录");
         if (name === "logout") {
-            this.emit("session.cleared", null);
+            this.#loggingOut = true;
+            this.#lastUsername = undefined;
+            this.#auth = { status: "idle" };
             const closing = this.endAccount();
             try {
                 await this.gateway.request("LoginLogoutReq", {});
@@ -344,6 +435,10 @@ export class HostCore {
                 this.report("logout", error);
             } finally {
                 this.gateway.close();
+                await this.auth
+                    .logout()
+                    .catch((error) => this.report("logout", error));
+                this.#loggingOut = false;
             }
             await closing;
             return this.snapshot();
