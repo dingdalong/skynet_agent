@@ -28,6 +28,7 @@ import type {
     WorkspaceHostMessage,
 } from "@skynet/contracts";
 import { tokens, hostTheme } from "@skynet/tokens";
+import { installNativeInteraction } from "../../../packages/tokens/native-interaction";
 import { installAutoHideScrollbars } from "../../../packages/tokens/scrollbars";
 import "@astryxdesign/core/reset.css";
 import "@astryxdesign/core/astryx.css";
@@ -108,6 +109,7 @@ export function WorkspaceShell({
     const [previews, setPreviews] = useState<Record<string, string>>({});
 
     useEffect(() => installAutoHideScrollbars(), []);
+    useEffect(() => installNativeInteraction(), []);
 
     useLayoutEffect(() => {
         const surfaces = (event: Event) =>

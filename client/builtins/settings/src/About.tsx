@@ -156,7 +156,12 @@ export function About({
                         <Text type="label" weight="semibold" maxLines={1}>
                             {row.name}
                         </Text>
-                        <Text type="supporting" size="xsm" color="secondary">
+                        <Text
+                            type="supporting"
+                            size="xsm"
+                            color="secondary"
+                            data-selectable="true"
+                        >
                             {row.id}
                         </Text>
                     </VStack>
@@ -166,7 +171,7 @@ export function About({
                 key: "localVersion",
                 header: "客户端",
                 renderCell: (row: AboutAppRow) => (
-                    <Text size="sm" hasTabularNumbers>
+                    <Text size="sm" hasTabularNumbers data-selectable="true">
                         {row.localVersion}
                     </Text>
                 ),
@@ -175,7 +180,7 @@ export function About({
                 key: "serverVersion",
                 header: "服务端",
                 renderCell: (row: AboutAppRow) => (
-                    <Text size="sm" hasTabularNumbers>
+                    <Text size="sm" hasTabularNumbers data-selectable="true">
                         {row.serverVersion}
                     </Text>
                 ),
@@ -281,7 +286,7 @@ export function About({
 
                     <Divider />
 
-                    <MetadataList>
+                    <MetadataList data-selectable="true">
                         <MetadataListItem label="Gateway">
                             <HStack gap={1.5} vAlign="center">
                                 <StatusDot
@@ -327,6 +332,7 @@ export function About({
 
             {error && (
                 <Banner
+                    data-selectable="true"
                     status="error"
                     title="读取服务端版本失败"
                     description={error}
@@ -375,6 +381,7 @@ export function About({
                         density="compact"
                         hasDividers
                         edge="flush"
+                        data-selectable="true"
                     >
                         {visibleRows.map((row) => (
                             <ListItem

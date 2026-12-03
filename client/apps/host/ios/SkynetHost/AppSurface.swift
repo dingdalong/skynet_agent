@@ -108,9 +108,8 @@ final class AppSurface: UIView, WKNavigationDelegate {
         configuration.userContentController = controller
         configuration.websiteDataStore = .nonPersistent()
         configuration.setURLSchemeHandler(AppAssets(entry: entry), forURLScheme: "skynet-app")
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.suppressesIncrementalRendering = true
-        let web = WKWebView(frame: bounds, configuration: configuration)
+        let web = AppWebView(frame: bounds, configuration: configuration)
         web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         web.navigationDelegate = self
         web.isOpaque = false
@@ -124,7 +123,6 @@ final class AppSurface: UIView, WKNavigationDelegate {
         web.scrollView.showsHorizontalScrollIndicator = false
         web.scrollView.keyboardDismissMode = .interactive
         web.scrollView.bounces = false
-        web.allowsLinkPreview = false
         #if DEBUG
             if #available(iOS 16.4, *) { web.isInspectable = true }
         #endif

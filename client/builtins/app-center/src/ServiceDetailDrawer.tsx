@@ -80,6 +80,7 @@ function CopyableValue({
                 maxLines={2}
                 wordBreak="break-all"
                 hasTruncateTooltip
+                data-selectable="true"
             >
                 {display}
             </Text>
@@ -208,6 +209,7 @@ export function ServiceDetailDrawer({
                                 {(status.failed ||
                                     active.transition === "unavailable") && (
                                     <Banner
+                                        data-selectable="true"
                                         status="error"
                                         container="card"
                                         title={status.label}
@@ -234,7 +236,7 @@ export function ServiceDetailDrawer({
                                                     label="待处理"
                                                 />
                                             </HStack>
-                                            <MetadataList>
+                                            <MetadataList data-selectable="true">
                                                 <MetadataListItem label="申请名称">
                                                     {active.pending.name || "—"}
                                                 </MetadataListItem>
@@ -298,7 +300,10 @@ export function ServiceDetailDrawer({
                                     </Card>
                                 )}
 
-                                <MetadataList title="运行状态">
+                                <MetadataList
+                                    title="运行状态"
+                                    data-selectable="true"
+                                >
                                     <MetadataListItem label="服务状态">
                                         <HStack gap={1.5} vAlign="center">
                                             <StatusDot
@@ -337,7 +342,10 @@ export function ServiceDetailDrawer({
                                 </MetadataList>
 
                                 {active.approved && (
-                                    <MetadataList title="已批准版本">
+                                    <MetadataList
+                                        title="已批准版本"
+                                        data-selectable="true"
+                                    >
                                         <MetadataListItem label="批准名称">
                                             {active.approved.name ||
                                                 displayName}
@@ -363,7 +371,10 @@ export function ServiceDetailDrawer({
                                 )}
 
                                 {active.last && (
-                                    <MetadataList title="最近审批记录">
+                                    <MetadataList
+                                        title="最近审批记录"
+                                        data-selectable="true"
+                                    >
                                         <MetadataListItem label="审批结果">
                                             <Badge
                                                 variant={

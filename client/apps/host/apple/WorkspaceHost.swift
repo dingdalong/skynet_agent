@@ -223,7 +223,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             AppAssets(bundledWorkspace: Bundle.main.resourceURL!.appendingPathComponent("workspace")),
             forURLScheme: "skynet-host")
         config.userContentController.addScriptMessageHandler(messages, contentWorld: .page, name: "workspace")
-        web = WKWebView(frame: .zero, configuration: config)
+        web = AppWebView(frame: .zero, configuration: config)
         super.init(frame: frame)
         messages.host = self
         web.navigationDelegate = self
@@ -239,7 +239,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             web.scrollView.isScrollEnabled = false
             web.scrollView.showsVerticalScrollIndicator = false
             web.scrollView.showsHorizontalScrollIndicator = false
-            web.allowsLinkPreview = false
+            web.scrollView.bounces = false
             web.accessibilityIdentifier = "workspace-shell"
         #endif
         addSubview(web)

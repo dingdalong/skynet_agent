@@ -3,6 +3,27 @@ import { editor, openAgent } from "./web-test-support.mjs";
 
 export async function verifyWorkspace(page) {
     await openAgent(page);
+    const agentFrame = await (
+        await page.locator('iframe[title="Agent"]').elementHandle()
+    ).contentFrame();
+    const composerInteraction = await agentFrame.evaluate(() => {
+        const input = document.querySelector("textarea, input");
+        if (!input) return null;
+        const ctx = new MouseEvent("contextmenu", {
+            bubbles: true,
+            cancelable: true,
+        });
+        input.dispatchEvent(ctx);
+        return {
+            userSelect:
+                getComputedStyle(input).userSelect ||
+                getComputedStyle(input).webkitUserSelect,
+            contextBlocked: ctx.defaultPrevented,
+        };
+    });
+    assert(composerInteraction);
+    assert.equal(composerInteraction.userSelect, "text");
+    assert.equal(composerInteraction.contextBlocked, false);
     const palette = page.getByPlaceholder("搜索应用、分屏或工作区命令…");
     await editor(page).click();
     await page.keyboard.press("Control+k");
@@ -70,10 +91,64 @@ export async function verifyWorkspace(page) {
     );
 
     await page.getByRole("button", { name: "返回桌面", exact: true }).click();
+    const desktopInteraction = await page.evaluate(() => {
+        const bodyStyle = getComputedStyle(document.body);
+        const target =
+            document.querySelector('[data-drop-area="desktop"]') ??
+            document.body;
+        const ctx = new MouseEvent("contextmenu", {
+            bubbles: true,
+            cancelable: true,
+        });
+        target.dispatchEvent(ctx);
+        const drag = new Event("dragstart", {
+            bubbles: true,
+            cancelable: true,
+        });
+        target.dispatchEvent(drag);
+        return {
+            userSelect: bodyStyle.userSelect || bodyStyle.webkitUserSelect,
+            contextBlocked: ctx.defaultPrevented,
+            dragBlocked: drag.defaultPrevented,
+        };
+    });
+    assert.equal(desktopInteraction.userSelect, "none");
+    assert.equal(desktopInteraction.contextBlocked, true);
+    assert.equal(desktopInteraction.dragBlocked, true);
+
     await page.getByRole("button", { name: "应用中心", exact: true }).click();
     const center = page.frameLocator('iframe[title="应用中心"]');
     await center.getByRole("heading", { name: "探索", exact: true }).waitFor();
     await center.getByText("此设备仅浏览", { exact: true }).waitFor();
+    const centerFrame = await (
+        await page.locator('iframe[title="应用中心"]').elementHandle()
+    ).contentFrame();
+    const coverInteraction = await centerFrame.evaluate(() => {
+        const img = document.querySelector("[data-discover-app] img");
+        if (!img) return null;
+        const ctx = new MouseEvent("contextmenu", {
+            bubbles: true,
+            cancelable: true,
+        });
+        img.dispatchEvent(ctx);
+        const drag = new Event("dragstart", {
+            bubbles: true,
+            cancelable: true,
+        });
+        img.dispatchEvent(drag);
+        return {
+            userSelect:
+                getComputedStyle(img).userSelect ||
+                getComputedStyle(img).webkitUserSelect,
+            contextBlocked: ctx.defaultPrevented,
+            dragBlocked: drag.defaultPrevented,
+        };
+    });
+    assert(coverInteraction);
+    assert.equal(coverInteraction.userSelect, "none");
+    assert.equal(coverInteraction.contextBlocked, true);
+    assert.equal(coverInteraction.dragBlocked, true);
+
     await center
         .locator('[data-discover-app="calendar"]')
         .getByRole("heading", { name: "日历", exact: true })
@@ -81,6 +156,14 @@ export async function verifyWorkspace(page) {
     await center
         .getByRole("heading", { name: "权限与隐私", exact: true })
         .waitFor();
+    const appDetailSelectable = await centerFrame.evaluate(() => {
+        const meta = document.querySelector('[data-selectable="true"]');
+        return meta
+            ? getComputedStyle(meta).userSelect ||
+                  getComputedStyle(meta).webkitUserSelect
+            : null;
+    });
+    assert.equal(appDetailSelectable, "text");
     assert.equal(
         await center
             .getByRole("button", { name: "服务管理", exact: true })

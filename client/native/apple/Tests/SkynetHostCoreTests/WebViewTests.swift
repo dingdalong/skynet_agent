@@ -1251,6 +1251,93 @@ final class WebViewTests: XCTestCase {
         try await agent.waitForPresentation(1)
         XCTAssertEqual(agent.presentations[0]["dark"] as? Bool, true)
     }
+
+    func testNativeAppWebViewInteractionBaseline() async throws {
+        _ = NSApplication.shared
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let workspace = tests.appendingPathComponent("../../../../dist/workspace").standardizedFileURL
+        config.setURLSchemeHandler(AppAssets(bundledWorkspace: workspace), forURLScheme: "skynet-host")
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: """
+                    const apps = [{id:'agent', name:'Agent', builtin:true}, {id:'settings', name:'设置', builtin:true}];
+                    const snapshot = {
+                        revision:1, user:{userId:'test', username:'测试', url:'ws://localhost'}, apps, capabilities:{splitView:true},
+                        preferences:{appearance:'light', wallpaper:'coast', reduceMotion:true},
+                        workspace:{mode:'desktop', panes:[], recent:[], ratio:0.5, desktop:['agent'], dock:['settings']}
+                    };
+                    window.webkit = {messageHandlers:{workspace:{postMessage:async ({kind}) =>
+                        kind === 'initial' ? snapshot : null}}};
+                    """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let web = AppWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 780), configuration: config)
+        defer { web.stopLoading() }
+        XCTAssertFalse(web.allowsLinkPreview)
+        XCTAssertFalse(web.allowsBackForwardNavigationGestures)
+        XCTAssertFalse(web.allowsMagnification)
+        XCTAssertFalse(web.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
+        XCTAssertFalse(web.configuration.preferences.isElementFullscreenEnabled)
+
+        let menu = NSMenu(title: "Context")
+        let reloadItem = NSMenuItem(title: "重新载入", action: nil, keyEquivalent: "")
+        reloadItem.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierReload")
+        let downloadImg = NSMenuItem(title: "存储图像", action: nil, keyEquivalent: "")
+        downloadImg.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierDownloadImage")
+        let copyItem = NSMenuItem(title: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+        copyItem.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierCopy")
+        let pasteItem = NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "")
+        pasteItem.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierPaste")
+        let inspectItem = NSMenuItem(title: "检查元素", action: nil, keyEquivalent: "")
+        inspectItem.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierInspectElement")
+        menu.addItem(.separator())
+        menu.addItem(reloadItem)
+        menu.addItem(.separator())
+        menu.addItem(copyItem)
+        menu.addItem(.separator())
+        menu.addItem(.separator())
+        menu.addItem(downloadImg)
+        menu.addItem(pasteItem)
+        menu.addItem(inspectItem)
+        menu.addItem(.separator())
+        AppWebView.sanitizeContextMenu(menu)
+        XCTAssertEqual(menu.items.map(\.title), ["拷贝", "", "粘贴"])
+
+        web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
+        let readyCondition = "document.querySelector('[data-launcher-button]') !== null"
+        for _ in 0..<60 {
+            if (try? await web.evaluateJavaScript(readyCondition)) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let checks =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const bodyStyle = getComputedStyle(document.body);
+                    const label = document.querySelector('[data-drop-area="desktop"]');
+                    const ctx = new MouseEvent('contextmenu', {bubbles: true, cancelable: true});
+                    label.dispatchEvent(ctx);
+                    const drag = new Event('dragstart', {bubbles: true, cancelable: true});
+                    label.dispatchEvent(drag);
+                    const saveKey = new KeyboardEvent('keydown', {key: 's', metaKey: true, bubbles: true, cancelable: true});
+                    label.dispatchEvent(saveKey);
+                    const selectAllKey = new KeyboardEvent('keydown', {key: 'a', metaKey: true, bubbles: true, cancelable: true});
+                    label.dispatchEvent(selectAllKey);
+                    return {
+                        userSelect: bodyStyle.webkitUserSelect || bodyStyle.userSelect,
+                        contextBlocked: ctx.defaultPrevented,
+                        dragBlocked: drag.defaultPrevented,
+                        saveBlocked: saveKey.defaultPrevented,
+                        selectAllBlocked: selectAllKey.defaultPrevented
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(checks?["userSelect"] as? String, "none")
+        XCTAssertEqual(checks?["contextBlocked"] as? Bool, true)
+        XCTAssertEqual(checks?["dragBlocked"] as? Bool, true)
+        XCTAssertEqual(checks?["saveBlocked"] as? Bool, true)
+        XCTAssertEqual(checks?["selectAllBlocked"] as? Bool, true)
+    }
 }
 
 @MainActor

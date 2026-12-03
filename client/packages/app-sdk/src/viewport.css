@@ -4,6 +4,68 @@ body,
     min-height: 100%;
 }
 
+/* Native-app interaction baseline: keep UI chrome non-selectable and media non-draggable;
+   inputs, code blocks, and explicit [data-selectable="true"] content remain selectable. */
+html,
+body {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+    cursor: default;
+}
+
+img,
+picture,
+svg {
+    -webkit-user-drag: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+input:not(
+    [type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="button"],
+    [type="submit"],
+    [type="reset"],
+    [type="color"],
+    [type="file"]
+),
+textarea,
+[contenteditable]:not([contenteditable="false"]) {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+    cursor: text;
+}
+
+pre,
+code,
+[data-selectable="true"],
+[data-selectable="true"] * {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+}
+
+pre,
+code,
+[data-selectable="true"] {
+    cursor: auto;
+}
+
+:is(button, [role="button"], [role="menuitem"], [role="tab"]),
+:is(button, [role="button"], [role="menuitem"], [role="tab"]) *,
+[data-selectable="true"] :is(img, picture, svg, .agent-diff-gutter) {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+
 /* Minimal, theme-aware auto-hiding scrollbars (desktop) */
 *,
 *::before,

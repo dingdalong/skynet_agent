@@ -36,6 +36,7 @@ export function AppDetail({
             </HStack>
             {entry.status === "failed" && (
                 <Banner
+                    data-selectable="true"
                     status="error"
                     title="应用运行异常"
                     description={[entry.error, "在后台列表关闭应用后重新打开。"]
@@ -93,7 +94,7 @@ export function AppDetail({
                     )}
                 </VStack>
             </Section>
-            <MetadataList title="信息">
+            <MetadataList title="信息" data-selectable="true">
                 <MetadataListItem label="应用标识">{entry.id}</MetadataListItem>
                 <MetadataListItem label="版本">
                     {entry.version}

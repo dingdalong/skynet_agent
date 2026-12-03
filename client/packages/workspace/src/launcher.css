@@ -105,17 +105,9 @@
 
 [data-launcher-button] {
     position: relative;
-    -webkit-user-select: none;
-    user-select: none;
-}
-
-[data-overview-card] {
-    -webkit-user-select: none;
-    user-select: none;
 }
 
 [data-overview-card] img {
-    -webkit-user-drag: none;
     pointer-events: none;
 }
 

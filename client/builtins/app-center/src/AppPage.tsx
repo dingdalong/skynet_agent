@@ -202,7 +202,9 @@ export function AppPage({
             <Section variant="muted" padding={4}>
                 <VStack gap={2}>
                     <Heading level={3}>简介</Heading>
-                    <Text>{description || "该应用尚未提供简介。"}</Text>
+                    <Text data-selectable="true">
+                        {description || "该应用尚未提供简介。"}
+                    </Text>
                 </VStack>
             </Section>
             <Section padding={4}>
@@ -233,7 +235,7 @@ export function AppPage({
                     )}
                 </VStack>
             </Section>
-            <MetadataList title="信息">
+            <MetadataList title="信息" data-selectable="true">
                 <MetadataListItem label="应用标识">
                     {item.appId}
                 </MetadataListItem>

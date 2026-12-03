@@ -139,9 +139,8 @@ final class AppSurface: NSView, WKNavigationDelegate {
         config.userContentController = controller
         config.websiteDataStore = .nonPersistent()
         config.setURLSchemeHandler(AppAssets(entry: entry), forURLScheme: "skynet-app")
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.suppressesIncrementalRendering = true
-        let web = WKWebView(frame: bounds, configuration: config)
+        let web = AppWebView(frame: bounds, configuration: config)
         web.wantsLayer = true
         web.autoresizingMask = [.width, .height]
         web.navigationDelegate = self

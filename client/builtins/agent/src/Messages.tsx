@@ -410,7 +410,10 @@ export function MessageRow({
         >
             {user && message.content && (
                 <ChatMessageBubble variant="filled" metadata={metadata}>
-                    <ChatTokenizedText className="user-message">
+                    <ChatTokenizedText
+                        className="user-message"
+                        data-selectable="true"
+                    >
                         {message.content}
                     </ChatTokenizedText>
                 </ChatMessageBubble>
@@ -422,7 +425,7 @@ export function MessageRow({
                     width="100%"
                     metadata={metadata}
                 >
-                    <VStack gap={5}>
+                    <VStack gap={5} data-selectable="true">
                         {assistantSteps(parts).map((step) => (
                             <VStack key={partKey(step[0])} gap={1}>
                                 {step.map((part) => {
