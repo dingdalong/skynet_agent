@@ -45,6 +45,7 @@ services:
       CLIENT_PACKAGE_ROOT: /client-packages
       AGENT_STORAGE_LIMIT_MIB: ${AGENT_STORAGE_LIMIT_MIB:-}
       AGENT_TOOL_TCP_PORTS: ${AGENT_TOOL_TCP_PORTS:-53,80,443}
+      WEB_CLIENT_PORT: ${WEB_CLIENT_PORT:-18788}
       APP_INSTANCES: ${APP_INSTANCES:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

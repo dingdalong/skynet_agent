@@ -106,7 +106,7 @@ FROM app AS agent
 COPY --from=luaposix /opt/posix ./luaclib
 ENV APP_SCHEMA=agent/schema.proto AGENT_WORKSPACE_ROOT=/work AGENT_SANDBOX_BACKEND=landlock AGENT_PROJECT_CONTAINERS=1
 RUN apt-get update && apt-get install -y --no-install-recommends git python3 && rm -rf /var/lib/apt/lists/* \
-    && install -d -o 65532 -g 65532 /work
+    && install -d -o 65532 -g 65532 /work /run/skynet-web-host
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
 COPY --from=build /opt/skynet/server/bin ./bin
 COPY server/3rd/lua-openai ./3rd/lua-openai
@@ -120,6 +120,19 @@ RUN --mount=type=bind,source=server/deploy/stamp-version.sh,target=/tmp/stamp-ve
     sh /tmp/stamp-version.sh src/service/app/agent/VERSION
 USER 65532:65532
 COPY server/3rd/luaposix/LICENSE /usr/share/doc/luaposix/copyright
+
+FROM node:26.7.0-trixie-slim AS agent-browser
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+WORKDIR /opt/skynet/browser
+RUN npm install --no-save --omit=dev playwright-core@1.64.1 \
+    && node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
+    && apt-get update && apt-get install -y --no-install-recommends fonts-wqy-microhei \
+    && rm -rf /var/lib/apt/lists/* /root/.npm \
+    && chmod -R a+rX /ms-playwright \
+    && install -d -o 65532 -g 65532 /run/skynet-web-host
+COPY server/deploy/browser/*.mjs ./
+USER 65532:65532
+ENTRYPOINT ["node", "/opt/skynet/browser/daemon.mjs"]
 
 FROM app AS echo-fixture
 ENV APP_SCHEMA=echo.proto APP_INSTANCES=1

@@ -13,10 +13,11 @@ local wire = require("deploy.project.wire")
 local project = assert(os.getenv("APP_PROJECT"))
 local manifest = "deploy/agent/compose.yaml"
 local owner_label, key_label = "io.skynet.project-executor", "io.skynet.workspace"
+local service_label = "com.docker.compose.service"
 local leases, handlers, pending = {}, {}, {}
 
-local function owned(key)
-    return engine.list({ [owner_label] = project, [key_label] = key })
+local function owned(key, service)
+    return engine.list({ [owner_label] = project, [key_label] = key, [service_label] = service })
 end
 
 -- 保持项目标识的既有字节表示：JSON 字符串对、逗号空格、非 ASCII 的 UTF-16 转义。
@@ -41,13 +42,30 @@ local function project_key(header)
     return assert(assert(command.run({ "sha256sum" }, data)):match("^(%x+)"))
 end
 
-local function start_workspace(group, image, key, header)
-    local display = header.project_name
+local function project_slug(display)
     assert(type(display) == "string" and #display <= 255 and display:match("%S") and not display:find("%c"),
         "无效的项目名称")
     local latin = assert(command.run({ "uconv", "-x", "NFKC; Han-Latin; Latin-ASCII; Lower" }, display))
     local slug = latin:gsub("[^a-z0-9]+", "-"):gsub("^-", ""):sub(1, 48):gsub("-$", "")
     if slug == "" then slug = "workspace" end
+    return slug
+end
+
+local function remove_service(key, service)
+    for _, item in ipairs(owned(key, service)) do
+        engine.remove(item.Id, true, true, true)
+    end
+end
+
+local function remove_project(key)
+    remove_service(key, "browser")
+    remove_service(key, "workspace")
+    leases[key] = nil
+end
+
+local function start_workspace(group, image, key, header)
+    local display = header.project_name
+    local slug = project_slug(display)
     local env = {
         AGENT_BUILD_IMAGE = image,
         WORKSPACE_KEY = key,
@@ -60,9 +78,10 @@ local function start_workspace(group, image, key, header)
             local result = compose.run(group, manifest,
                 { "run", "--detach", "--no-deps", "-T", "--interactive=false", "--name", name, "workspace" }, nil, env)
             local record = engine.inspect(name, true)
-            if record and engine.matches(record.Config.Labels, { [owner_label] = project, [key_label] = key }) then
+            if record and engine.matches(record.Config.Labels,
+                    { [owner_label] = project, [key_label] = key, [service_label] = "workspace" }) then
                 if result and record.State.Running then return record.Id end
-                engine.remove(record.Id, true, true)
+                engine.remove(record.Id, true, true, true)
                 error("项目容器启动失败")
             end
             assert(record, "项目容器创建失败")
@@ -71,36 +90,111 @@ local function start_workspace(group, image, key, header)
     error("项目容器名称已被占用")
 end
 
+local function start_browser(group, key, workspace_cid, header)
+    local display = header.project_name
+    local slug = project_slug(display)
+    local env = {
+        APP_PROJECT = project,
+        WORKSPACE_KEY = key,
+        WORKSPACE_PROJECT_NAME = display,
+        BROWSER_WORKSPACE_CONTAINER = workspace_cid,
+        WEB_CLIENT_PORT = os.getenv("WEB_CLIENT_PORT") or "",
+        AGENT_TOOL_TCP_PORTS = os.getenv("AGENT_TOOL_TCP_PORTS") or "53,80,443"
+    }
+    for length = 4, #key, 4 do
+        local name = slug .. "-browser-" .. key:sub(1, length)
+        if not engine.inspect(name, true) then
+            local result = compose.run(group, manifest,
+                { "--profile", "browser", "run", "--detach", "--no-deps", "-T", "--interactive=false",
+                    "--name", name, "browser" }, nil, env)
+            local record = engine.inspect(name, true)
+            if record and engine.matches(record.Config.Labels,
+                    { [owner_label] = project, [key_label] = key, [service_label] = "browser" }) then
+                if result and record.State.Running then return record.Id end
+                engine.remove(record.Id, true, true, true)
+                error("浏览器容器启动失败")
+            end
+            assert(record, "浏览器容器创建失败")
+        end
+    end
+    error("浏览器容器名称已被占用")
+end
+
 -- 主管进程串行分配容器；每条命令的双向数据流在独立子进程中处理。
-local function acquire(header, key)
+local function acquire_agent()
     local app = engine.inspect(project .. "-app-agent")
     local labels = app.Config.Labels
     assert(app.State.Running and engine.matches(labels, {
-        ["io.skynet.project"] = project, ["com.docker.compose.service"] = "agent" }), "Agent 未运行")
-    local record = owned(key)[1]
+        ["io.skynet.project"] = project, [service_label] = "agent" }), "Agent 未运行")
+    return app, labels["com.docker.compose.project"]
+end
+
+local function acquire_workspace(app, group, header, key)
+    local record = owned(key, "workspace")[1]
     if record and record.ImageID ~= app.Image then
-        local old = leases[record.Id]
+        local old = leases[key]
         assert(not old or old.active == 0, "上一版本的项目操作正在结束")
-        engine.remove(record.Id, true, true)
-        leases[record.Id], record = nil, nil
+        remove_project(key)
+        record = nil
     end
     local cid
     if record then
         cid = record.Id
-        if record.State ~= "running" then engine.start(cid) end
+        if record.State ~= "running" then
+            -- 工作容器停止后网络命名空间会重建，旧浏览器容器必须一并重建。
+            remove_service(key, "browser")
+            engine.start(cid)
+        end
     else
-        cid = start_workspace(labels["com.docker.compose.project"], app.Image, key, header)
+        remove_service(key, "browser")
+        cid = start_workspace(group, app.Image, key, header)
     end
-    leases[cid] = leases[cid] or { active = 0, last_used = stream.now() }
+    local lease = leases[key] or { active = 0, last_used = stream.now() }
+    lease.workspace = cid
+    leases[key] = lease
     return cid
 end
 
+local function acquire_browser(group, workspace_cid, header, key)
+    local ok, image_id = pcall(engine.image_id, project .. "-agent-browser:local")
+    assert(ok and image_id, "浏览器执行镜像未构建")
+    local record = owned(key, "browser")[1]
+    if record then
+        local detail = engine.inspect(record.Id, true)
+        local expected_net = "container:" .. workspace_cid
+        if not detail or detail.Image ~= image_id or detail.HostConfig.NetworkMode ~= expected_net
+            or not detail.State.Running then
+            local old = leases[key]
+            if detail and detail.Image ~= image_id then
+                assert(not old or old.active == 0, "上一版本的浏览器操作正在结束")
+            end
+            engine.remove(record.Id, true, true, true)
+            record = nil
+        end
+    end
+    local cid = record and record.Id or start_browser(group, key, workspace_cid, header)
+    leases[key].browser = cid
+    return cid
+end
+
+local function acquire(header, key)
+    local app, group = acquire_agent()
+    local workspace_cid = acquire_workspace(app, group, header, key)
+    if header.task and header.task.kind == "browser" then
+        return acquire_browser(group, workspace_cid, header, key)
+    end
+    return workspace_cid
+end
+
 local function execute(client, cid, task)
+    local cmd = task.kind == "browser"
+        and { "node", "/opt/skynet/browser/client.mjs" }
+        or { "/opt/skynet/server/bin/lua", "/opt/skynet/server/deploy/project/task.lua" }
     local eid = engine.request("POST", "/containers/" .. cid .. "/exec", {
         AttachStdin = true,
         AttachStdout = true,
         AttachStderr = true,
-        Cmd = { "/opt/skynet/server/bin/lua", "/opt/skynet/server/deploy/project/task.lua" }
+        Cmd = cmd
     }).Id
     local remote = stream.connect(engine.socket)
     local body = '{"Detach":false,"Tty":false}'
@@ -150,10 +244,7 @@ end
 local function dispatch(listener, fd, header)
     local key = project_key(header)
     if header.release then
-        for _, item in ipairs(owned(key)) do
-            engine.remove(item.Id, true, true)
-            leases[item.Id] = nil
-        end
+        remove_project(key)
         wire.frame(fd, 3, "\0")
         return
     end
@@ -167,8 +258,8 @@ local function dispatch(listener, fd, header)
         if ok then pcall(wire.frame, fd, 3, string.char(code & 255)) else fail(fd, code) end
         os.exit(0, false)
     end
-    handlers[pid] = cid
-    leases[cid].active = leases[cid].active + 1
+    handlers[pid] = key
+    leases[key].active = leases[key].active + 1
 end
 
 local function reap()
@@ -180,10 +271,9 @@ local function reap()
         handlers[pid] = nil
         if lease then lease.active, lease.last_used = lease.active - 1, stream.now() end
     end
-    for cid, lease in pairs(leases) do
+    for key, lease in pairs(leases) do
         if lease.active == 0 and stream.now() - lease.last_used >= 60 then
-            engine.remove(cid, true, true)
-            leases[cid] = nil
+            remove_project(key)
         end
     end
 end
@@ -207,7 +297,9 @@ local function receive(listener, fd, state)
 end
 
 local function remove_all()
-    for _, item in ipairs(owned()) do engine.remove(item.Id, true, true) end
+    for _, item in ipairs(owned(nil, "browser")) do engine.remove(item.Id, true, true, true) end
+    for _, item in ipairs(owned(nil, "workspace")) do engine.remove(item.Id, true, true, true) end
+    for _, item in ipairs(owned()) do engine.remove(item.Id, true, true, true) end
 end
 
 json.encode_escape_forward_slash(false)

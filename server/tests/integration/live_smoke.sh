@@ -60,6 +60,7 @@ cleanup() {
     APP_PROJECT="$COMPOSE_PROJECT_NAME" docker compose -p "$COMPOSE_PROJECT_NAME-app-agent" \
         -f server/deploy/agent/compose.yaml down --volumes || cleanup_failed=1
     docker image rm "$COMPOSE_PROJECT_NAME-project-executor:local" >/dev/null 2>&1 || true
+    docker image rm "$COMPOSE_PROJECT_NAME-agent-browser:local" >/dev/null 2>&1 || true
     docker volume rm "${COMPOSE_PROJECT_NAME}_agent-work" >/dev/null 2>&1 || true
     compose down --volumes --rmi local || cleanup_failed=1
     docker image rm "$AGENT_BUILD_IMAGE" "$COMPOSE_PROJECT_NAME-app-agent:approved" >/dev/null 2>&1 || true

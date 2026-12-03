@@ -213,6 +213,15 @@ try {
         },
     );
     await workspaceTest;
+    const browserTest = run(
+        "./server/tests/integration/browser_containers.sh",
+        [`${project}-agent:test`],
+        options,
+    );
+    createInterface({ input: browserTest.child.stderr }).on("line", (line) => {
+        if (line.startsWith("跨应用验收运行器 ")) console.error(line);
+    });
+    await browserTest;
     await compose("up", "-d", "--wait", "mongodb");
     const agentImage = (
         await docker(
@@ -1779,6 +1788,9 @@ try {
     await docker("image", "rm", `${project}-echo:previous`).catch(() => {});
     await docker("volume", "rm", `${project}_agent-work`).catch(() => {});
     await docker("image", "rm", `${project}-project-executor:local`).catch(
+        () => {},
+    );
+    await docker("image", "rm", `${project}-agent-browser:local`).catch(
         () => {},
     );
 }

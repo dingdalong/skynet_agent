@@ -52,7 +52,7 @@ inventory() {
             # Compose 的四个服务、构建脚本与客户端包夹具、App Center 的批准引用。
             owner = $2
             if (sub(/-(app-center|gateway|web-client):latest$/, "", owner) ||
-                sub(/-project-executor:local$/, "", owner) ||
+                sub(/-(project-executor|agent-browser):local$/, "", owner) ||
                 sub(/-app-(agent|echo):approved$/, "", owner) ||
                 sub(/-(agent|echo):test$/, "", owner) ||
                 sub(/-echo:(previous|client-[A-Za-z0-9_.-]+)$/, "", owner)) emit(owner, "image")
