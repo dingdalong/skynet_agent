@@ -49,9 +49,10 @@ message AgentReasoningDeltaNtf {
 }
 
 message AgentChatReq {
+  reserved 6;
+  reserved "execution_target";
   string project_id = 8;
   string cloud_project = 7;
-  ExecutionTarget execution_target = 6;
   string session_id = 2;
   string text = 3;
   string retry_run_id = 4;
@@ -92,6 +93,30 @@ message AgentToolUpdatedNtf {
   string message_id = 2;
   ToolCall tool = 3;
   uint32 revision = 4;
+}
+
+message AgentPreferenceSetReq {
+  string model_id = 1;
+}
+
+message AgentPreferenceSetRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string model_id = 3;
+}
+
+message AgentCloudProjectCreateReq {
+  string name = 1;
+}
+
+message AgentCloudProjectCreateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string name = 3;
+}
+
+message AgentCloudProjectCreatedNtf {
+  string name = 1;
 }
 
 message AgentProjectUpdateReq {

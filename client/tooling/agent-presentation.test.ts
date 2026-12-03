@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import type {
     ChatMessage,
     ChatSession,
-    ExecutionTarget,
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
@@ -14,7 +13,6 @@ import {
     connectionStatusMeta,
     directoryBasename,
     formatStorageBytes,
-    formatWorkspaceLabel,
     groupSessionsByProject,
     messageDateLabel,
     presentToolCall,
@@ -59,7 +57,6 @@ function makeSession(
     return {
         model_id: "default",
         permission_model_id: "perm",
-        execution_target: null,
         ...rest,
         session: {
             id,
@@ -271,12 +268,6 @@ describe("agent UI presentation helpers", () => {
     });
 
     it("groups by project identity, sorts activity, and searches child sessions", () => {
-        const dir = {
-            device_id: "mac",
-            workspace_id: "one",
-            directory: "/work/demo",
-            platform: "macos",
-        };
         const a = makeSession("a", {
             cloud_project: "demo",
             session: { updated_at: 4 },
@@ -286,15 +277,19 @@ describe("agent UI presentation helpers", () => {
             session: { updated_at: 2 },
         });
         const c = makeSession("c", {
-            execution_target: dir,
+            cloud_project: "other",
             session: { updated_at: 3 },
         });
         const groups = (query: string) =>
-            groupSessionsByProject([b, c, a], ["demo", "空项目"], [dir], query);
+            groupSessionsByProject(
+                [b, c, a],
+                ["demo", "other", "空项目"],
+                query,
+            );
         expect(
             groups("").map((g) => g.sessions.map((s) => s.session.id)),
         ).toEqual([["a", "b"], ["c"], []]);
-        expect(groups("demo")).toHaveLength(2);
+        expect(groups("demo")).toHaveLength(1);
         expect(groups("会话 b")[0].sessions).toEqual([b]);
         expect(groups("缺失")).toEqual([]);
         const projects = [
@@ -307,122 +302,22 @@ describe("agent UI presentation helpers", () => {
         ];
         const renamed = groupSessionsByProject(
             [a, b, c],
-            ["demo"],
-            [dir],
+            ["demo", "other"],
             "重命名",
-            "mac",
-            [],
             projects,
         );
-        expect(renamed.map((g) => [g.name, g.project?.id])).toEqual([
+        expect(renamed.map((g) => [g.name, g.project])).toEqual([
             ["重命名", "demo"],
         ]);
         const filtered = groupSessionsByProject(
             [a, b, c],
-            ["demo"],
-            [dir],
+            ["demo", "other"],
             "会话 b",
-            "mac",
-            [],
             projects,
         );
         expect(filtered[0].sessionCount).toBe(2);
         expect(filtered[0].sessions).toEqual([b]);
         expect(sortSessions([b, c, a])).toEqual([a, c, b]);
-    });
-    it("distinguishes local, remote, and cloud groups without leaking raw device ids", () => {
-        const localTarget: ExecutionTarget = {
-            device_id: "mac-local",
-            workspace_id: "ws-local",
-            directory: "/work/skynet_agent",
-            platform: "macos",
-        };
-        const remoteTarget: ExecutionTarget = {
-            device_id: "mac-studio-raw-id",
-            workspace_id: "ws-remote",
-            directory: "/work/skynet_agent",
-            platform: "macos",
-        };
-        const localChat = makeSession("s-local", {
-            execution_target: localTarget,
-            session: { updated_at: 4 },
-        });
-        const remoteChat = makeSession("s-remote", {
-            execution_target: remoteTarget,
-            session: { updated_at: 3 },
-        });
-        const groups = groupSessionsByProject(
-            [localChat, remoteChat],
-            ["云端演示"],
-            [],
-            "",
-            "mac-local",
-            [
-                {
-                    id: "mac-studio-raw-id",
-                    name: "Studio Mac",
-                    online: true,
-                    remote_enabled: true,
-                },
-            ],
-        );
-        const localGroup = groups.find((item) => item.kind === "local");
-        const remoteGroup = groups.find((item) => item.kind === "remote");
-        const cloudGroup = groups.find((item) => item.kind === "cloud");
-        expect(localGroup).toMatchObject({
-            name: "skynet_agent · 此计算机",
-            detail: "/work/skynet_agent",
-            selectable: false,
-        });
-        expect(remoteGroup).toMatchObject({
-            name: "skynet_agent · Studio Mac",
-            detail: "Studio Mac · /work/skynet_agent",
-            selectable: false,
-        });
-        expect(remoteGroup?.name).not.toContain("mac-studio-raw-id");
-        expect(cloudGroup).toMatchObject({
-            selectable: true,
-            project: { location: "cloud", id: "云端演示" },
-        });
-    });
-    it("disambiguates duplicate directory basenames using shortest unique parent path", () => {
-        const wsA: ExecutionTarget = {
-            device_id: "mac-local",
-            workspace_id: "ws-a",
-            directory: "/private/tmp/alpha-run/workspace",
-            platform: "macos",
-        };
-        const wsB: ExecutionTarget = {
-            device_id: "mac-local",
-            workspace_id: "ws-b",
-            directory: "/private/tmp/beta-run/workspace",
-            platform: "macos",
-        };
-        const wsC: ExecutionTarget = {
-            device_id: "mac-local",
-            workspace_id: "ws-c",
-            directory: "/Users/alice/team/app",
-            platform: "macos",
-        };
-        const wsD: ExecutionTarget = {
-            device_id: "mac-local",
-            workspace_id: "ws-d",
-            directory: "/Users/bob/team/app",
-            platform: "macos",
-        };
-        const groups = groupSessionsByProject(
-            [],
-            ["app"],
-            [wsA, wsB, wsC, wsD],
-            "",
-            "mac-local",
-        );
-        const names = groups.map((group) => group.name);
-        expect(names).toContain("workspace · alpha-run");
-        expect(names).toContain("workspace · beta-run");
-        expect(names).toContain("app · alice/team");
-        expect(names).toContain("app · bob/team");
-        expect(names).toContain("app · 云端");
     });
     it("validates and trims cloud project names and blocks duplicates", () => {
         expect(validateCloudProjectName("  项目 A  ", ["演示"])).toEqual({
@@ -478,38 +373,17 @@ describe("agent UI presentation helpers", () => {
         expect(sessionStatusKind(makeSession("ro", { read_only: true }))).toBe(
             "warning",
         );
+        const missingWorkspace = makeSession("nw", { needs_workspace: true });
+        expect(sessionStatusKind(missingWorkspace)).toBe("warning");
         expect(
-            sessionStatusKind(makeSession("nw", { needs_workspace: true })),
-        ).toBe("warning");
-        const localTarget: ExecutionTarget = {
-            device_id: "mac-1",
-            workspace_id: "ws-1",
-            directory: "/work/demo",
-            platform: "macos",
-        };
-        const localContext = {
-            deviceId: "mac-1",
-            name: "Mac",
-            authorizationId: "auth-1",
-            remoteEnabled: false,
-            workspaces: [],
-        };
-        const revokedLocal = makeSession("revoked", {
-            execution_target: localTarget,
-        });
-        expect(sessionStatusKind(revokedLocal, localContext)).toBe("warning");
-        expect(
-            projectGroupStatusKind(
-                [
-                    revokedLocal,
-                    makeSession("err", {
-                        session: {
-                            messages: [makeMessage({ role: 2, status: 4 })],
-                        },
-                    }),
-                ],
-                localContext,
-            ),
+            projectGroupStatusKind([
+                missingWorkspace,
+                makeSession("err", {
+                    session: {
+                        messages: [makeMessage({ role: 2, status: 4 })],
+                    },
+                }),
+            ]),
         ).toBe("error");
         expect(
             projectGroupStatusKind([
@@ -555,37 +429,9 @@ describe("agent UI presentation helpers", () => {
         ).toBe("2025年12月31日");
     });
 
-    it("formats workspace basenames and target labels", () => {
+    it("formats directory basenames", () => {
         expect(directoryBasename("/Users/dev/project///")).toBe("project");
         expect(directoryBasename("/")).toBe("/");
-        const local: ExecutionTarget[] = [
-            {
-                device_id: "mac",
-                workspace_id: "ws-1",
-                directory: "/Users/dev/skynet_agent/",
-                platform: "macos",
-            },
-        ];
-        expect(
-            formatWorkspaceLabel(makeSession("1", { cloud_project: "演示" })),
-        ).toBe("云端 · 演示");
-        const chat = makeSession("1", { execution_target: local[0] });
-        expect(formatWorkspaceLabel(chat, "mac")).toBe(
-            "此计算机 · skynet_agent",
-        );
-        expect(formatWorkspaceLabel(chat, "other")).toBe(
-            "远程桌面 · skynet_agent",
-        );
-        expect(
-            formatWorkspaceLabel(chat, "other", [
-                {
-                    id: "mac",
-                    name: "开发机",
-                    online: true,
-                    remote_enabled: true,
-                },
-            ]),
-        ).toBe("开发机 · skynet_agent");
     });
 
     it("previews each file in a Codex patch and keeps its original hunk anchors for copying", () => {

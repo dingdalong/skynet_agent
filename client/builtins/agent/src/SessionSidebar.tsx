@@ -25,8 +25,6 @@ import {
 import {
     CloudIcon,
     Cog6ToothIcon,
-    ComputerDesktopIcon,
-    FolderIcon,
     SignalIcon,
     SparklesIcon,
 } from "@heroicons/react/24/outline";
@@ -38,7 +36,6 @@ import {
     projectGroupKey,
     projectGroupStatusKind,
     sessionStatusKind,
-    type ProjectGroupKind,
 } from "./format";
 
 import { ProjectActions, SessionActions } from "./SidebarActions";
@@ -46,34 +43,17 @@ import { ProjectActions, SessionActions } from "./SidebarActions";
 const VISIBLE_SESSIONS_LIMIT = 5;
 const VISIBLE_PROJECTS_LIMIT = 20;
 
-export interface ProjectTarget {
-    location: "local" | "cloud";
-    id: string;
-}
-
 interface SidebarSharedProps {
     state: AgentState;
     sessions: ChatSession[];
     onSelectSession: (sessionId: string) => void;
-    onCreateSessionInProject: (project: ProjectTarget) => void;
+    onCreateSessionInProject: (project: string) => void;
     onOpenConnection: () => void;
     onOpenSettings: () => void;
 }
 
-function projectGroupIcon(kind: ProjectGroupKind) {
-    switch (kind) {
-        case "cloud":
-            return CloudIcon;
-        case "remote":
-            return ComputerDesktopIcon;
-        case "local":
-        default:
-            return FolderIcon;
-    }
-}
-
-function sessionEndIndicator(chat: ChatSession, local: AgentState["local"]) {
-    const status = sessionStatusKind(chat, local);
+function sessionEndIndicator(chat: ChatSession) {
+    const status = sessionStatusKind(chat);
     if (status === "running") {
         return <StatusDot variant="accent" isPulsing label="任务运行中" />;
     }
@@ -91,11 +71,8 @@ function sessionEndIndicator(chat: ChatSession, local: AgentState["local"]) {
     return undefined;
 }
 
-function projectGroupEndIndicator(
-    sessions: ChatSession[],
-    local: AgentState["local"],
-) {
-    const status = projectGroupStatusKind(sessions, local);
+function projectGroupEndIndicator(sessions: ChatSession[]) {
+    const status = projectGroupStatusKind(sessions);
     if (status === "running") {
         return (
             <StatusDot variant="accent" isPulsing label="包含运行中的任务" />
@@ -128,27 +105,23 @@ function SessionGroups({
     runningOnly: boolean;
     onClearQuery: () => void;
     onSelectSession: (sessionId: string) => void;
-    onCreateSessionInProject: (project: ProjectTarget) => void;
+    onCreateSessionInProject: (project: string) => void;
     isCollapsed: boolean;
 }) {
     const filteredSessions = useMemo(
         () =>
             runningOnly
                 ? sessions.filter(
-                      (chat) =>
-                          sessionStatusKind(chat, state.local) === "running",
+                      (chat) => sessionStatusKind(chat) === "running",
                   )
                 : sessions,
-        [runningOnly, sessions, state.local],
+        [runningOnly, sessions],
     );
     const groups = useMemo(() => {
         const all = groupSessionsByProject(
             filteredSessions,
             state.cloudProjects,
-            state.local?.workspaces ?? [],
             query,
-            state.local?.deviceId,
-            state.desktops,
             state.projects,
         );
         return runningOnly
@@ -158,8 +131,6 @@ function SessionGroups({
         filteredSessions,
         runningOnly,
         state.cloudProjects,
-        state.local,
-        state.desktops,
         state.projects,
         query,
     ]);
@@ -168,14 +139,10 @@ function SessionGroups({
         group.sessions.some((chat) => chat.session.id === selectedId),
     )?.key;
     const draft = draftProject(state);
-    const activeDraftKey = useMemo(() => {
-        if (!draft.id) return null;
-        if (draft.location === "cloud") return projectGroupKey(null, draft.id);
-        const workspace = state.local?.workspaces.find(
-            (item) => item.workspace_id === draft.id,
-        );
-        return workspace ? projectGroupKey(workspace) : null;
-    }, [draft.location, draft.id, state.local]);
+    const activeDraftKey = useMemo(
+        () => (draft ? projectGroupKey(draft) : null),
+        [draft],
+    );
     const firstNonEmptyKey = groups.find(
         (group) => group.sessions.length > 0,
     )?.key;
@@ -322,13 +289,10 @@ function SessionGroups({
                         key={group.key}
                         label={group.name}
                         isSelected={isDraftSelected || isCollapsedActive}
-                        icon={projectGroupIcon(group.kind)}
+                        icon={CloudIcon}
                         endContent={
                             hasSessions && !isGroupExpanded
-                                ? projectGroupEndIndicator(
-                                      group.sessions,
-                                      state.local,
-                                  )
+                                ? projectGroupEndIndicator(group.sessions)
                                 : undefined
                         }
                         actions={
@@ -393,10 +357,7 @@ function SessionGroups({
                                                   />
                                               ) : undefined
                                           }
-                                          endContent={sessionEndIndicator(
-                                              chat,
-                                              state.local,
-                                          )}
+                                          endContent={sessionEndIndicator(chat)}
                                           onClick={() =>
                                               onSelectSession(chat.session.id)
                                           }
@@ -525,7 +486,7 @@ function ConnectionFooterCard({
     return (
         <HStack gap={1.5} vAlign="center" width="100%">
             <ClickableCard
-                label={`连接与设备：${connection.label}`}
+                label={`服务器连接：${connection.label}`}
                 variant="muted"
                 padding={2}
                 style={{ flex: 1, minWidth: 0 }}
@@ -542,7 +503,7 @@ function ConnectionFooterCard({
                             {connection.label}
                         </Text>
                         <Text type="supporting" color="secondary" maxLines={1}>
-                            {state.configuration.username || "连接与设备"}
+                            {state.configuration.username || "服务器连接"}
                         </Text>
                     </VStack>
                     <Icon icon={SignalIcon} size="sm" color="secondary" />
@@ -582,14 +543,12 @@ export function SessionSideNav({
     const hasProjects =
         sessions.length > 0 ||
         Boolean(state.projects?.some((project) => !project.removed)) ||
-        state.cloudProjects.length > 0 ||
-        Boolean(state.local?.workspaces.length);
+        state.cloudProjects.length > 0;
     const runningCount = useMemo(
         () =>
-            sessions.filter(
-                (chat) => sessionStatusKind(chat, state.local) === "running",
-            ).length,
-        [sessions, state.local],
+            sessions.filter((chat) => sessionStatusKind(chat) === "running")
+                .length,
+        [sessions],
     );
 
     return (
@@ -631,8 +590,8 @@ export function SessionSideNav({
                 isCollapsed ? (
                     <>
                         <IconButton
-                            label={`连接与设备（${connection.label}）`}
-                            tooltip={`连接与设备 · ${connection.label}`}
+                            label={`服务器连接（${connection.label}）`}
+                            tooltip={`服务器连接 · ${connection.label}`}
                             variant="ghost"
                             size="sm"
                             icon={<Icon icon={SignalIcon} size="sm" />}
@@ -700,14 +659,12 @@ export function SessionDrawer({
     const hasProjects =
         sessions.length > 0 ||
         Boolean(state.projects?.some((project) => !project.removed)) ||
-        state.cloudProjects.length > 0 ||
-        Boolean(state.local?.workspaces.length);
+        state.cloudProjects.length > 0;
     const runningCount = useMemo(
         () =>
-            sessions.filter(
-                (chat) => sessionStatusKind(chat, state.local) === "running",
-            ).length,
-        [sessions, state.local],
+            sessions.filter((chat) => sessionStatusKind(chat) === "running")
+                .length,
+        [sessions],
     );
 
     return (

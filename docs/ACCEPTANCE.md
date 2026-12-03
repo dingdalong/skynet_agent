@@ -72,7 +72,7 @@ flowchart TD
 
 - **Mac** 打开 `client/test-artifacts/macos/skynet agent test.app`，通过 Computer Use 登录并操作本次改动。例如验收历史分页，用有多页历史的会话向上翻到起点，检查消息顺序和终点提示。
 - **Linux** 命令构建 Web、更新日常 web-client、比对在线和本次构建的版本并运行 Chromium 真实模型场景。再用浏览器操作工具打开命令打印的实际 Web 地址，完成本次业务。分别记录自动化结果和实际界面结果。
-- 共享聊天及应用中心浏览、审批可以在 Web 验收。涉及 Mac 本地目录授权、客户端包获取或更新、本地开发包、原生菜单窗口时，单列 Mac 实机结果。界面工具不可用或缺对应平台时记录未验收项。[客户端平台能力](architecture/CLIENT_PLATFORMS.md)
+- 共享聊天及应用中心浏览、审批可以在 Web 验收。涉及客户端包获取或更新、本地开发包、原生菜单窗口时，单列 Mac 实机结果。界面工具不可用或缺对应平台时记录未验收项。[客户端平台能力](architecture/CLIENT_PLATFORMS.md)
 
 ## 6. 独立部署验收
 

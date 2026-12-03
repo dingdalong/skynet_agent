@@ -36,9 +36,8 @@ local config = require("etc.cfg").agent
 ---@field run agent.Run?
 ---@field pending_runs table<agent.Run, boolean>
 ---@field pending_delta table? 尚未广播的同一消息块增量
----@field cloud_project string? 云端项目名称，桌面会话使用 execution_target
+---@field cloud_project string? 云端项目名称
 ---@field needs_workspace boolean
----@field execution_target table?
 local AgentSession = class()
 
 local function make_id(prefix)
@@ -65,7 +64,7 @@ end
 
 ---@param owner agent.Chat
 ---@param model_id string
-function AgentSession:ctor(owner, model_id, target, existing_id, cloud_project)
+function AgentSession:ctor(owner, model_id, existing_id, cloud_project)
     self.owner = owner
     self.id = existing_id or make_id("session")
     self.sequence = 0
@@ -87,7 +86,6 @@ function AgentSession:ctor(owner, model_id, target, existing_id, cloud_project)
     self.run = nil
     self.pending_runs = owner.pending_runs
     self.agent = nil
-    self.execution_target = target
     if not existing_id then self:open_agent() end
 end
 
@@ -99,22 +97,16 @@ function AgentSession:permission_model_id(model_id)
 end
 
 function AgentSession:open_agent()
-    local workspace
-    local target, owner, model_id = self.execution_target, self.owner, self.model_id
-    local item, container_project
-    if target then
-        workspace = target.directory
-    else
-        workspace, item = require("agent.projects").cloud(owner.app, self.cloud_project, self.project_id)
-        self.project_id = item.id
-        if config.tools.project_containers then
-            container_project = require("agent.workspace").binding(config.tools.workspace_root,
-                owner.app.identity.user_id, item)
-            workspace = "/workspace"
-        end
+    local owner, model_id = self.owner, self.model_id
+    local workspace, item = require("agent.projects").cloud(owner.app, self.cloud_project, self.project_id)
+    self.project_id = item.id
+    local container_project
+    if config.tools.project_containers then
+        container_project = require("agent.workspace").binding(config.tools.workspace_root,
+            owner.app.identity.user_id, item)
+        workspace = "/workspace"
     end
     self.agent = Agent:new(Provider.resolve(owner.app.model_provider, model_id), owner.prompt_templates, {
-        execution_target = target,
         workspace = workspace,
         container_project = container_project,
         project_name = item and (item.display_name or item.cloud_project),
@@ -221,7 +213,6 @@ function AgentSession:snapshot(start, finish)
         },
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
-        execution_target = self.execution_target,
         cloud_project = self.cloud_project,
         model_id = self.model_id,
         permission_model_id = self:permission_model_id(self.model_id),
@@ -274,7 +265,7 @@ end
 
 ---@param args table
 ---@return table
-function AgentSession:send_message(args, connection)
+function AgentSession:send_message(args)
     if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
     if self.run then return failure(error_code.server_busy, "该会话仍在生成", true) end
     local provider = self.owner.app.model_provider
@@ -295,11 +286,6 @@ function AgentSession:send_message(args, connection)
         return failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
     end
     local text = args.text
-    if self.execution_target then
-        local ok, err = pcall(self.owner.app.desktop_connections.available, self.owner.app.desktop_connections,
-            self.execution_target, connection and connection.device_id)
-        if not ok then return failure(error_code.fail, tostring(err), true) end
-    end
     local retry_id = args.retry_run_id or ""
     local previous = self.messages[#self.messages]
     if retry_id ~= "" then
@@ -315,7 +301,6 @@ function AgentSession:send_message(args, connection)
     local run = Run:new()
     ---@cast run agent.Run
     run.id = make_id("run")
-    run.source_device = connection and connection.device_id or ""
     run.owner = self
     run.session_id = self.id
     run.retry = retry_id ~= ""
@@ -357,7 +342,6 @@ function AgentSession:send_message(args, connection)
         user_message = self.messages[#self.messages - 1].id,
         time = self.updated_at,
         model_id = self.model_id,
-        target = self.execution_target,
         cloud_project = self.cloud_project,
         project_id = self.project_id,
         title = self.title,
@@ -456,12 +440,6 @@ function AgentSession:cancel_run(args)
         run:cancel()
     end
     return { ret = error_code.succ }
-end
-
-function AgentSession:stop_other_device_runs()
-    if self.run and self.run.source_device ~= self.execution_target.device_id then self.run:cancel() end
-    local tools = self.agent and self.agent.tools
-    if tools then tools.runtime:stop_other_device_runs() end
 end
 
 function AgentSession:close()

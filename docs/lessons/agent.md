@@ -90,14 +90,6 @@ Verified · Seen: 1× (2026-11-08)
 
 Verified · Seen: 1× (2026-11-09)
 
-<a id="l-063"></a>
-
-### L-063 在桌面执行结果进入 Lua 时归一化 JSON null
-
-`cjson.null` 在 Lua 中是真值。先处理嵌套结果中的可选空字段，再把结果交给执行器，覆盖真实 JSON 解码路径。 [client.lua](../../server/src/service/app/agent/tools/runtime/client.lua)、[desktop_execution_spec.lua](../../server/tests/unit/desktop_execution_spec.lua)
-
-Verified · Seen: 1× (2026-11-09)
-
 <a id="l-103"></a>
 
 ### L-103 在实际 JSC 业务运行时加载协议依赖并收发消息

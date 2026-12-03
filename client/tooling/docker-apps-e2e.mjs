@@ -1061,10 +1061,7 @@ try {
             history.insertOne(doc);
         }
         const ask = {run:"r", message:"m", user_message:"q", text:"恢复检查", model_id, time:1000, cloud_project:"恢复验收"};
-        const desktopAsk = {...ask, target:{device_id:"mac",workspace_id:"w1",directory:"/local",platform:"macos"}};
-        delete desktopAsk.cloud_project;
         add("missing-project",1,"ask",{...ask,cloud_project:"待恢复项目"});
-        add("desktop-history",1,"ask",desktopAsk);
         const call = {type:"function_call", call_id:"tool", name:"exec_command", arguments:"{}"};
         const response = {run:"r", text:"", items:[{role:"user",content:ask.text}, call], calls:[call]};
         for (const id of ["unknown","gap","no-result","has-result","conflict","corrupt","display"]) {
@@ -1189,13 +1186,6 @@ try {
         1,
     );
     assert.equal(await originalHistory(), originalRows);
-    assert.equal(
-        restoredSnapshot.chat_sessions.find(
-            (chat) => chat.session.id === "desktop-history",
-        ).execution_target.workspace_id,
-        "w1",
-    );
-    assert.equal(sessions["desktop-history"].read_only, false);
     assert.equal(sessions["missing-project"].needs_workspace, true);
     assert.equal((await createProject("待恢复项目")).body.ret, 1);
     const repaired = (
@@ -1528,38 +1518,6 @@ try {
         "-ec",
         'cd /work; mkdir -p check; /usr/local/libexec/workspace-sandbox /work/check -- sh -ec "echo kept > /work/check/probe; if touch /work/outside || cat /proc/1/environ >/dev/null; then exit 1; fi"',
     );
-    assert.equal(
-        (
-            await request("AgentDesktopRegisterReq", {
-                device_id: "desktop",
-                name: "Desktop",
-                authorization_id: "docker-auth",
-            })
-        ).body.ret,
-        1,
-    );
-    const target = {
-        device_id: "desktop",
-        workspace_id: "workspace",
-        directory: "/project",
-        platform: "macos",
-    };
-    assert.equal(
-        (
-            await request("AgentChatReq", {
-                text: "检查工作目录",
-                execution_target: target,
-            })
-        ).body.ret,
-        1,
-    );
-    const action = await until(
-        () =>
-            messages.find(
-                (packet) => packet.name === "AgentExecutionActionNtf",
-            ),
-        "桌面执行",
-    );
     const first = messages.length;
     const stopping = request("AppCenterSetReq", {
         app_id: "agent",
@@ -1578,19 +1536,6 @@ try {
         "等待收尾",
     );
     assert.notEqual((await request("AgentSnapshotReq")).body.ret, 1);
-    assert.equal(
-        (
-            await request("AgentExecutionResultReq", {
-                request_id: action.body.request_id,
-                result: JSON.stringify({
-                    ok: true,
-                    project: { workspace: "/project" },
-                    output: "a".repeat(1024 * 1024 - 128),
-                }),
-            })
-        ).body.ret,
-        1,
-    );
     assert.equal((await stopping).body.ret, 1);
     assert.equal(
         (

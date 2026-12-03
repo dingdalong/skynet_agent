@@ -33,7 +33,6 @@ local project = require("agent.prompts.project")
 ---@field owner agent.session.AgentSession?
 ---@field project_instructions_max_bytes integer?
 ---@field prompt_templates agent.PromptTemplates?
----@field execution_target table?
 
 local Agent = class()
 
@@ -53,8 +52,7 @@ function Agent:ctor(llm_config, templates, options)
     self.turn = nil
     local facts = options and {
         workspace = options.workspace,
-        platform = options.execution_target and options.execution_target.platform
-            or require("agent.sandbox").platform(),
+        platform = require("agent.sandbox").platform(),
         tools = options.tool_registry.specs,
         permission = options.permission,
         tool_config = options.tools

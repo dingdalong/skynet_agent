@@ -154,12 +154,6 @@ if (command !== "install") {
                 "-",
                 `${app}/Contents/Helpers/process_launcher`,
             ]);
-            await run("codesign", [
-                "--force",
-                "--sign",
-                "-",
-                `${app}/Contents/Helpers/agent_worker`,
-            ]);
             await run("codesign", ["--force", "--deep", "--sign", "-", app]);
         }
         await run("codesign", ["--verify", "--deep", "--strict", app]);

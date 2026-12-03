@@ -58,7 +58,7 @@ macOS 产物位于 `client/dist/macos/Skynet Agent.app`。
 iPhone/iPad 使用 `make install PLATFORM=ios`、`make dev PLATFORM=ios`；
 `SKYNET_IOS_DEVICE` 可指定模拟器名字或 UDID。`make client-build PLATFORM=ios`
 输出通用模拟器包，`make client-archive PLATFORM=ios` 输出默认未签名真机归档。
-签名、发行边界与移动端资源生命周期见平台接入文档。iOS 不安装动态包或执行手机本地开发工具。
+签名、发行边界与移动端资源生命周期见平台接入文档。iOS 不安装动态包。
 
 公共协议位于 `common/proto`，服务端和 Lua 网络探针直接加载 schema，无需生成测试代码。
 修改协议后执行 `make check-full`，验证固定二进制向量、多 VM 编解码及真实网关交互。

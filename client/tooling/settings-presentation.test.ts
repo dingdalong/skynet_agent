@@ -147,14 +147,12 @@ describe("settings presentation helpers", () => {
             platform: "macos",
             splitView: true,
             installApplications: true,
-            localDevelopment: true,
             runtimeIsolation: "process",
         };
         const iosCapabilities: HostCapabilities = {
             platform: "ios",
             splitView: true,
             installApplications: false,
-            localDevelopment: false,
             runtimeIsolation: "in-process",
         };
 
@@ -163,7 +161,7 @@ describe("settings presentation helpers", () => {
             "独立进程隔离",
         );
         expect(capabilitiesSummary(macCapabilities)).toBe(
-            "支持分屏 · 允许安装扩展应用 · 支持本机执行",
+            "支持分屏 · 允许安装扩展应用",
         );
         expect(platformLabel(iosCapabilities.platform)).toBe("iOS");
         expect(isolationLabel(iosCapabilities.runtimeIsolation)).toBe(

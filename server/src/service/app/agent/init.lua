@@ -43,11 +43,7 @@ function AgentService:_user(identity, source)
 end
 
 function AgentService:handle_request(context, identity, id, name, args, draining)
-    local app = self:_user(identity, context.source)
-    -- 桌面回执可能正是持锁请求等待的结果。
-    if name == "AgentExecutionResultReq" and app and app.connections[id] then
-        return app:handle_request(id, name, args)
-    end
+    self:_user(identity, context.source)
     local key = identity.user_id
     self.locks[key] = self.locks[key] or queue()
     return self.locks[key](self._handle, self, context, identity, id, name, args, draining)
@@ -55,8 +51,7 @@ end
 
 function AgentService:_handle(context, identity, id, name, args, draining)
     local app = self:_user(identity, context.source)
-    local receipt = name == "AgentExecutionResultReq" and app and app.connections[id]
-    if (draining or not self.available) and not receipt then
+    if draining or not self.available then
         return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
     end
     if not app then

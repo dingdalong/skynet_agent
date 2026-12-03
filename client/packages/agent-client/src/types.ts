@@ -70,12 +70,6 @@ export interface ChatSession {
     };
     model_id: string;
     permission_model_id: string;
-    execution_target: {
-        device_id: string;
-        workspace_id: string;
-        directory: string;
-        platform: string;
-    } | null;
 }
 export interface ModelOption {
     id: string;
@@ -95,7 +89,6 @@ export interface AgentProject {
     pinned?: boolean;
     removed?: boolean;
     cloud_project?: string;
-    target?: ExecutionTarget | null;
 }
 export interface AgentSnapshot {
     projects?: AgentProject[];
@@ -106,28 +99,6 @@ export interface AgentSnapshot {
     models: ModelOption[];
     default_model_id: string;
     permission_model_id: string;
-    desktops?: DesktopDevice[];
-}
-export interface ExecutionTarget {
-    unavailable?: boolean;
-    device_id: string;
-    workspace_id: string;
-    directory: string;
-    platform: string;
-}
-export interface DesktopDevice {
-    id: string;
-    name: string;
-    online: boolean;
-    remote_enabled: boolean;
-}
-export interface LocalContext {
-    canExecute?: boolean;
-    deviceId: string;
-    name: string;
-    authorizationId: string;
-    remoteEnabled: boolean;
-    workspaces: ExecutionTarget[];
 }
 export interface PendingRequest {
     name: string;
@@ -136,15 +107,6 @@ export interface PendingRequest {
     text: string;
     before?: number;
     age: number;
-}
-export interface ProjectPreference {
-    location: "local" | "cloud";
-    localId?: string;
-    cloudId?: string;
-}
-export interface ProjectSelection {
-    location: "local" | "cloud";
-    id: string;
 }
 export interface CloudStorageUsage {
     used_bytes: number;
@@ -202,15 +164,9 @@ export interface AgentState {
     syncing: boolean;
     error: string;
     notice: string;
-    supportsLocal: boolean;
-    local: LocalContext | null;
-    localRequest: string;
-    localEffects: Record<string, { epoch: number; requestId: string }>;
     cloudProjects: string[];
     projects: AgentProject[];
-    revocationRequest: string;
-    projectPreferences: Record<string, ProjectPreference>;
-    desktops: DesktopDevice[];
+    projectPreferences: Record<string, string>;
     cloudStorage: CloudStorage;
     modelProvider: {
         settings: AgentModelProvider | null;

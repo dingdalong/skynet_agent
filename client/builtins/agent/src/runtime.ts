@@ -7,6 +7,6 @@ import {
 
 export default defineApp({
     initialState: initialAgentState,
-    start: (state) => startAgent(state, true),
+    start: startAgent,
     reduce: reduceAgent,
 });

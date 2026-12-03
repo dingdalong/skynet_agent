@@ -90,8 +90,6 @@ describe("用户与客户端服务", function()
             ["agent.agent"] = Agent,
             ["agent.tools"] = { discover = function() return { specs = {}, by_name = {} } end },
             ["agent.persistence"] = false,
-            ["agent.desktop_connections"] = false,
-            ["agent.tools.runtime.client"] = false,
             ["skynet.queue"] = function() return function(f, ...) return f(...) end end,
             ["agent.prompts"] = {
                 load_templates = function()
@@ -643,26 +641,6 @@ describe("用户与客户端服务", function()
         agent:disconnect({ source = 10 }, bob, "a")
         assert.is_nil(apps.bob.connections.a)
         assert.is_truthy(apps.alice.connections.a)
-    end)
-
-    it("同一实例按用户隔离同名桌面、执行回执和设备通知", function()
-        open("a", 100, "alice")
-        open("b", 200, "bob")
-        local device = { device_id = "desktop", name = "Alice", authorization_id = "auth" }
-        assert.are.equal(error_code.succ, request(2, "AgentDesktopRegisterReq", device).ret)
-        assert.are.equal(2, #events)
-        assert.are.equal("a", events[1].args[1])
-        assert.same({}, apps.bob:snapshot().desktops)
-        device.name = "Bob"
-        assert.are.equal(error_code.succ, request(2, "AgentDesktopRegisterReq", device, "b", 200).ret)
-        local pending = { connection = apps.alice.connections.a }
-        apps.alice.pending_client_requests.call = pending
-        request(3, "AgentExecutionResultReq", { request_id = "call", result = "{}" }, "b", 200)
-        assert.is_nil(pending.result)
-        service:disconnect({ source = 200 }, "b")
-        assert.are.equal("Alice", apps.alice:snapshot().desktops[1].name)
-        assert.is_true(apps.alice:snapshot().desktops[1].online)
-        assert.is_false(apps.bob:snapshot().desktops[1].online)
     end)
 
     it("同会话串行，不同会话并行，任一端可取消且退出前不释放占用", function()

@@ -96,29 +96,32 @@ message SessionState {
 }
 
 message ChatSession {
+  reserved 4;
+  reserved "execution_target";
   string cloud_project = 8;
   string recovery_notice = 5;
   bool read_only = 6;
   bool needs_workspace = 7;
-  ExecutionTarget execution_target = 4;
   SessionState session = 1;
   string model_id = 2;
   string permission_model_id = 3;
 }
 
 message AgentProject {
+  reserved 3;
+  reserved "target";
   string id = 1;
   string cloud_project = 2;
-  ExecutionTarget target = 3;
   string display_name = 4;
   bool pinned = 5;
   bool removed = 6;
 }
 
 message AgentSnapshot {
+  reserved 7;
+  reserved "desktops";
   repeated AgentProject projects = 9;
   repeated string cloud_projects = 8;
-  repeated DesktopDevice desktops = 7;
   string user_id = 1;
   string username = 2;
   repeated ChatSession chat_sessions = 3;
@@ -126,17 +129,4 @@ message AgentSnapshot {
   string default_model_id = 5;
   // Empty means permission requests follow each session's selected model.
   string permission_model_id = 6;
-}
-
-message ExecutionTarget {
-  string device_id = 1;
-  string workspace_id = 2;
-  string directory = 3;
-  string platform = 4;
-}
-message DesktopDevice {
-  string id = 1;
-  string name = 2;
-  bool online = 3;
-  bool remote_enabled = 4;
 }

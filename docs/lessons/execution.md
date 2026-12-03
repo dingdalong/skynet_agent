@@ -6,7 +6,7 @@
 
 ### L-048 同时验证 macOS 沙盒内的正常执行与越界拒绝
 
-系统加载器需要访问根目录本身。调整 Seatbelt 规则后，同时验证正常程序启动、越界操作被拒和宿主文件状态。 [sandbox.c](../../common/native/agent_runtime/sandbox.c)、[LocalExecutionTests.swift](../../client/native/apple/Tests/SkynetHostCoreTests/LocalExecutionTests.swift)
+系统加载器需要访问根目录本身。调整 Seatbelt 规则后，同时验证正常程序启动、越界操作被拒和宿主文件状态。 [sandbox.c](../../common/native/agent_runtime/sandbox.c)
 
 Verified · Seen: 1× (2026-11-08)
 
@@ -22,7 +22,7 @@ Verified · Seen: 1× (2026-11-08)
 
 ### L-055 用宿主侧的实际结果验收复合命令权限
 
-最后一个子命令可能掩盖前面的拒绝。分别核对每个受限操作的输出和目标文件，再验证授权路径的实际结果。 [test_runtime.c](../../common/native/agent_runtime/test_runtime.c)、[LocalExecutionTests.swift](../../client/native/apple/Tests/SkynetHostCoreTests/LocalExecutionTests.swift)
+最后一个子命令可能掩盖前面的拒绝。分别核对每个受限操作的输出和目标文件，再验证授权路径的实际结果。 [test_runtime.c](../../common/native/agent_runtime/test_runtime.c)
 
 Verified · Seen: 1× (2026-11-08)
 
@@ -49,11 +49,3 @@ Verified · Seen: 1× (2026-11-09)
 秒级时间戳可能让同一秒更新的 stamp 与旧对象同龄。配置内容改变才强制重建，连续切换参数并检查实际编译。 [makefile](../../common/native/agent_runtime/makefile)
 
 Verified · Seen: 1× (2026-11-10)
-
-<a id="l-108"></a>
-
-### L-108 长等待输出回调要用 Release 构建验证
-
-轮询期间反复复制含回调的对象会积累包装并在释放时递归。每个请求持有稳定引用，验证长等待只回调一次且可继续访问进程。 [AgentServices.swift](../../client/native/apple/Sources/SkynetHostCore/AgentServices.swift)、[LocalExecutionTests.swift](../../client/native/apple/Tests/SkynetHostCoreTests/LocalExecutionTests.swift)
-
-Verified · Seen: 1× (2026-11-14)

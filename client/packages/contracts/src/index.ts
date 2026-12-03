@@ -114,7 +114,6 @@ export interface HostCapabilities {
     platform: "macos" | "ios" | "android" | "windows" | "linux" | "web";
     splitView: boolean;
     installApplications: boolean;
-    localDevelopment: boolean;
     runtimeIsolation: "process" | "in-process" | "worker" | "remote";
 }
 
@@ -205,9 +204,6 @@ export interface Effect {
         | "socket.close"
         | "timer.wait"
         | "agent.socket.authenticate"
-        | "agent.context"
-        | "agent.execute"
-        | "agent.directories.revoke"
         | "apps.call";
     input: Record<string, Json>;
 }

@@ -12,7 +12,6 @@ local class = require("class")
 ---@field assistant agent.session.Message
 ---@field retry boolean?
 ---@field close_error string?
----@field source_device string?
 ---@field stage string 当前执行阶段，只用于服务端诊断
 ---@field message_position integer
 local Run = class()
@@ -29,15 +28,13 @@ function Run:ctor()
     self.assistant = { reasoning = {}, tool_calls = {}, replies = {} }
     self.retry = nil
     self.owner = nil
-    self.source_device = nil
     self.message_position = 0
 end
 
 -- 原始异常可能拼入项目路径、模型响应体和工具参数。只输出已知的诊断词与数字状态码。
 local reasons = {
     "数据库写入未确认", "数据库操作未确认", "会话不可写",
-    "项目执行环境不可用", "目标桌面离线", "目标桌面未开启远程执行", "桌面执行请求发送失败",
-    "桌面执行中断", "项目授权已撤销", "会话运行进程数量已达上限", "工具执行器已经关闭",
+    "项目执行环境不可用", "会话运行进程数量已达上限", "工具执行器已经关闭",
     "项目工作目录无效", "项目工作目录必须是目录", "无法解析项目工作目录", "无法检查项目规则",
     "无法解析项目规则", "项目规则超出当前会话目录", "项目规则必须是普通文件", "无法读取项目规则",
     "项目规则超过字节上限", "项目规则必须是 UTF-8 文本", "项目规则超出工作目录",

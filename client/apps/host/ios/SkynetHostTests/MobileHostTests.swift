@@ -331,21 +331,15 @@ final class MobileHostTests: XCTestCase {
         for _ in 0..<60 {
             let snapshot = try await request(core, lease, "snapshot")
             let state = object(snapshot["state"])
-            if let local = state["local"] as? [String: Any] {
-                XCTAssertEqual(state["supportsLocal"] as? Bool, false)
-                XCTAssertEqual(local["canExecute"] as? Bool, false)
-                XCTAssertEqual((local["workspaces"] as? [Any])?.count, 0)
+            let connection = object(state["connection"])
+            if connection["status"] as? String == "online" {
                 XCTAssertEqual(object(snapshot["capabilities"])["runtimeIsolation"] as? String, "in-process")
-                do {
-                    _ = try await request(core, lease, "agent.directory.choose")
-                    XCTFail("Mobile must reject local directory authority")
-                } catch {}
                 core.detach(lease)
                 return
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTFail("Mobile context did not load")
+        XCTFail("Mobile Agent did not connect")
     }
 
     func testRealWebKitLoadsPackagedSettingsAndUsesMobileControls() async throws {

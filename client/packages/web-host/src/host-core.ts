@@ -84,7 +84,6 @@ export class HostCore {
         platform: "web",
         splitView: true,
         installApplications: false,
-        localDevelopment: false,
         runtimeIsolation: "worker",
     };
     #workspace: Workspace;
@@ -96,7 +95,6 @@ export class HostCore {
     #account?: { key: string; generation: number };
     #accountClosing = Promise.resolve();
     #commands = Promise.resolve();
-    #device?: Promise<string>;
     #systemRole: SystemRole = "user";
     #permissionsRevision = 0;
     #catalogRevision = 0;
@@ -551,15 +549,6 @@ export class HostCore {
                 });
             }
             await this.transition(actor, { type: "start" });
-            if (actor.entry.id === "agent") {
-                const context = await this.agentContext();
-                this.requireCurrent(actor);
-                await this.transition(actor, {
-                    type: "command",
-                    name: "$agent.context",
-                    payload: context,
-                });
-            }
             if (actor.entry.permissions.includes("user.identity"))
                 await this.transition(actor, {
                     type: "command",
@@ -603,28 +592,6 @@ export class HostCore {
         await actor.transaction?.catch(() => {});
         if (this.#actors.get(actor.entry.id) === actor)
             this.#actors.delete(actor.entry.id);
-    }
-
-    private async agentContext() {
-        this.#device ??= (async () => {
-            const key = "host/device";
-            const saved = await this.store.read<string>(key);
-            if (saved) return saved;
-            const deviceId = crypto.randomUUID();
-            await this.store.write(key, deviceId);
-            return deviceId;
-        })().catch((error: unknown) => {
-            this.#device = undefined;
-            throw error;
-        });
-        return {
-            deviceId: await this.#device,
-            name: "Web",
-            authorizationId: "",
-            remoteEnabled: false,
-            canExecute: false,
-            workspaces: [],
-        };
     }
 
     private enqueue(
@@ -784,7 +751,6 @@ export class HostCore {
                 );
             if (actor.entry.id !== "agent")
                 throw new HostError("capability", "应用没有该宿主能力");
-            if (kind === "agent.context") return this.agentContext();
             if (
                 ["socket.open", "socket.send", "socket.close"].includes(kind) &&
                 actor.entry.permissions.includes("network")
@@ -817,7 +783,7 @@ export class HostCore {
                     data,
                 });
             }
-            throw new HostError("capability", "Web 不支持本机执行或目录授权");
+            throw new HostError("capability", "不支持的宿主能力");
         })().then(
             (value) => deliver({ value }),
             (error) => {

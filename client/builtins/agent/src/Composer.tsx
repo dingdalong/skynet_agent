@@ -22,7 +22,6 @@ import { ProjectPicker } from "./ProjectPicker";
 import {
     creatingProject,
     draftProject,
-    isLocalDirectoryUnavailable,
     isSending,
 } from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
@@ -46,7 +45,6 @@ export function Composer({
     const editorRoot = useRef<HTMLDivElement>(null);
     const inputHandle = useRef<ChatComposerInputHandle>(null);
     const [draft, setDraft] = useState(saved);
-    const [workspaceError, setWorkspaceError] = useState("");
     const [stoppingRun, setStoppingRun] = useState("");
     const [projectHint, setProjectHint] = useState(false);
     useLayoutEffect(() => {
@@ -55,14 +53,12 @@ export function Composer({
         setDraft((current) => (current === lastSaved ? saved : current));
     }, [saved]);
     useLayoutEffect(() => {
-        setWorkspaceError("");
         setProjectHint(false);
     }, [state.selectedId]);
     const session = state.sessions[state.selectedId];
     const project = draftProject(state);
     const creating = creatingProject(state);
-    const missingProject = !session && !project.id;
-    const localDirectoryMissing = isLocalDirectoryUnavailable(state, session);
+    const missingProject = !session && !project;
     useLayoutEffect(() => {
         if (!missingProject) setProjectHint(false);
     }, [missingProject]);
@@ -88,10 +84,9 @@ export function Composer({
         online &&
         !session?.read_only &&
         !session?.needs_workspace &&
-        !localDirectoryMissing &&
         !state.syncing &&
         !sending &&
-        (!!session || (!!project.id && !creating)) &&
+        (!!session || (!!project && !creating)) &&
         !active &&
         !!draft.trim();
     const composerStatus =
@@ -100,43 +95,30 @@ export function Composer({
                   type: "warning" as const,
                   message: "Agent 管理员尚未配置模型服务",
               }
-            : workspaceError
+            : session?.read_only
               ? {
-                    type: "error" as const,
-                    message: `选择本地项目失败：${workspaceError}`,
+                    type: "warning" as const,
+                    message: "当前会话为只读模式，可浏览历史或新建会话继续。",
                 }
-              : session?.read_only
+              : session?.needs_workspace
                 ? {
                       type: "warning" as const,
-                      message: "当前会话为只读模式，可浏览历史或新建会话继续。",
+                      message:
+                          "原项目目录不可用，可在上方重建项目目录或新建会话。",
                   }
-                : session?.needs_workspace
+                : missingProject && (projectHint || !!draft.trim())
                   ? {
                         type: "warning" as const,
-                        message:
-                            "原项目目录不可用，可在上方重建项目目录或新建会话。",
+                        message: creating
+                            ? "正在创建云端项目，请稍候…"
+                            : "请先在上方选择或新建云端项目，再发送消息。",
                     }
-                  : localDirectoryMissing
+                  : draft.length >= 30_000
                     ? {
                           type: "warning" as const,
-                          message:
-                              "原本地目录尚未授权，可在上方重新授权目录或新建会话。",
+                          message: `输入字数已接近上限（${draft.length.toLocaleString()} / 32,000）`,
                       }
-                    : missingProject && (projectHint || !!draft.trim())
-                      ? {
-                            type: "warning" as const,
-                            message: creating
-                                ? "正在创建云端项目，请稍候…"
-                                : project.location === "local"
-                                  ? "请先在上方选择或授权本地项目，再发送消息。"
-                                  : "请先在上方选择或新建云端项目，再发送消息。",
-                        }
-                      : draft.length >= 30_000
-                        ? {
-                              type: "warning" as const,
-                              message: `输入字数已接近上限（${draft.length.toLocaleString()} / 32,000）`,
-                          }
-                        : undefined;
+                    : undefined;
     const currentModelId =
         changingModel?.text || session?.model_id || state.defaultModelId;
     const currentModel = state.models.find(
@@ -218,7 +200,6 @@ export function Composer({
                             disabled={
                                 !online || sending || state.syncing || creating
                             }
-                            onError={setWorkspaceError}
                         />
                     </ChatComposerDrawer>
                 ) : undefined
@@ -242,11 +223,9 @@ export function Composer({
                             ? "当前会话为只读模式，请新建会话继续…"
                             : session?.needs_workspace
                               ? "请重建原项目目录或新建会话…"
-                              : localDirectoryMissing
-                                ? "请重新授权原项目目录或新建会话…"
-                                : active
-                                  ? "任务进行中，可准备下一条消息…"
-                                  : "描述你的任务…"
+                              : active
+                                ? "任务进行中，可准备下一条消息…"
+                                : "描述你的任务…"
                     }
                     onChange={changeDraft}
                     onKeyDownCapture={(event) => {
@@ -371,8 +350,7 @@ export function Composer({
                   !coarsePointer &&
                   !active &&
                   !session?.read_only &&
-                  !session?.needs_workspace &&
-                  !localDirectoryMissing ? (
+                  !session?.needs_workspace ? (
                     <Text type="supporting" color="secondary">
                         {missingProject
                             ? creating

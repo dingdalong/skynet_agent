@@ -916,7 +916,7 @@ final class ProcessTests: XCTestCase {
         }
         host.request(
             lease: first, kind: "command",
-            input: ["name": "project.select", "payload": ["location": "cloud", "id": "原生验收项目"]]
+            input: ["name": "project.select", "payload": ["id": "原生验收项目"]]
         ) { _ in }
         host.request(
             lease: first, kind: "command",
@@ -957,7 +957,7 @@ final class ProcessTests: XCTestCase {
         let lease = host.attach(appId: "test-untrusted") { _ in }
         let denied = expectation(description: "native Agent capabilities remain builtin-only")
         let operations = [
-            "agent.directory.choose", "agent.remote.set", "app-center.list",
+            "app-center.list",
             "app-center.set",
             "app-center.review", "app-center.remove",
         ]

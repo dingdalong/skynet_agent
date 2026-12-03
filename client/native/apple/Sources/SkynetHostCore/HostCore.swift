@@ -12,7 +12,7 @@ public final class HostCore {
     private let dataRoot: URL
     private let documentURL: URL
     private let makeRuntime: (DispatchQueue, Int, Int) throws -> BusinessRuntime
-    private let agentServices: AgentServices
+    private let serverAuthorization: ServerAuthorization
     private let credentials: CredentialStore
     private var suspended = false
     private var suspendedApps: [String] = []
@@ -83,7 +83,6 @@ public final class HostCore {
         }
     }
     private lazy var resources = ResourceBroker(queue: queue) { [weak self] appId, event in
-        if appId == "agent", event["error"] != nil { self?.agentServices.close() }
         self?.enqueue(appId, type: "command", name: "$resource", payload: event) { _ in }
     }
 
@@ -156,11 +155,11 @@ public final class HostCore {
         self.dataRoot = dataRoot
         self.builtins = builtins
         try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+        self.serverAuthorization = try ServerAuthorization(root: dataRoot)
         #if os(macOS)
             guard let launcher, let executable else {
                 throw failure("runtime", "macOS runtime paths required")
             }
-            self.agentServices = try AgentServices(root: dataRoot, launcher: launcher)
             let profile = dataRoot.appendingPathComponent("runtime.sb")
             self.makeRuntime = {
                 try RuntimeProcess(
@@ -168,7 +167,6 @@ public final class HostCore {
                     maximumFrame: $2)
             }
         #else
-            self.agentServices = try AgentServices(root: dataRoot)
             self.makeRuntime = { EmbeddedRuntime(queue: $0, generation: $1, maximumFrame: $2) }
         #endif
         self.documentURL = dataRoot.appendingPathComponent("host.json")
@@ -224,17 +222,10 @@ public final class HostCore {
         suspendedUser = nil
         suspendedApps.removeAll()
         account = nil
-        #if os(macOS)
-            agentServices.endAccount()
-        #endif
     }
 
     private func beginAccount(_ user: [String: Any]) throws {
-        let next = try AccountSession(dataRoot: dataRoot, user: user, knownApps: Set(appCatalog.entries.keys))
-        #if os(macOS)
-            try agentServices.beginAccount(root: next.root)
-        #endif
-        account = next
+        account = try AccountSession(dataRoot: dataRoot, user: user, knownApps: Set(appCatalog.entries.keys))
     }
 
     public func observe(_ observer: @escaping Observer) -> UUID {
@@ -341,36 +332,6 @@ public final class HostCore {
                         "app-center.remove": "AppCenterRemoveReq",
                     ]
                     self.gateway.request(messages[kind]!, input: input, completion: reply)
-                case "agent.directory.open":
-                    try self.requireBuiltinAgent(appId)
-                    #if os(macOS)
-                        guard let id = input["id"] as? String else { throw failure("directory", "目录编号无效") }
-                        self.agentServices.openDirectory(id) { result in self.queue.async { reply(result) } }
-                    #else
-                        throw failure("directory", "请在所属 Mac 打开目录")
-                    #endif
-                case "agent.directory.choose", "agent.remote.set":
-                    try self.requireBuiltinAgent(appId)
-                    let completed: Reply = { result in
-                        self.queue.async {
-                            guard self.leases[lease]?.0 == appId else { return }
-                            if case .success(let value) = result, value["cancelled"] as? Bool != true {
-                                self.enqueue(
-                                    appId, type: "command", name: "$agent.context",
-                                    payload: value["context"] ?? value
-                                ) { _ in }
-                            }
-                            reply(result)
-                        }
-                    }
-                    if kind == "agent.directory.choose" {
-                        self.agentServices.chooseDirectory(completion: completed)
-                    } else {
-                        guard let value = input["enabled"] as? NSNumber,
-                            CFGetTypeID(value) == CFBooleanGetTypeID()
-                        else { throw failure("permission", "远程执行设置无效") }
-                        self.agentServices.setRemote(value.boolValue, completion: completed)
-                    }
                 case "view.error":
                     let message = String((input["message"] as? String ?? "Unknown view failure").prefix(2048))
                     self.report(failure("view", message), appId: appId)
@@ -510,7 +471,7 @@ public final class HostCore {
                 }
             }
             if origin.hasPrefix("wss://") {
-                self.agentServices.authorize(url, completion: connect)
+                self.serverAuthorization.authorize(url, completion: connect)
             } else {
                 connect(.success([:]))
             }
@@ -610,7 +571,7 @@ public final class HostCore {
                         }
                     }
                     if origin.hasPrefix("wss://") {
-                        self.agentServices.authorize(url, completion: connect)
+                        self.serverAuthorization.authorize(url, completion: connect)
                     } else {
                         connect(.success([:]))
                     }
@@ -692,7 +653,6 @@ public final class HostCore {
             actor.ready = false
             actor.tasks.removeAll()
             self.resources.close(appId: id)
-            if id == "agent" { self.agentServices.close() }
             let pending = actor.mailbox
             actor.mailbox.removeAll()
             for (_, reply) in pending { reply(.failure(error)) }
@@ -844,7 +804,6 @@ public final class HostCore {
                     completion: complete)
             case "socket.open", "socket.send", "socket.close":
                 try require(appId, "network")
-                if appId == "agent", kind == "socket.close" { agentServices.close() }
                 if appId == "agent", actor.entry.builtin, kind == "socket.open" {
                     guard let url = gateway.user?["url"] as? String, input["url"] as? String == url
                     else { throw failure("network", "Agent 必须使用宿主登录的服务器") }
@@ -880,22 +839,6 @@ public final class HostCore {
                             completion: complete)
                     } catch { complete(.failure(error)) }
                 }
-            case "agent.directories.revoke":
-                try requireBuiltinAgent(appId)
-                #if os(macOS)
-                    guard let ids = input["ids"] as? [String] else { throw failure("directory", "目录编号无效") }
-                    agentServices.revokeDirectories(ids) { result in self.queue.async { complete(result) } }
-                #else
-                    throw failure("directory", "本机没有目录授权")
-                #endif
-            case "agent.context", "agent.execute":
-                try requireBuiltinAgent(appId)
-                let reply: Reply = { result in self.queue.async { complete(result) } }
-                if kind == "agent.context" {
-                    agentServices.context(reset: true, completion: reply)
-                } else {
-                    agentServices.execute(input, completion: reply)
-                }
             case "timer.wait":
                 try resources.request(
                     appId: appId, generation: actor.generation, kind: kind, input: input,
@@ -925,7 +868,7 @@ public final class HostCore {
     }
     private func requireBuiltinAgent(_ appId: String) throws {
         guard appId == "agent", appCatalog.entries[appId]?.builtin == true else {
-            throw failure("permission", "仅受信任的内置 Agent 可以使用本机开发与服务器授权")
+            throw failure("permission", "仅受信任的内置 Agent 可以使用宿主认证连接")
         }
     }
 
@@ -1033,7 +976,6 @@ public final class HostCore {
         guard let actor = apps.removeValue(forKey: id) else { return }
         actor.runtime?.stop()
         resources.close(appId: id)
-        if id == "agent" { agentServices.close() }
         for (_, reply) in actor.mailbox { reply(.failure(failure("stopped", "App closed"))) }
     }
     private func remove(_ id: String) throws {
@@ -1288,12 +1230,12 @@ public final class HostCore {
         #if os(macOS)
             return [
                 "platform": "macos", "splitView": true, "installApplications": true,
-                "localDevelopment": true, "runtimeIsolation": "process",
+                "runtimeIsolation": "process",
             ]
         #else
             return [
                 "platform": "ios", "splitView": true, "installApplications": false,
-                "localDevelopment": false, "runtimeIsolation": "in-process",
+                "runtimeIsolation": "in-process",
             ]
         #endif
     }
@@ -1383,7 +1325,7 @@ public final class HostCore {
 
     #if os(iOS)
         public func setServerConfirmation(_ handler: @escaping (String, @escaping (Bool) -> Void) -> Void) {
-            agentServices.setConfirmation(handler)
+            serverAuthorization.setConfirmation(handler)
         }
     #endif
 }

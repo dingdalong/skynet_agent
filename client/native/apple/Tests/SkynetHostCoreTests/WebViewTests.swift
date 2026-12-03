@@ -242,7 +242,7 @@ final class WebViewTests: XCTestCase {
                         revision: 1,
                         user: null,
                         apps,
-                        capabilities: {platform:'macos', splitView:true, installApplications:true, localDevelopment:true, runtimeIsolation:'process'},
+                        capabilities: {platform:'macos', splitView:true, installApplications:true, runtimeIsolation:'process'},
                         preferences: {appearance:'light', wallpaper:'coast', reduceMotion:true},
                         workspace: {mode:'desktop', panes:[], recent:['agent', 'settings'], ratio:0.5, desktop:['settings', 'app-center'], dock:['agent']}
                     };
@@ -737,7 +737,7 @@ final class WebViewTests: XCTestCase {
         }
         try await harness.untilToolbar("sidebar", labelContaining: "会话列表")
         try await harness.untilToolbar("new", labelContaining: "新建会话")
-        try await harness.until("document.querySelector('button[aria-label=\"连接与设备：已连接\"]') !== null")
+        try await harness.until("document.querySelector('button[aria-label=\"服务器连接：已连接\"]') !== null")
         try await harness.until("document.body.innerText.includes('与 Agent 开始一个新任务')")
         try await harness.until("document.body.innerText.includes('请先选择项目')")
         try await harness.click("选择项目")
@@ -860,7 +860,7 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "(document.querySelector('nav[aria-label=\"会话列表\"]')?.getBoundingClientRect().width ?? 0) >= 200"
         )
-        try await harness.click("连接与设备：已连接")
+        try await harness.click("服务器连接：已连接")
         try await harness.until(
             """
             (() => {
@@ -993,7 +993,7 @@ final class WebViewTests: XCTestCase {
             username: "fragment-history")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
         defer { harness.close() }
-        try await harness.until("document.querySelector('button[aria-label=\"连接与设备：已连接\"]') !== null")
+        try await harness.until("document.querySelector('button[aria-label=\"服务器连接：已连接\"]') !== null")
         try await harness.until(
             "Array.from(document.querySelectorAll('nav[aria-label=\"会话列表\"] button')).some(button => button.textContent.trim() === '大消息验收')"
         )

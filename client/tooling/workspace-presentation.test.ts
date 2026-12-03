@@ -88,7 +88,6 @@ function makeSnapshot(overrides: Partial<HostSnapshot> = {}): HostSnapshot {
             platform: "macos",
             splitView: true,
             installApplications: true,
-            localDevelopment: true,
             runtimeIsolation: "process",
         },
         ...overrides,

@@ -9,18 +9,11 @@ import {
     Layout,
     LayoutContent,
     LayoutFooter,
-    Selector,
     TextInput,
     VStack,
 } from "@astryxdesign/core";
-import {
-    CloudIcon,
-    ComputerDesktopIcon,
-    FolderIcon,
-    FolderPlusIcon,
-    PlusIcon,
-} from "@heroicons/react/24/outline";
-import { app, request } from "@skynet/app-sdk";
+import { FolderIcon, PlusIcon } from "@heroicons/react/24/outline";
+import { app } from "@skynet/app-sdk";
 import { creatingProject, draftProject } from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
 import type { Send } from "./Composer";
@@ -30,12 +23,10 @@ export function ProjectPicker({
     state,
     send,
     disabled,
-    onError,
 }: {
     state: AgentState;
     send: Send;
     disabled: boolean;
-    onError: (message: string) => void;
 }) {
     const [open, setOpen] = useState(false);
     const [name, setName] = useState("");
@@ -47,26 +38,16 @@ export function ProjectPicker({
         initialError: string;
         draftVersion: number;
     } | null>(null);
-    const { location, id } = draftProject(state);
+    const id = draftProject(state);
     const creating = creatingProject(state);
     const submitting = Boolean(pendingCreate);
-    const local = location === "local";
-    const workspaces = state.local?.workspaces ?? [];
-    const options = local
-        ? workspaces
-              .filter((item) => !item.unavailable)
-              .map((item) => ({
-                  id: item.workspace_id,
-                  label: projectDisplayName(state.projects, item),
-                  description: item.directory,
-              }))
-        : state.cloudProjects
-              .slice()
-              .sort((left, right) => left.localeCompare(right))
-              .map((projectName) => ({
-                  id: projectName,
-                  label: projectDisplayName(state.projects, null, projectName),
-              }));
+    const options = state.cloudProjects
+        .slice()
+        .sort((left, right) => left.localeCompare(right))
+        .map((projectName) => ({
+            id: projectName,
+            label: projectDisplayName(state.projects, projectName),
+        }));
     const draftVersion = state.draftVersion;
     function resetDialogState() {
         setName("");
@@ -125,25 +106,6 @@ export function ProjectPicker({
         state.draftVersion,
         send,
     ]);
-    async function chooseFolder() {
-        try {
-            onError("");
-            const result = await request("agent.directory.choose");
-            if (!result.cancelled)
-                await send("project.select", {
-                    location,
-                    id: String(
-                        (result.target as { workspace_id: string })
-                            .workspace_id,
-                    ),
-                    draftVersion,
-                });
-        } catch (failure) {
-            onError(
-                failure instanceof Error ? failure.message : String(failure),
-            );
-        }
-    }
     async function handleCreateSubmit(event: FormEvent) {
         event.preventDefault();
         event.stopPropagation();
@@ -163,7 +125,6 @@ export function ProjectPicker({
         });
         try {
             await app.command("project.create", {
-                location: "cloud",
                 id: checked.value,
                 draftVersion,
             });
@@ -179,34 +140,6 @@ export function ProjectPicker({
     }
     return (
         <HStack gap={1} wrap="wrap" vAlign="center">
-            <Selector
-                label="工作位置"
-                isLabelHidden
-                size="sm"
-                variant="ghost"
-                presentation="adaptive"
-                placement="above"
-                value={location}
-                startIcon={local ? ComputerDesktopIcon : CloudIcon}
-                isReadOnly={!state.supportsLocal}
-                isDisabled={disabled}
-                options={[
-                    ...(state.supportsLocal
-                        ? [{ value: "local", label: "此计算机" }]
-                        : []),
-                    { value: "cloud", label: "云端" },
-                ]}
-                onClick={(event) =>
-                    event.currentTarget.focus({ preventScroll: true })
-                }
-                onChange={(value) => {
-                    if (value && value !== location)
-                        void send("project.select", {
-                            location: value,
-                            draftVersion,
-                        });
-                }}
-            />
             <DropdownMenu
                 presentation="adaptive"
                 placement="above"
@@ -234,21 +167,17 @@ export function ProjectPicker({
                             ) : undefined,
                         onClick: () =>
                             void send("project.select", {
-                                location,
                                 id: item.id,
                                 draftVersion,
                             }),
                     })),
                     ...(options.length ? [{ type: "divider" as const }] : []),
                     {
-                        label: local ? "选择文件夹…" : "新建项目…",
-                        icon: local ? FolderPlusIcon : PlusIcon,
+                        label: "新建项目…",
+                        icon: PlusIcon,
                         onClick: () => {
-                            if (local) void chooseFolder();
-                            else {
-                                resetDialogState();
-                                setOpen(true);
-                            }
+                            resetDialogState();
+                            setOpen(true);
                         },
                     },
                 ]}

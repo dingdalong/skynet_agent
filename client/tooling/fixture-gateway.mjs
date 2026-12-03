@@ -25,7 +25,6 @@ const names = [
     "AgentModelProviderGetReq",
     "AgentModelProviderSetReq",
     "AgentSessionHistoryReq",
-    "AgentDesktopRegisterReq",
     "AgentCloudProjectCreateReq",
     "AgentChatReq",
     "AgentMessageCancelReq",

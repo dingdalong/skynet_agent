@@ -42,14 +42,14 @@ end
 
 ---@param args table
 ---@return table
-function Chat:chat(args, connection)
+function Chat:chat(args)
     if args.session_id and args.session_id ~= "" then
         local session = self.sessions[args.session_id]
         if not session then return failure(error_code.fail, "会话不存在或已经失效") end
-        if args.execution_target or (args.cloud_project or "") ~= "" or (args.project_id or "") ~= "" then
+        if (args.cloud_project or "") ~= "" or (args.project_id or "") ~= "" then
             return failure(error_code.invalid_param, "已有会话的项目已固定")
         end
-        return session:send_message(args, connection)
+        return session:send_message(args)
     end
     if args.retry_run_id and args.retry_run_id ~= "" then
         return failure(error_code.invalid_param, "新会话不能重试消息")
@@ -63,25 +63,20 @@ function Chat:chat(args, connection)
     if not Provider.contains(self.app.model_provider, model_id) then
         return failure(error_code.invalid_param, "模型不在可选清单中")
     end
-    local valid, target = pcall(self.app.desktop_connections.validate_target, self.app.desktop_connections,
-        args.execution_target, connection)
-    if not valid then return failure(error_code.invalid_param, tostring(target)) end
     local project = args.cloud_project ~= "" and args.cloud_project or nil
-    if (project ~= nil) == (target ~= nil) or args.execution_target and not target then
+    if not project then
         return failure(error_code.invalid_param, "请选择一个工作项目")
     end
-    if project then
-        local found = pcall(require("agent.projects").cloud, self.app, project, args.project_id)
-        if not found then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
-    end
-    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, target, nil, project)
+    local found = pcall(require("agent.projects").cloud, self.app, project, args.project_id)
+    if not found then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
+    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, nil, project)
     if not ok then
         log.failure("agent.chat", "chat 创建 Agent 失败", session)
         return failure(error_code.call_fail, "创建 Agent 失败", true)
     end
     self.sessions[session.id] = session
     table.insert(self.session_order, 1, session.id)
-    return session:send_message(args, connection)
+    return session:send_message(args)
 end
 
 ---@param args table

@@ -16,7 +16,7 @@
   Linux 默认使用仅回环访问的 Chromium Web，浏览器宿主和 iframe 合成位于 `packages/web-host` 和 `apps/host/web`。
   其他平台接入前必须实现对应的宿主、资源与隔离适配器。
 - 当前内置设置、应用中心与 Agent 对话。宿主登录后统一向获得 `user.identity` 权限的应用提供用户身份。
-  Agent 支持服务器与已授权 macOS 本地工作目录、流式消息、模型选择、取消和重试。
+  Agent 支持云端项目工作目录、流式消息、模型选择、取消和重试。
   Agent 开发应用尚未接入。
 
 <!-- ASTRYX:START -->

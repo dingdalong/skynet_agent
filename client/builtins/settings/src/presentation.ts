@@ -372,7 +372,6 @@ export function capabilitiesSummary(capabilities?: HostCapabilities): string {
         capabilities.splitView ? "支持分屏" : "单窗模式",
         capabilities.installApplications ? "允许安装扩展应用" : "仅内置应用",
     ];
-    if (capabilities.localDevelopment) parts.push("支持本机执行");
     return parts.join(" · ");
 }
 

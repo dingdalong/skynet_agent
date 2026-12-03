@@ -117,12 +117,6 @@ local function app_center_flow(login, config)
     assert(peer:request("AppCenterSetReq", change).ret ~= 1)
     local active = reader:request("AgentChatReq", { cloud_project = reader:cloud_project(), text = "[e2e:header-stall]" })
         .chat_session.session
-    support.equal(observer:request("AgentDesktopRegisterReq", {
-        device_id = "desktop", name = "Desktop", authorization_id = "app-center-auth",
-    }).ret, 1)
-    local target = { device_id = "desktop", workspace_id = "workspace", directory = "/project", platform = "macos" }
-    support.equal(observer:request("AgentChatReq", { execution_target = target, text = "[e2e:success]" }).ret, 1)
-    local action = observer:wait_for(function(event) return event.name == "AgentExecutionActionNtf" end).payload
     local stopping = admin:allocate_message_id()
     admin:send_request(stopping, "AppCenterSetReq", change)
     observer:wait_for(function(event)
@@ -131,12 +125,9 @@ local function app_center_flow(login, config)
     local repeated = admin:allocate_message_id()
     admin:send_request(repeated, "AppCenterSetReq", change)
     assert(observer:request("AgentSnapshotReq").ret ~= 1)
-    local receipt = { request_id = action.request_id, result = '{"ok":true,"project":{"workspace":"/project"}}' }
-    support.equal(observer:request("AgentExecutionResultReq", receipt).ret, 1)
     for _, id in ipairs({ stopping, repeated }) do
         support.equal(admin:wait_for(function(event) return event.message_id == id end).payload.ret, 1)
     end
-    assert(observer:request("AgentExecutionResultReq", receipt).ret ~= 1)
     support.equal(last(reader:wait_run(active.run_id)).status, enum.message_status.cancelled)
     support.equal(reader:request("AppCenterListReq").catalog[1].online or false, false)
     assert(peer:request("AgentSnapshotReq").ret ~= 1)
@@ -302,21 +293,7 @@ local function project_flow(login)
     assert(cloud(mac).id ~= project.id)
     support.equal(mac:request("AgentChatReq", { cloud_project = name, project_id = project.id, text = "旧项目" }).ret, 12)
     assert(phone:request("AgentProjectDeleteReq", remove).ret ~= 1)
-    local target = { device_id = "mac", workspace_id = "one", directory = "/local/demo", platform = "macos" }
-    local registration = { device_id = "mac", name = "Mac", authorization_id = "token", workspaces = { target } }
-    support.equal(mac:request("AgentDesktopRegisterReq", registration).ret, 1)
-    local catalog = phone:request("AgentSnapshotReq").snapshot.projects
-    local local_id
-    for _, item in ipairs(catalog) do if item.target then local_id = item.id end end
     mac:close()
-    support.equal(phone:request("AgentProjectDeleteReq", { project_id = assert(local_id) }).ret, 1)
-    local reconnect = login(username)
-    support.equal(reconnect:request("AgentDesktopRegisterReq", registration).ret, 1)
-    for _, item in ipairs(reconnect:request("AgentSnapshotReq").snapshot.projects) do
-        if item.id == local_id then assert(item.removed) end
-    end
-    assert(reconnect:request("AgentChatReq", { execution_target = target, text = "已撤销" }).ret ~= 1)
-    reconnect:close()
     phone:close()
 end
 
@@ -361,42 +338,6 @@ local function storage_flow(login)
     support.equal(user:request("AgentCloudProjectCreateReq", { name = "超额项目" }).ret, 1)
     support.equal(other:request("AgentStoragePolicySetReq", { use_default = true }).ret, 1)
     support.equal(user:request("AgentStorageUsageReq").limit_mib, default.limit_mib)
-end
-
-local function desktop_flow(login, app_log)
-    local desktop, _, username = login()
-    local phone = login(username)
-    support.equal(desktop:request("AgentDesktopRegisterReq", {
-        device_id = "desktop", name = "Desktop", authorization_id = "desktop-auth",
-    }).ret, 1)
-    local target = { device_id = "desktop", workspace_id = "workspace", directory = "/project", platform = "macos" }
-    local args = { execution_target = target, text = "[e2e:success]" }
-    support.equal(phone:request("AgentChatReq", args).ret, 12)
-    local accepted = desktop:request("AgentChatReq", args)
-    support.equal(accepted.ret, 1)
-    local action = desktop:wait_for(function(event) return event.name == "AgentExecutionActionNtf" end).payload
-    support.equal(action.operation, "project")
-    support.equal(action.authorization_id, "desktop-auth")
-    local result = { request_id = action.request_id, result = '{"ok":true,"project":{"workspace":"/project"}}' }
-    support.equal(phone:request("AgentExecutionResultReq", result).ret, 2)
-    support.equal(desktop:request("AgentExecutionResultReq", result).ret, 1)
-    local complete = phone:wait_run(accepted.chat_session.session.run_id)
-    support.equal(last(complete).content, "E2E 成功")
-    for _, event in ipairs(phone.events) do assert(event.name ~= "AgentExecutionActionNtf") end
-    local next_run = desktop:request("AgentChatReq", { session_id = complete.id, text = "检查项目" })
-    local project = desktop:wait_for(function(event) return event.name == "AgentExecutionActionNtf" end).payload
-    support.equal(desktop:request("AgentExecutionResultReq", {
-        request_id = project.request_id,
-        result = '{"ok":false,"error":"项目规则读取失败或超出上限: /private/secret-path"}'
-    }).ret, 1)
-    local failed = desktop:wait_run(next_run.chat_session.session.run_id)
-    support.equal(last(failed).error.message, "对话请求失败，请稍后重试")
-    check_failure_log(app_log, failed, "load_project", "项目规则读取失败或超出上限")
-    desktop:close()
-    phone:wait_for(function(event)
-        return event.name == "AgentDesktopUpdatedNtf" and not event.payload.device.online
-    end)
-    phone:close()
 end
 
 local function configure_fixture(admin, login, config)
@@ -640,7 +581,6 @@ function M.run(config)
         multi_user_flow(login)
         project_flow(login)
         storage_flow(login)
-        desktop_flow(login, config.app_log)
         app_center_flow(login, config)
         print("网关测试通过：用户路由、离线恢复、多端同步、并发、" ..
             "上下文、取消、重试与协议边界")

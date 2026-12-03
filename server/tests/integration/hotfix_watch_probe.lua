@@ -202,7 +202,7 @@ function M.run(config)
         local chat_source = source(chat_path)
         local handlers = {
             { "AgentSnapshotReq",        "AUTO_AGENT_SNAPSHOT_V2", "" },
-            { "AgentChatReq",            "AUTO_CHAT_REQUEST_V2",   "args, connection" },
+            { "AgentChatReq",            "AUTO_CHAT_REQUEST_V2",   "args" },
             { "AgentMessageCancelReq",   "AUTO_CHAT_CANCEL_V2",    "args" },
             { "AgentSessionModelSetReq", "AUTO_CHAT_MODEL_V2",     "args" },
         }

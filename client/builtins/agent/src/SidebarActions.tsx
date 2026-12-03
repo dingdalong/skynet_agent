@@ -16,16 +16,14 @@ import {
 } from "@astryxdesign/core";
 import {
     EllipsisHorizontalIcon,
-    FolderOpenIcon,
     PencilIcon,
     PencilSquareIcon,
     TrashIcon,
     BookmarkIcon,
 } from "@heroicons/react/24/outline";
-import { app, request } from "@skynet/app-sdk";
+import { app } from "@skynet/app-sdk";
 import type { ChatSession } from "@skynet/agent-client/types";
 import type { ProjectGroup } from "./format";
-import type { ProjectTarget } from "./SessionSidebar";
 
 function ActionsMenu({
     label,
@@ -101,21 +99,14 @@ export function ProjectActions({
 }: {
     group: ProjectGroup;
     online: boolean;
-    onCreate: (project: ProjectTarget) => void;
+    onCreate: (project: string) => void;
 }) {
-    const [dialog, setDialog] = useState<"edit" | "remove" | "error" | null>(
-        null,
-    );
+    const [dialog, setDialog] = useState<"edit" | "remove" | null>(null);
     const [name, setName] = useState("");
-    const [error, setError] = useState("");
     const project = group.metadata;
     const disabled = !online || !project;
     const close = () => setDialog(null);
-    const unavailable = !online
-        ? "请先连接服务器"
-        : group.kind === "remote"
-          ? "请在项目所属电脑新建会话"
-          : "原目录不可用";
+    const unavailable = !online ? "请先连接服务器" : "原目录不可用";
     const createLabel =
         group.project && online ? `在「${group.name}」中新建会话` : unavailable;
     const items: DropdownMenuOption[] = [
@@ -138,23 +129,6 @@ export function ProjectActions({
                 setDialog("edit");
             },
         },
-    ];
-    if (group.kind === "local")
-        items.push({
-            label: "在 Finder 中打开",
-            icon: FolderOpenIcon,
-            isDisabled: !group.project,
-            description: group.project ? undefined : "原目录不可用",
-            onClick: () => {
-                void request("agent.directory.open", {
-                    id: group.project!.id,
-                }).catch((e) => {
-                    setError(String(e));
-                    setDialog("error");
-                });
-            },
-        });
-    items.push(
         { type: "divider" },
         {
             label: "移除项目",
@@ -163,8 +137,7 @@ export function ProjectActions({
             isDisabled: disabled,
             onClick: () => setDialog("remove"),
         },
-    );
-    const cloud = group.kind === "cloud";
+    ];
     return (
         <>
             <ActionsMenu label={`项目「${group.name}」的操作`} items={items} />
@@ -230,8 +203,8 @@ export function ProjectActions({
             <AlertDialog
                 isOpen={dialog === "remove"}
                 title={`移除项目「${group.name}」？`}
-                description={`此项目的全部 ${group.sessionCount} 个会话及草稿将永久删除。${cloud ? "云端目录及其中的所有文件也将永久删除。" : "所属 Mac 的目录授权将撤销，电脑上的文件会保留。"}`}
-                actionLabel={cloud ? "删除项目及云端文件" : "移除项目"}
+                description={`此项目的全部 ${group.sessionCount} 个会话及草稿将永久删除。云端目录及其中的所有文件也将永久删除。`}
+                actionLabel="删除项目及云端文件"
                 cancelLabel="取消"
                 actionVariant="destructive"
                 onOpenChange={(open) => {
@@ -245,14 +218,6 @@ export function ProjectActions({
                             session_count: group.sessionCount,
                         });
                 }}
-            />
-            <AlertDialog
-                isOpen={dialog === "error"}
-                title="无法打开目录"
-                description={error}
-                actionLabel="好"
-                onAction={close}
-                onOpenChange={close}
             />
         </>
     );

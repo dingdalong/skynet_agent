@@ -9,13 +9,13 @@
                 "AgentChatReq": {
                   "fields": {
                     "cloud_project": { "id": 7, "type": "string" },
-                    "execution_target": { "id": 6, "type": "ExecutionTarget" },
                     "model_id": { "id": 5, "type": "string" },
                     "project_id": { "id": 8, "type": "string" },
                     "retry_run_id": { "id": 4, "type": "string" },
                     "session_id": { "id": 2, "type": "string" },
                     "text": { "id": 3, "type": "string" }
-                  }
+                  },
+                  "reserved": [[6, 6], "execution_target"]
                 },
                 "AgentChatRes": {
                   "fields": {
@@ -36,53 +36,6 @@
                 },
                 "AgentCloudProjectCreatedNtf": {
                   "fields": { "name": { "id": 1, "type": "string" } }
-                },
-                "AgentDesktopRegisterReq": {
-                  "fields": {
-                    "authorization_id": { "id": 4, "type": "string" },
-                    "device_id": { "id": 1, "type": "string" },
-                    "name": { "id": 2, "type": "string" },
-                    "remote_enabled": { "id": 3, "type": "bool" },
-                    "workspaces": {
-                      "id": 5,
-                      "rule": "repeated",
-                      "type": "ExecutionTarget"
-                    }
-                  }
-                },
-                "AgentDesktopRegisterRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" }
-                  }
-                },
-                "AgentDesktopUpdatedNtf": {
-                  "fields": { "device": { "id": 1, "type": "DesktopDevice" } }
-                },
-                "AgentExecutionActionNtf": {
-                  "fields": {
-                    "arguments": { "id": 6, "type": "string" },
-                    "authorization_id": { "id": 9, "type": "string" },
-                    "operation": { "id": 5, "type": "string" },
-                    "remote": { "id": 8, "type": "bool" },
-                    "request_id": { "id": 1, "type": "string" },
-                    "run_id": { "id": 3, "type": "string" },
-                    "session_id": { "id": 2, "type": "string" },
-                    "tool_call_id": { "id": 4, "type": "string" },
-                    "workspace_id": { "id": 7, "type": "string" }
-                  }
-                },
-                "AgentExecutionResultReq": {
-                  "fields": {
-                    "request_id": { "id": 1, "type": "string" },
-                    "result": { "id": 2, "type": "string" }
-                  }
-                },
-                "AgentExecutionResultRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" }
-                  }
                 },
                 "AgentMessageCancelReq": {
                   "fields": {
@@ -164,9 +117,9 @@
                     "display_name": { "id": 4, "type": "string" },
                     "id": { "id": 1, "type": "string" },
                     "pinned": { "id": 5, "type": "bool" },
-                    "removed": { "id": 6, "type": "bool" },
-                    "target": { "id": 3, "type": "ExecutionTarget" }
-                  }
+                    "removed": { "id": 6, "type": "bool" }
+                  },
+                  "reserved": [[3, 3], "target"]
                 },
                 "AgentProjectDeleteReq": {
                   "fields": {
@@ -266,11 +219,6 @@
                       "type": "string"
                     },
                     "default_model_id": { "id": 5, "type": "string" },
-                    "desktops": {
-                      "id": 7,
-                      "rule": "repeated",
-                      "type": "DesktopDevice"
-                    },
                     "models": {
                       "id": 4,
                       "rule": "repeated",
@@ -284,7 +232,8 @@
                     },
                     "user_id": { "id": 1, "type": "string" },
                     "username": { "id": 2, "type": "string" }
-                  }
+                  },
+                  "reserved": [[7, 7], "desktops"]
                 },
                 "AgentSnapshotReq": { "fields": {} },
                 "AgentSnapshotRes": {
@@ -376,22 +325,14 @@
                 "ChatSession": {
                   "fields": {
                     "cloud_project": { "id": 8, "type": "string" },
-                    "execution_target": { "id": 4, "type": "ExecutionTarget" },
                     "model_id": { "id": 2, "type": "string" },
                     "needs_workspace": { "id": 7, "type": "bool" },
                     "permission_model_id": { "id": 3, "type": "string" },
                     "read_only": { "id": 6, "type": "bool" },
                     "recovery_notice": { "id": 5, "type": "string" },
                     "session": { "id": 1, "type": "SessionState" }
-                  }
-                },
-                "DesktopDevice": {
-                  "fields": {
-                    "id": { "id": 1, "type": "string" },
-                    "name": { "id": 2, "type": "string" },
-                    "online": { "id": 3, "type": "bool" },
-                    "remote_enabled": { "id": 4, "type": "bool" }
-                  }
+                  },
+                  "reserved": [[4, 4], "execution_target"]
                 },
                 "ErrorInfo": {
                   "fields": {
@@ -399,14 +340,6 @@
                     "retryable": { "id": 3, "type": "bool" }
                   },
                   "reserved": [[1, 1], "code"]
-                },
-                "ExecutionTarget": {
-                  "fields": {
-                    "device_id": { "id": 1, "type": "string" },
-                    "directory": { "id": 3, "type": "string" },
-                    "platform": { "id": 4, "type": "string" },
-                    "workspace_id": { "id": 2, "type": "string" }
-                  }
                 },
                 "MessageRole": {
                   "values": {

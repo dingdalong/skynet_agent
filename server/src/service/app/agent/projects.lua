@@ -6,8 +6,7 @@ local config = require("etc.cfg").agent
 local error_code = require("error_code")
 local Projects = {}
 
-local function project_key(cloud, target)
-    if target then return "local/" .. target.device_id .. "/" .. target.workspace_id end
+local function project_key(cloud)
     return "cloud/" .. cloud
 end
 
@@ -22,13 +21,17 @@ local function changed(app)
 end
 
 function Projects.list(app, names)
-    local records = table.copy(app.project_catalog.records)
-    local function include(cloud, target)
-        local key = project_key(cloud, target)
-        if not records[key] then records[key] = { id = key, cloud_project = cloud, target = target } end
+    local records = {}
+    for key, item in pairs(app.project_catalog.records) do
+        if item.cloud_project then records[key] = item end
+    end
+    local function include(cloud)
+        if not cloud then return end
+        local key = project_key(cloud)
+        if not records[key] then records[key] = { id = key, cloud_project = cloud } end
     end
     for _, name in ipairs(names) do include(name) end
-    for _, session in pairs(app.chat.sessions) do include(session.cloud_project, session.execution_target) end
+    for _, session in pairs(app.chat.sessions) do include(session.cloud_project) end
     local result = {}
     for _, item in pairs(records) do result[#result + 1] = item end
     return result
@@ -39,35 +42,6 @@ local function lookup(app, id)
         if item.id == id and not item.removed then return item end
     end
     error("项目已移除，请刷新列表", 0)
-end
-
-function Projects.removed(app, target)
-    local item = app.project_catalog and app.project_catalog.records[project_key(nil, target)]
-    return item and item.removed
-end
-
-function Projects.register(app, targets, connection)
-    assert(#targets <= 32, "本机项目数量过多")
-    local next_catalog = table.deep_copy(app.project_catalog)
-    local dirty = false
-    for _, target in ipairs(targets) do
-        assert(target.device_id == connection.device_id, "目录所属设备无效")
-        if not Projects.removed(app, target) then
-            app.desktop_connections:validate_target(target, connection)
-            local key = project_key(nil, target)
-            local item = next_catalog.records[key]
-            if not item then
-                item = { id = key }; next_catalog.records[key] = item
-            end
-            if not item.target or item.target.directory ~= target.directory then
-                item.target = target
-                dirty = true
-            end
-        end
-    end
-    if dirty then
-        save(app, next_catalog); changed(app)
-    end
 end
 
 -- 已有命名目录原地使用；新项目先持久化存储键，重试沿用同一位置。
@@ -145,7 +119,7 @@ function Projects.update(app, args)
         item.pinned = args.pinned
     end
     local catalog = table.deep_copy(app.project_catalog)
-    catalog.records[project_key(item.cloud_project, item.target)] = item
+    catalog.records[project_key(item.cloud_project)] = item
     save(app, catalog)
     if item.cloud_project and item.display_name then
         for _, session in pairs(app.chat.sessions) do
@@ -204,7 +178,7 @@ function Projects.finish(app)
         end
         project = table.copy(project)
         project.removed, project.pinned, project.display_name = true, nil, nil
-        catalog.records[project_key(project.cloud_project, project.target)] = project
+        catalog.records[project_key(project.cloud_project)] = project
     end
     catalog.pending = nil
     save(app, catalog)
@@ -218,9 +192,9 @@ local function remove(app, sessions, project)
     local catalog = table.deep_copy(app.project_catalog)
     if not project then
         local session = app.chat.sessions[sessions[1]]
-        local key = project_key(session.cloud_project, session.execution_target)
+        local key = project_key(session.cloud_project)
         catalog.records[key] = catalog.records[key] or {
-            id = key, cloud_project = session.cloud_project, target = session.execution_target
+            id = key, cloud_project = session.cloud_project
         }
     end
     catalog.pending = { sessions = sessions, project = project }
@@ -236,10 +210,10 @@ end
 
 function Projects.delete(app, args)
     local project = lookup(app, args.project_id)
-    local key = project_key(project.cloud_project, project.target)
+    local key = project_key(project.cloud_project)
     local sessions = {}
     for id, session in pairs(app.chat.sessions) do
-        if project_key(session.cloud_project, session.execution_target) == key then sessions[#sessions + 1] = id end
+        if project_key(session.cloud_project) == key then sessions[#sessions + 1] = id end
     end
     assert(#sessions == (args.session_count or 0), "会话数量已变化，请重新确认")
     return remove(app, sessions, project)

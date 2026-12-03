@@ -3,9 +3,6 @@ import type {
     AgentState,
     ChatMessage,
     ChatSession,
-    DesktopDevice,
-    ExecutionTarget,
-    LocalContext,
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
@@ -170,62 +167,20 @@ export function sortSessions(sessions: ChatSession[]): ChatSession[] {
         );
 }
 
-export type ProjectGroupKind = "local" | "remote" | "cloud";
-
 export interface ProjectGroup {
     key: string;
-    kind: ProjectGroupKind;
     name: string;
     detail: string;
     selectable: boolean;
     metadata?: AgentProject;
     sessionCount: number;
     displayName: string;
-    project?: { location: "local" | "cloud"; id: string };
+    project?: string;
     sessions: ChatSession[];
 }
 
-function remoteDeviceLabel(
-    deviceId: string,
-    desktops?: DesktopDevice[],
-): string {
-    return (
-        desktops?.find((device) => device.id === deviceId)?.name || "远程桌面"
-    );
-}
-
-function parentPathSegments(directory: string): string[] {
-    const trimmed = directory.replace(/[\\/]+$/u, "");
-    const parts = trimmed.split(/[\\/]+/u).filter(Boolean);
-    return parts.slice(0, -1);
-}
-
-function uniqueParentSuffix(
-    directory: string,
-    peers: readonly string[],
-): string {
-    const own = parentPathSegments(directory);
-    if (!own.length) return directory;
-    const others = peers
-        .filter((peer) => peer !== directory)
-        .map(parentPathSegments);
-    for (let depth = 1; depth <= own.length; depth += 1) {
-        const candidate = own.slice(-depth).join("/");
-        const collides = others.some(
-            (segments) => segments.slice(-depth).join("/") === candidate,
-        );
-        if (!collides) return candidate;
-    }
-    return directory;
-}
-
-export function projectGroupKey(
-    target: ExecutionTarget | null,
-    cloud?: string,
-): string {
-    return target
-        ? JSON.stringify(["local", target.device_id, target.workspace_id])
-        : JSON.stringify(["cloud", cloud || null]);
+export function projectGroupKey(cloud?: string): string {
+    return JSON.stringify(["cloud", cloud || null]);
 }
 
 export function validateCloudProjectName(
@@ -257,121 +212,44 @@ export function validateCloudProjectName(
 export function groupSessionsByProject(
     sessions: ChatSession[],
     cloudProjects: string[],
-    localWorkspaces: ExecutionTarget[],
     query: string,
-    localDeviceId?: string,
-    desktops?: DesktopDevice[],
     projects: AgentProject[] = [],
 ): ProjectGroup[] {
-    type InternalGroup = ProjectGroup & {
-        directory?: string;
-        deviceLabel?: string;
-    };
-    const groups = new Map<string, InternalGroup>();
-    const localDevice = localDeviceId || localWorkspaces[0]?.device_id;
+    const groups = new Map<string, ProjectGroup>();
     const cloudSet = new Set(cloudProjects);
     const metadata = new Map(
-        projects.map((item) => [
-            projectGroupKey(item.target ?? null, item.cloud_project),
-            item,
-        ]),
+        projects.map((item) => [projectGroupKey(item.cloud_project), item]),
     );
-    function group(target: ExecutionTarget | null, cloud?: string) {
-        const key = projectGroupKey(target, cloud);
+    function group(cloud: string) {
+        const key = projectGroupKey(cloud);
         let item = groups.get(key);
         if (!item) {
-            const isLocal = Boolean(target && target.device_id === localDevice);
-            const kind: ProjectGroupKind = target
-                ? isLocal
-                    ? "local"
-                    : "remote"
-                : "cloud";
             const project = metadata.get(key);
-            const displayName =
-                project?.display_name ||
-                (target ? directoryBasename(target.directory) : cloud!);
-            const selectable =
-                kind === "local"
-                    ? localWorkspaces.some(
-                          (workspace) =>
-                              !workspace.unavailable &&
-                              workspace.device_id === target!.device_id &&
-                              workspace.workspace_id === target!.workspace_id &&
-                              workspace.directory === target!.directory,
-                      )
-                    : cloudSet.has(cloud!);
-            const deviceLabel =
-                target && !isLocal
-                    ? remoteDeviceLabel(target.device_id, desktops)
-                    : undefined;
+            const displayName = project?.display_name || cloud;
+            const selectable = cloudSet.has(cloud);
             item = {
                 key,
-                kind,
                 metadata: project,
                 sessionCount: 0,
                 displayName,
                 name: displayName,
-                detail: target
-                    ? isLocal
-                        ? target.directory
-                        : `${deviceLabel} · ${target.directory}`
-                    : "云端",
+                detail: "云端",
                 selectable,
-                project: selectable
-                    ? kind === "local"
-                        ? { location: "local", id: target!.workspace_id }
-                        : { location: "cloud", id: cloud! }
-                    : undefined,
+                project: selectable ? cloud : undefined,
                 sessions: [],
-                directory: target?.directory,
-                deviceLabel,
             };
             groups.set(key, item);
         }
         return item;
     }
     for (const project of projects) {
-        if (!project.removed)
-            group(project.target ?? null, project.cloud_project);
+        if (!project.removed && project.cloud_project)
+            group(project.cloud_project);
     }
-    for (const target of localWorkspaces) group(target);
-    for (const name of cloudProjects) group(null, name);
+    for (const name of cloudProjects) group(name);
     for (const chat of sortSessions(sessions)) {
-        if (!chat.execution_target && !chat.cloud_project) continue;
-        group(chat.execution_target, chat.cloud_project).sessions.push(chat);
-    }
-    const byName = new Map<string, InternalGroup[]>();
-    for (const item of groups.values()) {
-        const list = byName.get(item.name);
-        if (list) list.push(item);
-        else byName.set(item.name, [item]);
-    }
-    function disambiguator(item: InternalGroup): string {
-        const siblings = byName.get(item.name) ?? [];
-        if (siblings.length <= 1) return "";
-        if (item.kind === "cloud") return "云端";
-        if (item.kind === "local") {
-            const localPeers = siblings.filter(
-                (peer) => peer.kind === "local" && peer.directory,
-            );
-            if (localPeers.length <= 1) return "此计算机";
-            return uniqueParentSuffix(
-                item.directory ?? item.detail,
-                localPeers.map((peer) => peer.directory!),
-            );
-        }
-        const sameDevicePeers = siblings.filter(
-            (peer) =>
-                peer.kind === "remote" &&
-                peer.deviceLabel === item.deviceLabel &&
-                peer.directory,
-        );
-        const device = item.deviceLabel || "远程桌面";
-        if (sameDevicePeers.length <= 1) return device;
-        return `${device} · ${uniqueParentSuffix(
-            item.directory ?? item.detail,
-            sameDevicePeers.map((peer) => peer.directory!),
-        )}`;
+        if (!chat.cloud_project) continue;
+        group(chat.cloud_project).sessions.push(chat);
     }
     const keyword = query.trim().toLowerCase();
     return [...groups.values()]
@@ -385,21 +263,11 @@ export function groupSessionsByProject(
                 left.name.localeCompare(right.name),
         )
         .flatMap((item) => {
-            const suffix = disambiguator(item);
-            const name = suffix ? `${item.name} · ${suffix}` : item.name;
             const result: ProjectGroup = {
-                key: item.key,
-                kind: item.kind,
-                name,
-                detail: item.detail,
-                metadata: item.metadata,
+                ...item,
                 sessionCount: item.sessions.length,
-                displayName: item.displayName,
-                selectable: item.selectable,
-                project: item.project,
-                sessions: item.sessions,
             };
-            if ((name + " " + item.detail).toLowerCase().includes(keyword))
+            if ((item.name + " " + item.detail).toLowerCase().includes(keyword))
                 return [result];
             const matches = item.sessions.filter((chat) =>
                 (chat.session.title || "新会话")
@@ -464,37 +332,10 @@ export function directoryBasename(directory: string): string {
 
 export function projectDisplayName(
     projects: AgentProject[] | undefined,
-    target: ExecutionTarget | null,
     cloud?: string,
 ) {
-    const project = projects?.find((item) =>
-        target
-            ? item.target?.device_id === target.device_id &&
-              item.target.workspace_id === target.workspace_id
-            : item.cloud_project === cloud,
-    );
-    return (
-        project?.display_name ||
-        (target ? directoryBasename(target.directory) : cloud || "")
-    );
-}
-
-export function formatWorkspaceLabel(
-    chat: ChatSession,
-    localDevice?: string,
-    desktops?: DesktopDevice[],
-    projects?: AgentProject[],
-): string {
-    const target = chat.execution_target;
-    const name = projectDisplayName(projects, target, chat.cloud_project);
-    if (!target) return name ? "云端 · " + name : "";
-    return (
-        (target.device_id === localDevice
-            ? "此计算机"
-            : remoteDeviceLabel(target.device_id, desktops)) +
-        " · " +
-        name
-    );
+    const project = projects?.find((item) => item.cloud_project === cloud);
+    return project?.display_name || cloud || "";
 }
 
 function truncateLine(text: string, maxLength = 88): string {
@@ -599,23 +440,7 @@ export interface ToolCallPresentation {
 
 export type SessionStatusKind = "running" | "error" | "warning" | null;
 
-function isSessionLocalDirectoryMissing(
-    chat: ChatSession,
-    local?: LocalContext | null,
-): boolean {
-    const target = chat.execution_target;
-    if (!target || !local || target.device_id !== local.deviceId) return false;
-    return !local.workspaces.some(
-        (workspace) =>
-            workspace.workspace_id === target.workspace_id &&
-            workspace.directory === target.directory,
-    );
-}
-
-export function sessionStatusKind(
-    chat: ChatSession,
-    local?: LocalContext | null,
-): SessionStatusKind {
+export function sessionStatusKind(chat: ChatSession): SessionStatusKind {
     if (chat.session.run_id) return "running";
     const messages = chat.session.messages;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -625,22 +450,16 @@ export function sessionStatusKind(
             break;
         }
     }
-    if (
-        chat.read_only ||
-        chat.needs_workspace ||
-        isSessionLocalDirectoryMissing(chat, local)
-    )
-        return "warning";
+    if (chat.read_only || chat.needs_workspace) return "warning";
     return null;
 }
 
 export function projectGroupStatusKind(
     sessions: ChatSession[],
-    local?: LocalContext | null,
 ): SessionStatusKind {
     let result: SessionStatusKind = null;
     for (const chat of sessions) {
-        const status = sessionStatusKind(chat, local);
+        const status = sessionStatusKind(chat);
         if (status === "running") return "running";
         if (status === "error") result = "error";
         else if (status === "warning" && !result) result = "warning";

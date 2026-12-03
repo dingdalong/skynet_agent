@@ -21,7 +21,6 @@ import {
     Layout,
     LayoutHeader,
     Spinner,
-    useToast,
     VStack,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
@@ -31,10 +30,9 @@ import {
     useAppSnapshot,
     usePaneToolbar,
 } from "@skynet/app-sdk/react";
-import { app, request } from "@skynet/app-sdk";
+import { app } from "@skynet/app-sdk";
 import {
     creatingProject,
-    isLocalDirectoryUnavailable,
     isSending,
     latestAssistant,
 } from "@skynet/agent-client/selectors";
@@ -43,11 +41,7 @@ import { Composer, type ComposerHandle, type Send } from "./Composer";
 import { AgentSettings } from "./AgentSettings";
 import { Connection } from "./Connection";
 import { MessageRow } from "./Messages";
-import {
-    SessionDrawer,
-    SessionSideNav,
-    type ProjectTarget,
-} from "./SessionSidebar";
+import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
 import { WelcomeView } from "./WelcomeView";
 import {
     connectionStatusMeta,
@@ -63,10 +57,8 @@ function Agent() {
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [bridgeError, setBridgeError] = useState("");
-    const [authorizingDirectory, setAuthorizingDirectory] = useState(false);
     const wide = useMediaQuery("(min-width: 720px)");
     const composerHandle = useRef<ComposerHandle>(null);
-    const showToast = useToast();
     const send = useCallback<Send>(async (name, payload = {}) => {
         try {
             await app.command(name, payload);
@@ -150,12 +142,9 @@ function Agent() {
         setDrawerOpen(false);
         void send("session.new");
     };
-    const createSessionInProject = (project: ProjectTarget) => {
+    const createSessionInProject = (project: string) => {
         setDrawerOpen(false);
-        void send("session.new", {
-            location: project.location,
-            id: project.id,
-        });
+        void send("session.new", { id: project });
         requestAnimationFrame(() => composerHandle.current?.focus());
     };
     const selectSession = (sessionId: string) => {
@@ -216,35 +205,7 @@ function Agent() {
     const last = latestAssistant(session);
     const error = bridgeError || state.error;
     const online = state.connection.status === "online";
-    const localDirectoryMissing = isLocalDirectoryUnavailable(state, session);
     const restoringProject = creatingProject(state);
-    const reauthorizeLocalDirectory = async () => {
-        if (authorizingDirectory) return;
-        setAuthorizingDirectory(true);
-        try {
-            const result = await request("agent.directory.choose");
-            if (!result.cancelled) {
-                const chosen = result.target as
-                    { directory?: string } | undefined;
-                const matched =
-                    chosen?.directory === session?.execution_target?.directory;
-                showToast({
-                    uniqueID: "agent-directory-reauthorized",
-                    body: matched
-                        ? "已恢复原项目目录授权"
-                        : "已授权新目录，如需继续当前会话请授权原目录或新建会话",
-                    type: "info",
-                    autoHideDuration: 2800,
-                });
-            }
-        } catch (failure) {
-            setBridgeError(
-                failure instanceof Error ? failure.message : String(failure),
-            );
-        } finally {
-            setAuthorizingDirectory(false);
-        }
-    };
     const canRetryLast =
         !!last &&
         last.status === 4 &&
@@ -357,32 +318,6 @@ function Agent() {
                                                 />
                                             </HStack>
                                         ) : undefined
-                                    }
-                                />
-                            )}
-                            {!session?.read_only && localDirectoryMissing && (
-                                <Banner
-                                    status="warning"
-                                    title="原项目目录未授权"
-                                    description="重新授权原本地目录后可继续对话，或新建会话。"
-                                    endContent={
-                                        <HStack gap={1.5}>
-                                            <Button
-                                                label="重新授权目录"
-                                                variant="primary"
-                                                size="sm"
-                                                isLoading={authorizingDirectory}
-                                                onClick={() =>
-                                                    void reauthorizeLocalDirectory()
-                                                }
-                                            />
-                                            <Button
-                                                label="新建会话"
-                                                variant="secondary"
-                                                size="sm"
-                                                onClick={createSession}
-                                            />
-                                        </HStack>
                                     }
                                 />
                             )}

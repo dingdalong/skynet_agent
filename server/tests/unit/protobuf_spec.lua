@@ -224,15 +224,15 @@ describe("protobuf", function()
         assert.is_false(ok)
     end)
 
-    it("源码和预编译入口都能收发登录、聊天和设备执行消息", function()
+    it("源码和预编译入口都能收发登录、聊天和项目消息", function()
         local directory = temporary_directory()
         compile_shared_schema(directory)
         write_proto(directory, "schema.proto", "invalid source")
         local vectors = load_protocol_vectors().frames
         local requests = {
-            AgentDesktopRegisterReq = { device_id = "desktop", name = "Desktop", authorization_id = "auth" },
-            AgentExecutionActionNtf = { request_id = "call", operation = "project", workspace_id = "workspace" },
-            AgentExecutionResultReq = { request_id = "call", result = "{}" },
+            AgentPreferenceSetReq = { model_id = "model-1" },
+            AgentCloudProjectCreateReq = { name = "demo" },
+            AgentCloudProjectCreatedNtf = { name = "demo" },
         }
         for _, source in ipairs({ AGENT_PROTO_DIR, directory }) do
             pb.clear()

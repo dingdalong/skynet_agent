@@ -60,7 +60,7 @@ function Store.append(session, kind, data)
     if kind == "ask" then
         doc.summary = json.encode({ title = data.title, time = data.time })
         doc.binding = json.encode({
-            target = data.target, cloud_project = data.cloud_project, project_id = data.project_id
+            cloud_project = data.cloud_project, project_id = data.project_id
         })
     end
     if kind == "ask" or kind == "finish" then doc.updated_at = data.time end
@@ -72,13 +72,6 @@ function Store.append(session, kind, data)
         session.recovery_notice = "数据库写入未确认，请重新同步"
         error("数据库写入未确认", 0)
     end
-end
-
-local function valid_target(target)
-    return type(target) == "table" and type(target.device_id) == "string" and target.device_id ~= ""
-        and type(target.workspace_id) == "string" and target.workspace_id ~= ""
-        and type(target.directory) == "string" and target.directory:sub(1, 1) == "/" and not target.directory:find("%z")
-        and (target.platform == "macos" or target.platform == "linux")
 end
 
 local function warn(s, reason, lock)
@@ -150,15 +143,10 @@ local function apply(s, state, kind, d)
         if not d.retry then close_question(s, state) end
         settle(s, state)
         s.model_id = d.model_id
-        assert((d.cloud_project ~= nil) ~= (d.target ~= nil), "缺少会话项目")
-        if d.cloud_project ~= nil then
-            assert(require("agent.workspace").valid_name(d.cloud_project))
-            s.cloud_project, s.execution_target = d.cloud_project, nil
-            s.project_id = d.project_id or s.project_id
-        else
-            assert(valid_target(d.target))
-            s.execution_target, s.cloud_project = d.target, nil
-        end
+        assert(d.cloud_project ~= nil, "缺少会话项目")
+        assert(require("agent.workspace").valid_name(d.cloud_project))
+        s.cloud_project = d.cloud_project
+        s.project_id = d.project_id or s.project_id
         s.updated_at = math.tointeger(d.time) or 0
         s.title = type(d.title) == "string" and d.title or d.text:match("^[^\n]+") or "会话"
         local previous = state.message
@@ -322,7 +310,7 @@ local function apply(s, state, kind, d)
 end
 
 local function restore_session(chat, id, rows)
-    local s = Session:new(chat, "", nil, id)
+    local s = Session:new(chat, "", id)
     s.updated_at = 0
     local state = { calls = {}, results = {}, resolved = {}, seen = {} }
     table.sort(rows, function(a, b)
@@ -372,7 +360,7 @@ local function restore_session(chat, id, rows)
     if not state.message then warn(s, "当前版本无法完整读取", true) end
     if s.cloud_project then
         s.needs_workspace = not pcall(require("agent.projects").cloud, chat.app, s.cloud_project, s.project_id)
-    elseif not s.execution_target then
+    else
         warn(s, "当前版本无法完整读取", true)
     end
     s.revision = s.sequence
@@ -430,10 +418,8 @@ function Store.restore(app)
     for _, doc in ipairs(settings) do
         if doc.user_id == user and type(doc._id) == "string" and doc._id:sub(1, #user + 1) == user .. "/" then
             local key = doc._id:sub(#user + 2)
-            local device = key:match("^device/([%w_-]+)$")
             local known = key == "projects" and type(doc.catalog) == "string" or
                 key == "model" and type(doc.model_id) == "string"
-                or device and type(doc.name) == "string"
             if known and doc.schema_version == nil then app.legacy_settings[key] = true end
             if not known or doc.schema_version ~= 1 and not app.legacy_settings[key] then
                 app.blocked_settings[key] = true
@@ -441,13 +427,6 @@ function Store.restore(app)
                 app.project_catalog = json.decode(doc.catalog)
             elseif key == "model" and type(doc.model_id) == "string" then
                 app.default_model = doc.model_id
-            elseif key:sub(1, 7) == "device/" and type(doc.name) == "string" then
-                local id = key:sub(8)
-                app.desktop_connections.devices[id] = {
-                    id = id,
-                    name = doc.name,
-                    remote_enabled = doc.remote_enabled == true,
-                }
             end
         end
     end
@@ -457,10 +436,8 @@ function Store.restore(app)
             local decoded, binding = pcall(json.decode, row.binding)
             local cloud_project = decoded and type(binding) == "table"
                 and require("agent.workspace").valid_name(binding.cloud_project) and binding.cloud_project or nil
-            local target = decoded and type(binding) == "table"
-                and valid_target(binding.target) and binding.target or nil
-            if (cloud_project ~= nil) ~= (target ~= nil) then
-                local session = Session:new(app.chat, "", target, id, cloud_project)
+            if cloud_project ~= nil then
+                local session = Session:new(app.chat, "", id, cloud_project)
                 session.project_id = binding.project_id
                 local ok, ask = pcall(json.decode, row.question)
                 if not ok or type(ask) ~= "table" then ask = {} end

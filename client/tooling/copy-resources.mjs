@@ -27,10 +27,6 @@ const helpers = [
         path.join(contents, "Helpers/process_launcher"),
     ],
     [
-        `${root}native/.build/c-core/agent_worker`,
-        path.join(contents, "Helpers/agent_worker"),
-    ],
-    [
         `${root}native/.build/out/Products/${process.env.CONFIGURATION ?? "Release"}/SkynetAppRuntime`,
         path.join(contents, "Helpers/SkynetAppRuntime"),
     ],

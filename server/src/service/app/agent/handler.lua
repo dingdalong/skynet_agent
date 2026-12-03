@@ -1,6 +1,5 @@
 local error_code = require("error_code")
 local log = require("log")
-local Client = require("agent.tools.runtime.client")
 local Provider = require("agent.model_provider")
 local REQUEST = {}
 
@@ -18,8 +17,8 @@ function REQUEST:AgentSessionHistoryReq(args)
     return session:history(args.before or 0)
 end
 
-function REQUEST:AgentChatReq(args, connection)
-    return self.chat:chat(args, connection)
+function REQUEST:AgentChatReq(args)
+    return self.chat:chat(args)
 end
 
 function REQUEST:AgentMessageCancelReq(args)
@@ -68,18 +67,11 @@ function REQUEST:AgentModelProviderSetReq(args, _, administrator)
     return { ret = error_code.succ }
 end
 
-local function attempt(method, owner, args, connection)
-    local ok, result = pcall(method, owner, args, connection)
+local function attempt(method, owner, args)
+    local ok, result = pcall(method, owner, args)
     if ok then return result end
     log.failure("execution", "request", result)
     return { ret = error_code.invalid_param, error = { message = tostring(result):match("[^\n]+$"), retryable = false } }
-end
-function REQUEST:AgentDesktopRegisterReq(args, connection)
-    return attempt(self.register_desktop, self, args, connection)
-end
-
-function REQUEST:AgentExecutionResultReq(args, connection)
-    return attempt(Client.receive_result, self.pending_client_requests, args, connection)
 end
 
 function REQUEST:AgentCloudProjectCreateReq(args)

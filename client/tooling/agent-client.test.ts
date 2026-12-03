@@ -16,10 +16,7 @@ import type {
     AgentState,
     ChatSession,
 } from "../packages/agent-client/src/types";
-import {
-    draftProject,
-    isLocalDirectoryUnavailable,
-} from "../packages/agent-client/src/selectors";
+import { draftProject } from "../packages/agent-client/src/selectors";
 import type { Json, Transition } from "@skynet/contracts";
 
 const origin = "ws://127.0.0.1:18787";
@@ -63,7 +60,6 @@ function session(revision = 1, status = 1): ChatSession {
         },
         model_id: "model1",
         permission_model_id: "",
-        execution_target: null,
         cloud_project: "演示",
     };
 }
@@ -117,15 +113,11 @@ class Client {
         this.history(chat);
     }
     connect() {
-        let result = this.command("$user", {
+        const result = this.command("$user", {
             url: `${origin}/agent`,
             username: "alice",
             userId: "u1",
         });
-        const context = result.effects?.find(
-            (effect) => effect.kind === "agent.context",
-        );
-        if (context) result = this.effect(context.id, nativeContext);
         this.effect(
             result.effects!.find((effect) => effect.kind === "socket.open")!.id,
             { connectionId: "physical1" },
@@ -154,22 +146,7 @@ class Client {
     }
 }
 
-const nativeContext = {
-    deviceId: "mac-1",
-    name: "Mac",
-    authorizationId: "grant-1",
-    remoteEnabled: false,
-    workspaces: [
-        {
-            device_id: "mac-1",
-            workspace_id: "work-1",
-            directory: "/project",
-            platform: "macos",
-        },
-    ],
-};
-
-describe("native Agent development", () => {
+describe("Agent client lifecycle and projects", () => {
     it("loads model service permissions, preserves the revision on conflicts and refreshes the catalog", () => {
         const client = new Client();
         client.login();
@@ -292,58 +269,29 @@ describe("native Agent development", () => {
         expect(client.state.cloudStorage.policy).toBeNull();
         expect(client.state.cloudStorage.usage).toBeNull();
     });
-    it("revokes a removed workspace before registering and clears deleted session drafts", () => {
+    it("clears deleted session drafts on snapshot and keeps the connection through service retirement", () => {
         const client = new Client();
-        client.state.supportsLocal = true;
+        client.state = startAgent(client.state).state;
         client.connect();
         client.resource(
             "LoginRes",
             {
                 ret: 1,
-                max_message_bytes: 2000000,
+                max_message_bytes: 2_000_000,
                 identity: { user_id: "u1", username: "alice" },
             },
             client.pending("LoginReq"),
         );
         client.state.selectedId = "deleted";
         client.state.drafts = { deleted: "private", "": "keep" };
-        const response = client.resource(
+        client.resource(
             "AgentSnapshotRes",
-            {
-                ret: 1,
-                snapshot: {
-                    ...client.snapshot(),
-                    projects: [
-                        {
-                            id: "old",
-                            target: nativeContext.workspaces[0],
-                            removed: true,
-                        },
-                    ],
-                },
-            },
+            { ret: 1, snapshot: client.snapshot([session()]) },
             client.pending("AgentSnapshotReq"),
         );
-        const revoke = response.effects!.find(
-            (e) => e.kind === "agent.directories.revoke",
-        )!;
-        expect(revoke.input).toEqual({ ids: ["work-1"] });
-        expect(client.state.connection.status).toBe("restoring");
+        expect(client.state.connection.status).toBe("online");
         expect(client.state.drafts).toEqual({ "": "keep" });
         expect(client.state.selectedId).toBe("");
-        expect(client.pending("AgentDesktopRegisterReq")).toBeNaN();
-        client.effect(revoke.id, { ...nativeContext, workspaces: [] });
-        expect(client.pending("AgentDesktopRegisterReq")).toBeGreaterThan(0);
-    });
-    it("keeps the connection through service retirement and registers the desktop with the new pool", () => {
-        const client = new Client();
-        client.state = startAgent(client.state, true).state;
-        client.login([session()]);
-        client.resource(
-            "AgentDesktopRegisterRes",
-            { ret: 1 },
-            client.pending("AgentDesktopRegisterReq"),
-        );
         client.command("session.select", { id: "s1" });
         const change = (enabled: boolean) =>
             client.resource("AppCenterChangedNtf", {
@@ -353,12 +301,6 @@ describe("native Agent development", () => {
         change(false);
         expect(client.state.connection.status).toBe("unavailable");
         expect(client.state.connection.id).toBe("physical1");
-        const cleanup = client.resource("AgentExecutionActionNtf", {
-            request_id: "cleanup",
-            operation: "cancel",
-        });
-        client.effect(cleanup.effects![0].id, { ok: true });
-        expect(client.pending("AgentExecutionResultReq")).toBeGreaterThan(0);
         client.resource("AgentSessionUpdatedNtf", { chat_session: session() });
         expect(client.state.sessions).toEqual({});
         change(true);
@@ -367,11 +309,6 @@ describe("native Agent development", () => {
             "AgentSnapshotRes",
             { ret: 1, snapshot: client.snapshot() },
             client.pending("AgentSnapshotReq"),
-        );
-        client.resource(
-            "AgentDesktopRegisterRes",
-            { ret: 1 },
-            client.pending("AgentDesktopRegisterReq"),
         );
         expect(client.state.connection.status).toBe("online");
         expect(client.state.connection.id).toBe("physical1");
@@ -402,25 +339,6 @@ describe("native Agent development", () => {
         expect(client.pending("AgentSnapshotReq")).toBeGreaterThan(0);
         expect(client.pending("LoginReq")).toBeNaN();
     });
-    it("uses the host identity on mobile without registering a desktop executor", () => {
-        const client = new Client();
-        client.state = startAgent(client.state, true).state;
-        client.command("$agent.context", {
-            ...nativeContext,
-            canExecute: false,
-            workspaces: [],
-            authorizationId: "",
-        });
-        client.login();
-        expect(client.state.supportsLocal).toBe(false);
-        expect(client.state.connection.status).toBe("online");
-        expect(client.pending("AgentDesktopRegisterReq")).toBeNaN();
-        expect(
-            client.last.effects?.some(
-                (effect) => effect.kind === "agent.execute",
-            ),
-        ).toBe(false);
-    });
     it("keeps repeated model selection idempotent without adding an error above history", () => {
         const client = new Client();
         client.login([session(1, 2)]);
@@ -446,119 +364,20 @@ describe("native Agent development", () => {
         ).toEqual([]);
         expect(client.state.error).toBe("");
     });
-    it("registers the native device before releasing buffered execution actions", () => {
-        const client = new Client();
-        client.command("$agent.context", nativeContext);
-        client.connect();
-        client.restore();
-        expect(client.state.connection.status).toBe("restoring");
-        client.resource("AgentExecutionActionNtf", {
-            request_id: "call-1",
-            session_id: "s1",
-            run_id: "run-1",
-            workspace_id: "work-1",
-            authorization_id: "grant-1",
-            operation: "project",
-            arguments: "{}",
-        });
-        expect(client.state.buffered).toHaveLength(1);
-        const registered = client.resource(
-            "AgentDesktopRegisterRes",
-            { ret: 1 },
-            client.pending("AgentDesktopRegisterReq"),
-        );
-        expect(client.state.connection.status).toBe("online");
-        const effect = registered.effects!.find(
-            (effect) => effect.kind === "agent.execute",
-        )!;
-        expect(effect.input.request_id).toBe("call-1");
-        const output = "x".repeat(1024 * 1024 - 128);
-        client.effect(effect.id, {
-            ok: true,
-            output,
-            project: { workspace: "/project" },
-        });
-        expect(client.pending("AgentExecutionResultReq")).toBeGreaterThan(0);
-        const packet = client.last.effects!.find(
-            (effect) => effect.kind === "socket.send",
-        )!;
-        expect(packet.input.connectionId).toBe("physical1");
-        expect(fromBase64(String(packet.input.data)).length).toBeGreaterThan(
-            output.length,
-        );
-    });
-    it("starts native context once per business process and ignores results after disconnect", () => {
-        const initial = startAgent(initialAgentState(), true);
-        expect(initial.effects).toEqual([]);
-        const client = new Client();
-        client.state = initial.state;
-        client.command("$agent.context", nativeContext);
-        expect(client.state.local?.deviceId).toBe("mac-1");
-        client.state.supportsLocal = false;
-        client.login();
-        client.resource(
-            "AgentDesktopRegisterRes",
-            { ret: 1 },
-            client.pending("AgentDesktopRegisterReq"),
-        );
-        const result = client.resource("AgentExecutionActionNtf", {
-            request_id: "call-1",
-            session_id: "s1",
-            run_id: "run-1",
-            workspace_id: "work-1",
-            authorization_id: "grant-1",
-            operation: "execute",
-            arguments: "{}",
-        });
-        const effect = result.effects!.find(
-            (effect) => effect.kind === "agent.execute",
-        )!;
-        client.command("connection.disconnect");
-        expect(client.effect(effect.id, { ok: true }).effects).toEqual([]);
-        expect(client.state.localEffects).toEqual({});
-    });
-    it("binds an authorized local target to a new chat and rejects unknown workspaces", () => {
-        const client = new Client();
-        client.login();
-        client.command("$agent.context", nativeContext);
-        client.resource("AgentDesktopUpdatedNtf", {
-            device: { id: "mac-1", name: "Mac", online: true },
-        });
-        client.resource(
-            "AgentDesktopRegisterRes",
-            { ret: 1 },
-            client.pending("AgentDesktopRegisterReq"),
-        );
-        client.command("project.select", { location: "local", id: "forged" });
-        expect(client.state.error).toContain("尚未授权");
-        client.command("project.select", { location: "local", id: "work-1" });
-        expect(draftProject(client.state)).toEqual({
-            location: "local",
-            id: "work-1",
-        });
-        const result = client.command("chat.send", {
-            target: "",
-            text: "local task",
-        });
-        expect(
-            result.effects?.some((effect) => effect.kind === "socket.send"),
-        ).toBe(true);
-        expect(client.pending("AgentChatReq")).toBeGreaterThan(0);
-    });
     it("creates a named project, preserves drafts on rejection and locks selection on first send", () => {
         const client = new Client();
         client.login();
         client.command("draft.set", { target: "", text: "first" });
         client.command("chat.send", { target: "", text: "first" });
         expect(client.state.error).toContain("选择项目");
-        client.command("project.create", { location: "cloud", id: "项目 A" });
+        client.command("project.create", { id: "项目 A" });
         client.resource(
             "AgentCloudProjectCreateRes",
             { ret: 2 },
             client.pending("AgentCloudProjectCreateReq"),
         );
         expect(client.state.drafts[""]).toBe("first");
-        client.command("project.create", { location: "cloud", id: "项目 A" });
+        client.command("project.create", { id: "项目 A" });
         client.resource("AgentCloudProjectCreatedNtf", { name: "项目 A" });
         client.resource(
             "AgentCloudProjectCreateRes",
@@ -566,79 +385,30 @@ describe("native Agent development", () => {
             client.pending("AgentCloudProjectCreateReq"),
         );
         expect(client.state.cloudProjects).toEqual(["演示", "项目 A"]);
-        expect(draftProject(client.state).id).toBe("项目 A");
+        expect(draftProject(client.state)).toBe("项目 A");
         client.command("chat.send", { target: "", text: "first" });
-        client.command("project.select", { location: "cloud", id: "演示" });
-        expect(draftProject(client.state).id).toBe("项目 A");
+        client.command("project.select", { id: "演示" });
+        expect(draftProject(client.state)).toBe("项目 A");
         const chat = { ...session(1, 2), cloud_project: "项目 A" };
         client.resource(
             "AgentChatRes",
             { ret: 1, chat_session: chat },
             client.pending("AgentChatReq"),
         );
-        client.command("project.select", { location: "cloud", id: "演示" });
+        client.command("project.select", { id: "演示" });
         expect(client.state.error).toContain("固定");
         client.command("session.new");
-        expect(draftProject(client.state).id).toBe("项目 A");
-    });
-    it("remembers local and cloud project selections independently and supports direct project new-session", () => {
-        const client = new Client();
-        client.login();
-        client.command("$agent.context", nativeContext);
-        client.resource("AgentDesktopUpdatedNtf", {
-            device: { id: "mac-1", name: "Mac", online: true },
-        });
-        client.resource(
-            "AgentDesktopRegisterRes",
-            { ret: 1 },
-            client.pending("AgentDesktopRegisterReq"),
-        );
-        client.command("project.select", { location: "local", id: "work-1" });
-        expect(draftProject(client.state)).toEqual({
-            location: "local",
-            id: "work-1",
-        });
-        client.command("project.select", { location: "cloud" });
-        expect(draftProject(client.state)).toEqual({
-            location: "cloud",
-            id: "",
-        });
-        client.command("project.select", { location: "cloud", id: "演示" });
-        expect(draftProject(client.state)).toEqual({
-            location: "cloud",
-            id: "演示",
-        });
-        client.command("project.select", { location: "local" });
-        expect(draftProject(client.state)).toEqual({
-            location: "local",
-            id: "work-1",
-        });
-        client.command("project.select", { location: "cloud" });
-        expect(draftProject(client.state)).toEqual({
-            location: "cloud",
-            id: "演示",
-        });
-        client.command("session.new", { location: "local", id: "work-1" });
+        expect(draftProject(client.state)).toBe("项目 A");
+        client.command("session.new", { id: "演示" });
         expect(client.state.selectedId).toBe("");
-        expect(draftProject(client.state)).toEqual({
-            location: "local",
-            id: "work-1",
-        });
-        client.command("project.select", { location: "cloud" });
-        expect(draftProject(client.state)).toEqual({
-            location: "cloud",
-            id: "演示",
-        });
-        client.command("session.new", { location: "cloud", id: "不存在" });
+        expect(draftProject(client.state)).toBe("演示");
+        client.command("session.new", { id: "不存在" });
         expect(client.state.error).toContain("不可用");
     });
-    it("trims project creation names, restores missing cloud workspaces, and detects revoked local folders", () => {
+    it("trims project creation names and restores missing cloud workspaces", () => {
         const client = new Client();
         client.login();
-        client.command("project.create", {
-            location: "cloud",
-            id: "  项目 B  ",
-        });
+        client.command("project.create", { id: "  项目 B  " });
         const createId = client.pending("AgentCloudProjectCreateReq");
         client.resource("AgentCloudProjectCreatedNtf", { name: "项目 B" });
         client.resource(
@@ -647,10 +417,7 @@ describe("native Agent development", () => {
             createId,
         );
         expect(client.state.cloudProjects).toContain("项目 B");
-        expect(draftProject(client.state)).toEqual({
-            location: "cloud",
-            id: "项目 B",
-        });
+        expect(draftProject(client.state)).toBe("项目 B");
 
         const missingCloud = {
             ...session(2, 2),
@@ -674,22 +441,6 @@ describe("native Agent development", () => {
         expect(client.state.sessions.s1.recovery_notice).toBeUndefined();
         client.command("project.restore");
         expect(client.state.error).toContain("无需恢复");
-
-        client.command("$agent.context", {
-            ...nativeContext,
-            workspaces: [],
-        });
-        const revokedLocal = {
-            ...session(3, 2),
-            execution_target: nativeContext.workspaces[0],
-        };
-        expect(isLocalDirectoryUnavailable(client.state, revokedLocal)).toBe(
-            true,
-        );
-        client.command("$agent.context", nativeContext);
-        expect(isLocalDirectoryUnavailable(client.state, revokedLocal)).toBe(
-            false,
-        );
     });
     it("binds the Agent transport to the identity confirmed by the host", () => {
         const client = new Client();
@@ -936,7 +687,7 @@ describe("Agent actor", () => {
     it("keeps draft and selection ownership when a new-session response arrives late", () => {
         const client = new Client();
         client.login([session(1, 2)]);
-        client.command("project.select", { location: "cloud", id: "演示" });
+        client.command("project.select", { id: "演示" });
         client.command("draft.set", { target: "", text: "新任务" });
         client.command("chat.send", { target: "", text: "新任务" });
         const id = client.pending("AgentChatReq");
@@ -952,7 +703,7 @@ describe("Agent actor", () => {
     it("moves a next-message draft into the server session after first-send acknowledgment", () => {
         const client = new Client();
         client.login();
-        client.command("project.select", { location: "cloud", id: "演示" });
+        client.command("project.select", { id: "演示" });
         client.command("chat.send", { target: "", text: "第一条" });
         const id = client.pending("AgentChatReq");
         client.command("draft.set", { target: "", text: "准备的下一条" });
@@ -1040,7 +791,7 @@ describe("Agent actor", () => {
     it("bounds timeouts, rejects stale identities and never automatically replays chat", () => {
         const client = new Client();
         client.login();
-        client.command("project.select", { location: "cloud", id: "演示" });
+        client.command("project.select", { id: "演示" });
         client.command("chat.send", { target: "", text: "hello" });
         const connection = { ...client.state.connection };
         for (let i = 0; i < 15; i++)

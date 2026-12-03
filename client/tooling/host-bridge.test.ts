@@ -21,7 +21,6 @@ const snapshot = (revision: number): HostSnapshot => ({
     capabilities: {
         platform: "macos",
         splitView: true,
-        localDevelopment: false,
         installApplications: true,
         runtimeIsolation: "process",
     },

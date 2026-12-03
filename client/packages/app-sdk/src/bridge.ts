@@ -35,11 +35,8 @@ const hostTransaction = new Set([
     "apps.installLocal",
     "apps.remove",
 ]);
-// 目录选择等待用户操作；应用目录由宿主分页并限制总时长，页面等待略长于宿主，避免先报失败后完成。
-const longRequests = new Map([
-    ["agent.directory.choose", 300_000],
-    ["app-center.list", 60_000],
-]);
+// 应用目录由宿主分页并限制总时长，页面等待略长于宿主，避免先报失败后完成。
+const longRequests = new Map([["app-center.list", 60_000]]);
 
 window.addEventListener("skynet:message", (event) => {
     const message = (event as CustomEvent).detail;
