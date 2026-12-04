@@ -25,7 +25,7 @@ Browser.spec = {
     description =
         "在服务端隔离浏览器容器（Playwright Chromium）中打开、操作和验收网页。"
         .. "可访问本项目内启动的本地预览服务（http://127.0.0.1:<端口>）、"
-        .. "Skynet Web 宿主（使用 url=\"web-host\"，专用域名 http://web-host.localhost:<端口>/）以及允许的公网网页。"
+        .. "Skynet Web 宿主（使用 url=\"web-host\"，即 http://skynet-<端口>.localhost:<端口>/）以及允许的公网网页。"
         .. "navigate/snapshot 会返回主文档与子 iframe 的交互元素引用（@e1、@e2…），"
         .. "可直接用于 click/fill/select/hover/scroll/screenshot；"
         .. "screenshot 会截取页面图像并传回视觉上下文，指定 path 时同时保存到项目工作区。"

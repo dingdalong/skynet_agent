@@ -1,5 +1,6 @@
 local lfs = require("lfs")
 local filesystem = require("agent_filesystem")
+local base64 = require("agent.base64")
 local Workspace = {}
 
 function Workspace.inside(path, root)
@@ -28,6 +29,45 @@ function Workspace.mkdir(path)
     if parent and parent ~= "" and parent ~= path then Workspace.mkdir(parent) end
     local ok, err = lfs.mkdir(path)
     assert(ok or lfs.attributes(path, "mode") == "directory", err)
+end
+
+---逐级检查保存路径，任何一级是符号链接都拒绝，避免写入被链接引到别处或覆盖链接指向的文件。
+---@param root string 工作区根目录
+---@param relative string 工作区相对路径
+local function assert_no_symlink(root, relative)
+    local parts = {}
+    for segment in relative:gmatch("[^/]+") do
+        if segment == ".." then
+            assert(#parts > 0, "截图保存路径超出当前项目")
+            parts[#parts] = nil
+        elseif segment ~= "." then
+            parts[#parts + 1] = segment
+        end
+    end
+    assert(#parts > 0, "截图保存路径超出当前项目")
+    local current = root
+    for _, segment in ipairs(parts) do
+        current = current .. "/" .. segment
+        assert(lfs.symlinkattributes(current, "mode") ~= "link", "截图保存路径不能包含符号链接")
+    end
+end
+
+---把 Base64 截图数据写入工作区相对路径，服务端工作区与项目容器共用同一套路径校验。
+---@param root string 工作区根目录
+---@param relative string 工作区相对路径
+---@param data_base64 string Base64 编码的文件内容
+---@return { ok: true, path: string, bytes: integer }
+function Workspace.write_binary(root, relative, data_base64)
+    assert(type(relative) == "string" and relative ~= "" and relative:sub(1, 1) ~= "/"
+        and not relative:find("%z") and not relative:find("\\", 1, true), "截图保存路径必须为工作区相对路径")
+    assert_no_symlink(root, relative)
+    local resolved = Workspace.resolve(relative, root)
+    assert(Workspace.inside(resolved, root) and resolved ~= root, "截图保存路径超出当前项目")
+    local parent = resolved:match("^(.*)/[^/]+$")
+    if parent and parent ~= root then Workspace.mkdir(parent) end
+    local bytes = base64.decode(data_base64)
+    filesystem.atomic_write(resolved, bytes, false)
+    return { ok = true, path = relative, bytes = #bytes }
 end
 
 local function projects_root(root, user_id, storage_key)

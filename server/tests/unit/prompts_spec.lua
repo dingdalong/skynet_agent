@@ -48,7 +48,7 @@ describe("Agent 提示词装配", function()
         for _, field in ipairs({ "工作目录: /workspace", "操作系统: macos",
             "可用工具: exec_command, apply_patch", "单个命令最长执行毫秒: 1000",
             "会话进程数量上限: 3", "进程输出字节上限: 4096",
-            "Web 宿主地址: http://web-host.localhost:18788", "拒绝规则: 关闭" }) do
+            "Web 宿主地址: http://skynet-18788.localhost:18788", "拒绝规则: 关闭" }) do
             assert.is_not_nil(environment:find(field, 1, true), field)
         end
     end)

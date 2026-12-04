@@ -5,7 +5,6 @@ local filesystem = require("agent_filesystem")
 local skynet = require("skynet")
 local socket = require("skynet.socket")
 local sandbox = require("agent.sandbox")
-local base64 = require("agent.base64")
 local project = require("agent.prompts.project")
 local log = require("log")
 
@@ -49,30 +48,7 @@ function Server:write_workspace_binary(relative, base64_data, run)
     if self.container_project then
         return self:project_result({ kind = "write_binary", path = relative, data_base64 = base64_data }, run)
     end
-    local workspace = require("agent.workspace")
-    local lfs = require("lfs")
-    local parts = {}
-    for segment in relative:gmatch("[^/]+") do
-        if segment == ".." then
-            assert(#parts > 0, "截图保存路径超出当前项目")
-            parts[#parts] = nil
-        elseif segment ~= "." then
-            parts[#parts + 1] = segment
-        end
-    end
-    assert(#parts > 0, "截图保存路径超出当前项目")
-    local current = self.root
-    for _, segment in ipairs(parts) do
-        current = current .. "/" .. segment
-        assert(lfs.symlinkattributes(current, "mode") ~= "link", "截图保存路径不能包含符号链接")
-    end
-    local resolved = workspace.resolve(relative, self.root)
-    assert(workspace.inside(resolved, self.root) and resolved ~= self.root, "截图保存路径超出当前项目")
-    local parent = resolved:match("^(.*)/[^/]+$")
-    if parent and parent ~= self.root then workspace.mkdir(parent) end
-    local bytes = base64.decode(base64_data)
-    filesystem.atomic_write(resolved, bytes, false)
-    return { ok = true, path = relative, bytes = #bytes }
+    return require("agent.workspace").write_binary(self.root, relative, base64_data)
 end
 
 function Server:browser(task, run, record)
@@ -82,7 +58,9 @@ function Server:browser(task, run, record)
         end
         return { ok = false, error = "浏览器执行环境未启用" }
     end
-    local timeout = math.min(task.timeout_ms or 60000, self.config.timeout_ms or 300000)
+    -- 浏览器守护进程按单步超时给动作设整体截止时间，超时会重置会话并返回原因；进程超时只作外层兜底。
+    -- 若跟随模型传入的 timeout_ms，进程会先于守护进程被杀，会话被误重置且模型拿不到真实错误。
+    local timeout = self.config.timeout_ms or 300000
     local internal = { output = "", internal = true }
     local process = self:start({}, self.root, false, "use_default", timeout, run, internal, nil, nil, task)
     record.process_id = process.id
@@ -95,7 +73,7 @@ function Server:browser(task, run, record)
     local raw = process.pending
     process.pending, process.record.output = "", ""
     if run.cancelled then return { ok = false, error = "任务已停止" } end
-    if process.timed_out then return { ok = false, error = "浏览器操作超时" } end
+    if process.timed_out then return { ok = false, error = "浏览器操作超时，会话已重置，请重新 navigate" } end
     assert(process.exit_code == 0 and not process.truncated, "浏览器执行环境不可用")
     local ok, decoded = pcall(json.decode, raw)
     assert(ok and type(decoded) == "table", "浏览器执行环境不可用")

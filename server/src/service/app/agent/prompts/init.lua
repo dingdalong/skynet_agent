@@ -73,8 +73,8 @@ function Prompts.initial_messages(templates, facts)
         end
         if config.web_host_port then
             environment[#environment + 1] = string.format(
-                "Web 宿主地址: http://web-host.localhost:%d（browser 工具可使用 url=\"web-host\" 访问）",
-                config.web_host_port
+                "Web 宿主地址: http://skynet-%d.localhost:%d（browser 工具可使用 url=\"web-host\" 访问）",
+                config.web_host_port, config.web_host_port
             )
         end
         local permission = facts.permission or {}

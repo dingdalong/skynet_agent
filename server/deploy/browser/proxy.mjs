@@ -5,7 +5,19 @@ import { connect, isIP } from "node:net";
 
 const BLOCKED_LOOPBACK_PORTS = new Set([18000, 18081, 18082, 18083]);
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
-export const WEB_HOST_NAME = "web-host.localhost";
+
+/**
+ * Web 宿主的专属主机名，与 web-client 入口跳转的 skynet-<端口>.localhost 一致。
+ * 浏览器按主机名而不是端口归属 Cookie，宿主登录 Cookie 因此不会发给 127.0.0.1 上的项目预览。
+ * @param {number} port Web 宿主端口
+ */
+export function webHostName(port) {
+    return `skynet-${port}.localhost`;
+}
+
+function isWebHostName(cleanHost, options) {
+    return Boolean(options.webHostPort) && cleanHost === webHostName(options.webHostPort);
+}
 
 function ipv4ToInt(ip) {
     const parts = ip.split(".");
@@ -126,7 +138,7 @@ export function validateNavigationUrl(rawUrl, options = {}) {
     if (text === "web-host" || text === "skynet://web-host") {
         if (!options.webHostPort) throw new Error("未配置 Web 宿主地址");
         if (!options.webHostSocket) throw new Error("Web 宿主桥接未就绪");
-        return `http://${WEB_HOST_NAME}:${options.webHostPort}/`;
+        return `http://${webHostName(options.webHostPort)}:${options.webHostPort}/`;
     }
     let parsed;
     try {
@@ -143,9 +155,9 @@ export function validateNavigationUrl(rawUrl, options = {}) {
         throw new Error("网址端口无效");
     }
     const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    if (cleanHost === WEB_HOST_NAME) {
-        if (!options.webHostPort || port !== options.webHostPort) {
-            throw new Error(`禁止通过 ${WEB_HOST_NAME} 访问非宿主端口: ${port}`);
+    if (isWebHostName(cleanHost, options)) {
+        if (port !== options.webHostPort) {
+            throw new Error(`禁止通过 ${cleanHost} 访问非宿主端口: ${port}`);
         }
         if (!options.webHostSocket) throw new Error("Web 宿主桥接未就绪");
         return parsed.toString();
@@ -175,9 +187,9 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error("目标端口无效");
     }
-    if (cleanHost === WEB_HOST_NAME) {
-        if (!options.webHostPort || port !== options.webHostPort) {
-            throw new Error(`禁止通过 ${WEB_HOST_NAME} 访问非宿主端口: ${port}`);
+    if (isWebHostName(cleanHost, options)) {
+        if (port !== options.webHostPort) {
+            throw new Error(`禁止通过 ${cleanHost} 访问非宿主端口: ${port}`);
         }
         if (!options.webHostSocket) throw new Error("Web 宿主桥接不可用");
         return { mode: "unix", path: options.webHostSocket, label: "web-host" };

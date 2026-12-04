@@ -295,6 +295,27 @@ describe("Agent 工作区与内置工具", function()
         assert.has_error(function() filesystem.atomic_write(root .. "/a", "bad", true) end)
         assert.are.equal("original", filesystem.read_file(root .. "/a", 128))
     end)
+
+    it("截图写入工作区拒绝越界路径和任意一级符号链接", function()
+        assert.are.same({ ok = true, path = "shots/home.jpg", bytes = 4 },
+            workspace.write_binary(root, "shots/home.jpg", "AQIDBA=="))
+        assert.are.equal("\1\2\3\4", filesystem.read_file(root .. "/shots/home.jpg", 16))
+
+        assert.has_error(function() workspace.write_binary(root, "../escape.jpg", "AQID") end,
+            "截图保存路径超出当前项目")
+        assert.has_error(function() workspace.write_binary(root, "/tmp/escape.jpg", "AQID") end,
+            "截图保存路径必须为工作区相对路径")
+
+        assert(lfs.link(root .. "/shots/home.jpg", root .. "/shots/link.jpg", true))
+        assert.has_error(function() workspace.write_binary(root, "shots/link.jpg", "AQID") end,
+            "截图保存路径不能包含符号链接")
+        assert.are.equal("\1\2\3\4", filesystem.read_file(root .. "/shots/home.jpg", 16))
+
+        assert(lfs.link(root .. "/shots", root .. "/alias", true))
+        assert.has_error(function() workspace.write_binary(root, "alias/new.jpg", "AQID") end,
+            "截图保存路径不能包含符号链接")
+        assert.is_nil(lfs.attributes(root .. "/shots/new.jpg"))
+    end)
 end)
 
 describe("Agent 权限判断", function()
@@ -550,4 +571,57 @@ describe("Agent 权限判断", function()
             assert.is_nil(run.permission_request)
         end)
     end
+end)
+
+describe("Agent 服务端浏览器执行", function()
+    local scope, Server
+    before_each(function()
+        scope = Scope.new({
+            ["agent.tools.runtime.server"] = false,
+            skynet = { sleep = function() end },
+            ["skynet.socket"] = {},
+            ["agent.sandbox"] = { platform = function() return "test" end },
+            log = { info = function() end, failure = function() end },
+        })
+        Server = require("agent.tools.runtime.server")
+    end)
+    after_each(function() scope:restore() end)
+
+    -- 项目容器模式下替换进程启动，只观察传给执行进程的超时与任务。
+    local function container_server(process)
+        local server = setmetatable({
+            root = "/workspace",
+            config = { timeout_ms = 300000 },
+            container_project = { directory = "a/projects/demo", project_id = "cloud/demo", project_name = "demo" },
+            browser_used = false,
+        }, Server)
+        local started = {}
+        server.start = function(_self, _argv, _cwd, _tty, _mode, timeout, _run, record, _deps, _env, task)
+            started.timeout, started.task = timeout, task
+            process.record = record
+            return process
+        end
+        return server, started
+    end
+
+    it("浏览器进程超时只作外层兜底，不跟随模型传入的 timeout_ms", function()
+        local server, started = container_server({
+            id = "p1",
+            done = true,
+            exit_code = 0,
+            pending = '{"ok":true,"action":"wait"}'
+        })
+        local result = server:browser({ kind = "browser", action = "wait", text = "完成", timeout_ms = 1000 },
+            { cancelled = false }, {})
+        assert.are.equal(300000, started.timeout)
+        assert.are.equal(1000, started.task.timeout_ms)
+        assert.are.same({ ok = true, action = "wait" }, result)
+    end)
+
+    it("浏览器进程被外层超时终止时提示会话已重置", function()
+        local server = container_server({ id = "p2", done = true, exit_code = 137, timed_out = true, pending = "" })
+        local result = server:browser({ kind = "browser", action = "snapshot" }, { cancelled = false }, {})
+        assert.is_false(result.ok)
+        assert.are.equal("浏览器操作超时，会话已重置，请重新 navigate", result.error)
+    end)
 end)

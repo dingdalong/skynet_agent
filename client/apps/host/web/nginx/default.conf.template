@@ -9,7 +9,6 @@ map $host $loopback_host {
     "127.0.0.1" 1;
     "localhost" 1;
     "[::1]" 1;
-    "web-host.localhost" 1;
 }
 
 map $http_upgrade $agent_connection {

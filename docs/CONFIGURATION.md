@@ -113,7 +113,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 | 配置                             | 可用值与含义                                                   |
 | -------------------------------- | -------------------------------------------------------------- |
 | `agent.tools.workspace_root`     | 非空路径；云端工作目录根路径，可由 `AGENT_WORKSPACE_ROOT` 提供 |
-| `agent.tools.web_host_port`      | 可选 1–65535 的整数；由 `WEB_CLIENT_PORT` 提供，供 `browser` 工具通过 `url="web-host"`（专用域名 `http://web-host.localhost:<端口>/`）访问本机 Web 宿主 |
+| `agent.tools.web_host_port`      | 可选 1–65535 的整数；由 `WEB_CLIENT_PORT` 提供，供 `browser` 工具通过 `url="web-host"`（即 Web 宿主入口 `http://skynet-<端口>.localhost:<端口>/`）访问本机 Web 宿主 |
 | `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
 | `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |

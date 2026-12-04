@@ -60,7 +60,7 @@ compose --profile browser build project-executor browser >/dev/null
 jq -n '{services:{agent:{entrypoint:["sleep","infinity"]}}}' >"$tmp/fixture.json"
 compose -f "$tmp/fixture.json" up -d --wait --no-build >/dev/null
 
-# 在宿主侧启动一个轻量 HTTP + WebSocket 夹具模拟 web-client，验证专用主机名 web-host.localhost 与 Cookie 隔离。
+# 在宿主侧启动一个轻量 HTTP + WebSocket 夹具模拟 web-client，验证 Web 宿主入口主机名 skynet-<端口>.localhost 与 Cookie 隔离。
 docker exec -d "$app" sh -c "SKYNET_BRIDGE_WATCH_STDIN=0 bin/lua deploy/project/web_host_bridge.lua /run/skynet-web-host/web-host.sock $WEB_CLIENT_PORT >/tmp/bridge.log 2>&1"
 docker exec -i "$app" sh -c 'cat > /tmp/host_fixture.py' <<'PY'
 import base64, hashlib, socket, threading, sys
@@ -100,6 +100,11 @@ def handle(conn):
             if ":" in line:
                 k, v = line.split(":", 1)
                 headers[k.strip().lower()] = v.strip()
+        entry_host = f"skynet-{port}.localhost:{port}"
+        if headers.get("host") != entry_host:
+            # 与 web-client 的 nginx 一致：非入口主机名统一跳转到 skynet-<端口>.localhost。
+            conn.sendall(f"HTTP/1.1 302 Found\r\nLocation: http://{entry_host}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+            return
         if headers.get("upgrade", "").lower() == "websocket":
             key = headers["sec-websocket-key"]
             accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
@@ -349,13 +354,13 @@ docker inspect "$browser_cid" | jq -e --arg wcid "$ws_a_cid" '.[0] |
     all(.Config.Env[]; test("^(APP_DATABASE_CONFIG|APP_REGISTRATION_KEY)=") | not)' >/dev/null
 
 # 5. 校验 SSRF、协议阻止与禁止回环直连 Web 宿主端口（P1-4）。
-for blocked_url in "file:///etc/passwd" "http://169.254.169.254/latest/meta-data/" "http://127.0.0.1:18083/" "http://127.0.0.1:${WEB_CLIENT_PORT}/" "http://web-host.localhost:4173/"; do
+for blocked_url in "file:///etc/passwd" "http://169.254.169.254/latest/meta-data/" "http://127.0.0.1:18083/" "http://127.0.0.1:${WEB_CLIENT_PORT}/" "http://skynet-${WEB_CLIENT_PORT}.localhost:4173/"; do
     browser_task aa "$(jq -cn --arg url "$blocked_url" '{kind:"browser",session_id:"s1",action:"navigate",url:$url}')" | jq -e '.ok == false' >/dev/null
 done
 
-# 6. 校验 web-host 走专用主机名 web-host.localhost、WebSocket 握手及 Cookie 与预览完全隔离（P1-4）。
+# 6. 校验 web-host 走 Web 宿主入口主机名 skynet-<端口>.localhost、WebSocket 握手及 Cookie 与预览完全隔离（P1-4）。
 host_nav=$(browser_task aa '{"kind":"browser","session_id":"s1","action":"navigate","url":"web-host"}')
-printf '%s\n' "$host_nav" | jq -e --arg expected "http://web-host.localhost:${WEB_CLIENT_PORT}/" '.ok == true and .status == 200 and .url == $expected and .title == "Skynet Web Host Fixture"' >/dev/null
+printf '%s\n' "$host_nav" | jq -e --arg expected "http://skynet-${WEB_CLIENT_PORT}.localhost:${WEB_CLIENT_PORT}/" '.ok == true and .status == 200 and .url == $expected and .title == "Skynet Web Host Fixture"' >/dev/null
 ws_btn=$(printf '%s\n' "$host_nav" | jq -r '.snapshot' | sed -n 's/^- @\(e[0-9]*\) button "Connect WS".*/\1/p')
 browser_task aa "$(jq -cn --arg ref "$ws_btn" '{kind:"browser",session_id:"s1",action:"click",ref:$ref}')" | jq -e '.ok == true' >/dev/null
 ws_wait=$(browser_task aa '{"kind":"browser","session_id":"s1","action":"wait","text":"ws:echo:hello-host","timeout_ms":5000}')
@@ -368,9 +373,9 @@ for preview_url in "http://127.0.0.1:4173/echo-cookie" "http://localhost:4173/ec
     ! printf '%s\n' "$preview_cookie" | jq -r '.snapshot' | grep -q 'host-secret-token'
 done
 
-# 实测 Domain=localhost Cookie 不会污染 web-host.localhost。
+# 实测 Domain=localhost Cookie 不会污染 Web 宿主入口主机名。
 browser_task aa '{"kind":"browser","session_id":"s1","action":"navigate","url":"http://localhost:4173/set-localhost-cookie"}' | jq -e '.ok == true' >/dev/null
-host_cookie=$(browser_task aa "$(jq -cn --arg url "http://web-host.localhost:${WEB_CLIENT_PORT}/cookie-echo" '{kind:"browser",session_id:"s1",action:"navigate",url:$url}')")
+host_cookie=$(browser_task aa "$(jq -cn --arg url "http://skynet-${WEB_CLIENT_PORT}.localhost:${WEB_CLIENT_PORT}/cookie-echo" '{kind:"browser",session_id:"s1",action:"navigate",url:$url}')")
 printf '%s\n' "$host_cookie" | jq -e '.ok == true' >/dev/null
 printf '%s\n' "$host_cookie" | jq -r '.snapshot' | grep -q 'host-secret-token'
 ! printf '%s\n' "$host_cookie" | jq -r '.snapshot' | grep -q 'evil-preview'
