@@ -169,12 +169,19 @@ describe("Agent client lifecycle and projects", () => {
             revision: "one",
             base_url: "https://example.org",
             api_key: "test-only-key",
-            models: [{ id: "fast", name: "快速" }],
+            models: [
+                { id: "fast", name: "快速", image_input: false },
+                { id: "vision", name: "视觉", image_input: true },
+            ],
             default_model_id: "fast",
             permission_model_id: "",
         };
         load();
         get({ ...request, api_key: undefined });
+        expect(client.state.modelProvider.settings?.models).toEqual([
+            { id: "fast", name: "快速", image_input: false },
+            { id: "vision", name: "视觉", image_input: true },
+        ]);
         load();
         expect(client.state.modelProvider.settings).toBeNull();
         get({ ...request, api_key: undefined });

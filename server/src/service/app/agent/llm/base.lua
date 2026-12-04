@@ -11,7 +11,7 @@ local log = require("log")
 ---@field call_id string?
 ---@field name string?
 ---@field arguments string?
----@field output string?
+---@field output string|table?
 ---@field source 'app'|'environment'|'project'|'user'|'model'|'tool'|nil 内部宿主来源，不发送给供应商
 
 ---@class llm.Response
@@ -24,6 +24,7 @@ local log = require("log")
 ---@field api_key string
 ---@field base_url string
 ---@field model string
+---@field image_input boolean?
 ---@field request_timeout_ticks integer?
 ---@field id string?
 
@@ -194,15 +195,37 @@ local function terminal_error(event)
     return "LLM 返回错误事件: " .. tostring(detail or "未知错误")
 end
 
+local IMAGE_INPUT_UNSUPPORTED = "[截图未发送：当前模型不支持图片输入]"
+
+---@param output any
+---@param allow_image_input boolean
+---@return any
+local function sanitize_tool_output(output, allow_image_input)
+    if allow_image_input or type(output) ~= "table" then return output end
+    local items = {}
+    for index, part in ipairs(output) do
+        if type(part) == "table" and part.type == "input_image" then
+            items[index] = { type = "input_text", text = IMAGE_INPUT_UNSUPPORTED }
+        else
+            items[index] = part
+        end
+    end
+    return items
+end
+
 ---@param client table
 ---@param input llm.Message[]
 ---@param on_text_delta fun(delta: string, key: string)
 ---@param request llm.Request
 ---@param options table?
+---@param on_reasoning function?
+---@param on_block function?
+---@param allow_image_input boolean?
 ---@return string|nil
 ---@return string|nil
 ---@return llm.Response|nil
-local function stream_responses(client, input, on_text_delta, request, options, on_reasoning, on_block)
+local function stream_responses(client, input, on_text_delta, request, options, on_reasoning, on_block,
+                                allow_image_input)
     assert(type(client) == "table", "LLM 响应客户端必须是 table")
     assert(type(input) == "table", "LLM 输入必须是消息数组")
     assert(type(on_text_delta) == "function", "LLM 文本回调必须是函数")
@@ -277,6 +300,9 @@ local function stream_responses(client, input, on_text_delta, request, options, 
     for index, item in ipairs(input) do
         local message = table.copy(item)
         message.source = nil
+        if message.type == "function_call_output" then
+            message.output = sanitize_tool_output(message.output, allow_image_input == true)
+        end
         messages[index] = message
     end
     local ok, status, body = pcall(client.create_response, client, messages, request_options, on_event)
@@ -425,7 +451,7 @@ function Base:stream(input, on_text, run, options)
         on_block = function(key) save_block(replies[key]) end
     end
     local ok, text, err, response = pcall(stream_responses, client, input, on_delta, request, options,
-        on_reasoning, on_block)
+        on_reasoning, on_block, config.image_input == true)
     if run[field] == request then run[field] = nil end
     for _, block in ipairs(pending) do
         if block.status == "streaming" then

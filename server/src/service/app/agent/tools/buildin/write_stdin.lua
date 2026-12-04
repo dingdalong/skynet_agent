@@ -18,14 +18,20 @@ Stdin.spec = {
     }
 }
 
+local function get_user_process(processes, session_id)
+    local process = processes:get(session_id)
+    assert(not (process.record and process.record.internal), "不能操作内部执行会话")
+    return process
+end
+
 function Stdin.prepare(action, processes)
-    local process = processes:get(action.args.session_id)
+    local process = get_user_process(processes, action.args.session_id)
     assert(#(action.args.chars or "") <= 65536, "终端输入过长")
     action.mode, action.cwd, action.launch_argv = process.mode, process.cwd, process.argv
 end
 
 function Stdin.execute(action, processes, run, record)
-    local process = processes:get(action.args.session_id)
+    local process = get_user_process(processes, action.args.session_id)
     run.executions[process.id] = processes
     record.process_id, record.status = process.id, "running"
     return processes:collect_result(process, action, record)

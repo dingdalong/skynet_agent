@@ -14,8 +14,7 @@
                     "retry_run_id": { "id": 4, "type": "string" },
                     "session_id": { "id": 2, "type": "string" },
                     "text": { "id": 3, "type": "string" }
-                  },
-                  "reserved": [[6, 6], "execution_target"]
+                  }
                 },
                 "AgentChatRes": {
                   "fields": {
@@ -118,8 +117,7 @@
                     "id": { "id": 1, "type": "string" },
                     "pinned": { "id": 5, "type": "bool" },
                     "removed": { "id": 6, "type": "bool" }
-                  },
-                  "reserved": [[3, 3], "target"]
+                  }
                 },
                 "AgentProjectDeleteReq": {
                   "fields": {
@@ -232,8 +230,7 @@
                     },
                     "user_id": { "id": 1, "type": "string" },
                     "username": { "id": 2, "type": "string" }
-                  },
-                  "reserved": [[7, 7], "desktops"]
+                  }
                 },
                 "AgentSnapshotReq": { "fields": {} },
                 "AgentSnapshotRes": {
@@ -331,8 +328,7 @@
                     "read_only": { "id": 6, "type": "bool" },
                     "recovery_notice": { "id": 5, "type": "string" },
                     "session": { "id": 1, "type": "SessionState" }
-                  },
-                  "reserved": [[4, 4], "execution_target"]
+                  }
                 },
                 "ErrorInfo": {
                   "fields": {
@@ -360,6 +356,7 @@
                 "ModelOption": {
                   "fields": {
                     "id": { "id": 1, "type": "string" },
+                    "image_input": { "id": 4, "type": "bool" },
                     "name": { "id": 2, "type": "string" }
                   },
                   "reserved": [[3, 3]]

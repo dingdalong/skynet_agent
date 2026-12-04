@@ -84,7 +84,8 @@ if watch_stdin then pcall(stream.configure, 0) end
 
 local ok, err = xpcall(function()
     while not stopping do
-        local fds = { [listener] = { events = { IN = true } } }
+        local fds = {}
+        if #pairs_list < max_pairs then fds[listener] = { events = { IN = true } } end
         if watch_stdin then fds[0] = { events = { IN = true } } end
         local owner = {}
         for _, pair in ipairs(pairs_list) do
@@ -116,7 +117,7 @@ local ok, err = xpcall(function()
                     stopping = true
                 end
             end
-            if fds[listener].revents and fds[listener].revents.IN then
+            if fds[listener] and fds[listener].revents and fds[listener].revents.IN then
                 while #pairs_list < max_pairs do
                     local client, _, code = socket.accept(listener)
                     if not client then

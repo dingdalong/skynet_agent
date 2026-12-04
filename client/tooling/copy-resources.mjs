@@ -6,6 +6,10 @@ import path from "node:path";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const contents = process.argv[2];
 if (!contents) throw new Error("App Contents path required");
+await rm(path.join(contents, "Helpers"), {
+    recursive: true,
+    force: true,
+});
 await mkdir(path.join(contents, "Helpers"), { recursive: true });
 await rm(path.join(contents, "Resources/workspace"), {
     recursive: true,

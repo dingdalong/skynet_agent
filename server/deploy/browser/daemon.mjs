@@ -11,6 +11,8 @@ const MAX_SESSIONS = 8;
 const IDLE_SESSION_MS = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 60_000;
+const DEADLINE_BUFFER_MS = 15_000;
+const MAX_DEADLINE_MS = 75_000;
 const MAX_CONSOLE_ENTRIES = 50;
 const MAX_ERROR_ENTRIES = 30;
 const MAX_SCREENSHOT_BYTES = 512 * 1024;
@@ -54,12 +56,52 @@ function proxyOptions(allowedPorts) {
     };
 }
 
+function readImageDimensions(buffer, mimeType) {
+    if (!Buffer.isBuffer(buffer)) return null;
+    if (mimeType === "image/png") {
+        if (buffer.length >= 24 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+            return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+        }
+        return null;
+    }
+    if (mimeType === "image/jpeg" && buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+        let offset = 2;
+        while (offset + 4 <= buffer.length) {
+            if (buffer[offset] !== 0xff) break;
+            while (offset < buffer.length && buffer[offset] === 0xff) offset += 1;
+            if (offset >= buffer.length) break;
+            const marker = buffer[offset];
+            offset += 1;
+            if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+                continue;
+            }
+            if (offset + 2 > buffer.length) break;
+            const segmentLength = buffer.readUInt16BE(offset);
+            if (segmentLength < 2 || offset + segmentLength > buffer.length) break;
+            const isSof =
+                (marker >= 0xc0 && marker <= 0xc3) ||
+                (marker >= 0xc5 && marker <= 0xc7) ||
+                (marker >= 0xc9 && marker <= 0xcb) ||
+                (marker >= 0xcd && marker <= 0xcf);
+            if (isSof && segmentLength >= 7) {
+                return {
+                    height: buffer.readUInt16BE(offset + 3),
+                    width: buffer.readUInt16BE(offset + 5),
+                };
+            }
+            offset += segmentLength;
+        }
+    }
+    return null;
+}
+
 class BrowserDaemon {
     constructor(proxy) {
         this.proxy = proxy;
         this.browser = null;
         this.browserPromise = null;
         this.sessions = new Map();
+        this.creating = new Map();
         this.generation = 0;
     }
 
@@ -78,8 +120,11 @@ class BrowserDaemon {
                     "--disable-background-networking",
                     "--disable-default-apps",
                     "--disable-extensions",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                     "--proxy-bypass-list=<-loopback>",
                 ],
+                // Playwright 1.64.1 的 _onAuthRequired 会将代理凭据提交给任意认证质询；
+                // 代理账号密码仅用于避免同网命名空间误连，不是安全边界，真正边界由 proxy.mjs 的目标校验保证。
                 proxy: {
                     server: this.proxy.serverUrl,
                     username: this.proxy.username,
@@ -100,9 +145,13 @@ class BrowserDaemon {
         return this.browserPromise;
     }
 
-    async closeSession(sessionId) {
+    async closeSession(sessionId, expectedSession = null) {
+        if (!expectedSession && this.creating.has(sessionId)) {
+            await this.creating.get(sessionId).catch(() => {});
+        }
         const session = this.sessions.get(sessionId);
         if (!session) return false;
+        if (expectedSession && session !== expectedSession) return false;
         this.sessions.delete(sessionId);
         try {
             await session.context.close();
@@ -113,112 +162,132 @@ class BrowserDaemon {
     }
 
     async evictOldestIfFull() {
-        if (this.sessions.size < MAX_SESSIONS) return;
-        let oldestKey = null;
-        let oldestTime = Infinity;
-        for (const [id, session] of this.sessions.entries()) {
-            if (session.lastUsed < oldestTime) {
-                oldestTime = session.lastUsed;
-                oldestKey = id;
+        while (this.sessions.size + this.creating.size > MAX_SESSIONS) {
+            let oldestKey = null;
+            let oldestTime = Infinity;
+            for (const [id, session] of this.sessions.entries()) {
+                if (session.busy || this.creating.has(id)) continue;
+                if (session.lastUsed < oldestTime) {
+                    oldestTime = session.lastUsed;
+                    oldestKey = id;
+                }
             }
+            if (!oldestKey) {
+                throw new Error("浏览器并发会话已达上限，请稍后重试");
+            }
+            await this.closeSession(oldestKey);
         }
-        if (oldestKey) await this.closeSession(oldestKey);
     }
 
     async reapIdle() {
         const now = Date.now();
         for (const [id, session] of [...this.sessions.entries()]) {
-            if (!session.busy && now - session.lastUsed > IDLE_SESSION_MS) {
+            if (!session.busy && !this.creating.has(id) && now - session.lastUsed > IDLE_SESSION_MS) {
                 await this.closeSession(id);
             }
         }
     }
 
     async getSession(sessionId) {
-        let session = this.sessions.get(sessionId);
-        if (session && !session.page.isClosed()) {
-            session.lastUsed = Date.now();
-            return session;
+        const existing = this.sessions.get(sessionId);
+        if (existing && !existing.page.isClosed()) {
+            existing.lastUsed = Date.now();
+            return existing;
         }
-        if (session) await this.closeSession(sessionId);
-        await this.evictOldestIfFull();
-        const browser = await this.ensureBrowser();
-        const context = await browser.newContext({
-            viewport: { width: 1280, height: 800 },
-            locale: "zh-CN",
-            ignoreHTTPSErrors: false,
-        });
-        const page = await context.newPage();
-        page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
-        session = {
-            id: sessionId,
-            context,
-            page,
-            refs: new Map(),
-            console: [],
-            pageErrors: [],
-            failedRequests: [],
-            lastUsed: Date.now(),
-            busy: false,
-            queue: Promise.resolve(),
-        };
-        page.on("console", (msg) => {
-            pushBounded(
-                session.console,
-                {
-                    type: msg.type(),
-                    text: msg.text().slice(0, 500),
-                    ts: Date.now(),
-                },
-                MAX_CONSOLE_ENTRIES,
-            );
-        });
-        page.on("pageerror", (error) => {
-            pushBounded(
-                session.pageErrors,
-                {
-                    message: String(error?.message || error).slice(0, 500),
-                    ts: Date.now(),
-                },
-                MAX_ERROR_ENTRIES,
-            );
-        });
-        page.on("requestfailed", (request) => {
-            pushBounded(
-                session.failedRequests,
-                {
-                    method: request.method(),
-                    url: request.url().slice(0, 300),
-                    failure: request.failure()?.errorText || "request_failed",
-                    ts: Date.now(),
-                },
-                MAX_ERROR_ENTRIES,
-            );
-        });
-        page.on("response", (response) => {
-            if (response.status() >= 400) {
+        const pending = this.creating.get(sessionId);
+        if (pending) return pending;
+
+        const creation = Promise.resolve().then(async () => {
+            if (existing) await this.closeSession(sessionId, existing);
+            await this.evictOldestIfFull();
+            const browser = await this.ensureBrowser();
+            const context = await browser.newContext({
+                viewport: { width: 1280, height: 800 },
+                locale: "zh-CN",
+                ignoreHTTPSErrors: false,
+            });
+            const page = await context.newPage();
+            page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
+            const session = {
+                id: sessionId,
+                context,
+                page,
+                refs: new Map(),
+                nextRefId: 1,
+                console: [],
+                pageErrors: [],
+                failedRequests: [],
+                lastUsed: Date.now(),
+                busy: false,
+                queue: Promise.resolve(),
+            };
+            page.on("console", (msg) => {
                 pushBounded(
-                    session.failedRequests,
+                    session.console,
                     {
-                        method: response.request().method(),
-                        url: response.url().slice(0, 300),
-                        status: response.status(),
+                        type: msg.type(),
+                        text: msg.text().slice(0, 500),
+                        ts: Date.now(),
+                    },
+                    MAX_CONSOLE_ENTRIES,
+                );
+            });
+            page.on("pageerror", (error) => {
+                pushBounded(
+                    session.pageErrors,
+                    {
+                        message: String(error?.message || error).slice(0, 500),
                         ts: Date.now(),
                     },
                     MAX_ERROR_ENTRIES,
                 );
-            }
+            });
+            page.on("requestfailed", (request) => {
+                pushBounded(
+                    session.failedRequests,
+                    {
+                        method: request.method(),
+                        url: request.url().slice(0, 300),
+                        failure: request.failure()?.errorText || "request_failed",
+                        ts: Date.now(),
+                    },
+                    MAX_ERROR_ENTRIES,
+                );
+            });
+            page.on("response", (response) => {
+                if (response.status() >= 400) {
+                    pushBounded(
+                        session.failedRequests,
+                        {
+                            method: response.request().method(),
+                            url: response.url().slice(0, 300),
+                            status: response.status(),
+                            ts: Date.now(),
+                        },
+                        MAX_ERROR_ENTRIES,
+                    );
+                }
+            });
+            // Reject unexpected popup downloads or dialogs cleanly instead of hanging.
+            page.on("dialog", async (dialog) => {
+                try {
+                    await dialog.dismiss();
+                } catch {
+                    // Ignore if page closed.
+                }
+            });
+            this.sessions.set(sessionId, session);
+            return session;
         });
-        // Reject unexpected popup downloads or dialogs cleanly instead of hanging.
-        page.on("dialog", async (dialog) => {
-            try {
-                await dialog.dismiss();
-            } catch {
-                // Ignore if page closed.
+
+        this.creating.set(sessionId, creation);
+        try {
+            return await creation;
+        } finally {
+            if (this.creating.get(sessionId) === creation) {
+                this.creating.delete(sessionId);
             }
-        });
-        this.sessions.set(sessionId, session);
-        return session;
+        }
     }
 
     async locateTarget(session, task) {
@@ -263,8 +332,10 @@ class BrowserDaemon {
             generation: this.generation,
             frame: task.frame,
             maxElements: task.max_elements,
+            startRefId: session.nextRefId,
         });
         session.refs = captured.refs;
+        session.nextRefId = captured.nextRefId;
         return captured;
     }
 
@@ -281,7 +352,10 @@ class BrowserDaemon {
             const response = await page.goto(url, { waitUntil, timeout });
             const proxyError = response?.headers()?.["x-skynet-proxy-error"];
             if (proxyError) {
-                const reason = (await response.text().catch(() => "")).trim() || `代理拒绝访问 (${proxyError})`;
+                const body = await response.body().catch(() => null);
+                const reason =
+                    (body ? body.subarray(0, 2048).toString("utf8").trim() : "") ||
+                    `代理拒绝访问 (${proxyError})`;
                 throw new Error(reason);
             }
             const snap = await this.runSnapshot(session, task);
@@ -455,7 +529,8 @@ class BrowserDaemon {
         }
 
         if (action === "screenshot") {
-            const wantPng = task.format === "png" || (typeof task.path === "string" && task.path.endsWith(".png"));
+            const explicitPngPath = typeof task.path === "string" && task.path.toLowerCase().endsWith(".png");
+            const wantPng = task.format === "png" || explicitPngPath;
             const type = wantPng ? "png" : "jpeg";
             const target = task.ref || task.selector ? (await this.locateTarget(session, task)).locator : page;
             const takeShot = async (shotType, quality) =>
@@ -468,6 +543,9 @@ class BrowserDaemon {
             let buffer = await takeShot(type, 75);
             let mimeType = type === "png" ? "image/png" : "image/jpeg";
             if (buffer.length > MAX_SCREENSHOT_BYTES) {
+                if (explicitPngPath) {
+                    throw new Error("PNG 截图超过 512 KiB 上限，请改用 .jpg 路径或关闭 full_page 后重试");
+                }
                 for (const quality of [60, 45, 30]) {
                     buffer = await takeShot("jpeg", quality);
                     mimeType = "image/jpeg";
@@ -477,14 +555,15 @@ class BrowserDaemon {
             if (buffer.length > MAX_SCREENSHOT_BYTES) {
                 throw new Error("页面截图过大，请缩小区域或关闭 full_page 后重试");
             }
-            const viewport = page.viewportSize() || { width: 1280, height: 800 };
+            const dimensions =
+                readImageDimensions(buffer, mimeType) || page.viewportSize() || { width: 1280, height: 800 };
             return {
                 ok: true,
                 action,
                 ...(await this.diagnostics(session)),
                 mime_type: mimeType,
-                width: viewport.width,
-                height: viewport.height,
+                width: dimensions.width,
+                height: dimensions.height,
                 bytes: buffer.length,
                 image_base64: buffer.toString("base64"),
             };
@@ -565,7 +644,10 @@ class BrowserDaemon {
         throw new Error(`不支持的浏览器操作: ${action}`);
     }
 
-    async handle(task) {
+    async handle(task, request = { aborted: false, responded: false, onAbort: null }) {
+        if (request.aborted) {
+            return { ok: false, error: "浏览器操作已取消" };
+        }
         const sessionId = typeof task.session_id === "string" && task.session_id.trim()
             ? task.session_id.trim().slice(0, 128)
             : "default";
@@ -574,13 +656,64 @@ class BrowserDaemon {
             return { ok: true, action: "close", closed };
         }
         const session = await this.getSession(sessionId);
+        if (request.aborted) {
+            return { ok: false, error: "浏览器操作已取消" };
+        }
         // Serialize actions within the same browser session to avoid race conditions.
         const run = async () => {
+            if (request.aborted) {
+                return { ok: false, error: "浏览器操作已取消" };
+            }
+            if (session.page.isClosed() || this.sessions.get(sessionId) !== session) {
+                throw new Error("浏览器会话已重置，请重新 navigate");
+            }
+            const stepTimeout = clampTimeout(task.timeout_ms);
+            const deadlineMs = Math.min(MAX_DEADLINE_MS, stepTimeout + DEADLINE_BUFFER_MS);
             session.busy = true;
             session.lastUsed = Date.now();
+            let timer = null;
+            let resetError = null;
+            let resetPromise = null;
             try {
-                return await this.executeInSession(session, task);
+                const guardPromise = new Promise((_, reject) => {
+                    const triggerReset = (message) => {
+                        if (resetError) return;
+                        resetError = new Error(message);
+                        clearTimeout(timer);
+                        request.onAbort = null;
+                        // 关闭上下文会终止卡死的页面渲染进程，使挂起的 evaluate 或 snapshot 随之失败。
+                        resetPromise = this.closeSession(sessionId, session);
+                        void resetPromise.finally(() => {
+                            reject(resetError);
+                        });
+                    };
+                    timer = setTimeout(() => {
+                        triggerReset("浏览器操作超时，会话已重置，请重新 navigate");
+                    }, deadlineMs);
+                    request.onAbort = () => {
+                        triggerReset("浏览器操作已取消，会话已重置");
+                    };
+                    if (request.aborted) {
+                        triggerReset("浏览器操作已取消，会话已重置");
+                    }
+                });
+                const execPromise = this.executeInSession(session, task);
+                execPromise.catch(() => {});
+                const result = await Promise.race([execPromise, guardPromise]);
+                if (resetError) {
+                    if (resetPromise) await resetPromise;
+                    throw resetError;
+                }
+                return result;
+            } catch (error) {
+                if (resetError) {
+                    if (resetPromise) await resetPromise;
+                    throw resetError;
+                }
+                throw error;
             } finally {
+                clearTimeout(timer);
+                request.onAbort = null;
                 session.busy = false;
                 session.lastUsed = Date.now();
             }
@@ -627,6 +760,24 @@ const server = createServer((socket) => {
     let total = 0;
     let expected = null;
     let handled = false;
+    const request = { aborted: false, responded: false, onAbort: null };
+
+    const reply = (payload) => {
+        if (request.responded) return;
+        request.responded = true;
+        request.onAbort = null;
+        if (!request.aborted) {
+            writeFramed(socket, payload);
+        }
+    };
+
+    socket.on("close", () => {
+        if (request.responded || request.aborted) return;
+        request.aborted = true;
+        const onAbort = request.onAbort;
+        request.onAbort = null;
+        if (onAbort) onAbort();
+    });
 
     socket.on("data", (chunk) => {
         if (handled) return;
@@ -637,7 +788,7 @@ const server = createServer((socket) => {
             expected = combined.readUInt32BE(0);
             if (expected <= 0 || expected > REQUEST_LIMIT) {
                 handled = true;
-                writeFramed(socket, { ok: false, error: "无效的浏览器请求长度" });
+                reply({ ok: false, error: "无效的浏览器请求长度" });
                 return;
             }
             chunks.length = 0;
@@ -651,14 +802,14 @@ const server = createServer((socket) => {
             try {
                 task = JSON.parse(raw);
             } catch {
-                writeFramed(socket, { ok: false, error: "浏览器请求 JSON 无效" });
+                reply({ ok: false, error: "浏览器请求 JSON 无效" });
                 return;
             }
             daemon
-                .handle(task)
-                .then((result) => writeFramed(socket, result))
+                .handle(task, request)
+                .then((result) => reply(result))
                 .catch((error) =>
-                    writeFramed(socket, {
+                    reply({
                         ok: false,
                         error: error?.message || String(error),
                     }),

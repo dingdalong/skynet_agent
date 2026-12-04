@@ -30,7 +30,10 @@ describe("Agent 模型服务", function()
         args.base_url = args.base_url .. "/other"
         assert.is_nil(Provider.validate(args, first))
         first.models[1].internal = "private metadata"
-        assert.same({ { id = "fast", name = "快速" }, { id = "review", name = "复核" } }, Provider.public(first))
+        assert.same({
+            { id = "fast", name = "快速", image_input = false },
+            { id = "review", name = "复核", image_input = false },
+        }, Provider.public(first))
         assert.same({}, Provider.public(nil))
         local view = Provider.admin_view(first)
         assert.same(Provider.public(first), view.models)
@@ -38,6 +41,32 @@ describe("Agent 模型服务", function()
         assert.is_true(view.api_key_configured)
         assert.is_false(Provider.admin_view(nil).api_key_configured)
         assert.has_error(function() Provider.resolve(first, "missing") end)
+        scope = Scope.new({ ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000 } } } })
+        assert.is_false(Provider.resolve(first, "fast").image_input)
+    end)
+
+    it("支持校验与透传模型的 image_input 开关，缺省为 false 且拒绝非布尔值", function()
+        scope = Scope.new({ ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000 } } } })
+        local args = form()
+        args.models = {
+            { id = "fast", name = "快速" },
+            { id = "review", name = "复核", image_input = true },
+        }
+        local validated = assert(Provider.validate(args))
+        assert.same({
+            { id = "fast", name = "快速", image_input = false },
+            { id = "review", name = "复核", image_input = true },
+        }, validated.models)
+        assert.same(validated.models, Provider.public(validated))
+        assert.same(validated.models, Provider.admin_view(validated).models)
+        assert.is_false(Provider.resolve(validated, "fast").image_input)
+        assert.is_true(Provider.resolve(validated, "review").image_input)
+
+        for _, bad in ipairs({ "true", 1, 0, {} }) do
+            local invalid = form()
+            invalid.models[1].image_input = bad
+            assert.is_nil(Provider.validate(invalid))
+        end
     end)
 
     it("拒绝不可用的地址、模型清单和越界的模型选择", function()

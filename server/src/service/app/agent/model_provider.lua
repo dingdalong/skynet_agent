@@ -2,11 +2,18 @@ local url = require("agent.llm.openai.url")
 ---@class agent.ModelProvider
 ---@field base_url string
 ---@field api_key string
----@field models {id:string, name:string}[]
+---@field models {id:string, name:string, image_input:boolean}[]
 ---@field default_model_id string
 ---@field permission_model_id string
 ---@field revision string
 local Provider = {}
+
+local function find_model(provider, id)
+    for _, item in ipairs(provider and provider.models or {}) do
+        if item.id == id then return item end
+    end
+    return nil
+end
 
 local function valid_text(value, limit)
     return type(value) == "string" and #value <= limit and utf8.len(value) and value:find("%S")
@@ -30,10 +37,7 @@ local function base_url(value)
 end
 
 function Provider.contains(provider, id)
-    for _, item in ipairs(provider and provider.models or {}) do
-        if item.id == id then return true end
-    end
-    return false
+    return find_model(provider, id) ~= nil
 end
 
 ---返回错误说明时不拼接输入值，避免密钥进入错误响应或日志。
@@ -55,9 +59,12 @@ function Provider.validate(args, existing)
         if not valid_text(model.id, 256) or not valid_text(model.name, 128) then
             return nil, "请输入有效的模型 ID 和显示名称（最多 256 和 128 字节）"
         end
+        if model.image_input ~= nil and type(model.image_input) ~= "boolean" then
+            return nil, "模型的支持图片输入配置必须是布尔值"
+        end
         if ids[model.id] then return nil, "模型 ID 不能重复" end
         ids[model.id] = true
-        models[#models + 1] = { id = model.id, name = model.name }
+        models[#models + 1] = { id = model.id, name = model.name, image_input = model.image_input == true }
     end
     if not ids[args.default_model_id] then return nil, "默认模型必须在清单中" end
     local permission = args.permission_model_id or ""
@@ -71,11 +78,11 @@ function Provider.validate(args, existing)
     }
 end
 
----协议视图只暴露模型 ID 和显示名称。
+---协议视图只暴露模型 ID、显示名称和图片输入能力。
 function Provider.public(provider)
     local models = {}
     for _, model in ipairs(provider and provider.models or {}) do
-        models[#models + 1] = { id = model.id, name = model.name }
+        models[#models + 1] = { id = model.id, name = model.name, image_input = model.image_input == true }
     end
     return models
 end
@@ -93,11 +100,12 @@ function Provider.admin_view(provider)
 end
 
 function Provider.resolve(provider, id)
-    assert(Provider.contains(provider, id), "模型不在可选清单中")
+    local model = assert(find_model(provider, id), "模型不在可选清单中")
     return {
         model = id,
         base_url = provider.base_url,
         api_key = provider.api_key,
+        image_input = model.image_input == true,
         request_timeout_ticks = require("etc.cfg").agent.llm.request_timeout_ticks
     }
 end

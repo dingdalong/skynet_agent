@@ -193,10 +193,10 @@ describe("Agent 工作区与内置工具", function()
 
             for _, bad in ipairs({
                 { action = "navigate",   url = "file:///etc/passwd" },
-                { action = "navigate",   url = "http://127.0.0.1:18083/" },
+                { action = "navigate",   url = "javascript:alert(1)" },
                 { action = "click" },
                 { action = "fill",       ref = "e1" },
-                { action = "viewport",   width = 100,                    height = 800 },
+                { action = "viewport",   width = 100,                height = 800 },
                 { action = "screenshot", path = "../escape.jpg" },
                 { action = "navigate", url = "https://example.com", sandbox_permissions = "require_escalated",
                     justification = "越权" },
@@ -204,6 +204,37 @@ describe("Agent 工作区与内置工具", function()
                 local bad_res = tools:execute({ name = "browser", arguments = json.encode(bad) }, {}, {}, {})
                 assert.is_false(bad_res.ok)
             end
+        end)
+
+        it("write_stdin 拒绝操作内部执行进程，共用 base64 模块严格校验填充", function()
+            local json = require("cjson")
+            local base64 = require("agent.base64")
+            assert.are.equal("hello", base64.decode("aGVsbG8="))
+            assert.are.equal("\1\2\3\4", base64.decode("AQIDBA=="))
+            for _, invalid in ipairs({ "abc", "AA=A", "AA==AAAA", "!!!!" }) do
+                assert.has_error(function() base64.decode(invalid) end)
+            end
+
+            local tools = Tools:new({
+                tool_registry = Tools.discover(),
+                workspace = root,
+                session_id = "sess-internal",
+                tools = { timeout_ms = 300000 },
+                permission = { rules_enabled = true }
+            }, {})
+            tools.runtime.processes["sess-internal:1"] = {
+                id = "sess-internal:1",
+                mode = "use_default",
+                cwd = root,
+                argv = {},
+                record = { internal = true, output = "" }
+            }
+            local rejected = tools:execute({
+                name = "write_stdin",
+                arguments = json.encode({ session_id = "sess-internal:1", chars = "" })
+            }, {}, {}, {})
+            assert.is_false(rejected.ok)
+            assert.matches("内部执行会话", rejected.error)
         end)
 
         for _, invalid in ipairs({
@@ -485,7 +516,7 @@ describe("Agent 权限判断", function()
         scope:restore()
     end)
 
-    it("浏览器权限规则阻止受限协议和平台内部端口", function()
+    it("浏览器权限规则仅阻止受限协议，端口与主机校验交由浏览器代理统一执行", function()
         assert.is_true(rules.check({ name = "browser", args = { action = "navigate", url = "web-host" } },
             { rules_enabled = true }))
         assert.is_true(rules.check({ name = "browser", args = { action = "navigate", url = "http://127.0.0.1:5173/" } },
@@ -495,11 +526,6 @@ describe("Agent 权限判断", function()
             { rules_enabled = true })
         assert.is_false(ok_scheme)
         assert.matches("协议", reason_scheme)
-        local ok_port, reason_port = rules.check(
-            { name = "browser", args = { action = "navigate", url = "http://127.0.0.1:18083/" } },
-            { rules_enabled = true })
-        assert.is_false(ok_port)
-        assert.matches("内部端口", reason_port)
     end)
 
     for _, scenario in ipairs({ "allow", "deny", "invalid", "error", "cancelled" }) do

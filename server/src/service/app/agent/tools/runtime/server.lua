@@ -5,6 +5,7 @@ local filesystem = require("agent_filesystem")
 local skynet = require("skynet")
 local socket = require("skynet.socket")
 local sandbox = require("agent.sandbox")
+local base64 = require("agent.base64")
 local project = require("agent.prompts.project")
 local log = require("log")
 
@@ -35,36 +36,13 @@ function Server:project_result(task, run)
     local record = { output = "", internal = true }
     local process = self:start({}, self.root, false, "use_default", self.config.timeout_ms, run, record, nil, nil, task)
     while not process.done do skynet.sleep(1) end
+    local raw = process.pending
+    process.pending, process.record.output = "", ""
     assert(not run.cancelled, "任务已取消")
     assert(process.exit_code == 0 and not process.truncated, "项目执行环境不可用")
-    local result = json.decode(process.pending)
+    local result = json.decode(raw)
     if task.kind ~= "patch" then assert(result.ok ~= false, result.error) end
     return result
-end
-
-local b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local b64_lookup = {}
-for index = 1, #b64_alphabet do
-    b64_lookup[b64_alphabet:byte(index)] = index - 1
-end
-
-local function decode_base64(text)
-    assert(type(text) == "string" and #text <= 1024 * 1024, "二进制数据过大或无效")
-    local cleaned = text:gsub("%s+", "")
-    assert(#cleaned % 4 == 0, "Base64 数据长度无效")
-    local out = {}
-    for index = 1, #cleaned, 4 do
-        local a = assert(b64_lookup[cleaned:byte(index)], "Base64 字符无效")
-        local b = assert(b64_lookup[cleaned:byte(index + 1)], "Base64 字符无效")
-        local c3, c4 = cleaned:byte(index + 2), cleaned:byte(index + 3)
-        local c = c3 == 61 and 0 or assert(b64_lookup[c3], "Base64 字符无效")
-        local d = c4 == 61 and 0 or assert(b64_lookup[c4], "Base64 字符无效")
-        local combined = (a << 18) | (b << 12) | (c << 6) | d
-        out[#out + 1] = string.char((combined >> 16) & 0xff)
-        if c3 ~= 61 then out[#out + 1] = string.char((combined >> 8) & 0xff) end
-        if c4 ~= 61 then out[#out + 1] = string.char(combined & 0xff) end
-    end
-    return table.concat(out)
 end
 
 function Server:write_workspace_binary(relative, base64_data, run)
@@ -72,11 +50,27 @@ function Server:write_workspace_binary(relative, base64_data, run)
         return self:project_result({ kind = "write_binary", path = relative, data_base64 = base64_data }, run)
     end
     local workspace = require("agent.workspace")
+    local lfs = require("lfs")
+    local parts = {}
+    for segment in relative:gmatch("[^/]+") do
+        if segment == ".." then
+            assert(#parts > 0, "截图保存路径超出当前项目")
+            parts[#parts] = nil
+        elseif segment ~= "." then
+            parts[#parts + 1] = segment
+        end
+    end
+    assert(#parts > 0, "截图保存路径超出当前项目")
+    local current = self.root
+    for _, segment in ipairs(parts) do
+        current = current .. "/" .. segment
+        assert(lfs.symlinkattributes(current, "mode") ~= "link", "截图保存路径不能包含符号链接")
+    end
     local resolved = workspace.resolve(relative, self.root)
     assert(workspace.inside(resolved, self.root) and resolved ~= self.root, "截图保存路径超出当前项目")
     local parent = resolved:match("^(.*)/[^/]+$")
     if parent and parent ~= self.root then workspace.mkdir(parent) end
-    local bytes = decode_base64(base64_data)
+    local bytes = base64.decode(base64_data)
     filesystem.atomic_write(resolved, bytes, false)
     return { ok = true, path = relative, bytes = #bytes }
 end
@@ -98,10 +92,12 @@ function Server:browser(task, run, record)
         self.browser_used = true
     end
     while not process.done do skynet.sleep(1) end
+    local raw = process.pending
+    process.pending, process.record.output = "", ""
     if run.cancelled then return { ok = false, error = "任务已停止" } end
     if process.timed_out then return { ok = false, error = "浏览器操作超时" } end
     assert(process.exit_code == 0 and not process.truncated, "浏览器执行环境不可用")
-    local ok, decoded = pcall(json.decode, process.pending)
+    local ok, decoded = pcall(json.decode, raw)
     assert(ok and type(decoded) == "table", "浏览器执行环境不可用")
     return decoded
 end
@@ -351,7 +347,13 @@ function Server:close()
             directory = self.container_project.directory,
             project_id = self.container_project.project_id,
             project_name = self.container_project.project_name,
-            task = { kind = "browser", session_id = self.session_id or "default", action = "close", timeout = 3000 }
+            task = {
+                kind = "browser",
+                session_id = self.session_id or "default",
+                action = "close",
+                existing_only = true,
+                timeout = 3000
+            }
         }))
         if ok and input then
             local spawned, handle = pcall(native.spawn, self.launcher, "/", {

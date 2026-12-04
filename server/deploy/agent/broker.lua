@@ -14,6 +14,7 @@ local project = assert(os.getenv("APP_PROJECT"))
 local manifest = "deploy/agent/compose.yaml"
 local owner_label, key_label = "io.skynet.project-executor", "io.skynet.workspace"
 local service_label = "com.docker.compose.service"
+local workspace_idle_seconds, browser_idle_seconds = 60, 300
 local leases, handlers, pending = {}, {}, {}
 
 local function owned(key, service)
@@ -143,10 +144,12 @@ local function acquire_workspace(app, group, header, key)
         if record.State ~= "running" then
             -- 工作容器停止后网络命名空间会重建，旧浏览器容器必须一并重建。
             remove_service(key, "browser")
+            if leases[key] then leases[key].browser = nil end
             engine.start(cid)
         end
     else
         remove_service(key, "browser")
+        if leases[key] then leases[key].browser = nil end
         cid = start_workspace(group, app.Image, key, header)
     end
     local lease = leases[key] or { active = 0, last_used = stream.now() }
@@ -248,7 +251,19 @@ local function dispatch(listener, fd, header)
         wire.frame(fd, 3, "\0")
         return
     end
-    local cid = acquire(header, key)
+    local cid
+    local task = header.task
+    if task and task.kind == "browser" and task.action == "close" and task.existing_only then
+        local record = owned(key, "browser")[1]
+        if not record or record.State ~= "running" then
+            wire.frame(fd, 1, '{"ok":true,"action":"close","closed":false}')
+            wire.frame(fd, 3, "\0")
+            return
+        end
+        cid = record.Id
+    else
+        cid = acquire(header, key)
+    end
     local pid = assert(unistd.fork())
     if pid == 0 then
         assert(signal.signal(signal.SIGTERM, signal.SIG_DFL))
@@ -258,8 +273,11 @@ local function dispatch(listener, fd, header)
         if ok then pcall(wire.frame, fd, 3, string.char(code & 255)) else fail(fd, code) end
         os.exit(0, false)
     end
-    handlers[pid] = key
-    leases[key].active = leases[key].active + 1
+    local lease = leases[key]
+    if lease then
+        handlers[pid] = lease
+        lease.active = lease.active + 1
+    end
 end
 
 local function reap()
@@ -267,12 +285,17 @@ local function reap()
         local pid, err, code = wait.wait(-1, wait.WNOHANG)
         if pid == 0 or code == errno.ECHILD or code == errno.EINTR then break end
         assert(pid, err)
-        local lease = leases[handlers[pid]]
+        local lease = handlers[pid]
         handlers[pid] = nil
-        if lease then lease.active, lease.last_used = lease.active - 1, stream.now() end
+        if lease then
+            lease.active = math.max(0, lease.active - 1)
+            lease.last_used = stream.now()
+        end
     end
+    local now = stream.now()
     for key, lease in pairs(leases) do
-        if lease.active == 0 and stream.now() - lease.last_used >= 60 then
+        local idle_limit = lease.browser and browser_idle_seconds or workspace_idle_seconds
+        if lease.active == 0 and now - lease.last_used >= idle_limit then
             remove_project(key)
         end
     end

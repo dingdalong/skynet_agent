@@ -75,13 +75,14 @@ export async function captureSnapshot(page, options = {}) {
     const refs = new Map();
     const frameSummaries = [];
     const lines = [];
-    let counter = 0;
+    let collected = 0;
+    let nextRefId = Number.isInteger(options.startRefId) && options.startRefId > 0 ? options.startRefId : 1;
     let remainingText = MAX_TOTAL_TEXT;
 
     for (const { frame, index } of targetFrames) {
         if (frame.isDetached()) continue;
         const meta = await describeFrame(frame, index);
-        const remainingElements = maxElements - counter;
+        const remainingElements = maxElements - collected;
         let extracted;
         try {
             extracted = await frame.evaluate(
@@ -242,7 +243,8 @@ export async function captureSnapshot(page, options = {}) {
                     textLimit: Math.min(MAX_FRAME_TEXT, Math.max(0, remainingText)),
                 },
             );
-        } catch {
+        } catch (error) {
+            if (page.isClosed()) throw error;
             continue;
         }
 
@@ -264,8 +266,9 @@ export async function captureSnapshot(page, options = {}) {
 
         lines.push(`[${headerParts.join(" · ")}]`);
         for (const item of extracted.items) {
-            counter += 1;
-            const ref = `e${counter}`;
+            collected += 1;
+            const ref = `e${nextRefId}`;
+            nextRefId += 1;
             refs.set(ref, { frame, localId: item.localId, role: item.role, name: item.name });
             const flags = [];
             if (item.value !== undefined) flags.push(`value=${JSON.stringify(item.value)}`);
@@ -286,6 +289,7 @@ export async function captureSnapshot(page, options = {}) {
 
     return {
         refs,
+        nextRefId,
         frames: frameSummaries,
         snapshot: lines.join("\n"),
     };

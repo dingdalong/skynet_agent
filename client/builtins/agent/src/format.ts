@@ -652,14 +652,34 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                 ? truncateLine(parsed.selector.trim(), 48)
                 : undefined;
         const element = ref || selector;
+        const clickVerb = parsed.double_click
+            ? "双击"
+            : parsed.button === "right"
+              ? "右键点击"
+              : parsed.button === "middle"
+                ? "中键点击"
+                : "点击";
+        const fillBase = element ? `填写 ${element}` : "填写输入";
+        const waitSelector =
+            typeof parsed.selector === "string" && parsed.selector.trim()
+                ? parsed.selector.trim()
+                : "";
+        const waitText =
+            typeof parsed.text === "string" && parsed.text.trim()
+                ? parsed.text.trim()
+                : "";
+        const waitUrl =
+            typeof parsed.url === "string" && parsed.url.trim()
+                ? parsed.url.trim()
+                : "";
         const browserLabels: Record<string, string> = {
             navigate:
                 typeof parsed.url === "string"
                     ? `打开 ${truncateLine(parsed.url, 64)}`
                     : "打开网页",
             snapshot: "查看页面快照",
-            click: element ? `点击 ${element}` : "点击元素",
-            fill: element ? `填写 ${element}` : "填写输入",
+            click: element ? `${clickVerb} ${element}` : `${clickVerb}元素`,
+            fill: parsed.submit ? `${fillBase} 并提交` : fillBase,
             press:
                 typeof parsed.key === "string" ? `按键 ${parsed.key}` : "按键",
             select:
@@ -668,14 +688,13 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                     : "选择选项",
             hover: element ? `悬停 ${element}` : "悬停元素",
             scroll: element ? `滚动到 ${element}` : "滚动页面",
-            wait:
-                typeof parsed.text === "string"
-                    ? `等待文本「${truncateLine(parsed.text, 40)}」`
-                    : typeof parsed.selector === "string"
-                      ? `等待 ${truncateLine(parsed.selector, 48)}`
-                      : typeof parsed.url === "string"
-                        ? `等待网址 ${truncateLine(parsed.url, 48)}`
-                        : "等待页面",
+            wait: waitSelector
+                ? `等待 ${truncateLine(waitSelector, 48)}`
+                : waitText
+                  ? `等待文本「${truncateLine(waitText, 40)}」`
+                  : waitUrl
+                    ? `等待网址 ${truncateLine(waitUrl, 48)}`
+                    : "等待页面",
             screenshot:
                 typeof parsed.path === "string"
                     ? `截取截图 → ${parsed.path}`

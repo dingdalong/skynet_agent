@@ -69,6 +69,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    mem_limit: "1g"
+    pids_limit: 256
     shm_size: "256m"
     network_mode: "container:${BROWSER_WORKSPACE_CONTAINER:-unassigned}"
     tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=256m"]

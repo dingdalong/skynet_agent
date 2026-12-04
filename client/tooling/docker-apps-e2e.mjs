@@ -845,8 +845,8 @@ try {
         base_url: "http://127.0.0.1:1",
         api_key: "docker-fixture",
         models: [
-            { id: "fixture", name: "测试模型" },
-            { id: "second", name: "第二模型" },
+            { id: "fixture", name: "测试模型", image_input: false },
+            { id: "second", name: "第二模型", image_input: true },
         ],
         default_model_id: "fixture",
     };

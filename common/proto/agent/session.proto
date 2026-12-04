@@ -49,8 +49,6 @@ message AgentReasoningDeltaNtf {
 }
 
 message AgentChatReq {
-  reserved 6;
-  reserved "execution_target";
   string project_id = 8;
   string cloud_project = 7;
   string session_id = 2;

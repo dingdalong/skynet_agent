@@ -3,6 +3,7 @@ import {
     Banner,
     Button,
     Card,
+    CheckboxInput,
     Heading,
     HStack,
     Icon,
@@ -17,6 +18,33 @@ import type {
     ModelOption,
 } from "@skynet/agent-client/types";
 import type { Send } from "./Composer";
+
+export interface ModelRow {
+    id: string;
+    name: string;
+    image_input: boolean;
+    row: number;
+}
+
+export function initialModelRows(models: ModelOption[]): ModelRow[] {
+    const source = models.length
+        ? models
+        : [{ id: "", name: "", image_input: false }];
+    return source.map((item, index) => ({
+        id: item.id,
+        name: item.name,
+        image_input: Boolean(item.image_input),
+        row: index,
+    }));
+}
+
+export function serializeModelOptions(rows: ModelRow[]) {
+    return rows.map(({ id, name, image_input }) => ({
+        id,
+        name,
+        image_input: Boolean(image_input),
+    }));
+}
 
 function normalizedAddress(value: string) {
     if (/[\s?#\\]/.test(value) || new TextEncoder().encode(value).length > 2048)
@@ -67,10 +95,8 @@ export function ModelProviderSettings({
     const [address, setAddress] = useState(settings.base_url);
     const [key, setKey] = useState("");
     const sequence = useRef(settings.models.length || 1);
-    const [models, setModels] = useState(() =>
-        (settings.models.length ? settings.models : [{ id: "", name: "" }]).map(
-            (item, index) => ({ ...item, row: index }),
-        ),
+    const [models, setModels] = useState<ModelRow[]>(() =>
+        initialModelRows(settings.models),
     );
     const [defaultId, setDefault] = useState(settings.default_model_id);
     const [permission, setPermission] = useState(settings.permission_model_id);
@@ -82,7 +108,7 @@ export function ModelProviderSettings({
         .filter((item) => item.id)
         .map((item) => ({ value: item.id, label: item.name || item.id }));
 
-    function edit(row: number, field: keyof ModelOption, value: string) {
+    function edit(row: number, field: "id" | "name", value: string) {
         const old = models.find((item) => item.row === row)!;
         setModels(
             models.map((item) =>
@@ -93,6 +119,14 @@ export function ModelProviderSettings({
             if (defaultId === old.id) setDefault(value);
             if (permission && permission === old.id) setPermission(value);
         }
+    }
+
+    function toggleImageInput(row: number, checked: boolean) {
+        setModels(
+            models.map((item) =>
+                item.row === row ? { ...item, image_input: checked } : item,
+            ),
+        );
     }
 
     function remove(row: number) {
@@ -133,7 +167,7 @@ export function ModelProviderSettings({
             revision: settings.revision,
             base_url: normalized,
             api_key: key,
-            models: models.map(({ id, name }) => ({ id, name })),
+            models: serializeModelOptions(models),
             default_model_id: defaultId,
             permission_model_id: permission,
         });
@@ -192,6 +226,13 @@ export function ModelProviderSettings({
                             value={item.name}
                             onChange={(v) => edit(item.row, "name", v)}
                         />
+                        <CheckboxInput
+                            label="支持图片输入"
+                            value={item.image_input}
+                            onChange={(checked) =>
+                                toggleImageInput(item.row, checked)
+                            }
+                        />
                         <IconButton
                             label={`移除模型 ${i + 1}`}
                             icon={<Icon icon={TrashIcon} size="sm" />}
@@ -210,7 +251,12 @@ export function ModelProviderSettings({
                     onClick={() =>
                         setModels([
                             ...models,
-                            { id: "", name: "", row: sequence.current++ },
+                            {
+                                id: "",
+                                name: "",
+                                image_input: false,
+                                row: sequence.current++,
+                            },
                         ])
                     }
                 />

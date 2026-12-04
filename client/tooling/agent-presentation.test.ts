@@ -1,6 +1,11 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow } from "../builtins/agent/src/Messages";
+import {
+    initialModelRows,
+    ModelProviderSettings,
+    serializeModelOptions,
+} from "../builtins/agent/src/ModelProviderSettings";
 import { describe, expect, it } from "vitest";
 import type {
     ChatMessage,
@@ -758,68 +763,6 @@ describe("agent UI presentation helpers", () => {
         expect(stdinPoll.target).toBe("读取输出 · 会话 term-7");
         expect(stdinPoll.detailCode).toBeUndefined();
 
-        const browserNav = presentToolCall(
-            makeToolCall({
-                name: "browser",
-                arguments: JSON.stringify({
-                    action: "navigate",
-                    url: "web-host",
-                }),
-            }),
-        );
-        expect(browserNav).toMatchObject({
-            node: "浏览器",
-            target: "打开 web-host",
-            detailCode: {
-                title: "浏览器操作",
-                language: "json",
-            },
-        });
-
-        const browserClick = presentToolCall(
-            makeToolCall({
-                name: "browser",
-                arguments: JSON.stringify({
-                    action: "click",
-                    ref: "e3",
-                    frame: "Agent",
-                }),
-            }),
-        );
-        expect(browserClick).toMatchObject({
-            node: "浏览器 · Agent",
-            target: "点击 @e3",
-        });
-
-        const browserEval = presentToolCall(
-            makeToolCall({
-                name: "browser",
-                arguments: JSON.stringify({
-                    action: "evaluate",
-                    script: "document.title",
-                }),
-            }),
-        );
-        expect(browserEval).toMatchObject({
-            target: "执行页面脚本",
-            detailCode: {
-                title: "页面脚本",
-                language: "javascript",
-                code: "document.title",
-            },
-        });
-
-        const browserShot = presentToolCall(
-            makeToolCall({
-                name: "browser",
-                arguments: JSON.stringify({
-                    action: "screenshot",
-                    path: "shots/preview.jpg",
-                }),
-            }),
-        );
-        expect(browserShot.target).toBe("截取截图 → shots/preview.jpg");
-
         const malformed = presentToolCall(
             makeToolCall({
                 name: "custom_tool",
@@ -839,5 +782,206 @@ describe("agent UI presentation helpers", () => {
                 code: "{not-json",
             },
         });
+    });
+
+    it.each<[string, Record<string, unknown>, string, string, string?]>([
+        [
+            "navigate",
+            { action: "navigate", url: "web-host" },
+            "浏览器",
+            "打开 web-host",
+            "json",
+        ],
+        [
+            "snapshot",
+            { action: "snapshot", frame: "SubApp" },
+            "浏览器 · SubApp",
+            "查看页面快照",
+            "json",
+        ],
+        [
+            "click",
+            { action: "click", ref: "e3", frame: "Agent" },
+            "浏览器 · Agent",
+            "点击 @e3",
+            "json",
+        ],
+        [
+            "double click",
+            { action: "click", ref: "@e4", double_click: true },
+            "浏览器",
+            "双击 @e4",
+            "json",
+        ],
+        [
+            "right click",
+            { action: "click", selector: "#menu", button: "right" },
+            "浏览器",
+            "右键点击 #menu",
+            "json",
+        ],
+        [
+            "fill",
+            { action: "fill", ref: "e5", value: "Skynet" },
+            "浏览器",
+            "填写 @e5",
+            "json",
+        ],
+        [
+            "fill + submit",
+            { action: "fill", ref: "e5", value: "Skynet", submit: true },
+            "浏览器",
+            "填写 @e5 并提交",
+            "json",
+        ],
+        [
+            "press",
+            { action: "press", key: "Enter" },
+            "浏览器",
+            "按键 Enter",
+            "json",
+        ],
+        [
+            "select",
+            { action: "select", ref: "e6", value: "深色" },
+            "浏览器",
+            "选择 深色",
+            "json",
+        ],
+        ["hover", { action: "hover", ref: "e7" }, "浏览器", "悬停 @e7", "json"],
+        [
+            "scroll element",
+            { action: "scroll", ref: "e8" },
+            "浏览器",
+            "滚动到 @e8",
+            "json",
+        ],
+        [
+            "scroll page",
+            { action: "scroll", delta_y: 400 },
+            "浏览器",
+            "滚动页面",
+            "json",
+        ],
+        [
+            "wait selector > text > url",
+            { action: "wait", selector: "#ready", text: "完成", url: "/done" },
+            "浏览器",
+            "等待 #ready",
+            "json",
+        ],
+        [
+            "wait text > url",
+            { action: "wait", text: "完成", url: "/done" },
+            "浏览器",
+            "等待文本「完成」",
+            "json",
+        ],
+        [
+            "wait url",
+            { action: "wait", url: "/done" },
+            "浏览器",
+            "等待网址 /done",
+            "json",
+        ],
+        [
+            "wait default",
+            { action: "wait", wait_ms: 500 },
+            "浏览器",
+            "等待页面",
+            "json",
+        ],
+        [
+            "screenshot path",
+            { action: "screenshot", path: "shots/preview.jpg" },
+            "浏览器",
+            "截取截图 → shots/preview.jpg",
+            "json",
+        ],
+        [
+            "screenshot inline",
+            { action: "screenshot" },
+            "浏览器",
+            "截取页面截图",
+            "json",
+        ],
+        [
+            "console",
+            { action: "console", clear: true },
+            "浏览器",
+            "查看控制台日志",
+            "json",
+        ],
+        [
+            "evaluate",
+            { action: "evaluate", script: "document.title" },
+            "浏览器",
+            "执行页面脚本",
+            "javascript",
+        ],
+        [
+            "viewport",
+            { action: "viewport", width: 390, height: 844 },
+            "浏览器",
+            "调整视口 390×844",
+            "json",
+        ],
+        ["close", { action: "close" }, "浏览器", "关闭浏览器会话", "json"],
+    ])(
+        "presents all 14 browser tool actions consistently (%s)",
+        (_label, args, expectedNode, expectedTarget, expectedLanguage) => {
+            const presented = presentToolCall(
+                makeToolCall({
+                    name: "browser",
+                    arguments: JSON.stringify(args),
+                }),
+            );
+            expect(presented.node).toBe(expectedNode);
+            expect(presented.target).toBe(expectedTarget);
+            expect(presented.detailCode?.language).toBe(expectedLanguage);
+        },
+    );
+
+    it("renders and serializes model image_input switches with false default", () => {
+        const rows = initialModelRows([
+            { id: "text-only", name: "纯文本" },
+            { id: "vision", name: "视觉模型", image_input: true },
+        ]);
+        expect(rows).toEqual([
+            { id: "text-only", name: "纯文本", image_input: false, row: 0 },
+            { id: "vision", name: "视觉模型", image_input: true, row: 1 },
+        ]);
+        expect(initialModelRows([])).toEqual([
+            { id: "", name: "", image_input: false, row: 0 },
+        ]);
+
+        const toggled = rows.map((row) =>
+            row.row === 0 ? { ...row, image_input: true } : row,
+        );
+        expect(serializeModelOptions(toggled)).toEqual([
+            { id: "text-only", name: "纯文本", image_input: true },
+            { id: "vision", name: "视觉模型", image_input: true },
+        ]);
+
+        const html = renderToStaticMarkup(
+            createElement(ModelProviderSettings, {
+                settings: {
+                    revision: "rev-1",
+                    base_url: "https://example.org/v1",
+                    api_key_configured: true,
+                    models: [
+                        { id: "text-only", name: "纯文本", image_input: false },
+                        { id: "vision", name: "视觉模型", image_input: true },
+                    ],
+                    default_model_id: "text-only",
+                    permission_model_id: "",
+                },
+                busy: false,
+                send: () => Promise.resolve(),
+            }),
+        );
+        expect(html).toContain("支持图片输入");
+        const checkedMatches = html.match(/type="checkbox"[^>]*checked/g) ?? [];
+        expect(checkedMatches).toHaveLength(1);
     });
 });

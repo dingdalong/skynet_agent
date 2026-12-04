@@ -50,6 +50,7 @@ message ModelOption {
   string id = 1;
   string name = 2;
   reserved 3;
+  bool image_input = 4;
 }
 
 message PatchFileDiff {
@@ -96,8 +97,6 @@ message SessionState {
 }
 
 message ChatSession {
-  reserved 4;
-  reserved "execution_target";
   string cloud_project = 8;
   string recovery_notice = 5;
   bool read_only = 6;
@@ -108,8 +107,6 @@ message ChatSession {
 }
 
 message AgentProject {
-  reserved 3;
-  reserved "target";
   string id = 1;
   string cloud_project = 2;
   string display_name = 4;
@@ -118,8 +115,6 @@ message AgentProject {
 }
 
 message AgentSnapshot {
-  reserved 7;
-  reserved "desktops";
   repeated AgentProject projects = 9;
   repeated string cloud_projects = 8;
   string user_id = 1;

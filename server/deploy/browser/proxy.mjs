@@ -5,6 +5,7 @@ import { connect, isIP } from "node:net";
 
 const BLOCKED_LOOPBACK_PORTS = new Set([18000, 18081, 18082, 18083]);
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
+export const WEB_HOST_NAME = "web-host.localhost";
 
 function ipv4ToInt(ip) {
     const parts = ip.split(".");
@@ -87,6 +88,10 @@ export function isBlockedIp(rawIp) {
         const v4 = `${words[6] >>> 8}.${words[6] & 0xff}.${words[7] >>> 8}.${words[7] & 0xff}`;
         return isBlockedIpv4(v4);
     }
+    if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0x0001) return true; // 64:ff9b:1::/48 local-use NAT64
+    if (words[0] === 0x2002) return true; // 2002::/16 6to4
+    if (words[0] === 0x2001 && words[1] === 0x0000) return true; // 2001::/32 Teredo
+    if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true; // 100::/64 discard-only
     const first = words[0];
     if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
     if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
@@ -120,7 +125,8 @@ export function validateNavigationUrl(rawUrl, options = {}) {
     if (!text) throw new Error("网址不能为空");
     if (text === "web-host" || text === "skynet://web-host") {
         if (!options.webHostPort) throw new Error("未配置 Web 宿主地址");
-        return `http://127.0.0.1:${options.webHostPort}/`;
+        if (!options.webHostSocket) throw new Error("Web 宿主桥接未就绪");
+        return `http://${WEB_HOST_NAME}:${options.webHostPort}/`;
     }
     let parsed;
     try {
@@ -136,17 +142,24 @@ export function validateNavigationUrl(rawUrl, options = {}) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error("网址端口无效");
     }
-    if (isLoopbackHostname(parsed.hostname)) {
+    const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (cleanHost === WEB_HOST_NAME) {
+        if (!options.webHostPort || port !== options.webHostPort) {
+            throw new Error(`禁止通过 ${WEB_HOST_NAME} 访问非宿主端口: ${port}`);
+        }
+        if (!options.webHostSocket) throw new Error("Web 宿主桥接未就绪");
+        return parsed.toString();
+    }
+    if (isLoopbackHostname(cleanHost)) {
         if (options.webHostPort && port === options.webHostPort) {
-            if (!options.webHostSocket) throw new Error("Web 宿主桥接未就绪");
-            return parsed.toString();
+            throw new Error('请使用 url="web-host" 访问 Web 宿主，禁止通过回环地址直接访问宿主端口');
         }
         if (BLOCKED_LOOPBACK_PORTS.has(port)) {
             throw new Error(`禁止访问平台内部端口: ${port}`);
         }
         return parsed.toString();
     }
-    if (isIP(parsed.hostname.replace(/^\[|\]$/g, "")) && isBlockedIp(parsed.hostname)) {
+    if (isIP(cleanHost) && isBlockedIp(cleanHost)) {
         throw new Error("禁止访问内网或保留地址");
     }
     const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS);
@@ -162,13 +175,19 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error("目标端口无效");
     }
+    if (cleanHost === WEB_HOST_NAME) {
+        if (!options.webHostPort || port !== options.webHostPort) {
+            throw new Error(`禁止通过 ${WEB_HOST_NAME} 访问非宿主端口: ${port}`);
+        }
+        if (!options.webHostSocket) throw new Error("Web 宿主桥接不可用");
+        return { mode: "unix", path: options.webHostSocket, label: "web-host" };
+    }
     if (isLoopbackHostname(cleanHost)) {
         if (options.proxyPort && port === options.proxyPort) {
             throw new Error("禁止回环访问浏览器代理端口");
         }
         if (options.webHostPort && port === options.webHostPort) {
-            if (!options.webHostSocket) throw new Error("Web 宿主桥接不可用");
-            return { mode: "unix", path: options.webHostSocket, label: "web-host" };
+            throw new Error('请使用 url="web-host" 访问 Web 宿主，禁止通过回环地址直接访问宿主端口');
         }
         if (BLOCKED_LOOPBACK_PORTS.has(port)) {
             throw new Error(`禁止访问内部服务端口: ${port}`);
@@ -225,6 +244,16 @@ function openTargetSocket(target) {
     return connect({ host: target.host, port: target.port });
 }
 
+function stripRawHeader(rawHeaders, targetName) {
+    const lowerTarget = targetName.toLowerCase();
+    const filtered = [];
+    for (let index = 0; index < rawHeaders.length; index += 2) {
+        if (rawHeaders[index].toLowerCase() === lowerTarget) continue;
+        filtered.push(rawHeaders[index], rawHeaders[index + 1]);
+    }
+    return filtered;
+}
+
 function buildForwardHeadersMap(headers, defaultHost) {
     const out = {};
     for (const [key, value] of Object.entries(headers)) {
@@ -236,21 +265,6 @@ function buildForwardHeadersMap(headers, defaultHost) {
     }
     if (defaultHost) out.host = defaultHost;
     return out;
-}
-
-function buildForwardHeaders(rawHeaders, defaultHost) {
-    const lines = [];
-    let hasHost = false;
-    for (let index = 0; index < rawHeaders.length; index += 2) {
-        const name = rawHeaders[index];
-        const value = rawHeaders[index + 1];
-        const lower = name.toLowerCase();
-        if (lower === "proxy-authorization" || lower === "proxy-connection") continue;
-        if (lower === "host") hasHost = true;
-        lines.push(`${name}: ${value}`);
-    }
-    if (!hasHost && defaultHost) lines.unshift(`Host: ${defaultHost}`);
-    return lines;
 }
 
 export async function startBrowserProxy(options = {}) {
@@ -302,7 +316,7 @@ export async function startBrowserProxy(options = {}) {
                         res.writeHead(
                             upstreamRes.statusCode ?? 502,
                             upstreamRes.statusMessage,
-                            upstreamRes.rawHeaders,
+                            stripRawHeader(upstreamRes.rawHeaders, "x-skynet-proxy-error"),
                         );
                         upstreamRes.pipe(res);
                     },
@@ -330,51 +344,6 @@ export async function startBrowserProxy(options = {}) {
                     "X-Skynet-Proxy-Error": "blocked",
                 });
                 res.end(error.message);
-            });
-    });
-
-    server.on("upgrade", (req, clientSocket, head) => {
-        if (!checkProxyAuth(req.headers, expectedAuth)) {
-            clientSocket.write(
-                'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="skynet-browser"\r\n\r\n',
-            );
-            clientSocket.destroy();
-            return;
-        }
-        let parsed;
-        try {
-            parsed = new URL(req.url);
-        } catch {
-            clientSocket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
-            clientSocket.destroy();
-            return;
-        }
-        const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
-        resolveProxyTarget(parsed.hostname, port, {
-            proxyPort,
-            webHostPort,
-            webHostSocket,
-            allowedPorts,
-            lookup: customLookup,
-        })
-            .then((target) => {
-                const upstream = openTargetSocket(target);
-                upstream.on("connect", () => {
-                    const headerLines = buildForwardHeaders(req.rawHeaders, parsed.host);
-                    upstream.write(
-                        `${req.method} ${parsed.pathname}${parsed.search} HTTP/1.1\r\n${headerLines.join("\r\n")}\r\n\r\n`,
-                    );
-                    if (head?.length) upstream.write(head);
-                    upstream.pipe(clientSocket);
-                    clientSocket.pipe(upstream);
-                });
-                upstream.on("error", () => clientSocket.destroy());
-                clientSocket.on("error", () => upstream.destroy());
-                clientSocket.on("close", () => upstream.destroy());
-            })
-            .catch(() => {
-                clientSocket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-                clientSocket.destroy();
             });
     });
 

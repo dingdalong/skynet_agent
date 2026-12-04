@@ -71,6 +71,12 @@ function connectWithRetry(deadline) {
     });
 }
 
+function writeStdout(body) {
+    return new Promise((resolve, reject) => {
+        process.stdout.write(body, (error) => (error ? reject(error) : resolve()));
+    });
+}
+
 try {
     const payload = await readFramedStdin();
     const socket = await connectWithRetry(Date.now() + 15_000);
@@ -79,8 +85,12 @@ try {
     }, TIMEOUT_MS);
 
     // Abort in-flight browser work immediately if the broker cancels stdin.
-    process.stdin.once("end", () => socket.destroy());
-    process.stdin.once("close", () => socket.destroy());
+    // readFramedStdin() removes its "data" listener which pauses stdin in Node,
+    // so resume() is required to keep observing EOF/close on fd 0.
+    const abortOnCancel = () => socket.destroy(new Error("浏览器操作已取消"));
+    process.stdin.once("end", abortOnCancel);
+    process.stdin.once("close", abortOnCancel);
+    process.stdin.resume();
 
     const header = Buffer.allocUnsafe(4);
     header.writeUInt32BE(payload.length, 0);
@@ -90,16 +100,24 @@ try {
     let responseTotal = 0;
     let responseExpected = null;
 
-    await new Promise((resolve, reject) => {
+    const body = await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            fn(value);
+        };
         socket.on("data", (chunk) => {
+            if (settled) return;
             responseChunks.push(chunk);
             responseTotal += chunk.length;
             if (responseExpected === null && responseTotal >= 4) {
                 const combined = Buffer.concat(responseChunks, responseTotal);
                 responseExpected = combined.readUInt32BE(0);
                 if (responseExpected <= 0 || responseExpected > 8 * 1024 * 1024) {
-                    reject(new Error("浏览器响应过大或无效"));
                     socket.destroy();
+                    finish(reject, new Error("浏览器响应过大或无效"));
                     return;
                 }
                 responseChunks.length = 0;
@@ -107,26 +125,30 @@ try {
                 responseTotal -= 4;
             }
             if (responseExpected !== null && responseTotal >= responseExpected) {
-                const body = Buffer.concat(responseChunks, responseTotal).subarray(0, responseExpected);
-                clearTimeout(timer);
-                process.stdout.write(body);
+                const payloadBody = Buffer.concat(responseChunks, responseTotal).subarray(0, responseExpected);
                 socket.end();
-                resolve();
+                finish(resolve, payloadBody);
             }
         });
-        socket.on("error", (error) => {
-            clearTimeout(timer);
-            reject(error);
-        });
+        socket.on("error", (error) => finish(reject, error));
         socket.on("end", () => {
-            clearTimeout(timer);
             if (responseExpected === null || responseTotal < responseExpected) {
-                reject(new Error("浏览器守护进程连接中断"));
+                finish(reject, new Error("浏览器守护进程连接中断"));
+            }
+        });
+        socket.on("close", () => {
+            if (!settled) {
+                finish(reject, new Error("浏览器守护进程连接中断"));
             }
         });
     });
+    await writeStdout(body);
     process.exit(0);
 } catch (error) {
-    process.stdout.write(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+    try {
+        await writeStdout(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+    } catch {
+        // Ignore stdout failure when caller has already closed the pipe.
+    }
     process.exit(0);
 }

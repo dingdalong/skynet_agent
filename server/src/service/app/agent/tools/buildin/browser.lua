@@ -19,23 +19,17 @@ local valid_actions = {
     close = true,
 }
 
-local blocked_internal_ports = {
-    [18000] = true,
-    [18081] = true,
-    [18082] = true,
-    [18083] = true,
-}
-
 Browser.spec = {
     type = "function",
     name = "browser",
     description =
         "在服务端隔离浏览器容器（Playwright Chromium）中打开、操作和验收网页。"
         .. "可访问本项目内启动的本地预览服务（http://127.0.0.1:<端口>）、"
-        .. "Skynet Web 宿主（url=\"web-host\"）以及允许的公网网页。"
+        .. "Skynet Web 宿主（使用 url=\"web-host\"，专用域名 http://web-host.localhost:<端口>/）以及允许的公网网页。"
         .. "navigate/snapshot 会返回主文档与子 iframe 的交互元素引用（@e1、@e2…），"
         .. "可直接用于 click/fill/select/hover/scroll/screenshot；"
-        .. "screenshot 会截取页面图像并传回视觉上下文，指定 path 时同时保存到项目工作区。",
+        .. "screenshot 会截取页面图像并传回视觉上下文，指定 path 时同时保存到项目工作区。"
+        .. "操作超时或被取消后，当前浏览器会话会被自动重置，后续需重新 navigate。",
     parameters = {
         type = "object",
         properties = {
@@ -94,10 +88,6 @@ local function validate_url(raw)
     assert(host and host ~= "", "网址缺少主机名")
     local port = port_text ~= "" and math.tointeger(port_text) or (scheme == "https" and 443 or 80)
     assert(port and port >= 1 and port <= 65535, "网址端口无效")
-    local lower = host:lower()
-    if (lower == "127.0.0.1" or lower == "localhost" or lower == "::1") and blocked_internal_ports[port] then
-        error("禁止访问平台内部端口: " .. tostring(port), 0)
-    end
     return trimmed
 end
 

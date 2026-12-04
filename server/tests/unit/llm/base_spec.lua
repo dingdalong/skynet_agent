@@ -131,6 +131,60 @@ describe("agent.llm.base", function()
         end
     end)
 
+    it("不支持图片输入时将工具输出中的截图替换为固定提示且不修改历史", function()
+        local image_part = { type = "input_image", image_url = "data:image/jpeg;base64,AAAA" }
+        local text_part = { type = "input_text", text = '{"ok":true,"action":"screenshot"}' }
+        local input = {
+            { role = "user", content = "截个图看看", source = "user" },
+            {
+                type = "function_call_output",
+                call_id = "call-shot",
+                output = { text_part, image_part },
+                source = "tool",
+            },
+        }
+        local original = table.deep_copy(input)
+
+        local fake_text_only = FakeHttp.new({
+            chunks = {
+                event({ type = "response.output_text.delta", delta = "纯文本回复" }),
+                completed_event(),
+            },
+        })
+        current_httpc = fake_text_only:as_httpc()
+        local text_model = llm:new({
+            api_key = "secret",
+            base_url = "https://api.deepseek.com/",
+            model = "text-only",
+            image_input = false,
+        }, "main")
+        assert.are.equal("纯文本回复", stream(text_model, input, function() end))
+        assert.are.same(original, input)
+        local text_payload = cjson.decode(fake_text_only.requests[1].body)
+        assert.are.same({
+            text_part,
+            { type = "input_text", text = "[截图未发送：当前模型不支持图片输入]" },
+        }, text_payload.input[2].output)
+
+        local fake_vision = FakeHttp.new({
+            chunks = {
+                event({ type = "response.output_text.delta", delta = "视觉回复" }),
+                completed_event(),
+            },
+        })
+        current_httpc = fake_vision:as_httpc()
+        local vision_model = llm:new({
+            api_key = "secret",
+            base_url = "https://api.deepseek.com/",
+            model = "vision-pro",
+            image_input = true,
+        }, "main")
+        assert.are.equal("视觉回复", stream(vision_model, input, function() end))
+        assert.are.same(original, input)
+        local vision_payload = cjson.decode(fake_vision.requests[1].body)
+        assert.are.same({ text_part, image_part }, vision_payload.input[2].output)
+    end)
+
     it("思考增量、done 与完整输出按块去重，并保留缓存用量", function()
         local item = { type = "reasoning", content = { { type = "reasoning_text", text = "先核对再执行" } } }
         local usage = { input_tokens = 2000, input_tokens_details = { cached_tokens = 1500 } }

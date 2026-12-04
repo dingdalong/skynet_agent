@@ -48,15 +48,18 @@ function WebHostBridge:_watch()
                 self.handle = nil
                 if not self.closing then
                     log.info("agent.web_host_bridge", "restart", "exit=%d target=127.0.0.1:%d", code, self.port)
-                    skynet.sleep(100)
-                    if not self.closing then
-                        local ok, err = pcall(self._spawn, self)
-                        if not ok then log.failure("agent.web_host_bridge", "spawn", err) end
-                    end
                 end
             end
         end
-        skynet.sleep(50)
+        if not self.handle and not self.closing then
+            skynet.sleep(100)
+            if not self.closing then
+                local ok, err = pcall(self._spawn, self)
+                if not ok then log.failure("agent.web_host_bridge", "spawn", err) end
+            end
+        else
+            skynet.sleep(50)
+        end
     end
 end
 

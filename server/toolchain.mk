@@ -213,6 +213,11 @@ test: cjson protobuf lfs process filesystem user-credentials test-native
 	}
 	@"$(BUSTED)" --lpath="$(BUSTED_LPATH)" --cpath="$(BUSTED_CPATH)" \
 		--helper=src/lualib/base/preload.lua tests/unit
+	@command -v node >/dev/null 2>&1 || { \
+		printf '%s\n' "未找到 node，无法运行浏览器单元测试" >&2; \
+		exit 1; \
+	}
+	@node --test tests/unit/*_test.mjs
 
 test-protobuf-shared: protobuf lfs
 	@"$(PROJECT_ROOT)/tests/integration/protobuf_shared_smoke.sh"

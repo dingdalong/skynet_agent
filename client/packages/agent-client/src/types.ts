@@ -74,6 +74,7 @@ export interface ChatSession {
 export interface ModelOption {
     id: string;
     name: string;
+    image_input?: boolean;
 }
 export interface AgentModelProvider {
     revision: string;

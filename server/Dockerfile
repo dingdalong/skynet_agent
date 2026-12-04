@@ -161,11 +161,14 @@ RUN curl -fsSL https://luarocks.github.io/luarocks/releases/luarocks-3.13.0.tar.
     && luarocks install busted 2.3.0-1 \
     && rm -rf /tmp/luarocks-3.13.0
 COPY --from=luaposix /opt/posix ./luaclib
+COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 COPY common/enum ../common/enum
 COPY common/proto ../common/proto
 COPY server/etc ./etc
 COPY server/src ./src
 COPY server/deploy/console.sh ./deploy/console.sh
+COPY server/deploy/browser ./deploy/browser
+COPY server/deploy/project ./deploy/project
 COPY server/tests ./tests
 
 FROM dev-tools AS formatter

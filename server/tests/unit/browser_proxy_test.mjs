@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+    WEB_HOST_NAME,
     isBlockedIp,
     parseAllowedPorts,
     resolveProxyTarget,
@@ -33,6 +34,10 @@ test("isBlockedIp 阻止内网、回环、元数据与映射地址并放行公�
         "::ffff:169.254.169.254",
         "::ffff:a9fe:a9fe",
         "64:ff9b::127.0.0.1",
+        "64:ff9b:1::1",
+        "2002:7f00:0001::1",
+        "2001::1",
+        "100::1",
     ]) {
         assert.equal(isBlockedIp(ip), true, `应阻止 ${ip}`);
     }
@@ -41,14 +46,15 @@ test("isBlockedIp 阻止内网、回环、元数据与映射地址并放行公�
     }
 });
 
-test("validateNavigationUrl 校验协议、端口与 web-host 快捷地址", () => {
+test("validateNavigationUrl 校验协议、端口与 web-host 专用主机名", () => {
     const opts = {
         webHostPort: 18788,
         webHostSocket: "/run/skynet-web-host/web-host.sock",
         allowedPorts: parseAllowedPorts("53,80,443"),
     };
-    assert.equal(validateNavigationUrl("web-host", opts), "http://127.0.0.1:18788/");
-    assert.equal(validateNavigationUrl("skynet://web-host", opts), "http://127.0.0.1:18788/");
+    assert.equal(validateNavigationUrl("web-host", opts), `http://${WEB_HOST_NAME}:18788/`);
+    assert.equal(validateNavigationUrl("skynet://web-host", opts), `http://${WEB_HOST_NAME}:18788/`);
+    assert.equal(validateNavigationUrl(`http://${WEB_HOST_NAME}:18788/login`, opts), `http://${WEB_HOST_NAME}:18788/login`);
     assert.equal(validateNavigationUrl("http://127.0.0.1:5173/app", opts), "http://127.0.0.1:5173/app");
     assert.equal(validateNavigationUrl("https://example.com/docs", opts), "https://example.com/docs");
 
@@ -58,6 +64,10 @@ test("validateNavigationUrl 校验协议、端口与 web-host 快捷地址", () 
         "javascript:alert(1)",
         "chrome://settings",
         "data:text/html,<h1>hi</h1>",
+        "http://127.0.0.1:18788/",
+        "http://localhost:18788/",
+        "http://[::1]:18788/",
+        `http://${WEB_HOST_NAME}:5173/`,
         "http://127.0.0.1:18083/",
         "http://127.0.0.1:18081/",
         "http://169.254.169.254/latest/meta-data/",
@@ -68,7 +78,34 @@ test("validateNavigationUrl 校验协议、端口与 web-host 快捷地址", () 
     }
 });
 
-test("resolveProxyTarget 阻止 DNS 解析到内网地址", async () => {
+test("resolveProxyTarget 按专用主机名分流 Web 宿主并阻止 DNS 解析到内网地址", async () => {
+    const webHostTarget = await resolveProxyTarget(WEB_HOST_NAME, 18788, {
+        webHostPort: 18788,
+        webHostSocket: "/run/skynet-web-host/web-host.sock",
+        allowedPorts: parseAllowedPorts("80,443"),
+    });
+    assert.deepEqual(webHostTarget, {
+        mode: "unix",
+        path: "/run/skynet-web-host/web-host.sock",
+        label: "web-host",
+    });
+
+    await assert.rejects(
+        resolveProxyTarget("127.0.0.1", 18788, {
+            webHostPort: 18788,
+            webHostSocket: "/run/skynet-web-host/web-host.sock",
+            allowedPorts: parseAllowedPorts("80,443"),
+        }),
+        /web-host/,
+    );
+    await assert.rejects(
+        resolveProxyTarget(WEB_HOST_NAME, 5173, {
+            webHostPort: 18788,
+            webHostSocket: "/run/skynet-web-host/web-host.sock",
+            allowedPorts: parseAllowedPorts("80,443"),
+        }),
+        /非宿主端口/,
+    );
     await assert.rejects(
         resolveProxyTarget("rebind.example", 80, {
             allowedPorts: parseAllowedPorts("80,443"),
@@ -89,7 +126,11 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口、Web 宿�
     const webHostSock = join(dir, "web-host.sock");
 
     const devServer = createHttpServer((req, res) => {
-        res.writeHead(200, { "Content-Type": "text/plain" });
+        const headers = { "Content-Type": "text/plain" };
+        if (req.url === "/spoof-proxy-error") {
+            headers["X-Skynet-Proxy-Error"] = "spoofed";
+        }
+        res.writeHead(200, headers);
         res.end(`dev:${req.url}`);
     });
     await new Promise((resolve) => devServer.listen(0, "127.0.0.1", resolve));
@@ -128,7 +169,11 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口、Web 宿�
                     const chunks = [];
                     res.on("data", (chunk) => chunks.push(chunk));
                     res.on("end", () =>
-                        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }),
+                        resolve({
+                            status: res.statusCode,
+                            headers: res.headers,
+                            body: Buffer.concat(chunks).toString("utf8"),
+                        }),
                     );
                 },
             );
@@ -141,19 +186,30 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口、Web 宿�
         const unauth = await proxyGet(`http://127.0.0.1:${devPort}/hello`);
         assert.equal(unauth.status, 407);
 
-        // 2. 带鉴权访问项目本地开发端口成功。
+        // 2. 带鉴权访问项目本地开发端口成功，且剥离上游伪造的 X-Skynet-Proxy-Error 头。
         const devRes = await proxyGet(`http://127.0.0.1:${devPort}/hello`, {
             "Proxy-Authorization": authHeader,
         });
         assert.equal(devRes.status, 200);
         assert.equal(devRes.body, "dev:/hello");
 
-        // 3. 访问配置的 Web 宿主端口走 Unix Socket 桥接并保留 Host 头。
-        const hostRes = await proxyGet(`http://127.0.0.1:${fakeWebHostPort}/index.html`, {
+        const spoofRes = await proxyGet(`http://127.0.0.1:${devPort}/spoof-proxy-error`, {
+            "Proxy-Authorization": authHeader,
+        });
+        assert.equal(spoofRes.status, 200);
+        assert.equal(spoofRes.headers["x-skynet-proxy-error"], undefined);
+
+        // 3. 访问 web-host.localhost:<宿主端口> 走 Unix Socket 桥接并保留 Host 头；回环地址直接访问宿主端口被拒绝。
+        const hostRes = await proxyGet(`http://${WEB_HOST_NAME}:${fakeWebHostPort}/index.html`, {
             "Proxy-Authorization": authHeader,
         });
         assert.equal(hostRes.status, 200);
-        assert.equal(hostRes.body, `webhost:127.0.0.1:${fakeWebHostPort}:/index.html`);
+        assert.equal(hostRes.body, `webhost:${WEB_HOST_NAME}:${fakeWebHostPort}:/index.html`);
+
+        const loopbackHostRes = await proxyGet(`http://127.0.0.1:${fakeWebHostPort}/index.html`, {
+            "Proxy-Authorization": authHeader,
+        });
+        assert.equal(loopbackHostRes.status, 403);
 
         // 4. 阻止平台内部端口与解析到元数据 IP 的外部域名。
         const internal = await proxyGet("http://127.0.0.1:18083/", {
@@ -166,15 +222,15 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口、Web 宿�
         });
         assert.equal(ssrf.status, 403);
 
-        // 5. CONNECT 隧道访问 Web 宿主 Unix Socket（用于 WebSocket / HTTPS）。
+        // 5. CONNECT 隧道访问 web-host.localhost:<宿主端口> 走 Unix Socket（用于 WebSocket / HTTPS）。
         const tunnelReply = await new Promise((resolve, reject) => {
             const sock = connect({ host: "127.0.0.1", port: proxy.port });
             let stage = "connect";
             let buffer = "";
             sock.on("connect", () => {
                 sock.write(
-                    `CONNECT 127.0.0.1:${fakeWebHostPort} HTTP/1.1\r\n` +
-                        `Host: 127.0.0.1:${fakeWebHostPort}\r\n` +
+                    `CONNECT ${WEB_HOST_NAME}:${fakeWebHostPort} HTTP/1.1\r\n` +
+                        `Host: ${WEB_HOST_NAME}:${fakeWebHostPort}\r\n` +
                         `Proxy-Authorization: ${authHeader}\r\n\r\n`,
                 );
             });
@@ -185,7 +241,7 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口、Web 宿�
                     stage = "upgrade";
                     buffer = "";
                     sock.write(
-                        `GET /agent HTTP/1.1\r\nHost: 127.0.0.1:${fakeWebHostPort}\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n`,
+                        `GET /agent HTTP/1.1\r\nHost: ${WEB_HOST_NAME}:${fakeWebHostPort}\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n`,
                     );
                 } else if (stage === "upgrade" && buffer.includes("\r\n\r\n")) {
                     assert.match(buffer, /^HTTP\/1\.1 101 /);

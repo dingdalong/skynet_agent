@@ -98,7 +98,7 @@ flowchart LR
 
 Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API、流式输出和工具调用的服务。
 填写 HTTP 或 HTTPS 基础地址，可含路径前缀，请求时追加 `/responses`。首次配置和变更地址时须填写 API Key。
-地址不变时留空沿用已存密钥。模型清单包含 1–32 个唯一 ID 和显示名称，分别最多为 256 和 128 个 UTF-8 字节。
+地址不变时留空沿用已存密钥。模型清单包含 1–32 个唯一 ID 和显示名称，分别最多为 256 和 128 个 UTF-8 字节；每个模型另可配置「支持图片输入」（`image_input`，可用值 `true`、`false`，缺省为 `false`）。当该项为 `false` 时，发往模型的请求会自动把工具输出中的 `input_image` 替换为固定文字提示，不改写历史记录。
 默认模型必须在清单中，权限判断模型可从清单选择或跟随会话模型。
 
 设置保存在 Agent 专属库，管理界面只显示密钥配置状态。两人同时编辑时，后保存的一方重新加载后再提交。
@@ -113,7 +113,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 | 配置                             | 可用值与含义                                                   |
 | -------------------------------- | -------------------------------------------------------------- |
 | `agent.tools.workspace_root`     | 非空路径；云端工作目录根路径，可由 `AGENT_WORKSPACE_ROOT` 提供 |
-| `agent.tools.web_host_port`      | 可选 1–65535 的整数；由 `WEB_CLIENT_PORT` 提供，供 `browser` 工具通过 `web-host` 访问本机 Web 宿主 |
+| `agent.tools.web_host_port`      | 可选 1–65535 的整数；由 `WEB_CLIENT_PORT` 提供，供 `browser` 工具通过 `url="web-host"`（专用域名 `http://web-host.localhost:<端口>/`）访问本机 Web 宿主 |
 | `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
 | `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |

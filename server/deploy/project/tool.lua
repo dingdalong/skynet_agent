@@ -4,45 +4,41 @@ package.path = app .. "src/service/app/?.lua;" .. package.path
 package.cpath = app .. "luaclib/?.so;" .. package.cpath
 local json = require("cjson")
 local fs = require("agent_filesystem")
+local base64 = require("agent.base64")
 local workspace = require("agent.workspace")
 local root = "/workspace"
 local kind = ...
 local input <close> = assert(io.open(arg[2], "rb"))
 local args = json.decode(input:read("a"))
 
-local b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local b64_lookup = {}
-for index = 1, #b64_alphabet do
-    b64_lookup[b64_alphabet:byte(index)] = index - 1
-end
-
-local function decode_base64(text)
-    assert(type(text) == "string" and #text <= 1024 * 1024, "二进制数据过大或无效")
-    local cleaned = text:gsub("%s+", "")
-    assert(#cleaned % 4 == 0, "Base64 数据长度无效")
-    local out = {}
-    for index = 1, #cleaned, 4 do
-        local a = assert(b64_lookup[cleaned:byte(index)], "Base64 字符无效")
-        local b = assert(b64_lookup[cleaned:byte(index + 1)], "Base64 字符无效")
-        local c3, c4 = cleaned:byte(index + 2), cleaned:byte(index + 3)
-        local c = c3 == 61 and 0 or assert(b64_lookup[c3], "Base64 字符无效")
-        local d = c4 == 61 and 0 or assert(b64_lookup[c4], "Base64 字符无效")
-        local combined = (a << 18) | (b << 12) | (c << 6) | d
-        out[#out + 1] = string.char((combined >> 16) & 0xff)
-        if c3 ~= 61 then out[#out + 1] = string.char((combined >> 8) & 0xff) end
-        if c4 ~= 61 then out[#out + 1] = string.char(combined & 0xff) end
+local function reject_symlinks(relative, base)
+    local parts = {}
+    for segment in relative:gmatch("[^/]+") do
+        if segment == ".." then
+            assert(#parts > 0, "截图保存路径超出当前项目")
+            parts[#parts] = nil
+        elseif segment ~= "." then
+            parts[#parts + 1] = segment
+        end
     end
-    return table.concat(out)
+    assert(#parts > 0, "截图保存路径超出当前项目")
+    local lfs = require("lfs")
+    local current = base
+    for _, segment in ipairs(parts) do
+        current = current .. "/" .. segment
+        assert(lfs.symlinkattributes(current, "mode") ~= "link", "截图保存路径不能包含符号链接")
+    end
 end
 
 local function write_binary(relative, base64_data)
     assert(type(relative) == "string" and relative ~= "" and relative:sub(1, 1) ~= "/"
         and not relative:find("%z") and not relative:find("\\", 1, true), "截图保存路径必须为工作区相对路径")
+    reject_symlinks(relative, root)
     local resolved = workspace.resolve(relative, root)
     assert(workspace.inside(resolved, root) and resolved ~= root, "截图保存路径超出当前项目")
     local parent = resolved:match("^(.*)/[^/]+$")
     if parent and parent ~= root then workspace.mkdir(parent) end
-    local bytes = decode_base64(base64_data)
+    local bytes = base64.decode(base64_data)
     fs.atomic_write(resolved, bytes, false)
     return { ok = true, path = relative, bytes = #bytes }
 end
