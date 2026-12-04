@@ -13,13 +13,13 @@
 | C 编译器、归档工具、OpenSSL 开发文件 | 可选的宿主原生 Skynet、Lua C 模块和公共 C 核心构建 |
 
 已有仓库补齐子模块：`git submodule update --init --recursive`。
-应用中心、项目执行器和 Agent 使用 `server/3rd/luaposix` 子模块。Docker 在禁网构建步骤中用仓库的 Lua 5.5 头文件编译所需的原生模块，并逐个验证加载。这个步骤只用本地源码和 Debian 构建镜像中的工具链。
+模板和业务项目共用的 `luaposix` 子模块位于 `server/server_template/3rd/luaposix`。Docker 在禁网构建步骤中用仓库的 Lua 5.5 头文件编译所需的原生模块，并逐个验证加载。这个步骤只用本地源码和 Debian 构建镜像中的工具链。
 macOS 可通过 Homebrew 安装 OpenSSL；服务端默认从 Homebrew 查找，其他位置可指定
 `OPENSSL_PREFIX`，或 `OPENSSL_INCLUDE_DIR`、`OPENSSL_LIB_DIR`。
-服务端容器内的 Busted 使用项目自带的 Lua 5.5。若要原生构建服务端，运行 `make -C server -f toolchain.mk build`。
+服务端容器内的 Busted 使用项目自带的 Lua 5.5。若要原生构建服务端模板，运行 `make -C server/server_template -f toolchain.mk build`。
 
 Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装层不依赖项目源码，修改 Lua 或测试文件不需要重新下载工具。编辑器若要得到相同结果，使用相同的工具版本和项目的 `.editorconfig`。
-服务端工具版本见[服务端 Dockerfile](../server/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
+服务端工具版本见[服务端模板 Dockerfile](../server/server_template/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
 
 原生 Linux 测试使用 autoconf、bubblewrap 和用户 namespace。Docker 中的 Agent 工作目录沙盒使用 Landlock，要求 Docker 的 Linux 内核支持 ABI 6 或更高版本。
 
@@ -32,7 +32,11 @@ Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装
 | `client/builtins` | 设置、应用中心与 Agent 对话，各自包含清单、同步业务与 Web 表现 |
 | `client/packages` | 共享 Web 工作区、宿主桥、契约、SDK 与令牌 |
 | `client/tooling` | 构建、应用包模板、边界检查、原生和 Web 验收 |
-| `server` | Skynet 服务端及 Lua 单元、网络集成与真实模型测试 |
+| `server/server_template` | Skynet、第三方基础库、节点框架、`database.base`、应用宿主与基础镜像 |
+| `server/gateway` | 独立的 Gateway 项目（登录、账号管理、连接与路由） |
+| `server/app_center` | 独立的 App Center 项目（应用审批、容器编排、客户端包与专属库分配） |
+| `server/agent` | 独立的 Agent 项目（对话、工具沙盒、项目执行器与隔离浏览器） |
+| `server/tests` | 跨节点平台集成测试与测试镜像 |
 | `common` | 公共协议、测试向量及 C 工具核心 |
 
 运行 `make install` 预热开发镜像。在 Mac 上还会安装原生构建与测试要用的项目依赖。服务端测试复用容器内的 Skynet 与 Lua 库。
@@ -96,7 +100,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 - 宿主发布号维护在 `client/apps/host/package.json`，macOS 和 iOS 共用。构建时根据宿主代码、工作区和网关协议生成短码。
 - 子应用客户端的发布号维护在各自的 `manifest.json`。宿主从已安装清单及其中的文件摘要识别具体构建。
-- 服务端各自维护服务目录下的 `VERSION`。新应用镜像在复制完代码后按 `server/Dockerfile` 的 Agent 目标调用 `stamp-version.sh`，将本镜像中项目文件的摘要追加到发布号。原生源码运行读取目录中的发布号。
+- 服务端各项目在根目录维护自己的 `VERSION`（如 `server/gateway/VERSION`、`server/app_center/VERSION`、`server/agent/VERSION`）。新应用镜像在复制完代码后调用 `../server_template/deploy/stamp-version.sh VERSION`，将本镜像中项目文件的摘要追加到发布号。原生源码运行直接读取项目根目录的 `VERSION`。
 - 发布号 `x.y.z` 按产品变更的性质递增：大版本变化升 `x`，新功能升 `y`，现有功能的优化、调整和修复升 `z`。升高一位时将后面的位归零。只调整实际受影响的组件。服务更新仍走镜像审批流程，运维在应用中心的「服务管理」核对待审和已批准的镜像 ID。
 
 ## 服务管理
@@ -118,7 +122,7 @@ Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PRO
 `stop` 让 App Center 在 Gateway 在线期间排空应用，随后关闭 Gateway 并回收基础容器。应用数据和管理员设置保存在命名卷中。
 `force-stop` 强制结束本项目容器。使用自定义 `COMPOSE_PROJECT_NAME` 时，管理命令使用相同的项目名。
 
-日志输出取决于 `server/etc/config` 的 logger 配置；网关错误输出到 stdout/stderr。
+日志输出取决于各项目 `etc/config` 的 logger 配置；网关错误输出到 stdout/stderr。
 启动和关闭的内部机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)。
 
 ### 首次创建账号
@@ -134,7 +138,7 @@ Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PRO
 在部署机提交 Agent 镜像：
 
 ```sh
-./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
+./server/app_center/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
 用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent 容器启动并注册后，网关开始转发请求。Agent 管理员首次在「Agent 设置 → 模型服务」保存配置后即可对话。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
@@ -152,15 +156,16 @@ Agent 的项目执行服务和临时容器如何协作，见[工具执行与权�
 
 ## 接入新应用
 
-在新镜像中复用 `server/Dockerfile` 的 `app` 阶段。外部项目可先在本仓库执行 `docker build -f server/Dockerfile --target app -t skynet-app-base .`，再以 `FROM skynet-app-base` 构建自己的镜像。
-将 `.proto` 放在 `../common/proto/`，将应用入口放在 `src/service/app/<模块>/init.lua`。模块名取 `app_id` 并将连字符换成下划线。构建时运行 `bin/lua deploy/check_protocol.lua <app_id> <协议入口>`。
-Actor 提供 `handle_request`、`disconnect`、`drain`，通知通过本节点的 `app_endpoint.publish` 发送。客户端应用用自己的描述建立编解码器。完整示例在 `server/tests/fixtures/echo/`。
+在新镜像中复用模板的 `app` 基础镜像（先运行 `make -C server/server_template images` 构建 `skynet-server-template-app:local`，再以 `FROM skynet-server-template-app:local` 构建自己的镜像）。
+沿用基础镜像的工作目录 `/opt/skynet/server/app`，其中已带默认启动配置。将 `.proto` 放在 `../../common/proto/`，将应用入口放在 `src/service/<模块>/init.lua`，发布号写在 `VERSION`。模块名取 `app_id` 并将连字符换成下划线。构建时运行 `../server_template/bin/lua ../server_template/deploy/check_protocol.lua <app_id> <协议入口>`。
+Actor 提供 `handle_request`、`disconnect`、`drain`，通知通过本节点的 `app_endpoint.publish` 发送。客户端应用用自己的描述建立编解码器。完整示例在 `server/server_template/tests/fixtures/echo/`。
 
-在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，可选 `APP_INSTANCES` 指定 Actor 数量。在运行 App Center 的部署机执行：
+在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，可选 `APP_INSTANCES` 指定 Actor 数量。若应用需要多容器编排，由部署方将受信任的 `compose.yaml` 只读挂载到 App Center 的 `<APP_MANIFEST_ROOT>/<app_id>/compose.yaml`，并在 `APP_ENVIRONMENT` 中按 `app_id` 提供附加环境变量；未挂载清单的应用默认通过 Docker Engine API 启停。清单中与 `app_id` 同名的服务是主服务，其容器名、平台标签和主机网络由 App Center 统一设置，权限限制在清单中声明。在运行 App Center 的部署机执行：
 
 ```sh
-docker build -f server/Dockerfile --target echo-fixture -t skynet-echo:local .
-./server/appctl submit --app-id echo --name Echo --image skynet-echo:local
+make -C server/server_template images
+docker build -f server/server_template/Dockerfile --target echo-fixture -t skynet-echo:local .
+./server/app_center/appctl submit --app-id echo --name Echo --image skynet-echo:local
 ```
 
 命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、镜像 ID 和可选客户端包后批准或拒绝。首次获批时分配专属库和账号，默认启用。更新审批期间原版本继续服务，批准后沿用原库和之前的启停选择。
@@ -179,7 +184,7 @@ App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册�
 热更新仅用于兼容的缺陷修复。新增功能、公开接口、配置、schema、持久数据格式、
 第三方库与 C 模块变更通过重新构建或重启生效，完整编码约束见[服务端编码与协作规范](../server/编码与协作规范.md#热更新编码规范)。
 
-`develop` 渠道在业务服务启动完成后监听该节点的 `src`。Compose 默认把源码打入镜像，本机源码改动需要重新构建对应镜像。使用源码绑定挂载的开发环境中，保存已有模块的兼容方法修改即可热修；
+`develop` 渠道在业务服务启动完成后同时监听本项目 `src` 与模板 `../server_template/src`（两个目录出现同名模块时启动直接失败）。Compose 默认把源码打入镜像，本机源码改动需要重新构建对应镜像。使用源码绑定挂载的开发环境中，保存已有模块的兼容方法修改即可热修；
 其他渠道不自动监听。启用监听器，以及新增或删除源码文件后，需要重启。
 
 原生开发节点也可通过 Skynet `debug_console` 对指定实例手动发送模块名：

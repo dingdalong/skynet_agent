@@ -9,12 +9,12 @@ test -n "$daily_project" || { echo '无法确定日常部署项目' >&2; exit 1;
 model_settings=$(sh "$server_root/tests/integration/daily_model_provider.sh" "$daily_project")
 daily_provider() { printf '%s\n' "$model_settings"; }
 export COMPOSE_PROJECT_NAME="skynet-test-live-$(date +%s)-$$"
-export AGENT_BUILD_IMAGE="$COMPOSE_PROJECT_NAME-agent:test"
+export AGENT_IMAGE="$COMPOSE_PROJECT_NAME-agent:test"
 MONGO_ROOT_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
 export MONGO_ROOT_PASSWORD
 compose() { docker compose "$@"; }
 run_in_dev_image() { sh "$server_root/tests/integration/run_in_dev_image.sh" "$@"; }
-probe() { run_in_dev_image tests/integration/run_probe.sh "$@"; }
+probe() { run_in_dev_image integration/run_probe.sh "$@"; }
 
 make -C "$server_root" dev-image
 
@@ -58,12 +58,12 @@ cleanup() {
     fi
     if [ "$ready" -eq 1 ]; then "$server_root/control.sh" stop || cleanup_failed=1; fi
     APP_PROJECT="$COMPOSE_PROJECT_NAME" docker compose -p "$COMPOSE_PROJECT_NAME-app-agent" \
-        -f server/deploy/agent/compose.yaml down --volumes || cleanup_failed=1
+        -f server/agent/deploy/compose.yaml down --volumes || cleanup_failed=1
     docker image rm "$COMPOSE_PROJECT_NAME-project-executor:local" >/dev/null 2>&1 || true
     docker image rm "$COMPOSE_PROJECT_NAME-agent-browser:local" >/dev/null 2>&1 || true
     docker volume rm "${COMPOSE_PROJECT_NAME}_agent-work" >/dev/null 2>&1 || true
     compose down --volumes --rmi local || cleanup_failed=1
-    docker image rm "$AGENT_BUILD_IMAGE" "$COMPOSE_PROJECT_NAME-app-agent:approved" >/dev/null 2>&1 || true
+    docker image rm "$AGENT_IMAGE" "$COMPOSE_PROJECT_NAME-app-agent:approved" >/dev/null 2>&1 || true
     rm -rf "$evidence"
     if [ "$result" -eq 0 ]; then result=$cleanup_failed; fi
     exit "$result"
@@ -97,7 +97,7 @@ for attempt in 1 2 3; do
         exit 1
     fi
 done
-agent_request=$("$server_root/appctl" submit --app-id agent --name Agent --image "$AGENT_BUILD_IMAGE")
+agent_request=$("$server_root/app_center/appctl" submit --app-id agent --name Agent --image "$AGENT_IMAGE")
 export AGENT_TEST_REQUEST_ID="$agent_request"
 export AGENT_WS_URL="ws://127.0.0.1:$GATEWAY_PORT/agent"
 AGENT_TEST_BOOTSTRAP_KEY=$(compose logs --no-color gateway | sed -n 's/.*首次超管注册 key=\([0-9a-f]*\).*/\1/p' | tail -n 1)

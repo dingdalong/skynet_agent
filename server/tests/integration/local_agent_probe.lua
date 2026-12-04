@@ -1,6 +1,6 @@
 local enum = require("enum")
-local gateway = require("integration.gateway_socket")
-local support = require("integration.support")
+local gateway = require("testkit.gateway_socket")
+local support = require("testkit.support")
 
 local function check_version(client)
     local expected = assert(os.getenv("AGENT_TEST_IMAGE"))
@@ -22,7 +22,7 @@ local function check_version(client)
                 if pending then
                     error("待审申请指向其他镜像，请核对后再提交本次版本")
                 end
-                error("本次镜像尚未提交，请通过 server/appctl submit 提交 Agent 更新")
+                error("本次镜像尚未提交，请通过 server/app_center/appctl submit 提交 Agent 更新")
             end
             assert(service.enabled and running == expected, "已批准版本尚未运行，请检查本机应用状态")
             return

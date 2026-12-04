@@ -3,18 +3,22 @@
     "runtime.path": [
         "?.lua",
         "?/init.lua",
-        "?/?.lua",
-        "app/?.lua",
-        "app/?/init.lua"
+        "?/?.lua"
     ],
     "workspace.library": [
         "common/enum",
-        "server/src/lualib",
-        "server/src/lualib/base",
-        "server/src/service",
-        "server/3rd/lua-openai",
-        "server/3rd/lua-protobuf",
-        "server/3rd/tableshape",
+        "server/server_template/src/lualib",
+        "server/server_template/src/lualib/base",
+        "server/server_template/src/service",
+        "server/server_template/3rd/lua-protobuf",
+        "server/gateway/src/lualib",
+        "server/gateway/src/service",
+        "server/app_center/src/lualib",
+        "server/app_center/src/service",
+        "server/agent/src/lualib",
+        "server/agent/src/service",
+        "server/agent/3rd/lua-openai",
+        "server/agent/3rd/tableshape",
         "${3rd}/skynet/library",
         "${3rd}/busted/library",
         "${3rd}/luassert/library",
@@ -24,9 +28,14 @@
     "workspace.ignoreDir": [
         ".vscode",
         "client",
-        "server/cservice",
-        "server/logs",
-        "server/luaclib"
+        "server/server_template/bin",
+        "server/server_template/build",
+        "server/server_template/luaclib",
+        "server/gateway/luaclib",
+        "server/app_center/luaclib",
+        "server/agent/bin",
+        "server/agent/luaclib",
+        "server/agent/work_dir"
     ],
     "diagnostics.neededFileStatus": {
         "codestyle-check": "Any"

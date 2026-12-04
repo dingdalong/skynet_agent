@@ -38,22 +38,21 @@ services:
     <<: *node
     depends_on:
       mongodb: { condition: service_healthy }
-    build: { context: ., dockerfile: server/Dockerfile, target: app-center }
+    build: { context: ., dockerfile: server/app_center/Dockerfile, target: app-center }
     environment:
       <<: *cluster
       APP_PROJECT: ${COMPOSE_PROJECT_NAME:-skynet-agent}
       CLIENT_PACKAGE_ROOT: /client-packages
-      AGENT_STORAGE_LIMIT_MIB: ${AGENT_STORAGE_LIMIT_MIB:-}
-      AGENT_TOOL_TCP_PORTS: ${AGENT_TOOL_TCP_PORTS:-53,80,443}
-      WEB_CLIENT_PORT: ${WEB_CLIENT_PORT:-18788}
-      APP_INSTANCES: ${APP_INSTANCES:-}
+      APP_MANIFEST_ROOT: /manifests
+      APP_ENVIRONMENT: '{"agent":{"APP_INSTANCES":"${APP_INSTANCES:-}","AGENT_TOOL_TCP_PORTS":"${AGENT_TOOL_TCP_PORTS:-53,80,443}","WEB_CLIENT_PORT":"${WEB_CLIENT_PORT:-18788}","AGENT_STORAGE_LIMIT_MIB":"${AGENT_STORAGE_LIMIT_MIB:-10240}"}}'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - cluster-key:/cluster
       - client-packages:/client-packages
+      - ./server/agent/deploy/compose.yaml:/manifests/agent/compose.yaml:ro
   gateway:
     <<: *node
-    build: { context: ., dockerfile: server/Dockerfile, target: gateway }
+    build: { context: ., dockerfile: server/gateway/Dockerfile, target: gateway }
     depends_on:
       app-center: { condition: service_healthy }
     environment:

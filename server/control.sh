@@ -2,11 +2,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 compose() { docker compose "$@"; }
-# Compose 输出的顶级 name 已包含项目名覆盖和规范化。
-project=$(compose config | sed -n '/^name: /{s/^name: //;s/^"//;s/"$//;p;}')
-case "$project" in ''|*[!a-z0-9_-]*) echo '无法读取 Compose 项目名' >&2; exit 1 ;; esac
+project=$(sh server/deploy/compose-project.sh)
 apps() { docker ps "$@" --filter "label=io.skynet.project=$project"; }
-agent_stack() { APP_PROJECT="$project" docker compose -p "$project-app-agent" -f server/deploy/agent/compose.yaml "$@"; }
+agent_stack() { APP_PROJECT="$project" docker compose -p "$project-app-agent" -f server/agent/deploy/compose.yaml "$@"; }
 case "${1:-status}" in
     status) compose ps -a; apps -a; agent_stack ps -a project-executor ;;
     stop)

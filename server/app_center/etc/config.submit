@@ -1,0 +1,4 @@
+include "config"
+start = "submit"
+thread = 2
+logger = "/dev/null"

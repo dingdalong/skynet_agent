@@ -1,0 +1,17 @@
+**
+!server/app_center/**
+!common/proto/common.proto
+!common/proto/app_center/**
+**/.git
+**/.git/**
+**/*.o
+**/*.a
+**/*.so
+**/*.d
+**/.DS_Store
+**/._*
+**/.env
+server/app_center/luaclib/
+server/app_center/luaclib/**
+server/app_center/logs/
+server/app_center/logs/**

@@ -1,0 +1,94 @@
+name: ${APP_PROJECT:-skynet-agent}-app-agent
+services:
+  agent:
+    image: ${APP_IMAGE:-skynet-agent-app:local}
+    container_name: ${APP_PROJECT:-skynet-agent}-app-agent
+    network_mode: host
+    depends_on:
+      project-executor: { condition: service_healthy }
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels:
+      io.skynet.project: ${APP_PROJECT:-skynet-agent}
+      io.skynet.app: agent
+    volumes:
+      - agent-work:/work
+      - project-control:/run/skynet-project:ro
+      - web-host-bridge:/run/skynet-web-host
+  project-executor:
+    image: ${APP_PROJECT:-skynet-agent}-project-executor:local
+    restart: unless-stopped
+    networks: [execution]
+    environment:
+      APP_PROJECT: ${APP_PROJECT:-skynet-agent}
+      WEB_CLIENT_PORT: ${WEB_CLIENT_PORT:-}
+      AGENT_TOOL_TCP_PORTS: ${AGENT_TOOL_TCP_PORTS:-53,80,443}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - project-control:/run/skynet-project
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/skynet-project/broker.sock"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  workspace:
+    profiles: [workspace]
+    image: ${APP_IMAGE:-skynet-agent-app:local}
+    pull_policy: never
+    user: "65532:65532"
+    working_dir: /workspace
+    entrypoint: ["/usr/bin/sleep"]
+    command: ["infinity"]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [execution]
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777"]
+    labels:
+      io.skynet.project-executor: ${APP_PROJECT:-skynet-agent}
+      io.skynet.workspace: ${WORKSPACE_KEY:-unassigned}
+      io.skynet.project-name: ${WORKSPACE_PROJECT_NAME:-unassigned}
+    volumes:
+      - type: volume
+        source: agent-work
+        target: /workspace
+        volume:
+          nocopy: true
+          # 未选定项目时，默认值指向账号目录之外的保留名称。
+          subpath: ${WORKSPACE_SUBPATH:-.unassigned-workspace}
+  browser:
+    profiles: [browser]
+    image: ${APP_PROJECT:-skynet-agent}-agent-browser:local
+    pull_policy: never
+    user: "65532:65532"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: "1g"
+    pids_limit: 256
+    shm_size: "256m"
+    network_mode: "container:${BROWSER_WORKSPACE_CONTAINER:-unassigned}"
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=256m"]
+    environment:
+      WEB_CLIENT_PORT: ${WEB_CLIENT_PORT:-}
+      AGENT_TOOL_TCP_PORTS: ${AGENT_TOOL_TCP_PORTS:-53,80,443}
+    labels:
+      io.skynet.project-executor: ${APP_PROJECT:-skynet-agent}
+      io.skynet.workspace: ${WORKSPACE_KEY:-unassigned}
+      io.skynet.project-name: ${WORKSPACE_PROJECT_NAME:-unassigned}
+      io.skynet.role: browser
+    volumes:
+      - web-host-bridge:/run/skynet-web-host:ro
+networks:
+  execution:
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+volumes:
+  project-control: {}
+  web-host-bridge: {}
+  agent-work:
+    external: true
+    name: ${APP_PROJECT:-skynet-agent}_agent-work

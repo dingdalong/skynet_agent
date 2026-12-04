@@ -1,0 +1,7 @@
+**
+!server/tests/**
+!common/proto/**
+**/.git
+**/.git/**
+**/.DS_Store
+**/._*

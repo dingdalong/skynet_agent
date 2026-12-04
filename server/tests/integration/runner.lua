@@ -6,9 +6,7 @@ local probes = {
     agent_gateway_probe = true,
     local_agent_probe = true,
     fake_llm_server = true,
-    hotfix_watch_probe = true,
     service_control_probe = true,
-    probe_support_probe = true,
 }
 
 skynet.start(function()
@@ -21,7 +19,7 @@ skynet.start(function()
     local ok, failure = xpcall(function()
         assert(probes[config.probe], "未知测试探针: " .. config.probe)
         if config.probe ~= "fake_llm_server" and config.probe ~= "allocate_ports" then
-            require("helper.protobuf").load("../common/proto")
+            require("helper.protobuf").load("../../common/proto")
             require("pb").option("enum_as_value")
         end
         require("integration." .. config.probe).run(config)

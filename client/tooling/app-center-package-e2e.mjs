@@ -96,8 +96,8 @@ tar -C "$work" -cf "$work/full.tar" full
 head -c 700 "$work/full.tar" > "$work/truncated.tar"
 truncate -s 4194304 "$work/sparse"
 tar --format=gnu --sparse -C "$work" -cf "$work/sparse.tar" sparse
-./3rd/skynet/3rd/lua/lua - "$work" <<'LUA'
-package.cpath = "./luaclib/?.so;" .. package.cpath
+../server_template/bin/lua - "$work" <<'LUA'
+package.cpath = "./luaclib/?.so;../server_template/luaclib/?.so;" .. package.cpath
 local open = require "package_archive"
 local path = arg[1]
 local function read(name)

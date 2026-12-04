@@ -63,7 +63,7 @@ flowchart TD
 
 | 探针状态 | 处理 |
 | --- | --- |
-| 本次镜像尚未提交 | 执行 `./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local`，记录申请编号。自定义构建镜像时填写实际引用。 |
+| 本次镜像尚未提交 | 执行 `./server/app_center/appctl submit --app-id agent --name Agent --image skynet-agent-app:local`，记录申请编号。自定义构建镜像时填写实际引用。 |
 | 本次镜像待审 | 在应用中心的「服务管理」核对镜像 ID 并批准该申请。 |
 | 待审申请指向其他镜像 | 核实申请用途，再决定是否驳回并提交本次镜像。 |
 | 已批准但未运行 | 查看服务管理的启停状态，运行 `./server/control.sh status` 检查容器。 |

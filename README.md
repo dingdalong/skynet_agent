@@ -26,7 +26,7 @@ make check
 ```bash
 ./server/start.sh
 # 首次部署 Agent 时提交本地镜像，命令会返回申请编号
-./server/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
+./server/app_center/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
 正式部署前将 `compose.yaml` 中的 `SKYNET_CFG_CHANNEL` 改为 `release`，并在启动环境中导出自己的 `MONGO_ROOT_PASSWORD`。已有 MongoDB 数据卷须使用原口令。

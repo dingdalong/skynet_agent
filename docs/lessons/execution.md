@@ -38,7 +38,7 @@ Verified · Seen: 1× (2026-11-09)
 
 ### L-058 验收自动注入项目规则时，隔离其它信息来源
 
-每轮使用只写入规则文件的随机目标，排除用户消息、历史和工具读取泄露答案的路径，再从实际产物核验模型使用了目标。 [PROMPTS.md](../../docs/architecture/PROMPTS.md)、[prompts_spec.lua](../../server/tests/unit/prompts_spec.lua)
+每轮使用只写入规则文件的随机目标，排除用户消息、历史和工具读取泄露答案的路径，再从实际产物核验模型使用了目标。 [PROMPTS.md](../../docs/architecture/PROMPTS.md)、[prompts_spec.lua](../../server/agent/tests/unit/prompts_spec.lua)
 
 Verified · Seen: 1× (2026-11-09)
 

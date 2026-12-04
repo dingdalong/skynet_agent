@@ -6,7 +6,7 @@ if [ "$#" -eq 0 ]; then
     exit 1
 fi
 
-project_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
+server_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
 : "${MONGO_HOST:?请通过 make -C server test-integration 启动测试数据库}"
 : "${MONGO_PORT:?缺少测试数据库端口}"
 : "${MONGO_ROOT_PASSWORD:?缺少测试数据库密码}"
@@ -20,7 +20,6 @@ fake_llm_pid=
 server_pid=
 manager_pid=
 probe_pid=
-server_root=$project_root
 channel=test
 fake_llm_log="$temp_dir/fake-llm.log"
 server_log="$temp_dir/server.log"
@@ -28,13 +27,15 @@ server_log="$temp_dir/server.log"
 cleanup() {
     result=$?
     if [ "$result" -ne 0 ]; then
-        for log in "$server_log" "$fake_llm_log" "$temp_dir/app.log" "$temp_dir/center.log"; do
+        for log in "$server_log" "$fake_llm_log" "$temp_dir/app.log" "$temp_dir/echo.log" "$temp_dir/center.log"; do
             if [ -f "$log" ]; then cat "$log" >&2; fi
         done
     fi
-    if [ -f "$temp_dir/native-container" ]; then
-        (cd "$server_root" && ./deploy/container.lua stop agent fixture) >/dev/null || true
-    fi
+    for app in echo agent; do
+        if [ -f "$temp_dir/native-container-$app" ]; then
+            (cd "$temp_dir/server/app_center" && ./deploy/container.lua stop "$app" fixture) >/dev/null || true
+        fi
+    done
     for pid in "$probe_pid" "$server_pid" "$manager_pid" "$fake_llm_pid"; do
         if [ -z "$pid" ]; then continue; fi
         kill "$pid" 2>/dev/null || true
@@ -52,21 +53,36 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-server_root="$temp_dir/server"
-mkdir -p "$server_root/deploy"
-cp "$project_root/tests/integration/native_container.sh" "$server_root/deploy/container.lua"
-if [ "$probe" = hotfix_watch_probe ]; then
-    channel=develop
-    mkdir -p "$server_root"
-    cp -R "$project_root/src" "$project_root/etc" "$server_root/"
-    cp "$project_root/etc/cfg/channel/test.lua" "$server_root/etc/cfg/channel/develop.lua"
-else
-    for directory in src etc; do ln -s "$project_root/$directory" "$server_root/$directory"; done
-fi
-for directory in 3rd luaclib bin; do ln -s "$project_root/$directory" "$server_root/$directory"; done
-ln -s "$project_root/../common" "$temp_dir/common"
+mkdir -p "$temp_dir/server/app_center/deploy"
+ln -s "$server_root/../common" "$temp_dir/common"
+ln -s "$server_root/server_template" "$temp_dir/server/server_template"
+ln -s "$server_root/gateway" "$temp_dir/server/gateway"
+ln -s "$server_root/agent" "$temp_dir/server/agent"
+for entry in src etc luaclib VERSION appctl; do
+    ln -s "$server_root/app_center/$entry" "$temp_dir/server/app_center/$entry"
+done
+cp "$server_root/tests/integration/native_container.sh" "$temp_dir/server/app_center/deploy/container.lua"
+chmod +x "$temp_dir/server/app_center/deploy/container.lua"
 
-FAKE_LLM_PORT="$fake_llm_port" "$project_root/tests/integration/run_probe.sh" fake_llm_server \
+if [ "$probe" = service_control_probe ]; then
+    mkdir -p "$temp_dir/server/echo/etc/cfg/channel" "$temp_dir/server/echo/src/service/echo" "$temp_dir/server/echo/proto"
+    cp "$server_root/server_template/etc/app/config" "$temp_dir/server/echo/etc/config"
+    cp "$server_root/server_template/etc/app/cfg/init.lua" "$temp_dir/server/echo/etc/cfg/init.lua"
+    cp "$server_root/server_template/etc/app/cfg/common.lua" "$temp_dir/server/echo/etc/cfg/common.lua"
+    cp "$server_root/server_template/etc/app/cfg/schema.lua" "$temp_dir/server/echo/etc/cfg/schema.lua"
+    cat >"$temp_dir/server/echo/etc/cfg/channel/test.lua" <<'EOF'
+return {
+    runtime = { control_port = 18005 },
+    application = { instances = 1 },
+    protocol = { agent_gateway_schema_dir = "proto" },
+}
+EOF
+    cp "$server_root/server_template/tests/fixtures/echo/init.lua" "$temp_dir/server/echo/src/service/echo/init.lua"
+    cp "$server_root/server_template/tests/fixtures/echo/echo.proto" "$temp_dir/server/echo/proto/echo.proto"
+    cp "$server_root/server_template/tests/fixtures/echo/VERSION" "$temp_dir/server/echo/VERSION"
+fi
+
+FAKE_LLM_PORT="$fake_llm_port" "$server_root/tests/integration/run_probe.sh" fake_llm_server \
     >"$fake_llm_log" 2>&1 &
 fake_llm_pid=$!
 
@@ -91,22 +107,19 @@ if [ -z "$fake_llm_ready" ]; then
     exit 1
 fi
 
-env_file="$temp_dir/env"
-cat >"$env_file" <<EOF
-SKYNET_CFG_CHANNEL=$channel
-AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
-EOF
+export SKYNET_CFG_CHANNEL="$channel"
+export AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
+export APP_CENTER_PORT=19881
+export GATEWAY_CLUSTER_PORT=19882
+export GATEWAY_PORT="$gateway_port"
+export CLUSTER_KEY_FILE="$temp_dir/cluster.key"
+export FIXTURE_DIR="$temp_dir"
+if [ "$probe" = service_control_probe ]; then
+    export ECHO_DRAIN_TICKS=550
+fi
 
-set -a
-. "$env_file"
-APP_CENTER_PORT=19881
-GATEWAY_CLUSTER_PORT=19882
-GATEWAY_PORT=$gateway_port
-CLUSTER_KEY_FILE="$temp_dir/cluster.key"
-FIXTURE_DIR="$temp_dir"
-set +a
 start_center() {
-    (cd "$server_root" && NODE_ROLE=center exec "$project_root/3rd/skynet/skynet" etc/config.center) \
+    (cd "$temp_dir/server/app_center" && exec ../server_template/3rd/skynet/skynet etc/config) \
         >>"$temp_dir/center.log" 2>&1 &
     manager_pid=$!
     attempt=0
@@ -117,11 +130,19 @@ start_center() {
     done
 }
 start_center
+
 agent_request=$(printf '%s\0' agent Agent fixture |
-    (cd "$server_root" && ./3rd/skynet/skynet etc/config.submit))
+    (cd "$temp_dir/server/app_center" && ../server_template/3rd/skynet/skynet etc/config.submit))
 export AGENT_TEST_REQUEST_ID="$agent_request"
+
+if [ "$probe" = service_control_probe ]; then
+    echo_request=$(printf '%s\0' echo Echo fixture |
+        (cd "$temp_dir/server/app_center" && ../server_template/3rd/skynet/skynet etc/config.submit))
+    export ECHO_TEST_REQUEST_ID="$echo_request"
+fi
+
 start_gateway() {
-    (cd "$server_root" && exec "$project_root/3rd/skynet/skynet" etc/config) >"$server_log" 2>&1 &
+    (cd "$temp_dir/server/gateway" && exec ../server_template/3rd/skynet/skynet etc/config) >"$server_log" 2>&1 &
     server_pid=$!
 }
 start_gateway
@@ -130,7 +151,7 @@ wait_for_gateway() {
     attempt=1
     while [ "$attempt" -le 40 ] && kill -0 "$server_pid" 2>/dev/null; do
         if AGENT_WS_URL="$gateway_url" AGENT_TEST_SERVER_LOG="$server_log" \
-            "$project_root/tests/integration/run_probe.sh" agent_gateway_probe "${1:-ready}" >/dev/null 2>&1; then
+            "$server_root/tests/integration/run_probe.sh" agent_gateway_probe "${1:-ready}" >/dev/null 2>&1; then
             return
         fi
         attempt=$((attempt + 1))
@@ -142,23 +163,24 @@ wait_for_gateway() {
 wait_for_gateway approve_agent
 wait_for_gateway
 AGENT_WS_URL="$gateway_url" AGENT_TEST_SERVER_LOG="$server_log" \
-    "$project_root/tests/integration/run_probe.sh" agent_gateway_probe configure_fixture
+    "$server_root/tests/integration/run_probe.sh" agent_gateway_probe configure_fixture
 
 set +e
 AGENT_WS_URL="$gateway_url" AGENT_FAKE_LLM_URL="$fake_llm_url" \
-    AGENT_TEST_SERVER_ROOT="$server_root" AGENT_TEST_SERVER_LOG="$server_log" AGENT_TEST_APP_LOG="$temp_dir/app.log" \
-    "$project_root/tests/integration/run_probe.sh" "$probe" &
+    AGENT_TEST_SERVER_ROOT="$temp_dir/server" AGENT_TEST_SERVER_LOG="$server_log" AGENT_TEST_APP_LOG="$temp_dir/app.log" \
+    "$server_root/tests/integration/run_probe.sh" "$probe" &
 probe_pid=$!
 wait "$probe_pid"
 command_status=$?
 probe_pid=
 set -e
+
 case "$probe" in
-    hotfix_watch_probe|service_control_probe|agent_gateway_probe)
+    service_control_probe|agent_gateway_probe)
         attempt=0
         while [ "$command_status" -eq 0 ] && kill -0 "$server_pid" 2>/dev/null; do
             if [ "$attempt" -ge 150 ]; then
-                printf '%s\n' "关闭命令未在预期时间内结束 Skynet 进程" >&2
+                printf '%s\n' "关闭命令未在预期时间内结束 Gateway 进程" >&2
                 command_status=1
                 break
             fi
@@ -174,18 +196,37 @@ if ! kill -0 "$server_pid" 2>/dev/null; then
     set -e
     server_pid=
     if [ "$server_status" -ne 0 ]; then
-        printf 'Skynet 进程异常退出 status=%s\n' "$server_status" >&2
+        printf 'Gateway 进程异常退出 status=%s\n' "$server_status" >&2
         command_status=1
     fi
+fi
+if [ "$command_status" -eq 0 ] && [ "$probe" = service_control_probe ]; then
+    set +e
+    wait "$manager_pid"
+    manager_status=$?
+    set -e
+    manager_pid=
+    if [ "$manager_status" -ne 0 ]; then
+        printf 'App Center 进程异常退出 status=%s\n' "$manager_status" >&2
+        command_status=1
+    fi
+    for app in agent echo; do
+        code=$(cat "$temp_dir/exit-$app" 2>/dev/null || printf 'missing')
+        if [ "$code" != "0" ]; then
+            printf '应用 %s 排空退出码异常: %s\n' "$app" "$code" >&2
+            command_status=1
+        fi
+    done
 fi
 if [ "$command_status" -eq 0 ] && [ "$probe" = agent_gateway_probe ]; then
     server_log="$temp_dir/restart.log"
     wait "$manager_pid"
+    manager_pid=
     start_center
     start_gateway
     wait_for_gateway directory_ready
     AGENT_WS_URL="$gateway_url" AGENT_TEST_SERVER_LOG="$server_log" \
-        "$project_root/tests/integration/run_probe.sh" "$probe" offline_restart
+        "$server_root/tests/integration/run_probe.sh" "$probe" offline_restart
 fi
 if [ "$command_status" -ne 0 ]; then
     printf '%s\n' "假模型全链路命令执行失败" >&2

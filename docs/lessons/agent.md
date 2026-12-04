@@ -6,7 +6,7 @@
 
 ### L-004 用同一组完整二进制帧验证两端编码
 
-向量同时固定类型名哈希、字节序、消息编号和消息体。让 Lua 和客户端读取同一份样本并覆盖非法方向与长度。 [protocol_vectors.json](../../common/proto/testdata/protocol_vectors.json)、[protobuf_spec.lua](../../server/tests/unit/protobuf_spec.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
+向量同时固定类型名哈希、字节序、消息编号和消息体。让 Lua 和客户端读取同一份样本并覆盖非法方向与长度。 [protocol_vectors.json](../../common/proto/testdata/protocol_vectors.json)、[protobuf_spec.lua](../../server/server_template/tests/unit/protobuf_spec.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
 
 Verified · Seen: 1× (2026-11-04)
 
@@ -22,7 +22,7 @@ Verified · Seen: 1× (2026-11-04)
 
 ### L-018 收到取消确认后继续等待生成任务的终态
 
-模型调用可能仍在退出。等回滚、释放占用和最终通知完成，再允许下一轮使用该会话。用取消回执先到、终态后到的顺序验证。 [run.lua](../../server/src/service/app/agent/run.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
+模型调用可能仍在退出。等回滚、释放占用和最终通知完成，再允许下一轮使用该会话。用取消回执先到、终态后到的顺序验证。 [run.lua](../../server/agent/src/service/agent/run.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
 
 Verified · Seen: 1× (2026-11-05)
 
@@ -38,7 +38,7 @@ Verified · Seen: 1× (2026-11-05)
 
 ### L-021 流式模型请求从发送到读完共用一个截止时间
 
-收到响应头后仍可能长时间收不到流数据。用剩余预算约束读取和关闭，验证超时后请求能够退出。 [skynet_compat.lua](../../server/src/service/app/agent/llm/openai/skynet_compat.lua)、[skynet_compat_spec.lua](../../server/tests/unit/llm/openai/skynet_compat_spec.lua)
+收到响应头后仍可能长时间收不到流数据。用剩余预算约束读取和关闭，验证超时后请求能够退出。 [skynet_compat.lua](../../server/agent/src/service/agent/llm/openai/skynet_compat.lua)、[skynet_compat_spec.lua](../../server/agent/tests/unit/llm/openai/skynet_compat_spec.lua)
 
 Verified · Seen: 1× (2026-11-05)
 
@@ -54,7 +54,7 @@ Verified · Seen: 1× (2026-11-06)
 
 ### L-040 断线只释放连接，用户任务继续运行
 
-多端共享用户数据，同会话的生成占用随任务结束释放。用第二条连接恢复快照并观察离线期间的生成结果。 [app.lua](../../server/src/service/app/agent/app.lua)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
+多端共享用户数据，同会话的生成占用随任务结束释放。用第二条连接恢复快照并观察离线期间的生成结果。 [app.lua](../../server/agent/src/service/agent/app.lua)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
 
 Verified · Seen: 1× (2026-11-07)
 
@@ -62,7 +62,7 @@ Verified · Seen: 1× (2026-11-07)
 
 ### L-041 固定快照内容后，按会话版本合并并发推送
 
-快照深拷贝可变消息，登录期间缓冲早到的通知。忽略重复或迟到版本，发现缺口时获取快照，并再次合并等待期间的更新。 [session.lua](../../server/src/service/app/agent/session.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
+快照深拷贝可变消息，登录期间缓冲早到的通知。忽略重复或迟到版本，发现缺口时获取快照，并再次合并等待期间的更新。 [session.lua](../../server/agent/src/service/agent/session.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
 
 Verified · Seen: 1× (2026-11-07)
 
@@ -70,7 +70,7 @@ Verified · Seen: 1× (2026-11-07)
 
 ### L-049 主模型与权限模型使用各自的 HTTP 超时配置
 
-HTTP 模块的可变超时会污染并行请求。隔离各客户端的请求配置，交错发起两个期限不同的请求验证。 [skynet_compat.lua](../../server/src/service/app/agent/llm/openai/skynet_compat.lua)、[skynet_compat_spec.lua](../../server/tests/unit/llm/openai/skynet_compat_spec.lua)
+HTTP 模块的可变超时会污染并行请求。隔离各客户端的请求配置，交错发起两个期限不同的请求验证。 [skynet_compat.lua](../../server/agent/src/service/agent/llm/openai/skynet_compat.lua)、[skynet_compat_spec.lua](../../server/agent/tests/unit/llm/openai/skynet_compat_spec.lua)
 
 Verified · Seen: 1× (2026-11-08)
 
@@ -78,7 +78,7 @@ Verified · Seen: 1× (2026-11-08)
 
 ### L-056 用稳定历史前缀维护模型缓存
 
-公共消息、历史与已编码工具结果按顺序追加。传输层原样转发 SDK 请求体，避免解码再编码改变空数组。缓存效果查供应商实际返回的用量。 [PROMPTS.md](../../docs/architecture/PROMPTS.md)、[skynet_compat_spec.lua](../../server/tests/unit/llm/openai/skynet_compat_spec.lua)
+公共消息、历史与已编码工具结果按顺序追加。传输层原样转发 SDK 请求体，避免解码再编码改变空数组。缓存效果查供应商实际返回的用量。 [PROMPTS.md](../../docs/architecture/PROMPTS.md)、[skynet_compat_spec.lua](../../server/agent/tests/unit/llm/openai/skynet_compat_spec.lua)
 
 Verified · Seen: 1× (2026-11-08)
 
@@ -118,6 +118,6 @@ Verified · Seen: 1× (2026-11-14)
 
 ### L-135 在持续生成期间验证界面操作
 
-逐个转发模型片段会让客户端反复提交整份状态，工作区跟着广播还会重复测量面板布局。用一批短片段检查通知次数与文字顺序，再在生成尚未结束时展开工具详情、滚动侧栏并点击停止。快照、工具事件和取消都要检查前一批文字是否已经送达。 [服务端回归](../../server/tests/unit/client_service_spec.lua)、[WebKit 交互回归](../../client/native/apple/Tests/SkynetHostCoreTests/WebViewTests.swift)
+逐个转发模型片段会让客户端反复提交整份状态，工作区跟着广播还会重复测量面板布局。用一批短片段检查通知次数与文字顺序，再在生成尚未结束时展开工具详情、滚动侧栏并点击停止。快照、工具事件和取消都要检查前一批文字是否已经送达。 [服务端回归](../../server/agent/tests/unit/agent_service_spec.lua)、[WebKit 交互回归](../../client/native/apple/Tests/SkynetHostCoreTests/WebViewTests.swift)
 
 Verified · Seen: 1× (2026-11-30)

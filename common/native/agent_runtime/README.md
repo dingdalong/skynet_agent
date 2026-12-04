@@ -4,7 +4,7 @@
 核心不持有用户、会话或连接状态；权限判断由服务端执行器负责。
 每个进程句柄只能由一个调用方持有，跨线程访问需要宿主加锁。
 
-构建需要 Make、C 编译器和静态库归档工具。服务端 `make native` 会编译静态库及 `process_launcher`、`agent_worker`；macOS 原生构建仅打包 `process_launcher`。macOS 使用 Seatbelt，Linux 运行时依赖 bubblewrap。
+构建需要 Make、C 编译器和静态库归档工具。服务端模板 `server/server_template/toolchain.mk` 的 `native` 目标编译静态库及 `process_launcher`，`server/agent` 构建按需编译 `agent_worker`；macOS 原生构建仅打包 `process_launcher`。macOS 使用 Seatbelt，Linux 运行时依赖 bubblewrap。
 其他平台不编译本地执行模块，也不携带辅助程序。
 
 ```sh

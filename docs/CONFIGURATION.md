@@ -1,6 +1,6 @@
 # 配置说明
 
-服务端配置位于 `server/etc/cfg/`。客户端在宿主登录页填写网关地址、用户名和密码。首次启动时可注册首个超级管理员。
+服务端配置按项目拆分在 `server/<项目>/etc/cfg/`，共享加载与校验器位于 `server/server_template/src/lualib/config/loader.lua`。客户端在宿主登录页填写网关地址、用户名和密码。首次启动时可注册首个超级管理员。
 本文说明配置方式、可用值与生效条件；首次启动见[项目首页](../README.md#快速开始)。
 
 ## 部署配置（compose.yaml）
@@ -11,13 +11,15 @@
 | ---------------------- | ---------------------------------------------------------------------------------------- |
 | `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent`；`skynet-test-` 前缀留给测试 |
 | `SKYNET_CFG_CHANNEL` | 渠道可选 `develop`、`release`、`test`。在 Compose 清单中指定，开发渠道开启热修监听。 |
-| `AGENT_STORAGE_LIMIT_MIB` | 所有账号统一适用的默认云端存储上限，单位 MiB，范围 1–4294967295。每个账号分别统计用量。 |
+| `AGENT_STORAGE_LIMIT_MIB` | 所有账号统一适用的 Agent 默认云端存储上限，单位 MiB，默认 `10240`，范围 1–4294967295。经 `APP_ENVIRONMENT` 传给 Agent，每个账号分别统计用量。 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | 两个基础节点的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
 | `MONGO_PORT` | MongoDB 在主机回环地址上的端口，默认 18083。Compose 部署中 Gateway 与 App Center 固定通过 `127.0.0.1` 连接。 |
 | `MONGO_ROOT_PASSWORD` | 实例管理员 `root` 的密码，认证库为 `admin`。Compose 将此密码提供给 MongoDB、Gateway 和 App Center。 |
-| `APP_INSTANCES` | 内置 Agent 的 Actor 数量，范围 1–32。自定义应用可在镜像中单独设置。 |
+| `APP_MANIFEST_ROOT` | App Center 读取部署方 Compose 清单的只读目录，默认 `/manifests`。存在 `<manifest_root>/<app_id>/compose.yaml` 时走 Compose 启停，否则走 Docker Engine API。 |
+| `APP_ENVIRONMENT` | 交给 App Center 的 JSON 对象，按 `app_id` 为对应应用注入附加环境变量（同时用于主服务环境和 Compose 变量插值），只放非机密配置。禁止覆盖平台保留键，也不能使用 `PATH`、`HOME` 及 `DOCKER_`、`COMPOSE_`、`LD_` 开头的变量，以免改变 App Center 执行的 Docker 命令。根 `compose.yaml` 默认将 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`WEB_CLIENT_PORT` 与 `AGENT_STORAGE_LIMIT_MIB` 组装给 `agent`。 |
+| `APP_INSTANCES` | Agent 的 Actor 数量，范围 1–32。自定义应用可在镜像或 `APP_ENVIRONMENT` 中单独设置。 |
 | `AGENT_TOOL_TCP_PORTS` | 容器内默认沙盒工具可连接的 TCP 端口，逗号分隔，默认 `53,80,443`。预留节点控制与 Cluster 端口 `18000,18081,18082`。 |
 
 ### 进程和镜像环境变量
@@ -34,25 +36,28 @@
 
 ## 渠道与配置加载
 
-`server/etc/cfg/init.lua` 根据渠道选择 `channel/<name>.lua`，与 `common.lua` 深度合并并统一校验。
+各项目的 `etc/cfg/init.lua` 调用模板的 `config.loader.load(schema)`，根据渠道选择 `channel/<name>.lua`，与 `common.lua` 深度合并并按模板和项目 schema 统一校验。
 配置在进程启动时加载，变更后重启。
 环境变量的读取仅在配置初始化层进行，业务代码通过配置模块获取值。
 
-Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例数未指定时取工作线程数，
+Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径统一由 `server/server_template/etc/config.path` 提供。各工作池的实例数未指定时取工作线程数，
 也可在渠道配置中分别覆盖。
 
-### 运行与网关
+### 模板与平台配置
 
 | 配置                                | 可用值与含义                         |
 | ----------------------------------- | ------------------------------------ |
 | `runtime.control_port`              | 1–65535 的整数；控制台仅监听回环地址 |
 | `runtime.executable_search_path`    | 工具子进程的可执行文件搜索路径字符串 |
+| `database.service`                  | 本节点启动的数据库服务名，默认 `database.base` |
+| `cluster.port`、`cluster.peers`、`cluster.key_file`、`cluster.exposed` | 节点集群监听端口、对端节点表、共享密钥路径及暴露命令白名单 |
 | `protocol.agent_gateway_schema_dir` | 非空 schema 目录路径                 |
 | `agent_gateway.socket.host`         | 非空监听地址                         |
 | `agent_gateway.socket.port`         | 1–65535 的整数                       |
 | `agent_gateway.socket.path`         | 以 `/` 开头的 WebSocket 路径         |
 | `agent_gateway.socket.max_message_bytes` | 65536–4294967295 的整数。单条完整业务消息的字节上限，包含公共帧头。 |
-| `app_center.agent_storage_limit_mib` | 1–4294967295 的整数。所有账号统一适用的默认云端存储上限，由 `AGENT_STORAGE_LIMIT_MIB` 提供。 |
+| `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供 |
+| `app_center.app_environment`        | 按 `app_id` 映射的环境变量对象，由 `APP_ENVIRONMENT` 提供，禁止覆盖平台保留键 |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。容器指定的 `APP_INSTANCES` 优先于渠道默认值 |
 | `agent_gateway.instance.client`     | 1–32 的整数                          |
 | `agent_gateway.instance.logind`     | 1–32 的整数                          |
@@ -64,7 +69,7 @@ Skynet 线程与启动配置位于 `server/etc/config`。各工作池的实例�
 App Center 使用 `client-packages` 卷保存待审和已批准的客户端包。容器内卷挂载位置由 `CLIENT_PACKAGE_ROOT` 指向，必须是安全的绝对路径。归档提取截止时间由 `app_center.client_package_timeout_ticks` 控制。
 Gateway 通过 `GATEWAY_MAX_MESSAGE_BYTES` 配置已登录会话的单条业务消息上限，最小为 65536 字节。
 
-按 Agent 的 [Compose 清单](../server/deploy/agent/compose.yaml)，`<平台项目名>_agent-work` 卷挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，`web-host-bridge` 卷用于向隔离浏览器容器单向桥接本机 Web 宿主端口，两者均随应用组移除。临时项目与浏览器容器见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+按 Agent 的 [Compose 清单](../server/agent/deploy/compose.yaml)（由根 `compose.yaml` 只读挂载到 App Center 的 `/manifests/agent/compose.yaml`），`<平台项目名>_agent-work` 卷挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，`web-host-bridge` 卷用于向隔离浏览器容器单向桥接本机 Web 宿主端口，两者均随应用组移除。临时项目与浏览器容器见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
 业务容器的数据库连接由部署脚本通过 `APP_DATABASE_CONFIG` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和归档专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
 
@@ -75,7 +80,7 @@ flowchart LR
     gateway["Gateway"] -->|使用| root["root · 在 admin 认证"]
     center["App Center"] -->|使用| root
     root -->|访问账号和权限| users[("skynet_agent.user_accounts")]
-    root -->|访问注册开关和云端存储策略| settings[("skynet_agent.platform_settings")]
+    root -->|访问注册开关| settings[("skynet_agent.platform_settings")]
     root -->|保存审批和数据库分配记录| apps[("skynet_agent.app_center")]
     root -->|创建和授权| account["业务 App 专属账号"]
     account -->|readWrite| data[("该 App 专属库")]
@@ -89,6 +94,7 @@ flowchart LR
 
 | 配置                                   | 可用值与含义                                                    |
 | -------------------------------------- | --------------------------------------------------------------- |
+| `agent.storage_limit_mib`              | 1–4294967295 的整数；所有账号统一适用的默认云端存储上限（MiB），由 `AGENT_STORAGE_LIMIT_MIB` 提供，管理员覆盖值保存在 Agent 专属库 `app_settings` |
 | `agent.llm.request_timeout_ticks`      | 正整数；覆盖发送到流结束的请求总时长                            |
 | `agent.max_message_length`             | 正整数；客户端输入文本长度上限                                  |
 | `agent.session_title_length`           | 正整数；会话标题长度上限                                        |

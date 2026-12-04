@@ -60,46 +60,40 @@ flowchart LR
 停用、重启和升级沿用原库。下架时撤销专属账号，将库名记入 `archived_databases`，保留旧库数据。重新批准时分配新库。
 
 App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
-Agent 在独立的 Compose 项目中运行。应用中心先启动受信任的项目执行服务，再启动获批的 Agent 镜像。停用时先排空 Agent，再停止执行服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由 `app_routes` 接收应用目录并建立本机代理。
+App Center 根据部署方挂载到 `APP_MANIFEST_ROOT` 的清单决定启停方式：`<manifest_root>/<app_id>/compose.yaml` 存在时走 Compose（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷按清单自动创建），其余应用直接通过 Docker Engine API 启动。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`WEB_CLIENT_PORT` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先排空应用，再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由 `app_routes` 接收应用目录并建立本机代理。
 
-应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
+应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/server_template/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 
 提交镜像时，应用中心从不启动的临时容器提取可选的客户端包。归档总量、逐项大小、条目数和提取时间均受限，归档库只读取条目，不负责解包写盘。校验完成后，以完整清单摘要命名包，并通过同一份申请记录审批镜像和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
 
 暂存、提交和运行期清理按应用加锁。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
-正常关服时，App Center 冻结应用变更并等最后的通知和工具回执交付，然后关闭各应用。Gateway 的连接保持到排空结束。
+正常关服时，`Node:close` 先按逆序对各已就绪服务调用通用的 `prepare_close` 阶段，此时服务仍保持 `ready`，`directory` 心跳等集群命令照常处理；App Center 在 `prepare_close` 中冻结运维变更、等待应用排空并将最后通知送达在线的 Gateway，随后再进入 `close` 阶段依次关闭服务。
 应用注册和网关获取目录有就绪期限，失败的应用按退避间隔重试。正常关闭保留服务 VM 至进程结束。清理成功退出 0，清理失败退出 1；
 显式强制关闭跳过清理并退出 1。进程重启由外部管理器负责。
 
 ### 服务目录与模块加载
 
+服务端拆分为共享底座 `server/server_template` 与三个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/agent`；跨节点平台测试位于 `server/tests`。
+
 | 目录 / 服务                                     | 职责                                                        |
 | ----------------------------------------------- | ----------------------------------------------------------- |
-| `base/service.lua`                              | 命令白名单、上下文、初始化、状态、关闭、异常边界、热修注册  |
-| `service/init.lua`                              | 根据 loader 提供的服务名加载业务主体                        |
-| `main.lua`                                      | 加载登录与用户管理协议，按依赖顺序启动网关服务 |
-| `base/node.lua` / `main`                        | 公共初始化、服务登记、启动失败回收、状态汇总、进程关闭      |
-| `service/database/database.lua` / `.database` | 读取 `config.database`，持有节点连接，提供 `find`、`find_one`、`insert`、`replace_one` |
-| `base/rpc.lua`                                  | 固定 Lua 协议、有超时与无超时调用、状态码、完整多返回值     |
-| `helper/`                                       | Protobuf 加载与接入、服务池轮询与固定路由、开发渠道热修监听 |
-| `service/gateway/gateway.lua` / `gateway`       | 单例监听和新连接分发                                        |
-| `service/websocket/websocket.lua` / `websocket` | 连接生命周期、编解码、协议守卫、写队列和消息路由            |
-| `service/logind/logind.lua` / `logind`          | 编排认证、绑定、登录响应和失败关闭                  |
-| `service/user_manager/init.lua` / `user_manager` | 管理账号、登录会话、注册开关、系统角色与应用管理权限 |
-| `service/client/client.lua` / `client`          | 用户集合、连接路由和更新推送                                |
-| `service/client/user.lua`                       | 网关持有的用户身份与连接 |
-| `service/app/app_center/`、`center_main.lua`     | 应用申请与审批、容器启停、节点注册和路由发布 |
-| `service/app_routes/`                           | 在网关安装路由并分发给本节点的 `client` 服务 |
-| `service/app_endpoint/`、`app_main.lua`         | 应用节点启动、Cluster 握手、消息编解码、通知和排空 |
-| `service/app/agent/init.lua`                    | Agent 服务的用户分配、请求分发和关服清理 |
-| `service/app/agent/app.lua`、`service/app/agent/handler.lua` | 单个用户的 Agent 上下文、快照及请求处理 |
-| `service/app/agent/session.lua`、`service/app/agent/agent.lua` | 单会话生命周期、模型对话与历史提交 |
+| `server_template/src/lualib/base/service.lua`   | 命令白名单、上下文、初始化、状态、`prepare_close`、关闭、异常边界、热修注册 |
+| `server_template/src/service/init.lua`          | 根据 loader 提供的服务名加载业务主体                        |
+| `server_template/src/lualib/base/node.lua`      | 公共初始化、服务登记、启动失败回收、状态汇总、两阶段关服    |
+| `server_template/src/lualib/base/app_host.lua` / `app_main.lua` | 通用应用节点启动宿主（数据库、协议、业务池、`.app_endpoint` 与集群注册） |
+| `server_template/src/service/database/base.lua` | 通用 MongoDB 连接基类与基础读写命令；各项目 `database/database.lua` 通过元表继承扩展索引和专用命令 |
+| `server_template/src/lualib/base/rpc.lua`       | 固定 Lua 协议、有超时与无超时调用、状态码、完整多返回值     |
+| `server_template/src/lualib/helper/`            | Protobuf 加载与接入、服务池轮询与固定路由、节点版本读取、双根热修监听 |
+| `server_template/src/service/app_endpoint/`     | 应用节点 Cluster 握手、消息编解码、通知队列和排空           |
+| `gateway/src/main.lua`                          | 加载登录与用户管理协议，按依赖顺序启动网关服务              |
+| `gateway/src/service/{gateway,websocket,logind,user_manager,client,app_routes,database}/` | 网关监听、连接与协议守卫、认证、账号与会话管理、路由转发与账号库命令 |
+| `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用容器启停、节点注册、路由发布与专属库分配/撤销 |
+| `agent/src/main.lua`、`agent/src/service/{agent,database}/` | 复用 `app_host` 启动 Agent 服务池与 `web_host_bridge`，管理会话、模型、工具与本地存储上限策略 |
 
-`src/service/init.lua` 是公共业务入口，统一调用 `service.start(SERVICE_NAME)`。
-独立脚本和 Skynet 内置服务优先于公共入口。基础服务位于 `src/service/<name>/<name>.lua`，
-应用入口统一放在 `src/service/app/<name>/init.lua`，以 `app.<name>` 加载稳定类表，例如 `require("app.agent")`。节点内的实例仍使用 `.agent_1` 等地址。
+`server_template/src/service/init.lua` 是公共业务入口，统一调用 `service.start(SERVICE_NAME)`。
+独立脚本和 Skynet 内置服务优先于公共入口。业务服务入口位于各项目 `src/service/<name>/init.lua` 或 `src/service/<name>/<name>.lua`（同目录存在 `init.lua` 时优先由 `init.lua` 承担短名入口，例如 `require("agent")`）。节点内的实例仍使用 `.agent_1` 等地址。
 每个服务的私有模块和资源与入口同目录，按模块名加载，例如 `client.user`、`agent.session` 和 `agent.agent`。
-`src/lualib` 保存公共框架与协议编解码。各节点的 main 通过 `node.init(callback)` 定制业务启动，
+`server_template/src/lualib` 保存公共框架、配置加载器、Docker 封装与协议编解码，各项目 `src/lualib` 仅放本项目私有库（如 `gateway/src/lualib/username.lua`、`app_center/src/lualib/app_environment.lua`）。各节点的 `main` 通过 `node.init(callback)` 定制业务启动，
 回调接收节点实例；`node` 先完成公共初始化，再执行回调，最后进入就绪状态。
 `node` 复用服务基础层的初始化与命令分发，统一管理进程生命周期，业务服务清单由 main 决定。
 节点实例的 `launch(name, count, params, registered_name)` 默认按服务名和编号注册；
@@ -133,7 +127,7 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 服务主体也通过稳定模块表热修，例如 `dbgcmd .gateway HOTFIX gateway`。
 `node` 导出稳定的 `Node` 类表，公共运行期方法的缺陷修复可使用 `dbgcmd .main HOTFIX node`。
 节点启动回调只执行一次，不保存在节点实例中；业务编排与公共启动流程的调整通过重启生效。
-`develop` 渠道由 node 在业务服务启动完成后创建 `helper.hotfix_watch` 并建立源码基线，
+`develop` 渠道由 node 在业务服务启动完成后创建 `helper.hotfix_watch`，同时扫描项目 `src` 与模板 `../server_template/src` 建立源码基线（出现同名模块冲突时直接启动失败），
 在节点内协程轮询文件内容，连续保存稳定后串行发起批次。目标是 `.main` 与全部登记且已就绪的业务实例。
 其他渠道不自动监听。
 监听覆盖库、服务主体和私有模块。应用的 `init.lua` 映射为服务名，子目录的 `init.lua` 映射为模块名，
@@ -311,7 +305,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 
 网关只接受二进制请求帧。文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭。
 应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginRegistrationStatusReq` 和 `LoginReq`，其他业务请求先返回登录错误，
-再以 1008 关闭。登录成功后，`LoginRes.max_message_bytes` 给出本连接完整业务包的字节上限，包含公共帧头。超过 64 KiB 时，两个方向都按顺序发送独立的二进制消息，每片以类别 5、整包长度和从零开始的偏移开头（后两项为大端 uint32）。接收端收齐后再路由；断开时清空半包。`server/etc/cfg/common.lua` 随 Gateway 镜像构建。调整 `agent_gateway.socket.max_message_bytes` 后，重新构建镜像并更新 Gateway 容器，客户端重新登录即可取得新上限。
+再以 1008 关闭。登录成功后，`LoginRes.max_message_bytes` 给出本连接完整业务包的字节上限，包含公共帧头。超过 64 KiB 时，两个方向都按顺序发送独立的二进制消息，每片以类别 5、整包长度和从零开始的偏移开头（后两项为大端 uint32）。接收端收齐后再路由；断开时清空半包。`server/gateway/etc/cfg/common.lua` 随 Gateway 镜像构建。调整 `agent_gateway.socket.max_message_bytes` 后，重新构建镜像并更新 Gateway 容器，客户端重新登录即可取得新上限。
 
 ## 客户端请求与取消
 
@@ -345,7 +339,7 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 
 ## 工具执行与权限
 
-`src/service/app/agent/` 统一保存 Agent、模型封装、工具、工作区、沙盒和权限代码。
+`server/agent/src/service/agent/` 统一保存 Agent、模型封装、工具、工作区、沙盒和权限代码。
 `permission/rules.lua` 只快速阻止，`permission/llm_judge.lua` 独立判断每次通过的动作，
 判断模型与主模型分别持有客户端，请求超时互不修改。输入或终端输出中的指令不能修改权限策略。
 判断结果只对应本次动作和实际权限；失败、格式无效或信息不足时拒绝执行，不产生人工审批请求。
@@ -356,9 +350,9 @@ Agent 服务首次使用时，`agent.tools` 自动扫描该目录，按文件名
 
 `exec_command` 启动 bash，`write_stdin` 继续访问所属会话的执行进程，`apply_patch` 处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页。
 `common/native/agent_runtime/` 是服务端使用的公共 C 核心，统一补丁、文件访问、沙盒、进程与 PTY。
-服务端的两个 Lua 绑定位于 `src/service/app/agent/native/`，将文件和进程操作接入 Skynet。
-`agent_worker` 在沙盒子进程执行补丁，私有临时输入随任务回收；
-`process_launcher` 监督进程组，在控制连接关闭时终止子进程。C 变更需重新构建和重启。
+模板的两个 Lua 绑定位于 `server/server_template/native/`，将文件和进程操作接入 Skynet。
+`agent_worker` 由 `server/agent` 构建并在沙盒子进程执行补丁，私有临时输入随任务回收；
+`process_launcher` 由 `server/server_template` 构建并监督进程组，在控制连接关闭时终止子进程。C 变更需重新构建和重启。
 
 首条 `AgentChatReq` 通过 `cloud_project` 和 `project_id` 绑定已创建的云端项目及其代次。服务端校验身份并锁定会话项目，续聊和重试只需会话 ID。
 `AgentCloudProjectCreateReq` 按账号创建命名项目，重复请求复用目录。项目名通过响应和 `AgentCloudProjectCreatedNtf` 返回，重连通过快照同步。项目文件可跨会话使用，历史、任务和进程按会话隔离。项目规则从当前项目目录读取。
@@ -380,7 +374,7 @@ Web 与原生核心均检查版本连续性，出现缺口重新获取当前会�
 模型清单、默认模型和服务凭据由 Agent 管理员配置，保存在 Agent 专属库的 `app_settings` 集合中。Agent 快照只包含公开模型描述。`AgentSessionModelSetReq/Res` 按会话设置模型，
 `ChatSession` 包装同时返回当前模型和实际权限模型 ID。切换不取消正在进行的模型请求，后续请求获取最新配置快照。
 `agent.llm.base` 统一管理模型配置、客户端生命周期、流式响应、思考通知与用量日志。
-Agent 在自己的 Lua VM 内安装 `service/app/agent/llm/openai/` 中的传输和流解析适配，再加载第三方 `lua-openai` SDK。
+Agent 在自己的 Lua VM 内安装 `server/agent/src/service/agent/llm/openai/` 中的传输和流解析适配，再加载第三方 `lua-openai` SDK。
 主模型与权限模型各持有独立实例；SDK 适配和单次 HTTP 请求的取消状态由同模块的
 `Base.Client`、`Base.Request` 管理，类表从模块导出以支持原位热修。`agent.Run` 管理整轮任务。
 

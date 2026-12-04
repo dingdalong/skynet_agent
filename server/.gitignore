@@ -1,4 +1,6 @@
-/logs/
-/luaclib/
-/bin/
-/work_dir/
+/*/logs/
+/*/luaclib/
+/*/bin/
+/*/build/
+/agent/work_dir/
+/gateway.key

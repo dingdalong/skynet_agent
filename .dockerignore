@@ -1,11 +1,6 @@
 **
-# 只打开镜像需要的子树，避免把整个 server 目录带进构建上下文。
-!server/toolchain.mk
-!server/etc/**
-!server/src/**
-!server/3rd/**
-!server/deploy/**
-!server/tests/**
+# 默认忽略全部文件；各 Dockerfile 均配同名 .dockerignore 显式打开最小子树。
+!server/**
 !common/**
 **/.git
 **/.git/**
@@ -22,10 +17,20 @@
 **/.env
 common/native/agent_runtime/build/
 common/native/agent_runtime/build/**
-server/3rd/skynet/skynet
-server/3rd/skynet/cservice
-server/3rd/skynet/luaclib
-server/3rd/skynet/3rd/lua/lua
-server/3rd/skynet/3rd/lua/luac
-server/3rd/skynet/3rd/jemalloc
+server/*/bin/
+server/*/bin/**
+server/*/build/
+server/*/build/**
+server/*/luaclib/
+server/*/luaclib/**
+server/*/logs/
+server/*/logs/**
+server/agent/work_dir/
+server/agent/work_dir/**
+server/server_template/3rd/skynet/skynet
+server/server_template/3rd/skynet/cservice
+server/server_template/3rd/skynet/luaclib
+server/server_template/3rd/skynet/3rd/lua/lua
+server/server_template/3rd/skynet/3rd/lua/luac
+server/server_template/3rd/skynet/3rd/jemalloc
 **/__pycache__

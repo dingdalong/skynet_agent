@@ -77,7 +77,7 @@ const agentStack = (...args) =>
             "-p",
             container("agent"),
             "-f",
-            "server/deploy/agent/compose.yaml",
+            "server/agent/deploy/compose.yaml",
             ...args,
         ],
         { ...options, env: { ...environment, APP_PROJECT: project } },
@@ -126,7 +126,7 @@ async function probeDatabase(id, other, action) {
         "-e",
         `PROBE_ACTION=${action}`,
         container(id),
-        "./3rd/skynet/skynet",
+        "../server_template/3rd/skynet/skynet",
         "/tmp/app_database_probe.config",
     );
 }
@@ -147,7 +147,7 @@ const approvedImage = async (id) =>
 const submit = async (id, name, image = `${project}-${id}:test`) =>
     (
         await run(
-            "./server/appctl",
+            "./server/app_center/appctl",
             ["submit", "--app-id", id, "--name", name, "--image", image],
             options,
         )
@@ -156,7 +156,7 @@ const namespace = "skynet.agent.v1";
 const platform = (await loadProtocol("platform.proto", protocolRoot)).toJSON();
 const echo = (
     await new protobuf.Root().load(
-        `${root}server/tests/fixtures/echo/echo.proto`,
+        `${root}server/server_template/tests/fixtures/echo/echo.proto`,
         { keepCase: true },
     )
 ).toJSON();
@@ -186,15 +186,23 @@ async function until(check, label) {
 }
 let socket;
 try {
+    await run("make", ["-C", "server/server_template", "images"], options);
     await compose("build", "gateway", "app-center");
-    await run("./server/deploy/build-agent.sh", [], {
-        ...options,
-        env: { ...environment, AGENT_BUILD_IMAGE: `${project}-agent:test` },
-    });
+    await run(
+        "make",
+        [
+            "-C",
+            "server/agent",
+            `APP_PROJECT=${project}`,
+            `AGENT_IMAGE=${project}-agent:test`,
+            "build",
+        ],
+        options,
+    );
     await docker(
         "build",
         "-f",
-        "server/Dockerfile",
+        "server/server_template/Dockerfile",
         "--target",
         "echo-fixture",
         "-t",
@@ -202,7 +210,7 @@ try {
         ".",
     );
     const workspaceTest = run(
-        "./server/tests/integration/project_containers.sh",
+        "./server/agent/tests/integration/project_containers.sh",
         [`${project}-agent:test`],
         options,
     );
@@ -214,7 +222,7 @@ try {
     );
     await workspaceTest;
     const browserTest = run(
-        "./server/tests/integration/browser_containers.sh",
+        "./server/agent/tests/integration/browser_containers.sh",
         [`${project}-agent:test`],
         options,
     );
@@ -255,6 +263,18 @@ try {
         ),
         (error) =>
             /初始化服务失败: \.database/.test(error.stdout + error.stderr),
+    );
+    await assert.rejects(
+        compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "-e",
+            'APP_ENVIRONMENT={"agent":{"APP_ID":"override"}}',
+            "app-center",
+        ),
+        (error) => /不能覆盖平台保留键/.test(error.stdout + error.stderr),
     );
     const connect = async () => {
         const origin = `127.0.0.1:${gatewayPort}`;
@@ -431,13 +451,7 @@ try {
         return until(() => messages.find((packet) => packet.id === id), name);
     };
     const packagedGateway = (
-        await compose(
-            "exec",
-            "-T",
-            "gateway",
-            "cat",
-            "src/service/gateway/VERSION",
-        )
+        await compose("exec", "-T", "gateway", "cat", "VERSION")
     ).stdout.trim();
     let loginId;
     const loginAdmin = async () => {
@@ -907,7 +921,7 @@ try {
         container("agent"),
         "sh",
         "-ec",
-        'printf %s "$1" | bin/lua deploy/project/client.lua /dev/stdin',
+        'printf %s "$1" | ../server_template/bin/lua deploy/project/client.lua /dev/stdin',
         "probe",
         JSON.stringify({
             directory: quotaPath.slice("/work/".length),
@@ -1222,8 +1236,38 @@ try {
         "gateway",
         "sh",
         "-ec",
-        "test ! -e ../common/proto/echo.proto && test ! -d ../common/proto/agent && test ! -d ../common/proto/app_center && test ! -e /var/run/docker.sock",
+        "test ! -e ../../common/proto/echo.proto && test ! -d ../../common/proto/agent && test ! -d ../../common/proto/app_center && test ! -e /var/run/docker.sock",
     );
+    await compose(
+        "exec",
+        "-T",
+        "app-center",
+        "sh",
+        "-ec",
+        "test ! -e deploy/agent/compose.yaml && test ! -d ../../common/proto/agent && test -f /manifests/agent/compose.yaml",
+    );
+    const agentEnv = JSON.parse(
+        (
+            await docker(
+                "inspect",
+                "-f",
+                "{{json .Config.Env}}",
+                container("agent"),
+            )
+        ).stdout,
+    );
+    assert.ok(agentEnv.includes("AGENT_STORAGE_LIMIT_MIB=64"));
+    assert.ok(agentEnv.includes("AGENT_TOOL_TCP_PORTS=53,80,443"));
+    assert.ok(agentEnv.includes("WEB_CLIENT_PORT=18788"));
+    const executorCid = (
+        await agentStack("ps", "-q", "project-executor")
+    ).stdout.trim();
+    const executorEnv = JSON.parse(
+        (await docker("inspect", "-f", "{{json .Config.Env}}", executorCid))
+            .stdout,
+    );
+    assert.ok(executorEnv.includes("AGENT_TOOL_TCP_PORTS=53,80,443"));
+    assert.ok(executorEnv.includes("WEB_CLIENT_PORT=18788"));
     const firstRequest = await submit("echo", "Echo");
     assert.match(firstRequest, /^[0-9a-f]{32}$/);
     const publicDirectory = await withAccount("docker-reader", (ask) =>
@@ -1236,13 +1280,13 @@ try {
         "-T",
         "app-center",
         "cat",
-        "src/service/app/app_center/VERSION",
+        "VERSION",
     );
     const packagedAgent = await docker(
         "exec",
         container("agent"),
         "cat",
-        "src/service/app/agent/VERSION",
+        "VERSION",
     );
     for (const [id, packaged] of [
         ["app-center", packagedCenter],
@@ -1403,7 +1447,7 @@ try {
                 container("echo"),
                 "sh",
                 "-ec",
-                'dir=$(mktemp -d); printf "%s\\n" "$1" > "$dir/check.proto"; bin/lua deploy/check_protocol.lua echo check.proto "$dir"',
+                'dir=$(mktemp -d); printf "%s\\n" "$1" > "$dir/check.proto"; ../server_template/bin/lua ../server_template/deploy/check_protocol.lua echo check.proto "$dir"',
                 "check",
                 `syntax = "proto3"; package sample; ${messages}`,
             ),
@@ -1602,7 +1646,7 @@ try {
     await docker(
         "build",
         "-f",
-        "server/Dockerfile",
+        "server/server_template/Dockerfile",
         "--target",
         "echo-fixture",
         "--label",

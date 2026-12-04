@@ -1,8 +1,57 @@
-local gateway = require("integration.gateway_socket")
-local support = require("integration.support")
+local skynet = require("skynet")
+local socket = require("skynet.socket")
+local pb = require("pb")
+local protoc = require("protoc")
+local Frame = require("network.frame")
+local hashing = require("helper.hash")
+local gateway = require("testkit.gateway_socket")
+local support = require("testkit.support")
 local filesystem = require("agent_filesystem")
 
 local M = {}
+
+local ECHO_REQ_TYPE = "skynet.agent.v1.EchoRepeatReq"
+local ECHO_RES_TYPE = "skynet.agent.v1.EchoRepeatRes"
+local ECHO_NTF_TYPE = "skynet.agent.v1.EchoRepeatedNtf"
+local ECHO_HASH_TO_NAME = {
+    [hashing.fnv1a32(ECHO_RES_TYPE)] = { short = "EchoRepeatRes", full = ECHO_RES_TYPE, kind = Frame.response },
+    [hashing.fnv1a32(ECHO_NTF_TYPE)] = { short = "EchoRepeatedNtf", full = ECHO_NTF_TYPE, kind = Frame.notification },
+}
+
+local function load_echo_state()
+    local saved = pb.state(nil)
+    local ok, err = pcall(function()
+        protoc.reload()
+        local compiler = protoc.new()
+        compiler.include_imports = true
+        compiler.paths = { "../server_template/tests/fixtures/echo" }
+        compiler:loadfile("echo.proto")
+    end)
+    local echo_state = pb.state(saved)
+    -- pb.load 会把全局只读指针改指向 echo_state；空载一次把 global_state 切回主协议状态。
+    assert(pb.load(""))
+    assert(ok, err)
+    return echo_state
+end
+
+local function encode_echo_request(echo_state, args)
+    local saved = pb.state(echo_state)
+    local ok, encoded = pcall(pb.encode, ECHO_REQ_TYPE, args)
+    pb.state(saved)
+    assert(ok, encoded)
+    return string.pack(">I4", hashing.fnv1a32(ECHO_REQ_TYPE)) .. encoded
+end
+
+local function decode_echo_body(echo_state, body, kind)
+    local type_hash, offset = string.unpack(">I4", body)
+    local meta = assert(ECHO_HASH_TO_NAME[type_hash], "未知 Echo 消息哈希: " .. tostring(type_hash))
+    assert(meta.kind == kind, "Echo 消息方向不匹配")
+    local saved = pb.state(echo_state)
+    local ok, decoded = pcall(pb.decode, meta.full, body:sub(offset))
+    pb.state(saved)
+    assert(ok, decoded)
+    return meta.short, decoded
+end
 
 function M.run(config)
     local clients = {}
@@ -62,7 +111,7 @@ function M.run(config)
         support.equal(idle:request("AgentSnapshotReq").ret, 1)
         local saved = streaming:send_message(nil, "[e2e:history-set]")
         support.equal(saved.messages[#saved.messages].content, "E2E 历史已保存")
-        local script = assert(filesystem.realpath("tests/fixtures/hotfix/client_runtime.lua"))
+        local script = assert(filesystem.realpath("../server_template/tests/fixtures/hotfix/client_runtime.lua"))
         support.contains(support.console(config.control_port, "inject .main " .. script), "CLIENT_HOTFIX_OK")
         support.contains(support.console(18003, "inject .main " .. script), "CLIENT_HOTFIX_OK")
         local selected = streaming:request("AgentSessionHistoryReq", { session_id = saved.id })
@@ -82,14 +131,78 @@ function M.run(config)
         support.same(agents(support.console(18003, 'call .main "status"')), initial)
         support.until_true(function() return support.health(config.model_url).active_requests == 2 end,
             "关服前必须已有流读取和响应头等待中的模型 HTTP 请求")
-        support.control(config, "stop")
-        for _, client in ipairs({ idle, streaming, header_waiting }) do
+
+        -- 慢排空验证：启动需要超过 5 秒排空的 Echo，在 Gateway 在线时关闭 App Center，
+        -- 确认 prepare_close 期间 directory 心跳不断、排空结束前的最后通知送达客户端。
+        local echo_request_id = assert(os.getenv("ECHO_TEST_REQUEST_ID"), "缺少慢排空测试 Echo 申请 ID")
+        local admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password)
+        clients[#clients + 1] = admin
+        support.equal(admin:request("AppCenterReviewReq", {
+            app_id = "echo", request_id = echo_request_id, approve = true,
+        }).ret, 1)
+        support.until_true(function()
+            local list = admin:request("AppCenterListReq")
+            for _, item in ipairs(list.catalog or {}) do
+                if item.app_id == "echo" and item.online then return true end
+            end
+            return false
+        end, "Echo 应用未在预期时间内上线", 1500)
+
+        local echo_state = load_echo_state()
+        local echo_client = connect()
+        local base_decode = echo_client.protocol.decode_msg
+        echo_client.protocol.decode_msg = function(proto, data)
+            local kind, id, app, body = Frame.unpack(data)
+            if app == "echo" and kind ~= Frame.routing_error then
+                local name, payload = decode_echo_body(echo_state, body, kind)
+                return id, name, payload
+            end
+            return base_decode(proto, data)
+        end
+        support.equal(echo_client:request("LoginReq", {
+            username = "drain-observer",
+            registration = { password = gateway.fixture_password },
+        }).ret, 1)
+        local req_id = echo_client:allocate_message_id()
+        echo_client:send_frame(Frame.pack(
+            Frame.request, req_id, "echo", encode_echo_request(echo_state, { item = { echo_value = "before-drain" } })
+        ))
+        local echo_res = echo_client:wait_for(function(event)
+            return event.message_id == req_id and event.name == "EchoRepeatRes"
+        end)
+        support.equal(echo_res.payload.item.echo_value, "before-drain")
+        local echo_ntf = echo_client:wait_for(function(event)
+            return event.name == "EchoRepeatedNtf" and event.payload.item
+                and event.payload.item.echo_value == "before-drain"
+        end)
+        support.equal(echo_ntf.payload.item.echo_value, "before-drain")
+
+        local drain_started = skynet.now()
+        support.contains(support.console(18004, 'call .main "shutdown"'), "<CMD OK>")
+        local final_ntf = echo_client:wait_for(function(event)
+            return event.name == "EchoRepeatedNtf" and event.payload.item
+                and event.payload.item.echo_value == "drain-final"
+        end, 1500)
+        local elapsed_ticks = skynet.now() - drain_started
+        assert(elapsed_ticks >= 500, "慢排空耗时应超过 5 秒，实际 ticks=" .. tostring(elapsed_ticks))
+        support.equal(final_ntf.payload.item.echo_value, "drain-final")
+        support.until_true(function()
+            local fd = socket.open("127.0.0.1", 18004)
+            if fd then
+                socket.close(fd)
+                return false
+            end
+            return true
+        end, "应用中心应在慢排空完成后正常退出", 2000)
+
+        support.control(config, "stop", nil, true)
+        for _, client in ipairs({ idle, streaming, header_waiting, echo_client }) do
             support.equal(client:wait_for_close(), 1001)
         end
         support.until_true(function() return support.health(config.model_url).active_requests == 0 end,
             "退出前必须释放上游模型连接")
         support.equal(support.health(config.model_url).cancelled_requests, 2, "两个未完成请求都应关闭连接")
-        print("服务控制、存量历史热修、关闭码与上游连接回收测试通过")
+        print("服务控制、存量历史热修、慢排空(>5s)通知送达、关闭码与上游连接回收测试通过")
     end, debug.traceback)
     for _, client in ipairs(clients) do client:close() end
     assert(ok, failure)

@@ -1,0 +1,20 @@
+local skynet = require("skynet")
+local cluster = require("skynet.cluster")
+local nodes = require("network.nodes")
+local error_code = require("error_code")
+local config = require("etc.cfg")
+
+skynet.start(function()
+    local ok, err = pcall(function()
+        local id, name, image = io.read("a"):match("^([^%z]*)%z([^%z]*)%z([^%z]*)%z$")
+        assert(id, "应用提交参数无效")
+        local args = { app_id = id, name = name, image = image }
+        cluster.reload({ center = assert(config.cluster.peers.center, "缺少应用中心集群地址") })
+        local code, result = cluster.call("center", "@center", "submit", nodes.key(), args)
+        assert(code == error_code.succ and result, "应用中心无法接收申请")
+        assert(result.ret == error_code.succ, result.error and result.error.message)
+        print(result.request_id)
+    end)
+    if not ok then io.stderr:write(tostring(err), "\n") end
+    os.exit(ok and 0 or 1)
+end)

@@ -1,5 +1,5 @@
-local gateway = require("integration.gateway_socket")
-local support = require("integration.support")
+local gateway = require("testkit.gateway_socket")
+local support = require("testkit.support")
 local enum = require("enum")
 local crypt = require("skynet.crypt")
 local httpc = require("http.httpc")
