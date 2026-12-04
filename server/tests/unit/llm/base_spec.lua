@@ -131,7 +131,7 @@ describe("agent.llm.base", function()
         end
     end)
 
-    it("不支持图片输入时将工具输出中的截图替换为固定提示且不修改历史", function()
+    it("同一会话在视觉与纯文本模型间切换时按本次请求提供原图", function()
         local image_part = { type = "input_image", image_url = "data:image/jpeg;base64,AAAA" }
         local text_part = { type = "input_text", text = '{"ok":true,"action":"screenshot"}' }
         local input = {
@@ -145,44 +145,37 @@ describe("agent.llm.base", function()
         }
         local original = table.deep_copy(input)
 
-        local fake_text_only = FakeHttp.new({
+        local fake = FakeHttp.new({
             chunks = {
-                event({ type = "response.output_text.delta", delta = "纯文本回复" }),
+                event({ type = "response.output_text.delta", delta = "完成" }),
                 completed_event(),
             },
         })
-        current_httpc = fake_text_only:as_httpc()
-        local text_model = llm:new({
-            api_key = "secret",
-            base_url = "https://api.deepseek.com/",
-            model = "text-only",
-            image_input = false,
-        }, "main")
-        assert.are.equal("纯文本回复", stream(text_model, input, function() end))
-        assert.are.same(original, input)
-        local text_payload = cjson.decode(fake_text_only.requests[1].body)
-        assert.are.same({
-            text_part,
-            { type = "input_text", text = "[截图未发送：当前模型不支持图片输入]" },
-        }, text_payload.input[2].output)
+        local model = new_model(fake)
+        local function send(id, image_input)
+            local config = table.copy(model.config)
+            config.model, config.image_input = id, image_input
+            model:set_config(config)
+            assert.are.equal("完成", stream(model, input, function() end))
+            return cjson.decode(fake.requests[#fake.requests].body).input
+        end
 
-        local fake_vision = FakeHttp.new({
-            chunks = {
-                event({ type = "response.output_text.delta", delta = "视觉回复" }),
-                completed_event(),
-            },
-        })
-        current_httpc = fake_vision:as_httpc()
-        local vision_model = llm:new({
-            api_key = "secret",
-            base_url = "https://api.deepseek.com/",
-            model = "vision-pro",
-            image_input = true,
-        }, "main")
-        assert.are.equal("视觉回复", stream(vision_model, input, function() end))
+        local first = send("vision", true)
+        assert.are.same(text_part, first[2].output[1])
+        assert.matches("原图已附在本次请求中", first[2].output[2].text, 1, true)
+        assert.are.same(image_part, first[2].output[3])
+        local projected = send("text-only", false)[2].output
+        assert.are.equal(2, #projected)
+        assert.are.same(text_part, projected[1])
+        assert.are.equal("input_text", projected[2].type)
+        assert.matches("本次请求使用纯文本视图", projected[2].text, 1, true)
         assert.are.same(original, input)
-        local vision_payload = cjson.decode(fake_vision.requests[1].body)
-        assert.are.same({ text_part, image_part }, vision_payload.input[2].output)
+        input[3] = { role = "assistant", content = "这轮我只看到了文字。" }
+        input[4] = { role = "user", content = "图上另一行是什么？" }
+        local restored = send("vision", true)
+        assert.are.same(first[2], restored[2])
+        assert.are.same(input[3], restored[3])
+        assert.are.same(original[2], input[2])
     end)
 
     it("思考增量、done 与完整输出按块去重，并保留缓存用量", function()

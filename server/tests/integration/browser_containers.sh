@@ -179,7 +179,7 @@ ws_a=$(task aa '{"kind":"shell","argv":["/bin/bash","--noprofile","--norc","-c",
 test "$ws_a" = "ready"
 ws_a_cid=$(docker ps -q --no-trunc --filter "label=io.skynet.project-executor=$APP_PROJECT" --filter "label=com.docker.compose.service=workspace")
 test -n "$ws_a_cid"
-docker exec -i "$ws_a_cid" sh -c 'cat > /tmp/preview_server.py' <<'PY'
+docker exec -i "$ws_a_cid" sh -c 'cat > /workspace/preview_server.py' <<'PY'
 import http.server, os
 
 hit_count = 0
@@ -278,7 +278,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 http.server.ThreadingHTTPServer(("127.0.0.1", 4173), Handler).serve_forever()
 PY
-docker exec -d "$ws_a_cid" python3 /tmp/preview_server.py
+docker exec -d "$ws_a_cid" /usr/local/libexec/workspace-sandbox /workspace -- python3 /workspace/preview_server.py
 
 # 等待预览服务就绪
 for _ in $(seq 1 30); do

@@ -195,19 +195,21 @@ local function terminal_error(event)
     return "LLM 返回错误事件: " .. tostring(detail or "未知错误")
 end
 
-local IMAGE_INPUT_UNSUPPORTED = "[截图未发送：当前模型不支持图片输入]"
+local IMAGE_INCLUDED = "这张工具截图的原图已附在本次请求中。回答图中细节时请直接读图；历史回复描述的是当时模型的视图。"
+local IMAGE_OMITTED = "这张工具截图保存在会话中。本次请求使用纯文本视图，可继续引用历史文字；支持图片输入的模型会收到原图。"
 
 ---@param output any
 ---@param allow_image_input boolean
 ---@return any
-local function sanitize_tool_output(output, allow_image_input)
-    if allow_image_input or type(output) ~= "table" then return output end
+local function model_tool_output(output, allow_image_input)
+    if type(output) ~= "table" or #output == 0 then return output end
     local items = {}
-    for index, part in ipairs(output) do
+    for _, part in ipairs(output) do
         if type(part) == "table" and part.type == "input_image" then
-            items[index] = { type = "input_text", text = IMAGE_INPUT_UNSUPPORTED }
+            items[#items + 1] = { type = "input_text", text = allow_image_input and IMAGE_INCLUDED or IMAGE_OMITTED }
+            if allow_image_input then items[#items + 1] = part end
         else
-            items[index] = part
+            items[#items + 1] = part
         end
     end
     return items
@@ -301,7 +303,7 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         local message = table.copy(item)
         message.source = nil
         if message.type == "function_call_output" then
-            message.output = sanitize_tool_output(message.output, allow_image_input == true)
+            message.output = model_tool_output(message.output, allow_image_input == true)
         end
         messages[index] = message
     end

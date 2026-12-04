@@ -506,6 +506,26 @@ describe("用户与客户端服务", function()
         assert.is_true(coroutine.resume(tasks[1]))
     end)
 
+    it("首次直接查历史会加载模型配置，读库失败后可重试", function()
+        local app = require("agent.app"):new(stored_identity("alice"), 10, templates, {})
+        local saved = require("agent.session"):new(app.chat, "test", "saved")
+        app.chat.sessions[saved.id] = saved
+        local schema = Scope.new({ ["helper.protobuf"] = { attach = function() end } })
+        local function history()
+            return app:handle_request("a", "AgentSessionHistoryReq", { session_id = saved.id })
+        end
+        provider_unavailable = true
+        local failed = history()
+        assert.are.equal(error_code.call_fail, failed.ret)
+        assert.is_true(failed.error.retryable)
+        provider_unavailable = false
+        local loaded = history()
+        assert.are.equal(error_code.succ, loaded.ret)
+        assert.are.equal("test", loaded.chat_session.model_id)
+        assert.is_nil(loaded.chat_session.recovery_notice)
+        schema:restore()
+    end)
+
     it("模型服务配置读取失败时返回可重试错误，历史分页沿用已读取的配置", function()
         open("a", 100, "alice")
         local created = first("首轮")

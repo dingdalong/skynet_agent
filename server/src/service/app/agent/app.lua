@@ -8,6 +8,7 @@ local Provider = require("agent.model_provider")
 
 ---@class agent.App
 ---@field model_provider agent.ModelProvider?
+---@field model_provider_loaded boolean
 ---@field default_model string? 用户偏好
 ---@field tool_registry agent.ToolRegistry
 ---@field identity table
@@ -25,6 +26,7 @@ function App:ctor(identity, router, templates, tool_registry)
     self.project_catalog = { records = {} }
     self.default_model = nil
     self.model_provider = nil
+    self.model_provider_loaded = false
     self.blocked_settings = {}
     self.legacy_settings = {}
     self.pending_runs = {}
@@ -67,13 +69,15 @@ local needs_provider = {
 }
 function App:handle_request(id, name, args, administrator)
     local method = assert(handler.REQUEST[name], "未知 Agent 请求")
-    if needs_provider[name] or administrator and (name == "AgentModelProviderGetReq" or name == "AgentModelProviderSetReq") then
+    local first_history = name == "AgentSessionHistoryReq" and not self.model_provider_loaded
+    if first_history or needs_provider[name] or administrator and (name == "AgentModelProviderGetReq" or name == "AgentModelProviderSetReq") then
         local ok, doc = pcall(require("agent.persistence").model_provider)
         if not ok then
             log.failure("agent.model_provider", "load request=" .. name, doc)
             return { ret = error_code.call_fail, error = { message = "模型服务配置读取失败，请重试", retryable = true } }
         end
         self.model_provider = doc
+        self.model_provider_loaded = true
     end
     local connection = self.connections[id]
     if not connection then

@@ -74,6 +74,8 @@ int main(int argc, char **argv) {
                             "/etc/hosts", "/etc/nsswitch.conf", "/etc/resolv.conf", "/dev/urandom", NULL};
     for (size_t index = 0; system[index]; index++)
         allow_path(rules, system[index], read, 1);
+    // Static preview servers such as python3 -m http.server read the MIME table to pick Content-Type.
+    allow_path(rules, "/etc/mime.types", LANDLOCK_ACCESS_FS_READ_FILE, 1);
     allow_path(rules, "/dev/null", LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
     allow_path(rules, argv[1], read | write, 0);
     int argument = 2;
