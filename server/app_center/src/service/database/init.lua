@@ -11,8 +11,8 @@ local Database = setmetatable(class(), { __index = Base })
 Database.initial_collection = "app_center"
 
 Database.commands = setmetatable({
-    provision = "provision",
-    revoke = "revoke",
+    provision = true,
+    revoke = true,
 }, { __index = Base.commands })
 
 local function user_info(db, username)

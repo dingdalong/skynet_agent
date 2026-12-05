@@ -15,9 +15,6 @@ describe("gateway 配置校验", function()
             },
             ["etc.cfg"] = false,
             ["etc.cfg.common"] = false,
-            ["etc.cfg.channel.test"] = false,
-            ["etc.cfg.channel.develop"] = false,
-            ["etc.cfg.channel.release"] = false,
         })
         common = require("etc.cfg.common")
     end)
@@ -27,8 +24,9 @@ describe("gateway 配置校验", function()
     end)
 
     it("默认配置加载并通过 schema 校验", function()
-        local cfg = loader.build(common, { runtime = { control_port = 18002 } }, "test", schema)
-        assert.are.equal("test", cfg.channel)
+        local cfg = loader.build(common, { runtime = { debug_console_port = 18002 } }, schema)
+        assert.are.equal("/tmp", cfg.runtime.control_dir)
+        assert.are.equal(18002, cfg.runtime.debug_console_port)
         assert.are.equal("database", cfg.database.service)
         assert.are.equal(18082, cfg.cluster.port)
         assert.are.equal(18787, cfg.agent_gateway.socket.port)
@@ -39,10 +37,10 @@ describe("gateway 配置校验", function()
 
     it("拒绝无效的网关 socket 和实例池配置", function()
         assert.has_error(function()
-            loader.build(common, { agent_gateway = { socket = { path = "agent" } } }, "test", schema)
+            loader.build(common, { agent_gateway = { socket = { path = "agent" } } }, schema)
         end, "服务器配置 agent_gateway.socket.path 必须以 / 开头")
         assert.has_error(function()
-            loader.build(common, { agent_gateway = { instance = { client = 0 } } }, "test", schema)
+            loader.build(common, { agent_gateway = { instance = { client = 0 } } }, schema)
         end, "服务器配置 agent_gateway.instance.client 必须是 1 到 32 的整数")
     end)
 end)

@@ -35,13 +35,13 @@ end
 local ClientService = class()
 
 ClientService.commands = {
-    open = "open",
-    handle_request = "handle_request",
-    disconnect = "disconnect",
-    publish = "publish",
-    sync_routes = "sync_routes",
-    user_management_changed = "user_management_changed",
-    session_expired = "session_expired",
+    open = true,
+    handle_request = true,
+    disconnect = true,
+    publish = true,
+    sync_routes = true,
+    user_management_changed = true,
+    session_expired = true,
 }
 ClientService.initializing_commands = { sync_routes = true }
 ClientService.closing_commands = { disconnect = true }
@@ -193,8 +193,12 @@ function ClientService:handle_request(context, id, message_id, app_id, body)
             true
     }
     state.targets[app_id] = app.generation
-    local call = app_id == "app-center" and rpc.call_no_timeout or rpc.call
-    local code, result = call(app.address, "request", app.generation, request_identity, id, body, draining, app.key)
+    local code, result
+    if app_id == "app-center" then
+        code, result = rpc.call_no_timeout(app.address, "request", app.generation, request_identity, id, body)
+    else
+        code, result = rpc.call(app.address, "request", app.key, app.generation, request_identity, id, body, draining)
+    end
     if self.connections[id] ~= state then return end
     local current = self.apps[app_id]
     if state.targets[app_id] ~= app.generation or not current or current.generation ~= app.generation then
@@ -253,7 +257,7 @@ function ClientService:disconnect(context, id)
     for app_id, generation in pairs(state.targets) do
         local app = self.apps[app_id]
         if app_id ~= "app-center" and app and app.address and app.generation == generation then
-            rpc.send(app.address, "disconnect", generation, state.user.identity, id, app.key)
+            rpc.send(app.address, "disconnect", app.key, generation, state.user.identity, id)
         end
     end
 end

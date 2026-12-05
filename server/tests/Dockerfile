@@ -8,7 +8,7 @@ FROM ${APP_CENTER_DEV_IMAGE} AS app-center-dev
 FROM ${AGENT_DEV_IMAGE} AS agent-dev
 
 FROM ${TEMPLATE_DEV_IMAGE} AS platform-test
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive13t64 \
+RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap libarchive13t64 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=gateway-dev /opt/skynet/server/gateway /opt/skynet/server/gateway
 COPY --from=app-center-dev /opt/skynet/server/app_center /opt/skynet/server/app_center

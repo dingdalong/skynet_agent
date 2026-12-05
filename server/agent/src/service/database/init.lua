@@ -5,8 +5,20 @@ local Base = require("database.base")
 local Database = setmetatable(class(), { __index = Base })
 
 Database.commands = setmetatable({
-    delete_session = "delete_session",
+    aggregate = true,
+    append_once = true,
+    delete_session = true,
 }, { __index = Base.commands })
+
+function Database:aggregate(_, collection, pipeline)
+    return Base.collect(Base.get_collection(self.db, collection):aggregate(pipeline))
+end
+
+---同一条记录可以重试，内容冲突由唯一主键拒绝。
+function Database:append_once(_, collection, document)
+    return self:write("update", collection, "updates",
+        { q = document, u = { ["$setOnInsert"] = { schema_version = document.schema_version } }, upsert = true })
+end
 
 function Database:delete_session(_, collection, user, session)
     assert(collection == "history" and type(user) == "string" and user ~= "" and type(session) == "string"

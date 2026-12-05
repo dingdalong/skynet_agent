@@ -15,7 +15,9 @@ local Store = require("agent.persistence")
 local queue = require("skynet.queue")
 
 AgentService.commands = {
-    handle_request = "handle_request", disconnect = "disconnect", drain = "drain",
+    handle_request = true,
+    disconnect = true,
+    drain = true,
 }
 AgentService.closing_commands = { disconnect = true, handle_request = true }
 

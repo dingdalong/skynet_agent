@@ -102,7 +102,7 @@ Verified · Seen: 1× (2026-11-05)
 
 ### L-025 生命周期等待与业务 RPC 超时分别处理
 
-启动和正常关闭可能合法地长时间等待，应使用无超时调用。启动期间保留显式强制关闭入口，覆盖启动尚未完成时的控制命令。 [node.lua](../../server/server_template/src/lualib/base/node.lua)、[shutdown_runtime.lua](../../server/server_template/tests/integration/shutdown_runtime.lua)
+启动和正常关闭可能合法地长时间等待，应使用无超时调用；启动或清理卡住时由外部容器管理器强制结束（`control.sh force-stop` 执行 `docker kill`）。 [node.lua](../../server/server_template/src/lualib/base/node.lua)、[shutdown_runtime.lua](../../server/server_template/tests/integration/shutdown_runtime.lua)
 
 Verified · Seen: 1× (2026-11-05)
 
@@ -134,7 +134,7 @@ Verified · Seen: 1× (2026-11-05)
 
 ### L-029 公共服务入口排在专用脚本和内置服务之后
 
-固定的 `service/init.lua` 可以匹配任意服务名。启动业务服务和内置服务各一次，核对 loader 选择的入口。 [config.path](../../server/server_template/etc/config.path)、[service_runtime_smoke.sh](../../server/server_template/tests/integration/service_runtime_smoke.sh)
+固定的 `service/init.lua` 可以匹配任意服务名，业务服务入口统一放在 `src/service/<name>/init.lua`。启动业务服务和内置服务各一次，核对 loader 选择的入口。 [config.path](../../server/server_template/etc/config.path)、[service_runtime_smoke.sh](../../server/server_template/tests/integration/service_runtime_smoke.sh)
 
 Verified · Seen: 1× (2026-11-06)
 
@@ -142,7 +142,7 @@ Verified · Seen: 1× (2026-11-06)
 
 ### L-031 验证热修时检查触发方式、目标 VM 和实际更新模块
 
-每个 VM 有独立缓存。分别用 watcher 和管理命令核对各目标的 updated/skipped，并在已经存在的实例上执行变更的方法。 [hotfix_watch_probe.lua](../../server/server_template/tests/integration/hotfix_watch_probe.lua)、[hotfix_runtime.lua](../../server/server_template/tests/integration/hotfix_runtime.lua)
+每个 VM 有独立缓存。通过请求文件协调器和管理命令分别核对各目标的 updated/skipped、语法预检拦截和失败回滚，并在已经存在的实例上执行变更的方法。 [hotfix_watch_probe.lua](../../server/server_template/tests/integration/hotfix_watch_probe.lua)、[hotfix_runtime.lua](../../server/server_template/tests/integration/hotfix_runtime.lua)
 
 Verified · Seen: 2× (2026-11-06, 2026-11-13)
 

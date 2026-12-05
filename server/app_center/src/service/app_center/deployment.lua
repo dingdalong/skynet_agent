@@ -77,7 +77,7 @@ end
 
 function Deployment.collect(center, app)
     local generation = app.generation
-    local code, first, events = rpc.call(app.address, "events", generation, app.cursor, app.key)
+    local code, first, events = rpc.call(app.address, "events", app.key, generation, app.cursor)
     if app.generation ~= generation then return false end
     assert(code == error_code.succ and type(events) == "table", "应用节点已断开")
     for index, event in ipairs(events) do
@@ -123,7 +123,7 @@ end
 
 function Deployment.stop(center, app)
     if app.address and not app.awaiting_exit then
-        local code, last = rpc.call_no_timeout(app.address, "drain", app.generation, app.key)
+        local code, last = rpc.call_no_timeout(app.address, "drain", app.key, app.generation)
         if code ~= error_code.succ then
             assert(not Deployment.manage(app, "inspect").running, "运行中的应用未完成清理")
         else
@@ -138,7 +138,7 @@ function Deployment.stop(center, app)
                     if not busy then skynet.sleep(10) end
                 end
             end
-            local result, accepted = rpc.call(app.address, "finish", app.generation, app.key)
+            local result, accepted = rpc.call(app.address, "finish", app.key, app.generation)
             assert(result == error_code.succ and accepted, "应用节点未接受关闭")
             app.awaiting_exit = true
         end

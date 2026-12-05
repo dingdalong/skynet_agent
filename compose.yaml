@@ -14,8 +14,6 @@ x-node: &node
     MONGO_ROOT_PASSWORD: *mongo-root-password
     APP_CENTER_PORT: ${APP_CENTER_PORT:-18081}
     GATEWAY_CLUSTER_PORT: ${GATEWAY_CLUSTER_PORT:-18082}
-    NODE_CONTROL_FILES: "1"
-    SKYNET_CFG_CHANNEL: develop # 正式部署改为 release
 services:
   mongodb:
     image: mongo:8.0

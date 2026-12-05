@@ -24,7 +24,8 @@ COPY server/app_center/etc ./etc
 COPY server/app_center/src ./src
 COPY server/app_center/deploy ./deploy
 COPY server/app_center/VERSION ./VERSION
-RUN sh ../server_template/deploy/stamp-version.sh VERSION
+RUN ../server_template/bin/lua ../server_template/deploy/check_modules.lua \
+    && sh ../server_template/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
 
 FROM ${TEMPLATE_DEV_IMAGE} AS dev

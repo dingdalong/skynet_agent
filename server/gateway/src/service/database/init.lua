@@ -9,11 +9,11 @@ local Database = setmetatable(class(), { __index = Base })
 Database.initial_collection = "user_accounts"
 
 Database.commands = setmetatable({
-    insert_user_account = "insert_user_account",
-    touch_user_session = "touch_user_session",
-    insert_user_session = "insert_user_session",
-    replace_user_session = "replace_user_session",
-    delete_user_session = "delete_user_session",
+    insert_user_account = true,
+    touch_user_session = true,
+    insert_user_session = true,
+    replace_user_session = true,
+    delete_user_session = true,
 }, { __index = Base.commands })
 
 function Database:init()

@@ -87,10 +87,10 @@ end
 local Websocket = class()
 
 Websocket.commands = {
-    accept = "accept",
-    bind_client = "bind_client",
-    send_response = "send_response",
-    close_connection = "close_connection",
+    accept = true,
+    bind_client = true,
+    send_response = true,
+    close_connection = true,
 }
 Websocket.closing_commands = { accept = true, close_connection = true }
 

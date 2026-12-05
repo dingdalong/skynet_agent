@@ -67,9 +67,9 @@ App Center 根据部署方挂载到 `APP_MANIFEST_ROOT` 的清单决定启停方
 提交镜像时，应用中心从不启动的临时容器提取可选的客户端包。归档总量、逐项大小、条目数和提取时间均受限，归档库只读取条目，不负责解包写盘。校验完成后，以完整清单摘要命名包，并通过同一份申请记录审批镜像和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
 
 暂存、提交和运行期清理按应用加锁。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
-正常关服时，`Node:close` 先按逆序对各已就绪服务调用通用的 `prepare_close` 阶段，此时服务仍保持 `ready`，`directory` 心跳等集群命令照常处理；App Center 在 `prepare_close` 中冻结运维变更、等待应用排空并将最后通知送达在线的 Gateway，随后再进入 `close` 阶段依次关闭服务。
+正常关服时，`Node:close` 按逆序对各业务服务调用单阶段 `close`。关服期间拒绝新业务，但允许各服务在 `closing_commands` 中声明仍需受理的收尾与协调命令（例如 App Center 的 `directory` 心跳与 `register`，Gateway 的断线清理与延迟接入回收）。App Center 在 `close` 中冻结运维变更、排空应用并将最后通知送达在线的 Gateway，随后逆序关闭 `.database`。
 应用注册和网关获取目录有就绪期限，失败的应用按退避间隔重试。正常关闭保留服务 VM 至进程结束。清理成功退出 0，清理失败退出 1；
-显式强制关闭跳过清理并退出 1。进程重启由外部管理器负责。
+卡住时的强制停止统一由外部容器管理器执行（`control.sh force-stop` 的 `docker kill`）。进程重启由外部管理器负责。
 
 ### 服务目录与模块加载
 
@@ -77,21 +77,21 @@ App Center 根据部署方挂载到 `APP_MANIFEST_ROOT` 的清单决定启停方
 
 | 目录 / 服务                                     | 职责                                                        |
 | ----------------------------------------------- | ----------------------------------------------------------- |
-| `server_template/src/lualib/base/service.lua`   | 命令白名单、上下文、初始化、状态、`prepare_close`、关闭、异常边界、热修注册 |
+| `server_template/src/lualib/base/service.lua`   | 命令白名单（布尔集合）、上下文、初始化、状态、单阶段关闭、异常边界、热修注册 |
 | `server_template/src/service/init.lua`          | 根据 loader 提供的服务名加载业务主体                        |
-| `server_template/src/lualib/base/node.lua`      | 公共初始化、服务登记、启动失败回收、状态汇总、两阶段关服    |
-| `server_template/src/lualib/base/app_host.lua` / `app_main.lua` | 通用应用节点启动宿主（数据库、协议、业务池、`.app_endpoint` 与集群注册） |
-| `server_template/src/service/database/base.lua` | 通用 MongoDB 连接基类与基础读写命令；各项目 `database/database.lua` 通过元表继承扩展索引和专用命令 |
+| `server_template/src/lualib/base/node.lua`      | 公共初始化、控制文件轮询、服务登记、启动失败回收、状态汇总、单阶段关服 |
+| `server_template/src/lualib/base/app_host.lua` / `app_main.lua` | 通用应用节点启动宿主（数据库、协议、业务池、集群监听与 `.app_endpoint`） |
+| `server_template/src/service/database/base.lua` | 通用 MongoDB 连接基类与基础读写命令；各项目 `database/init.lua` 通过元表继承扩展索引和专用命令 |
 | `server_template/src/lualib/base/rpc.lua`       | 固定 Lua 协议、有超时与无超时调用、状态码、完整多返回值     |
-| `server_template/src/lualib/helper/`            | Protobuf 加载与接入、服务池轮询与固定路由、节点版本读取、双根热修监听 |
-| `server_template/src/service/app_endpoint/`     | 应用节点 Cluster 握手、消息编解码、通知队列和排空           |
+| `server_template/src/lualib/helper/`            | Protobuf 加载与接入、服务池轮询与固定路由、节点版本读取、请求驱动热修协调器 |
+| `server_template/src/service/app_endpoint/`     | 应用节点 Cluster 握手（首参显式验 `key`）、消息编解码、通知队列和排空 |
 | `gateway/src/main.lua`                          | 加载登录与用户管理协议，按依赖顺序启动网关服务              |
 | `gateway/src/service/{gateway,websocket,logind,user_manager,client,app_routes,database}/` | 网关监听、连接与协议守卫、认证、账号与会话管理、路由转发与账号库命令 |
 | `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用容器启停、节点注册、路由发布与专属库分配/撤销 |
 | `agent/src/main.lua`、`agent/src/service/{agent,database}/` | 复用 `app_host` 启动 Agent 服务池与 `web_host_bridge`，管理会话、模型、工具与本地存储上限策略 |
 
 `server_template/src/service/init.lua` 是公共业务入口，统一调用 `service.start(SERVICE_NAME)`。
-独立脚本和 Skynet 内置服务优先于公共入口。业务服务入口位于各项目 `src/service/<name>/init.lua` 或 `src/service/<name>/<name>.lua`（同目录存在 `init.lua` 时优先由 `init.lua` 承担短名入口，例如 `require("agent")`）。节点内的实例仍使用 `.agent_1` 等地址。
+独立脚本和 Skynet 内置服务优先于公共入口。业务服务入口统一放在各项目 `src/service/<name>/init.lua`（`require("agent")` 直接命中 `src/service/agent/init.lua`）。节点内的实例仍使用 `.agent_1` 等地址。
 每个服务的私有模块和资源与入口同目录，按模块名加载，例如 `client.user`、`agent.session` 和 `agent.agent`。
 `server_template/src/lualib` 保存公共框架、配置加载器、Docker 封装与协议编解码，各项目 `src/lualib` 仅放本项目私有库（如 `gateway/src/lualib/username.lua`、`app_center/src/lualib/app_environment.lua`）。各节点的 `main` 通过 `node.init(callback)` 定制业务启动，
 回调接收节点实例；`node` 先完成公共初始化，再执行回调，最后进入就绪状态。
@@ -101,16 +101,16 @@ App Center 根据部署方挂载到 `APP_MANIFEST_ROOT` 的清单决定启停方
 基础目录加入搜索路径后，以 `class`、`rpc`、`service` 等短名加载模块。
 Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaext.table` 的复制方法扩展到标准库，
 业务代码直接调用 `table.copy`、`table.deep_copy`。
-业务类的 `commands` 把公开命令映射到方法名，执行时动态查找方法；`ctor` 和私有方法不会直接暴露。
+业务类的 `commands` 是布尔集合 `{ cmd = true }`，执行时动态查找同名方法；`ctor` 和私有方法不会直接暴露。
 方法第一参是 `{source, session}` 上下文，后面是业务参数。基础层只对同步调用发送返回值，
 返回格式为 `状态码, 业务结果...`；Lua 异常会被记录并转换为 `call_fail`。
 
 ### 启停边界与热更新
 
 初始化只能执行一次。服务就绪前拒绝业务命令；初始化期间仅放行 `initializing_commands` 显式登记的
-命令。main 在启动时接受显式强制关服。关闭由初始化所有者发起并保持幂等。
-`close` 成功表示清理完成，重复调用等待同一次结果。关闭期间拒绝新业务，仅允许
-`closing_commands` 显式登记的收尾命令，例如回收迟到的接入 fd 和断线清理。
+命令。关闭由初始化所有者发起并保持幂等，等待在途命令和并发关闭调用通过 `skynet.wait`/`wakeup` 唤醒。
+`close` 成功表示清理完成，重复调用返回同一次结果。关闭期间拒绝新业务，仅允许
+`closing_commands` 显式登记的收尾与协调命令，例如回收迟到的接入 fd、断线清理和 App Center 关服排空期间的 `directory` 心跳。
 在途命令异常也会释放计数。每个 Agent 服务继续跟踪分配到本实例的所有用户的离线生成任务。
 
 关服与用户取消都会主动关闭模型和权限判断响应流，并终止当前轮涉及的命令，等待生成协程收尾。
@@ -127,22 +127,13 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 服务主体也通过稳定模块表热修，例如 `dbgcmd .gateway HOTFIX gateway`。
 `node` 导出稳定的 `Node` 类表，公共运行期方法的缺陷修复可使用 `dbgcmd .main HOTFIX node`。
 节点启动回调只执行一次，不保存在节点实例中；业务编排与公共启动流程的调整通过重启生效。
-`develop` 渠道和控制文件模式的容器节点由 node 在业务服务启动完成后创建 `helper.hotfix_watch`，同时扫描项目 `src` 与模板 `../server_template/src` 建立源码基线（出现同名模块冲突时直接启动失败）。
-`develop` 渠道在节点内协程轮询文件内容，连续保存稳定后串行发起批次。目标是 `.main` 与全部登记且已就绪的业务实例。
-容器节点在关服文件的轮询中检查热修请求文件：首行是请求编号，其余每行一个相对节点工作目录的文件。
-节点立即对比基线并发起同样的批次。结果先写临时文件再改名，依次是请求编号、状态和说明。
-状态 `ok` 表示请求的文件已在全部实例生效，重复请求不重复分发。`rejected` 表示请求在对比基线前被拒绝，例如文件不在监听范围、节点正在关闭，基线和各实例都没有变化。`failed` 表示基线已更新但没有全部生效，例如预检查失败或部分实例更新失败，待更新模块按上文保留。`control.sh hotfix` 据此恢复原文件，`failed` 时再请求一次，把已更新的实例换回原代码。扫描批次与请求批次互相等待，不同时分发。
-监听覆盖库、服务主体和私有模块。应用的 `init.lua` 映射为服务名，子目录的 `init.lua` 映射为模块名，
-例如 `agent.prompts`。基础目录文件映射为短模块名。监听排除主入口、公共服务入口、
-热修器、监听器自身、预加载脚本和标准库扩展。这些启动代码以及新增、删除文件的变更通过重启生效。
-节点先合并本次变更和失败实例积压的模块，对扫描到的源码内容进行编译，不执行候选函数。
-任一文件语法错误都阻止整批分发，保留全部待更新模块供后续保存时重试。
-通过预检查后，每个 VM 独立执行模块、校验并提交整批方法替换，返回 `updated` 和 `skipped` 模块列表；
-某实例失败或响应超时，其完整待更新模块集保留至后续源码变更或热修请求时合并重试，其他实例仍可完成更新。
-服务不单独记录热修日志。节点根据实际更新结果，将模块映射为文件路径、去重排序，统一记录一次；
-失败或部分成功也只输出一次汇总，全部跳过时不输出成功日志。
-各 VM 的更新结果独立，不保证跨 VM 同时生效。
-节点关闭先停止监听并等待在途批次结束，之后再清理业务服务；关闭开始后的热修请求直接返回失败。
+节点始终启用控制文件（目录由 `NODE_CONTROL_DIR` 指定，默认 `/tmp`），不定时扫盘；项目与模板的模块名冲突在镜像构建期由 `check_modules.lua` 检查。
+节点在控制文件轮询中检查热修请求文件 `skynet-hotfix`：首行是请求编号，其余每行一个相对节点工作目录的文件。
+`helper.hotfix_watch` 按显式文件列表执行单条串行流程：校验路径并映射到模块名（排除 `hotfix.lua` 中声明的不可热修模块）→ 编译全部候选源码（L-032，不执行代码）→ 统一清一次 `codecache` → 向 `.main` 及全部已就绪业务服务广播 `HOTFIX` → 汇总结果并原子写回 `skynet-hotfix-result`。
+状态 `ok` 表示请求文件全部生效；`rejected` 表示尚未向任何服务派发（文件不支持热修、语法预检失败或节点正在关闭）；`failed` 表示派发后存在失败或部分更新。`control.sh hotfix` 据此恢复原文件，`failed` 时再请求一次把已更新的服务换回原代码。
+模块映射覆盖库、服务主体和私有模块：服务入口 `service/<name>/init.lua` 映射为 `<name>`，子目录 `init.lua` 映射为父模块名，基础目录文件映射为短模块名。不可热修名单统一维护在 `hotfix.lua` 中。
+服务不单独记录热修日志，由协调者按批次统一输出一次汇总。各 VM 的更新结果独立，不保证跨 VM 同时生效。
+节点关闭先通知协调者停止受理并等待在途批次结束，之后再逆序关闭业务服务。
 
 ### 内部 RPC 与节点控制
 
@@ -150,7 +141,7 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 用于无超时等待服务初始化和清理完成。RPC 不自动重试：超时表示调用方停止等待，远端仍可能完成。
 `send` 成功仅表示消息已交给 Skynet，不能当作远端执行确认。
 
-日常部署通过容器内的控制文件发起关闭。集成测试可以通过容器内的回环调试控制台访问 `.main`。操作入口见[服务管理](../DEVELOPMENT.md#服务管理)。
+所有节点默认通过 `NODE_CONTROL_DIR` 下的控制文件就绪、停服和热修；仅在显式配置 `SKYNET_DEBUG_CONSOLE_PORT` 时启动回环调试控制台（不加入 `Node.services`），用于测试与排查。操作入口见[服务管理](../DEVELOPMENT.md#服务管理)。
 工作服务使用 `.agent_1`、`.client_1`、`.logind_1`、`.websocket_1` 等注册名，
 网关使用 `.gateway`。状态查询并行收集服务状态，失联服务显示 `unavailable`。
 

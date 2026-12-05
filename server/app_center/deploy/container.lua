@@ -79,9 +79,7 @@ local function start(record)
     local database = json.decode(io.read("a"))
     local env = {
         APP_ID = app,
-        NODE_CONTROL_FILES = "1",
         APP_CENTER_PORT = assert(os.getenv("APP_CENTER_PORT")),
-        SKYNET_CFG_CHANNEL = assert(os.getenv("SKYNET_CFG_CHANNEL")),
     }
     for key, value in pairs(app_env) do
         env[key] = value

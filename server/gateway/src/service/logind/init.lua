@@ -15,7 +15,7 @@ local error_code = require("error_code")
 ---@field codec network.Protocol
 local Login = class()
 
-Login.commands = { handle_request = "handle_request" }
+Login.commands = { handle_request = true }
 
 function Login:ctor()
     self.version = nil

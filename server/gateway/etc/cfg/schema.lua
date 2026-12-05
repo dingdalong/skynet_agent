@@ -1,5 +1,39 @@
 local Schema = {}
 
+function Schema.env(loader)
+    local env = {
+        database = loader.mongo_database_env(),
+    }
+    local center_port = loader.env("APP_CENTER_PORT")
+    local gateway_cluster_port = loader.env("GATEWAY_CLUSTER_PORT")
+    local key_file = loader.env("CLUSTER_KEY_FILE")
+    if center_port or gateway_cluster_port or key_file then
+        env.cluster = {
+            port = gateway_cluster_port and (tonumber(gateway_cluster_port) or gateway_cluster_port) or nil,
+            key_file = key_file,
+        }
+        if center_port or gateway_cluster_port then
+            env.cluster.peers = {
+                center = center_port and ("127.0.0.1:" .. center_port) or nil,
+                gateway = gateway_cluster_port and ("127.0.0.1:" .. gateway_cluster_port) or nil,
+            }
+        end
+    end
+    local max_bytes = loader.env_number("GATEWAY_MAX_MESSAGE_BYTES")
+    local port = loader.env_number("GATEWAY_PORT")
+    local host = loader.env("GATEWAY_HOST")
+    if max_bytes ~= nil or port ~= nil or host then
+        env.agent_gateway = {
+            socket = {
+                max_message_bytes = max_bytes,
+                port = port,
+                host = host,
+            },
+        }
+    end
+    return env
+end
+
 function Schema.normalize(config)
     local loader = require("config.loader")
     local gateway = loader.table_field(config.agent_gateway, "agent_gateway")

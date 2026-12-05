@@ -51,11 +51,11 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@field closed boolean
 local Manager = class()
 Manager.commands = {
-    registration_status = "registration_status",
-    login = "login",
-    http_auth = "http_auth",
-    session = "session",
-    platform_request = "platform_request",
+    registration_status = true,
+    login = true,
+    http_auth = true,
+    session = true,
+    platform_request = true,
 }
 
 local function db(command, ...)

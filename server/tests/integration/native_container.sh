@@ -36,9 +36,12 @@ case "$action" in
                 schema="echo.proto"
                 log_file="$FIXTURE_DIR/echo.log"
             fi
+            ctrl_dir="$FIXTURE_DIR/ctrl-$app"
+            mkdir -p "$ctrl_dir"
             (
                 cd "$app_dir"
                 unset MONGO_ROOT_PASSWORD
+                export NODE_CONTROL_DIR="$ctrl_dir" SKYNET_CFG_OVERRIDE="tests/fixtures/config.lua"
                 export APP_DATABASE_CONFIG="$database" APP_ID="$app" APP_SCHEMA="$schema" APP_REGISTRATION_KEY="$key"
                 status=0
                 ../server_template/3rd/skynet/skynet etc/config </dev/null >>"$log_file" 2>&1 &

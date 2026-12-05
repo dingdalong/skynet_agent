@@ -29,7 +29,7 @@ make check
 ./server/app_center/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
 ```
 
-正式部署前将 `compose.yaml` 中的 `SKYNET_CFG_CHANNEL` 改为 `release`，并在启动环境中导出自己的 `MONGO_ROOT_PASSWORD`。已有 MongoDB 数据卷须使用原口令。
+正式部署前在启动环境中导出自己的 `MONGO_ROOT_PASSWORD`。已有 MongoDB 数据卷须使用原口令。
 
 在另一终端运行 `make dev`。Mac 打开原生客户端，Linux 使用 Chromium 打开命令打印的本机 Web 地址，默认是 `http://127.0.0.1:18788`。
 原生端的本机默认网关是 `ws://127.0.0.1:18787/agent`。Web 固定使用页面同源的 `/agent`，只需填写账号和密码。Agent 自动使用这份身份。

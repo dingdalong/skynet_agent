@@ -5,12 +5,11 @@
 
 ## 部署配置（compose.yaml）
 
-渠道和数据库连接由根目录的 Compose 清单配置。正式部署在启动前设置独立的 MongoDB root 口令。已有数据卷每次启动都要提供原口令。带变量表达式的端口和口令可以用同名 shell 变量覆盖。
+数据库连接与服务端口由根目录的 Compose 清单配置。正式部署在启动前设置独立的 MongoDB root 口令。已有数据卷每次启动都要提供原口令。带变量表达式的端口和口令可以用同名 shell 变量覆盖。
 
 | 变量                   | 用途与可用值                                                                             |
 | ---------------------- | ---------------------------------------------------------------------------------------- |
 | `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent`；`skynet-test-` 前缀留给测试 |
-| `SKYNET_CFG_CHANNEL` | 渠道可选 `develop`、`release`、`test`。在 Compose 清单中指定，开发渠道开启热修监听。 |
 | `AGENT_STORAGE_LIMIT_MIB` | 所有账号统一适用的 Agent 默认云端存储上限，单位 MiB，默认 `10240`，范围 1–4294967295。经 `APP_ENVIRONMENT` 传给 Agent，每个账号分别统计用量。 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
@@ -34,21 +33,25 @@
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work`。部署自定义项目工作卷时传入其容器内挂载路径。 |
 | `AGENT_SANDBOX_BACKEND` | 取 `bubblewrap` 或 `landlock`，其他值在启动时报错。通用配置回退到 `bubblewrap`，日常 Agent 镜像使用 `landlock`。 |
 | `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由部署脚本注入，`APP_SCHEMA` 在应用镜像中设置。 |
+| `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua`。 |
+| `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp`。同容器运行多节点时各自指定独立目录。 |
+| `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `debug_console`，仅供测试与排查使用。 |
 
-## 渠道与配置加载
+## 配置加载顺序
 
-各项目的 `etc/cfg/init.lua` 调用模板的 `config.loader.load(schema)`，根据渠道选择 `channel/<name>.lua`，与 `common.lua` 深度合并并按模板和项目 schema 统一校验。
+各项目的 `etc/cfg/init.lua` 调用模板的 `config.loader.load(schema)`，按 **默认值（`common.lua`）→ 可选覆盖文件（`SKYNET_CFG_OVERRIDE`）→ 环境变量** 的顺序深度合并，并按模板和项目 schema 统一校验。
 配置在进程启动时加载，变更后重启。
 环境变量的读取仅在配置初始化层进行，业务代码通过配置模块获取值。
 
 Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径统一由 `server/server_template/etc/config.path` 提供。各工作池的实例数未指定时取工作线程数，
-也可在渠道配置中分别覆盖。
+也可在覆盖配置文件中分别覆盖。
 
 ### 模板与平台配置
 
 | 配置                                | 可用值与含义                         |
 | ----------------------------------- | ------------------------------------ |
-| `runtime.control_port`              | 1–65535 的整数；控制台仅监听回环地址 |
+| `runtime.control_dir`               | 安全绝对路径（非根目录），默认 `/tmp`，由 `NODE_CONTROL_DIR` 覆盖 |
+| `runtime.debug_console_port`        | 可选的 1–65535 整数，由 `SKYNET_DEBUG_CONSOLE_PORT` 覆盖；仅监听回环地址 |
 | `database.service`                  | 本节点启动的数据库服务名，默认 `database.base` |
 | `cluster.port`、`cluster.peers`、`cluster.key_file`、`cluster.exposed` | 节点集群监听端口、对端节点表、共享密钥路径及暴露命令白名单 |
 | `protocol.agent_gateway_schema_dir` | 非空 schema 目录路径                 |
@@ -58,7 +61,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | `agent_gateway.socket.max_message_bytes` | 65536–4294967295 的整数。单条完整业务消息的字节上限，包含公共帧头。 |
 | `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供 |
 | `app_center.app_environment`        | 按 `app_id` 映射的环境变量对象，由 `APP_ENVIRONMENT` 提供，禁止覆盖平台保留键 |
-| `application.instances`             | 每个应用节点的业务实例数，范围 1–32。容器指定的 `APP_INSTANCES` 优先于渠道默认值 |
+| `application.instances`             | 每个应用节点的业务实例数，范围 1–32。环境变量 `APP_INSTANCES` 优先于覆盖配置文件 |
 | `agent_gateway.instance.client`     | 1–32 的整数                          |
 | `agent_gateway.instance.logind`     | 1–32 的整数                          |
 | `agent_gateway.instance.websocket`  | 1–32 的整数                          |

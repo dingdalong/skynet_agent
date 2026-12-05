@@ -38,10 +38,11 @@ build: template-images
 	@cd "$(REPOSITORY)" && docker compose build gateway app-center
 
 dev-image:
+	@$(MAKE) -C server_template build-image
 	@$(MAKE) -C server_template dev-image
-	@$(MAKE) -C gateway dev-image
-	@$(MAKE) -C app_center dev-image
-	@$(MAKE) -C agent dev-image
+	@$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image
+	@$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image
+	@$(MAKE) -C agent DEV_IMAGE_DEPS=check-submodules dev-image
 	@cd "$(REPOSITORY)" && docker buildx build --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
 
 formatter-image:
@@ -50,11 +51,11 @@ formatter-image:
 test-native:
 	@$(MAKE) -C server_template test-native
 
-test:
-	@$(MAKE) -C server_template test
-	@$(MAKE) -C gateway test
-	@$(MAKE) -C app_center test
-	@$(MAKE) -C agent test
+test: dev-image
+	@$(MAKE) -C server_template DEV_IMAGE_DEP= test
+	@$(MAKE) -C gateway TEST_DEV_IMAGE_DEP= test
+	@$(MAKE) -C app_center TEST_DEV_IMAGE_DEP= test
+	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test
 
 test-protobuf-shared:
 	@$(MAKE) -C server_template test-protobuf-shared
@@ -77,20 +78,24 @@ test-hotfix-watch:
 test-tool-process:
 	@$(MAKE) -C agent test-tool-process
 
-test-agent-gateway: dev-image
+DEV_IMAGE_DEP ?= dev-image
+
+test-agent-gateway: $(DEV_IMAGE_DEP)
 	@sh tests/integration/with_test_mongo.sh \
 		$(DEV_RUN) --network host $(SANDBOX_TEST_OPTIONS) \
 		-e MONGO_HOST -e MONGO_PORT -e MONGO_ROOT_PASSWORD "$(DEV_IMAGE)" \
 		sh integration/agent_gateway_smoke.sh
 
-test-service-control: dev-image
-	@$(MAKE) -C server_template test-shutdown-runtime
+test-service-control: $(DEV_IMAGE_DEP)
 	@sh tests/integration/with_test_mongo.sh \
 		$(DEV_RUN) --network host \
 		-e MONGO_HOST -e MONGO_PORT -e MONGO_ROOT_PASSWORD "$(DEV_IMAGE)" \
 		sh integration/run_with_fake_gateway.sh service_control_probe
 
-test-integration: test-tool-process test-protobuf-shared test-probe-support test-hotfix-runtime test-service-runtime test-hotfix-watch test-agent-gateway test-service-control
+test-integration: dev-image
+	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test-tool-process
+	@$(MAKE) -C server_template DEV_IMAGE_DEP= test-integration
+	@$(MAKE) DEV_IMAGE_DEP= test-agent-gateway test-service-control
 
 check-basic: format-changed check-format test
 check: check-basic test-integration

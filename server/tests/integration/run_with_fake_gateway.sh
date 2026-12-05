@@ -20,7 +20,6 @@ fake_llm_pid=
 server_pid=
 manager_pid=
 probe_pid=
-channel=test
 fake_llm_log="$temp_dir/fake-llm.log"
 server_log="$temp_dir/server.log"
 
@@ -53,26 +52,27 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$temp_dir/server/app_center/deploy"
+mkdir -p "$temp_dir/server/app_center/deploy" "$temp_dir/ctrl-center" "$temp_dir/ctrl-gateway"
 ln -s "$server_root/../common" "$temp_dir/common"
 ln -s "$server_root/server_template" "$temp_dir/server/server_template"
 ln -s "$server_root/gateway" "$temp_dir/server/gateway"
 ln -s "$server_root/agent" "$temp_dir/server/agent"
-for entry in src etc luaclib VERSION appctl; do
+for entry in src etc luaclib tests VERSION appctl; do
     ln -s "$server_root/app_center/$entry" "$temp_dir/server/app_center/$entry"
 done
 cp "$server_root/tests/integration/native_container.sh" "$temp_dir/server/app_center/deploy/container.lua"
 chmod +x "$temp_dir/server/app_center/deploy/container.lua"
 
 if [ "$probe" = service_control_probe ]; then
-    mkdir -p "$temp_dir/server/echo/etc/cfg/channel" "$temp_dir/server/echo/src/service/echo" "$temp_dir/server/echo/proto"
+    mkdir -p "$temp_dir/server/echo/etc/cfg" "$temp_dir/server/echo/tests/fixtures" \
+        "$temp_dir/server/echo/src/service/echo" "$temp_dir/server/echo/proto"
     cp "$server_root/server_template/etc/app/config" "$temp_dir/server/echo/etc/config"
     cp "$server_root/server_template/etc/app/cfg/init.lua" "$temp_dir/server/echo/etc/cfg/init.lua"
     cp "$server_root/server_template/etc/app/cfg/common.lua" "$temp_dir/server/echo/etc/cfg/common.lua"
     cp "$server_root/server_template/etc/app/cfg/schema.lua" "$temp_dir/server/echo/etc/cfg/schema.lua"
-    cat >"$temp_dir/server/echo/etc/cfg/channel/test.lua" <<'EOF'
+    cat >"$temp_dir/server/echo/tests/fixtures/config.lua" <<'EOF'
 return {
-    runtime = { control_port = 18005 },
+    runtime = { debug_console_port = 18005 },
     application = { instances = 1 },
     protocol = { agent_gateway_schema_dir = "proto" },
 }
@@ -107,7 +107,7 @@ if [ -z "$fake_llm_ready" ]; then
     exit 1
 fi
 
-export SKYNET_CFG_CHANNEL="$channel"
+export SKYNET_CFG_OVERRIDE="tests/fixtures/config.lua"
 export AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
 export APP_CENTER_PORT=19881
 export GATEWAY_CLUSTER_PORT=19882
@@ -120,11 +120,13 @@ if [ "$probe" = service_control_probe ]; then
 fi
 
 start_center() {
-    (cd "$temp_dir/server/app_center" && exec ../server_template/3rd/skynet/skynet etc/config) \
+    rm -f "$temp_dir/ctrl-center/skynet-ready"
+    (cd "$temp_dir/server/app_center" && NODE_CONTROL_DIR="$temp_dir/ctrl-center" \
+        exec ../server_template/3rd/skynet/skynet etc/config) \
         >>"$temp_dir/center.log" 2>&1 &
     manager_pid=$!
     attempt=0
-    until grep -q '启动完成' "$temp_dir/center.log" && nc -z 127.0.0.1 "$APP_CENTER_PORT"; do
+    until [ -f "$temp_dir/ctrl-center/skynet-ready" ] && nc -z 127.0.0.1 "$APP_CENTER_PORT"; do
         attempt=$((attempt + 1))
         [ "$attempt" -lt 100 ] && kill -0 "$manager_pid" || { cat "$temp_dir/center.log" >&2; return 1; }
         sleep 0.1
@@ -143,7 +145,8 @@ if [ "$probe" = service_control_probe ]; then
 fi
 
 start_gateway() {
-    (cd "$temp_dir/server/gateway" && exec ../server_template/3rd/skynet/skynet etc/config) >"$server_log" 2>&1 &
+    (cd "$temp_dir/server/gateway" && NODE_CONTROL_DIR="$temp_dir/ctrl-gateway" \
+        exec ../server_template/3rd/skynet/skynet etc/config) >"$server_log" 2>&1 &
     server_pid=$!
 }
 start_gateway

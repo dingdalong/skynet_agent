@@ -34,10 +34,14 @@ local Fragments = require("network.fragments")
 local Center = class()
 
 Center.commands = {
-    directory = "directory",
-    register = "register",
-    submit = "submit",
-    request = "request",
+    directory = true,
+    register = true,
+    submit = true,
+    request = true,
+}
+Center.closing_commands = {
+    directory = true,
+    register = true,
 }
 
 function Center:ctor()
@@ -386,11 +390,6 @@ function Center:request(_, key, boot, generation, identity, _, body)
 end
 
 function Center:close()
-    self.closed = true
-    return true
-end
-
-function Center:prepare_close()
     self.freezing = true
     local succeeded = true
     for id, app in pairs(self.apps) do

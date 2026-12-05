@@ -20,7 +20,8 @@ COPY --from=build /opt/skynet/server/gateway/luaclib/user_credentials.so ./luacl
 COPY server/gateway/etc ./etc
 COPY server/gateway/src ./src
 COPY server/gateway/VERSION ./VERSION
-RUN sh ../server_template/deploy/stamp-version.sh VERSION
+RUN ../server_template/bin/lua ../server_template/deploy/check_modules.lua \
+    && sh ../server_template/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
 
 FROM ${TEMPLATE_DEV_IMAGE} AS dev

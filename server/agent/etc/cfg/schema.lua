@@ -1,7 +1,39 @@
 local Schema = {}
 
-function Schema.normalize(config, common)
-    require("config.loader").normalize_application(config, common)
+function Schema.env(loader)
+    local env = {
+        application = loader.application_env(),
+        cluster = loader.app_cluster_env(),
+    }
+    local storage_limit = loader.env_number("AGENT_STORAGE_LIMIT_MIB")
+    local project_containers = loader.env("AGENT_PROJECT_CONTAINERS")
+    local sandbox_backend = loader.env("AGENT_SANDBOX_BACKEND")
+    local tcp_ports = loader.env("AGENT_TOOL_TCP_PORTS")
+    local web_host_port = loader.env_number("WEB_CLIENT_PORT")
+    local workspace_root = loader.env("AGENT_WORKSPACE_ROOT")
+    if storage_limit ~= nil or project_containers or sandbox_backend or tcp_ports or web_host_port ~= nil or workspace_root then
+        env.agent = {
+            storage_limit_mib = storage_limit,
+        }
+        if project_containers or sandbox_backend or tcp_ports or web_host_port ~= nil or workspace_root then
+            local containers
+            if project_containers ~= nil then
+                containers = project_containers == "1"
+            end
+            env.agent.tools = {
+                project_containers = containers,
+                sandbox_backend = sandbox_backend,
+                tcp_ports = tcp_ports,
+                web_host_port = web_host_port,
+                workspace_root = workspace_root,
+            }
+        end
+    end
+    return env
+end
+
+function Schema.normalize(config)
+    require("config.loader").normalize_application(config)
 end
 
 function Schema.validate(config, loader)

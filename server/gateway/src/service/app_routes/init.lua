@@ -21,10 +21,10 @@ local Pool = require("helper.service_pool")
 local Routes = class()
 
 Routes.commands = {
-    subscribe = "subscribe",
-    request = "request",
-    update = "update",
-    publish = "publish"
+    subscribe = true,
+    request = true,
+    update = true,
+    publish = true,
 }
 
 function Routes:ctor()

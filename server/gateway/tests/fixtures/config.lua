@@ -1,8 +1,8 @@
 return {
-    runtime = { control_port = 18001 },
+    runtime = { debug_console_port = 18001 },
     agent_gateway = {
         socket = {
-            port = tonumber(os.getenv("GATEWAY_PORT") or "18791"),
+            port = 18791,
         },
         instance = {
             client = 2,

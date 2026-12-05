@@ -29,7 +29,8 @@ COPY server/agent/etc ./etc
 COPY server/agent/src ./src
 COPY server/agent/deploy/project ./deploy/project
 COPY server/agent/VERSION ./VERSION
-RUN ../server_template/bin/lua ../server_template/deploy/check_protocol.lua agent agent/schema.proto
+RUN ../server_template/bin/lua ../server_template/deploy/check_protocol.lua agent agent/schema.proto \
+    && ../server_template/bin/lua ../server_template/deploy/check_modules.lua
 RUN sh ../server_template/deploy/stamp-version.sh VERSION
 USER 65532:65532
 CMD ["etc/config"]
@@ -65,6 +66,9 @@ USER 65532:65532
 ENTRYPOINT ["node", "/opt/skynet/browser/daemon.mjs"]
 
 FROM ${TEMPLATE_DEV_IMAGE} AS dev
+RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 WORKDIR /opt/skynet/server/agent
 COPY --from=build /tmp/workspace-sandbox /tmp/workspace-sandbox
 COPY --from=build /opt/skynet/server/agent/bin/agent_worker ./bin/agent_worker

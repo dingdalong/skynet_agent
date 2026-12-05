@@ -83,25 +83,33 @@ copy_hotfix_files() {
         esac
     done
 }
-# 写入请求文件并等待节点按请求编号写回结果，结果依次是请求编号、状态和说明。
+# 写入请求文件并在容器内单次轮询等待节点写回结果，结果依次是请求编号、状态和说明。
 send_hotfix_request() {
     sequence=$((${sequence:-0} + 1))
     token="$(date +%s)-$$-$sequence"
-    docker exec "$id" rm -f /tmp/skynet-hotfix-result
-    printf '%s%s\n' "$token" "$request" |
-        docker exec -i "$id" sh -c 'cat >/tmp/skynet-hotfix.tmp && mv /tmp/skynet-hotfix.tmp /tmp/skynet-hotfix'
-    attempt=0
-    while :; do
-        result=$(docker exec "$id" cat /tmp/skynet-hotfix-result 2>/dev/null || :)
-        [ "$(printf '%s\n' "$result" | sed -n 1p)" = "$token" ] && break
-        attempt=$((attempt + 1))
-        [ "$attempt" -lt 100 ] || {
-            echo "等待 $target 热修结果超时，请查看节点日志确认各服务和容器内源码的状态" >&2
-            exit 1
-        }
-        sleep 0.2
-    done
-    docker exec "$id" rm -f /tmp/skynet-hotfix-result
+    if ! result=$(printf '%s%s\n' "$token" "$request" | docker exec -i "$id" sh -eu -c '
+        token=$1
+        rm -f /tmp/skynet-hotfix-result
+        cat >/tmp/skynet-hotfix.tmp
+        mv /tmp/skynet-hotfix.tmp /tmp/skynet-hotfix
+        attempt=0
+        while :; do
+            if [ -f /tmp/skynet-hotfix-result ]; then
+                body=$(cat /tmp/skynet-hotfix-result 2>/dev/null || :)
+                if [ "$(printf "%s\n" "$body" | sed -n 1p)" = "$token" ]; then
+                    printf "%s\n" "$body"
+                    rm -f /tmp/skynet-hotfix-result
+                    exit 0
+                fi
+            fi
+            attempt=$((attempt + 1))
+            [ "$attempt" -lt 100 ] || exit 1
+            sleep 0.2
+        done
+    ' sh "$token"); then
+        echo "等待 $target 热修结果超时，请查看节点日志确认各服务和容器内源码的状态" >&2
+        exit 1
+    fi
     status=$(printf '%s\n' "$result" | sed -n 2p)
     summary=$(printf '%s\n' "$result" | sed 1,2d)
 }

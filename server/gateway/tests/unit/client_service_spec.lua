@@ -62,7 +62,7 @@ describe("网关客户端路由服务", function()
                         }
                     end
                     if command == "request" then
-                        local generation, identity, conn_id, body, draining, key = ...
+                        local key, generation, identity, conn_id, body, draining = ...
                         app_requests[#app_requests + 1] = {
                             address = address,
                             generation = generation,
@@ -128,7 +128,7 @@ describe("网关客户端路由服务", function()
     end)
 
     it("并发请求共享用户上下文，断开连接后丢弃迟到响应并通知应用断线", function()
-        rpc_call_override = function(address, command, generation, identity, conn_id, body, draining, key)
+        rpc_call_override = function(address, command, key, generation, identity, conn_id, body, draining)
             if command ~= "request" then return false end
             app_requests[#app_requests + 1] = {
                 address = address,
@@ -159,7 +159,8 @@ describe("网关客户端路由服务", function()
         assert.are.equal("reply:ping", events[1].body)
         assert.are.equal(1, #disconnects)
         assert.are.equal(50, disconnects[1].address)
-        assert.are.equal("a", disconnects[1].args[3])
+        assert.are.equal("app-key", disconnects[1].args[1])
+        assert.are.equal("a", disconnects[1].args[4])
     end)
 
     it("应用请求失败返回路由错误并保留登录身份，恢复后可重试", function()
