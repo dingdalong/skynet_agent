@@ -1,12 +1,21 @@
-local _, module_file = ...
 local class = require("class")
 local cjson = require("cjson")
 local Arguments = require("agent.tools.arguments")
-local lfs = require("lfs")
-local Runtime = require("agent.tools.runtime")
 local Judge = require("agent.permission.llm_judge")
 local rules = require("agent.permission.rules")
 local log = require("log")
+
+local TOOL_DISPLAY_BUDGET = 32 * 1024
+local PATCH_DIFF_MAX_BYTES = 24 * 1024
+local TRUNCATED_MARKER = "\n…（展示已截断）"
+
+---内置工具静态注册列表（按名称排序，避免运行时扫描目录）。
+local builtin_modules = {
+    "agent.tools.buildin.apply_patch",
+    "agent.tools.buildin.browser",
+    "agent.tools.buildin.exec_command",
+    "agent.tools.buildin.write_stdin",
+}
 
 ---@class agent.ToolConfig
 ---@field sandbox_backend ("bubblewrap"|"landlock")?
@@ -50,7 +59,7 @@ local log = require("log")
 ---@field unified_diff string
 
 ---@class agent.ToolRegistry
----@field specs table[] 按模块文件名排序的模型描述
+---@field specs table[] 按静态注册顺序排列的模型描述
 ---@field by_name table<string, table> 工具名到模块表，热修后从表中取方法
 
 ---@class agent.Tools
@@ -60,7 +69,7 @@ local log = require("log")
 ---@field permission agent.PermissionConfig
 ---@field owner agent.session.AgentSession?
 ---@field session_id string
----@field runtime agent.ToolRuntime
+---@field runtime agent.tools.runtime.Server
 ---@field judge agent.PermissionJudge
 local Tools = class()
 
@@ -70,7 +79,7 @@ function Tools:ctor(options, llm_config)
     self.registry = options.tool_registry
     self.root, self.config, self.permission = options.workspace, options.tools, options.permission
     self.owner, self.session_id = options.owner, options.session_id
-    self.runtime = Runtime.new(options)
+    self.runtime = require("agent.tools.runtime.server"):new(options)
     self.judge = Judge:new(llm_config, self.permission, options.prompt_templates)
 end
 
@@ -78,37 +87,156 @@ function Tools:set_llm(llm_config)
     self.judge:set_llm(llm_config)
 end
 
----按文件名排序，每个服务实例首次使用时构建完整注册表。
----@return agent.ToolRegistry
-function Tools.discover()
-    local directory = module_file:match("^(.*/)") .. "buildin"
-    local files = {}
-    for file in lfs.dir(directory) do
-        if file:match("%.lua$") and lfs.symlinkattributes(directory .. "/" .. file, "mode") == "file" then
-            files[#files + 1] = file
+---按 UTF-8 字符边界安全截断文本，确保总字节数不超过 max_bytes。
+---@param text string?
+---@param max_bytes integer
+---@param marker string?
+---@return string, boolean
+function Tools.truncate_utf8(text, max_bytes, marker)
+    if type(text) ~= "string" then return "", false end
+    if #text <= max_bytes then return text, false end
+    marker = marker or TRUNCATED_MARKER
+    if max_bytes <= #marker then return "", true end
+    local keep = max_bytes - #marker
+    local cut = keep
+    while cut > 0 do
+        local byte = text:byte(cut)
+        if byte < 128 then
+            break
+        elseif byte >= 192 then
+            local char_len = byte < 224 and 2 or byte < 240 and 3 or 4
+            if cut + char_len - 1 <= keep then
+                cut = cut + char_len - 1
+            else
+                cut = cut - 1
+            end
+            break
+        end
+        cut = cut - 1
+    end
+    return text:sub(1, cut) .. marker, true
+end
+
+---@param diffs agent.PatchFileDiff[]?
+---@return integer
+local function patch_diffs_size(diffs)
+    if type(diffs) ~= "table" then return 0 end
+    local bytes = 0
+    for _, file in ipairs(diffs) do
+        bytes = bytes + #(file.path or "") + #(file.operation or "")
+            + #(file.move_to or "") + #(file.unified_diff or "") + 32
+    end
+    return bytes
+end
+
+---限制单条工具展示副本（参数、输出、diff 合计 ≤ 32 KiB），只作用于展示记录，不修改模型上下文。
+---@param record agent.ToolCall
+---@param budget integer?
+---@return agent.ToolCall
+function Tools.cap_tool_display(record, budget)
+    local limit = budget or TOOL_DISPLAY_BUDGET
+    local copy = table.deep_copy(record)
+    if type(copy.permission_reason) == "string" and #copy.permission_reason > 2048 then
+        copy.permission_reason = Tools.truncate_utf8(copy.permission_reason, 2048)
+    end
+    if type(copy.error) == "string" and #copy.error > 2048 then
+        copy.error = Tools.truncate_utf8(copy.error, 2048)
+    end
+    local changed_bytes = 0
+    if type(copy.changed_files) == "table" and #copy.changed_files > 0 then
+        local kept = {}
+        for _, path in ipairs(copy.changed_files) do
+            local size = #(path or "") + 8
+            if changed_bytes + size > 4096 then
+                copy.truncated = true
+                break
+            end
+            kept[#kept + 1] = path
+            changed_bytes = changed_bytes + size
+        end
+        copy.changed_files = kept
+    end
+    local fixed = #(copy.id or "") + #(copy.name or "") + #(copy.status or "")
+        + #(copy.permission_reason or "") + #(copy.permission_mode or "")
+        + #(copy.error or "") + #(copy.process_id or "") + #(copy.run_id or "")
+        + #(copy.working_directory or "") + changed_bytes + 256
+    local remaining = math.max(512, limit - fixed)
+    local args_len = type(copy.arguments) == "string" and #copy.arguments or 0
+    local out_len = type(copy.output) == "string" and #copy.output or 0
+    local diff_len = patch_diffs_size(copy.patch_diffs)
+    if args_len + out_len + diff_len <= remaining then
+        return copy
+    end
+    if type(copy.patch_diffs) == "table" and #copy.patch_diffs > 0 then
+        local diff_budget = math.floor(remaining * 0.5)
+        local kept, used = {}, 0
+        for _, file in ipairs(copy.patch_diffs) do
+            local size = #(file.path or "") + #(file.operation or "")
+                + #(file.move_to or "") + #(file.unified_diff or "") + 32
+            if used + size > diff_budget then
+                copy.patch_diff_omitted = true
+                break
+            end
+            kept[#kept + 1] = file
+            used = used + size
+        end
+        if #kept == 0 then
+            copy.patch_diffs = nil
+            copy.patch_diff_omitted = true
+        else
+            copy.patch_diffs = kept
+        end
+        diff_len = used
+    end
+    local left = math.max(0, remaining - diff_len)
+    if args_len + out_len > left then
+        local half = math.floor(left / 2)
+        local args_cap, out_cap
+        if args_len <= half then
+            args_cap = args_len
+            out_cap = left - args_cap
+        elseif out_len <= half then
+            out_cap = out_len
+            args_cap = left - out_cap
+        else
+            args_cap = half
+            out_cap = left - half
+        end
+        if args_len > args_cap then
+            copy.arguments = Tools.truncate_utf8(copy.arguments, args_cap)
+            copy.truncated = true
+        end
+        if out_len > out_cap then
+            copy.output = Tools.truncate_utf8(copy.output, out_cap)
+            copy.truncated = true
         end
     end
-    table.sort(files)
+    return copy
+end
+
+---静态加载内置工具列表并校验声明，构建服务内共享注册表。
+---@param modules string[]?
+---@return agent.ToolRegistry
+function Tools.discover(modules)
+    local list = modules or builtin_modules
     local registry = { specs = {}, by_name = {} }
-    for _, file in ipairs(files) do
-        local path = directory .. "/" .. file
-        local module = "agent.tools.buildin." .. assert(file:match("^([%w_]+)%.lua$"), "工具模块文件名无效: " .. path)
+    for _, module in ipairs(list) do
         local ok, tool = pcall(require, module)
-        assert(ok, "工具加载失败 " .. path .. ": " .. tostring(tool))
+        assert(ok, "工具加载失败 " .. module .. ": " .. tostring(tool))
         assert(type(tool) == "table" and type(tool.prepare) == "function" and type(tool.execute) == "function",
-            "工具缺少 prepare 或 execute 方法: " .. path)
-        Arguments.check_spec(tool.spec, path)
+            "工具缺少 prepare 或 execute 方法: " .. module)
+        Arguments.check_spec(tool.spec, module)
         local name = tool.spec.name
-        assert(not registry.by_name[name], "工具名重复: " .. name .. " (" .. path .. ")")
+        assert(not registry.by_name[name], "工具名重复: " .. name .. " (" .. module .. ")")
         registry.by_name[name] = tool
         registry.specs[#registry.specs + 1] = tool.spec
     end
-    log.info("agent.tools", "discover", "内置工具目录=%s 工具数=%d", directory, #files)
+    log.info("agent.tools", "discover", "已注册静态内置工具数=%d", #list)
     return registry
 end
 
 function Tools:publish(run, record)
-    if self.owner then self.owner:_on_tool_update(run.message_id, record) end
+    if self.owner then self.owner:_on_tool_update(run.message_id, Tools.cap_tool_display(record)) end
 end
 
 local function patch_diffs(value)
@@ -122,7 +250,7 @@ local function patch_diffs(value)
             return nil
         end
         bytes = bytes + #file.path + #(file.move_to or "") + #file.unified_diff + 32
-        if bytes > 60 * 1024 then return nil end
+        if bytes > PATCH_DIFF_MAX_BYTES then return nil end
     end
     return value
 end

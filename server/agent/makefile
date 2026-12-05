@@ -1,13 +1,13 @@
 PROJECT_NAME := agent
 APP_PROJECT ?= $(or $(COMPOSE_PROJECT_NAME),skynet-agent)
 AGENT_IMAGE ?= skynet-agent-app:local
-DEV_IMAGE_DEPS := check-submodules template-build-image template-dev-image
+DEV_IMAGE_DEPS := template-build-image template-dev-image
 POST_TEST_CMD = @$(DEV_RUN) "$(DEV_IMAGE)" sh -eu -c 'node --test tests/unit/*_test.mjs'
 SANDBOX_TEST_OPTIONS := --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined
 
 include ../server_template/project.mk
 
-.PHONY: help check-submodules build-agent build-project-executor build-agent-browser build test-tool-process
+.PHONY: help build-agent build-project-executor build-agent-browser build test-tool-process
 
 help:
 	@printf '%s\n' \
@@ -19,10 +19,7 @@ help:
 		"  make test                     运行 Agent 离线单元测试（Lua + 浏览器 Node）" \
 		"  make test-tool-process        运行 Agent 工具沙盒集成测试"
 
-check-submodules:
-	@cd "$(REPOSITORY)" && sh server/agent/deploy/check-submodules.sh
-
-build-agent: check-submodules template-images
+build-agent: template-images
 	@cd "$(REPOSITORY)" && docker buildx build --load --provenance=false \
 		-f server/agent/Dockerfile --target agent -t "$(AGENT_IMAGE)" .
 

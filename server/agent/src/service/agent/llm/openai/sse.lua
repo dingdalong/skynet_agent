@@ -1,15 +1,22 @@
 local cjson = require("cjson").new()
 cjson.decode_array_with_array_mt(true)
 local class = require("class")
+local Run = require("agent.run")
 
 ---@class agent.llm.openai.sse.Event
 ---@field type? string
 ---@field delta? string
+---@field text? string
+---@field item? table
+---@field output_index? integer
+---@field content_index? integer
+---@field summary_index? integer
 ---@field response? table
 ---@field error? string|table
 ---@field message? string
 
 ---@class agent.llm.openai.sse.Parser
+---@field new fun(self: agent.llm.openai.sse.Parser, on_event: fun(event: agent.llm.openai.sse.Event)): agent.llm.openai.sse.Parser
 ---@field on_event fun(event: agent.llm.openai.sse.Event)
 ---@field buffer string
 ---@field data_lines string[]
@@ -33,10 +40,10 @@ local function dispatch(parser)
     if data ~= "[DONE]" then
         local ok, event = pcall(cjson.decode, data)
         if not ok then
-            error("SSE data 不是合法 JSON: " .. tostring(event), 0)
+            error(Run.error("llm_sse_invalid_json", "SSE data 不是合法 JSON: " .. tostring(event)), 0)
         end
         if type(event) ~= "table" then
-            error("SSE data 必须是 JSON 对象", 0)
+            error(Run.error("llm_sse_invalid_object", "SSE data 必须是 JSON 对象"), 0)
         end
         if event.type == nil and parser.event_name then
             event.type = parser.event_name
@@ -103,7 +110,7 @@ end
 ---@return string?
 function sse.Parser:feed(chunk, err)
     if err then
-        error("SSE 流读取失败: " .. tostring(err), 0)
+        error(Run.error("llm_sse_read_failed", "SSE 流读取失败: " .. tostring(err)), 0)
     end
     if self.finished then
         return chunk
@@ -133,15 +140,6 @@ function sse.Parser:ctor(on_event)
     self.data_lines = {}
     self.event_name = nil
     self.finished = false
-end
-
----@param on_event fun(event: agent.llm.openai.sse.Event)
----@return agent.llm.openai.ltn12.Filter
-function sse.create_stream_filter(on_event)
-    local parser = require("agent.llm.openai.sse").Parser:new(on_event)
-    return function(chunk, err)
-        return parser:feed(chunk, err)
-    end
 end
 
 return sse

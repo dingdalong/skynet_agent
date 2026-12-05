@@ -1,6 +1,2 @@
 template_root = "../server_template/"
 include "../../server_template/etc/config.path"
-
-lua_path = lua_path .. ";" ..
-    root .. "3rd/lua-openai/?.lua;" .. root .. "3rd/lua-openai/?/init.lua;" ..
-    root .. "3rd/tableshape/?.lua;" .. root .. "3rd/tableshape/?/init.lua"

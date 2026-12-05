@@ -7,6 +7,7 @@ local error_code = require("error_code")
 
 ---@class agent.Service
 ---@field users table<string, agent.App>
+---@field locks table<string, function>
 ---@field tool_registry agent.ToolRegistry?
 ---@field templates agent.PromptTemplates?
 ---@field available boolean
@@ -68,7 +69,7 @@ function AgentService:_handle(context, identity, id, name, args, draining)
         self.users[identity.username] = app
     end
     if app.project_catalog.pending then require("agent.projects").finish(app) end
-    local session = app.chat.sessions[args.session_id]
+    local session = app.sessions[args.session_id]
     if session and (session.unloaded or session.storage_failed and not session.run) then
         if not pcall(Store.reload, app, session) then
             return { ret = error_code.call_fail, error = { message = "会话读取失败，请重试", retryable = true } }
@@ -83,9 +84,8 @@ function AgentService:_handle(context, identity, id, name, args, draining)
     }
 end
 
-function AgentService:disconnect(context, identity, id)
-    local app = self:_user(identity, context.source)
-    if app then app:disconnect(id) end
+function AgentService:disconnect(context, identity)
+    self:_user(identity, context.source)
 end
 
 function AgentService:close()
@@ -102,7 +102,7 @@ function AgentService:close()
     end
     for _, app in pairs(self.users) do
         while next(app.pending_runs) do skynet.sleep(1) end
-        if not app.chat:close() then succeeded = false end
+        if not app:close() then succeeded = false end
     end
     for _, run in ipairs(runs) do
         if run.close_error then

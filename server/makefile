@@ -42,7 +42,7 @@ dev-image:
 	@$(MAKE) -C server_template dev-image
 	@$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image
 	@$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image
-	@$(MAKE) -C agent DEV_IMAGE_DEPS=check-submodules dev-image
+	@$(MAKE) -C agent DEV_IMAGE_DEPS= dev-image
 	@cd "$(REPOSITORY)" && docker buildx build --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
 
 formatter-image:

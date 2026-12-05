@@ -22,7 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends git python3 \
     && install -d -o 65532 -g 65532 /work /run/skynet-web-host
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
 COPY --from=build /opt/skynet/server/agent/bin/agent_worker ./bin/agent_worker
-COPY server/agent/3rd ./3rd
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
 COPY server/agent/etc ./etc
@@ -74,7 +73,6 @@ COPY --from=build /tmp/workspace-sandbox /tmp/workspace-sandbox
 COPY --from=build /opt/skynet/server/agent/bin/agent_worker ./bin/agent_worker
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
-COPY server/agent/3rd ./3rd
 COPY server/agent/etc ./etc
 COPY server/agent/src ./src
 COPY server/agent/deploy ./deploy

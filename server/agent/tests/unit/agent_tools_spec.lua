@@ -26,41 +26,22 @@ describe("Agent 工作区与内置工具", function()
     end)
 
     it("移除云端项目时仅删除当前账号的目录和其中的链接", function()
-        local path = workspace.create(root, "a", "demo")
-        local other = workspace.create(root, "b", "demo")
+        local key = string.rep("a", 32)
+        local path = workspace.create(root, "a", key)
+        local other = workspace.create(root, "b", key)
         local marker = other .. "/keep"
         filesystem.atomic_write(marker, "keep", true)
         assert(lfs.link(other, path .. "/link", true))
-        workspace.remove(root, "a", "demo")
-        workspace.remove(root, "a", "demo")
+        workspace.remove(root, "a", key)
+        workspace.remove(root, "a", key)
         assert.is_nil(lfs.attributes(path))
         assert.equal("keep", filesystem.read_file(marker, 8))
     end)
 
-    describe("从服务目录自动注册工具", function()
-        local scope, old_path, directory, Tools
-        local fixture = [[
-            return {
-                spec = { type = "function", name = "probe", description = "工具发现探针",
-                    parameters = { type = "object", properties = {} } },
-                prepare = function(action) action.cwd = action.workspace end,
-                execute = function(action) return { ok = true, output = action.cwd } end,
-            }
-        ]]
+    describe("静态注册内置工具与展示上限", function()
+        local scope, Tools
 
         before_each(function()
-            old_path = package.path
-            local entry = assert(filesystem.realpath(assert(package.searchpath("agent.tools", old_path))))
-            local source = entry:match("^(.*/)")
-            directory = root .. "/agent/tools/buildin/"
-            workspace.mkdir(directory:sub(1, -2))
-            filesystem.atomic_write(root .. "/agent/tools/init.lua", filesystem.read_file(entry, 65536), true)
-            for file in lfs.dir(source .. "buildin") do
-                if file:match("%.lua$") then
-                    filesystem.atomic_write(directory .. file, filesystem.read_file(source .. "buildin/" .. file, 65536),
-                        true)
-                end
-            end
             scope = Scope.new({
                 ["agent.tools"] = false,
                 skynet = {},
@@ -69,36 +50,81 @@ describe("Agent 工作区与内置工具", function()
                 ["agent.permission.llm_judge"] = {
                     new = function()
                         return { decide = function() return true end }
-                    end
+                    end,
                 },
                 log = { info = function() end, failure = function() end },
             })
-            package.path = root .. "/?.lua;" .. root .. "/?/init.lua;" .. old_path
             Tools = require("agent.tools")
         end)
         after_each(function()
-            package.path = old_path
             if scope then scope:restore() end
         end)
 
-        it("新增模块按文件名排序，按声明名调度且执行时读取当前方法", function()
-            filesystem.atomic_write(directory .. "middle.lua", fixture, true)
+        it("静态注册按固定顺序加载内置工具，并支持热修动态查找方法", function()
             local registry = Tools.discover()
             local names = {}
             for _, spec in ipairs(registry.specs) do names[#names + 1] = spec.name end
-            assert.are.same({ "apply_patch", "browser", "exec_command", "probe", "write_stdin" }, names)
-            local tools = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
+            assert.are.same({ "apply_patch", "browser", "exec_command", "write_stdin" }, names)
+
+            local probe = {
+                spec = {
+                    type = "function",
+                    name = "probe",
+                    description = "工具注册探针",
+                    parameters = { type = "object", properties = {} },
+                },
+                prepare = function(action) action.cwd = action.workspace end,
+                execute = function(action) return { ok = true, output = action.cwd } end,
+            }
+            local custom_scope = Scope.new({ ["agent.tools.buildin.probe"] = probe })
+            local custom_registry = Tools.discover({
+                "agent.tools.buildin.apply_patch",
+                "agent.tools.buildin.probe",
+            })
+            local tools = Tools:new({ tool_registry = custom_registry, workspace = root, tools = {}, permission = {} },
+                {})
             local call = { name = "probe", arguments = "{}" }
             assert.are.equal(root, tools:execute(call, {}, {}, {}).output)
             local effects = 0
-            require("agent.tools.buildin.middle").execute = function()
-                effects = effects + 1; return { ok = true }
+            probe.execute = function()
+                effects = effects + 1
+                return { ok = true }
             end
             assert.is_false(tools:execute(call, {}, { cancelled = true }, {}).ok)
             assert.are.equal(0, effects)
             assert.is_true(tools:execute(call, {}, {}, {}).ok)
             assert.are.equal(1, effects)
             assert.matches("未知工具", tools:execute({ name = "unknown", arguments = "{}" }, {}, {}, {}).error)
+            custom_scope:restore()
+        end)
+
+        it("单条工具展示副本按 UTF-8 边界裁剪至 32 KiB 以内", function()
+            local truncated, cut = Tools.truncate_utf8("你好世界", 28)
+            assert.is_false(cut)
+            assert.are.equal("你好世界", truncated)
+            local short, was_cut = Tools.truncate_utf8(string.rep("中", 100), 40)
+            assert.is_true(was_cut)
+            assert.is_true(#short <= 40)
+            assert.is_truthy(utf8.len(short))
+
+            local record = {
+                id = "t1",
+                name = "apply_patch",
+                arguments = '{"patch":"' .. string.rep("参", 20000) .. '"}',
+                output = string.rep("输", 20000),
+                status = "completed",
+                patch_diffs = {
+                    { path = "a.lua", operation = "update", unified_diff = string.rep("+line\n", 5000) },
+                },
+            }
+            local capped = Tools.cap_tool_display(record)
+            assert.is_true(capped.truncated)
+            assert.is_true(capped.patch_diff_omitted)
+            assert.is_truthy(utf8.len(capped.arguments))
+            assert.is_truthy(utf8.len(capped.output))
+            assert.is_true(#capped.arguments + #capped.output <= 32 * 1024)
+            -- 原记录未被原地修改。
+            assert.is_true(#record.output > 32 * 1024)
         end)
 
         it("只把执行差异交给工具展示记录，不放进模型结果", function()
@@ -237,32 +263,63 @@ describe("Agent 工作区与内置工具", function()
         end)
 
         for _, invalid in ipairs({
-            { fixture:gsub('name = "probe"', 'name = "exec_command"'), "工具名重复" },
-            { fixture:gsub("prepare = function", "other = function"), "工具缺少 prepare 或 execute" },
-            { fixture:gsub("properties = {}", 'properties = { arg = { type = "invalid" } }'), "工具参数类型无效" },
-            { 'error("fixture load error")', "fixture load error" },
+            {
+                {
+                    spec = { type = "function", name = "exec_command", description = "重复", parameters = { type = "object", properties = {} } },
+                    prepare = function() end,
+                    execute = function() end,
+                },
+                "工具名重复",
+            },
+            {
+                {
+                    spec = { type = "function", name = "probe", description = "缺少方法", parameters = { type = "object", properties = {} } },
+                    execute = function() end,
+                },
+                "工具缺少 prepare 或 execute",
+            },
+            {
+                {
+                    spec = {
+                        type = "function",
+                        name = "probe",
+                        description = "非法参数",
+                        parameters = { type = "object", properties = { arg = { type = "invalid" } } },
+                    },
+                    prepare = function() end,
+                    execute = function() end,
+                },
+                "工具参数类型无效",
+            },
         }) do
-            it("注册失败报告文件与原因: " .. invalid[2], function()
-                filesystem.atomic_write(directory .. "wrong.lua", invalid[1], true)
-                local ok, message = pcall(Tools.discover)
+            it("注册失败报告模块与原因: " .. invalid[2], function()
+                local bad_scope = Scope.new({ ["agent.tools.buildin.wrong"] = invalid[1] })
+                local ok, message = pcall(Tools.discover, {
+                    "agent.tools.buildin.exec_command",
+                    "agent.tools.buildin.wrong",
+                })
+                bad_scope:restore()
                 assert.is_false(ok)
-                assert.matches("wrong.lua", message, 1, true)
+                assert.matches("wrong", message, 1, true)
                 assert.matches(invalid[2], message, 1, true)
             end)
         end
     end)
 
-    it("账号隔离，同名项目复用目录和文件", function()
-        local a = workspace.create(root, "a/../b", "session-a")
-        local b = workspace.create(root, "A/../b", "session-a")
-        local project = workspace.create(root, "a/../b", "中文 项目")
+    it("账号隔离，项目统一按 32 位存储键落在 projects-by-id 下", function()
+        local key1 = string.rep("1", 32)
+        local key2 = string.rep("2", 32)
+        local a = workspace.create(root, "a/../b", key1)
+        local b = workspace.create(root, "A/../b", key1)
+        local project = workspace.create(root, "a/../b", key2)
         filesystem.atomic_write(project .. "/sample", "保留", true)
-        assert.are.equal(project, workspace.create(root, "a/../b", "中文 项目"))
-        assert.are.equal("保留", filesystem.read_file(workspace.existing(root, "a/../b", "中文 项目") .. "/sample", 32))
-        assert.same({ "session-a", "中文 项目" }, workspace.list(root, "a/../b"))
-        assert.same({}, workspace.list(root, "another"))
-        for _, invalid in ipairs({ "", ".", "..", "../outside", "a/b", "  " }) do
+        assert.are.equal(project, workspace.create(root, "a/../b", key2))
+        assert.are.equal("保留", filesystem.read_file(workspace.existing(root, "a/../b", key2) .. "/sample", 32))
+        for _, invalid in ipairs({ "", ".", "..", "../outside", "a/b", "short", string.rep("z", 32) }) do
             assert.has_error(function() workspace.create(root, "a/../b", invalid) end)
+        end
+        for _, bad_name in ipairs({ "", ".", "..", "../outside", "a/b", "  " }) do
+            assert.is_falsy(workspace.valid_name(bad_name))
         end
         assert.is_true(workspace.inside(a, root))
         assert.are_not.equal(a:lower(), b:lower())
@@ -273,8 +330,8 @@ describe("Agent 工作区与内置工具", function()
     it("已登记的项目按账号和存储键持久化，显示名不参与目录定位", function()
         local storage = string.rep("a", 32)
         local item = { id = "project/" .. storage, cloud_project = "测试呀", storage_key = storage }
-        local a = workspace.create(root, "A", item.cloud_project, storage)
-        local b = workspace.create(root, "B", item.cloud_project, storage)
+        local a = workspace.create(root, "A", storage)
+        local b = workspace.create(root, "B", storage)
         assert.are_not.equal(a, b)
         assert.are.equal("测试呀", workspace.binding(root, "A", item).project_name)
         item.display_name = "侧栏新名"
@@ -282,8 +339,8 @@ describe("Agent 工作区与内置工具", function()
         assert.are.equal("侧栏新名", binding.project_name)
         assert.are.equal("41/projects-by-id/" .. storage, binding.directory)
         filesystem.atomic_write(a .. "/marker", "A", true)
-        assert.are.equal(a, workspace.existing(root, "A", "改名后", storage))
-        workspace.remove(root, "B", item.cloud_project, storage)
+        assert.are.equal(a, workspace.existing(root, "A", storage))
+        workspace.remove(root, "B", storage)
         assert.are.equal("A", filesystem.read_file(a .. "/marker", 20))
     end)
 
@@ -326,9 +383,9 @@ describe("Agent 权限判断", function()
     it("权限状态在执行器接管前发布，拒绝和取消不进入执行器", function()
         local scope = Scope.new({
             ["agent.tools"] = false,
-            ["agent.tools.runtime"] = { new = function() return {} end },
+            ["agent.tools.runtime.server"] = { new = function() return {} end },
             ["agent.permission.llm_judge"] = { new = function() return {} end },
-            log = { info = function() end, failure = function() end }
+            log = { info = function() end, failure = function() end },
         })
         local Tools = require("agent.tools")
         for _, decision in ipairs({ "allow", "deny", "cancel" }) do

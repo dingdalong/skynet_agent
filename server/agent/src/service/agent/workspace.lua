@@ -70,11 +70,10 @@ function Workspace.write_binary(root, relative, data_base64)
     return { ok = true, path = relative, bytes = #bytes }
 end
 
-local function projects_root(root, user_id, storage_key)
+local function projects_root(root, user_id)
     assert(type(user_id) == "string" and user_id ~= "", "缺少账号身份")
     local encoded = user_id:gsub(".", function(byte) return string.format("%02x", byte:byte()) end)
-    assert(not storage_key or #storage_key == 32 and storage_key:match("^%x+$"), "无效的项目存储键")
-    local path = Workspace.resolve(root) .. "/" .. encoded .. (storage_key and "/projects-by-id" or "/projects")
+    local path = Workspace.resolve(root) .. "/" .. encoded .. "/projects-by-id"
     assert(Workspace.resolve(path) == path, "项目根目录已变更")
     return path
 end
@@ -84,15 +83,15 @@ function Workspace.valid_name(name)
         and name ~= "." and name ~= ".." and not name:find("[/%c]") and not name:find("\\", 1, true)
 end
 
-local function project_path(root, user_id, name, storage_key)
-    assert(Workspace.valid_name(name), "请输入有效的单个项目名称")
-    local path = projects_root(root, user_id, storage_key) .. "/" .. (storage_key or name)
+local function project_path(root, user_id, storage_key)
+    assert(type(storage_key) == "string" and #storage_key == 32 and storage_key:match("^%x+$"), "无效的项目存储键")
+    local path = projects_root(root, user_id) .. "/" .. storage_key
     assert(not lfs.symlinkattributes(path) or lfs.symlinkattributes(path, "mode") == "directory", "项目目录不可用")
     return path
 end
 
 function Workspace.binding(root, user_id, item)
-    local path = project_path(root, user_id, item.cloud_project, item.storage_key)
+    local path = project_path(root, user_id, item.storage_key)
     return {
         directory = path:sub(#Workspace.resolve(root) + 2),
         project_id = item.id,
@@ -100,27 +99,14 @@ function Workspace.binding(root, user_id, item)
     }
 end
 
-function Workspace.list(root, user_id)
-    local path = projects_root(root, user_id)
-    local names = {}
-    if not lfs.attributes(path) then return names end
-    for name in lfs.dir(path) do
-        if Workspace.valid_name(name) and lfs.symlinkattributes(path .. "/" .. name, "mode") == "directory" then
-            names[#names + 1] = name
-        end
-    end
-    table.sort(names)
-    return names
-end
-
-function Workspace.existing(root, user_id, name, storage_key)
-    local path = project_path(root, user_id, name, storage_key)
+function Workspace.existing(root, user_id, storage_key)
+    local path = project_path(root, user_id, storage_key)
     assert(lfs.symlinkattributes(path, "mode") == "directory", "原项目目录不可用，请恢复目录或新建会话")
     return path
 end
 
-function Workspace.create(root, user_id, name, storage_key)
-    local path = project_path(root, user_id, name, storage_key)
+function Workspace.create(root, user_id, storage_key)
+    local path = project_path(root, user_id, storage_key)
     Workspace.mkdir(path)
     for _, suffix in ipairs({ "/.agent-tmp", "/.agent-home" }) do
         local dir = path .. suffix
@@ -147,10 +133,9 @@ local function remove_tree(path)
     end
 end
 
-function Workspace.remove(root, user_id, name, storage_key)
-    assert(Workspace.valid_name(name), "项目名称无效")
-    local projects = projects_root(root, user_id, storage_key)
-    local path = projects .. "/" .. (storage_key or name)
+function Workspace.remove(root, user_id, storage_key)
+    local projects = projects_root(root, user_id)
+    local path = project_path(root, user_id, storage_key)
     -- 先移出可访问的项目目录。按账号串行执行，未完成的移除会先于下一次创建恢复。
     local detached = projects:match("^(.*)/[^/]+$") .. "/removing-project"
     if lfs.symlinkattributes(path) then

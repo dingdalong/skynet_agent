@@ -3,7 +3,7 @@ local workspace = require("agent.workspace")
 local cjson = require("cjson")
 local lfs = require("lfs")
 local skynet = require("skynet")
-local Runtime = require("agent.tools.runtime")
+local Runtime = require("agent.tools.runtime.server")
 local Run = require("agent.run")
 
 skynet.start(function()
@@ -11,7 +11,7 @@ skynet.start(function()
         if os.getenv("SKYNET_TEST_PROJECT_CONTAINER") then
             local bash = require("agent.tools.buildin.exec_command")
             local config = { project_containers = true, max_processes = 8, timeout_ms = 10000, max_output_bytes = 1048576 }
-            local processes = Runtime.new({
+            local processes = Runtime:new({
                 workspace = "/workspace",
                 tools = config,
                 session_id = "cloud-probe",
@@ -51,7 +51,7 @@ skynet.start(function()
         local root = filesystem.temporary_file("")
         os.remove(root)
         workspace.mkdir(root)
-        local directory = workspace.create(root, "probe", "session-probe")
+        local directory = workspace.create(root, "probe", string.rep("a", 32))
         local server = assert(filesystem.realpath("."))
 
         local config = {
@@ -59,7 +59,7 @@ skynet.start(function()
             timeout_ms = 300000,
             max_output_bytes = 1048576
         }
-        local processes = Runtime.new({ workspace = directory, tools = config, session_id = "probe" })
+        local processes = Runtime:new({ workspace = directory, tools = config, session_id = "probe" })
         local function run(argv, mode, tty, input, dependencies, extra_env)
             local request = Run:new()
             request.message_id = "probe-message"
@@ -102,7 +102,7 @@ skynet.start(function()
             false, "use_default", 5000, timed_run, { output = "" })
         assert(not pcall(processes.start, processes, { "/bin/bash", "-c", "printf never" }, directory,
             false, "use_default", 5000, timed_run, { output = "" }), "运行进程数量限制失效")
-        local other = Runtime.new({
+        local other = Runtime:new({
             workspace = directory,
             tools = config,
             session_id = "other"

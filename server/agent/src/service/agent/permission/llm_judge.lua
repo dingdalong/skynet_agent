@@ -96,7 +96,7 @@ function Judge:decide(action, context, run)
     end)
     if run.cancelled then return false, "任务已停止" end
     if not ok or not result then
-        log.failure("agent.permission", "decide", ok and err or result)
+        log.failure("agent.permission", "decide", require("agent.run").reason(ok and err or result))
         return false, "权限模型请求失败，已阻止执行"
     end
     local decoded_ok, decision = pcall(cjson.decode, result)

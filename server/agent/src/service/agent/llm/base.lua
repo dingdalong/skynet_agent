@@ -2,7 +2,12 @@ local class = require("class")
 local Run = require("agent.run")
 local log = require("log")
 
----@alias llm.OnTextDelta fun(delta: string, position: integer?)
+---@alias llm.OnTextDelta fun(delta: string, key: string?)
+---@alias llm.OnReasoningDelta fun(delta: string, key: string, complete: boolean)
+
+---@class llm.StreamCallbacks
+---@field on_text llm.OnTextDelta?
+---@field on_reasoning llm.OnReasoningDelta?
 
 ---@class llm.Message
 ---@field role string?
@@ -28,16 +33,6 @@ local log = require("log")
 ---@field request_timeout_ticks integer?
 ---@field id string?
 
----@class llm.Base
----@field new fun(self: llm.Base, config: llm.Config, purpose: string): llm.Base
----@field config llm.Config
----@field client llm.Client?
----@field Client llm.Client
----@field Request llm.Request
----@field purpose string
----@field sequence integer
-local Base = class()
-
 ---@class llm.ReasoningBlock
 ---@field id string
 ---@field run_id string
@@ -45,6 +40,15 @@ local Base = class()
 ---@field text string
 ---@field status string
 ---@field position integer
+
+---@class llm.Base
+---@field new fun(self: llm.Base, config: llm.Config, purpose: string): llm.Base
+---@field config llm.Config
+---@field client agent.llm.openai.Client?
+---@field Request llm.Request
+---@field purpose string
+---@field sequence integer
+local Base = class()
 
 ---@param config llm.Config
 ---@param purpose string
@@ -63,58 +67,10 @@ function Base:set_config(config)
     self.client = nil
 end
 
----@class llm.Client
----@field new fun(self: llm.Client, config: llm.Config): llm.Client
----@field current_request llm.Request?
----@field api_key string
----@field config table
----@field api_base string
----@field default_model string
----@field request_timeout_ticks integer
-Base.Client = class()
-
----第三方方法动态委托，实例与方法表都不复制第三方方法。
-function Base.Client:__index(key)
-    return rawget(require("agent.llm.base").Client, key) or require("openai").OpenAI.__base[key]
-end
-
----@param config llm.Config
-function Base.Client:ctor(config)
-    assert(type(config) == "table", "LLM 配置必须是 table")
-
-    local api_key = config.api_key
-    local base_url = config.base_url
-    local model = config.model
-    assert(type(api_key) == "string" and api_key ~= "", "LLM API Key 不能为空")
-    assert(type(base_url) == "string" and base_url ~= "", "LLM base_url 不能为空")
-    assert(type(model) == "string" and model ~= "", "LLM model 不能为空")
-
-    require("agent.llm.openai.skynet_compat").install()
-    require("openai").OpenAI.__init(self, config.api_key)
-    self.config.http_provider = "agent.llm.openai.skynet_compat"
-    self.api_base = config.base_url:gsub("/+$", "")
-    self.default_model = config.model
-    self.request_timeout_ticks = config.request_timeout_ticks or 12000
-    self.current_request = nil
-end
-
----@return table
-function Base.Client:get_http()
-    local request = self.current_request
-    local compat = require("agent.llm.openai.skynet_compat")
-    local http_client = compat.new_http_client(self.request_timeout_ticks)
-    -- provider 仅在本次请求中使用，不安装共享的协程上下文或长期方法闭包。
-    return {
-        request = function(options)
-            return require("agent.llm.openai.skynet_compat").request(options, request, http_client)
-        end,
-    }
-end
-
 ---@class llm.Request
 ---@field new fun(self: llm.Request): llm.Request
 ---@field cancelled boolean
----@field stream agent.llm.openai.skynet_compat.ResponseStream?
+---@field stream agent.llm.openai.ResponseStream?
 ---@field close_error string?
 Base.Request = class()
 
@@ -138,24 +94,26 @@ function Base.Request:cancel()
     return self.close_error == nil
 end
 
--- 同时保留结构化错误码和说明，日志入口只提取可公开的已知错误码。
+---@param value any
+---@return any, string?
 local function api_detail(value)
-    if type(value) ~= "table" then return value end
-    if Run.provider_code(value.code) and type(value.message) == "string" then
-        return value.code .. ": " .. value.message
+    if type(value) ~= "table" then return value, nil end
+    local code = Run.provider_code(value.code)
+    if code and type(value.message) == "string" then
+        return code .. ": " .. value.message, code
     end
-    return value.message or value.code
+    return value.message or value.code, code
 end
 
 ---@param status integer|string|nil
 ---@param body any
----@return string
-local function http_error_message(status, body)
-    local detail
+---@return agent.Error
+local function http_error(status, body)
+    local detail, provider_code
     if type(body) == "table" then
         local api_error = body.error
         if type(api_error) == "table" then
-            detail = api_detail(api_error)
+            detail, provider_code = api_detail(api_error)
         elseif type(api_error) == "string" then
             detail = api_error
         else
@@ -165,34 +123,37 @@ local function http_error_message(status, body)
     if not detail and body ~= nil then
         detail = tostring(body)
     end
-    return string.format("LLM HTTP %s: %s", tostring(status), detail or "未知错误")
+    local code = type(status) == "number" and ("llm_http_" .. tostring(status)) or "llm_http_error"
+    return Run.error(code, string.format("LLM HTTP %s: %s", tostring(status), detail or "未知错误"), provider_code)
 end
 
 ---@param event agent.llm.openai.sse.Event
----@return string
+---@return agent.Error
 local function terminal_error(event)
     local response = event.response or {}
     if event.type == "response.incomplete" then
         local details = response.incomplete_details or {}
-        return "LLM 响应未完成: " .. tostring(details.reason or response.status or "未知原因")
+        local reason = details.reason or response.status
+        return Run.error("llm_response_incomplete",
+            "LLM 响应未完成: " .. tostring(reason or "未知原因"), reason)
     end
     if event.type == "response.failed" then
         local api_error = response.error
-        local detail = api_error
+        local detail, provider_code = api_error, nil
         if type(api_error) == "table" then
-            detail = api_detail(api_error)
+            detail, provider_code = api_detail(api_error)
         end
-        return "LLM 响应失败: " .. tostring(detail or response.status or "未知错误")
+        return Run.error("llm_response_failed",
+            "LLM 响应失败: " .. tostring(detail or response.status or "未知错误"), provider_code)
     end
 
-    ---@type string|table|nil
-    local detail = event.message
+    local detail, provider_code = event.message, nil
     if not detail and type(event.error) == "table" then
-        detail = api_detail(event.error)
+        detail, provider_code = api_detail(event.error)
     elseif not detail then
         detail = event.error
     end
-    return "LLM 返回错误事件: " .. tostring(detail or "未知错误")
+    return Run.error("llm_error_event", "LLM 返回错误事件: " .. tostring(detail or "未知错误"), provider_code)
 end
 
 local IMAGE_INCLUDED = "这张工具截图的原图已附在本次请求中。回答图中细节时请直接读图；历史回复描述的是当时模型的视图。"
@@ -215,24 +176,22 @@ local function model_tool_output(output, allow_image_input)
     return items
 end
 
----@param client table
+---@param client agent.llm.openai.Client
 ---@param input llm.Message[]
----@param on_text_delta fun(delta: string, key: string)
+---@param on_text_delta llm.OnTextDelta
 ---@param request llm.Request
 ---@param options table?
----@param on_reasoning function?
----@param on_block function?
+---@param on_reasoning llm.OnReasoningDelta?
 ---@param allow_image_input boolean?
 ---@return string|nil
----@return string|nil
+---@return agent.Error|string|nil
 ---@return llm.Response|nil
-local function stream_responses(client, input, on_text_delta, request, options, on_reasoning, on_block,
-                                allow_image_input)
+local function stream_responses(client, input, on_text_delta, request, options, on_reasoning, allow_image_input)
     assert(type(client) == "table", "LLM 响应客户端必须是 table")
     assert(type(input) == "table", "LLM 输入必须是消息数组")
     assert(type(on_text_delta) == "function", "LLM 文本回调必须是函数")
     if request.cancelled then
-        return nil, "用户已取消生成"
+        return nil, Run.error("llm_cancelled", "用户已取消生成")
     end
 
     local text_parts, text_order = {}, {}
@@ -253,7 +212,6 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         local delta = text:sub(#previous + 1)
         if delta ~= "" then emit_text(delta, key) end
         finished[key] = true
-        if on_block then on_block(key) end
     end
     local function reasoning_text(text, key, complete)
         if not on_reasoning or finished[key] or type(text) ~= "string" or text == "" then return end
@@ -307,22 +265,27 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         end
         messages[index] = message
     end
-    local ok, status, body = pcall(client.create_response, client, messages, request_options, on_event)
+    local ok, status, body = pcall(client.create_response, client, messages, request_options, on_event, request)
     client.current_request = nil
     if request.cancelled then
-        return nil, "用户已取消生成"
+        return nil, Run.error("llm_cancelled", "用户已取消生成")
     end
     if not ok then
-        return nil, "LLM 请求失败: " .. tostring(status)
+        if Run.is_error(status) then return nil, status end
+        return nil, Run.error("llm_request_failed", "LLM 请求失败: " .. tostring(status))
+    end
+    if status == nil then
+        if Run.is_error(body) then return nil, body end
+        return nil, Run.error("llm_request_failed", "LLM 请求失败: " .. tostring(body))
     end
     if status ~= 200 then
-        return nil, http_error_message(status, body)
+        return nil, http_error(status, body)
     end
     if request_terminal_error then
         return nil, request_terminal_error
     end
     if type(completed_response) ~= "table" then
-        return nil, "SSE 流在 response.completed 前结束"
+        return nil, Run.error("llm_stream_truncated", "SSE 流在 response.completed 前结束")
     end
 
     local output = completed_response.output or {}
@@ -347,11 +310,13 @@ local function stream_responses(client, input, on_text_delta, request, options, 
             if type(item.call_id) ~= "string" or item.call_id == "" or type(item.name) ~= "string"
                 or #item.call_id > 128 or item.name == "" or #item.name > 64
                 or type(item.arguments) ~= "string" or (item.status and item.status ~= "completed") then
-                return nil, "模型工具调用不完整"
+                return nil, Run.error("llm_invalid_tool_call", "模型工具调用不完整")
             end
-            if #item.arguments > 262144 then return nil, "模型工具参数过长" end
+            if #item.arguments > 262144 then
+                return nil, Run.error("llm_tool_arguments_too_long", "模型工具参数过长")
+            end
             if not item.arguments:match("^%s*{") or not pcall(require("cjson").decode, item.arguments) then
-                return nil, "模型工具参数不完整"
+                return nil, Run.error("llm_invalid_tool_arguments", "模型工具参数不完整")
             end
             calls[#calls + 1] = item
         end
@@ -359,7 +324,9 @@ local function stream_responses(client, input, on_text_delta, request, options, 
     local parts = {}
     for _, key in ipairs(text_order) do parts[#parts + 1] = text_parts[key] end
     local assistant_text = table.concat(parts)
-    if assistant_text == "" and #calls == 0 then return nil, "流式响应中没有文本内容" end
+    if assistant_text == "" and #calls == 0 then
+        return nil, Run.error("llm_empty_response", "流式响应中没有文本内容")
+    end
     if assistant_text ~= "" and not has_message then
         output[#output + 1] = { role = "assistant", content = assistant_text }
     end
@@ -367,101 +334,63 @@ local function stream_responses(client, input, on_text_delta, request, options, 
         output = output,
         calls = calls,
         usage = completed_response.usage,
-        model = completed_response.model
+        model = completed_response.model,
     }
 end
 
 ---@param input llm.Message[]
----@param on_text llm.OnTextDelta
+---@param callbacks llm.OnTextDelta|llm.StreamCallbacks
 ---@param run agent.Run
 ---@param options table?
----@return string|nil, string|nil, llm.Response|nil
-function Base:stream(input, on_text, run, options)
-    if run.cancelled then return nil, "用户已取消生成" end
+---@return string|nil, agent.Error|string|nil, llm.Response|nil
+function Base:stream(input, callbacks, run, options)
+    if run.cancelled then return nil, Run.error("llm_cancelled", "用户已取消生成") end
+    local on_text, on_reasoning
+    if type(callbacks) == "function" then
+        on_text = callbacks
+    elseif type(callbacks) == "table" then
+        on_text = callbacks.on_text or function() end
+        on_reasoning = callbacks.on_reasoning
+    else
+        error("LLM 回调必须是函数或回调表", 0)
+    end
+
     local config = self.config
     local client = self.client
     if not client then
-        local ok, value = pcall(self.Client.new, self.Client, config)
-        if not ok or type(value) ~= "table" then return nil, "创建 LLM 客户端失败: " .. tostring(value) end
+        local Client = require("agent.llm.openai.client")
+        local ok, value = pcall(Client.new, Client, config)
+        if not ok or type(value) ~= "table" then
+            return nil, Run.error("llm_invalid_config", "创建 LLM 客户端失败: " .. tostring(value))
+        end
         client, self.client = value, value
     end
-    if client.current_request then return nil, "LLM 客户端已有请求正在执行" end
+    if client.current_request then
+        return nil, Run.error("llm_client_busy", "LLM 客户端已有请求正在执行")
+    end
+
     self.sequence = self.sequence + 1
-    local trace = (run.id or "standalone") .. ":" .. self.purpose .. ":" .. self.sequence
+    local prefix = (run.id or "standalone") .. ":" .. self.purpose .. ":" .. self.sequence .. ":"
     local request = self.Request:new()
     local permission = self.purpose == "permission"
     local field = permission and "permission_request" or "llm_request"
     run[field] = request
-    local blocks, replies, pending, saved = {}, {}, {}, {}
-    local on_reasoning, on_block
-    local function save_block(block)
-        if not run.owner or saved[block] then return end
-        local stage = run.stage
-        run.stage = "save_stream_block"
-        run.owner:record("block", {
-            run = run.id,
-            id = block.id,
-            model_id = block.model_id,
-            reasoning = block.status and true or nil,
-            text = block.text,
-            status = block.status,
-            position = block.position
-        })
-        run.stage = stage
-        saved[block] = true
-    end
-    local function on_delta(delta, key)
-        if permission then
-            on_text(delta); return
-        end
+
+    local text_cb = function(delta, key)
         if run.cancelled then return end
-        local block = replies[key]
-        if not block then
-            block = { id = trace .. ":" .. key, position = run:next_position(), text = "" }
-            replies[key] = block
-            pending[#pending + 1] = block
-            local assistant = run.assistant
-            assistant.replies = assistant.replies or {}
-            assistant.replies[#assistant.replies + 1] = block
-        end
-        block.text = block.text .. delta
-        on_text(delta, block.position)
+        on_text(delta, key and (prefix .. key) or nil)
     end
-    if not permission then
-        local assistant = run.assistant
-        assistant.reasoning = assistant.reasoning or {}
-        on_reasoning = function(delta, key, complete)
-            local block = blocks[key]
-            if not block then
-                block = {
-                    id = trace .. ":" .. key,
-                    run_id = run.id or "",
-                    model_id = config.id or config.model,
-                    text = "",
-                    position = run:next_position(),
-                    status = "streaming"
-                }
-                blocks[key] = block
-                pending[#pending + 1] = block
-                assistant.reasoning[#assistant.reasoning + 1] = block
-            end
-            block.text = block.text .. delta
-            if complete then block.status = "completed" end
-            run:on_reasoning(block, delta)
-            if complete then save_block(block) end
+    local reasoning_cb
+    if not permission and on_reasoning then
+        reasoning_cb = function(delta, key, complete)
+            if run.cancelled then return end
+            on_reasoning(delta, prefix .. key, complete)
         end
-        on_block = function(key) save_block(replies[key]) end
     end
-    local ok, text, err, response = pcall(stream_responses, client, input, on_delta, request, options,
-        on_reasoning, on_block, config.image_input == true)
+
+    local ok, text, err, response = pcall(stream_responses, client, input, text_cb, request, options,
+        reasoning_cb, config.image_input == true)
     if run[field] == request then run[field] = nil end
-    for _, block in ipairs(pending) do
-        if block.status == "streaming" then
-            block.status = run.cancelled and "cancelled" or ok and text ~= nil and "completed" or "failed"
-        end
-        save_block(block)
-        if block.status then run:on_reasoning(block, "") end
-    end
     if response and response.usage then
         local usage = response.usage
         local cached = usage.input_tokens_details and usage.input_tokens_details.cached_tokens
@@ -470,7 +399,13 @@ function Base:stream(input, on_text, run, options)
             self.purpose, run.id or "", response.model or config.model,
             tostring(usage.input_tokens), tostring(cached), tostring(usage.output_tokens))
     end
-    if not ok then return nil, "调用 LLM 失败: " .. tostring(text) end
+    if run.cancelled or request.cancelled then
+        return nil, Run.error("llm_cancelled", "用户已取消生成")
+    end
+    if not ok then
+        if Run.is_error(text) then return nil, text end
+        return nil, Run.error("llm_call_failed", "调用 LLM 失败: " .. tostring(text))
+    end
     return text, err, response
 end
 

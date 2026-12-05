@@ -9,7 +9,8 @@ local project = require("agent.prompts.project")
 ---@field new fun(self: agent, llm_config: llm.Config, templates: agent.PromptTemplates, options: agent.Options?): agent
 ---@field llm llm.Base
 ---@field permission_llm_config llm.Config
----@field project_instructions agent.ProjectInstructions?
+---@field project_loaded boolean 会话根规则是否已加载
+---@field project_label llm.Message?
 ---@field messages llm.Message[]
 ---@field options agent.Options?
 ---@field tools agent.Tools?
@@ -21,7 +22,7 @@ local project = require("agent.prompts.project")
 ---@field text string[]
 ---@field results table<string, table>
 ---@field user_input string
----@field project_instructions agent.ProjectInstructions?
+---@field project_loaded boolean
 
 ---@class agent.Options
 ---@field workspace string
@@ -33,6 +34,8 @@ local project = require("agent.prompts.project")
 ---@field owner agent.session.AgentSession?
 ---@field project_instructions_max_bytes integer?
 ---@field prompt_templates agent.PromptTemplates?
+---@field container_project table?
+---@field project_name string?
 
 local Agent = class()
 
@@ -42,7 +45,8 @@ local Agent = class()
 function Agent:ctor(llm_config, templates, options)
     assert(type(llm_config) == "table", "Agent 的 LLM 配置必须是 table")
 
-    self.project_instructions = nil
+    self.project_loaded = false
+    self.project_label = nil
     self.options = options and table.copy(options) or nil
     if self.options then self.options.prompt_templates = templates end
     self.permission_llm_config = table.deep_copy(options and options.permission_llm or llm_config)
@@ -54,7 +58,7 @@ function Agent:ctor(llm_config, templates, options)
         workspace = options.workspace,
         tools = options.tool_registry.specs,
         permission = options.permission,
-        tool_config = options.tools
+        tool_config = options.tools,
     } or nil
     self.messages = prompts.initial_messages(templates, facts)
     if options and options.project_name then
@@ -74,10 +78,11 @@ end
 
 ---@param user_input string
 ---@param on_text_delta llm.OnTextDelta
----@param run agent.Run?
+---@param run agent.Run
+---@param on_reasoning_delta llm.OnReasoningDelta?
 ---@return string|nil
----@return string|nil
-function Agent:_chat(user_input, on_text_delta, run)
+---@return agent.Error|string|nil
+function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     assert(
         type(user_input) == "string" and user_input ~= "",
         "Agent 的用户消息不能为空"
@@ -92,33 +97,48 @@ function Agent:_chat(user_input, on_text_delta, run)
     if not turn then
         -- 新任务读取失败时也不能误复用上一次失败任务的轮次。
         self.turn = nil
-        run.stage = "load_project"
-        local instructions = self.tools and
-            self.tools.runtime:project(run, self.options.project_instructions_max_bytes or 32768)
         turn = {
             messages = table.copy(self.messages),
             text = {},
             results = {},
             user_input = user_input,
-            project_instructions = instructions
+            project_loaded = self.project_loaded,
         }
-        local update = instructions and project.update(self.project_instructions, instructions)
-        if update then turn.messages[#turn.messages + 1] = update end
+        -- 会话根目录规则仅在会话开始时读取一次，后续轮次不再重读或改写前缀。
+        if self.tools and not self.project_loaded then
+            run.stage = "load_project"
+            local ok_rules, instructions = pcall(self.tools.runtime.project, self.tools.runtime, run,
+                self.options.project_instructions_max_bytes or 32768)
+            if not ok_rules then
+                if Run.is_error(instructions) then error(instructions, 0) end
+                error(Run.error("project_rules_error", tostring(instructions)), 0)
+            end
+            local rule_message = project.message(instructions)
+            if rule_message then turn.messages[#turn.messages + 1] = rule_message end
+            turn.project_loaded = true
+        end
         turn.messages[#turn.messages + 1] = { role = "user", content = user_input, source = "user" }
     end
     self.turn = turn
+    local callbacks = {
+        on_text = on_text_delta,
+        on_reasoning = on_reasoning_delta,
+    }
     while true do
         run.stage = "request_model"
         local options = self.tools and { tools = self.options.tool_registry.specs, parallel_tool_calls = false } or nil
         local ok, text, err, response = pcall(self.llm.stream, self.llm,
-            table.copy(turn.messages), on_text_delta, run, options)
+            table.copy(turn.messages), callbacks, run, options)
         if not ok or text == nil then
             if run.cancelled then self.turn = nil end
-            return nil, ok and (err or "LLM 请求失败") or "调用 LLM 失败: " .. tostring(text)
+            if not ok then
+                return nil, Run.is_error(text) and text or Run.error("llm_call_failed", "调用 LLM 失败: " .. tostring(text))
+            end
+            return nil, err or Run.error("llm_request_failed", "LLM 请求失败")
         end
         if run and run.cancelled then
             self.turn = nil
-            return nil, "用户已取消生成"
+            return nil, Run.error("llm_cancelled", "用户已取消生成")
         end
         run.stage = "process_response"
         response = response or { output = { { role = "assistant", content = text } }, calls = {} }
@@ -141,24 +161,24 @@ function Agent:_chat(user_input, on_text_delta, run)
                 text = text,
                 calls = response.calls,
                 tool_position = tool_position,
-                project = turn.project_instructions
             })
             run.context_count = #turn.messages
         end
         if #response.calls == 0 then
-            self.messages, self.project_instructions, self.turn = turn.messages, turn.project_instructions, nil
+            self.messages, self.project_loaded, self.turn = turn.messages, turn.project_loaded, nil
             return table.concat(turn.text)
         end
         assert(self.tools, "Agent 没有启用工具")
         -- 从第一条工具调用开始保留事实，失败和取消不再回滚已经发生的动作。
-        self.messages, self.project_instructions = turn.messages, turn.project_instructions
+        self.messages, self.project_loaded = turn.messages, turn.project_loaded
         for _, call in ipairs(response.calls) do
             run.stage = "execute_tool"
             local saved = turn.results[call.call_id]
             local result
             if saved then
-                assert(saved.name == call.name and saved.arguments == call.arguments,
-                    "工具调用 ID 被不同参数复用")
+                if saved.name ~= call.name or saved.arguments ~= call.arguments then
+                    error(Run.error("tool_call_id_reused", "工具调用 ID 被不同参数复用"), 0)
+                end
                 result = saved.result
             elseif run.cancelled then
                 result = { ok = false, error = "任务已停止" }
@@ -171,24 +191,27 @@ function Agent:_chat(user_input, on_text_delta, run)
                     output = "",
                     run_id = run.id,
                     position = tool_position,
-                    changed_files = {}
+                    changed_files = {},
                 }
                 run.assistant.tool_calls = run.assistant.tool_calls or {}
                 run.assistant.tool_calls[#run.assistant.tool_calls + 1] = record
                 result = self.tools:execute(call, {
                     user_input = turn.user_input,
-                    history = turn.messages
+                    history = turn.messages,
                 }, run, record)
                 turn.results[call.call_id] = { name = call.name, arguments = call.arguments, result = result }
             end
             if run.owner and not saved then
                 local records = run.assistant.tool_calls or {}
+                local last_record = records[#records] and records[#records].id == call.call_id and records[#records] or
+                    nil
+                local cap = require("agent.tools").cap_tool_display
                 run.stage = "save_tool_result"
                 run.owner:record("result", {
                     run = run.id,
                     id = call.call_id,
                     result = result,
-                    tool = records[#records] and records[#records].id == call.call_id and records[#records] or nil
+                    tool = last_record and (cap and cap(last_record) or last_record) or nil,
                 })
             end
             local format_output = require("agent.tools").format_model_output
@@ -196,12 +219,13 @@ function Agent:_chat(user_input, on_text_delta, run)
                 type = "function_call_output",
                 call_id = call.call_id,
                 output = format_output and format_output(result) or cjson.encode(result),
-                source = "tool"
+                source = "tool",
             }
             run.context_count = #turn.messages
         end
         if run.cancelled then
-            self.turn = nil; return nil, "用户已取消生成"
+            self.turn = nil
+            return nil, Run.error("llm_cancelled", "用户已取消生成")
         end
     end
 end
@@ -209,16 +233,22 @@ end
 ---@param user_input string
 ---@param on_text_delta llm.OnTextDelta
 ---@param run agent.Run?
----@return string|nil, string|nil
-function Agent:chat(user_input, on_text_delta, run)
+---@param on_reasoning_delta llm.OnReasoningDelta?
+---@return string|nil, agent.Error|string|nil
+function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta)
     assert(type(user_input) == "string" and user_input ~= "", "Agent 的用户消息不能为空")
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
     assert(not self.running, "Agent 已有任务正在执行")
     run = run or Run:new()
     self.running = true
-    local ok, text, err = xpcall(function() return self:_chat(user_input, on_text_delta, run) end, debug.traceback)
+    local ok, text, err = xpcall(function()
+        return self:_chat(user_input, on_text_delta, run, on_reasoning_delta)
+    end, debug.traceback)
     self.running = false
-    if not ok then return nil, "Agent 执行失败: " .. tostring(text) end
+    if not ok then
+        if Run.is_error(text) then return nil, text end
+        return nil, text
+    end
     return text, err
 end
 

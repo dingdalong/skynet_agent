@@ -12,45 +12,17 @@ function FakeHttp.new(config)
     }, FakeHttp)
 end
 
-function FakeHttp:read_source(source)
-    if not source then
-        return nil
-    end
-
-    local chunks = {}
-    while true do
-        local chunk, err = source()
-        if err then
-            error(err)
-        end
-        if chunk == nil then
-            break
-        end
-        chunks[#chunks + 1] = chunk
-    end
-    return table.concat(chunks)
-end
-
-function FakeHttp:request(options)
-    self.request_options = options
-    self.request_body = self:read_source(options.source)
-    for _, chunk in ipairs(self.chunks) do
-        options.sink(chunk)
-    end
-    options.sink(nil)
-    return 1, self.status, self.headers
-end
-
 function FakeHttp:as_httpc()
-    return {
-        request_stream = function(...)
-            return self:request_stream(...)
-        end,
-    }
+    local proxy = {}
+    proxy.request_stream = function(...)
+        return self:request_stream(proxy.timeout, ...)
+    end
+    return proxy
 end
 
-function FakeHttp:request_stream(method, target, path, recv_headers, headers, body)
+function FakeHttp:request_stream(timeout, method, target, path, recv_headers, headers, body)
     self.requests[#self.requests + 1] = {
+        timeout = timeout,
         method = method,
         target = target,
         path = path,

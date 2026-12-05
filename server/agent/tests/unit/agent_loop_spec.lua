@@ -14,7 +14,7 @@ describe("Agent 工具循环检查点", function()
                     loads = loads + 1
                     if load_error then error(load_error, 0) end
                     return table.deep_copy(instructions)
-                end
+                end,
             }
         end
 
@@ -43,7 +43,7 @@ describe("Agent 工具循环检查点", function()
             type = "function_call",
             call_id = "call1",
             name = "exec_command",
-            arguments = '{"cmd":"write"}'
+            arguments = '{"cmd":"write"}',
         }
         return "", nil, { output = { call }, calls = { call } }
     end
@@ -71,7 +71,7 @@ describe("Agent 工具循环检查点", function()
                 type = "function_call",
                 call_id = "call" .. index,
                 name = "exec_command",
-                arguments = '{"cmd":"write"}'
+                arguments = '{"cmd":"write"}',
             }
             return "", nil, { output = { call }, calls = { call } }
         end
@@ -86,7 +86,7 @@ describe("Agent 工具循环检查点", function()
             request.owner = {
                 record = function(_, kind)
                     if kind == boundary then error("数据库断连") end
-                end
+                end,
             }
             assert.is_nil(agent:chat("检查", function() end, request))
             assert.equal(boundary == "response" and 0 or 1, effects)
@@ -125,7 +125,7 @@ describe("Agent 工具循环检查点", function()
         end
         local text, err = agent:chat("修改文件", function() end, request)
         assert.is_nil(text)
-        assert.matches("模型暂时失败", assert(err))
+        assert.matches("模型暂时失败", tostring(assert(err)))
         assert.are.equal(1, effects)
         set_rules("失败后规则")
         request.retry = true
@@ -137,87 +137,40 @@ describe("Agent 工具循环检查点", function()
         assert.are.equal(1, loads)
     end)
 
-    it("无工具请求失败保留规则快照，重试后新任务才刷新", function()
-        set_rules("最初规则")
-        local previous = table.deep_copy(agent.messages)
-        model = function(index, input)
-            if index == 1 then return nil, "暂时失败" end
-            assert.is_true(has_text(input, "最初规则"))
-            assert.is_false(has_text(input, "下一轮规则"))
-            return "完成"
-        end
-        assert.is_nil(agent:chat("任务", function() end, request))
-        assert.are.same(previous, agent.messages)
-        assert.is_nil(agent.project_instructions)
-        set_rules("下一轮规则")
-        request.retry = true
-        assert.are.equal("完成", agent:chat("任务", function() end, request))
-        assert.are.equal(1, loads)
-        previous = table.deep_copy(agent.messages)
+    it("AGENTS.md 仅在会话首次成功启动时读取一次，后续轮次不重读，新会话才生效", function()
+        set_rules("初始规则")
         model = function(_, input)
-            assert.is_true(has_text(input, "下一轮规则"))
-            for index, item in ipairs(previous) do
-                local original = table.copy(item)
-                original.source = nil
-                assert.are.same(original, input[index])
-            end
-            return "刷新完成"
+            assert.is_true(has_text(input, "初始规则"))
+            assert.is_false(has_text(input, "修改后规则"))
+            return "首轮完成"
         end
-        assert.are.equal("刷新完成", agent:chat("新任务", function() end))
+        assert.are.equal("首轮完成", agent:chat("首轮任务", function() end, request))
+        assert.are.equal(1, loads)
+        assert.is_true(agent.project_loaded)
+
+        set_rules("修改后规则")
+        model = function(_, input)
+            assert.is_true(has_text(input, "初始规则"))
+            assert.is_false(has_text(input, "修改后规则"))
+            return "次轮完成"
+        end
+        assert.are.equal("次轮完成", agent:chat("次轮任务", function() end))
+        assert.are.equal(1, loads)
+
+        local next_agent = require("agent.agent"):new({}, templates,
+            { workspace = "/test", tools = {}, tool_registry = { specs = {} } })
+        model = function(_, input)
+            assert.is_true(has_text(input, "修改后规则"))
+            return "新会话完成"
+        end
+        assert.are.equal("新会话完成", next_agent:chat("新会话任务", function() end))
         assert.are.equal(2, loads)
     end)
 
-    it("工具循环内不刷新规则，未变化的后续任务不重复注入", function()
-        set_rules("轮次规则")
-        model = function(index, input)
-            assert.is_true(has_text(input, "轮次规则"))
-            assert.is_false(has_text(input, "磁盘新规则"))
-            if index == 1 then
-                set_rules("磁盘新规则"); return tool_response()
-            end
-            return "完成"
-        end
-        assert.are.equal("完成", agent:chat("任务", function() end, request))
-        assert.are.equal(1, loads)
-        set_rules("轮次规则")
-        model = function() return "下一轮完成" end
-        assert.are.equal("下一轮完成", agent:chat("新任务", function() end))
-        local updates = 0
-        for _, item in ipairs(agent.messages) do if item.source == "project" then updates = updates + 1 end end
-        assert.are.equal(1, updates)
-        assert.are.equal(2, loads)
-    end)
-
-    it("规则移除后工具取消仍提交状态，恢复旧规则追加恢复通知", function()
-        set_rules("已恢复的规则")
-        model = function() return "初始完成" end
-        assert.are.equal("初始完成", agent:chat("初始任务", function() end))
-        instructions = { workspace = "/test" }
-        model = function() return tool_response() end
-        local Tools = require("agent.tools")
-        function Tools:execute()
-            request.cancelled = true
-            return { ok = false, error = "已停止" }
-        end
-
-        assert.is_nil(agent:chat("删除后的任务", function() end, request))
-        assert.is_nil(agent.project_instructions.text)
-        assert.is_nil(agent.turn)
-        local previous = table.deep_copy(agent.messages)
-        set_rules("已恢复的规则")
-        model = function(_, input)
-            local update = input[#previous + 1]
-            assert.are.equal("user", update.role)
-            assert.is_not_nil(update.content:find("已恢复的规则", 1, true))
-            return "恢复完成"
-        end
-        assert.are.equal("恢复完成", agent:chat("恢复任务", function() end))
-        assert.are.equal("已恢复的规则", agent.project_instructions.text)
-    end)
-
-    it("读取规则失败后修复重试，不复用上个失败任务", function()
+    it("首轮读取规则失败后修复重试，不复用上个失败任务", function()
         model = function() return nil, "上个任务失败" end
         assert.is_nil(agent:chat("上个任务", function() end, request))
+        assert.is_false(agent.project_loaded)
         load_error = "规则读取失败"
         assert.is_nil(agent:chat("本次任务", function() end, request))
         assert.is_nil(agent.turn)
@@ -231,6 +184,7 @@ describe("Agent 工具循环检查点", function()
             return "完成"
         end
         assert.are.equal("完成", agent:chat("本次任务", function() end, request))
+        assert.is_true(agent.project_loaded)
     end)
 
     it("来源由宿主覆盖，工具结果与用户输入保留各自来源", function()
@@ -244,7 +198,7 @@ describe("Agent 工具循环检查点", function()
                 output = {
                     { role = "assistant", content = "完成", source = "app" },
                 },
-                calls = {}
+                calls = {},
             }
         end
         assert.are.equal("完成", agent:chat("任务", function() end, request))
@@ -269,7 +223,7 @@ describe("Agent 工具循环检查点", function()
 
         local text, err = agent:chat("任务", function() end, request)
         assert.is_nil(text)
-        assert.are.equal("用户已取消生成", err)
+        assert.are.equal("llm_cancelled", err.code)
         assert.are.equal(1, calls)
         assert.are.equal("function_call_output", agent.messages[#agent.messages].type)
     end)

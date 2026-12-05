@@ -5,28 +5,28 @@ local REQUEST = {}
 
 function REQUEST:AgentSnapshotReq()
     -- A timed-out first write may have created no session. Confirm it before listing it again.
-    for _, session in pairs(self.chat.sessions) do
+    for _, session in pairs(self.sessions) do
         if session.storage_failed and not session.run then require("agent.persistence").reload(self, session) end
     end
     return { ret = error_code.succ, snapshot = self:snapshot() }
 end
 
 function REQUEST:AgentSessionHistoryReq(args)
-    local session = self.chat.sessions[args.session_id]
+    local session = self.sessions[args.session_id]
     if not session then return { ret = error_code.fail, error = { message = "会话不存在" } } end
     return session:history(args.before or 0)
 end
 
 function REQUEST:AgentChatReq(args)
-    return self.chat:chat(args)
+    return self:chat(args)
 end
 
 function REQUEST:AgentMessageCancelReq(args)
-    return self.chat:cancel_message(args)
+    return self:cancel_message(args)
 end
 
 function REQUEST:AgentSessionModelSetReq(args)
-    return self.chat:set_session_model(args)
+    return self:set_session_model(args)
 end
 
 function REQUEST:AgentPreferenceSetReq(args)

@@ -1034,9 +1034,9 @@ try {
         "probe",
         projectFile,
     );
-    const historyCollection =
-        'db.getSiblingDB(apps.findOne({_id:"agent"}).database.name).history';
-    const fixtureSource = `const history = ${historyCollection};`;
+    const agentDbExpr =
+        'db.getSiblingDB(apps.findOne({_id:"agent"}).database.name)';
+    const fixtureSource = `const agentDb = ${agentDbExpr}; const history = agentDb.history; const sessionsCol = agentDb.sessions;`;
     await mongo(`${fixtureSource}
         const user = ${JSON.stringify(loginId)};
         const other = ${JSON.stringify(reader.user_id)};
@@ -1046,12 +1046,22 @@ try {
                 kind, payload:JSON.stringify(data)};
             if (version !== null) doc.schema_version = version;
             history.insertOne(doc);
+            if (kind === "ask") {
+                sessionsCol.updateOne(
+                    {_id: owner+"/"+id},
+                    {$set: {user_id:owner, session_id:id, schema_version:NumberInt(1),
+                        title:data.title || data.text, updated_at:data.time || 1000,
+                        cloud_project:data.cloud_project, project_id:data.project_id || null,
+                        model_id:data.model_id}},
+                    {upsert: true}
+                );
+            }
         }
         const ask = {run:"r", message:"m", user_message:"q", text:"恢复检查", model_id, time:1000, cloud_project:"恢复验收"};
         add("missing-project",1,"ask",{...ask,cloud_project:"待恢复项目"});
         const call = {type:"function_call", call_id:"tool", name:"exec_command", arguments:"{}"};
         const response = {run:"r", text:"", items:[{role:"user",content:ask.text}, call], calls:[call]};
-        for (const id of ["unknown","gap","no-result","has-result","conflict","corrupt","display"]) {
+        for (const id of ["unknown","gap","no-result","has-result","conflict","corrupt"]) {
             add(id, 1, "ask", ask);
         }
         for (let i = 1; i <= 72; i++) {
@@ -1059,12 +1069,11 @@ try {
         }
         for (let i = 0; i < 2; i++) {
             add("sized", i*2+1, "ask", {...ask, run:"size"+i, user_message:"user"+i, message:"reply"+i});
-            add("sized", i*2+2, "block", {id:"b"+i, run:"size"+i, text:"x".repeat(140*1024)});
+            add("sized", i*2+2, "finish", {run:"size"+i, status:3, content:"x".repeat(140*1024)});
         }
         add("foreign", 1, "ask", ask, 1, other);
         add("unknown", 2, "future", {}, 20);
-        add("gap", 3, "block", {run:"r", id:"b", text:"缺口后的正文"});
-        add("display", 2, "block", {run:"r", id:"b", text:42});
+        add("gap", 3, "finish", {run:"r", status:3, content:"缺口后的正文"});
         for (const id of ["no-result","has-result","conflict","corrupt"]) add(id, 2, "response", response);
         const result = {run:"r", id:"tool", result:{ok:true,output:"已完成"},
             tool:{id:"tool", name:call.name, arguments:"{}", output:"已完成",status:"completed"}};
@@ -1110,9 +1119,9 @@ try {
     );
     assert.deepEqual(
         sessions.sized.session.messages.map((m) => m.id),
-        ["reply1"],
+        ["user1", "reply1"],
     );
-    assert.equal(sessions.sized.session.message_start, 3);
+    assert.equal(sessions.sized.session.message_start, 2);
     const messageIds = [];
     let page = sessions.pages.session;
     for (;;) {
@@ -1135,13 +1144,13 @@ try {
             "m" + (i + 1),
         ]).flat(),
     );
-    assert.equal(sessions.display.session.title, "恢复检查");
-    assert.ok(!sessions.display.read_only);
-    assert.equal(sessions.display.cloud_project, projectName);
+    assert.equal(sessions["has-result"].session.title, "恢复检查");
+    assert.ok(!sessions["has-result"].read_only);
+    assert.equal(sessions["has-result"].cloud_project, projectName);
     assert.deepEqual(restoredSnapshot.cloud_projects, [projectName]);
     assert.equal(
         restoredSnapshot.chat_sessions.find(
-            (item) => item.session.id === "display",
+            (item) => item.session.id === "has-result",
         ).cloud_project,
         projectName,
     );

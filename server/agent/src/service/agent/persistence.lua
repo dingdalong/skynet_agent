@@ -5,6 +5,7 @@ local error_code = require("error_code")
 local enum = require("enum")
 local log = require("log")
 local Session = require("agent.session")
+local Run = require("agent.run")
 local crypt = require("skynet.crypt")
 local Store = {}
 
@@ -16,7 +17,9 @@ local function database(command, collection, ...)
     if code ~= error_code.succ then
         code, result = rpc.call_timeout(attempt_ticks, ".database", command, collection, ...)
     end
-    assert(code == error_code.succ, "数据库操作未确认")
+    if code ~= error_code.succ then
+        error(Run.error("db_unconfirmed", "数据库操作未确认"), 0)
+    end
     return result
 end
 
@@ -44,9 +47,24 @@ function Store.save_model_provider(base, doc)
     error("模型服务配置写入未确认", 0)
 end
 
+---@param session agent.session.AgentSession
+---@param fields table
+local function save_session_meta(session, fields)
+    local user = session.owner.identity.user_id
+    local key = { _id = user .. "/" .. session.id, user_id = user, session_id = session.id }
+    local ok, count = pcall(database, "store_fields", "sessions", key, fields)
+    if not ok or count ~= 1 then
+        session.storage_failed = true
+        session.recovery_notice = "数据库写入未确认，请重新同步"
+        error(Run.error("db_write_unconfirmed", "数据库写入未确认"), 0)
+    end
+end
+
 function Store.append(session, kind, data)
-    assert(not session.read_only and not session.storage_failed, "会话不可写")
-    local user = session.owner.app.identity.user_id
+    if session.read_only or session.storage_failed then
+        error(Run.error("session_readonly", "会话不可写"), 0)
+    end
+    local user = session.owner.identity.user_id
     local seq = session.sequence + 1
     local doc = {
         _id = user .. "/" .. session.id .. "/" .. seq,
@@ -55,22 +73,29 @@ function Store.append(session, kind, data)
         seq = seq,
         schema_version = 1,
         kind = kind,
-        payload = json.encode(data)
+        payload = json.encode(data),
     }
-    if kind == "ask" then
-        doc.summary = json.encode({ title = data.title, time = data.time })
-        doc.binding = json.encode({
-            cloud_project = data.cloud_project, project_id = data.project_id
-        })
-    end
-    if kind == "ask" or kind == "finish" then doc.updated_at = data.time end
     session.sequence = seq
     if seq == 1 then doc.session_schema_version = 1 end
     local ok, n = pcall(database, "append_once", "history", doc)
     if not ok or n ~= 1 then
         session.storage_failed = true
         session.recovery_notice = "数据库写入未确认，请重新同步"
-        error("数据库写入未确认", 0)
+        error(Run.error("db_write_unconfirmed", "数据库写入未确认"), 0)
+    end
+    if kind == "ask" then
+        save_session_meta(session, {
+            schema_version = 1,
+            title = data.title,
+            updated_at = data.time,
+            cloud_project = data.cloud_project,
+            project_id = data.project_id,
+            model_id = data.model_id,
+        })
+    elseif kind == "model" then
+        save_session_meta(session, { model_id = data.model_id })
+    elseif kind == "finish" then
+        save_session_meta(session, { updated_at = data.time })
     end
 end
 
@@ -93,7 +118,7 @@ local function settle(s, state)
                 type = "function_call_output",
                 call_id = tool.id,
                 output = json.encode({ error = interrupted() }),
-                source = "tool"
+                source = "tool",
             })
         end
     end
@@ -101,7 +126,7 @@ local function settle(s, state)
         table.insert(s.saved_context, {
             role = "developer",
             source = "environment",
-            content = "工具结果未确认，继续前先核查副作用，避免重复执行。"
+            content = "工具结果未确认，继续前先核查副作用，避免重复执行。",
         })
     end
     state.calls, state.results = {}, {}
@@ -113,13 +138,18 @@ local function close_question(s, state)
     end
 end
 
+local tool_fields = {
+    "status", "permission_reason", "permission_mode", "permission_allowed",
+    "output", "exit_code", "truncated", "changed_files", "error",
+    "process_id", "run_id", "working_directory", "patch_diffs", "patch_diff_omitted",
+}
+
 local function restore_tool(tool, record)
-    assert(record.id == tool.id and record.name == tool.name and record.arguments == tool.arguments)
-    require("helper.protobuf").attach()
-    local pb = require("pb")
-    local public = pb.decode("skynet.agent.v1.ToolCall", pb.encode("skynet.agent.v1.ToolCall", record))
-    for k, v in pairs(public) do
-        if k ~= "position" then tool[k] = v end
+    assert(type(record) == "table" and record.id == tool.id and record.name == tool.name)
+    for _, field in ipairs(tool_fields) do
+        if record[field] ~= nil then
+            tool[field] = record[field]
+        end
     end
 end
 
@@ -163,7 +193,7 @@ local function apply(s, state, kind, d)
                 role = 1,
                 status = enum.message_status.completed,
                 content = d.text,
-                created_at = s.updated_at
+                created_at = s.updated_at,
             })
         end
         state.message = {
@@ -176,7 +206,7 @@ local function apply(s, state, kind, d)
             tool_calls = {},
             reasoning = {},
             replies = {},
-            error = { message = "服务中断，可发送消息继续" }
+            error = { message = "服务中断，可发送消息继续" },
         }
         table.insert(s.messages, state.message)
         if d.retry then
@@ -203,8 +233,6 @@ local function apply(s, state, kind, d)
             assert(type(d.items) == "table" and type(d.calls) == "table" and type(d.text) == "string")
             assert(#d.items > 0, "缺少模型上下文")
             local calls, has_question, has_output = {}, state.has_response, false
-            assert(not d.project or type(d.project) == "table" and type(d.project.workspace) == "string"
-                and (not d.project.text or type(d.project.text) == "string" and type(d.project.path) == "string"))
             for _, item in ipairs(d.items) do
                 assert(type(item) == "table" and (type(item.role) == "string" or type(item.type) == "string"))
                 if item.role then
@@ -231,7 +259,7 @@ local function apply(s, state, kind, d)
                 for index = #replies, state.reply_start, -1 do replies[index] = nil end
                 replies[state.reply_start] = {
                     position = first and first.position or message_position(state),
-                    text = d.text
+                    text = d.text,
                 }
             end
             state.reply_start = #replies + 1
@@ -249,14 +277,13 @@ local function apply(s, state, kind, d)
                     status = "interrupted",
                     run_id = d.run,
                     position = tool_position,
-                    error = interrupted()
+                    error = interrupted(),
                 }
                 table.insert(msg.tool_calls, tool)
                 table.insert(state.calls, tool)
                 state.seen[call.call_id] = tool
             end
             assert(not next(calls) and has_question and has_output, "缺少模型上下文")
-            s.saved_project = d.project
             msg.content = reply_text(replies, 1)
             state.has_response = true
         elseif kind == "result" then
@@ -275,31 +302,45 @@ local function apply(s, state, kind, d)
                 type = "function_call_output",
                 call_id = d.id,
                 output = format_output and format_output(d.result) or json.encode(d.result),
-                source = "tool"
+                source = "tool",
             })
-        elseif kind == "block" then
-            assert(type(d.text) == "string" and type(d.id) == "string")
-            if d.tool then return end
-            local position = message_position(state, d.position)
-            if d.reasoning then
-                table.insert(msg.reasoning, {
-                    id = d.id,
-                    run_id = d.run,
-                    model_id = type(d.model_id) == "string" and d.model_id or s.model_id,
-                    text = d.text,
-                    status = d.status or "completed",
-                    position = position
-                })
-            else
-                table.insert(msg.replies, { position = position, text = d.text })
-                msg.content = msg.content .. d.text
-            end
         elseif kind == "finish" then
             assert(d.status == enum.message_status.completed or d.status == enum.message_status.cancelled or
                 d.status == enum.message_status.failed)
             assert(not d.content or type(d.content) == "string")
             if d.status == enum.message_status.completed then assert(state.has_response, "缺少模型上下文") end
-            reply_text(msg.replies, 1)
+            if d.reasoning ~= nil then
+                assert(type(d.reasoning) == "table")
+                local reasoning = {}
+                for _, block in ipairs(d.reasoning) do
+                    assert(type(block) == "table" and type(block.id) == "string" and type(block.text) == "string")
+                    local position = message_position(state, math.tointeger(block.position))
+                    reasoning[#reasoning + 1] = {
+                        id = block.id,
+                        run_id = type(block.run_id) == "string" and block.run_id or d.run,
+                        model_id = type(block.model_id) == "string" and block.model_id or s.model_id,
+                        text = block.text,
+                        status = type(block.status) == "string" and block.status or "completed",
+                        position = position,
+                    }
+                end
+                msg.reasoning = reasoning
+            end
+            if d.replies ~= nil then
+                assert(type(d.replies) == "table")
+                local replies = {}
+                for _, block in ipairs(d.replies) do
+                    assert(type(block) == "table" and type(block.text) == "string")
+                    local position = message_position(state, math.tointeger(block.position))
+                    replies[#replies + 1] = { position = position, text = block.text }
+                end
+                if #replies > 0 then
+                    reply_text(replies, 1)
+                    msg.replies = replies
+                end
+            else
+                reply_text(msg.replies, 1)
+            end
             state.finished = true
             msg.content, msg.status = d.content or msg.content, d.status
             msg.error = d.error and { message = tostring(d.error.message or "请求失败"), retryable = false } or nil
@@ -310,15 +351,15 @@ local function apply(s, state, kind, d)
     end
 end
 
-local function restore_session(chat, id, rows)
-    local s = Session:new(chat, "", id)
+local function restore_session(app, id, rows)
+    local s = Session:new(app, "", id)
     s.updated_at = 0
     local state = { calls = {}, results = {}, resolved = {}, seen = {} }
     table.sort(rows, function(a, b)
         return a.seq < b.seq or a.seq == b.seq and tostring(a._id) < tostring(b._id)
     end)
     for _, doc in ipairs(rows) do
-        local expected = s.owner.app.identity.user_id .. "/" .. id .. "/" .. doc.seq
+        local expected = s.owner.identity.user_id .. "/" .. id .. "/" .. doc.seq
         local version = doc.schema_version
         local gap = doc.seq ~= s.sequence + 1 or doc._id ~= expected
         s.sequence = doc.seq
@@ -345,22 +386,21 @@ local function restore_session(chat, id, rows)
                 role = 2,
                 status = enum.message_status.unspecified,
                 content = "部分历史未能恢复",
-                created_at = s.updated_at
+                created_at = s.updated_at,
             })
             local reason = gap and "sequence" or doc.kind == "result" and "invalid_result" or "invalid_record"
             log.info("agent.persistence", "restore", "document=%s version=%s reason=%s",
                 expected, tostring(version), reason)
             local unsupported = version and version ~= 1
                 or doc.session_schema_version and doc.session_schema_version ~= 1
-            warn(s, unsupported and "当前版本无法完整读取" or "部分历史未能恢复",
-                gap or doc.kind ~= "block" or version ~= 1)
+            warn(s, unsupported and "当前版本无法完整读取" or "部分历史未能恢复", true)
         end
     end
     settle(s, state)
     close_question(s, state)
     if not state.message then warn(s, "当前版本无法完整读取", true) end
     if s.cloud_project then
-        s.needs_workspace = not pcall(require("agent.projects").cloud, chat.app, s.cloud_project, s.project_id)
+        s.needs_workspace = not pcall(require("agent.projects").cloud, app, s.cloud_project, s.project_id)
     else
         warn(s, "当前版本无法完整读取", true)
     end
@@ -373,93 +413,51 @@ function Store.delete_session(app, id)
 end
 
 function Store.settings(app, key, fields)
-    assert(not app.blocked_settings[key], "当前版本无法修改该设置")
     local id = app.identity.user_id
     local filter = { _id = id .. "/" .. key, user_id = id, schema_version = 1 }
-    if app.legacy_settings[key] then
-        filter.schema_version = nil
-        filter["$or"] = { { schema_version = { ["$exists"] = false } }, { schema_version = 1 } }
-        fields.schema_version = 1
-    end
     assert(database("store_fields", "settings", filter, fields) == 1, "设置写入未确认")
-    app.legacy_settings[key] = nil
 end
 
 function Store.restore(app)
     local user = app.identity.user_id
     local settings = database("find", "settings", { user_id = user })
-    -- Only the latest question can supply a legacy title; larger response/tool payloads stay in MongoDB.
-    local history = database("aggregate", "history", {
-        { ["$match"] = { user_id = user } },
-        {
-            ["$project"] = {
-                session_id = 1,
-                seq = 1,
-                updated_at = 1,
-                ask = { ["$cond"] = { { ["$eq"] = { "$kind", "ask" } }, "$seq", 0 } },
-                binding = {
-                    ["$cond"] = { { ["$eq"] = { "$kind", "ask" } },
-                        { ["$ifNull"] = { "$binding", "$payload" } }, "" }
-                },
-                question = {
-                    ["$cond"] = { { ["$eq"] = { "$kind", "ask" } },
-                        { ["$ifNull"] = { "$summary", "$payload" } }, "" }
-                }
-            }
-        },
-        {
-            ["$group"] = {
-                _id = "$session_id",
-                updated_at = { ["$max"] = "$updated_at" },
-                binding = { ["$top"] = { sortBy = { ask = -1 }, output = "$binding" } },
-                question = { ["$top"] = { sortBy = { ask = -1 }, output = "$question" } }
-            }
-        },
-    })
+    local sessions = database("find", "sessions", { user_id = user })
     for _, doc in ipairs(settings) do
-        if doc.user_id == user and type(doc._id) == "string" and doc._id:sub(1, #user + 1) == user .. "/" then
+        if doc.user_id == user and doc.schema_version == 1
+            and type(doc._id) == "string" and doc._id:sub(1, #user + 1) == user .. "/" then
             local key = doc._id:sub(#user + 2)
-            local known = key == "projects" and type(doc.catalog) == "string" or
-                key == "model" and type(doc.model_id) == "string"
-            if known and doc.schema_version == nil then app.legacy_settings[key] = true end
-            if not known or doc.schema_version ~= 1 and not app.legacy_settings[key] then
-                app.blocked_settings[key] = true
-            elseif key == "projects" then
+            if key == "projects" and type(doc.catalog) == "string" then
                 app.project_catalog = json.decode(doc.catalog)
             elseif key == "model" and type(doc.model_id) == "string" then
                 app.default_model = doc.model_id
             end
         end
     end
-    for _, row in ipairs(history) do
-        local id = row._id
-        if type(id) == "string" and #id <= 128 and id:match("^[%w_-]+$") then
-            local decoded, binding = pcall(json.decode, row.binding)
-            local cloud_project = decoded and type(binding) == "table"
-                and require("agent.workspace").valid_name(binding.cloud_project) and binding.cloud_project or nil
-            if cloud_project ~= nil then
-                local session = Session:new(app.chat, "", id, cloud_project)
-                session.project_id = binding.project_id
-                local ok, ask = pcall(json.decode, row.question)
-                if not ok or type(ask) ~= "table" then ask = {} end
-                session.title = type(ask.title) == "string" and ask.title
-                    or type(ask.text) == "string" and ask.text:match("^[^\n]+") or "会话"
-                session.updated_at = tonumber(row.updated_at) or tonumber(ask.time) or 0
-                session.unloaded = true
-                app.chat.sessions[id] = session
-                table.insert(app.chat.session_order, id)
-            end
+    local workspace = require("agent.workspace")
+    for _, row in ipairs(sessions) do
+        local id = row.session_id
+        if row.user_id == user and row.schema_version == 1
+            and type(id) == "string" and #id <= 128 and id:match("^[%w_-]+$")
+            and workspace.valid_name(row.cloud_project) then
+            local model_id = type(row.model_id) == "string" and row.model_id or ""
+            local session = Session:new(app, model_id, id, row.cloud_project)
+            session.project_id = type(row.project_id) == "string" and row.project_id or nil
+            session.title = type(row.title) == "string" and row.title or "会话"
+            session.updated_at = tonumber(row.updated_at) or 0
+            session.unloaded = true
+            app.sessions[id] = session
+            table.insert(app.session_order, id)
         end
     end
-    table.sort(app.chat.session_order, function(a, b)
-        local x, y = app.chat.sessions[a].updated_at, app.chat.sessions[b].updated_at
+    table.sort(app.session_order, function(a, b)
+        local x, y = app.sessions[a].updated_at, app.sessions[b].updated_at
         return x > y or x == y and a < b
     end)
 end
 
 ---写入超时后从库中重建该会话，其他会话的活动任务继续使用原对象。
 function Store.reload(app, old)
-    local user, chat = app.identity.user_id, app.chat
+    local user = app.identity.user_id
     local filter = { user_id = user, session_id = old.id }
     local valid, damaged, after = {}, false, nil
     repeat
@@ -476,20 +474,21 @@ function Store.reload(app, old)
         after = page.after
     until after == nil
     if #valid == 0 and not damaged then
+        pcall(Store.delete_session, app, old.id)
         old:close()
-        chat.sessions[old.id] = nil
-        for i, id in ipairs(chat.session_order) do
+        app.sessions[old.id] = nil
+        for i, id in ipairs(app.session_order) do
             if id == old.id then
-                table.remove(chat.session_order, i); break
+                table.remove(app.session_order, i); break
             end
         end
         return
     end
-    local restored = restore_session(chat, old.id, valid)
+    local restored = restore_session(app, old.id, valid)
     if damaged then warn(restored, "部分历史未能恢复", true) end
     restored.revision = math.max(restored.revision, old.revision + 1)
     old:close()
-    chat.sessions[old.id] = restored
+    app.sessions[old.id] = restored
 end
 
 return Store

@@ -132,7 +132,8 @@ describe("agent", function()
 
         local text, err = agent:chat("第一问", no_text_delta)
         luassert.is_nil(text)
-        luassert.matches("创建 LLM 客户端失败", assert(err))
+        luassert.are.equal("llm_invalid_config", err.code)
+        luassert.matches("创建 LLM 客户端失败", tostring(err))
         luassert.are.same({
             { role = "system", content = "保持简洁", source = "app" },
         }, agent.messages)
@@ -160,7 +161,7 @@ describe("agent", function()
 
         local text, err = agent:chat("第一问", no_text_delta)
         luassert.is_nil(text)
-        luassert.matches("网络错误", assert(err))
+        luassert.matches("网络错误", tostring(assert(err)))
         luassert.are.same({
             { role = "system", content = "保持简洁", source = "app" },
         }, agent.messages)
@@ -188,7 +189,7 @@ describe("agent", function()
         local agent = Agent:new({}, templates)
         local text, err = agent:chat("取消这一轮", no_text_delta, request)
         luassert.is_nil(text)
-        luassert.are.equal("用户已取消生成", err)
+        luassert.are.equal("llm_cancelled", err.code)
         luassert.are.same({ { role = "system", content = "保持简洁", source = "app" } }, agent.messages)
 
         fake_llm.response_handler = function() return "下一轮成功" end

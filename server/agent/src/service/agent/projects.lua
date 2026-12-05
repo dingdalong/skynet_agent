@@ -20,66 +20,58 @@ local function changed(app)
     app:publish("AgentProjectsChangedNtf", {})
 end
 
-function Projects.list(app, names)
-    local records = {}
-    for key, item in pairs(app.project_catalog.records) do
-        if item.cloud_project then records[key] = item end
-    end
-    local function include(cloud)
-        if not cloud then return end
-        local key = project_key(cloud)
-        if not records[key] then records[key] = { id = key, cloud_project = cloud } end
-    end
-    for _, name in ipairs(names) do include(name) end
-    for _, session in pairs(app.chat.sessions) do include(session.cloud_project) end
+function Projects.list(app)
     local result = {}
-    for _, item in pairs(records) do result[#result + 1] = item end
+    for _, item in pairs(app.project_catalog.records) do
+        if item.cloud_project and item.storage_key then
+            result[#result + 1] = item
+        end
+    end
+    table.sort(result, function(a, b) return a.cloud_project < b.cloud_project end)
     return result
 end
 
 local function lookup(app, id)
-    for _, item in ipairs(Projects.list(app, workspace.list(config.tools.workspace_root, app.identity.user_id))) do
-        if item.id == id and not item.removed then return item end
+    for _, item in pairs(app.project_catalog.records) do
+        if item.id == id and item.storage_key then return item end
     end
     error("项目已移除，请刷新列表", 0)
 end
 
--- 已有命名目录原地使用；新项目先持久化存储键，重试沿用同一位置。
+---按不可变项目 ID 定位云端目录，所有项目统一位于 <user>/projects-by-id/<storage_key>。
 function Projects.cloud(app, name, expected)
-    local key = project_key(name)
-    local item = app.project_catalog.records[key] or { id = key, cloud_project = name }
-    assert(not item.removed and (not expected or expected == "" or expected == item.id), "项目已变更，请重新选择")
-    local path = workspace.existing(config.tools.workspace_root, app.identity.user_id, name, item.storage_key)
+    local item = app.project_catalog.records[project_key(name)]
+    assert(item and item.storage_key and (not expected or expected == "" or expected == item.id), "项目已变更，请重新选择")
+    local path = workspace.existing(config.tools.workspace_root, app.identity.user_id, item.storage_key)
     return path, item
 end
 
 function Projects.create_cloud(app, name)
     local key = project_key(name)
     local item = app.project_catalog.records[key]
-    local exists = not (item and item.removed) and pcall(workspace.existing,
-        config.tools.workspace_root, app.identity.user_id, name, item and item.storage_key)
+    local exists = item and item.storage_key
+        and pcall(workspace.existing, config.tools.workspace_root, app.identity.user_id, item.storage_key)
     if not exists then
         local Storage = require("agent.storage")
         local limit = Storage.limit()
         if Storage.measure(Projects.storage_projects(app)) >= limit * 1024 * 1024 then return false end
     end
-    if not item or item.removed then
-        local legacy = not item and pcall(workspace.existing, config.tools.workspace_root, app.identity.user_id, name)
-        local storage = not legacy and crypt.hexencode(crypt.randomkey() .. crypt.randomkey()) or nil
-        item = { id = storage and "project/" .. storage or key, cloud_project = name, storage_key = storage }
+    if not item or not item.storage_key then
+        local storage = crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
+        item = { id = "project/" .. storage, cloud_project = name, storage_key = storage }
         local catalog = table.deep_copy(app.project_catalog)
         catalog.records[key] = item
         save(app, catalog)
     end
-    workspace.create(config.tools.workspace_root, app.identity.user_id, name, item.storage_key)
+    workspace.create(config.tools.workspace_root, app.identity.user_id, item.storage_key)
     changed(app)
     return true
 end
 
 function Projects.names(app)
-    local names = workspace.list(config.tools.workspace_root, app.identity.user_id)
+    local names = {}
     for _, item in pairs(app.project_catalog.records) do
-        if not item.removed and item.storage_key and pcall(Projects.cloud, app, item.cloud_project, item.id) then
+        if item.storage_key and pcall(Projects.cloud, app, item.cloud_project, item.id) then
             names[#names + 1] = item.cloud_project
         end
     end
@@ -122,7 +114,7 @@ function Projects.update(app, args)
     catalog.records[project_key(item.cloud_project)] = item
     save(app, catalog)
     if item.cloud_project and item.display_name then
-        for _, session in pairs(app.chat.sessions) do
+        for _, session in pairs(app.sessions) do
             local agent = session.agent
             if session.project_id == item.id and agent then
                 if agent.project_label then agent.project_label.content = "当前云端项目: " .. item.display_name end
@@ -162,25 +154,22 @@ end
 function Projects.finish(app)
     local pending = app.project_catalog.pending
     for _, id in ipairs(pending.sessions) do
-        local session = app.chat.sessions[id]
+        local session = app.sessions[id]
         if session then session:close() end
         store.delete_session(app, id)
-        app.chat.sessions[id] = nil
+        app.sessions[id] = nil
     end
-    for i = #app.chat.session_order, 1, -1 do
-        if not app.chat.sessions[app.chat.session_order[i]] then table.remove(app.chat.session_order, i) end
+    for i = #app.session_order, 1, -1 do
+        if not app.sessions[app.session_order[i]] then table.remove(app.session_order, i) end
     end
     local catalog = table.deep_copy(app.project_catalog)
     local project = pending.project
     if project then
-        if project.cloud_project then
+        if project.storage_key then
             release_container(app, project)
-            workspace.remove(config.tools.workspace_root, app.identity.user_id,
-                project.cloud_project, project.storage_key)
+            workspace.remove(config.tools.workspace_root, app.identity.user_id, project.storage_key)
         end
-        project = table.copy(project)
-        project.removed, project.pinned, project.display_name = true, nil, nil
-        catalog.records[project_key(project.cloud_project)] = project
+        catalog.records[project_key(project.cloud_project)] = nil
     end
     catalog.pending = nil
     save(app, catalog)
@@ -189,16 +178,9 @@ end
 
 local function remove(app, sessions, project)
     for _, id in ipairs(sessions) do
-        assert(not app.chat.sessions[id].run, "项目中有运行中的任务，请先停止或等待完成")
+        assert(not app.sessions[id].run, "项目中有运行中的任务，请先停止或等待完成")
     end
     local catalog = table.deep_copy(app.project_catalog)
-    if not project then
-        local session = app.chat.sessions[sessions[1]]
-        local key = project_key(session.cloud_project)
-        catalog.records[key] = catalog.records[key] or {
-            id = key, cloud_project = session.cloud_project
-        }
-    end
     catalog.pending = { sessions = sessions, project = project }
     save(app, catalog)
     Projects.finish(app)
@@ -206,7 +188,7 @@ local function remove(app, sessions, project)
 end
 
 function Projects.delete_session(app, args)
-    if not app.chat.sessions[args.session_id] then return { ret = error_code.succ } end
+    if not app.sessions[args.session_id] then return { ret = error_code.succ } end
     return remove(app, { args.session_id })
 end
 
@@ -214,7 +196,7 @@ function Projects.delete(app, args)
     local project = lookup(app, args.project_id)
     local key = project_key(project.cloud_project)
     local sessions = {}
-    for id, session in pairs(app.chat.sessions) do
+    for id, session in pairs(app.sessions) do
         if project_key(session.cloud_project) == key then sessions[#sessions + 1] = id end
     end
     assert(#sessions == (args.session_count or 0), "会话数量已变化，请重新确认")

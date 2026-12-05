@@ -1,57 +1,42 @@
 local cjson = require("cjson")
 local FakeHttp = require("tests.support.fake_http")
+local Scope = require("testkit.modules")
 ---@type luassert
 ---@diagnostic disable-next-line: assign-type-mismatch
 local luassert = assert
 
 local current_httpc
-local provider = "agent.llm.openai.skynet_compat"
-local original_compat = package.loaded[provider]
-local original_httpc = package.loaded["http.httpc"]
-local httpc_proxy = {
-    request_stream = function(...)
+local scope, llm
+
+local function setup_env()
+    if scope then scope:restore() end
+    local httpc_proxy = {}
+    httpc_proxy.request_stream = function(...)
         assert(current_httpc, "测试未配置 Skynet HTTP 客户端")
+        current_httpc.timeout = httpc_proxy.timeout
         return current_httpc.request_stream(...)
-    end,
-}
-
-local original_log = package.loaded.log
-package.loaded.log = { info = function() end, failure = function() end }
-local original_skynet = package.loaded.skynet
-package.loaded.skynet = { now = function() return 0 end, timeout = function() end }
-package.loaded["http.httpc"] = httpc_proxy
-package.loaded[provider] = nil
-local llm = require("agent.llm.base")
-local compat = require(provider)
-package.loaded.log = original_log
-package.loaded.skynet = original_skynet
-package.loaded["http.httpc"] = original_httpc
-package.loaded[provider] = original_compat
-
-local previous_compat
-local previous_httpc
-local previous_new_http_client
-local previous_log
+    end
+    scope = Scope.new({
+        ["agent.llm.base"] = false,
+        ["agent.llm.openai.client"] = false,
+        ["http.httpc"] = httpc_proxy,
+        skynet = { now = function() return 0 end, timeout = function() end },
+        log = { info = function() end, failure = function() end },
+    })
+    llm = require("agent.llm.base")
+end
 
 before_each(function()
-    previous_log = package.loaded.log
-    package.loaded.log = { info = function() end, failure = function() end }
-    previous_compat = package.loaded[provider]
-    previous_httpc = package.loaded["http.httpc"]
     current_httpc = nil
-    package.loaded[provider] = compat
-    previous_new_http_client = compat.new_http_client
-    compat.new_http_client = function(timeout)
-        return { timeout = timeout, request_stream = function(...) return current_httpc.request_stream(...) end }
-    end
+    setup_env()
 end)
 
 after_each(function()
-    package.loaded.log = previous_log
-    compat.new_http_client = previous_new_http_client
     current_httpc = nil
-    package.loaded[provider] = previous_compat
-    package.loaded["http.httpc"] = previous_httpc
+    if scope then
+        scope:restore()
+        scope = nil
+    end
 end)
 
 ---@param value table
@@ -73,7 +58,7 @@ local function completed_event()
 end
 
 ---@param fake_http table
----@return table
+---@return llm.Base
 local function new_model(fake_http)
     current_httpc = fake_http:as_httpc()
     return llm:new({
@@ -83,13 +68,8 @@ local function new_model(fake_http)
     }, "main")
 end
 
----@param model llm.Base
----@param input llm.Message[]
----@param on_text llm.OnTextDelta
----@param run agent.Run?
----@param options table?
-local function stream(model, input, on_text, run, options)
-    return model:stream(input, on_text, run or require("agent.run"):new(), options)
+local function stream(model, input, callbacks, run, options)
+    return model:stream(input, callbacks, run or require("agent.run"):new(), options)
 end
 
 describe("agent.llm.base", function()
@@ -97,7 +77,7 @@ describe("agent.llm.base", function()
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.output_text.delta", delta = "完成" }), completed_event(),
-            }
+            },
         })
         local input = {
             { role = "system", content = "基础", source = "app" },
@@ -110,7 +90,7 @@ describe("agent.llm.base", function()
                 call_id = "c1",
                 name = "exec_command",
                 arguments = '{ "cmd": "printf test" }',
-                source = "model"
+                source = "model",
             },
             { type = "function_call_output", call_id = "c1", output = '{"output":"test"}', source = "tool" },
         }
@@ -178,7 +158,7 @@ describe("agent.llm.base", function()
         assert.are.same(original[2], input[2])
     end)
 
-    it("思考增量、done 与完整输出按块去重，并保留缓存用量", function()
+    it("思考增量、done 与完整输出按块去重并通过纯回调交付，不直接改写 run.assistant 或写库", function()
         local item = { type = "reasoning", content = { { type = "reasoning_text", text = "先核对再执行" } } }
         local usage = { input_tokens = 2000, input_tokens_details = { cached_tokens = 1500 } }
         local fake = FakeHttp.new({
@@ -188,91 +168,65 @@ describe("agent.llm.base", function()
                 event({ type = "response.reasoning_text.done", output_index = 0, text = "先核对再执行" }),
                 event({ type = "response.output_text.delta", delta = "回答" }),
                 event({ type = "response.completed", response = { output = { item }, usage = usage } }),
-            }
+            },
         })
-        local thinking = {}
+        local thinking, texts, done_flags = {}, {}, {}
         local run = require("agent.run"):new()
-        local writes = {}
+        local recorded = 0
         run.owner = {
-            _on_reasoning = function(_, _, _, delta) thinking[#thinking + 1] = delta end,
-            record = function(_, _, block) writes[#writes + 1] = block.text end
+            record = function() recorded = recorded + 1 end,
         }
-        local text, err, response = stream(new_model(fake), {}, function() end, run)
+        local text, err, response = stream(new_model(fake), {}, {
+            on_text = function(delta) texts[#texts + 1] = delta end,
+            on_reasoning = function(delta, _, complete)
+                thinking[#thinking + 1] = delta
+                done_flags[#done_flags + 1] = complete
+            end,
+        }, run)
         assert.is_nil(err)
         assert.are.equal("回答", text)
         assert.are.equal("先核对再执行", table.concat(thinking))
-        assert.same({ "先核对再执行", "回答" }, writes)
+        assert.same({ false, false, true }, done_flags)
+        assert.same({ "回答" }, texts)
+        assert.are.equal(0, recorded)
+        assert.same({}, run.assistant.reasoning)
+        assert.same({}, run.assistant.replies)
         assert.are.same(item, response.output[1])
         assert.are.same(usage, response.usage)
-        assert.are.equal("先核对再执行", run.assistant.reasoning[1].text)
-        assert.are.equal("completed", run.assistant.reasoning[1].status)
-        assert.are.equal(1, run.assistant.reasoning[1].position)
-        assert.are.equal(2, run.assistant.replies[1].position)
         assert.is_nil(run.llm_request)
     end)
 
-    it("超过 32 KiB 的正文每个请求只写入一次，保留中断前收到的内容", function()
-        local text = string.rep("A", 33000)
-        local writes = {}
-        local run = require("agent.run"):new()
-        run.owner = {
-            record = function(_, kind, block)
-                assert.equal("block", kind)
-                writes[#writes + 1] = block.text
-            end
-        }
-        local chunks = { event({ type = "response.output_text.delta", delta = text }) }
-        local function check()
-            return stream(new_model(FakeHttp.new({ chunks = chunks })), {}, function() end, run)
-        end
-        assert.is_nil(check())
-        assert.same({ text }, writes)
-        writes = {}
-        chunks[2] = event({ type = "response.output_text.done", text = text })
-        chunks[3] = event({
-            type = "response.output_item.done",
-            output_index = 0,
-            item = { role = "assistant", content = { { type = "output_text", text = text } } }
-        })
-        chunks[4] = completed_event()
-        assert.equal(text, check())
-        assert.same({ text }, writes)
-    end)
-
-    it("流中断之前的思考仍通过回调保留", function()
+    it("流中断之前的思考仍通过回调交付", function()
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.reasoning_text.delta", delta = "已收到的思考" }),
-            }
+            },
         })
         local thinking = ""
         local run = require("agent.run"):new()
-        local saved
-        run.owner = {
-            _on_reasoning = function(_, _, _, delta) thinking = thinking .. delta end,
-            record = function(_, _, block) saved = block end
-        }
-        local text = stream(new_model(fake), {}, function() end, run)
+        local text, err = stream(new_model(fake), {}, {
+            on_text = function() end,
+            on_reasoning = function(delta) thinking = thinking .. delta end,
+        }, run)
         assert.is_nil(text)
+        assert.are.equal("llm_stream_truncated", err.code)
         assert.are.equal("已收到的思考", thinking)
-        assert.are.equal("failed", run.assistant.reasoning[1].status)
-        assert.are.equal("failed", saved.status)
-        assert.are.equal(1, saved.position)
         assert.is_nil(run.llm_request)
     end)
+
     it("完整工具调用没有文本也成功，保留调用 ID 与原始输出", function()
         local call = {
             type = "function_call",
             call_id = "c1",
             name = "exec_command",
             arguments = '{"cmd":"printf hello"}',
-            status = "completed"
+            status = "completed",
         }
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.function_call_arguments.delta", delta = '{"cmd":' }),
                 event({ type = "response.completed", response = { output = { call }, status = "completed" } }),
-            }
+            },
         })
         local text, err, response = stream(new_model(fake), {}, function() end, nil,
             { tools = { { type = "function", name = "exec_command" } } })
@@ -293,10 +247,10 @@ describe("agent.llm.base", function()
                         role = "assistant",
                         content = {
                             { type = "output_text", text = "最终文本" },
-                        }
-                    } }
-                }
-            }) }
+                        },
+                    } },
+                },
+            }) },
         })
         local deltas = {}
         local text = stream(new_model(fake), {}, function(delta) deltas[#deltas + 1] = delta end)
@@ -304,24 +258,34 @@ describe("agent.llm.base", function()
         assert.are.same({ "最终文本" }, deltas)
     end)
 
-    it("主模型与权限模型的 HTTP 超时分别保存在请求 provider 中", function()
-        local main = new_model(FakeHttp.new({}))
+    it("主模型与权限模型的 HTTP 超时各自在请求前同步生效", function()
+        local fake = FakeHttp.new({
+            chunks = {
+                event({ type = "response.output_text.delta", delta = "ok" }),
+                completed_event(),
+            },
+        })
+        local main = new_model(fake)
         main.config.request_timeout_ticks = 12000
-        local judge = new_model(FakeHttp.new({}))
-        judge.config.request_timeout_ticks = 10
-        local captured = {}
-        local original = compat.new_http_client
-        compat.new_http_client = function(timeout)
-            captured[#captured + 1] = timeout
-            return original(timeout)
-        end
+        local judge = llm:new({
+            api_key = "secret",
+            base_url = "https://api.deepseek.com/",
+            model = "judge",
+            request_timeout_ticks = 10,
+        }, "permission")
         stream(main, {}, function() end)
+        fake = FakeHttp.new({ chunks = { event({ type = "response.output_text.delta", delta = "ok" }), completed_event() } })
+        current_httpc = fake:as_httpc()
         stream(judge, {}, function() end)
+        local t2 = fake.requests[1].timeout
+        fake = FakeHttp.new({ chunks = { event({ type = "response.output_text.delta", delta = "ok" }), completed_event() } })
+        current_httpc = fake:as_httpc()
         stream(main, {}, function() end)
-        assert.are.same({ 12000, 10, 12000 }, captured)
+        local t3 = fake.requests[1].timeout
+        assert.are.same({ 10, 12000 }, { t2, t3 })
     end)
 
-    it("构造 OpenAI 兼容客户端并返回流式文本", function()
+    it("构造直连客户端并返回流式文本", function()
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.output_text.delta", delta = "你" }),
@@ -340,7 +304,6 @@ describe("agent.llm.base", function()
         end)
 
         luassert.is_nil(err)
-        luassert.are.equal(provider, model.client.config.http_provider)
         luassert.are.equal("https://api.deepseek.com", model.client.api_base)
         luassert.are.equal("deepseek-flash", model.client.default_model)
         luassert.are.equal("你好", text)
@@ -356,28 +319,29 @@ describe("agent.llm.base", function()
         luassert.is_nil(payload.previous_response_id)
     end)
 
-    it("非 2xx 响应使用通用 LLM 错误且不泄漏 API Key", function()
+    it("非 2xx 响应返回结构化错误且不泄漏 API Key", function()
         local fake = FakeHttp.new({
             status = 401,
             chunks = {
-                cjson.encode({ error = { message = "invalid api key" } }),
+                cjson.encode({ error = { code = "invalid_api_key", message = "invalid api key" } }),
             },
         })
         local model = new_model(fake)
 
         local text, err = stream(model, {
             { role = "user", content = "hello" },
-        }, function()
-        end)
+        }, function() end)
 
         luassert.is_nil(text)
-        local error_message = assert(err)
+        luassert.are.equal("llm_http_401", err.code)
+        luassert.are.equal("invalid_api_key", err.provider_code)
+        local error_message = tostring(err)
         luassert.matches("LLM HTTP 401", error_message)
         luassert.matches("invalid api key", error_message)
         luassert.is_not_matches("secret", error_message)
     end)
 
-    it("incomplete 和 failed 终态使用通用 LLM 错误", function()
+    it("incomplete、failed 和 error 终态返回结构化错误", function()
         local incomplete = FakeHttp.new({
             chunks = {
                 event({
@@ -389,14 +353,10 @@ describe("agent.llm.base", function()
                 }),
             },
         })
-        local model = new_model(incomplete)
-        local text, err = stream(model, {
-            { role = "user", content = "hello" },
-        }, function()
-        end)
+        local text, err = stream(new_model(incomplete), { { role = "user", content = "hello" } }, function() end)
         luassert.is_nil(text)
-        luassert.matches("LLM 响应未完成", assert(err))
-        luassert.matches("max_output_tokens", tostring(assert(err)))
+        luassert.are.equal("llm_response_incomplete", err.code)
+        luassert.are.equal("max_output_tokens", err.provider_code)
 
         local failed = FakeHttp.new({
             chunks = {
@@ -404,19 +364,15 @@ describe("agent.llm.base", function()
                     type = "response.failed",
                     response = {
                         status = "failed",
-                        error = { message = "upstream failed" },
+                        error = { code = "server_error", message = "upstream failed" },
                     },
                 }),
             },
         })
-        model = new_model(failed)
-        text, err = stream(model, {
-            { role = "user", content = "hello" },
-        }, function()
-        end)
+        text, err = stream(new_model(failed), { { role = "user", content = "hello" } }, function() end)
         luassert.is_nil(text)
-        luassert.matches("LLM 响应失败", assert(err))
-        luassert.matches("upstream failed", tostring(assert(err)))
+        luassert.are.equal("llm_response_failed", err.code)
+        luassert.are.equal("server_error", err.provider_code)
 
         local error_event = FakeHttp.new({
             chunks = {
@@ -426,29 +382,19 @@ describe("agent.llm.base", function()
                 }),
             },
         })
-        model = new_model(error_event)
-        text, err = stream(model, {
-            { role = "user", content = "hello" },
-        }, function()
-        end)
+        text, err = stream(new_model(error_event), { { role = "user", content = "hello" } }, function() end)
         luassert.is_nil(text)
-        luassert.matches("LLM 返回错误事件", assert(err))
-        luassert.matches("provider error", tostring(assert(err)))
+        luassert.are.equal("llm_error_event", err.code)
+        luassert.matches("provider error", tostring(err))
     end)
 
     it("完成事件没有文本时失败", function()
         local fake = FakeHttp.new({
             chunks = { completed_event() },
         })
-        local model = new_model(fake)
-
-        local text, err = stream(model, {
-            { role = "user", content = "hello" },
-        }, function()
-        end)
-
+        local text, err = stream(new_model(fake), { { role = "user", content = "hello" } }, function() end)
         luassert.is_nil(text)
-        luassert.matches("流式响应中没有文本内容", assert(err))
+        luassert.are.equal("llm_empty_response", err.code)
     end)
 
     it("缺少 response.completed 时失败", function()
@@ -457,39 +403,28 @@ describe("agent.llm.base", function()
                 event({ type = "response.output_text.delta", delta = "partial" }),
             },
         })
-        local model = new_model(fake)
-
-        local text, err = stream(model, {
-            { role = "user", content = "hello" },
-        }, function()
-        end)
-
+        local text, err = stream(new_model(fake), { { role = "user", content = "hello" } }, function() end)
         luassert.is_nil(text)
-        luassert.matches("response.completed", assert(err))
+        luassert.are.equal("llm_stream_truncated", err.code)
     end)
 
-    it("回调异常使用通用 LLM 请求错误", function()
+    it("回调异常关闭响应流并返回结构化错误且不泄漏密钥", function()
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.output_text.delta", delta = "partial" }),
             },
         })
-        local model = new_model(fake)
-
-        local text, err = stream(model, {
-            { role = "user", content = "hello" },
-        }, function()
+        local text, err = stream(new_model(fake), { { role = "user", content = "hello" } }, function()
             error("consumer failed")
         end)
-
         luassert.is_nil(text)
-        local error_message = assert(err)
-        luassert.matches("LLM 请求失败", error_message)
-        luassert.matches("consumer failed", error_message)
-        luassert.is_not_matches("secret", error_message)
+        luassert.are.equal("llm_http_read_failed", err.code)
+        luassert.matches("consumer failed", tostring(err))
+        luassert.is_not_matches("secret", tostring(err))
+        luassert.is_true(fake.closed)
     end)
 
-    it("LLM 配置无效时使用通用错误", function()
+    it("LLM 配置无效时返回结构化错误", function()
         local ok, err = pcall(llm.new, llm, "invalid", "main")
         luassert.is_false(ok)
         luassert.matches("LLM 配置必须是 table", tostring(assert(err)))
@@ -523,9 +458,11 @@ describe("agent.llm.base", function()
             text, err = stream(model, {}, function() end)
             luassert.is_nil(text)
             luassert.is_nil(model.client)
-            luassert.matches(test_case.error, assert(err))
+            luassert.are.equal("llm_invalid_config", err.code)
+            luassert.matches(test_case.error, tostring(err))
         end
     end)
+
     it("同一 VM 的并发客户端各自持有取消上下文", function()
         local first = new_model(FakeHttp.new({}))
         local second = new_model(FakeHttp.new({}))
@@ -542,7 +479,7 @@ describe("agent.llm.base", function()
                     self.sent = true
                     coroutine.yield("reading")
                     return event({ type = "response.output_text.delta", delta = "answer" }) .. completed_event()
-                end
+                end,
             })
         end
         local index = 0
@@ -550,7 +487,7 @@ describe("agent.llm.base", function()
             request_stream = function()
                 index = index + 1
                 return streams[index]
-            end
+            end,
         }
         local a = require("agent.run"):new()
         local b = require("agent.run"):new()
@@ -572,7 +509,7 @@ describe("agent.llm.base", function()
         luassert.is_true(coroutine.resume(reader_a))
         luassert.is_true(coroutine.resume(reader_b))
         luassert.is_nil(result_a[1])
-        luassert.are.equal("用户已取消生成", result_a[2])
+        luassert.are.equal("llm_cancelled", result_a[2].code)
         luassert.are.equal("answer", result_b[1])
         luassert.is_false(b.cancelled)
         luassert.is_nil(first.client.current_request)
@@ -585,7 +522,7 @@ describe("agent.llm.base", function()
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.output_text.delta", delta = "回答" }), completed_event(),
-            }
+            },
         })
         local model = new_model(fake)
         local run = require("agent.run"):new()
@@ -593,7 +530,7 @@ describe("agent.llm.base", function()
             local current = run.llm_request
             local nested_text, nested_error = stream(model, {}, function() end, run)
             assert.is_nil(nested_text)
-            assert.matches("已有请求正在执行", assert(nested_error))
+            assert.are.equal("llm_client_busy", nested_error.code)
             assert.are.equal(current, run.llm_request)
             assert.are.equal(current, model.client.current_request)
         end, run)
@@ -611,46 +548,46 @@ describe("agent.llm.base", function()
         run:cancel()
         local text, err = stream(model, {}, function() end, run)
         assert.is_nil(text)
-        assert.are.equal("用户已取消生成", err)
+        assert.are.equal("llm_cancelled", err.code)
         assert.is_nil(model.client)
         assert.are.equal(0, #fake.requests)
     end)
 
-    it("权限请求支持取消和重试，重试后返回最终判定", function()
+    it("权限请求支持取消和重试，不派发思考回调", function()
         local fake = FakeHttp.new({
             chunks = {
                 event({ type = "response.reasoning_text.delta", delta = "核对权限" }),
                 event({ type = "response.output_text.delta", delta = '{"decision":"allow","reason":"符合目标"}' }),
                 completed_event(),
-            }
+            },
         })
         local model = llm:new({ api_key = "secret", base_url = "https://llm.example.com", model = "judge" },
             "permission")
         current_httpc = fake:as_httpc()
         local run = require("agent.run"):new()
         run.id = "permission-run"
-        local notifications, saved = {}, {}
-        run.owner = {
-            record = function(_, _, block) saved[#saved + 1] = block end,
-            _on_reasoning = function(_, _, block) notifications[#notifications + 1] = block end
-        }
+        local reasoning_seen = 0
         local interrupted_request
-        local text = model:stream({}, function()
-            interrupted_request = assert(run.permission_request)
-            run:cancel()
-        end, run)
+        local text = model:stream({}, {
+            on_text = function()
+                interrupted_request = assert(run.permission_request)
+                run:cancel()
+            end,
+            on_reasoning = function() reasoning_seen = reasoning_seen + 1 end,
+        }, run)
         assert.is_nil(text)
         assert.is_true(interrupted_request.cancelled)
         assert.is_nil(run.permission_request)
         assert.is_nil(run.llm_request)
         run.cancelled = false
-        text = model:stream({}, function()
-            assert.are_not.equal(interrupted_request, run.permission_request)
-        end, run)
+        text = model:stream({}, {
+            on_text = function()
+                assert.are_not.equal(interrupted_request, run.permission_request)
+            end,
+            on_reasoning = function() reasoning_seen = reasoning_seen + 1 end,
+        }, run)
         assert.are.same({ decision = "allow", reason = "符合目标" }, require("cjson").decode(text))
-        assert.are.same({}, run.assistant.reasoning)
-        assert.are.same({}, notifications)
-        assert.are.same({}, saved)
+        assert.are.equal(0, reasoning_seen)
         assert.is_nil(run.permission_request)
     end)
 end)

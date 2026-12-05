@@ -53,32 +53,21 @@ function Project.load(workspace, max_bytes)
     return snapshot
 end
 
----@param previous agent.ProjectInstructions?
----@param current agent.ProjectInstructions
+---会话首次启动时构造根目录规则消息；后续轮次不再重读或追加更新。
+---@param instructions agent.ProjectInstructions?
 ---@return llm.Message?
-function Project.update(previous, current)
-    local before = previous and previous.text
-    if not before and not current.text then return nil end
-    if previous and previous.workspace == current.workspace and previous.path == current.path
-        and before == current.text then
-        return nil
-    end
-
-    local parts = { "# AGENTS.md instructions for " .. current.workspace, "", "<INSTRUCTIONS>" }
-    if current.text then
-        if before then
-            parts[#parts + 1] = "以下规则替换此前自动加载的本会话根目录项目规则。"
-        end
-        parts[#parts + 1] = "来源文件: " .. assert(current.path)
-        parts[#parts + 1] = "作用目录: " .. current.workspace
-        parts[#parts + 1] = ""
-        parts[#parts + 1] = current.text
-    else
-        parts[#parts + 1] = "此前自动加载的本会话根目录项目规则已失效。"
-        parts[#parts + 1] = "此前来源文件: " .. assert(previous.path)
-        if current.path then parts[#parts + 1] = "当前来源文件: " .. current.path end
-    end
-    parts[#parts + 1] = "</INSTRUCTIONS>"
+function Project.message(instructions)
+    if not instructions or not instructions.text then return nil end
+    local parts = {
+        "# AGENTS.md instructions for " .. instructions.workspace,
+        "",
+        "<INSTRUCTIONS>",
+        "来源文件: " .. assert(instructions.path),
+        "作用目录: " .. instructions.workspace,
+        "",
+        instructions.text,
+        "</INSTRUCTIONS>",
+    }
     return { role = "user", source = "project", content = table.concat(parts, "\n") }
 end
 

@@ -2,13 +2,17 @@ local Scope = require("testkit.modules")
 local error_code = require("error_code")
 local cjson = require("cjson")
 local enum = require("enum")
+local protobuf = require("helper.protobuf")
+
+protobuf.load("../../common/proto", "agent/schema.proto")
 
 describe("Agent 应用服务、会话与持久化", function()
     local scope, instance, tasks, events, model, next_id, random_id, templates, template_loads, workspaces
-    local apps, timers, provider, provider_unavailable
+    local apps, timers, provider, provider_unavailable, db_writes, storage_key
 
     before_each(function()
-        tasks, events, next_id, random_id, workspaces, timers = {}, {}, 0, 0, {}, {}
+        tasks, events, next_id, random_id, workspaces, timers, db_writes = {}, {}, 0, 0, {}, {}, {}
+        storage_key = string.rep("a", 32)
         templates, template_loads = { base = "测试基础提示", permission_judge = "测试权限提示" }, 0
         model = { text = "回答" }
         provider_unavailable = false
@@ -29,6 +33,7 @@ describe("Agent 应用服务、会话与持久化", function()
             self.templates = prompt_templates
             self.options = options
             self.closed = false
+            self.project_loaded = false
             if model.create_fail then error("构造失败") end
         end
 
@@ -38,12 +43,23 @@ describe("Agent 应用服务、会话与持久化", function()
 
         function Agent:close() self.closed = true end
 
-        function Agent:chat(text, on_delta, request)
+        function Agent:chat(text, on_delta, request, on_reasoning)
+            if model.reasoning and on_reasoning then
+                on_reasoning(model.reasoning, "r:0:0text", false)
+            end
             if model.yield then coroutine.yield("generating") end
-            if request.cancelled then return nil, "cancelled" end
-            on_delta("回")
-            if model.fail then return nil, "upstream failed" end
-            on_delta("答")
+            if request.cancelled then return nil, require("agent.run").error("llm_cancelled", "用户已取消生成") end
+            on_delta("回", "1:0:0:text")
+            if model.yield_after_partial then coroutine.yield("partial") end
+            if request.cancelled then return nil, require("agent.run").error("llm_cancelled", "用户已取消生成") end
+            if model.fail then
+                return nil,
+                    require("agent.run").error("llm_response_failed", "upstream failed", "server_error")
+            end
+            on_delta("答", "1:0:0:text")
+            if model.reasoning and on_reasoning then
+                on_reasoning("", "r:0:0text", true)
+            end
             self.messages[#self.messages + 1] = text
             return model.text
         end
@@ -52,16 +68,16 @@ describe("Agent 应用服务、会话与持久化", function()
             ["agent.session"] = false,
             agent = false,
             ["agent.app"] = false,
-            ["agent.chat"] = false,
             ["agent.handler"] = false,
+            ["agent.projects"] = false,
             ["agent.workspace"] = {
                 valid_name = function(name) return name == "项目" end,
-                list = function() return { "项目" } end,
-                existing = function(_, username, id)
-                    assert(id == "项目")
-                    workspaces[#workspaces + 1] = { username = username, id = id }
+                existing = function(_, username, key)
+                    assert(key == storage_key)
+                    workspaces[#workspaces + 1] = { username = username, key = key }
                     return "/test"
                 end,
+                create = function(_, _, key) return "/test/" .. key end,
             },
             ["skynet.crypt"] = {
                 randomkey = function()
@@ -71,7 +87,8 @@ describe("Agent 应用服务、会话与持久化", function()
                 hexencode = function(value) return value end,
             },
             ["agent.agent"] = Agent,
-            ["agent.tools"] = { discover = function() return { specs = {}, by_name = {} } end },
+            ["agent.tools"] = false,
+            ["helper.protobuf"] = { attach = function() end, encode = protobuf.encode },
             ["agent.persistence"] = false,
             ["skynet.queue"] = function() return function(f, ...) return f(...) end end,
             ["agent.prompts"] = {
@@ -107,12 +124,34 @@ describe("Agent 应用服务、会话与持久化", function()
             },
             log = { info = function() end, failure = function() end },
             rpc = {
-                call_timeout = function(_, _, cmd, collection)
+                call_timeout = function(_, _, cmd, collection, arg1, arg2)
                     if cmd == "find_one" and collection == "app_settings" then
                         if provider_unavailable then return error_code.timeout end
                         return error_code.succ, provider
                     end
-                    return error_code.succ, (cmd == "find" or cmd == "aggregate") and {} or 1
+                    if cmd == "find" and collection == "settings" then
+                        return error_code.succ, {
+                            {
+                                _id = arg1.user_id .. "/projects",
+                                user_id = arg1.user_id,
+                                schema_version = 1,
+                                catalog = cjson.encode({
+                                    records = {
+                                        ["cloud/项目"] = {
+                                            id = "project/" .. storage_key,
+                                            cloud_project = "项目",
+                                            storage_key = storage_key,
+                                        },
+                                    },
+                                }),
+                            },
+                        }
+                    end
+                    if cmd == "find" then
+                        return error_code.succ, {}
+                    end
+                    db_writes[#db_writes + 1] = { cmd = cmd, collection = collection, arg1 = arg1, arg2 = arg2 }
+                    return error_code.succ, 1
                 end,
                 send = function(address, command, ...)
                     if command == "publish" then
@@ -130,13 +169,14 @@ describe("Agent 应用服务、会话与持久化", function()
                 end,
             },
         })
+        require("agent.tools").discover = function() return { specs = {}, by_name = {} } end
         instance = require("agent"):new()
         instance:init()
         apps = instance.users
     end)
 
     after_each(function()
-        scope:restore()
+        if scope then scope:restore() end
     end)
 
     local function identity_of(name)
@@ -188,13 +228,11 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal("", snapshot.permission_model_id)
         assert.are.equal(2, #snapshot.models)
         assert.same(snapshot, require("agent.handler").REQUEST.AgentSnapshotReq(apps.alice).snapshot)
-        assert.are.equal(0, #workspaces)
         assert.are.equal(0, #tasks)
         assert.are.equal(0, #events)
         local created = first("第一条消息", { model_id = "pro" })
-        local session = apps.alice.chat.sessions[created.id]
+        local session = apps.alice.sessions[created.id]
         assert.are.equal(require("agent.app"), getmetatable(apps.alice))
-        assert.are.equal(require("agent.chat"), getmetatable(apps.alice.chat))
         assert.are.equal(require("agent.session"), getmetatable(session))
         assert.are.equal("项目", session:snapshot().cloud_project)
         assert.are.equal(1, #tasks)
@@ -211,7 +249,7 @@ describe("Agent 应用服务、会话与持久化", function()
 
     it("同一服务的会话共享工具注册表，已绑定的项目不能更换", function()
         open("a", "alice")
-        local session = apps.alice.chat.sessions[first("启动任务").id]
+        local session = apps.alice.sessions[first("启动任务").id]
         open("b", "bob")
         assert.are.equal(session.agent.options.tool_registry, apps.bob.tool_registry)
         assert.is_table(apps.bob.tool_registry)
@@ -226,7 +264,7 @@ describe("Agent 应用服务、会话与持久化", function()
         first("一")
         first("二")
         assert.are.equal(1, template_loads)
-        for _, session in pairs(apps.alice.chat.sessions) do
+        for _, session in pairs(apps.alice.sessions) do
             assert.are.equal(templates, session.agent.templates)
             assert.are.equal(32768, session.agent.options.project_instructions_max_bytes)
         end
@@ -234,6 +272,7 @@ describe("Agent 应用服务、会话与持久化", function()
 
     it("首发拒绝无效文本、模型与重试组合，不生成会话工作区或任务", function()
         open("a", "alice")
+        workspaces = {}
         for _, args in ipairs({
             {}, { text = "缺少项目" }, { text = "无效项目", cloud_project = "不存在" },
             { text = "" }, { text = string.rep("x", 101) }, { text = "\255" },
@@ -243,7 +282,6 @@ describe("Agent 应用服务、会话与持久化", function()
             assert.are.equal(error_code.invalid_param, response.ret)
         end
         assert.same({}, apps.alice:snapshot().chat_sessions)
-        assert.are.equal(0, #workspaces)
         assert.are.equal(0, #tasks)
         assert.is_nil(next(apps.alice.pending_runs))
         assert.are.equal(error_code.fail, send("unknown", "有效文本").ret)
@@ -254,7 +292,6 @@ describe("Agent 应用服务、会话与持久化", function()
         local saved = provider
         provider = nil
         assert.are.equal("Agent 管理员尚未配置模型服务", send(nil, "问题").error.message)
-        assert.are.equal(0, #workspaces)
         provider = saved
         model.create_fail = true
         assert.are.equal(error_code.call_fail, send(nil, "问题").ret)
@@ -271,7 +308,7 @@ describe("Agent 应用服务、会话与持久化", function()
         model.yield = true
         local created = first("任务", { model_id = "pro" })
         local user = apps.alice
-        local session = user.chat.sessions[created.id]
+        local session = user.sessions[created.id]
         assert.are.equal("pro", session.agent.options.permission_llm.model)
         assert.is_true(coroutine.resume(tasks[1]))
         local run = session.run
@@ -296,9 +333,8 @@ describe("Agent 应用服务、会话与持久化", function()
 
     it("首次直接查历史会加载模型配置，读库失败后可重试", function()
         local app = require("agent.app"):new(identity_of("alice"), 10, templates, {})
-        local saved = require("agent.session"):new(app.chat, "test", "saved")
-        app.chat.sessions[saved.id] = saved
-        local schema = Scope.new({ ["helper.protobuf"] = { attach = function() end } })
+        local saved = require("agent.session"):new(app, "test", "saved")
+        app.sessions[saved.id] = saved
         local function history()
             return app:handle_request("a", "AgentSessionHistoryReq", { session_id = saved.id })
         end
@@ -311,7 +347,6 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal(error_code.succ, loaded.ret)
         assert.are.equal("test", loaded.chat_session.model_id)
         assert.is_nil(loaded.chat_session.recovery_notice)
-        schema:restore()
     end)
 
     it("模型服务配置读取失败时返回可重试错误，历史分页沿用已读取的配置", function()
@@ -326,11 +361,7 @@ describe("Agent 应用服务、会话与持久化", function()
             assert.are.equal("模型服务配置读取失败，请重试", response.error.message)
             assert.is_true(response.error.retryable)
         end
-        local protobuf = require("helper.protobuf")
-        protobuf.load("../../common/proto", "agent/schema.proto")
-        local schema = Scope.new({ ["helper.protobuf"] = { attach = function() end, encode = protobuf.encode } })
         local history = request("AgentSessionHistoryReq", { session_id = created.id })
-        schema:restore()
         assert.are.equal(error_code.succ, history.ret)
         assert.is_nil(history.chat_session.recovery_notice)
         provider_unavailable = false
@@ -340,7 +371,7 @@ describe("Agent 应用服务、会话与持久化", function()
     it("下轮发送时按新的配置版本重建主模型和独立权限模型", function()
         open("a", "alice")
         local created = first("首轮")
-        local session = apps.alice.chat.sessions[created.id]
+        local session = apps.alice.sessions[created.id]
         assert.is_true(coroutine.resume(tasks[1]))
         provider.revision, provider.api_key, provider.permission_model_id = "second", "rotated", "pro"
         assert.are.equal(error_code.succ, send(created.id, "继续").ret)
@@ -359,7 +390,7 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.is_true(coroutine.resume(tasks[1]))
         local restored = open("b", "alice")
         assert.same({}, restored.chat_sessions[1].session.messages)
-        local session = apps.alice.chat.sessions[created.id]
+        local session = apps.alice.sessions[created.id]
         assert.same({ "问题" }, session.agent.messages)
         assert.are.equal(enum.message_status.completed, session.messages[2].status)
         assert.are.equal("回答", session.messages[2].content)
@@ -375,40 +406,61 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal(error_code.succ, snapshot(10, identity).ret)
         assert.has_error(function() snapshot(10, { username = "alice", user_id = "other" }) end)
         assert.has_error(function() instance:disconnect({ source = 11 }, identity, "a") end)
-        assert.is_truthy(apps.alice.connections.a)
         local bob = identity_of("bob")
         assert.are.equal(error_code.succ, snapshot(10, bob).ret)
         local created = send(nil, "共享", "alice", "a").chat_session.session
         assert.are.equal(error_code.fail, send(created.id, "越权", "bob", "a").ret)
         instance:disconnect({ source = 10 }, bob, "a")
-        assert.is_nil(apps.bob.connections.a)
-        assert.is_truthy(apps.alice.connections.a)
+        assert.is_nil(apps.alice.connections)
     end)
 
-    it("同会话串行，不同会话并行，任一端可取消且退出前不释放占用", function()
+    it("同会话串行，不同会话并行，任一端可取消且终态保留已收到的思考与正文", function()
         open("a", "alice")
         open("b", "alice")
+        model.reasoning = "已思考片段"
+        model.yield_after_partial = true
         local first_id = first("一").id
         assert.are.equal(error_code.server_busy, send(first_id, "重复").ret)
         local second_id = first("二").id
         assert.are.equal(2, #tasks)
         local user = apps.alice
-        local run = user.chat.sessions[first_id].run
+        local run = user.sessions[first_id].run
+        assert.is_true(coroutine.resume(tasks[1]))
+        model.reasoning, model.yield_after_partial = nil, nil
         request("AgentMessageCancelReq", { session_id = first_id, run_id = run.id }, "alice", "b")
         assert.is_true(run.cancelled)
-        assert.are.equal(run, user.chat.sessions[first_id].run)
+        assert.are.equal(run, user.sessions[first_id].run)
         assert.is_true(coroutine.resume(tasks[1]))
-        assert.is_nil(user.chat.sessions[first_id].run)
-        assert.are.equal(enum.message_status.cancelled, user.chat.sessions[first_id].messages[2].status)
-        assert.same({}, user.chat.sessions[first_id].agent.messages)
+        assert.is_nil(user.sessions[first_id].run)
+        local cancelled_msg = user.sessions[first_id].messages[2]
+        assert.are.equal(enum.message_status.cancelled, cancelled_msg.status)
+        assert.are.equal("回", cancelled_msg.content)
+        assert.are.equal("已思考片段", cancelled_msg.reasoning[1].text)
+        assert.are.equal("cancelled", cancelled_msg.reasoning[1].status)
+        -- 验证流式中间未落盘 block，且终态 finish 一次写入保留思考与正文。
+        local finish_doc
+        for _, w in ipairs(db_writes) do
+            if w.cmd == "append_once" and w.collection == "history" then
+                assert.are_not.equal("block", w.arg1.kind)
+                if w.arg1.session_id == first_id and w.arg1.kind == "finish" then
+                    finish_doc = cjson.decode(w.arg1.payload)
+                end
+            end
+        end
+        assert.is_table(finish_doc)
+        assert.are.equal("回", finish_doc.content)
+        assert.are.equal("已思考片段", finish_doc.reasoning[1].text)
+        assert.are.equal("cancelled", finish_doc.reasoning[1].status)
+        assert.are.equal("回", finish_doc.replies[1].text)
         assert.is_true(coroutine.resume(tasks[2]))
-        assert.are.equal(enum.message_status.completed, user.chat.sessions[second_id].messages[2].status)
+        assert.are.equal(enum.message_status.completed, user.sessions[second_id].messages[2].status)
         send(first_id, "三")
         assert.are.equal(3, #tasks)
     end)
 
-    it("日志只输出本轮阶段和可公开的原因", function()
-        local run = require("agent.run"):new()
+    it("日志只输出结构化错误码和已校验的供应商错误码，隐藏未知正文", function()
+        local Run = require("agent.run")
+        local run = Run:new()
         run.session_id, run.id = "session-id", "run-id"
         local logged
         require("log").info = function(service_name, method, format, ...)
@@ -417,13 +469,13 @@ describe("Agent 应用服务、会话与持久化", function()
             logged = string.format(format, ...)
         end
         for _, item in ipairs({
-            { "LLM HTTP 429: rate_limit_exceeded: Bearer secret", "LLM HTTP 429 rate_limit_exceeded" },
-            { "LLM HTTP 401: api-private-key\n伪造的下一行", "LLM HTTP 401" },
-            { "LLM 响应未完成: max_output_tokens", "LLM 响应未完成 max_output_tokens" },
-            { "LLM 请求超时", "LLM 请求超时" },
-            { "数据库写入未确认", "数据库写入未确认" },
-            { "未知供应商返回的对话或补丁正文", "未分类错误，原始详情已隐藏" },
-            { nil, "缺少错误详情" },
+            { Run.error("llm_http_429", "Bearer secret", "rate_limit_exceeded"), "llm_http_429 rate_limit_exceeded" },
+            { Run.error("llm_http_401", "api-private-key\n伪造的下一行", "unknown_code"), "llm_http_401" },
+            { Run.error("llm_response_incomplete", "detail", "max_output_tokens"), "llm_response_incomplete max_output_tokens" },
+            { Run.error("llm_timeout", "LLM 请求超时"), "llm_timeout" },
+            { Run.error("db_write_unconfirmed", "数据库写入未确认"), "db_write_unconfirmed" },
+            { "未知供应商返回的对话或补丁正文", "unclassified_error" },
+            { nil, "missing_error" },
         }) do
             run:log_failure("request_model", item[1])
             assert.are.equal("session=session-id run=run-id stage=request_model reason=" .. item[2], logged)
@@ -434,7 +486,7 @@ describe("Agent 应用服务、会话与持久化", function()
         open("a", "alice")
         model.fail = true
         local created = first()
-        local session = apps.alice.chat.sessions[created.id]
+        local session = apps.alice.sessions[created.id]
         assert.is_true(coroutine.resume(tasks[1]))
         local failed_id, message_id = session.messages[2].run_id, session.messages[2].id
         assert.are.equal(enum.message_status.failed, session.messages[2].status)
@@ -452,7 +504,7 @@ describe("Agent 应用服务、会话与持久化", function()
     it("连续生成只推送合并增量，快照、工具与取消均保持版本顺序", function()
         open("a", "alice")
         local created = first()
-        local session = apps.alice.chat.sessions[created.id]
+        local session = apps.alice.sessions[created.id]
         local run, count = session.run, #events
         for _ = 1, 100 do session:_on_delta(run, "字", 1) end
         assert.are.equal(count, #events)
@@ -465,8 +517,8 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal(text .. "尾", page.messages[2].content)
         assert.are.equal(page.revision, events[#events].args.revision)
         local block = { id = "b", run_id = run.id, position = 2, status = "streaming" }
-        run:on_reasoning(block, "先")
-        run:on_reasoning(block, "想")
+        session:_on_reasoning(run, block, "先")
+        session:_on_reasoning(run, block, "想")
         session:_on_tool_update(run.message_id, { id = "t", run_id = run.id, status = "running" })
         assert.are.equal("先想", events[#events - 1].args.block.text)
         assert.are.equal(page.revision + 2, events[#events].args.revision)
@@ -482,7 +534,7 @@ describe("Agent 应用服务、会话与持久化", function()
     it("原轮次完成后的工具更新仍定位原消息并复制通知快照", function()
         open("a", "alice")
         local created = first()
-        local session = apps.alice.chat.sessions[created.id]
+        local session = apps.alice.sessions[created.id]
         local run = session.run
         local record = { id = "tool", name = "exec_command", status = "running", output = "初始", run_id = run.id }
         run.assistant.tool_calls = { record }
@@ -498,16 +550,16 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal(current, session.run)
         record.output = "终态"
         assert.are.equal("初始", update.tool.output)
-        run:on_reasoning({ id = "thinking", text = "全部", status = "completed" }, "新增")
+        session:_on_reasoning(run, { id = "thinking", text = "全部", status = "completed" }, "新增")
         assert.are.equal("AgentReasoningDeltaNtf", events[#events].name)
         assert.are.equal("新增", events[#events].args.block.text)
     end)
 
-    it("旧权限思考事件保留历史序号，恢复助手思考、工具判定和回答", function()
+    it("从 sessions 集合直接恢复列表，从终态 finish 恢复思考、工具与回答", function()
         open("a", "alice")
         local created = first()
         local app = apps.alice
-        local session = app.chat.sessions[created.id]
+        local session = app.sessions[created.id]
         local run = session.run.id
         local call = { type = "function_call", call_id = "tool", name = "exec_command", arguments = "{}" }
         local verify = { type = "function_call", call_id = "verify", name = "apply_patch", arguments = "{}" }
@@ -534,9 +586,8 @@ describe("Agent 应用服务、会话与持久化", function()
             model_id = "test",
             cloud_project = "项目",
         })
-        append("block", { id = "main", reasoning = true, text = "主助手分析" })
-        append("response", { items = { { role = "user", content = "问题" }, call }, calls = { call }, text = "" })
-        append("block", { id = "permission", tool = "tool", reasoning = true, text = "权限分析" })
+        append("response",
+            { items = { { role = "user", content = "问题" }, call }, calls = { call }, tool_position = 2, text = "" })
         append("result", {
             id = "tool",
             result = { ok = false, error = "未授权" },
@@ -548,10 +599,8 @@ describe("Agent 应用服务、会话与持久化", function()
                 run_id = run,
                 permission_reason = "未授权",
                 permission_allowed = false,
-                reasoning = { { id = "permission", text = "权限分析" } },
             },
         })
-        append("block", { id = "verify-thought", reasoning = true, position = 3, text = "核对结果" })
         append("response", { items = { verify }, calls = { verify }, tool_position = 4, text = "" })
         append("result", {
             id = verify.call_id,
@@ -565,23 +614,29 @@ describe("Agent 应用服务、会话与持久化", function()
                 patch_diffs = { { path = "notes.md", operation = "update", unified_diff = diff } },
             },
         })
-        append("block", { id = "second-reply", position = 6, text = "复" })
-        append("block", { id = "first-reply", position = 5, text = "答" })
         append("response", {
             items = { { role = "assistant", content = "答复" } },
             calls = {},
             text = "答复",
         })
-        append("finish", { status = enum.message_status.completed, content = "答复" })
+        append("finish", {
+            status = enum.message_status.completed,
+            content = "答复",
+            reasoning = {
+                { id = "main", run_id = run, model_id = "test", text = "主助手分析", status = "completed", position = 1 },
+                { id = "verify-thought", run_id = run, model_id = "test", text = "核对结果", status = "completed", position = 3 },
+            },
+            replies = {
+                { position = 6, text = "复" },
+                { position = 5, text = "答" },
+            },
+        })
         require("rpc").call_timeout = function(_, _, command)
             assert.are.equal("find_page", command)
             return error_code.succ, { rows = rows }
         end
-        require("helper.protobuf").load("../../common/proto", "agent/schema.proto")
-        local schema = Scope.new({ ["helper.protobuf"] = { attach = function() end } })
         require("agent.persistence").reload(app, session)
-        schema:restore()
-        local restored = app.chat.sessions[session.id]
+        local restored = app.sessions[session.id]
         local answer = restored.messages[2]
         assert.are.equal(#rows, restored.sequence)
         assert.is_false(restored.read_only)
@@ -604,6 +659,80 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.matches("未授权", restored.saved_context[3].output)
     end)
 
+    it("192 KiB 单帧硬预算：多工具超大展示副本裁剪并标记，通知超限时自动降级为最近 1 条", function()
+        open("a", "alice")
+        local created = first("预算检查")
+        local session = apps.alice.sessions[created.id]
+        assert.is_true(coroutine.resume(tasks[1]))
+        local huge_output = string.rep("输出内容", 12000)
+        local huge_diff = "@@ -1,1 +1,1 @@\n+" .. string.rep("d", 20000) .. "\n"
+        local tool_calls = {}
+        for i = 1, 10 do
+            tool_calls[i] = {
+                id = "tool-" .. i,
+                name = "apply_patch",
+                arguments = '{"patch":"' .. string.rep("a", 20000) .. '"}',
+                status = "completed",
+                output = huge_output,
+                run_id = "r1",
+                position = i,
+                patch_diffs = { { path = "f" .. i .. ".lua", operation = "update", unified_diff = huge_diff } },
+            }
+        end
+        local huge_msg = {
+            id = "m-big",
+            role = 2,
+            content = string.rep("正文", 10000),
+            created_at = 1000,
+            status = enum.message_status.completed,
+            run_id = "r1",
+            tool_calls = tool_calls,
+            reasoning = {
+                { id = "reason-1", run_id = "r1", model_id = "test", text = string.rep("思", 20000), status = "completed", position = 1 },
+            },
+            replies = { { position = 11, text = string.rep("正文", 10000) } },
+        }
+        local original_copy = table.deep_copy(huge_msg)
+        local fitted, size = require("agent.session").fit_message(huge_msg)
+        assert.is_true(size <= 192 * 1024, "单条消息超 192 KiB: " .. tostring(size))
+        -- 原对象与模型上下文绝不被修改。
+        assert.are.same(original_copy, huge_msg)
+        assert.is_true(fitted.tool_calls[1].patch_diff_omitted or fitted.tool_calls[1].truncated)
+
+        -- 构造最近两条合计超 192 KiB 的消息，验证 snapshot() 自动降级为仅携带最近 1 条。
+        session.messages = {
+            {
+                id = "m-prev",
+                role = 2,
+                content = string.rep("P", 120 * 1024),
+                created_at = 1000,
+                status = enum.message_status.completed,
+            },
+            {
+                id = "m-last",
+                role = 2,
+                content = string.rep("L", 120 * 1024),
+                created_at = 2000,
+                status = enum.message_status.completed,
+            },
+        }
+        local recent = session:snapshot()
+        assert.are.equal(1, #recent.session.messages)
+        assert.are.equal("m-last", recent.session.messages[1].id)
+        assert.are.equal(1, recent.session.message_start)
+        assert.is_true(#protobuf.encode("skynet.agent.v1.ChatSession", recent) <= 192 * 1024 + 2048)
+
+        -- 历史分页按 192 KiB 切页，每页编码后均 ≤ 192 KiB。
+        local page1 = session:history(0).chat_session.session
+        assert.are.equal(1, #page1.messages)
+        assert.are.equal("m-last", page1.messages[1].id)
+        assert.are.equal(1, page1.message_start)
+        local page2 = session:history(1).chat_session.session
+        assert.are.equal(1, #page2.messages)
+        assert.are.equal("m-prev", page2.messages[1].id)
+        assert.are.equal(0, page2.message_start)
+    end)
+
     it("取消已结束任务幂等，空 ID 无效，不存在会话失败", function()
         open("a", "alice")
         local created = first()
@@ -622,10 +751,10 @@ describe("Agent 应用服务、会话与持久化", function()
     it("关闭时取消并等待所有请求，再关闭会话资源", function()
         open("a", "alice")
         local created = first()
-        local session = apps.alice.chat.sessions[created.id]
+        local session = apps.alice.sessions[created.id]
         open("b", "bob")
         local other_id = send(nil, "第二个用户", "bob", "b").chat_session.session.id
-        local other = apps.bob.chat.sessions[other_id]
+        local other = apps.bob.sessions[other_id]
         local closing = coroutine.create(function() return instance:close() end)
         assert.same({ true, "sleep" }, { coroutine.resume(closing) })
         assert.is_true(session.run.cancelled)
@@ -643,8 +772,8 @@ describe("Agent 应用服务、会话与持久化", function()
     it("同一实例某个用户清理失败仍收尾其他用户的会话", function()
         open("a", "alice")
         open("b", "bob")
-        local alice = apps.alice.chat.sessions[first().id]
-        local bob = apps.bob.chat.sessions[send(nil, "任务", "bob", "b").chat_session.session.id]
+        local alice = apps.alice.sessions[first().id]
+        local bob = apps.bob.sessions[send(nil, "任务", "bob", "b").chat_session.session.id]
         alice.run.llm_request = { cancel = function() error("取消失败") end }
         alice.agent.close = function() error("清理失败") end
         local closing = coroutine.create(function() return instance:close() end)

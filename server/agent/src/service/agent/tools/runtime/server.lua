@@ -6,6 +6,7 @@ local skynet = require("skynet")
 local socket = require("skynet.socket")
 local sandbox = require("agent.sandbox")
 local project = require("agent.prompts.project")
+local Run = require("agent.run")
 local log = require("log")
 local launcher = "../server_template/bin/process_launcher"
 
@@ -36,8 +37,10 @@ function Server:project_result(task, run)
     while not process.done do skynet.sleep(1) end
     local raw = process.pending
     process.pending, process.record.output = "", ""
-    assert(not run.cancelled, "任务已取消")
-    assert(process.exit_code == 0 and not process.truncated, "项目执行环境不可用")
+    if run.cancelled then error(Run.error("llm_cancelled", "任务已取消"), 0) end
+    if process.exit_code ~= 0 or process.truncated then
+        error(Run.error("runtime_unavailable", "项目执行环境不可用"), 0)
+    end
     local result = json.decode(raw)
     if task.kind ~= "patch" then assert(result.ok ~= false, result.error) end
     return result
@@ -73,9 +76,13 @@ function Server:browser(task, run, record)
     process.pending, process.record.output = "", ""
     if run.cancelled then return { ok = false, error = "任务已停止" } end
     if process.timed_out then return { ok = false, error = "浏览器操作超时，会话已重置，请重新 navigate" } end
-    assert(process.exit_code == 0 and not process.truncated, "浏览器执行环境不可用")
+    if process.exit_code ~= 0 or process.truncated then
+        error(Run.error("browser_unavailable", "浏览器执行环境不可用"), 0)
+    end
     local ok, decoded = pcall(json.decode, raw)
-    assert(ok and type(decoded) == "table", "浏览器执行环境不可用")
+    if not ok or type(decoded) ~= "table" then
+        error(Run.error("browser_unavailable", "浏览器执行环境不可用"), 0)
+    end
     return decoded
 end
 
@@ -221,13 +228,15 @@ function Server:spawn(argv, cwd, tty, mode, timeout, dependencies, extra_env, ta
 end
 
 function Server:start(argv, cwd, tty, mode, timeout, run, record, dependencies, extra_env, task)
-    assert(not self.closed, "工具执行器已经关闭")
+    if self.closed then error(Run.error("runtime_closed", "工具执行器已经关闭"), 0) end
     local active, count = 0, 0
     for id, process in pairs(self.processes) do
         count = count + 1
         if not process.done then active = active + 1 elseif count > 64 then self.processes[id] = nil end
     end
-    assert(active < self.config.max_processes, "会话运行进程数量已达上限")
+    if active >= self.config.max_processes then
+        error(Run.error("process_limit_reached", "会话运行进程数量已达上限"), 0)
+    end
     local handle, input = self:spawn(argv, cwd, tty, mode, timeout, dependencies, extra_env, task)
     self.sequence = self.sequence + 1
     local id = self.session_id .. ":" .. self.sequence

@@ -22,8 +22,11 @@ local function template(templates, name)
     return text
 end
 
+local cached_templates = nil
+
 ---@return agent.PromptTemplates
 function Prompts.load_templates()
+    if cached_templates then return cached_templates end
     local templates = {}
     for _, name in ipairs({ "base", "tools", "permissions", "permission_judge" }) do
         local path = "src/service/agent/prompts/templates/" .. name .. ".md"
@@ -37,6 +40,7 @@ function Prompts.load_templates()
         assert(text:match("%S"), "提示词模板不能为空: " .. path)
         templates[name] = text
     end
+    cached_templates = templates
     return templates
 end
 
