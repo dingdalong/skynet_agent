@@ -40,8 +40,22 @@ local function count_keys(value)
     return count
 end
 
-local function hash(path)
-    return assert(assert(command.run({ "sha256sum", "--", path }), "无法计算文件摘要"):match("^[0-9a-f]+"))
+local function hash_all(stage, paths)
+    local argv = { "sha256sum", "--" }
+    for _, rel in ipairs(paths) do
+        argv[#argv + 1] = stage .. "/" .. rel
+    end
+    local output = assert(command.run(argv), "无法计算文件摘要")
+    local digests, index = {}, 0
+    local prefix = stage .. "/"
+    for line in output:gmatch("[^\n]+") do
+        local digest, full = line:match("^([0-9a-f]+)  (.+)$")
+        index = index + 1
+        assert(digest and #digest == 64 and full == prefix .. paths[index], "无法解析文件摘要")
+        digests[paths[index]] = digest
+    end
+    assert(index == #paths, "文件摘要数量不符")
+    return digests
 end
 
 local function valid_text(value, min, max)
@@ -201,17 +215,21 @@ local function validate(stage, id, files, total)
     validate_actions(manifest.actions)
     assert(is_object(manifest.files) and manifest.files["ui/index.html"] and manifest.files["runtime.js"],
         "应用包缺少入口文件")
-    local count = 0
+    local count, paths = 0, { "manifest.json" }
     for path, digest in pairs(manifest.files) do
         count = count + 1
         assert(count <= 256 and store.safe_path(path) and path ~= "manifest.json" and store.valid_digest(digest)
             and files[path], "应用清单文件无效")
-        assert(hash(stage .. "/" .. path) == digest, "应用文件摘要不匹配")
+        paths[#paths + 1] = path
         files[path] = nil
     end
     files["manifest.json"] = nil
     assert(not next(files), "应用包包含清单外文件")
-    local digest = hash(stage .. "/manifest.json")
+    local digests = hash_all(stage, paths)
+    for path, digest in pairs(manifest.files) do
+        assert(digests[path] == digest, "应用文件摘要不匹配")
+    end
+    local digest = assert(digests["manifest.json"], "应用清单摘要缺失")
     return {
         name = manifest.name,
         version = manifest.version,
@@ -285,12 +303,11 @@ end
 
 function M.package(project, id, image, root)
     local image_id = engine.image_id(image)
-    local folder = root .. "/" .. id
-    store.ensure_directory(root)
-    store.ensure_directory(folder)
-    M.cleanup(project, id)
-    local stage = assert(mkdtemp(folder .. "/.stage-XXXXXX"))
+    local tmp = store.temp_root(root)
+    store.ensure_directory(tmp)
+    local stage = assert(mkdtemp(tmp .. "/.stage-XXXXXX"))
     local archive = stage:gsub("/%.stage%-", "/.archive-", 1)
+    local keep_stage = false
     local container <close> = setmetatable({}, {
         __close = function(value)
             if value.id then engine.remove(value.id, true, true, true) end
@@ -299,7 +316,7 @@ function M.package(project, id, image, root)
     local work <close> = setmetatable({}, {
         __close = function()
             os.remove(archive)
-            store.remove_tree(stage)
+            if not keep_stage then store.remove_tree(stage) end
         end
     })
     local created = engine.request("POST", "/containers/create", {
@@ -310,11 +327,8 @@ function M.package(project, id, image, root)
         return { image_id = image_id }
     end
     local client = extract(archive, stage, id)
-    local destination = folder .. "/" .. client.digest
-    if lfs.symlinkattributes(destination, "mode") ~= "directory" then
-        assert(os.rename(stage, destination))
-    end
-    return { image_id = image_id, client = client }
+    keep_stage = true
+    return { image_id = image_id, client = client, stage = stage }
 end
 
 return M

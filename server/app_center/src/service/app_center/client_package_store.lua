@@ -77,6 +77,22 @@ function M.ensure_directory(path)
     assert(lfs.mkdir(path))
 end
 
+function M.temp_root(root)
+    return root .. "/.tmp"
+end
+
+function M.commit_stage(root, id, digest, stage)
+    assert(Frame.valid_app(id) and M.valid_digest(digest), "客户端包路径无效")
+    local folder = root .. "/" .. id
+    M.ensure_directory(folder)
+    local destination = folder .. "/" .. digest
+    if lfs.symlinkattributes(destination, "mode") == "directory" then
+        M.remove_tree(stage)
+    else
+        assert(os.rename(stage, destination))
+    end
+end
+
 function M.keep_set(doc)
     local keep = {}
     for _, version in pairs({ doc and doc.pending, doc and not doc.removed and doc.approved }) do
@@ -98,6 +114,7 @@ end
 
 function M.prune_all(root, documents)
     M.ensure_directory(root)
+    M.remove_tree(M.temp_root(root))
     for id in lfs.dir(root) do
         if Frame.valid_app(id) then M.prune_app(root, id, M.keep_set(documents[id])) end
     end

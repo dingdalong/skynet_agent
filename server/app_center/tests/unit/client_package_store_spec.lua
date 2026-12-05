@@ -42,6 +42,7 @@ describe("客户端包存储", function()
         local next_digest = string.rep("b", 64)
         Store.ensure_directory(root .. "/echo/" .. next_digest)
         Store.ensure_directory(root .. "/unknown/.stage-abandoned")
+        Store.ensure_directory(Store.temp_root(root) .. "/.stage-stale")
         local documents = {
             echo = {
                 removed = true,
@@ -53,6 +54,25 @@ describe("客户端包存储", function()
         Store.prune_all(root, documents)
         assert.is_nil(lfs.attributes(folder))
         assert.is_nil(lfs.attributes(root .. "/unknown/.stage-abandoned"))
+        assert.is_nil(lfs.attributes(Store.temp_root(root)))
         assert.are.equal("directory", lfs.attributes(root .. "/echo/" .. next_digest, "mode"))
+    end)
+
+    it("提交暂存目录时原子落盘，目标已存在时直接删除暂存目录", function()
+        local target_digest = string.rep("c", 64)
+        local stage_one = Store.temp_root(root) .. "/.stage-one"
+        Store.ensure_directory(stage_one)
+        local marker <close> = assert(io.open(stage_one .. "/manifest.json", "wb"))
+        assert(marker:write('{"files":{}}'))
+        assert(marker:flush())
+        Store.commit_stage(root, "echo", target_digest, stage_one)
+        assert.is_nil(lfs.attributes(stage_one))
+        assert.are.equal("file", lfs.attributes(root .. "/echo/" .. target_digest .. "/manifest.json", "mode"))
+
+        local stage_two = Store.temp_root(root) .. "/.stage-two"
+        Store.ensure_directory(stage_two)
+        Store.commit_stage(root, "echo", target_digest, stage_two)
+        assert.is_nil(lfs.attributes(stage_two))
+        assert.are.equal("file", lfs.attributes(root .. "/echo/" .. target_digest .. "/manifest.json", "mode"))
     end)
 end)

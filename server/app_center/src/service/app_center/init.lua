@@ -60,10 +60,6 @@ function Center:_reconcile(id)
     if self.freezing then return end
     AppCatalog.refresh(self, id)
     local doc = self.documents[id]
-    if doc and doc.database_request then
-        AppCatalog.finish_allocation(self, id)
-        doc = self.documents[id]
-    end
     if not doc or not doc.approved then return end
     if doc.removed and not doc.database and self.retired[id] then return end
     local app = self.apps[id]
@@ -83,10 +79,10 @@ function Center:_reconcile(id)
         return
     end
     self.retired[id] = nil
-    if app.image ~= doc.approved.image_id or app.outdated then
+    if app.image ~= doc.approved.image_id then
         local stopped = self:_change(app, false)
         if stopped.ret ~= error_code.succ then return stopped end
-        app.image, app.outdated = doc.approved.image_id, false
+        app.image = doc.approved.image_id
     end
     if app.enabled ~= doc.desired or not app.checked or app.transition then
         return self:_change(app, doc.desired)
@@ -217,29 +213,56 @@ local function failure(message, retryable)
 end
 
 function Center:_manage(id, operation, ...)
-    if not Frame.valid_app(id) or id == "login" or id == "app-center" then return failure("应用 ID 无效") end
+    if not Frame.valid_app(id) or Frame.is_reserved_app(id) then return failure("应用 ID 无效") end
     local ok, result = pcall(AppCatalog.lock(self, id), function(...)
         assert(not self.freezing and not self.closed, "节点正在关闭")
         AppCatalog.refresh(self, id)
         return operation(self, id, ...)
     end, ...)
     if not ok then
-        log.failure("app_center", "manage " .. id, result)
-        local message = tostring(result):match("([^\n]+)") or "应用管理失败"
+        local detail = type(result) == "table" and type(result.message) == "string" and result.message or result
+        log.failure("app_center", "manage " .. id, detail)
+        local message, retryable
+        if type(result) == "table" and type(result.message) == "string" then
+            message, retryable = result.message, result.retryable == true
+        else
+            message = (tostring(result):match("([^\n]+)") or "应用管理失败"):gsub("^.-:%d+: ", "")
+        end
         local doc = self.documents[id]
-        local changing = doc and (doc.database_request ~= nil or (doc.database and doc.database.state ~= "ready"))
-        return failure(message:gsub("^.-:%d+: ", ""), self.uncertain[id] == true or changing == true)
+        local revoking = doc and doc.removed == true and doc.database ~= nil
+        return failure(message, retryable or self.uncertain[id] == true or revoking == true)
     end
     return type(result) == "table" and result or { ret = error_code.succ, request_id = result }
 end
 
 function Center:submit(_, key, args)
     assert(key == self.key, "无效的部署凭据")
-    return self:_manage(args.app_id, function(center, id)
-        local ok, result = pcall(AppCatalog.submit, center, id, args)
-        -- 明确拒绝与幂等提交也可能留下本次提取的未引用包。
-        AppCatalog.prune_packages(center, id)
-        if not ok then error(result, 0) end
+    local id = args and args.app_id
+    if not Frame.valid_app(id) or Frame.is_reserved_app(id) then return failure("应用 ID 无效") end
+    if self.freezing or self.closed then return failure("节点正在关闭") end
+    if type(args.name) ~= "string" or #args.name == 0 or #args.name > 128 or not utf8.len(args.name) then
+        return failure("应用名称无效")
+    end
+    -- 包提取在应用锁外执行并暂存到 <root>/.tmp/，不阻塞该应用的关服或目录操作。
+    local ok, packaged = pcall(Deployment.package, args)
+    if not ok then
+        log.failure("app_center", "package " .. id, packaged)
+        local message = (tostring(packaged):match("([^\n]+)") or "客户端包提取失败"):gsub("^.-:%d+: ", "")
+        return failure(message)
+    end
+    local stage_guard <close> = setmetatable({}, {
+        __close = function()
+            if packaged.stage then
+                local removed, err = pcall(Packages.remove_tree, packaged.stage)
+                if not removed then log.failure("app_center", "cleanup stage " .. id, err) end
+            end
+        end,
+    })
+    return self:_manage(id, function(center, app_id)
+        local submitted, result = pcall(AppCatalog.submit, center, app_id, args, packaged)
+        -- 明确拒绝与幂等提交也可能留下未引用包。
+        AppCatalog.prune_packages(center, app_id)
+        if not submitted then error(result, 0) end
         return result
     end)
 end

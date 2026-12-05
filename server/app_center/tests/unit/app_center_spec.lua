@@ -123,8 +123,8 @@ describe("应用中心公开目录", function()
 
     it("申请入口拒绝无效或平台保留的应用 ID", function()
         center.key = "deployment-key"
-        for _, id in ipairs({ "login", "app-center", "Invalid" }) do
-            local response = center:submit({}, center.key, { app_id = id })
+        for _, id in ipairs({ "login", "app-center", "user-management", "Invalid" }) do
+            local response = center:submit({}, center.key, { app_id = id, name = "Demo" })
             assert.are.equal(error_code.fail, response.ret)
             assert.are.equal("应用 ID 无效", response.error.message)
         end
@@ -139,32 +139,63 @@ describe("应用中心公开目录", function()
         assert.is_true(center.freezing)
         assert.is_true(center.closed)
         assert.are.equal("epoch", center:directory({}, "key", "boot").epoch)
-        local denied = center:submit({}, center.key, { app_id = "echo" })
+        local denied = center:submit({}, center.key, { app_id = "echo", name = "Echo" })
         assert.are.equal(error_code.fail, denied.ret)
         assert.are.equal("节点正在关闭", denied.error.message)
     end)
+
+    it("包提取在应用锁外执行，不阻塞目录查询与关服并回收暂存目录", function()
+        local root = os.tmpname()
+        os.remove(root)
+        local stage = Packages.temp_root(root) .. "/.stage-concurrent"
+        Packages.ensure_directory(stage)
+        config.app_center.client_package_root = root
+        finally(function()
+            config.app_center.client_package_root = "/unused"
+            Packages.remove_tree(root)
+        end)
+        center.key = "deployment-key"
+        local deployment = require("app_center.deployment")
+        deployment.package = function()
+            coroutine.yield("packaging")
+            return { image_id = "sha256:abc", client = { name = "Echo", digest = string.rep("e", 64) }, stage = stage }
+        end
+        local worker = coroutine.create(function()
+            return center:submit({}, center.key, { app_id = "echo", name = "Echo", image = "echo:test" })
+        end)
+        local ok, yielded = coroutine.resume(worker)
+        assert.is_true(ok)
+        assert.are.equal("packaging", yielded)
+
+        local page = center:handle_request({}, "AppCenterListReq", {})
+        assert.are.equal(error_code.succ, page.ret)
+        assert.is_true(center:close())
+
+        local done, response = coroutine.resume(worker)
+        assert.is_true(done)
+        assert.are.equal(error_code.fail, response.ret)
+        assert.are.equal("节点正在关闭", response.error.message)
+        assert.is_nil(lfs.attributes(stage))
+    end)
 end)
 
-describe("应用中心申请包的写入边界", function()
+describe("应用中心审批与写入边界", function()
     it("写入成功但回执超时时，重新读取记录前不删除包", function()
         local root = os.tmpname()
         os.remove(root)
         assert(lfs.mkdir(root))
         local digest = string.rep("a", 64)
+        local stage = Packages.temp_root(root) .. "/.stage-submit"
+        Packages.ensure_directory(stage)
         local folder = root .. "/echo/" .. digest
-        Packages.ensure_directory(folder)
         local persisted
         local scope = Scope.new({
             ["app_center.app_catalog"] = false,
-            ["app_center.deployment"] = {
-                package = function()
-                    return { image_id = "image", client = { name = "Echo", digest = digest } }
-                end
-            },
+            ["app_center.deployment"] = {},
             ["skynet.queue"] = {},
             ["skynet.crypt"] = {
-                randomkey = function() return "fixture" end,
-                hexencode = function() return "request-id" end,
+                randomkey = function() return "12345678" end,
+                hexencode = function() return string.rep("a", 32) end,
             },
             ["etc.cfg"] = { app_center = { client_package_root = root } },
             log = { failure = function() end },
@@ -187,9 +218,11 @@ describe("应用中心申请包的写入边界", function()
         })
         local catalog = require("app_center.app_catalog")
         local center = { documents = {}, uncertain = {} }
+        local packaged = { image_id = "image", client = { name = "Echo", digest = digest }, stage = stage }
         assert.has_error(function()
-            catalog.submit(center, "echo", { app_id = "echo", image = "echo:test", name = "Echo" })
+            catalog.submit(center, "echo", { app_id = "echo", image = "echo:test", name = "Echo" }, packaged)
         end)
+        assert.is_nil(packaged.stage)
         assert.is_true(center.uncertain.echo)
         catalog.prune_packages(center, "echo")
         assert.are.equal("directory", lfs.attributes(folder, "mode"))
@@ -197,5 +230,129 @@ describe("应用中心申请包的写入边界", function()
         assert.is_nil(center.uncertain.echo)
         assert.are.equal(digest, center.documents.echo.pending.client.digest)
         assert.are.equal("directory", lfs.attributes(folder, "mode"))
+    end)
+
+    it("镜像缺失时先 retain 拦截且不建库，随后仍可拒绝或重新提交", function()
+        local calls, persisted = {}, nil
+        local request_id = string.rep("b", 32)
+        local scope = Scope.new({
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                manage = function(_, action)
+                    calls[#calls + 1] = action
+                    if action == "retain" then error("Docker POST /images/tag HTTP 404") end
+                end,
+            },
+            ["skynet.queue"] = {},
+            ["skynet.crypt"] = {
+                randomkey = function() return "12345678" end,
+                hexencode = function() return string.rep("c", 32) end,
+            },
+            ["etc.cfg"] = { app_center = { client_package_root = "/unused" } },
+            log = { failure = function() end },
+            rpc = {
+                call_no_timeout = function(_, command, arg)
+                    calls[#calls + 1] = command .. ":" .. tostring(arg)
+                    return error_code.succ, true
+                end,
+                call_timeout = function(_, _, command, _, _, doc)
+                    if command == "replace_one" then persisted = doc end
+                    return error_code.succ, 1
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+        local catalog = require("app_center.app_catalog")
+        local center = {
+            documents = {
+                echo = {
+                    _id = "echo",
+                    pending = { request_id = request_id, name = "Echo", image = "echo:v1", image_id = "sha256:gone" },
+                },
+            },
+            uncertain = {},
+        }
+        assert.has_error(function()
+            catalog.review(center, "echo", { request_id = request_id, approve = true }, "admin")
+        end)
+        assert.same({ "retain" }, calls)
+        assert.is_truthy(center.documents.echo.pending)
+        assert.is_nil(center.documents.echo.database)
+
+        catalog.review(center, "echo", { request_id = request_id, approve = false }, "admin")
+        assert.same({ "retain", "revoke:app_" .. request_id }, calls)
+        assert.is_nil(center.documents.echo.pending)
+        assert.is_false(persisted.last.accepted)
+
+        local next_id = catalog.submit(center, "echo", { name = "Echo", image = "echo:v2" }, { image_id = "sha256:ok" })
+        assert.are.equal(string.rep("c", 32), next_id)
+    end)
+
+    it("建库后写库失败重试时按 request_id 幂等建库并一次写入", function()
+        local request_id = string.rep("d", 32)
+        local provisioned, fail_write = {}, true
+        local persisted
+        local scope = Scope.new({
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                manage = function() return { exit_code = 0 } end,
+            },
+            ["skynet.queue"] = {},
+            ["skynet.crypt"] = {},
+            ["etc.cfg"] = { app_center = { client_package_root = "/unused" } },
+            log = { failure = function() end },
+            rpc = {
+                call_no_timeout = function(_, command, arg)
+                    assert.are.equal("provision", command)
+                    provisioned[#provisioned + 1] = arg
+                    return error_code.succ, {
+                        name = "app_" .. arg,
+                        username = "app_" .. arg,
+                        password = "pw-" .. #provisioned,
+                    }
+                end,
+                call_timeout = function(_, _, command, _, _, doc)
+                    if command == "replace_one" then
+                        if fail_write then
+                            fail_write = false
+                            return error_code.fail, 0
+                        end
+                        persisted = doc
+                        return error_code.succ, 1
+                    end
+                    assert.are.equal("find_one", command)
+                    return error_code.succ, {
+                        _id = "echo",
+                        pending = { request_id = request_id, name = "Echo", image = "echo:v1", image_id = "sha256:1" },
+                    }
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+        local catalog = require("app_center.app_catalog")
+        local center = {
+            documents = {
+                echo = {
+                    _id = "echo",
+                    pending = { request_id = request_id, name = "Echo", image = "echo:v1", image_id = "sha256:1" },
+                },
+            },
+            uncertain = {},
+        }
+        local ok, err = pcall(catalog.review, center, "echo", { request_id = request_id, approve = true }, "admin")
+        assert.is_false(ok)
+        assert.is_true(err.retryable)
+        assert.is_true(center.uncertain.echo)
+
+        catalog.refresh(center, "echo")
+        catalog.review(center, "echo", { request_id = request_id, approve = true }, "admin")
+        assert.same({ request_id, request_id }, provisioned)
+        assert.is_nil(persisted.pending)
+        assert.is_nil(persisted.database_request)
+        assert.is_nil(persisted.database.state)
+        assert.are.equal("app_" .. request_id, persisted.database.name)
+        assert.are.equal("pw-2", persisted.database.password)
+        assert.are.equal(request_id, persisted.approved.request_id)
+        assert.is_true(persisted.desired)
     end)
 end)

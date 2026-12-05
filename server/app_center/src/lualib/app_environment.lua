@@ -53,7 +53,7 @@ function M.validate(environments)
     assert(is_object(environments), "服务器配置 app_center.app_environment 必须是 JSON 对象")
     for app_id, entries in pairs(environments) do
         assert(
-            Frame.valid_app(app_id) and app_id ~= "login" and app_id ~= "app-center",
+            Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id),
             "服务器配置 app_center.app_environment 包含无效应用 ID: " .. tostring(app_id)
         )
         assert(
@@ -150,22 +150,20 @@ function M.main_service_overlay(service, container_name, labels, image, environm
     }
 end
 
----@param compose_json string
----@return string[]
-function M.external_volumes(compose_json)
-    local ok, parsed = pcall(strict.decode, compose_json)
-    assert(ok and is_object(parsed), "Compose 配置解析失败")
-    local names = {}
-    if is_object(parsed.volumes) then
-        for _, volume in pairs(parsed.volumes) do
-            if is_object(volume) and volume.external == true then
-                assert(type(volume.name) == "string" and volume.name ~= "", "Compose 外部卷缺少名称")
-                names[#names + 1] = volume.name
-            end
-        end
-    end
-    table.sort(names)
-    return names
+---为未挂载清单的单容器应用生成默认 Compose 定义，经 stdin 交由 docker compose 统一启停。
+---@param service string 与应用 ID 同名的主服务
+---@param container_name string
+---@param labels table<string, string>
+---@param image string 已批准的镜像 ID
+---@param environment table<string, string>
+---@return table
+function M.default_compose(service, container_name, labels, image, environment)
+    local overlay = M.main_service_overlay(service, container_name, labels, image, environment)
+    local spec = overlay.services[service]
+    spec.init = true
+    spec.cap_drop = { "ALL" }
+    spec.security_opt = { "no-new-privileges:true" }
+    return overlay
 end
 
 return M

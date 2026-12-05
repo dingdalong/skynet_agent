@@ -68,7 +68,7 @@ export async function verifyClientPackages({
         );
         return result.stdout.trim().split("\n").filter(Boolean);
     };
-    // 提取失败后包目录中不能残留暂存目录或归档文件。
+    // 提取失败后包目录与暂存目录中均不能残留暂存目录或归档文件。
     const leftovers = async () => {
         const result = await compose(
             "exec",
@@ -76,7 +76,7 @@ export async function verifyClientPackages({
             "app-center",
             "sh",
             "-c",
-            'ls -A "$CLIENT_PACKAGE_ROOT/echo" 2>/dev/null || true',
+            'ls -A "$CLIENT_PACKAGE_ROOT/echo" "$CLIENT_PACKAGE_ROOT/.tmp" 2>/dev/null || true',
         );
         return result.stdout
             .split("\n")
@@ -118,9 +118,9 @@ LUA`,
             "runtime.js": Buffer.from("globalThis.SkynetApp = {};"),
             "sample.bin": Buffer.alloc(3 * maximum + 11, 0xa7),
         };
-        // Real Docker extraction must last long enough to observe in progress.
-        for (let index = 0; index < 192; index++)
-            files["ui/file-" + index] = Buffer.from("fixture");
+        // 合并批量 sha256sum 后小文件极快完成，用多份中等载荷确保真实提取过程可被并发观测。
+        for (let index = 0; index < 12; index++)
+            files["ui/file-" + index] = Buffer.alloc(2 * 1024 * 1024, 0x5a);
         const manifest = {
             id: "echo",
             name: "Echo",
@@ -271,10 +271,16 @@ LUA`,
         // Keep the rejection handled while concurrently inspecting and querying.
         submission.catch(() => {});
         try {
-            const instance = await until(async () => {
-                const [id] = await extractionContainers();
-                return id && (await volume(id));
-            }, "提取容器与匿名卷存在");
+            const instance = await (async () => {
+                const end = Date.now() + 30_000;
+                while (Date.now() < end) {
+                    const [id] = await extractionContainers();
+                    const found = id && (await volume(id));
+                    if (found) return found;
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                }
+                throw Error("等待超时 提取容器与匿名卷存在");
+            })();
             const page = await ask("AppCenterListReq");
             assert.equal(page.ret, 1);
             assert.notEqual(
@@ -309,7 +315,7 @@ LUA`,
             const client = {version: "1.0.0", description: "目录分页".repeat(24),
                 permissions: Array.from({length: 50}, (_, i) => "apps.call:echo:a" + "b".repeat(130) + i)};
             apps.insertMany(Array.from({length: 12}, (_, i) => ({
-                _id: "page-" + String(i).padStart(2, "0"), revision: 1,
+                _id: "page-" + String(i).padStart(2, "0"),
                 pending: {name: "分页测试", client}
             })));
         `);

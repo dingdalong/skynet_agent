@@ -21,6 +21,7 @@ describe("app_environment 与部署清单路由", function()
         assert.has_error(function() app_environment.parse("[]") end)
         assert.has_error(function() app_environment.parse('{"app-center":{"FOO":"1"}}') end)
         assert.has_error(function() app_environment.parse('{"login":{"FOO":"1"}}') end)
+        assert.has_error(function() app_environment.parse('{"user-management":{"FOO":"1"}}') end)
         assert.has_error(function() app_environment.parse('{"Invalid":{"FOO":"1"}}') end)
         assert.has_error(function() app_environment.parse('{"echo":[]}') end)
         assert.has_error(function() app_environment.parse('{"echo":{"bad_key":"1"}}') end)
@@ -56,7 +57,26 @@ describe("app_environment 与部署清单路由", function()
             { APP_ID = "demo", PASSWORD = "a$b${HOME}" }))
     end)
 
-    it("按部署清单目录是否存在决定 Compose 或 Engine API 路径", function()
+    it("默认 Compose 定义在主服务覆盖层基础上补充容器安全约束", function()
+        local labels = { ["io.skynet.project"] = "skynet-agent", ["io.skynet.app"] = "plain" }
+        assert.same({
+            services = {
+                plain = {
+                    image = "sha256:abc",
+                    container_name = "skynet-agent-app-plain",
+                    labels = labels,
+                    network_mode = "host",
+                    init = true,
+                    cap_drop = { "ALL" },
+                    security_opt = { "no-new-privileges:true" },
+                    environment = { APP_ID = "plain", SECRET = "x$$y" },
+                },
+            },
+        }, app_environment.default_compose("plain", "skynet-agent-app-plain", labels, "sha256:abc",
+            { APP_ID = "plain", SECRET = "x$y" }))
+    end)
+
+    it("按部署清单目录是否存在决定外挂清单路径", function()
         local root = os.tmpname()
         os.remove(root)
         assert(lfs.mkdir(root))
@@ -75,18 +95,6 @@ describe("app_environment 与部署清单路由", function()
         assert.has_error(function() app_environment.manifest_path("relative", "demo") end)
         assert.has_error(function() app_environment.manifest_path("/a/../b", "demo") end)
         assert.has_error(function() app_environment.manifest_path(root, "Invalid") end)
-    end)
-
-    it("从 compose config JSON 提取所有外部卷名称并排序", function()
-        local names = app_environment.external_volumes(
-            '{"volumes":{"b":{"external":true,"name":"proj-vol-b"},"a":{"external":true,"name":"proj-vol-a"},' ..
-            '"internal":{"external":false,"name":"ignored"}}}'
-        )
-        assert.same({ "proj-vol-a", "proj-vol-b" }, names)
-        assert.same({}, app_environment.external_volumes('{"services":{}}'))
-        assert.has_error(function()
-            app_environment.external_volumes('{"volumes":{"bad":{"external":true}}}')
-        end)
     end)
 
     it("app_center 配置通过 schema 校验并拒绝非法 manifest_root", function()

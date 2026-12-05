@@ -54,19 +54,19 @@ flowchart LR
 
 每个 Skynet 容器内的 `main` 持有该节点的协议和服务地址。Compose 等 MongoDB 就绪后启动 App Center，其注册接口就绪后启动 Gateway。
 每个节点在业务服务之前启动本机唯一的 `.database`，通过 Skynet 原生 MongoDB 驱动建立连接。各服务通过本机 RPC 读写集合，关服时在业务服务退出后断开连接。
-首次批准时，App Center 在 `database_request` 保存私有重试种子和审批上下文。本机 `.database` 创建并验证专属账号，再用该账号在目标库创建空集合 `_app_center`。
-成功后，App Center 一次写入 `database` 和批准版本，同时清除重试信息。创建失败时申请仍待审。若写回前重启，同一申请会复用原分配信息重试。
-启动时 App Center 通过标准输入将凭据交给部署脚本，业务节点从 `config.database` 获取连接参数。
-停用、重启和升级沿用原库。下架时撤销专属账号，将库名记入 `archived_databases`，保留旧库数据。重新批准时分配新库。
+首次批准时，App Center 先用 Docker `retain` 保留待批镜像，再由本机 `.database` 按 `app_<request_id>` 确定性创建或刷新专属账号并验证建库（在目标库创建空集合 `_app_center`）。
+成功后，App Center 一次写入 `database` 和批准版本。创建或写回失败时申请仍待审，重试会幂等刷新同一账号并完成写入；拒绝审批时若该应用尚未绑定数据库，幂等撤销 `app_<request_id>` 残留账号。
+启动时 App Center 通过 0600 临时请求文件（子进程读后即删）与 Compose `-f -` 主服务覆盖层将凭据只交给主服务，业务节点从 `config.database` 获取连接参数。
+停用、重启和升级沿用原库。下架时撤销专属账号并保留旧库数据。重新批准时分配新库。
 
 App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
-App Center 根据部署方挂载到 `APP_MANIFEST_ROOT` 的清单决定启停方式：`<manifest_root>/<app_id>/compose.yaml` 存在时走 Compose（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷按清单自动创建），其余应用直接通过 Docker Engine API 启动。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`WEB_CLIENT_PORT` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先排空应用，再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由 `app_routes` 接收应用目录并建立本机代理。
+App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷由部署脚本或测试夹具预先创建）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`WEB_CLIENT_PORT` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先排空应用，等待退出（超时回退 `docker stop`，非 0 退出记日志不卡死），再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由 `app_routes` 接收应用目录并建立本机代理。
 
 应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/server_template/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 
-提交镜像时，应用中心从不启动的临时容器提取可选的客户端包。归档总量、逐项大小、条目数和提取时间均受限，归档库只读取条目，不负责解包写盘。校验完成后，以完整清单摘要命名包，并通过同一份申请记录审批镜像和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
+提交镜像时，应用中心在应用锁外从不启动的临时容器提取可选的客户端包到 `<root>/.tmp/`，不阻塞目录查询与关服。归档总量、逐项大小、条目数和提取时间均受限，归档库只读取条目，不负责解包写盘；校验完成后合并单次批量 `sha256sum` 核对摘要，进入应用锁原子落盘至 `<root>/<app_id>/<digest>`，并通过同一份申请记录审批镜像和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
 
-暂存、提交和运行期清理按应用加锁。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
+落盘、提交和运行期清理按应用加锁；启动时清理残留的 `<root>/.tmp/` 与临时提取容器。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
 正常关服时，`Node:close` 按逆序对各业务服务调用单阶段 `close`。关服期间拒绝新业务，但允许各服务在 `closing_commands` 中声明仍需受理的收尾与协调命令（例如 App Center 的 `directory` 心跳与 `register`，Gateway 的断线清理与延迟接入回收）。App Center 在 `close` 中冻结运维变更、排空应用并将最后通知送达在线的 Gateway，随后逆序关闭 `.database`。
 应用注册和网关获取目录有就绪期限，失败的应用按退避间隔重试。正常关闭保留服务 VM 至进程结束。清理成功退出 0，清理失败退出 1；
 卡住时的强制停止统一由外部容器管理器执行（`control.sh force-stop` 的 `docker kill`）。进程重启由外部管理器负责。

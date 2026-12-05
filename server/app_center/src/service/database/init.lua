@@ -26,23 +26,35 @@ local function check_role(user, database)
     assert(#roles == 1 and roles[1].db == database and roles[1].role == "readWrite", "数据库账号授权不符")
 end
 
-local function app_users(self, context, account)
+local function random_password()
+    local file <close> = assert(io.open("/dev/urandom", "rb"))
+    local value = assert(file:read(32))
+    assert(#value == 32, "读取数据库随机密码失败")
+    return crypt.hexencode(value)
+end
+
+local function app_users(self, context, name)
     assert(context.source == skynet.localname(".app_center"), "仅本机应用中心可管理数据库账号")
-    assert(account.name:match("^app_%x+$") and #account.name == 36 and account.username == account.name,
-        "应用数据库标识无效")
+    assert(type(name) == "string" and name:match("^app_%x+$") and #name == 36, "应用数据库标识无效")
     return self.client:getDB(config.app_center.user_authdb)
 end
 
-function Database:provision(context, seed)
-    local name = "app_" .. crypt.hexencode(crypt.hmac_sha1(seed, "database")):sub(1, 32)
-    local account = { name = name, username = name, password = crypt.hexencode(crypt.hmac_sha1(seed, "password")) }
-    local users = app_users(self, context, account)
+function Database:provision(context, request_id)
+    assert(type(request_id) == "string" and request_id:match("^%x+$") and #request_id == 32, "审批请求标识无效")
+    local name = "app_" .. request_id
+    local account = { name = name, username = name, password = random_password() }
+    local users = app_users(self, context, name)
     local user = user_info(users, account.username)
     if not user then
         local result = users:runCommand("createUser", account.username, "pwd", account.password,
             "roles", { { role = "readWrite", db = account.name } }, "writeConcern", { w = 1, j = true })
         assert(result.ok == 1 and not result.writeConcernError, "创建应用数据库账号失败")
         user = assert(user_info(users, account.username), "应用数据库账号未就绪")
+    else
+        check_role(user, account.name)
+        local result = users:runCommand("updateUser", account.username, "pwd", account.password,
+            "writeConcern", { w = 1, j = true })
+        assert(result.ok == 1 and not result.writeConcernError, "更新应用数据库账号失败")
     end
     check_role(user, account.name)
     local connection = mongo.client({
@@ -58,12 +70,12 @@ function Database:provision(context, seed)
     return account
 end
 
-function Database:revoke(context, account)
-    local users = app_users(self, context, account)
-    local user = user_info(users, account.username)
+function Database:revoke(context, name)
+    local users = app_users(self, context, name)
+    local user = user_info(users, name)
     if user then
-        check_role(user, account.name)
-        local result = users:runCommand("dropUser", account.username, "writeConcern", { w = 1, j = true })
+        check_role(user, name)
+        local result = users:runCommand("dropUser", name, "writeConcern", { w = 1, j = true })
         assert(result.ok == 1 and not result.writeConcernError, "撤销数据库账号失败")
     end
     return true

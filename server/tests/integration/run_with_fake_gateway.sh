@@ -32,7 +32,16 @@ cleanup() {
     fi
     for app in echo agent; do
         if [ -f "$temp_dir/native-container-$app" ]; then
-            (cd "$temp_dir/server/app_center" && ./deploy/container.lua stop "$app" fixture) >/dev/null || true
+            read -r app_pid _ < "$temp_dir/native-container-$app" || true
+            if [ -n "${app_pid:-}" ]; then
+                kill -TERM "$app_pid" 2>/dev/null || true
+                attempt=0
+                while kill -0 "$app_pid" 2>/dev/null && [ "$attempt" -lt 30 ]; do
+                    attempt=$((attempt + 1))
+                    sleep 0.1
+                done
+                kill -KILL "$app_pid" 2>/dev/null || true
+            fi
         fi
     done
     for pid in "$probe_pid" "$server_pid" "$manager_pid" "$fake_llm_pid"; do
@@ -117,6 +126,9 @@ export CLIENT_PACKAGE_ROOT="$temp_dir/client-packages"
 export FIXTURE_DIR="$temp_dir"
 if [ "$probe" = service_control_probe ]; then
     export ECHO_DRAIN_TICKS=550
+    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\"},\"echo\":{\"ECHO_DRAIN_TICKS\":\"550\"}}"
+else
+    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\"}}"
 fi
 
 start_center() {

@@ -230,25 +230,13 @@ try {
         if (line.startsWith("跨应用验收运行器 ")) console.error(line);
     });
     await browserTest;
+    await docker("volume", "create", `${project}_agent-work`);
     await compose("up", "-d", "--wait", "mongodb");
-    const agentImage = (
-        await docker(
-            "image",
-            "inspect",
-            "-f",
-            "{{.Id}}",
-            `${project}-agent:test`,
-        )
-    ).stdout.trim();
     await mongo(`
         db.getSiblingDB("skynet_agent").user.insertMany([
             {_id: "docker-probe", user_id: "legacy-docker-id"},
             {_id: "docker-racer", user_id: "legacy-racer-id"},
         ]);
-        apps.insertOne({_id: "legacy", revision: 1, desired: false,
-            approved: {name: "旧应用", request_id: "legacy", image: "legacy", image_id: "legacy"}});
-        apps.insertOne({_id: "agent", revision: 1, desired: true,
-            approved: {name: "Agent", request_id: "legacy-agent", image: "${project}-agent:test", image_id: "${agentImage}"}});
     `);
     await compose("up", "-d", "gateway");
     await assert.rejects(
@@ -711,30 +699,6 @@ try {
         assert.deepEqual(await agentServices("-a"), []);
         assert.equal((await request("AgentSnapshotReq")).name, "RoutingError");
     };
-    await mongo(`
-        const old = apps.findOne({_id: "legacy"});
-        if (old.database.state !== "ready" || old.desired || !users.getUser(old.database.username))
-            throw Error("已批准的停用应用未获得专属库");
-    `);
-    assert.equal(
-        (await request("AppCenterRemoveReq", { app_id: "legacy" })).body.ret,
-        1,
-    );
-    await until(() => enabled("agent"), "切换后恢复启用的旧应用");
-    const assignedDb = await mongo(
-        'print(apps.findOne({_id: "agent"}).database.name)',
-    );
-    const agentLogs = await docker("logs", container("agent"));
-    assert.ok(
-        (agentLogs.stdout + agentLogs.stderr).includes(
-            `database=${assignedDb}`,
-        ),
-        "运行中的 Agent 必须由本机数据库服务连接已分配的库",
-    );
-    assert.equal(
-        (await request("AppCenterRemoveReq", { app_id: "agent" })).body.ret,
-        1,
-    );
     assert.deepEqual(
         (await list()).map((app) => [app.app_id, app.can_set_enabled]),
         [["app-center", false]],
@@ -1330,8 +1294,27 @@ try {
     assert.equal((await request("EchoRepeatReq")).name, "RoutingError");
     assert.equal((await review("echo", firstRequest, false)).ret, 1);
     assert.equal((await echoService()).can_set_enabled, false);
+    const missingBuild = docker("build", "-t", `${project}-echo:missing`, "-");
+    missingBuild.child.stdin.end(
+        `FROM ${project}-echo:test\nLABEL test.missing=1\n`,
+    );
+    await missingBuild;
+    const missingRequest = await submit(
+        "echo",
+        "Echo",
+        `${project}-echo:missing`,
+    );
+    await docker("image", "rm", "-f", `${project}-echo:missing`);
+    const missingReview = await review("echo", missingRequest, true);
+    assert.notEqual(missingReview.ret, 1);
+    await mongo(`
+        if (users.getUser("app_${missingRequest}"))
+            throw Error("镜像已删时不应提前创建应用数据库账号");
+    `);
+    assert.equal((await review("echo", missingRequest, false)).ret, 1);
     const approvedRequest = await submit("echo", "Echo");
     assert.notEqual(approvedRequest, firstRequest);
+    assert.notEqual(approvedRequest, missingRequest);
     await docker(
         "create",
         "--label",
@@ -1350,30 +1333,21 @@ try {
     assert.notEqual(interrupted.ret, 1);
     assert.ok(interrupted.error.retryable);
     assert.equal((await echoService()).can_set_enabled, false);
-    const retrySeed = await mongo(`
+    await mongo(`
         const doc = apps.findOne({_id: "echo"});
-        const intent = doc.database_request;
-        if ("database" in doc || doc.approved || intent.request_id !== doc.pending.request_id ||
-            ["name", "username", "password"].some(field => field in intent))
-            throw Error("审批写回失败后应只保留待审申请");
-        print(intent.seed);
+        if ("database" in doc || "database_request" in doc || doc.approved ||
+            doc.pending?.request_id !== "${approvedRequest}")
+            throw Error("审批写回失败后应只保留待审申请且不写入 database_request");
     `);
-    assert.ok(/^[0-9a-f]{64}$/.test(retrySeed));
-    assert.ok(
-        !directoryFrames
-            .get(await request("AppCenterListReq"))
-            .includes(retrySeed),
-    );
     await compose("kill", "app-center");
     await mongo(`
         const doc = apps.findOne({_id: "echo"});
-        const agent = apps.findOne({_id: "agent"}).database;
-        const others = users.runCommand({usersInfo: 1}).users.filter(user => user.user !== agent.username);
-        if (doc.database || doc.approved || others.length !== 1) throw Error("建库成功后写回失败的状态错误");
-        const [user] = others;
+        const user = users.getUser("app_${approvedRequest}");
+        if (doc.database || doc.approved || !user) throw Error("建库成功后写回失败的状态错误");
         const business = db.getSiblingDB(user.roles[0].db);
-        if (!business.getCollectionInfos({name: "_app_center", type: "collection"}).length)
-            throw Error("审批写回前应已实际建库");
+        if (business.getName() !== "app_${approvedRequest}" ||
+            !business.getCollectionInfos({name: "_app_center", type: "collection"}).length)
+            throw Error("审批写回前应已按 request_id 确定性建库");
         fixture.accounts.insertOne({_id: "echo", name: business.getName(), username: user.user, userId: user.userId});
         // 临时把测试空集合替换为同名视图，使重启后的建库命令失败。
         business.getCollection("_app_center").drop();
@@ -1408,7 +1382,7 @@ try {
         const echo = doc.database;
         const saved = fixture.accounts.findOne({_id: "echo"});
         const user = users.getUser(echo.username);
-        if (doc.database_request || doc.pending || !doc.approved || echo.state !== "ready" ||
+        if (doc.database_request || doc.pending || !doc.approved || "state" in echo ||
             echo.name !== saved.name || !user.userId.equals(saved.userId))
             throw Error("恢复后的分配与首次审批不符");
         fixture.accounts.updateOne({_id: "echo"}, {$set: {password: echo.password}});
@@ -1707,16 +1681,18 @@ try {
             ? await docker("logs", container(id))
             : await compose("logs", id);
         assert.ok(
-            !(stdout + stderr).includes(retrySeed),
-            "日志包含私有重试种子",
-        );
-        assert.ok(
             accounts.every(
                 (account) => !(stdout + stderr).includes(account.password),
             ),
             "日志包含数据库密码",
         );
     }
+    // 非 0 退出后停用与下架均不能卡死在 disable_failed。
+    await docker("kill", "-s", "SIGKILL", container("echo"));
+    await set("echo", false);
+    await set("echo", true);
+    await until(() => enabled("echo"), "非 0 退出停用后再启用 Echo");
+    await docker("kill", "-s", "SIGKILL", container("echo"));
     assert.equal(
         (await request("AppCenterRemoveReq", { app_id: "echo" })).body.ret,
         1,
@@ -1748,9 +1724,9 @@ try {
     await mongo(`
         const doc = apps.findOne({_id: "echo"});
         const old = fixture.accounts.findOne({_id: "echo"});
-        if (doc.database || !doc.archived_databases.includes(old.name) || users.getUser(old.username) ||
+        if (doc.database || "archived_databases" in doc || users.getUser(old.username) ||
             db.getSiblingDB(old.name).isolation_probe.findOne({_id: "same-id"})?.owner !== "echo")
-            throw Error("旧库归档或账号撤销失败");
+            throw Error("旧库保留或账号撤销失败");
         const auth = new Mongo("mongodb://127.0.0.1:27017").getDB("app_credentials");
         let denied;
         try {
@@ -1822,6 +1798,9 @@ try {
     // 停止平台的自动恢复，再回收业务容器，避免边回收边被应用中心重建。
     await compose("down", "--volumes", "--rmi", "local");
     await agentStack("down", "--volumes");
+    await docker("compose", "-p", container("echo"), "down", "--volumes").catch(
+        () => {},
+    );
     for (const id of ["agent", "echo"]) {
         await docker("rm", "-fv", container(id)).catch(() => {});
         await docker("image", "rm", `${project}-${id}:test`).catch(() => {});
@@ -1829,6 +1808,7 @@ try {
             () => {},
         );
     }
+    await docker("image", "rm", `${project}-echo:missing`).catch(() => {});
     await docker("image", "rm", `${project}-echo:previous`).catch(() => {});
     await docker("volume", "rm", `${project}_agent-work`).catch(() => {});
     await docker("image", "rm", `${project}-project-executor:local`).catch(
