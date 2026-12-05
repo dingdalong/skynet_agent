@@ -36,7 +36,7 @@ make check
 网关尚未初始化时，按[首次创建账号](docs/DEVELOPMENT.md#首次创建账号)从 Gateway 日志获取注册 key，注册首个超级管理员。
 用该账号打开「应用中心 → 服务管理」，批准待审的 Agent 申请。状态变为「运行中」后，由 Agent 管理员在「Agent 设置 → 模型服务」保存服务地址、API Key 和模型清单。其他用户点击「刷新模型」即可开始对话。
 空库启动时，MongoDB、App Center、Gateway 和 Web 会启动，Agent 尚未运行。应用目录、审批和期望启停状态保存在 MongoDB 中，重启会恢复之前的选择。其他应用使用相同的提交流程，见[接入新应用](docs/DEVELOPMENT.md#接入新应用)。
-服务管理使用 `./server/control.sh status|stop|force-stop`。macOS 客户端通过系统菜单或 `⌘Q` 退出。
+服务管理使用 `./server/control.sh status|stop|force-stop`，不停服热修使用 `./server/control.sh hotfix`。macOS 客户端通过系统菜单或 `⌘Q` 退出。
 连接配置、权限范围与恢复规则见 [Agent 客户端](docs/architecture/CLIENT_AGENT.md)。
 `make build` 构建服务端及当前平台的默认客户端。Mac 生成原生 App，Linux 生成 `client/dist/web`，供 Chromium 使用。
 在 Linux 上开发、从 Mac 连接网关，见[跨环境开发](docs/DEVELOPMENT.md#跨环境开发)。
