@@ -41,7 +41,7 @@ services:
       APP_PROJECT: ${COMPOSE_PROJECT_NAME:-skynet-agent}
       CLIENT_PACKAGE_ROOT: /client-packages
       APP_MANIFEST_ROOT: /manifests
-      APP_ENVIRONMENT: '{"agent":{"APP_INSTANCES":"${APP_INSTANCES:-}","AGENT_TOOL_TCP_PORTS":"${AGENT_TOOL_TCP_PORTS:-53,80,443}","WEB_CLIENT_PORT":"${WEB_CLIENT_PORT:-18788}","AGENT_STORAGE_LIMIT_MIB":"${AGENT_STORAGE_LIMIT_MIB:-10240}"}}'
+      APP_ENVIRONMENT: '{"agent":{"APP_INSTANCES":"${APP_INSTANCES:-}","AGENT_TOOL_TCP_PORTS":"${AGENT_TOOL_TCP_PORTS:-53,80,443}","AGENT_STORAGE_LIMIT_MIB":"${AGENT_STORAGE_LIMIT_MIB:-10240}"}}'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - cluster-key:/cluster

@@ -45,7 +45,7 @@ describe("Agent 工作区与内置工具", function()
             scope = Scope.new({
                 ["agent.tools"] = false,
                 skynet = {},
-                ["agent.tools.runtime.server"] = false,
+                ["agent.tools.runtime"] = false,
                 ["skynet.socket"] = {},
                 ["agent.permission.llm_judge"] = {
                     new = function()
@@ -64,7 +64,7 @@ describe("Agent 工作区与内置工具", function()
             local registry = Tools.discover()
             local names = {}
             for _, spec in ipairs(registry.specs) do names[#names + 1] = spec.name end
-            assert.are.same({ "apply_patch", "browser", "exec_command", "write_stdin" }, names)
+            assert.are.same({ "apply_patch", "browser", "exec_command" }, names)
 
             local probe = {
                 spec = {
@@ -177,11 +177,14 @@ describe("Agent 工作区与内置工具", function()
                 },
                 permission = { rules_enabled = true }
             }, {})
+            tools.runtime.write_workspace_binary = function(_, relative, base64_data)
+                return workspace.write_binary(root, relative, base64_data)
+            end
 
             local nav_record = {}
             local nav_result = tools:execute({
                 name = "browser",
-                arguments = json.encode({ action = "navigate", url = "web-host" })
+                arguments = json.encode({ action = "navigate", url = "http://127.0.0.1:4173/" })
             }, {}, {}, nav_record)
             assert.is_true(nav_result.ok)
             assert.are.equal("sess-browser", received_task.session_id)
@@ -217,6 +220,7 @@ describe("Agent 工作区与内置工具", function()
             assert.is_string(Tools.format_model_output(no_img_result))
 
             for _, bad in ipairs({
+                { action = "navigate",   url = "web-host" },
                 { action = "navigate",   url = "file:///etc/passwd" },
                 { action = "navigate",   url = "javascript:alert(1)" },
                 { action = "click" },
@@ -231,7 +235,7 @@ describe("Agent 工作区与内置工具", function()
             end
         end)
 
-        it("write_stdin 拒绝操作内部执行进程，共用 base64 模块严格校验填充", function()
+        it("共用 base64 模块严格校验填充，未知工具与非法参数被拒绝", function()
             local json = require("cjson")
             local base64 = require("agent.base64")
             assert.are.equal("hello", base64.decode("aGVsbG8="))
@@ -247,19 +251,12 @@ describe("Agent 工作区与内置工具", function()
                 tools = { timeout_ms = 300000 },
                 permission = { rules_enabled = true }
             }, {})
-            tools.runtime.processes["sess-internal:1"] = {
-                id = "sess-internal:1",
-                mode = "use_default",
-                cwd = root,
-                argv = {},
-                record = { internal = true, output = "" }
-            }
             local rejected = tools:execute({
-                name = "write_stdin",
-                arguments = json.encode({ session_id = "sess-internal:1", chars = "" })
+                name = "exec_command",
+                arguments = json.encode({ cmd = "echo hi", tty = true })
             }, {}, {}, {})
             assert.is_false(rejected.ok)
-            assert.matches("内部执行会话", rejected.error)
+            assert.matches("未知工具参数", rejected.error)
         end)
 
         for _, invalid in ipairs({
@@ -383,7 +380,7 @@ describe("Agent 权限判断", function()
     it("权限状态在执行器接管前发布，拒绝和取消不进入执行器", function()
         local scope = Scope.new({
             ["agent.tools"] = false,
-            ["agent.tools.runtime.server"] = { new = function() return {} end },
+            ["agent.tools.runtime"] = { new = function() return {} end },
             ["agent.permission.llm_judge"] = { new = function() return {} end },
             log = { info = function() end, failure = function() end },
         })
@@ -444,11 +441,11 @@ describe("Agent 权限判断", function()
     for _, enabled in ipairs({ true, false }) do
         it("规则通过后一律调用 LLM，rules_enabled=" .. tostring(enabled), function()
             local calls = 0
-            local arguments = '{ "cmd": "printf hello", "tty": false }'
+            local arguments = '{ "cmd": "printf hello" }'
             local scope = Scope.new({
                 ["agent.tools"] = false,
                 log = { info = function() end, failure = function() end },
-                ["agent.tools.runtime.server"] = false,
+                ["agent.tools.runtime"] = false,
                 ["skynet.socket"] = {},
                 ["agent.permission.llm_judge"] = {
                     new = function(_, _, _, prompt_templates)
@@ -470,7 +467,13 @@ describe("Agent 权限判断", function()
                 workspace = "/",
                 tools = { timeout_ms = 300000 },
                 permission = { rules_enabled = enabled },
-                prompt_templates = templates
+                prompt_templates = templates,
+                runtime = {
+                    prepare = function(_, _, action)
+                        action.cwd = "/workspace"
+                        return action
+                    end,
+                },
             }, {})
             local result = tools:execute({ name = "exec_command", arguments = arguments },
                 {}, { cancelled = false }, { output = "" })
@@ -485,7 +488,7 @@ describe("Agent 权限判断", function()
         local scope = Scope.new({
             ["agent.tools"] = false,
             log = { info = function() end, failure = function() end },
-            ["agent.tools.runtime.server"] = false,
+            ["agent.tools.runtime"] = false,
             ["skynet.socket"] = {},
             ["agent.permission.llm_judge"] = {
                 new = function()
@@ -500,7 +503,13 @@ describe("Agent 权限判断", function()
             workspace = "/",
             tools = { timeout_ms = 300000 },
             permission = { rules_enabled = true },
-            prompt_templates = templates
+            prompt_templates = templates,
+            runtime = {
+                prepare = function(_, _, action)
+                    action.cwd = "/workspace"
+                    return action
+                end,
+            },
         }, {})
         local result = tools:execute({ name = "exec_command", arguments = '{"cmd":"reboot now"}' },
             {}, { cancelled = false }, { output = "" })
@@ -526,17 +535,14 @@ describe("Agent 权限判断", function()
             captured[#captured + 1] = input[2].content
             return '{"decision":"allow","reason":"任务已授权"}'
         end
-        local arguments = [[{ "tty": false, "cmd": "printf \"中文\"\n" }]]
+        local arguments = [[{ "cmd": "printf \"中文\"\n" }]]
         local action = {
             name = "exec_command",
             arguments = arguments,
             workspace = "/workspace",
             cwd = "/workspace/sub",
-            mode = "require_escalated",
             paths = { "/workspace/a", "/workspace/b" },
-            launch_argv = { "/bin/bash", "-c", 'printf "中文"\n' },
             timeout = 1000,
-            wait_ms = 100,
             max_tokens = 4000
         }
         local history = {
@@ -576,10 +582,9 @@ describe("Agent 权限判断", function()
         for _, text in ipairs({ "source:\napp\n", "source:\nproject\n", "source:\nuser\n", "项目规则",
             "第一行\n引号\"和反斜线\\", "思考正文", "思考摘要", "助手正文",
             "拒绝正文", "call-1", '{"output":"已执行"}', "[页面截图]", "工作区:\n/workspace\n",
-            "实际工作目录:\n/workspace/sub\n", "权限模式:\nrequire_escalated\n",
+            "实际工作目录:\n/workspace/sub\n",
             "目标路径:\n/workspace/a\n", "目标路径:\n/workspace/b\n",
-            "已有进程参数:\n/bin/bash\n", '已有进程参数:\nprintf "中文"\n\n',
-            "执行超时毫秒:\n1000\n", "等待毫秒:\n100\n", "输出 token 上限:\n4000\n" }) do
+            "执行超时毫秒:\n1000\n", "输出 token 上限:\n4000\n" }) do
             assert.is_not_nil(captured[1]:find(text, 1, true), text)
         end
         assert.is_nil(captured[1]:find("SECRETBASE64", 1, true))
@@ -592,8 +597,6 @@ describe("Agent 权限判断", function()
     end)
 
     it("浏览器权限规则仅阻止受限协议，端口与主机校验交由浏览器代理统一执行", function()
-        assert.is_true(rules.check({ name = "browser", args = { action = "navigate", url = "web-host" } },
-            { rules_enabled = true }))
         assert.is_true(rules.check({ name = "browser", args = { action = "navigate", url = "http://127.0.0.1:5173/" } },
             { rules_enabled = true }))
         local ok_scheme, reason_scheme = rules.check(
@@ -628,52 +631,52 @@ describe("Agent 权限判断", function()
 end)
 
 describe("Agent 服务端浏览器执行", function()
-    local scope, Server
+    local scope, Runtime
     before_each(function()
         scope = Scope.new({
-            ["agent.tools.runtime.server"] = false,
+            ["agent.tools.runtime"] = false,
             skynet = { sleep = function() end },
             ["skynet.socket"] = {},
             log = { info = function() end, failure = function() end },
         })
-        Server = require("agent.tools.runtime.server")
+        Runtime = require("agent.tools.runtime")
     end)
     after_each(function() scope:restore() end)
 
-    -- 项目容器模式下替换进程启动，只观察传给执行进程的超时与任务。
-    local function container_server(process)
-        local server = setmetatable({
+    -- 替换任务启动接口，只观察传给执行器的超时与任务内容。
+    local function container_runtime(process)
+        local runtime = setmetatable({
             root = "/workspace",
             config = { timeout_ms = 300000 },
-            container_project = { directory = "a/projects/demo", project_id = "cloud/demo", project_name = "demo" },
+            binding = { directory = "a/projects-by-id/" .. string.rep("a", 32), project_id = "project/" .. string.rep("a", 32), project_name = "demo" },
             browser_used = false,
-        }, Server)
+        }, Runtime)
         local started = {}
-        server.start = function(_self, _argv, _cwd, _tty, _mode, timeout, _run, record, _deps, _env, task)
+        runtime.start = function(_self, task, timeout, _run, record)
             started.timeout, started.task = timeout, task
             process.record = record
             return process
         end
-        return server, started
+        return runtime, started
     end
 
-    it("浏览器进程超时只作外层兜底，不跟随模型传入的 timeout_ms", function()
-        local server, started = container_server({
+    it("浏览器超时只作外层兜底，不跟随模型传入的 timeout_ms", function()
+        local runtime, started = container_runtime({
             id = "p1",
             done = true,
             exit_code = 0,
             pending = '{"ok":true,"action":"wait"}'
         })
-        local result = server:browser({ kind = "browser", action = "wait", text = "完成", timeout_ms = 1000 },
+        local result = runtime:browser({ kind = "browser", action = "wait", text = "完成", timeout_ms = 1000 },
             { cancelled = false }, {})
         assert.are.equal(300000, started.timeout)
         assert.are.equal(1000, started.task.timeout_ms)
         assert.are.same({ ok = true, action = "wait" }, result)
     end)
 
-    it("浏览器进程被外层超时终止时提示会话已重置", function()
-        local server = container_server({ id = "p2", done = true, exit_code = 137, timed_out = true, pending = "" })
-        local result = server:browser({ kind = "browser", action = "snapshot" }, { cancelled = false }, {})
+    it("浏览器连接被外层超时终止时提示会话已重置", function()
+        local runtime = container_runtime({ id = "p2", done = true, exit_code = 125, timed_out = true, pending = "" })
+        local result = runtime:browser({ kind = "browser", action = "snapshot" }, { cancelled = false }, {})
         assert.is_false(result.ok)
         assert.are.equal("浏览器操作超时，会话已重置，请重新 navigate", result.error)
     end)

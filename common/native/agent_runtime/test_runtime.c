@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
     ar_free(result);
     const char *command[] = {"/bin/bash", "-c", "printf core-ok", NULL};
     const char *env[] = {"PATH=/usr/bin:/bin", NULL};
-    ar_process *process = ar_spawn(argv[1], root, command, env, 0);
+    ar_process *process = ar_spawn(argv[1], root, command, env);
     CHECK(process);
     int code = 0, done = 0;
     char output[128] = "";
@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
     CHECK(done == 1 && code == 0 && !strcmp(output, "core-ok"));
     ar_close(process);
     const char *slow[] = {"/bin/bash", "-c", "sleep 10", NULL};
-    process = ar_spawn(argv[1], root, slow, env, 0);
+    process = ar_spawn(argv[1], root, slow, env);
     CHECK(process);
     ar_terminate(process);
     done = 0;

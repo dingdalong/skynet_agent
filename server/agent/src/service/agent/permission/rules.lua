@@ -10,13 +10,11 @@ function Rules.check(action, config)
         end
     elseif action.name == "browser" and type(action.args.url) == "string" then
         local url = action.args.url:match("^%s*(.-)%s*$")
-        if url ~= "web-host" and url ~= "skynet://web-host" then
-            local scheme = url:match("^([%a][%w%+%-%.]*):")
-            if scheme then
-                local lower_scheme = scheme:lower()
-                if lower_scheme ~= "http" and lower_scheme ~= "https" then
-                    return false, "命中服务端禁止浏览器协议规则"
-                end
+        local scheme = url:match("^([%a][%w%+%-%.]*):")
+        if scheme then
+            local lower_scheme = scheme:lower()
+            if lower_scheme ~= "http" and lower_scheme ~= "https" then
+                return false, "命中服务端禁止浏览器协议规则"
             end
         end
     end

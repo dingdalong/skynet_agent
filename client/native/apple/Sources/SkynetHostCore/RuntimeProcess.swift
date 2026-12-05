@@ -52,7 +52,7 @@
                         env.baseAddress!.withMemoryRebound(
                             to: UnsafePointer<CChar>?.self, capacity: environment.count
                         ) {
-                            ar_spawn(launcher.path, executable.deletingLastPathComponent().path, argv, $0, 0)
+                            ar_spawn(launcher.path, executable.deletingLastPathComponent().path, argv, $0)
                         }
                     }
                 }

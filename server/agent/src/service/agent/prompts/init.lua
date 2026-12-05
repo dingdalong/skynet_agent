@@ -63,7 +63,7 @@ function Prompts.initial_messages(templates, facts)
         "操作系统: linux", "可用工具: " .. (#names > 0 and table.concat(names, ", ") or "无") }
     if #names > 0 then
         environment[#environment + 1] = "Shell: /bin/bash --noprofile --norc"
-        environment[#environment + 1] = "默认执行范围: 当前会话沙盒；默认允许联网"
+        environment[#environment + 1] = "默认执行范围: 项目隔离容器（只读根文件系统，仅 /workspace 与 /tmp 可写，TCP 出口受白名单限制）"
         local config = facts.tool_config or {}
         if config.timeout_ms then
             environment[#environment + 1] = "单个命令最长执行毫秒: " .. config.timeout_ms
@@ -73,12 +73,6 @@ function Prompts.initial_messages(templates, facts)
         end
         if config.max_output_bytes then
             environment[#environment + 1] = "进程输出字节上限: " .. config.max_output_bytes
-        end
-        if config.web_host_port then
-            environment[#environment + 1] = string.format(
-                "Web 宿主地址: http://skynet-%d.localhost:%d（browser 工具可使用 url=\"web-host\" 访问）",
-                config.web_host_port, config.web_host_port
-            )
         end
         local permission = facts.permission or {}
         if permission.rules_enabled ~= nil then

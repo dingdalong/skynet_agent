@@ -24,8 +24,7 @@ Browser.spec = {
     name = "browser",
     description =
         "在服务端隔离浏览器容器（Playwright Chromium）中打开、操作和验收网页。"
-        .. "可访问本项目内启动的本地预览服务（http://127.0.0.1:<端口>）、"
-        .. "Skynet Web 宿主（使用 url=\"web-host\"，即 http://skynet-<端口>.localhost:<端口>/）以及允许的公网网页。"
+        .. "可访问本项目内启动的本地预览服务（http://127.0.0.1:<端口>）以及允许的公网网页。"
         .. "navigate/snapshot 会返回主文档与子 iframe 的交互元素引用（@e1、@e2…），"
         .. "可直接用于 click/fill/select/hover/scroll/screenshot；"
         .. "screenshot 会截取页面图像并传回视觉上下文，指定 path 时同时保存到项目工作区。"
@@ -76,11 +75,10 @@ Browser.spec = {
 local function validate_url(raw)
     assert(type(raw) == "string" and raw:match("%S") and #raw <= 4096, "网址不能为空或过长")
     local trimmed = raw:match("^%s*(.-)%s*$")
-    if trimmed == "web-host" or trimmed == "skynet://web-host" then return trimmed end
     local scheme = trimmed:match("^([%a][%w%+%-%.]*):")
     assert(scheme, "网址格式无效")
     scheme = scheme:lower()
-    assert(scheme == "http" or scheme == "https", "仅支持 http、https 或 web-host 网址")
+    assert(scheme == "http" or scheme == "https", "仅支持 http 或 https 网址")
     local authority = trimmed:match("^[%a][%w%+%-%.]*://([^/%?#]+)")
     assert(authority, "网址格式无效")
     local host, port_text = authority:match("^%[([^%]]+)%]:?(%d*)$")
@@ -111,7 +109,6 @@ function Browser.prepare(action)
     local args = action.args
     local op = args.action
     assert(valid_actions[op], "不支持的浏览器操作: " .. tostring(op))
-    assert(action.mode == "use_default", "浏览器工具固定在隔离容器中执行，不支持沙盒外权限模式")
     action.cwd = action.workspace
     if op == "navigate" then
         action.browser_url = validate_url(args.url)

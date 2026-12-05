@@ -59,6 +59,7 @@ cleanup() {
     if [ "$ready" -eq 1 ]; then "$server_root/control.sh" stop || cleanup_failed=1; fi
     APP_PROJECT="$COMPOSE_PROJECT_NAME" docker compose -p "$COMPOSE_PROJECT_NAME-app-agent" \
         -f server/agent/deploy/compose.yaml down --volumes || cleanup_failed=1
+    docker image rm "$COMPOSE_PROJECT_NAME-agent-workspace:local" >/dev/null 2>&1 || true
     docker image rm "$COMPOSE_PROJECT_NAME-project-executor:local" >/dev/null 2>&1 || true
     docker image rm "$COMPOSE_PROJECT_NAME-agent-browser:local" >/dev/null 2>&1 || true
     docker volume rm "${COMPOSE_PROJECT_NAME}_agent-work" >/dev/null 2>&1 || true

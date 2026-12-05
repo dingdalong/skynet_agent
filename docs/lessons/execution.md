@@ -4,17 +4,17 @@
 
 <a id="l-050"></a>
 
-### L-050 Linux 沙盒的临时挂载避开工作目录祖先
+### L-050 容器边界替代文件系统沙盒后，仍分别核对容器内与卷上边界
 
-祖先目录被可写临时挂载覆盖时，越界写入可能“成功”在临时副本里。分别核对命令结果与宿主目录，验证会话工作目录和临时目录各自的写入边界。 [sandbox.c](../../common/native/agent_runtime/sandbox.c)、[test_runtime.c](../../common/native/agent_runtime/test_runtime.c)
+历史 bubblewrap 沙盒已移除，工作区文件系统隔离改由干净的 `agent-workspace` 镜像、只读根文件系统和按项目 `subpath` 挂载承担，Landlock 仅保留出站 TCP 端口白名单与信号/抽象 socket 作用域。核验隔离边界时仍分别检查容器内视图与卷内其他项目目录，避免伪成功掩盖越界。 [workspace_sandbox.c](../../server/agent/native/workspace_sandbox.c)、[project_containers.sh](../../server/agent/tests/integration/project_containers.sh)
 
 Verified · Seen: 1× (2026-11-08)
 
 <a id="l-055"></a>
 
-### L-055 用宿主侧的实际结果验收复合命令权限
+### L-055 用容器外实际结果验收受限操作
 
-最后一个子命令可能掩盖前面的拒绝。分别核对每个受限操作的输出和目标文件，再验证授权路径的实际结果。 [test_runtime.c](../../common/native/agent_runtime/test_runtime.c)
+最后一个子命令可能掩盖前面的拒绝。验收 Landlock TCP 拦截或文件操作边界时，分别核对每个受限操作的退出码、输出与卷内实际文件状态。 [tool_process_probe.lua](../../server/agent/tests/integration/tool_process_probe.lua)、[project_containers.sh](../../server/agent/tests/integration/project_containers.sh)
 
 Verified · Seen: 1× (2026-11-08)
 

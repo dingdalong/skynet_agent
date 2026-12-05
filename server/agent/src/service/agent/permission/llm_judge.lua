@@ -71,11 +71,8 @@ local function permission_input(action, context)
     append_field(parts, "工作区", action.workspace)
     append_field(parts, "实际工作目录", action.cwd)
     append_field(parts, "目标网址", action.browser_url)
-    append_field(parts, "权限模式", action.mode)
     for _, path in ipairs(action.paths or {}) do append_field(parts, "目标路径", path) end
-    for _, argument in ipairs(action.launch_argv or {}) do append_field(parts, "已有进程参数", argument) end
     append_field(parts, "执行超时毫秒", action.timeout)
-    append_field(parts, "等待毫秒", action.wait_ms)
     append_field(parts, "输出 token 上限", action.max_tokens)
     -- 原始参数已经过执行器校验，直接保留模型给出的文本，不再重新编码。
     append_field(parts, "原始参数", action.arguments)

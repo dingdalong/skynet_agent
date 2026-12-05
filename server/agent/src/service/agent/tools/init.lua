@@ -14,13 +14,11 @@ local builtin_modules = {
     "agent.tools.buildin.apply_patch",
     "agent.tools.buildin.browser",
     "agent.tools.buildin.exec_command",
-    "agent.tools.buildin.write_stdin",
 }
 
 ---@class agent.ToolConfig
----@field sandbox_backend ("bubblewrap"|"landlock")?
+---@field broker_socket string?
 ---@field tcp_ports string?
----@field web_host_port integer?
 ---@field browser_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
 ---@field workspace_root string
 ---@field timeout_ms integer
@@ -69,7 +67,7 @@ local builtin_modules = {
 ---@field permission agent.PermissionConfig
 ---@field owner agent.session.AgentSession?
 ---@field session_id string
----@field runtime agent.tools.runtime.Server
+---@field runtime agent.tools.Runtime
 ---@field judge agent.PermissionJudge
 local Tools = class()
 
@@ -79,7 +77,7 @@ function Tools:ctor(options, llm_config)
     self.registry = options.tool_registry
     self.root, self.config, self.permission = options.workspace, options.tools, options.permission
     self.owner, self.session_id = options.owner, options.session_id
-    self.runtime = require("agent.tools.runtime.server"):new(options)
+    self.runtime = options.runtime or require("agent.tools.runtime"):new(options)
     self.judge = Judge:new(llm_config, self.permission, options.prompt_templates)
 end
 
@@ -268,7 +266,6 @@ function Tools:execute(call, context, run, record)
         action = self.runtime:prepare(tool, action, run, record)
         action.arguments = call.arguments
         record.working_directory = action.cwd or self.root
-        record.permission_mode = action.mode
         record.status = "judging"
         self:publish(run, record)
         local allowed, reason = rules.check(action, self.permission)
@@ -286,7 +283,6 @@ function Tools:execute(call, context, run, record)
                 self.session_id or "", call.name, reason)
             return { ok = false, error = reason }
         end
-        record.permission_mode = action.mode
         record.status = "running"
         self:publish(run, record)
         local execution = self.runtime:execute(tool, action, run, record)

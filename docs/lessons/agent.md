@@ -100,9 +100,9 @@ Verified · Seen: 1× (2026-11-14)
 
 <a id="l-104"></a>
 
-### L-104 回答结束后继续接受所属后台工具的状态更新
+### L-104 按消息、工具身份与 revision 定位工具状态更新
 
-工具进程可以跨越模型轮次。按会话、消息、工具身份和 revision 更新记录，覆盖回答已完成后进程才退出的场景。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
+交互式 `write_stdin` 与跨轮次后台工具续写已移除，客户端仍按会话、消息、工具身份和 revision 更新工具记录，避免依赖当前运行态或被迟到通知覆盖新状态。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
 
 Verified · Seen: 1× (2026-11-14)
 

@@ -17,16 +17,18 @@ gateway_url="ws://127.0.0.1:$gateway_port/agent"
 fake_llm_url="http://127.0.0.1:$fake_llm_port"
 temp_dir=$(mktemp -d)
 fake_llm_pid=
+fake_broker_pid=
 server_pid=
 manager_pid=
 probe_pid=
 fake_llm_log="$temp_dir/fake-llm.log"
+fake_broker_log="$temp_dir/fake-broker.log"
 server_log="$temp_dir/server.log"
 
 cleanup() {
     result=$?
     if [ "$result" -ne 0 ]; then
-        for log in "$server_log" "$fake_llm_log" "$temp_dir/app.log" "$temp_dir/echo.log" "$temp_dir/center.log"; do
+        for log in "$server_log" "$fake_llm_log" "$fake_broker_log" "$temp_dir/app.log" "$temp_dir/echo.log" "$temp_dir/center.log"; do
             if [ -f "$log" ]; then cat "$log" >&2; fi
         done
     fi
@@ -44,7 +46,7 @@ cleanup() {
             fi
         fi
     done
-    for pid in "$probe_pid" "$server_pid" "$manager_pid" "$fake_llm_pid"; do
+    for pid in "$probe_pid" "$server_pid" "$manager_pid" "$fake_broker_pid" "$fake_llm_pid"; do
         if [ -z "$pid" ]; then continue; fi
         kill "$pid" 2>/dev/null || true
         attempt=0
@@ -118,6 +120,25 @@ fi
 
 export SKYNET_CFG_OVERRIDE="tests/fixtures/config.lua"
 export AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
+export AGENT_BROKER_SOCKET="$temp_dir/broker.sock"
+mkdir -p "$AGENT_WORKSPACE_ROOT"
+"$server_root/server_template/bin/lua" "$server_root/agent/tests/integration/fake_broker.lua" \
+    "$server_root/agent" "$AGENT_BROKER_SOCKET" "$AGENT_WORKSPACE_ROOT" \
+    "$server_root/server_template/bin/lua" "$server_root/server_template/bin/process_launcher" \
+    "/usr/local/libexec/workspace-sandbox" >"$fake_broker_log" 2>&1 &
+fake_broker_pid=$!
+attempt=1
+while [ "$attempt" -le 30 ]; do
+    if grep -q FAKE_BROKER_READY "$fake_broker_log"; then break; fi
+    if ! kill -0 "$fake_broker_pid" 2>/dev/null; then
+        cat "$fake_broker_log" >&2
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+grep -q FAKE_BROKER_READY "$fake_broker_log"
+
 export APP_CENTER_PORT=19881
 export GATEWAY_CLUSTER_PORT=19882
 export GATEWAY_PORT="$gateway_port"
@@ -126,9 +147,9 @@ export CLIENT_PACKAGE_ROOT="$temp_dir/client-packages"
 export FIXTURE_DIR="$temp_dir"
 if [ "$probe" = service_control_probe ]; then
     export ECHO_DRAIN_TICKS=550
-    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\"},\"echo\":{\"ECHO_DRAIN_TICKS\":\"550\"}}"
+    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\",\"AGENT_BROKER_SOCKET\":\"$temp_dir/broker.sock\"},\"echo\":{\"ECHO_DRAIN_TICKS\":\"550\"}}"
 else
-    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\"}}"
+    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\",\"AGENT_BROKER_SOCKET\":\"$temp_dir/broker.sock\"}}"
 fi
 
 start_center() {

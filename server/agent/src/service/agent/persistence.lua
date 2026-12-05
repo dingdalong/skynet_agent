@@ -217,11 +217,6 @@ local function apply(s, state, kind, d)
         end
         state.reply_start = #state.message.replies + 1
         state.text, state.finished = d.text, false
-    elseif kind == "tool_end" then
-        local tool = assert(state.seen[d.id])
-        assert(tool.run_id == d.run and state.resolved[d.id])
-        restore_tool(tool, d.tool)
-        tool.error = d.tool.error
     elseif kind == "model" then
         assert(type(d.model_id) == "string")
         s.model_id = d.model_id
@@ -290,7 +285,7 @@ local function apply(s, state, kind, d)
             local tool = assert(state.seen[d.id])
             assert(tool.run_id == d.run and not state.resolved[d.id] and type(d.result) == "table"
                 and (type(d.result.ok) == "boolean" or type(d.result.output) == "string"
-                    or type(d.result.exit_code) == "number" or type(d.result.session_id) == "string")
+                    or type(d.result.exit_code) == "number")
                 and (not d.result.error or type(d.result.error) == "string"))
             if d.tool then restore_tool(tool, d.tool) end
             tool.error = d.result.error

@@ -1,4 +1,5 @@
 local errno = require("posix.errno")
+local lfs = require("lfs")
 local unistd = require("posix.unistd")
 local wait = require("posix.sys.wait")
 local socket = require("posix.sys.socket")
@@ -7,54 +8,95 @@ local signal = require("posix.signal")
 local stream = require("deploy.project.stream")
 local json = require("cjson")
 local engine = require("docker.engine")
-local compose = require("docker.compose")
-local command = require("docker.command")
 local wire = require("deploy.project.wire")
+
 local project = assert(os.getenv("APP_PROJECT"))
-local manifest = "deploy/compose.yaml"
 local owner_label, key_label = "io.skynet.project-executor", "io.skynet.workspace"
 local service_label = "com.docker.compose.service"
+local browser_control_root = "/run/skynet-browser-control"
 local workspace_idle_seconds, browser_idle_seconds = 60, 300
 local leases, handlers, pending = {}, {}, {}
 
 local function owned(key, service)
-    return engine.list({ [owner_label] = project, [key_label] = key, [service_label] = service })
+    local labels = { [owner_label] = project }
+    if key then labels[key_label] = key end
+    if service then labels[service_label] = service end
+    return engine.list(labels)
 end
 
--- 保持项目标识的既有字节表示：JSON 字符串对、逗号空格、非 ASCII 的 UTF-16 转义。
-local function quoted_id(value)
-    local quoted = json.encode(value)
-    return (quoted:gsub(utf8.charpattern, function(char)
-        local code = utf8.codepoint(char)
-        if code < 127 then return char end
-        if code <= 65535 then return ("\\u%04x"):format(code) end
-        code = code - 65536
-        return ("\\u%04x\\u%04x"):format(0xd800 + (code >> 10), 0xdc00 + (code & 1023))
-    end))
+-- 128 位确定性 FNV-1a 哈希（双独立偏移与盐值），无需外部 sha256sum 或 uconv。
+local function hash_hex(data)
+    local h1, h2 = 0xcbf29ce484222325, 0x84222325cbf29ce4
+    local prime = 0x100000001b3
+    for i = 1, #data do
+        local byte = data:byte(i)
+        h1 = (h1 ~ byte) * prime
+        h2 = (h2 ~ ((byte + i) & 0xff)) * prime
+    end
+    return string.format("%016x%016x", h1, h2)
 end
 
 local function project_key(header)
-    local account, family, dir = header.directory:match("^([0-9a-f]+)/([^/]+)/([^/]+)$")
-    assert(account and (family == "projects" or family == "projects-by-id") and #dir <= 255 and dir:match("%S")
-        and dir ~= "." and dir ~= ".." and not dir:find("[%c\\]"), "无效的项目目录")
+    assert(type(header) == "table" and type(header.directory) == "string", "无效的项目目录")
+    local account, dir = header.directory:match("^([0-9a-f]+)/projects%-by%-id/([0-9a-f]+)$")
+    assert(account and #account <= 128 and dir and #dir == 32, "无效的项目目录")
     local id = header.project_id
     assert(type(id) == "string" and #id > 0 and #id <= 512, "无效的项目标识")
-    local data = "[" .. quoted_id(header.directory) .. ", " .. quoted_id(id) .. "]"
-    return assert(assert(command.run({ "sha256sum" }, data)):match("^(%x+)"))
+    return hash_hex(header.directory .. "\0" .. id)
 end
 
-local function project_slug(display)
+local function check_display_name(display)
     assert(type(display) == "string" and #display <= 255 and display:match("%S") and not display:find("%c"),
         "无效的项目名称")
-    local latin = assert(command.run({ "uconv", "-x", "NFKC; Han-Latin; Latin-ASCII; Lower" }, display))
-    local slug = latin:gsub("[^a-z0-9]+", "-"):gsub("^-", ""):sub(1, 48):gsub("-$", "")
-    if slug == "" then slug = "workspace" end
-    return slug
+    return display
+end
+
+local function remove_tree(path)
+    local mode = lfs.symlinkattributes(path, "mode")
+    if not mode then return end
+    if mode == "directory" then
+        for entry in lfs.dir(path) do
+            if entry ~= "." and entry ~= ".." then
+                remove_tree(path .. "/" .. entry)
+            end
+        end
+        pcall(lfs.rmdir, path)
+    else
+        pcall(unistd.unlink, path)
+    end
+end
+
+local function control_dir(key)
+    return browser_control_root .. "/" .. key
+end
+
+local function prepare_control_dir(key)
+    local path = control_dir(key)
+    remove_tree(path)
+    assert(stat.mkdir(path, tonumber("700", 8)))
+    assert(unistd.chown(path, 65532, 65532))
+    return path
+end
+
+local function remove_control_dir(key)
+    remove_tree(control_dir(key))
+end
+
+local function clean_all_control_dirs()
+    if lfs.symlinkattributes(browser_control_root, "mode") ~= "directory" then return end
+    for entry in lfs.dir(browser_control_root) do
+        if entry ~= "." and entry ~= ".." then
+            remove_tree(browser_control_root .. "/" .. entry)
+        end
+    end
 end
 
 local function remove_service(key, service)
     for _, item in ipairs(owned(key, service)) do
         engine.remove(item.Id, true, true, true)
+    end
+    if service == "browser" then
+        remove_control_dir(key)
     end
 end
 
@@ -64,75 +106,155 @@ local function remove_project(key)
     leases[key] = nil
 end
 
-local function start_workspace(group, image, key, header)
-    local display = header.project_name
-    local slug = project_slug(display)
-    local env = {
-        APP_IMAGE = image,
-        WORKSPACE_KEY = key,
-        WORKSPACE_PROJECT_NAME = display,
-        WORKSPACE_SUBPATH = header.directory
-    }
-    for length = 4, #key, 4 do
-        local name = slug .. "-" .. key:sub(1, length)
-        if not engine.inspect(name, true) then
-            local result = compose.run(group, manifest,
-                { "run", "--detach", "--no-deps", "-T", "--interactive=false", "--name", name, "workspace" }, nil, env)
-            local record = engine.inspect(name, true)
-            if record and engine.matches(record.Config.Labels,
-                    { [owner_label] = project, [key_label] = key, [service_label] = "workspace" }) then
-                if result and record.State.Running then return record.Id end
-                engine.remove(record.Id, true, true, true)
-                error("项目容器启动失败")
-            end
-            assert(record, "项目容器创建失败")
+local function create_and_start(prefix, key, spec)
+    for length = 8, #key, 4 do
+        local name = prefix .. key:sub(1, length)
+        local created, conflict = engine.create(name, spec)
+        if created and created.Id then
+            local ok, err = pcall(engine.start, created.Id)
+            if ok then return created.Id end
+            pcall(engine.remove, created.Id, true, true, true)
+            error(err)
         end
+        assert(conflict == 409, "容器创建失败")
     end
-    error("项目容器名称已被占用")
+    error("容器名称已被占用: " .. prefix)
 end
 
-local function start_browser(group, key, workspace_cid, header)
-    local display = header.project_name
-    local slug = project_slug(display)
-    local env = {
-        APP_PROJECT = project,
-        WORKSPACE_KEY = key,
-        WORKSPACE_PROJECT_NAME = display,
-        BROWSER_WORKSPACE_CONTAINER = workspace_cid,
-        WEB_CLIENT_PORT = os.getenv("WEB_CLIENT_PORT") or "",
-        AGENT_TOOL_TCP_PORTS = os.getenv("AGENT_TOOL_TCP_PORTS") or "53,80,443"
+local function start_workspace(ctx, image_id, key, header)
+    local display = check_display_name(header.project_name)
+    local spec = {
+        Image = image_id,
+        User = "65532:65532",
+        WorkingDir = "/workspace",
+        Entrypoint = { "/usr/bin/sleep" },
+        Cmd = { "infinity" },
+        Labels = {
+            ["com.docker.compose.project"] = ctx.group,
+            [service_label] = "workspace",
+            [owner_label] = project,
+            [key_label] = key,
+            ["io.skynet.project-name"] = display,
+        },
+        HostConfig = {
+            Init = true,
+            ReadonlyRootfs = true,
+            CapDrop = { "ALL" },
+            SecurityOpt = { "no-new-privileges:true" },
+            NetworkMode = ctx.network,
+            Tmpfs = { ["/tmp"] = "rw,nosuid,nodev,mode=1777" },
+            Mounts = {
+                {
+                    Type = "volume",
+                    Source = ctx.work_volume,
+                    Target = "/workspace",
+                    VolumeOptions = {
+                        NoCopy = true,
+                        Subpath = header.directory,
+                    },
+                },
+            },
+        },
     }
-    for length = 4, #key, 4 do
-        local name = slug .. "-browser-" .. key:sub(1, length)
-        if not engine.inspect(name, true) then
-            local result = compose.run(group, manifest,
-                { "--profile", "browser", "run", "--detach", "--no-deps", "-T", "--interactive=false",
-                    "--name", name, "browser" }, nil, env)
-            local record = engine.inspect(name, true)
-            if record and engine.matches(record.Config.Labels,
-                    { [owner_label] = project, [key_label] = key, [service_label] = "browser" }) then
-                if result and record.State.Running then return record.Id end
-                engine.remove(record.Id, true, true, true)
-                error("浏览器容器启动失败")
-            end
-            assert(record, "浏览器容器创建失败")
-        end
-    end
-    error("浏览器容器名称已被占用")
+    return create_and_start(project .. "-ws-", key, spec)
 end
 
--- 主管进程串行分配容器；每条命令的双向数据流在独立子进程中处理。
-local function acquire_agent()
+local function start_browser(ctx, image_id, key, workspace_cid, header)
+    local display = check_display_name(header.project_name)
+    prepare_control_dir(key)
+    local spec = {
+        Image = image_id,
+        User = "65532:65532",
+        Env = {
+            "AGENT_TOOL_TCP_PORTS=" .. (os.getenv("AGENT_TOOL_TCP_PORTS") or "53,80,443"),
+            "SKYNET_BROWSER_SOCKET=/run/skynet-browser/daemon.sock",
+        },
+        Labels = {
+            ["com.docker.compose.project"] = ctx.group,
+            [service_label] = "browser",
+            [owner_label] = project,
+            [key_label] = key,
+            ["io.skynet.project-name"] = display,
+            ["io.skynet.role"] = "browser",
+        },
+        HostConfig = {
+            Init = true,
+            ReadonlyRootfs = true,
+            CapDrop = { "ALL" },
+            SecurityOpt = { "no-new-privileges:true" },
+            Memory = 1024 * 1024 * 1024,
+            PidsLimit = 256,
+            ShmSize = 256 * 1024 * 1024,
+            NetworkMode = "container:" .. workspace_cid,
+            Tmpfs = { ["/tmp"] = "rw,nosuid,nodev,mode=1777,size=256m" },
+            Mounts = {
+                {
+                    Type = "volume",
+                    Source = ctx.browser_volume,
+                    Target = "/run/skynet-browser",
+                    VolumeOptions = {
+                        NoCopy = true,
+                        Subpath = key,
+                    },
+                },
+            },
+        },
+    }
+    local ok, cid = pcall(create_and_start, project .. "-browser-", key, spec)
+    if not ok then
+        remove_control_dir(key)
+        error(cid)
+    end
+    return cid
+end
+
+-- 主管进程串行分配容器；每条命令的数据流在独立子进程中处理。
+local function acquire_context()
     local app = engine.inspect(project .. "-app-agent")
     local labels = app.Config.Labels
     assert(app.State.Running and engine.matches(labels, {
         ["io.skynet.project"] = project, [service_label] = "agent" }), "Agent 未运行")
-    return app, labels["com.docker.compose.project"]
+    local group = assert(labels["com.docker.compose.project"], "Agent 缺少 Compose 项目标签")
+    local work_volume
+    for _, mount in ipairs(app.Mounts or {}) do
+        if mount.Destination == "/work" and mount.Type == "volume" then
+            work_volume = mount.Name
+            break
+        end
+    end
+    assert(work_volume, "Agent 未挂载工作区卷")
+    local executors = engine.list({
+        ["com.docker.compose.project"] = group,
+        [service_label] = "project-executor",
+    })
+    local executor = assert(executors[1] and engine.inspect(executors[1].Id), "项目执行器容器未找到")
+    local browser_volume
+    for _, mount in ipairs(executor.Mounts or {}) do
+        if mount.Destination == browser_control_root and mount.Type == "volume" then
+            browser_volume = mount.Name
+            break
+        end
+    end
+    assert(browser_volume, "项目执行器未挂载浏览器控制卷")
+    local network_name
+    for name in pairs((executor.NetworkSettings and executor.NetworkSettings.Networks) or {}) do
+        network_name = name
+        break
+    end
+    assert(network_name, "项目执行器未加入隔离执行网络")
+    return {
+        group = group,
+        work_volume = work_volume,
+        browser_volume = browser_volume,
+        network = network_name,
+    }
 end
 
-local function acquire_workspace(app, group, header, key)
+local function acquire_workspace(ctx, header, key)
+    local ok, image_id = pcall(engine.image_id, project .. "-agent-workspace:local")
+    assert(ok and image_id, "工作区执行镜像未构建")
     local record = owned(key, "workspace")[1]
-    if record and record.ImageID ~= app.Image then
+    if record and record.ImageID ~= image_id then
         local old = leases[key]
         assert(not old or old.active == 0, "上一版本的项目操作正在结束")
         remove_project(key)
@@ -150,7 +272,7 @@ local function acquire_workspace(app, group, header, key)
     else
         remove_service(key, "browser")
         if leases[key] then leases[key].browser = nil end
-        cid = start_workspace(group, app.Image, key, header)
+        cid = start_workspace(ctx, image_id, key, header)
     end
     local lease = leases[key] or { active = 0, last_used = stream.now() }
     lease.workspace = cid
@@ -158,7 +280,7 @@ local function acquire_workspace(app, group, header, key)
     return cid
 end
 
-local function acquire_browser(group, workspace_cid, header, key)
+local function acquire_browser(ctx, workspace_cid, header, key)
     local ok, image_id = pcall(engine.image_id, project .. "-agent-browser:local")
     assert(ok and image_id, "浏览器执行镜像未构建")
     local record = owned(key, "browser")[1]
@@ -166,38 +288,35 @@ local function acquire_browser(group, workspace_cid, header, key)
         local detail = engine.inspect(record.Id, true)
         local expected_net = "container:" .. workspace_cid
         if not detail or detail.Image ~= image_id or detail.HostConfig.NetworkMode ~= expected_net
-            or not detail.State.Running then
+            or not detail.State.Running or lfs.symlinkattributes(control_dir(key), "mode") ~= "directory" then
             local old = leases[key]
             if detail and detail.Image ~= image_id then
                 assert(not old or old.active == 0, "上一版本的浏览器操作正在结束")
             end
-            engine.remove(record.Id, true, true, true)
+            remove_service(key, "browser")
             record = nil
         end
     end
-    local cid = record and record.Id or start_browser(group, key, workspace_cid, header)
+    local cid = record and record.Id or start_browser(ctx, image_id, key, workspace_cid, header)
     leases[key].browser = cid
     return cid
 end
 
 local function acquire(header, key)
-    local app, group = acquire_agent()
-    local workspace_cid = acquire_workspace(app, group, header, key)
+    local ctx = acquire_context()
+    local workspace_cid = acquire_workspace(ctx, header, key)
     if header.task and header.task.kind == "browser" then
-        return acquire_browser(group, workspace_cid, header, key)
+        return acquire_browser(ctx, workspace_cid, header, key)
     end
     return workspace_cid
 end
 
-local function execute(client, cid, task)
-    local cmd = task.kind == "browser"
-        and { "node", "/opt/skynet/browser/client.mjs" }
-        or { "/opt/skynet/server/server_template/bin/lua", "/opt/skynet/server/agent/deploy/project/task.lua" }
+local function execute_workspace(client, cid, task)
     local eid = engine.request("POST", "/containers/" .. cid .. "/exec", {
         AttachStdin = true,
         AttachStdout = true,
         AttachStderr = true,
-        Cmd = cmd
+        Cmd = { "/usr/local/libexec/skynet/lua", "/usr/local/libexec/skynet/lua_lib/deploy/project/task.lua" },
     }).Id
     local remote = stream.connect(engine.socket)
     local body = '{"Detach":false,"Tty":false}'
@@ -238,6 +357,68 @@ local function execute(client, cid, task)
     end
 end
 
+local function connect_browser_socket(client, key)
+    local sock_path = control_dir(key) .. "/daemon.sock"
+    local deadline = stream.now() + 15
+    while true do
+        local ok, fd = pcall(stream.connect, sock_path)
+        if ok then return fd end
+        assert(stream.now() < deadline, "连接浏览器守护进程超时: " .. tostring(fd))
+        for _, ready_fd in ipairs(stream.poll({ client }, 50)) do
+            if ready_fd == client and stream.read(client) == "" then
+                return nil
+            end
+        end
+    end
+end
+
+local function execute_browser(client, key, task)
+    local remote = connect_browser_socket(client, key)
+    if not remote then return 125 end
+    local remote_guard <close> = setmetatable({ fd = remote }, {
+        __close = function(holder)
+            if holder.fd then
+                pcall(stream.close, holder.fd)
+                holder.fd = nil
+            end
+        end,
+    })
+    stream.write(remote, wire.payload(json.encode(task)))
+    local fds = { remote, client }
+    local chunks, total, expected = {}, 0, nil
+    while true do
+        for _, fd in ipairs(stream.poll(fds, -1)) do
+            local data = stream.read(fd)
+            if fd == client and data == "" then
+                -- 客户端断开即关闭 daemon.sock，通知浏览器守护进程中断并重置会话。
+                return 125
+            elseif fd == remote and data == "" then
+                error("浏览器守护进程连接提前断开")
+            elseif fd == remote and data then
+                chunks[#chunks + 1] = data
+                total = total + #data
+                if not expected and total >= 4 then
+                    local combined = table.concat(chunks)
+                    expected = string.unpack(">I4", combined, 1)
+                    assert(expected > 0 and expected <= wire.limit, "浏览器响应长度无效")
+                    chunks = { combined:sub(5) }
+                    total = #chunks[1]
+                end
+                if expected and total >= expected then
+                    local body = table.concat(chunks):sub(1, expected)
+                    local pos = 1
+                    while pos <= #body do
+                        local chunk = body:sub(pos, pos + 65535)
+                        wire.frame(client, 1, chunk)
+                        pos = pos + #chunk
+                    end
+                    return 0
+                end
+            end
+        end
+    end
+end
+
 local function fail(fd, message)
     io.stderr:write("项目执行失败: ", tostring(message), "\n")
     pcall(wire.frame, fd, 2, "项目执行环境不可用\n")
@@ -253,7 +434,8 @@ local function dispatch(listener, fd, header)
     end
     local cid
     local task = header.task
-    if task and task.kind == "browser" and task.action == "close" and task.existing_only then
+    local is_browser = task and task.kind == "browser"
+    if is_browser and task.action == "close" and task.existing_only then
         local record = owned(key, "browser")[1]
         if not record or record.State ~= "running" then
             wire.frame(fd, 1, '{"ok":true,"action":"close","closed":false}')
@@ -269,7 +451,12 @@ local function dispatch(listener, fd, header)
         assert(signal.signal(signal.SIGTERM, signal.SIG_DFL))
         stream.close(listener)
         for other in pairs(pending) do if other ~= fd then stream.close(other) end end
-        local ok, code = pcall(execute, fd, cid, header.task)
+        local ok, code
+        if is_browser then
+            ok, code = pcall(execute_browser, fd, key, task)
+        else
+            ok, code = pcall(execute_workspace, fd, cid, task)
+        end
         if ok then pcall(wire.frame, fd, 3, string.char(code & 255)) else fail(fd, code) end
         os.exit(0, false)
     end
@@ -323,6 +510,7 @@ local function remove_all()
     for _, item in ipairs(owned(nil, "browser")) do engine.remove(item.Id, true, true, true) end
     for _, item in ipairs(owned(nil, "workspace")) do engine.remove(item.Id, true, true, true) end
     for _, item in ipairs(owned()) do engine.remove(item.Id, true, true, true) end
+    clean_all_control_dirs()
 end
 
 json.encode_escape_forward_slash(false)

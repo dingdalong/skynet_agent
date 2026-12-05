@@ -676,15 +676,13 @@ describe("agent UI presentation helpers", () => {
         });
     });
 
-    it("presents exec_command, apply_patch, write_stdin, and malformed arguments safely", () => {
+    it("presents exec_command, apply_patch, and malformed arguments safely", () => {
         const exec = presentToolCall(
             makeToolCall({
                 name: "exec_command",
                 arguments: JSON.stringify({
                     cmd: "git status --short\ngit diff",
-                    justification: "检查工作区",
                 }),
-                permission_mode: "require_escalated",
                 working_directory: "/Users/dev/skynet_agent",
             }),
         );
@@ -692,8 +690,7 @@ describe("agent UI presentation helpers", () => {
             status: "complete",
             statusLabel: "已完成",
             target: "git status --short",
-            node: "沙盒外",
-            justification: "检查工作区",
+            node: "skynet_agent",
             detailCode: {
                 title: "执行命令",
                 language: "bash",
@@ -735,34 +732,6 @@ describe("agent UI presentation helpers", () => {
             ],
         });
 
-        const stdinWrite = presentToolCall(
-            makeToolCall({
-                name: "write_stdin",
-                arguments: JSON.stringify({
-                    session_id: 42,
-                    chars: "npm test\n",
-                }),
-            }),
-        );
-        expect(stdinWrite).toMatchObject({
-            target: "输入 → 会话 42 · npm test",
-            terminalSessionId: "42",
-            detailCode: {
-                title: "终端输入",
-                language: "plaintext",
-                code: "npm test\n",
-            },
-        });
-
-        const stdinPoll = presentToolCall(
-            makeToolCall({
-                name: "write_stdin",
-                arguments: JSON.stringify({ session_id: "term-7", chars: "" }),
-            }),
-        );
-        expect(stdinPoll.target).toBe("读取输出 · 会话 term-7");
-        expect(stdinPoll.detailCode).toBeUndefined();
-
         const malformed = presentToolCall(
             makeToolCall({
                 name: "custom_tool",
@@ -787,9 +756,9 @@ describe("agent UI presentation helpers", () => {
     it.each<[string, Record<string, unknown>, string, string, string?]>([
         [
             "navigate",
-            { action: "navigate", url: "web-host" },
+            { action: "navigate", url: "http://127.0.0.1:4173/" },
             "浏览器",
-            "打开 web-host",
+            "打开 http://127.0.0.1:4173/",
             "json",
         ],
         [

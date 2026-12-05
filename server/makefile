@@ -11,8 +11,6 @@ FORMAT_RUN = $(DEV_RUN) --network none --user "$$(id -u):$$(id -g)" -e HOME=/tmp
 	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=$(REPOSITORY)" \
 	--mount "type=bind,src=$(REPOSITORY),dst=$(REPOSITORY)$(FORMAT_READONLY)" \
 	--workdir "$(REPOSITORY)/server/server_template" "$(FORMAT_IMAGE)"
-# 只有以内核沙盒执行业务命令的测试需要嵌套用户命名空间和重新挂载 /proc。
-SANDBOX_TEST_OPTIONS := --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined
 FORMAT_TARGETS := format format-changed check-format
 
 .NOTPARALLEL:
@@ -82,7 +80,7 @@ DEV_IMAGE_DEP ?= dev-image
 
 test-agent-gateway: $(DEV_IMAGE_DEP)
 	@sh tests/integration/with_test_mongo.sh \
-		$(DEV_RUN) --network host $(SANDBOX_TEST_OPTIONS) \
+		$(DEV_RUN) --network host \
 		-e MONGO_HOST -e MONGO_PORT -e MONGO_ROOT_PASSWORD "$(DEV_IMAGE)" \
 		sh integration/agent_gateway_smoke.sh
 

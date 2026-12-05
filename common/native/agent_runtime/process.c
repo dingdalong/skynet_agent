@@ -10,11 +10,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <util.h>
-#else
-#include <pty.h>
-#endif
 
 struct ar_process {
     pid_t pid;
@@ -96,8 +91,7 @@ ssize_t ar_write(ar_process *p, const void *buffer, size_t length) {
     }
     return write(p->output, buffer, length);
 }
-ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *argv, const char *const *env,
-                     int tty) {
+ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *argv, const char *const *env) {
     size_t argc = 0;
     while (argv[argc]) {
         if (++argc > 256) {
@@ -105,40 +99,25 @@ ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *a
             return NULL;
         }
     }
-    char **args = calloc(argc + 4, sizeof(char *));
+    char **args = calloc(argc + 3, sizeof(char *));
     if (!args)
         return NULL;
     args[0] = (char *)launcher;
-    args[1] = tty ? "tty" : "pipe";
-    args[2] = (char *)cwd;
+    args[1] = (char *)cwd;
     for (size_t i = 0; i < argc; ++i)
-        args[i + 3] = (char *)argv[i];
+        args[i + 2] = (char *)argv[i];
     int control[2] = {-1, -1}, output[2] = {-1, -1}, errors[2] = {-1, -1};
-    int input = -1, slave = -1, code = 0;
-    if (pair(control) < 0)
+    int input = -1, code = 0;
+    if (pair(control) < 0 || pair(output) < 0 || pair(errors) < 0)
         goto failed;
-    if (tty) {
-        int master;
-        if (openpty(&master, &slave, NULL, NULL, NULL) < 0)
-            goto failed;
-        output[0] = safe_fd(master);
-        slave = safe_fd(slave);
-        if (output[0] < 0 || slave < 0)
-            goto failed;
-        input = slave;
-        output[1] = slave;
-    } else {
-        if (pair(output) < 0 || pair(errors) < 0)
-            goto failed;
-        input = safe_fd(open("/dev/null", O_RDONLY));
-        if (input < 0)
-            goto failed;
-    }
+    input = safe_fd(open("/dev/null", O_RDONLY));
+    if (input < 0)
+        goto failed;
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, input, 0);
     posix_spawn_file_actions_adddup2(&actions, output[1], 1);
-    posix_spawn_file_actions_adddup2(&actions, tty ? slave : errors[1], 2);
+    posix_spawn_file_actions_adddup2(&actions, errors[1], 2);
     posix_spawn_file_actions_adddup2(&actions, control[1], 3);
     pid_t pid;
     code = posix_spawn(&pid, launcher, &actions, NULL, args, (char *const *)env);
@@ -149,29 +128,25 @@ ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *a
     }
     close(control[1]);
     close(output[1]);
-    if (!tty) {
-        close(input);
-        close(errors[1]);
-    }
+    close(input);
+    close(errors[1]);
     ar_process *p = malloc(sizeof(*p));
     if (!p) {
         close(control[0]);
         close(output[0]);
-        if (errors[0] >= 0)
-            close(errors[0]);
+        close(errors[0]);
         waitpid(pid, NULL, 0);
         free(args);
         return NULL;
     }
     *p = (ar_process){.pid = pid, .output = output[0], .error = errors[0], .control = control[0]};
     fcntl(p->output, F_SETFL, fcntl(p->output, F_GETFL) | O_NONBLOCK);
-    if (p->error >= 0)
-        fcntl(p->error, F_SETFL, fcntl(p->error, F_GETFL) | O_NONBLOCK);
+    fcntl(p->error, F_SETFL, fcntl(p->error, F_GETFL) | O_NONBLOCK);
     free(args);
     return p;
 failed:
     code = errno;
-    if (input >= 0 && input != output[1])
+    if (input >= 0)
         close(input);
     for (int i = 0; i < 2; ++i) {
         if (control[i] >= 0)

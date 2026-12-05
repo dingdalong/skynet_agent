@@ -49,7 +49,6 @@ local MESSAGE_OVERHEAD = 6
 ---@field read_only boolean
 ---@field unloaded boolean
 ---@field saved_context llm.Message[]
----@field background_tools table<string, boolean>
 ---@field storage_failed boolean
 local AgentSession = class()
 
@@ -244,7 +243,6 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project)
     self.read_only = false
     self.unloaded = false
     self.saved_context = {}
-    self.background_tools = {}
     self.storage_failed = false
     self.title = "新的会话"
     self.updated_at = now_ms()
@@ -268,17 +266,12 @@ end
 
 function AgentSession:open_agent()
     local owner, model_id = self.owner, self.model_id
-    local workspace, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
+    local _, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
     self.project_id = item.id
-    local container_project
-    if config.tools.project_containers then
-        container_project = require("agent.workspace").binding(config.tools.workspace_root,
-            owner.identity.user_id, item)
-        workspace = "/workspace"
-    end
+    local project = require("agent.workspace").binding(config.tools.workspace_root, owner.identity.user_id, item)
     self.agent = Agent:new(Provider.resolve(owner.model_provider, model_id), owner.prompt_templates, {
-        workspace = workspace,
-        container_project = container_project,
+        workspace = "/workspace",
+        project = project,
         project_name = item and (item.display_name or item.cloud_project),
         tools = config.tools,
         tool_registry = owner.tool_registry,
@@ -300,10 +293,7 @@ end
 
 function AgentSession:record(kind, data)
     if type(data.tool) == "table" then
-        -- 执行器仍会更新同一条工具记录，先冻结本次已完成的部分。
-        local tool = table.copy(data.tool)
-        data.tool = tool
-        if kind == "result" and tool.status == "running" then self.background_tools[tool.id] = true end
+        data.tool = table.copy(data.tool)
     end
     return self.write_lock(require("agent.persistence").append, self, kind, data)
 end
@@ -607,10 +597,6 @@ end
 ---@param record table
 function AgentSession:_on_tool_update(message_id, record)
     local display = cap_tool(record)
-    if self.background_tools[record.id] and record.status ~= "running" then
-        self.background_tools[record.id] = nil
-        self:record("tool_end", { run = record.run_id, id = record.id, tool = display })
-    end
     self:_flush_delta()
     self.revision = self.revision + 1
     self.owner:publish("AgentToolUpdatedNtf", {

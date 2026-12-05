@@ -47,7 +47,6 @@ end
 function M.read(fd, size)
     local data, err, code = unistd.read(fd, math.min(size or 32768, 32768))
     if code == errno.EINTR or code == errno.EAGAIN then return nil end
-    if code == errno.EIO then return "" end -- Linux PTY 的对端已经关闭。
     return assert(data, err)
 end
 

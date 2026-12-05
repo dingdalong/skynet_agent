@@ -1,62 +1,91 @@
-local app = "/opt/skynet/server/agent/"
-local template = "/opt/skynet/server/server_template/"
-package.path = app .. "?.lua;" .. package.path
-package.cpath = template .. "luaclib/?.so;" .. package.cpath
--- 在项目容器内监督一次任务，控制连接关闭时由 launcher 结束整个进程组。
+package.path = package.path .. ";/usr/local/libexec/skynet/lua_lib/?.lua;/usr/local/libexec/skynet/lua_lib/?/init.lua"
+package.cpath = package.cpath .. ";/usr/local/libexec/skynet/luaclib/?.so"
+-- 在项目工作区容器内直接执行任务；shell 命令经 launcher + workspace-sandbox 监督，工具操作在进程内直接完成。
 local stream = require("deploy.project.stream")
 local process = require("agent_process")
 local fs = require("agent_filesystem")
+local lfs = require("lfs")
 local json = require("cjson")
 local wire = require("deploy.project.wire")
-local root = "/workspace"
+local workspace = require("agent.workspace")
 
-local function run(task)
-    local dir, argv = root, task.argv
-    local file <close> = setmetatable({}, { __close = function(t) if t.path then os.remove(t.path) end end })
-    if task.kind == "shell" then
-        local cwd = task.cwd
-        dir = assert(fs.realpath(cwd:sub(1, 1) == "/" and cwd or root .. "/" .. cwd))
-        assert(dir == root or dir:sub(1, #root + 1) == root .. "/", "工作目录超出当前项目")
-        if task.mode == "use_default" then
-            argv = { "/usr/local/libexec/workspace-sandbox", root, "--tcp=" .. task.ports, "--", table.unpack(argv) }
-        else
-            assert(task.mode == "require_escalated", "无效的沙盒模式")
-        end
-    else
-        file.path = assert(fs.temporary_file(json.encode(task)))
-        argv = { template .. "bin/lua", app .. "deploy/project/tool.lua", task.kind, file.path }
+local root = arg[1] or "/workspace"
+local launcher = arg[2] or "/usr/local/libexec/skynet/process_launcher"
+local sandbox = arg[3] or "/usr/local/libexec/workspace-sandbox"
+
+local function run_tool(task)
+    local kind = task.kind
+    if kind == "project" then
+        return require("agent.prompts.project").load(root, task.max_bytes)
     end
-    local env = { "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/workspace/.agent-home",
-        "TMPDIR=/workspace/.agent-tmp", "TERM=xterm-256color", "LANG=C.UTF-8" }
-    local child = process.spawn(template .. "bin/process_launcher", dir, argv, env, task.tty)
+    if kind == "cwd" then
+        local cwd = workspace.resolve(task.cwd, root)
+        assert(workspace.inside(cwd, root), "工作目录超出当前项目")
+        assert(lfs.attributes(cwd, "mode") == "directory", "命令工作目录不存在")
+        return { cwd = cwd }
+    end
+    if kind == "write_binary" then
+        return workspace.write_binary(root, task.path, task.data_base64)
+    end
+    assert(kind == "prepare_patch" or kind == "patch", "未知项目工具")
+    local patch = kind == "prepare_patch" and fs.prepare_patch or fs.apply_patch
+    return json.decode(patch(task.patch, root))
+end
+
+local function run_shell(task)
+    local cwd = task.cwd or "."
+    local dir = assert(fs.realpath(cwd:sub(1, 1) == "/" and cwd or root .. "/" .. cwd))
+    assert(dir == root or dir:sub(1, #root + 1) == root .. "/", "工作目录超出当前项目")
+    local argv = { sandbox, "--tcp=" .. (task.ports or "53,80,443"), "--", table.unpack(task.argv) }
+    local env = {
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "HOME=" .. root .. "/.agent-home",
+        "TMPDIR=/tmp",
+        "TERM=xterm-256color",
+        "LANG=C.UTF-8",
+    }
+    local child = process.spawn(launcher, dir, argv, env)
     local out, err = child:fds()
     local fds = { 0, out, err }
     local deadline = stream.now() + math.min(task.timeout or 300000, 300000) / 1000
+    local exited_code, drain_deadline
     while stream.now() < deadline do
         for _, fd in ipairs(stream.poll(fds, 50)) do
             local data = stream.read(fd)
             if data == "" then
                 if fd == 0 then
-                    child:close(); return 125
+                    child:close()
+                    return 125
                 end
                 for i, current in ipairs(fds) do
                     if current == fd then
-                        table.remove(fds, i); break
+                        table.remove(fds, i)
+                        break
                     end
                 end
                 stream.close(fd)
             elseif data then
-                if fd == 0 then
-                    if task.tty then stream.write(out, data) end
-                else
+                if fd ~= 0 then
                     stream.write(fd == out and 1 or 2, data)
                 end
             end
         end
-        local code = child:poll()
-        if code and #fds == 1 then
-            child:close(); return code
+        if not exited_code then
+            exited_code = child:poll()
+            if exited_code ~= nil then
+                drain_deadline = stream.now() + 0.2
+            end
         end
+        if exited_code ~= nil and (#fds == 1 or stream.now() >= drain_deadline) then
+            for i = #fds, 2, -1 do
+                stream.close(fds[i])
+            end
+            child:close()
+            return exited_code
+        end
+    end
+    for i = #fds, 2, -1 do
+        stream.close(fds[i])
     end
     child:close()
     return 125
@@ -64,4 +93,12 @@ end
 
 local size = string.unpack(">I4", wire.exact(0, 4))
 assert(size <= wire.limit, "项目请求过长")
-os.exit(run(json.decode(wire.exact(0, size))))
+local task = json.decode(wire.exact(0, size))
+if task.kind == "shell" then
+    os.exit(run_shell(task))
+else
+    local ok, result = pcall(run_tool, task)
+    io.write(json.encode(ok and result or { ok = false, error = tostring(result) }))
+    io.flush()
+    os.exit(0)
+end

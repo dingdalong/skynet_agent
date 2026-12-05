@@ -882,19 +882,14 @@ try {
         ).stdout.trim();
     await docker(
         "exec",
-        container("agent"),
-        "sh",
-        "-ec",
-        'printf %s "$1" | ../server_template/bin/lua deploy/project/client.lua /dev/stdin',
-        "probe",
-        JSON.stringify({
+        "-e",
+        `PAYLOAD=${JSON.stringify({
             directory: quotaPath.slice("/work/".length),
             project_id: quotaProject.id,
             project_name: quotaProjectName,
             task: {
                 kind: "shell",
                 cwd: "/workspace",
-                mode: "use_default",
                 ports: "53,80,443",
                 timeout: 10000,
                 argv: [
@@ -908,7 +903,45 @@ try {
                 `,
                 ],
             },
-        }),
+        })}`,
+        container("agent"),
+        "../server_template/bin/lua",
+        "-e",
+        `
+            package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
+            local sock = require("posix.sys.socket")
+            local unistd = require("posix.unistd")
+            local payload = assert(os.getenv("PAYLOAD"))
+            local fd = assert(sock.socket(sock.AF_UNIX, sock.SOCK_STREAM, 0))
+            assert(sock.connect(fd, { family = sock.AF_UNIX, path = "/run/skynet-project/broker.sock" }))
+            local req = string.pack(">I4", #payload) .. payload
+            local off = 0
+            while off < #req do
+                off = off + assert(unistd.write(fd, req, #req - off, off))
+            end
+            local function exact(n)
+                local parts = {}
+                while n > 0 do
+                    local chunk = assert(unistd.read(fd, n))
+                    if chunk == "" then return nil end
+                    parts[#parts + 1] = chunk
+                    n = n - #chunk
+                end
+                return table.concat(parts)
+            end
+            local code = 125
+            while true do
+                local head = exact(8)
+                if not head then break end
+                local kind, len = string.unpack(">BxxxI4", head)
+                local body = len > 0 and assert(exact(len)) or ""
+                if kind == 1 then io.stdout:write(body); io.stdout:flush()
+                elseif kind == 2 then io.stderr:write(body); io.stderr:flush()
+                elseif kind == 3 then code = body:byte(1) or 125; break end
+            end
+            unistd.close(fd)
+            os.exit(code)
+        `,
     );
     assert.ok(await workspaceContainers());
     const fullUsage = (await request("AgentStorageUsageReq")).body;
@@ -1231,7 +1264,6 @@ try {
     );
     assert.ok(agentEnv.includes("AGENT_STORAGE_LIMIT_MIB=64"));
     assert.ok(agentEnv.includes("AGENT_TOOL_TCP_PORTS=53,80,443"));
-    assert.ok(agentEnv.includes("WEB_CLIENT_PORT=18788"));
     const executorCid = (
         await agentStack("ps", "-q", "project-executor")
     ).stdout.trim();
@@ -1240,7 +1272,6 @@ try {
             .stdout,
     );
     assert.ok(executorEnv.includes("AGENT_TOOL_TCP_PORTS=53,80,443"));
-    assert.ok(executorEnv.includes("WEB_CLIENT_PORT=18788"));
     const firstRequest = await submit("echo", "Echo");
     assert.match(firstRequest, /^[0-9a-f]{32}$/);
     const publicDirectory = await withAccount("docker-reader", (ask) =>
@@ -1552,7 +1583,7 @@ try {
         container("agent"),
         "sh",
         "-ec",
-        'cd /work; mkdir -p check; /usr/local/libexec/workspace-sandbox /work/check -- sh -ec "echo kept > /work/check/probe; if touch /work/outside || cat /proc/1/environ >/dev/null; then exit 1; fi"',
+        "test ! -e /usr/local/libexec/workspace-sandbox && mkdir -p /work/check && echo kept > /work/check/probe",
     );
     const first = messages.length;
     const stopping = request("AppCenterSetReq", {
@@ -1820,6 +1851,9 @@ try {
     await docker("image", "rm", `${project}-echo:missing`).catch(() => {});
     await docker("image", "rm", `${project}-echo:previous`).catch(() => {});
     await docker("volume", "rm", `${project}_agent-work`).catch(() => {});
+    await docker("image", "rm", `${project}-agent-workspace:local`).catch(
+        () => {},
+    );
     await docker("image", "rm", `${project}-project-executor:local`).catch(
         () => {},
     );

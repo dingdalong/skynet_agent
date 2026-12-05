@@ -41,7 +41,7 @@ local function run_container(payload, timeout)
         "COMPOSE_MENU=false",
     }
     local child = require("agent_process").spawn("../server_template/bin/process_launcher", ".",
-        { "./deploy/container.lua", request.path, result.path }, env, false)
+        { "./deploy/container.lua", request.path, result.path }, env)
     local readers = 0
     if child.fds then
         local socket = require("skynet.socket")

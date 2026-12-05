@@ -118,7 +118,7 @@ function Projects.update(app, args)
             local agent = session.agent
             if session.project_id == item.id and agent then
                 if agent.project_label then agent.project_label.content = "当前云端项目: " .. item.display_name end
-                local binding = agent.options.container_project
+                local binding = agent.options.project
                 if binding then binding.project_name = item.display_name end
             end
         end
@@ -128,27 +128,8 @@ function Projects.update(app, args)
 end
 
 local function release_container(app, item)
-    if not config.tools.project_containers then return end
-    local fs = require("agent_filesystem")
-    local args = workspace.binding(config.tools.workspace_root, app.identity.user_id, item)
-    args.release = true
-    local input = fs.temporary_file(json.encode(args))
-    local ok, process = pcall(require("agent_process").spawn,
-        "../server_template/bin/process_launcher", "/",
-        { "/opt/skynet/server/server_template/bin/lua", "/opt/skynet/server/agent/deploy/project/client.lua", input },
-        {}, false)
-    if not ok then
-        os.remove(input); error(process, 0)
-    end
-    local skynet = require("skynet")
-    local deadline = skynet.now() + 6000
-    local code = process:poll()
-    while code == nil and skynet.now() < deadline do
-        skynet.sleep(1); code = process:poll()
-    end
-    process:close()
-    os.remove(input)
-    assert(code == 0, "无法确认项目容器已释放，请重试")
+    local binding = workspace.binding(config.tools.workspace_root, app.identity.user_id, item)
+    require("agent.tools.runtime").release(binding, config.tools.broker_socket)
 end
 
 function Projects.finish(app)

@@ -1,133 +1,241 @@
 local filesystem = require("agent_filesystem")
 local workspace = require("agent.workspace")
-local cjson = require("cjson")
 local lfs = require("lfs")
 local skynet = require("skynet")
-local Runtime = require("agent.tools.runtime.server")
+local socket = require("skynet.socket")
+local Runtime = require("agent.tools.runtime")
 local Run = require("agent.run")
+local Bash = require("agent.tools.buildin.exec_command")
+local Patch = require("agent.tools.buildin.apply_patch")
+
+local function remove_tree(path)
+    local mode = lfs.symlinkattributes(path, "mode")
+    if not mode then return end
+    if mode == "directory" then
+        for name in lfs.dir(path) do
+            if name ~= "." and name ~= ".." then remove_tree(path .. "/" .. name) end
+        end
+        assert(lfs.rmdir(path))
+    else
+        assert(os.remove(path))
+    end
+end
 
 skynet.start(function()
     local ok, failure = xpcall(function()
         if os.getenv("SKYNET_TEST_PROJECT_CONTAINER") then
-            local bash = require("agent.tools.buildin.exec_command")
-            local config = { project_containers = true, max_processes = 8, timeout_ms = 10000, max_output_bytes = 1048576 }
-            local processes = Runtime:new({
+            local dir = assert(os.getenv("SKYNET_TEST_PROJECT_DIR"))
+            local project_id = assert(os.getenv("SKYNET_TEST_PROJECT_ID"))
+            local config = {
+                broker_socket = "/run/skynet-project/broker.sock",
+                tcp_ports = "53,80,443",
+                max_processes = 8,
+                timeout_ms = 10000,
+                max_output_bytes = 1048576,
+            }
+            local runtime = Runtime:new({
                 workspace = "/workspace",
                 tools = config,
                 session_id = "cloud-probe",
-                container_project = { directory = "aa/projects/测试呀", project_id = "cloud/测试呀", project_name = "测试呀" }
+                project = { directory = dir, project_id = project_id, project_name = "测试呀" },
             })
-            for _, mode in ipairs({ "use_default", "require_escalated" }) do
-                local run = Run:new()
-                local action = {
-                    name = "exec_command",
-                    mode = mode,
-                    args = { cmd = "pwd && cat marker" },
-                    timeout = 10000,
-                    wait_ms = 10000,
-                    max_tokens = 2000
-                }
-                local record = { output = "" }
-                processes:prepare(bash, action, run)
-                assert(action.cwd == "/workspace")
-                local result = processes:execute(bash, action, run, record)
-                assert(result.exit_code == 0 and result.output == "/workspace\naa\n", result.output)
-            end
-            local function terminal(script)
-                return processes:start({ "/bin/bash", "-c", script }, "/workspace", true, "use_default", 10000,
-                    Run:new(), { output = "" })
-            end
-            local echo = terminal("read line; echo got-$line")
-            local reply = processes:collect(echo, 10000, 1024, "hello\n")
-            assert(reply.exit_code == 0 and reply.output:find("got-hello", 1, true), reply.output)
-            local cancel = terminal("echo ready; sleep 4; touch late")
-            local started = processes:collect(cancel, 1500, 1024)
-            assert(started.session_id and started.output:find("ready"), started.output)
-            processes:terminate(cancel.id)
-            processes:close()
+            local run = Run:new()
+            local action = {
+                name = "exec_command",
+                args = { cmd = "pwd && cat marker" },
+                timeout = 10000,
+                max_tokens = 2000,
+            }
+            local record = { output = "" }
+            runtime:prepare(Bash, action, run, record)
+            assert(action.cwd == "/workspace", "期望 /workspace 实际=" .. tostring(action.cwd))
+            local result = runtime:execute(Bash, action, run, record)
+            assert(result.exit_code == 0 and result.output == "/workspace\naa\n", result.output)
+
+            -- 取消正在执行的命令，确认不会创建 late 文件。
+            local cancel_run = Run:new()
+            local cancel_action = {
+                name = "exec_command",
+                cwd = "/workspace",
+                args = { cmd = "echo ready; sleep 4; touch late" },
+                timeout = 10000,
+                max_tokens = 1024,
+            }
+            local cancel_record = { output = "" }
+            local finished = false
+            skynet.fork(function()
+                runtime:execute(Bash, cancel_action, cancel_run, cancel_record)
+                finished = true
+            end)
+            skynet.sleep(40)
+            cancel_run:cancel()
+            local wait_deadline = skynet.now() + 200
+            while not finished and skynet.now() < wait_deadline do skynet.sleep(1) end
+            assert(finished and cancel_record.status == "cancelled", "取消未终止容器内命令")
+            runtime:close()
             skynet.sleep(420)
             return
         end
+
         local root = filesystem.temporary_file("")
         os.remove(root)
         workspace.mkdir(root)
-        local directory = workspace.create(root, "probe", string.rep("a", 32))
-        local server = assert(filesystem.realpath("."))
+        root = assert(filesystem.realpath(root))
+        local storage_key = string.rep("a", 32)
+        local project_dir = workspace.create(root, "probe", storage_key)
+        local binding = workspace.binding(root, "probe", {
+            id = "project/" .. storage_key,
+            cloud_project = "probe",
+            storage_key = storage_key,
+        })
+        local sock_path = root .. "/broker.sock"
+        local cwd = assert(filesystem.realpath("."))
+        local lua_bin = assert(filesystem.realpath("../server_template/bin/lua"))
+        local launcher = assert(filesystem.realpath("../server_template/bin/process_launcher"))
+        local sandbox = "/usr/local/libexec/workspace-sandbox"
+        local broker = require("agent_process").spawn(launcher, cwd, {
+            lua_bin,
+            cwd .. "/tests/integration/fake_broker.lua",
+            cwd,
+            sock_path,
+            root,
+            lua_bin,
+            launcher,
+            sandbox,
+        }, { "PATH=/usr/local/bin:/usr/bin:/bin" })
+
+        local ready_deadline = skynet.now() + 300
+        while not lfs.symlinkattributes(sock_path) and skynet.now() < ready_deadline do
+            skynet.sleep(2)
+        end
+        assert(lfs.symlinkattributes(sock_path), "本地 broker 夹具未就绪")
+
+        local listener_id, _, listen_port = socket.listen("127.0.0.1", 0)
+        socket.start(listener_id, function(client_id)
+            socket.start(client_id)
+            socket.close(client_id)
+        end)
 
         local config = {
+            broker_socket = sock_path,
+            tcp_ports = "53,80,443",
             max_processes = 8,
             timeout_ms = 300000,
-            max_output_bytes = 1048576
+            max_output_bytes = 1048576,
         }
-        local processes = Runtime:new({ workspace = directory, tools = config, session_id = "probe" })
-        local function run(argv, mode, tty, input, dependencies, extra_env)
-            local request = Run:new()
-            request.message_id = "probe-message"
+        local runtime = Runtime:new({
+            workspace = "/workspace",
+            tools = config,
+            session_id = "probe",
+            project = binding,
+        })
+
+        local function run_cmd(cmd, timeout, ports)
+            local prev_ports = config.tcp_ports
+            if ports ~= nil then config.tcp_ports = ports end
+            local req = Run:new()
+            req.message_id = "probe-message"
             local record = { output = "" }
-            local process = processes:start(argv, directory, tty, mode, 5000, request, record, dependencies, extra_env)
-            local result, output = processes:collect(process, 100, 16384, input), ""
-            while true do
-                output = output .. result.output
-                if not result.session_id then break end
-                result = processes:collect(process, 100, 16384)
-            end
-            return result.exit_code, output
+            local action = {
+                name = "exec_command",
+                args = { cmd = cmd },
+                timeout = timeout or 5000,
+                max_tokens = 4000,
+            }
+            runtime:prepare(Bash, action, req, record)
+            local res = runtime:execute(Bash, action, req, record)
+            config.tcp_ports = prev_ports
+            return res, record
         end
 
-        local code, text = run({ "/bin/bash", "-c", "printf sandbox-ok > result; cat result" })
-        assert(code == 0 and text == "sandbox-ok", "沙盒正常执行失败: " .. text)
-        code, text = run({ "/bin/bash", "-c", "printf forbidden > ../outside" })
-        assert(code ~= 0 and not lfs.attributes(directory .. "/../outside"), "沙盒未阻止越界写入")
-        code, text = run({ "/bin/bash", "-c", "printf outside-ok > ../outside; cat ../outside" }, "require_escalated")
-        assert(code == 0 and text == "outside-ok", "沙盒外执行失败: " .. text)
-        code, text = run({ "/bin/bash", "-c", "cat ../outside" })
-        assert(code ~= 0 and not text:find("outside%-ok"), "沙盒未隔离其他目录读取")
-        code, text = run({ "/bin/bash", "-c", 'read -r value; printf "got:%s\n" "$value"' }, nil, true, "pty-input\n")
-        assert(code == 0 and text:find("got:pty%-input"), "PTY 输入失败: " .. text)
-        local request = filesystem.temporary_file("*** Begin Patch\n*** Add File: patched\n+patch-ok\n*** End Patch")
-        local worker = assert(filesystem.realpath("bin/agent_worker"))
-        code, text = run({ worker, "patch", directory, request }, nil, false, nil, { worker, request })
-        assert(code == 0 and cjson.decode(text).ok, "沙盒补丁执行失败: " .. text)
-        os.remove(request)
-        local timed_run = Run:new()
-        timed_run.message_id = "timeout-message"
-        local record = { output = "" }
-        local timed_process = processes:start({ "/bin/bash", "-c", "sleep 10" }, directory,
-            false, "use_default", 50, timed_run, record)
-        local result
-        repeat result = processes:collect(timed_process, 100, 4000) until not result.session_id
-        assert(result.exit_code ~= 0 and record.error == "命令执行超时", "执行超时未终止进程")
-        processes.config.max_processes = 1
-        local limit_process = processes:start({ "/bin/bash", "-c", "sleep 10" }, directory,
-            false, "use_default", 5000, timed_run, { output = "" })
-        assert(not pcall(processes.start, processes, { "/bin/bash", "-c", "printf never" }, directory,
-            false, "use_default", 5000, timed_run, { output = "" }), "运行进程数量限制失效")
-        local other = Runtime:new({
-            workspace = directory,
-            tools = config,
-            session_id = "other"
-        })
-        assert(not pcall(other.get, other, limit_process.id), "其他会话能访问本会话的进程")
-        other:close()
-        timed_run:cancel()
-        repeat result = processes:collect(limit_process, 100, 4000) until not result.session_id
-        assert(result.exit_code ~= 0 and limit_process.record.status == "cancelled", "取消未终止进程")
-        processes.config.max_output_bytes = 4096
-        local output_process = processes:start({ "/bin/bash", "-c", "printf '%8192s' x" }, directory,
-            false, "use_default", 5000, timed_run, { output = "" })
-        repeat result = processes:collect(output_process, 100, 4000) until not result.session_id
-        assert(result.truncated and #result.output <= 4096, "输出缓冲未按上限截断")
-        local function remove(path)
-            if lfs.symlinkattributes(path, "mode") == "directory" then
-                for name in lfs.dir(path) do if name ~= "." and name ~= ".." then remove(path .. "/" .. name) end end
-                assert(lfs.rmdir(path))
-            else
-                assert(os.remove(path))
-            end
-        end
-        processes:close()
-        remove(root)
-        print("工具进程验证通过: Linux 沙盒 / 越界阻止 / 沙盒外 / PTY / apply_patch")
+        local ok_all, test_err = xpcall(function()
+            -- 1. 常规命令执行
+            local res = run_cmd("printf sandbox-ok > result; cat result")
+            assert(res.exit_code == 0 and res.output == "sandbox-ok", "正常执行失败: " .. tostring(res.output))
+
+            -- 2. apply_patch 正常写入与越界拒绝
+            local patch_run = Run:new()
+            local patch_action = {
+                name = "apply_patch",
+                args = { patch = "*** Begin Patch\n*** Add File: patched\n+patch-ok\n*** End Patch" },
+            }
+            local patch_record = { output = "" }
+            runtime:prepare(Patch, patch_action, patch_run, patch_record)
+            local patch_res = runtime:execute(Patch, patch_action, patch_run, patch_record)
+            assert(patch_res.ok == true, "补丁执行失败")
+            assert(filesystem.read_file(project_dir .. "/patched", 64) == "patch-ok\n")
+            assert(not pcall(runtime.prepare, runtime, Patch, {
+                name = "apply_patch",
+                args = { patch = "*** Begin Patch\n*** Add File: ../outside\n+nope\n*** End Patch" },
+            }, patch_run, { output = "" }), "补丁未拒绝越界路径")
+
+            -- 3. Landlock TCP 出口白名单拦截非白名单端口并放行白名单端口，同时禁止内部端口
+            local blocked = run_cmd("exec 3<>/dev/tcp/127.0.0.1/" .. listen_port)
+            assert(blocked.exit_code ~= 0, "Landlock 未拦截非白名单 TCP 端口 " .. tostring(listen_port))
+            local allowed = run_cmd("exec 3<>/dev/tcp/127.0.0.1/" .. listen_port, 5000, "53,80,443," .. listen_port)
+            assert(allowed.exit_code == 0, "Landlock 未放行白名单 TCP 端口: " .. tostring(allowed.output))
+            local forbidden = run_cmd("echo nope", 5000, "18081")
+            assert(forbidden.exit_code ~= 0, "Landlock 未拒绝预留内部端口 18081")
+
+            -- 4. 超时终止前台进程组
+            local timed_res, timed_record = run_cmd("sleep 10", 150)
+            assert(timed_res.exit_code ~= 0 and timed_record.error == "命令执行超时", "执行超时未终止进程")
+
+            -- 5. max_processes 数量上限与取消终止
+            config.max_processes = 1
+            local cancel_run = Run:new()
+            cancel_run.message_id = "cancel-message"
+            local cancel_record = { output = "" }
+            local cancel_done = false
+            local cancel_res
+            skynet.fork(function()
+                cancel_res = runtime:run_shell({
+                    args = { cmd = "sleep 10" },
+                    cwd = project_dir,
+                    timeout = 5000,
+                    max_tokens = 4000,
+                }, cancel_run, cancel_record)
+                cancel_done = true
+            end)
+            skynet.sleep(10)
+            assert(not pcall(runtime.start, runtime, {
+                kind = "shell",
+                argv = { "/bin/bash", "-c", "printf never" },
+                cwd = project_dir,
+                ports = "53,80,443",
+            }, 5000, cancel_run, { output = "" }), "运行进程数量限制失效")
+            cancel_run:cancel()
+            local cancel_deadline = skynet.now() + 200
+            while not cancel_done and skynet.now() < cancel_deadline do skynet.sleep(1) end
+            assert(cancel_done and cancel_res.exit_code ~= 0 and cancel_record.status == "cancelled", "取消未终止进程")
+            config.max_processes = 8
+
+            -- 6. 输出截断
+            config.max_output_bytes = 4096
+            local big_res = run_cmd("printf '%8192s' x")
+            assert(big_res.truncated and #big_res.output <= 4096, "输出缓冲未按上限截断")
+            config.max_output_bytes = 1048576
+
+            -- 7. setsid nohup 后台进程在命令结束后继续存活
+            local bg_res = run_cmd("setsid nohup sleep 30 </dev/null >/dev/null 2>&1 & echo $!")
+            assert(bg_res.exit_code == 0, "后台进程启动失败: " .. tostring(bg_res.output))
+            local bg_pid = tonumber(bg_res.output:match("(%d+)"))
+            assert(bg_pid and bg_pid > 1, "未获取到后台进程 PID")
+            local alive = require("posix.signal").kill(bg_pid, 0)
+            assert(alive == 0, "setsid nohup 后台进程被误杀")
+            pcall(require("posix.signal").kill, bg_pid, require("posix.signal").SIGKILL)
+
+            -- 8. release 直连 broker.sock
+            Runtime.release(binding, sock_path)
+            runtime:close()
+        end, debug.traceback)
+
+        socket.close(listener_id)
+        broker:terminate()
+        broker:close()
+        remove_tree(root)
+        assert(ok_all, test_err)
+        print("工具执行验证通过: broker.sock 直连 / Landlock TCP 白名单 / 超时取消 / 截断 / setsid 后台进程 / apply_patch")
     end, debug.traceback)
     if not ok then io.stderr:write(tostring(failure), "\n") end
     os.exit(ok and 0 or 1)

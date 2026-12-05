@@ -44,15 +44,10 @@ function Arguments.prepare(tool, args, root, config)
         if type(value) == "string" then assert(not value:find("%z"), "参数不能包含 NUL") end
     end
     for _, key in ipairs(spec.parameters.required or {}) do assert(args[key] ~= nil, "缺少工具参数: " .. key) end
-    local mode = args.sandbox_permissions or "use_default"
-    assert(mode == "use_default" or mode == "require_escalated", "执行权限模式无效")
-    if mode == "require_escalated" then
-        assert(type(args.justification) == "string" and args.justification:match("%S"),
-            "沙盒外执行必须说明原因")
+    local action = { name = spec.name, args = args, workspace = root }
+    if spec.parameters.properties.max_output_tokens then
+        action.max_tokens = number(args, "max_output_tokens", 4000, 1, 16384)
     end
-    local action = { name = spec.name, args = args, workspace = root, mode = mode }
-    action.max_tokens = number(args, "max_output_tokens", 4000, 1, 16384)
-    action.wait_ms = number(args, "yield_time_ms", tool.default_wait_ms or 10000, 1, 30000)
     if spec.parameters.properties.timeout_ms then
         action.timeout = number(args, "timeout_ms", config.timeout_ms, 1, config.timeout_ms)
     end

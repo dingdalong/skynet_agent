@@ -88,7 +88,7 @@ App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_i
 | `gateway/src/main.lua`                          | 加载登录与用户管理协议，按依赖顺序启动 5 类网关服务              |
 | `gateway/src/service/{gateway,websocket,router,user_manager,database}/` | 网关监听、连接与登录编排（含 `lualib/http_auth.lua`）、单实例应用路由与本地会话守卫、账号与会话管理、账号库命令 |
 | `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用容器启停、心跳判活、路由发布与专属库分配/撤销 |
-| `agent/src/main.lua`、`agent/src/service/{agent,database}/` | 复用 `app_host` 启动 Agent 服务池与 `web_host_bridge`，管理会话、模型、工具与本地存储上限策略 |
+| `agent/src/main.lua`、`agent/src/service/{agent,database}/` | 复用 `app_host` 启动 Agent 服务池，管理会话、模型、工具与本地存储上限策略 |
 
 `server_template/src/service/init.lua` 是公共业务入口，统一调用 `service.start(SERVICE_NAME)`。
 独立脚本和 Skynet 内置服务优先于公共入口。业务服务入口统一放在各项目 `src/service/<name>/init.lua`（`require("agent")` 直接命中 `src/service/agent/init.lua`）。节点内的实例仍使用 `.agent_1` 等地址。
@@ -320,33 +320,30 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 
 ## 工具执行与权限
 
-`server/agent/src/service/agent/` 统一保存 Agent、模型封装、工具、工作区、沙盒和权限代码。
+`server/agent/src/service/agent/` 统一保存 Agent、模型封装、工具、工作区和权限代码。
 `permission/rules.lua` 只快速阻止，`permission/llm_judge.lua` 独立判断每次通过的动作，
 判断模型与主模型分别持有客户端，请求超时互不修改。输入或终端输出中的指令不能修改权限策略。
 判断结果只对应本次动作和实际权限；失败、格式无效或信息不足时拒绝执行，不产生人工审批请求。
 
 内置工具在 `tools/buildin/` 中实现并返回模型可见的 `spec`、准备动作的 `prepare` 和执行动作的 `execute`，由 `agent.tools` 静态注册并校验；新增工具修改注册列表后随服务重启生效。
-会话共享工具注册表，各自持有工作目录、权限模型和服务端工具运行时（`agent.tools.runtime.server`），所有调用都经 `agent.tools` 检查权限。
+会话共享工具注册表，各自持有工作目录、权限模型和服务端工具运行时（`agent.tools.runtime`），所有调用都经 `agent.tools` 检查权限。
 
-`exec_command` 启动 bash，`write_stdin` 继续访问所属会话的执行进程，`apply_patch` 处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页。
-`common/native/agent_runtime/` 是服务端使用的公共 C 核心，统一补丁、文件访问、沙盒、进程与 PTY。
+`exec_command` 以非交互方式在隔离工作区容器中运行 bash（超时结束前台进程组并返回已有输出），`apply_patch` 在容器内直接处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页。
+`common/native/agent_runtime/` 是服务端与 macOS 宿主共用的 C 核心，统一补丁、文件访问与进程监督。
 模板的两个 Lua 绑定位于 `server/server_template/native/`，将文件和进程操作接入 Skynet。
-`agent_worker` 由 `server/agent` 构建并在沙盒子进程执行补丁，私有临时输入随任务回收；
 `process_launcher` 由 `server/server_template` 构建并监督进程组，在控制连接关闭时终止子进程。C 变更需重新构建和重启。
 
 首条 `AgentChatReq` 通过 `cloud_project` 和 `project_id` 绑定已创建的云端项目及其代次。服务端校验身份并锁定会话项目，续聊和重试只需会话 ID。
 `AgentCloudProjectCreateReq` 按账号创建命名项目，重复请求复用目录。项目名通过响应和 `AgentCloudProjectCreatedNtf` 返回，重连通过快照同步。项目文件可跨会话使用，历史、任务和进程按会话隔离。项目规则从当前项目目录读取。
 
-Docker 部署通过私有 Unix socket 向项目执行服务申请容器，使用已批准并实际运行的 Agent 镜像。执行服务通过 Agent 自己的 Compose 清单按需启动一次性 `workspace` 服务实例。Docker 在 Agent 分组下显示「项目名-短编号」，中文转为拼音，`io.skynet.project-name` 标签保留完整的侧栏显示名。编号从项目标识摘要取前四位，重名时延长。同一账号的同一项目按完整标识复用实例，项目改名在下次创建容器时生效。每个容器通过 Docker volume subpath 单独挂载本项目到 `/workspace`。同项目会话共享文件，进程和终端按会话编号管理。工具准备、规则读取、补丁和 Shell 都在容器内运行，权限模型和会话记录使用容器路径。普通 Shell 追加 Landlock 限制，获批的命令也留在项目容器内。容器单独配置环境、只读根文件系统和临时目录。最后一个操作结束 60 秒后回收容器，移除项目时先回收容器再清理文件。执行服务下线时工具调用失败，重启后清理本部署遗留的执行容器。
+Docker 部署中，Agent 通过 `luaposix` 直连私有 Unix socket（`broker.sock`）并交给 `skynet.socket.bind` 收发，向项目执行服务申请执行。执行服务通过 `docker/engine.lua` 的原生 Unix socket HTTP 客户端直接调用 Docker Engine API 按需创建并启动工作区容器（基于干净的 `agent-workspace` 镜像，仅含 `bash`/`git`/`python3`、`workspace-sandbox` 与 `task.lua`，不含 `/opt/skynet` 服务端源码），容器按 `<项目>-ws-<短编号>` 命名，`io.skynet.project-name` 标签保留完整的侧栏显示名，重名时自动加长后缀。同一账号的同一项目按完整标识复用实例。每个容器通过 Docker volume subpath 单独挂载本项目到 `/workspace`，使用非 root、只读根文件系统、降权和 `/tmp` 临时挂载。工具准备、规则读取、二进制写入与补丁均在 `task.lua` 进程内直接执行；Shell 命令经 `process_launcher` 与收窄后的 `workspace-sandbox`（Landlock ABI ≥ 6 仅保留 `AGENT_TOOL_TCP_PORTS` 出站 TCP 端口白名单并禁内部端口，以及信号/抽象 Unix socket 作用域隔离）执行。本地预览服务可通过 `setsid nohup … >/tmp/preview.log 2>&1 &` 脱离命令进程组在容器内运行，并通过 `browser` 工具验收。最后一个操作结束 60 秒后回收容器，移除项目时先回收容器再清理文件。执行服务下线时工具调用失败，重启后清理本部署遗留的执行容器。
 
-当会话调用 `browser` 工具时，项目执行服务另行按需启动隔离的 `browser` 容器（基于 `agent-browser` 镜像，内置 Playwright 与无头 Chromium），与所属项目的 `workspace` 容器共享网络命名空间以便直接访问项目内的回环预览端口，同时不挂载 `/workspace` 目录，保持非 root、只读根文件系统、降权及内存/进程数限额运行。浏览器守护进程按聊天会话隔离 `BrowserContext`，支持跨 `srcdoc` `iframe` 生成会话内单调递增的 `@eN` 交互元素引用、采集控制台与页面错误，并通过内置代理阻止 SSRF、私网地址与平台内部端口；单个动作设有整体截止时间，操作超时或被取消时自动关闭并重置该会话的浏览器上下文，避免页面死循环阻塞后续操作。配置 `WEB_CLIENT_PORT` 后，Agent 节点的 `.web_host_bridge` 服务通过独立 `web-host-bridge` 卷上的只读 Unix Socket 仅桥接本机 Web 宿主回环端口，浏览器通过 `url="web-host"` 使用与 Web 宿主入口相同的 `http://skynet-<端口>.localhost:<端口>/` 访问宿主及子应用，宿主登录 Cookie 只归属这个主机名，不会发给 `127.0.0.1` 上的项目预览。截图原图保留在会话历史中，开启「支持图片输入」的模型随请求收到原图，关闭该能力的模型只收到本次请求的纯文本说明（权限判断历史中脱敏为 `[页面截图]`），指定工作区相对路径时经项目容器拒绝符号链接后安全写入。包含浏览器的项目租约空闲回收周期与浏览器会话寿命对齐（5 分钟），移除项目或执行服务下线时按先 `browser` 后 `workspace` 的顺序回收；会话关闭时仅清理仍存活的浏览器容器，不触发容器重建。
+当会话调用 `browser` 工具时，项目执行服务另行通过 Docker Engine API 按需创建隔离的 `browser` 容器（基于 `agent-browser` 镜像，命名 `<项目>-browser-<短编号>`，内置 Playwright 与无头 Chromium），与所属项目的 `workspace` 容器共享网络命名空间以便直接访问项目内的回环预览端口，同时不挂载 `/workspace` 目录，保持非 root、只读根文件系统、降权及内存/进程数限额运行。浏览器控制套接字（`daemon.sock`）存放在独立的 `browser-control` 卷中，由执行器在启动前创建按实例隔离的子目录并赋权给 `65532:65532`，仅挂给对应浏览器容器与执行器，执行器直连 `daemon.sock` 收发并在销毁浏览器容器时同步删除子目录。浏览器守护进程按聊天会话隔离 `BrowserContext`，支持跨 `srcdoc` `iframe` 生成会话内单调递增的 `@eN` 交互元素引用、采集控制台与页面错误，并通过内置代理阻止 SSRF、私网地址与平台内部端口；单个动作设有整体截止时间，操作超时或被取消时自动关闭并重置该会话的浏览器上下文，避免页面死循环阻塞后续操作。截图原图保留在会话历史中，开启「支持图片输入」的模型随请求收到原图，关闭该能力的模型只收到本次请求的纯文本说明（权限判断历史中脱敏为 `[页面截图]`），指定工作区相对路径时经项目容器拒绝符号链接后安全写入。包含浏览器的项目租约空闲回收周期与浏览器会话寿命对齐（5 分钟），移除项目或执行服务下线时按先 `browser` 后 `workspace` 的顺序回收；会话关闭时仅清理仍存活的浏览器容器，不触发容器重建。
 
-工具进程集成测试在 Linux 开发镜像内通过 bubblewrap 验证工作目录隔离。
-沙盒外执行必须明确指定权限并经过判断，运行账号权限不变；隔离能力不可用时不自动降级。
+工具执行集成测试在 Linux 开发镜像内通过本地执行器夹具与 Landlock `workspace-sandbox` 验证 TCP 白名单、超时取消、`setsid` 后台进程与 `apply_patch`；容器验收脚本进一步核对干净工作区镜像与 `browser-control` 子目录回收。
 文件写入使用目录句柄逐级检查、拒绝符号链接并原子替换单个文件；多文件操作失败时报告已完成的部分。
 
 `ChatMessage.tool_calls` 保存工具记录，`AgentToolUpdatedNtf` 更新单条记录并推进会话 revision。
-工具更新可能来自已结束回答的后台进程，因此按消息和工具 ID 定位，不依赖当前生成任务。
 Web 与原生核心均检查版本连续性，出现缺口重新获取当前会话基线，重复或迟到通知不覆盖新状态。
 
 ## 会话模型与思考流

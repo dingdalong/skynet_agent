@@ -2,8 +2,9 @@ local skynet = require("skynet")
 local rpc = require("rpc")
 local config = require("etc.cfg").agent
 local error_code = require("error_code")
-local fs = require("agent_filesystem")
 local Storage = {}
+
+local MAX_DU_OUTPUT_BYTES = 4 * 1024 * 1024
 
 function Storage.policy()
     local code, doc = rpc.call(".database", "find_one", "app_settings", { _id = "storage_limit" })
@@ -35,12 +36,10 @@ function Storage.limit()
 end
 
 local function measure(projects, first, last, deadline)
-    -- 只把参数数组传给固定脚本。du 不跟随符号链接，也不进入其他文件系统。
-    local output <close> = setmetatable({ path = assert(fs.temporary_file("")) }, {
-        __close = function(file) os.remove(file.path) end,
-    })
-    local argv = { "/bin/sh", "-c", 'output=$1; shift; exec /usr/bin/du -skx -- "$@" > "$output" 2>/dev/null',
-        "project-storage", output.path }
+    local socket = require("skynet.socket")
+    local unistd = require("posix.unistd")
+    -- 直接执行 /usr/bin/du 并读 stdout 管道，不经过 /bin/sh 或临时文件；du 不跟随符号链接，也不跨文件系统。
+    local argv = { "/usr/bin/du", "-skx", "--" }
     local rows = {}
     for index = first, last do
         local entry = projects[index]
@@ -48,17 +47,55 @@ local function measure(projects, first, last, deadline)
         rows[entry.path] = entry
     end
     local child = require("agent_process").spawn("../server_template/bin/process_launcher",
-        "/", argv, { LC_ALL = "C" }, false)
+        "/", argv, { "LC_ALL=C" })
+    local out_fd, err_fd = child:fds()
+    local chunks, bytes, readers, ids = {}, 0, 0, {}
+    local function attach(fd, collect)
+        if not fd or fd < 0 then return end
+        local ok_bind, id = pcall(socket.bind, fd)
+        if not ok_bind or not id then
+            pcall(unistd.close, fd)
+            return
+        end
+        ids[#ids + 1] = id
+        readers = readers + 1
+        skynet.fork(function()
+            pcall(function()
+                while true do
+                    local data = socket.read(id)
+                    if not data then break end
+                    if collect and bytes + #data <= MAX_DU_OUTPUT_BYTES then
+                        chunks[#chunks + 1] = data
+                        bytes = bytes + #data
+                    end
+                end
+            end)
+            pcall(socket.close, id)
+            pcall(unistd.close, fd)
+            readers = readers - 1
+        end)
+    end
+    attach(out_fd, true)
+    attach(err_fd, false)
     local code = child:poll()
     while code == nil and skynet.now() < deadline do
         skynet.sleep(1)
         code = child:poll()
     end
+    if code == nil then
+        child:terminate()
+        for _, id in ipairs(ids) do
+            if not socket.invalid(id) then pcall(socket.shutdown, id) end
+        end
+    end
+    local drain_deadline = skynet.now() + 20
+    while readers > 0 and skynet.now() < drain_deadline do skynet.sleep(1) end
+    -- 等全部 socket.close 完成后再关闭子进程底层 fd。
     child:close()
     assert(code == 0, "云端项目用量统计未完成，请重试")
-    local file <close> = assert(io.open(output.path, "r"))
+    local output = table.concat(chunks)
     local total = 0
-    for line in file:lines() do
+    for line in output:gmatch("[^\n]+") do
         local size, path = line:match("^(%d+)\t(.*)$")
         local entry = assert(rows[path], "云端项目用量结果无效")
         entry.used_bytes = assert(math.tointeger(size)) * 1024

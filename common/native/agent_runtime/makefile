@@ -4,13 +4,12 @@ SHELL := /bin/sh
 BUILD_DIR ?= build
 CFLAGS ?= -O2 -g -DNDEBUG
 RUNTIME_CFLAGS := -std=gnu11 -fPIC -Wall -Wextra -Werror
-RUNTIME_LIBS := $(if $(filter Linux,$(shell uname -s)),-lutil,)
 
 LIBRARY := $(BUILD_DIR)/libagent_runtime.a
-PROGRAMS := $(BUILD_DIR)/agent_worker $(BUILD_DIR)/process_launcher
+PROGRAMS := $(BUILD_DIR)/process_launcher
 TEST := $(BUILD_DIR)/runtime_tests
-CORE_OBJECTS := $(addprefix $(BUILD_DIR)/,process.o filesystem.o sandbox.o patch.o patch_diff.o)
-OBJECTS := $(CORE_OBJECTS) $(addprefix $(BUILD_DIR)/,worker.o launcher.o test_runtime.o)
+CORE_OBJECTS := $(addprefix $(BUILD_DIR)/,process.o filesystem.o patch.o patch_diff.o)
+OBJECTS := $(CORE_OBJECTS) $(addprefix $(BUILD_DIR)/,launcher.o test_runtime.o)
 DEPENDENCIES := $(OBJECTS:.o=.d)
 BUILD_CONFIG := $(BUILD_DIR)/.build-config
 shell_quote = '$(subst ','"'"',$(1))'
@@ -35,14 +34,11 @@ $(BUILD_DIR)/%.o: %.c makefile $(BUILD_CONFIG) | $(BUILD_DIR)
 $(LIBRARY): $(CORE_OBJECTS)
 	$(AR) rcs "$@" $(CORE_OBJECTS)
 
-$(BUILD_DIR)/agent_worker: $(BUILD_DIR)/worker.o $(LIBRARY)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o "$@" $^ $(LDLIBS) $(RUNTIME_LIBS)
-
 $(BUILD_DIR)/process_launcher: $(BUILD_DIR)/launcher.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o "$@" $^ $(LDLIBS)
 
 $(TEST): $(BUILD_DIR)/test_runtime.o $(LIBRARY)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o "$@" $^ $(LDLIBS) $(RUNTIME_LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o "$@" $^ $(LDLIBS)
 
 test: $(TEST) $(BUILD_DIR)/process_launcher
 	"$(TEST)" "$(abspath $(BUILD_DIR))/process_launcher"

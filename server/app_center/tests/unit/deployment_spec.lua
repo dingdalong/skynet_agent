@@ -45,7 +45,7 @@ describe("应用容器操作", function()
                 end,
             },
             agent_process = {
-                spawn = function(launcher, cwd, argv, env, tty)
+                spawn = function(launcher, cwd, argv, env)
                     local req_file, res_file = argv[2], argv[3]
                     local req_handle <close> = assert(io.open(req_file, "rb"))
                     local raw = assert(req_handle:read("a"))
@@ -56,7 +56,6 @@ describe("应用容器操作", function()
                         cwd = cwd,
                         argv = argv,
                         env = env,
-                        tty = tty,
                         req = req,
                     }
                     local response
@@ -105,7 +104,6 @@ describe("应用容器操作", function()
 
         assert.are.equal("../server_template/bin/process_launcher", spawned[1].launcher)
         assert.are.equal("./deploy/container.lua", spawned[1].argv[1])
-        assert.is_false(spawned[1].tty)
         assert.same({
             "APP_PROJECT=skynet-test",
             "APP_CENTER_PORT=18081",

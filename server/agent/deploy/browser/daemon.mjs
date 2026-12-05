@@ -4,9 +4,7 @@ import { chromium } from "playwright-core";
 import { parseAllowedPorts, startBrowserProxy, validateNavigationUrl } from "./proxy.mjs";
 import { captureSnapshot, resolveFrame } from "./snapshot.mjs";
 
-const SOCKET_PATH = process.env.SKYNET_BROWSER_SOCKET || "/tmp/browser.sock";
-const WEB_HOST_SOCKET = process.env.SKYNET_WEB_HOST_SOCKET || "/run/skynet-web-host/web-host.sock";
-const WEB_HOST_PORT = process.env.WEB_CLIENT_PORT ? Number(process.env.WEB_CLIENT_PORT) : null;
+const SOCKET_PATH = process.env.SKYNET_BROWSER_SOCKET || "/run/skynet-browser/daemon.sock";
 const MAX_SESSIONS = 8;
 const IDLE_SESSION_MS = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -42,18 +40,6 @@ function clampTimeout(value, fallback = DEFAULT_TIMEOUT_MS) {
 function normalizeRef(raw) {
     const text = String(raw ?? "").trim();
     return text.startsWith("@") ? text.slice(1) : text;
-}
-
-function hasWebHostBridge() {
-    return Boolean(WEB_HOST_PORT && Number.isInteger(WEB_HOST_PORT) && existsSync(WEB_HOST_SOCKET));
-}
-
-function proxyOptions(allowedPorts) {
-    return {
-        webHostPort: WEB_HOST_PORT && Number.isInteger(WEB_HOST_PORT) ? WEB_HOST_PORT : null,
-        webHostSocket: hasWebHostBridge() ? WEB_HOST_SOCKET : null,
-        allowedPorts,
-    };
 }
 
 function readImageDimensions(buffer, mimeType) {
@@ -345,7 +331,7 @@ class BrowserDaemon {
         const page = session.page;
 
         if (action === "navigate") {
-            const url = validateNavigationUrl(task.url, proxyOptions(this.proxy.allowedPorts));
+            const url = validateNavigationUrl(task.url, { allowedPorts: this.proxy.allowedPorts });
             const waitUntil = ["load", "domcontentloaded", "networkidle"].includes(task.wait_until)
                 ? task.wait_until
                 : "load";
@@ -746,11 +732,7 @@ function writeFramed(socket, object) {
 
 ensureRuntimeDirs();
 const allowedPorts = parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS);
-const proxy = await startBrowserProxy({
-    allowedPorts,
-    webHostPort: WEB_HOST_PORT,
-    webHostSocket: WEB_HOST_SOCKET,
-});
+const proxy = await startBrowserProxy({ allowedPorts });
 const daemon = new BrowserDaemon(proxy);
 
 if (existsSync(SOCKET_PATH)) unlinkSync(SOCKET_PATH);

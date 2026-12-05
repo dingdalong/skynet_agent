@@ -6,19 +6,6 @@ import { connect, isIP } from "node:net";
 const BLOCKED_LOOPBACK_PORTS = new Set([18000, 18081, 18082, 18083]);
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
 
-/**
- * Web 宿主的专属主机名，与 web-client 入口跳转的 skynet-<端口>.localhost 一致。
- * 浏览器按主机名而不是端口归属 Cookie，宿主登录 Cookie 因此不会发给 127.0.0.1 上的项目预览。
- * @param {number} port Web 宿主端口
- */
-export function webHostName(port) {
-    return `skynet-${port}.localhost`;
-}
-
-function isWebHostName(cleanHost, options) {
-    return Boolean(options.webHostPort) && cleanHost === webHostName(options.webHostPort);
-}
-
 function ipv4ToInt(ip) {
     const parts = ip.split(".");
     if (parts.length !== 4) return null;
@@ -135,11 +122,6 @@ export function isLoopbackHostname(hostname) {
 export function validateNavigationUrl(rawUrl, options = {}) {
     const text = String(rawUrl ?? "").trim();
     if (!text) throw new Error("网址不能为空");
-    if (text === "web-host" || text === "skynet://web-host") {
-        if (!options.webHostPort) throw new Error("未配置 Web 宿主地址");
-        if (!options.webHostSocket) throw new Error("Web 宿主桥接未就绪");
-        return `http://${webHostName(options.webHostPort)}:${options.webHostPort}/`;
-    }
     let parsed;
     try {
         parsed = new URL(text);
@@ -155,17 +137,7 @@ export function validateNavigationUrl(rawUrl, options = {}) {
         throw new Error("网址端口无效");
     }
     const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    if (isWebHostName(cleanHost, options)) {
-        if (port !== options.webHostPort) {
-            throw new Error(`禁止通过 ${cleanHost} 访问非宿主端口: ${port}`);
-        }
-        if (!options.webHostSocket) throw new Error("Web 宿主桥接未就绪");
-        return parsed.toString();
-    }
     if (isLoopbackHostname(cleanHost)) {
-        if (options.webHostPort && port === options.webHostPort) {
-            throw new Error('请使用 url="web-host" 访问 Web 宿主，禁止通过回环地址直接访问宿主端口');
-        }
         if (BLOCKED_LOOPBACK_PORTS.has(port)) {
             throw new Error(`禁止访问平台内部端口: ${port}`);
         }
@@ -187,19 +159,9 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error("目标端口无效");
     }
-    if (isWebHostName(cleanHost, options)) {
-        if (port !== options.webHostPort) {
-            throw new Error(`禁止通过 ${cleanHost} 访问非宿主端口: ${port}`);
-        }
-        if (!options.webHostSocket) throw new Error("Web 宿主桥接不可用");
-        return { mode: "unix", path: options.webHostSocket, label: "web-host" };
-    }
     if (isLoopbackHostname(cleanHost)) {
         if (options.proxyPort && port === options.proxyPort) {
             throw new Error("禁止回环访问浏览器代理端口");
-        }
-        if (options.webHostPort && port === options.webHostPort) {
-            throw new Error('请使用 url="web-host" 访问 Web 宿主，禁止通过回环地址直接访问宿主端口');
         }
         if (BLOCKED_LOOPBACK_PORTS.has(port)) {
             throw new Error(`禁止访问内部服务端口: ${port}`);
@@ -252,7 +214,6 @@ function checkProxyAuth(headers, expectedAuth) {
 }
 
 function openTargetSocket(target) {
-    if (target.mode === "unix") return connect({ path: target.path });
     return connect({ host: target.host, port: target.port });
 }
 
@@ -284,8 +245,6 @@ export async function startBrowserProxy(options = {}) {
     const password = randomBytes(24).toString("hex");
     const expectedAuth = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
     const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS);
-    const webHostPort = options.webHostPort ? Number(options.webHostPort) : null;
-    const webHostSocket = options.webHostSocket || null;
     const customLookup = options.lookup;
 
     let proxyPort = 0;
@@ -311,8 +270,6 @@ export async function startBrowserProxy(options = {}) {
         const port = parsed.port ? Number(parsed.port) : 80;
         resolveProxyTarget(parsed.hostname, port, {
             proxyPort,
-            webHostPort,
-            webHostSocket,
             allowedPorts,
             lookup: customLookup,
         })
@@ -375,8 +332,6 @@ export async function startBrowserProxy(options = {}) {
         }
         resolveProxyTarget(authority.host, authority.port, {
             proxyPort,
-            webHostPort,
-            webHostSocket,
             allowedPorts,
             lookup: customLookup,
         })

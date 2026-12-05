@@ -171,20 +171,6 @@ function ToolDetails({
                         <Text type="code">{tool.working_directory}</Text>
                     </MetadataListItem>
                 )}
-                {presentation.terminalSessionId && (
-                    <MetadataListItem label="终端会话">
-                        <Text type="code">
-                            {presentation.terminalSessionId}
-                        </Text>
-                    </MetadataListItem>
-                )}
-                {presentation.justification && (
-                    <MetadataListItem label="申请原因">
-                        <Text type="supporting" color="primary">
-                            {presentation.justification}
-                        </Text>
-                    </MetadataListItem>
-                )}
                 {presentation.permission && (
                     <MetadataListItem label="权限判定">
                         <VStack gap={1}>

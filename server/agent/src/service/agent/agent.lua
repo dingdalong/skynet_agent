@@ -34,7 +34,8 @@ local project = require("agent.prompts.project")
 ---@field owner agent.session.AgentSession?
 ---@field project_instructions_max_bytes integer?
 ---@field prompt_templates agent.PromptTemplates?
----@field container_project table?
+---@field project table?
+---@field runtime agent.tools.Runtime?
 ---@field project_name string?
 
 local Agent = class()

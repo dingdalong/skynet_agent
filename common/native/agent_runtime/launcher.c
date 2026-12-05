@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -14,7 +13,7 @@
 
 /* The launcher is single threaded; fork never duplicates a Skynet/Lua VM. */
 int main(int argc, char **argv) {
-    if (argc < 4)
+    if (argc < 3)
         return 125;
     DIR *descriptors = opendir("/dev/fd");
     if (descriptors) {
@@ -38,15 +37,13 @@ int main(int argc, char **argv) {
         close(3);
         if (setsid() < 0)
             _exit(125);
-        if (strcmp(argv[1], "tty") == 0 && ioctl(0, TIOCSCTTY, 0) < 0)
-            _exit(125);
-        if (chdir(argv[2]) < 0) {
+        if (chdir(argv[1]) < 0) {
             perror("process_launcher chdir");
             _exit(125);
         }
         struct rlimit core = {0, 0};
         setrlimit(RLIMIT_CORE, &core);
-        execv(argv[3], argv + 3);
+        execv(argv[2], argv + 2);
         perror("process_launcher execv");
         _exit(127);
     }

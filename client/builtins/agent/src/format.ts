@@ -434,8 +434,6 @@ export interface ToolCallPresentation {
         language: string;
         code: string;
     };
-    justification?: string;
-    terminalSessionId?: string;
 }
 
 export type SessionStatusKind = "running" | "error" | "warning" | null;
@@ -516,20 +514,11 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
           ? undefined
           : tool.error || undefined;
 
-    const justification =
-        typeof parsed?.justification === "string" && parsed.justification.trim()
-            ? parsed.justification.trim()
-            : undefined;
-
     const directoryLabel = tool.working_directory
         ? directoryBasename(tool.working_directory)
         : "";
     const node =
-        tool.permission_mode === "require_escalated"
-            ? "沙盒外"
-            : directoryLabel && directoryLabel !== "/"
-              ? directoryLabel
-              : undefined;
+        directoryLabel && directoryLabel !== "/" ? directoryLabel : undefined;
     const presentation: ToolCallPresentation = {
         status,
         statusLabel,
@@ -555,7 +544,6 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             ...presentation,
             target:
                 truncateLine(parsed.cmd) || tool.working_directory || undefined,
-            justification,
             detailCode: {
                 title: "执行命令",
                 language: "bash",
@@ -598,7 +586,6 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                     (sum, file) => sum + file.deletions,
                     0,
                 ) || undefined,
-            justification,
             patchFiles: appliedPatchFiles ? undefined : patchFiles,
             appliedPatchFiles,
             detailCode: displayedFiles
@@ -608,30 +595,6 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                       language: "plaintext",
                       code: parsed.patch,
                   },
-        };
-    }
-
-    if (
-        tool.name === "write_stdin" &&
-        (typeof parsed?.session_id === "string" ||
-            typeof parsed?.session_id === "number")
-    ) {
-        const sessionId = String(parsed.session_id);
-        const chars = typeof parsed.chars === "string" ? parsed.chars : "";
-        const preview = chars ? truncateLine(chars, 48) : "";
-        return {
-            ...presentation,
-            target: preview
-                ? `输入 → 会话 ${sessionId} · ${preview}`
-                : `读取输出 · 会话 ${sessionId}`,
-            terminalSessionId: sessionId,
-            detailCode: chars
-                ? {
-                      title: "终端输入",
-                      language: "plaintext",
-                      code: chars,
-                  }
-                : undefined,
         };
     }
 
@@ -724,7 +687,6 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             ...presentation,
             node: frame ? `浏览器 · ${frame}` : "浏览器",
             target: browserLabels[action] ?? `浏览器 · ${action}`,
-            justification,
             detailCode,
         };
     }
@@ -743,7 +705,6 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
     return {
         ...presentation,
         target: fallbackTarget,
-        justification,
         detailCode: prettyArguments
             ? {
                   title: "调用参数",

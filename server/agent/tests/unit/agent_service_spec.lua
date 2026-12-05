@@ -78,6 +78,16 @@ describe("Agent 应用服务、会话与持久化", function()
                     return "/test"
                 end,
                 create = function(_, _, key) return "/test/" .. key end,
+                binding = function(_, username, item)
+                    return {
+                        directory = username .. "/projects-by-id/" .. item.storage_key,
+                        project_id = item.id,
+                        project_name = item.display_name or item.cloud_project,
+                    }
+                end,
+            },
+            ["agent.tools.runtime"] = {
+                release = function() end,
             },
             ["skynet.crypt"] = {
                 randomkey = function()

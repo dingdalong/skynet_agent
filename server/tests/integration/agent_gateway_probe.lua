@@ -513,9 +513,8 @@ function M.run(config)
             end
             if alternate then permission_model(alternate) end
             local client = login()
-            local prompt = "请按顺序在此会话目录实际调用三个工具。先用 apply_patch 新建 probe.txt，正文为 dispatch-ok。" ..
-                "再用 exec_command 启动 cat probe.txt && read -r line && echo got-$line，设置 tty=true、yield_time_ms=1。" ..
-                "最后用 write_stdin 向该 session_id 输入 done 及换行，等到进程退出。"
+            local prompt = "请按顺序在此会话目录实际调用两个工具。先用 apply_patch 新建 probe.txt，正文为 dispatch-ok。" ..
+                "再用 exec_command 运行 cat probe.txt && echo got-done 并返回结果。"
             local session = client:send_message(nil, prompt, 16000)
             local result = last(session)
             support.equal(result.status, enum.message_status.completed)
@@ -537,13 +536,11 @@ function M.run(config)
             local diff = assert(patch.patch_diffs and patch.patch_diffs[1], "缺少执行差异")
             support.equal(diff.operation, "add")
             assert(diff.unified_diff:find("@@ -0,0 +1,1 @@\n+dispatch-ok\n", 1, true), "缺少新增行号与内容")
-            local command = assert(calls.exec_command, "缺少启动记录")
-            local input = assert(calls.write_stdin, "缺少终端输入记录")
-            assert(command.process_id ~= "" and input.process_id == command.process_id, "未续用同一个进程")
-            assert((command.output .. input.output):find("dispatch-ok", 1, true), "未读到补丁内容")
-            assert(input.output:find("got-done", 1, true), "进程未收到输入")
-            support.equal(input.exit_code, 0)
-            print("真实模型已通过网关完成补丁、命令和终端续写")
+            local command = assert(calls.exec_command, "缺少命令执行记录")
+            assert(command.output:find("dispatch-ok", 1, true), "未读到补丁内容")
+            assert(command.output:find("got-done", 1, true), "未收到命令输出")
+            support.equal(command.exit_code, 0)
+            print("真实模型已通过网关完成补丁与非交互命令执行")
             return
         end
         if config.mode == "live" then
