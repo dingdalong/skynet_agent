@@ -39,8 +39,6 @@ function Schema.normalize(config)
     local gateway = loader.table_field(config.agent_gateway, "agent_gateway")
     gateway.instance = loader.table_field(gateway.instance or {}, "agent_gateway.instance")
     local instance = gateway.instance
-    instance.client = instance.client or config.worker_thread
-    instance.logind = instance.logind or config.worker_thread
     instance.websocket = instance.websocket or config.worker_thread
 end
 
@@ -57,8 +55,6 @@ function Schema.validate(config, loader)
     loader.integer_field(gateway.login_timeout_ticks, "agent_gateway.login_timeout_ticks", 1)
 
     local instance = loader.table_field(gateway.instance, "agent_gateway.instance")
-    loader.integer_field(instance.client, "agent_gateway.instance.client", 1, 32)
-    loader.integer_field(instance.logind, "agent_gateway.instance.logind", 1, 32)
     loader.integer_field(instance.websocket, "agent_gateway.instance.websocket", 1, 32)
 end
 

@@ -10,7 +10,7 @@ defaults.cluster = {
     },
     key_file = "/cluster/gateway.key",
     exposed = {
-        [".app_routes"] = {
+        [".router"] = {
             commands = { update = true, publish = true },
         },
     },

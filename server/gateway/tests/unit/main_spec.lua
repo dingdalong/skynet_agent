@@ -8,7 +8,7 @@ describe("main", function()
             cluster = { port = 18082 },
             database = { service = "database" },
             protocol = { agent_gateway_schema_dir = "schema" },
-            agent_gateway = { instance = { client = 2, logind = 1, websocket = 3 } },
+            agent_gateway = { instance = { websocket = 3 } },
         }
         scope = Scope.new({
             ["network.nodes"] = { open = function(port) assert.are.equal(18082, port) end },
@@ -33,41 +33,41 @@ describe("main", function()
     end)
     after_each(function() scope:restore() end)
 
-    it("网关加载平台账号协议并按依赖启动服务", function()
+    it("网关加载平台账号协议并按依赖启动精简后的 5 类服务", function()
         startup(instance)
-        assert.same({ { "launch", "database" }, { "schema", "schema", "gateway.proto" },
-            { "launch", "user_manager" }, { "launch", "app_routes" },
-            { "launch", "client" }, { "launch", "logind" },
-            { "launch", "websocket" }, { "launch", "gateway" } }, events)
+        assert.same({
+            { "launch", "database" },
+            { "schema", "schema",      "gateway.proto" },
+            { "launch", "user_manager" },
+            { "launch", "router" },
+            { "launch", "websocket" },
+            { "launch", "gateway" },
+        }, events)
         assert.same({
             { name = "database",     count = 1, registered_name = ".database" },
             { name = "user_manager", count = 1, registered_name = ".user_manager" },
-            { name = "app_routes",   count = 1, registered_name = ".app_routes" },
-            { name = "client",       count = 2 },
-            { name = "logind",       count = 1, params = { client_services = { 14, 15 } } },
+            { name = "router",       count = 1, registered_name = ".router" },
             { name = "websocket",    count = 3 },
             {
                 name = "gateway",
                 count = 1,
-                params = { loginds = { 16 }, websockets = { 17, 18, 19 } },
+                params = { websockets = { 14, 15, 16 } },
                 registered_name = ".gateway"
             },
         }, calls)
     end)
     it("服务数量由 main 的业务配置决定，包括空服务池", function()
-        config.agent_gateway.instance = { client = 0, logind = 2, websocket = 0 }
+        config.agent_gateway.instance = { websocket = 0 }
         startup(instance)
         assert.same({
             { name = "database",     count = 1, registered_name = ".database" },
             { name = "user_manager", count = 1, registered_name = ".user_manager" },
-            { name = "app_routes",   count = 1, registered_name = ".app_routes" },
-            { name = "client",       count = 0 },
-            { name = "logind",       count = 2, params = { client_services = {} } },
+            { name = "router",       count = 1, registered_name = ".router" },
             { name = "websocket",    count = 0 },
             {
                 name = "gateway",
                 count = 1,
-                params = { loginds = { 14, 15 }, websockets = {} },
+                params = { websockets = {} },
                 registered_name = ".gateway"
             },
         }, calls)

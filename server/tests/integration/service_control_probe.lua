@@ -76,7 +76,7 @@ function M.run(config)
     local ok, failure = xpcall(function()
         local output = support.control(config, "status", 500)
         for _, name in ipairs({
-            "client_1", "client_2", "logind_1", "logind_2", "websocket_1", "websocket_2", "gateway",
+            "router", "websocket_1", "websocket_2", "gateway",
         }) do
             assert(output:match("%." .. name .. " :[%da-f]+ ready"), output)
         end

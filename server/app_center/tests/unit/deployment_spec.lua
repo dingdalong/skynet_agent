@@ -149,7 +149,7 @@ describe("应用容器操作", function()
         local rpc = require("rpc")
         rpc.call_no_timeout = function(_, cmd)
             assert.are.equal("drain", cmd)
-            return error_code.succ, 0
+            return error_code.succ, true
         end
         rpc.call = function(_, cmd)
             assert.are.equal("finish", cmd)
@@ -161,7 +161,7 @@ describe("应用容器操作", function()
             address = 99,
             key = "reg-key-1",
             generation = "g1",
-            cursor = 0,
+            last_seen = 100,
             enabled = true,
             count = 1,
         }
@@ -170,6 +170,7 @@ describe("应用容器操作", function()
         assert.is_true(spawned[1].req.wait_exit)
         assert.is_nil(app.address)
         assert.is_nil(app.key)
+        assert.is_nil(app.last_seen)
         assert.is_false(app.enabled)
         assert.are.equal(1, #warnings)
         assert.matches("非正常退出", warnings[1].detail)

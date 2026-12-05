@@ -10,7 +10,7 @@ Database.initial_collection = "user_accounts"
 
 Database.commands = setmetatable({
     insert_user_account = true,
-    touch_user_session = true,
+    touch_user_sessions = true,
     insert_user_session = true,
     replace_user_session = true,
     delete_user_session = true,
@@ -69,13 +69,29 @@ function Database:replace_user_session(context, filter, document)
         { q = filter, u = with_session_ttl(document), multi = false })
 end
 
-function Database:touch_user_session(context, id, now, expires)
+function Database:touch_user_sessions(context, touches)
     assert_user_manager(context)
-    return self:write("update", "user_sessions", "updates", {
-        q = { _id = id, expires_at = { ["$gt"] = now } },
-        u = { ["$max"] = { last_used_at = now, expires_at = expires, expires_at_date = bson.date(expires) } },
-        multi = false,
-    })
+    if type(touches) ~= "table" or #touches == 0 then return 0 end
+    local total = 0
+    for offset = 1, #touches, 200 do
+        local updates = {}
+        for index = offset, math.min(#touches, offset + 199) do
+            local item = touches[index]
+            local now = assert(math.tointeger(item.last_used_at), "无效会话活跃时间")
+            local expires = assert(math.tointeger(item.expires_at), "无效会话过期时间")
+            updates[#updates + 1] = bson.encode({
+                q = { _id = item.id, expires_at = { ["$gt"] = now } },
+                u = { ["$max"] = { last_used_at = now, expires_at = expires, expires_at_date = bson.date(expires) } },
+                multi = false,
+            })
+        end
+        local reply = self.db:runCommand("update", "user_sessions", "updates", updates,
+            "writeConcern", { w = 1, j = true })
+        local failure = reply.writeErrors and reply.writeErrors[1] or reply.writeConcernError
+        assert(reply.ok == 1 and not failure, "批量续期会话失败 code=" .. tostring((failure or reply).code))
+        total = total + (reply.n or 0)
+    end
+    return total
 end
 
 function Database:delete_user_session(context, filter)

@@ -6,7 +6,10 @@ local protobuf = require("helper.protobuf")
 local Frame = require("network.frame")
 local lfs = require("lfs")
 local Packages = require("app_center.client_package_store")
-local config = { app_center = { client_package_root = "/unused" } }
+local config = {
+    cluster = { peers = { gateway = "127.0.0.1:18082" } },
+    app_center = { client_package_root = "/unused" },
+}
 
 describe("应用中心公开目录", function()
     local scope, center
@@ -113,12 +116,44 @@ describe("应用中心公开目录", function()
         assert.are.equal("next", center.boot)
     end)
 
-    it("拒绝未知、停用和启动凭据不匹配的实例注册", function()
+    it("拒绝未知、停用和启动凭据不匹配的实例注册；合法注册返回 Gateway 集群地址并刷新心跳", function()
         assert.is_false(center:register({}, "echo", "wrong", 21234, "g"))
-        center.apps.echo = { app_id = "echo", key = "owned" }
+        center.apps.echo = { app_id = "echo", key = "owned", address = 55, endpoint = "127.0.0.1:21234", generation = "g" }
         assert.is_false(center:register({}, "echo", "wrong", 21234, "g"))
         center.documents.echo = { approved = {}, desired = false }
         assert.is_false(center:register({}, "echo", "owned", 21234, "g"))
+        center.documents.echo = { approved = {}, desired = true }
+        local ok, gateway_endpoint = center:register({}, "echo", "owned", 21234, "g")
+        assert.is_true(ok)
+        assert.are.equal("127.0.0.1:18082", gateway_endpoint)
+        assert.are.equal(100, center.apps.echo.last_seen)
+    end)
+
+    it("心跳超时后 _reconcile 自动将应用标记不可用并重新拉起", function()
+        local now = 100
+        package.loaded.skynet.now = function() return now end
+        local started = 0
+        package.loaded["app_center.deployment"].start = function(_, app)
+            started = started + 1
+            app.address, app.enabled, app.last_seen = 77, true, now
+        end
+        center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
+        center.apps.echo = {
+            app_id = "echo",
+            image = "sha256:1",
+            address = 55,
+            endpoint = "127.0.0.1:21234",
+            generation = "g1",
+            count = 1,
+            enabled = true,
+            checked = true,
+            last_seen = 100,
+        }
+        now = 600
+        center:_reconcile("echo")
+        assert.are.equal(1, started)
+        assert.is_true(center.apps.echo.enabled)
+        assert.are.equal(77, center.apps.echo.address)
     end)
 
     it("申请入口拒绝无效或平台保留的应用 ID", function()

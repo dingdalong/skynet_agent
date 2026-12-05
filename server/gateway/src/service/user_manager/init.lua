@@ -6,8 +6,6 @@ local credentials = require("user_credentials")
 local rpc = require("rpc")
 local log = require("log")
 local usernames = require("username")
-local Pool = require("helper.service_pool")
-local pools = require("etc.cfg").agent_gateway.instance
 local error_code = require("error_code")
 
 local ACCOUNT = "user_accounts"
@@ -39,6 +37,8 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@class user_manager.Service
 ---@field write_queue function 串行确认账号、会话、授权和注册配置的修改
 ---@field bootstrap_key string? 未完成初始化时，本次启动生成的注册凭据
+---@field initialized boolean 平台是否已完成首次超管初始化（内存缓存）
+---@field registration_open boolean 公开注册是否开放（内存缓存）
 ---@field sessions table<string, user_manager.Session> 按 session_id 索引的活跃登录会话
 ---@field tickets table<string, { session: string, kind: string, expires: integer }> 一次性连接票据
 ---@field permissions table<string, { system_role: string, app_admin_ids: string[]? }> 已登录账号的授权
@@ -54,7 +54,7 @@ Manager.commands = {
     registration_status = true,
     login = true,
     http_auth = true,
-    session = true,
+    touch_sessions = true,
     platform_request = true,
 }
 
@@ -80,24 +80,21 @@ local function failure(message, code, retryable)
     return { ret = code or error_code.fail, error = { message = message, retryable = retryable == true } }
 end
 
-local function source_is(context, pool)
-    for index = 1, pools[pool] do
-        if context.source == skynet.localname("." .. pool .. "_" .. index) then return true end
-    end
-    return false
-end
-
-local function owner_client(username)
-    return skynet.localname(".client_" .. Pool.slot(username, pools.client))
-end
-
-local function registration_open()
+local function load_registration_open()
     local settings = db("find_one", "platform_settings", REGISTRATION)
     return settings ~= nil and settings.enabled == true
 end
 
-local function initialized()
+local function load_initialized()
     return db("find_one", ACCOUNT, { bootstrap = true }) ~= nil
+end
+
+local function permission_snapshot(doc)
+    if not doc then return nil end
+    return {
+        system_role = doc.system_role,
+        app_admin_ids = doc.app_admin_ids and table.copy(doc.app_admin_ids) or nil,
+    }
 end
 
 local function identity(doc)
@@ -151,6 +148,8 @@ end
 function Manager:ctor()
     self.write_queue = queue()
     self.bootstrap_key = nil
+    self.initialized = false
+    self.registration_open = false
     self.sessions = {}
     self.tickets = {}
     self.permissions = {}
@@ -167,8 +166,7 @@ function Manager:_sweep()
     for id, session in pairs(self.sessions) do
         if session.expires_at <= now_sec or session.absolute_expires_at <= now_sec then
             self:_drop_session(id)
-            local client = owner_client(session.identity.username)
-            if client then rpc.send(client, "session_expired", session.identity.username, id) end
+            rpc.send(".router", "session_expired", session.identity.username, id)
         end
     end
     for _, entries in ipairs({ self.tickets, self.attempts }) do
@@ -180,7 +178,9 @@ end
 
 function Manager:init()
     self.dummy_salt = credentials.random_bytes(16)
-    if not initialized() then
+    self.initialized = load_initialized()
+    self.registration_open = load_registration_open()
+    if not self.initialized then
         self.bootstrap_key = random(32)
         log.info("user_manager", "bootstrap", "首次超管注册 key=%s", self.bootstrap_key)
     end
@@ -188,6 +188,7 @@ function Manager:init()
     skynet.fork(function()
         while not self.closed do
             skynet.sleep(6000)
+            if self.closed then break end
             self.write_queue(self._sweep, self)
         end
     end)
@@ -199,10 +200,9 @@ function Manager:close()
     self.sessions, self.tickets, self.attempts, self.permissions = {}, {}, {}, {}
 end
 
-function Manager:registration_status(context)
-    assert(source_is(context, "logind"), "注册状态请求来源无效")
-    if not initialized() then return { ret = error_code.succ, status = "setup_required" } end
-    return { ret = error_code.succ, status = registration_open() and "open" or "closed" }
+function Manager:registration_status()
+    if not self.initialized then return { ret = error_code.succ, status = "setup_required" } end
+    return { ret = error_code.succ, status = self.registration_open and "open" or "closed" }
 end
 
 ---密码校验在这一 VM 中同步执行，最多一个 scrypt 同时运行。
@@ -249,12 +249,11 @@ function Manager:_drop_session(session_id)
     end
 end
 
-function Manager:_revoke_session(session_id, username, notify_client, persistent)
+function Manager:_revoke_session(session_id, username, notify_router, persistent)
     if persistent then db("delete_user_session", { _id = session_id }) end
     self:_drop_session(session_id)
-    if notify_client then
-        local client = owner_client(username)
-        if client then rpc.send(client, "session_expired", username, session_id) end
+    if notify_router then
+        rpc.send(".router", "session_expired", username, session_id)
     end
 end
 
@@ -302,18 +301,21 @@ function Manager:_create(name, password, first)
 end
 
 function Manager:_register(name, args)
-    local first = not initialized()
+    local first = not self.initialized
     local key = args.bootstrap_key
     if first then
         if not self.bootstrap_key or type(key) ~= "string" or not credentials.equals(self.bootstrap_key, key) then
             return nil, failure("请输入当前启动日志中的首次注册 key")
         end
-    elseif (type(key) == "string" and key ~= "") or not registration_open() then
+    elseif (type(key) == "string" and key ~= "") or not self.registration_open then
         return nil, failure("首次注册已完成或公开注册未开放，请刷新注册状态")
     end
     local doc, err = self:_create(name, args.password, first)
     if doc then
-        if first then self.bootstrap_key = nil end
+        if first then
+            self.initialized = true
+            self.bootstrap_key = nil
+        end
         log.info("user_manager", "register", "user_id=%s first=%s", doc.user_id, tostring(first))
     end
     return doc, err
@@ -349,13 +351,17 @@ function Manager:_consume_ticket(name, token, expected_kind)
             ret = error_code.succ,
             identity = session.identity,
             session = session.id,
+            permissions = permission_snapshot(self.permissions[session.identity.user_id]),
+            expires_at = session.expires_at,
+            absolute_expires_at = session.absolute_expires_at,
+            persistent = session.persistent,
             agent = expected_kind == "agent",
         }
     end
 end
 
 function Manager:_remember_permissions(doc)
-    self.permissions[doc.user_id] = { system_role = doc.system_role, app_admin_ids = doc.app_admin_ids }
+    self.permissions[doc.user_id] = permission_snapshot(doc)
 end
 
 -- 令牌前半段是会话独有的随机秘密，后半段每次恢复重新生成。
@@ -454,6 +460,10 @@ function Manager:_resume_token(expected_username, raw_token, issue_host_ticket)
         ret = error_code.succ,
         identity = updated.identity,
         session = updated.id,
+        permissions = permission_snapshot(doc),
+        expires_at = updated.expires_at,
+        absolute_expires_at = updated.absolute_expires_at,
+        persistent = updated.persistent,
         resume_token = new_token,
     }
 end
@@ -513,6 +523,10 @@ function Manager:_password_login(name, args, issue_host_ticket)
         ret = error_code.succ,
         identity = bound,
         session = session_id,
+        permissions = permission_snapshot(doc),
+        expires_at = expires_at,
+        absolute_expires_at = absolute_expires_at,
+        persistent = persistent,
         resume_token = raw_token,
     }
 end
@@ -537,8 +551,7 @@ function Manager:_logout_token(raw_token)
     return { ret = error_code.succ }
 end
 
-function Manager:login(context, name, args)
-    assert(source_is(context, "logind"), "登录请求来源无效")
+function Manager:login(_, name, args)
     if args.agent_ticket then
         local resumed = self:_consume_ticket(name, args.agent_ticket, "agent")
         if resumed then return resumed end
@@ -555,8 +568,7 @@ function Manager:login(context, name, args)
     return self.write_queue(self._password_login, self, name, args, false)
 end
 
-function Manager:http_auth(context, action, args)
-    assert(source_is(context, "websocket"), "HTTP 认证请求来源无效")
+function Manager:http_auth(_, action, args)
     args = type(args) == "table" and args or {}
     if action == "resume" then
         return self.write_queue(self._resume_token, self, nil, args.token, true)
@@ -583,40 +595,42 @@ function Manager:http_auth(context, action, args)
     return self.write_queue(self._password_login, self, name, payload, true)
 end
 
-function Manager:_record_activity(session_id)
-    local session = self:_session(session_id)
-    if not session then return end
-    local now = os.time()
-    if session.persistent and now > session.last_used_at then
-        local expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
-        if db("touch_user_session", session_id, now, expires) ~= 1 then return end
-        session.last_used_at, session.expires_at = now, expires
+function Manager:_touch_sessions(touches)
+    local updates = {}
+    for _, item in ipairs(touches) do
+        local session = self.sessions[item.id]
+        local now = item.last_used_at
+        if session and session.persistent and type(now) == "number"
+            and now < session.absolute_expires_at and now < session.expires_at
+            and now > session.last_used_at
+        then
+            local expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
+            updates[#updates + 1] = { id = session.id, last_used_at = now, expires_at = expires }
+        end
     end
-    return session
+    if #updates == 0 then return 0 end
+    local ok, count = pcall(db, "touch_user_sessions", updates)
+    if not ok then
+        log.failure("user_manager", "touch_sessions", count)
+        return 0
+    end
+    for _, item in ipairs(updates) do
+        local session = self.sessions[item.id]
+        if session then
+            session.last_used_at = math.max(session.last_used_at, item.last_used_at)
+            session.expires_at = math.max(session.expires_at, item.expires_at)
+        end
+    end
+    return count
 end
 
-function Manager:session(context, session_id, app_id)
-    assert(source_is(context, "client"), "会话请求来源无效")
-    local session = self:_session(session_id)
-    if not session then return false end
-    if session.persistent and os.time() > session.last_used_at then
-        session = self.write_queue(self._record_activity, self, session_id)
-        if not session then return false end
-    end
-    if not app_id then return true end
-    -- 授权与写入在同一 VM 中更新，读取已确认的权限快照。
-    local doc = self.permissions[session.identity.user_id]
-    if not doc then return true, false end
-    if doc.system_role == "super_admin" then return true, true end
-    for _, granted in ipairs(doc.app_admin_ids or {}) do
-        if granted == app_id then return true, true end
-    end
-    return true, false
+function Manager:touch_sessions(_, touches)
+    if type(touches) ~= "table" or #touches == 0 then return 0 end
+    return self.write_queue(self._touch_sessions, self, touches)
 end
 
 function Manager:_notify(target)
-    local client = owner_client(target._id)
-    if client then rpc.send(client, "user_management_changed", target._id) end
+    rpc.send(".router", "user_permissions_changed", target._id, permission_snapshot(target))
 end
 
 local function apply_role(target, role)
@@ -656,6 +670,7 @@ function Manager:_manage(actor, name, args)
         end
         assert(db("store_fields", "platform_settings", REGISTRATION, { enabled = args.enabled == true }) == 1,
             "注册设置写入未确认")
+        self.registration_open = args.enabled == true
         log.info("user_manager", "registration", "actor=%s enabled=%s", actor.user_id, tostring(args.enabled == true))
         return { ret = error_code.succ }
     end
@@ -674,8 +689,12 @@ function Manager:_manage(actor, name, args)
     if err then return err end
     local ok, written = pcall(db, "replace_one", ACCOUNT, { _id = target._id }, target)
     if not ok or written ~= 1 then
-        self.permissions[target.user_id] = nil
-        self:_notify(target)
+        -- 写入结果不确定时尝试重读库内真实权限并同步，不清空缓存导致永久失权。
+        local read_ok, fresh = pcall(db, "find_one", ACCOUNT, { _id = target._id })
+        if read_ok and fresh then
+            self:_remember_permissions(fresh)
+            self:_notify(fresh)
+        end
         error("权限写入未确认")
     end
     self:_remember_permissions(target)
@@ -703,17 +722,16 @@ function Manager:_platform(session_id, name, args)
         return { ret = error_code.succ, accounts = accounts, after = page.after }
     end
     if name == "UserManagementRegistrationReq" and actor.system_role == "super_admin" then
-        return { ret = error_code.succ, enabled = registration_open() }
+        return { ret = error_code.succ, enabled = self.registration_open }
     end
     return self:_manage(actor, name, args)
 end
 
-function Manager:platform_request(context, session_id, name, args)
-    assert(source_is(context, "client"), "用户管理请求来源无效")
+function Manager:platform_request(_, session_id, name, args)
     if name == "LoginLogoutReq" then
         return self.write_queue(self._logout_session, self, session_id)
     end
-    if not self:session(context, session_id) then return failure("登录会话已过期，请重新登录") end
+    if not self:_session(session_id) then return failure("登录会话已过期，请重新登录") end
     if name == "LoginAgentTicketReq" then
         return { ret = error_code.succ, ticket = self:_issue_ticket(session_id, "agent") }
     end

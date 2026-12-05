@@ -5,90 +5,40 @@ local socket = require("skynet.socket")
 local websocket = require("http.websocket")
 local httpd = require("http.httpd")
 local sockethelper = require("http.sockethelper")
-local cjson = require("cjson")
 local Fragments = require("network.fragments")
 local Frame = require("network.frame")
+local Protocol = require("network.protocol")
+local HttpAuth = require("http_auth")
+local username = require("username")
 local crypt = require("skynet.crypt")
 local rpc = require("rpc")
 local log = require("log")
 local error_code = require("error_code")
 local config = require("etc.cfg").agent_gateway
 
-local COOKIE_NAME = "skynet_session"
-local MAX_AUTH_BODY_BYTES = 8192
-local AUTH_ROUTES = {
-    ["/auth/login"] = "login",
-    ["/auth/register"] = "register",
-    ["/auth/resume"] = "resume",
-    ["/auth/logout"] = "logout",
-}
-
-local function extract_cookie(cookie_header, name)
-    if type(cookie_header) ~= "string" then return nil end
-    for part in cookie_header:gmatch("[^;]+") do
-        local key, value = part:match("^%s*([^=%s]+)%s*=%s*(.-)%s*$")
-        if key == name then return value end
-    end
-    return nil
-end
-
-local function is_secure_request(header)
-    local proto = header and header["x-forwarded-proto"]
-    if type(proto) ~= "string" then return false end
-    local first = proto:match("^%s*([^,%s]+)")
-    return first ~= nil and first:lower() == "https"
-end
-
-local function build_cookie(value, max_age, secure)
-    local parts = {
-        COOKIE_NAME .. "=" .. (value or ""),
-        "Path=/auth/",
-        "HttpOnly",
-        "SameSite=Strict",
-    }
-    if max_age ~= nil then
-        parts[#parts + 1] = "Max-Age=" .. tostring(max_age)
-    end
-    if secure then
-        parts[#parts + 1] = "Secure"
-    end
-    return table.concat(parts, "; ")
-end
-
-local function write_json(fd, status, payload, set_cookie)
-    local headers = {
-        ["content-type"] = "application/json; charset=utf-8",
-        ["cache-control"] = "no-store",
-        ["pragma"] = "no-cache",
-        ["connection"] = "close",
-    }
-    if set_cookie then
-        headers["set-cookie"] = set_cookie
-    end
-    httpd.write_response(sockethelper.writefunc(fd), status, cjson.encode(payload), headers)
-end
-
 ---@class network.Connection
----@field id string
----@field fd integer
----@field logind integer
----@field client_address integer?
----@field last_message_id integer
----@field write_queue function
----@field fragments table
+---@field id string 连接 ID
+---@field fd integer 底层 socket 描述符
+---@field authenticated boolean 是否已完成登录并绑定到 .router
+---@field username string? 所属用户名
+---@field last_message_id integer 最近一次收到的请求编号
+---@field write_queue function 串行写队列
+---@field fragments table 分片重组缓冲
+---@field timer table 登录超时状态
 
 ---@class websocket.Websocket
 ---@field new fun(self: websocket.Websocket): websocket.Websocket
----@field connections table<string, network.Connection>
----@field fds table<integer, string>
----@field handshakes table<integer, table>
----@field boot_id string?
----@field closing boolean
+---@field connections table<string, network.Connection> 握手完成后的活跃连接
+---@field handshakes table<integer, table> 正在读取 HTTP 请求或进行 WebSocket 握手的 fd
+---@field boot_id string? 本次服务实例标识
+---@field version string? Gateway 版本号
+---@field router integer? 本机 .router 服务地址
+---@field codec network.Protocol 登录协议编解码器
+---@field closing boolean 是否正在关闭
 local Websocket = class()
 
 Websocket.commands = {
     accept = true,
-    bind_client = true,
     send_response = true,
     close_connection = true,
 }
@@ -96,14 +46,19 @@ Websocket.closing_commands = { accept = true, close_connection = true }
 
 function Websocket:ctor()
     self.connections = {}
-    self.fds = {}
     self.handshakes = {}
     self.boot_id = nil
+    self.version = nil
+    self.router = nil
+    self.codec = Protocol:new()
     self.closing = false
 end
 
 function Websocket:init()
     self.boot_id = crypt.hexencode(crypt.randomkey())
+    self.codec:init("login")
+    self.version = require("helper.node_version").read()
+    self.router = assert(skynet.localname(".router"), "缺少网关路由服务")
 end
 
 ---@param connection network.Connection
@@ -113,10 +68,10 @@ function Websocket:_detach(connection)
         return false
     end
     self.connections[connection.id] = nil
-    self.fds[connection.fd] = nil
+    connection.timer.done = true
     connection.fragments = {}
-    if connection.client_address then
-        rpc.send(connection.client_address, "disconnect", connection.id)
+    if connection.authenticated and connection.username then
+        rpc.send(self.router, "disconnect", connection.username, connection.id)
     end
     return true
 end
@@ -129,40 +84,19 @@ function Websocket:_close(connection, code, reason)
     if not self:_detach(connection) then
         return false
     end
-    -- 握手前 websocket.accept 可能还没有登记连接。
-    if websocket.is_close(connection.fd) then
-        socket.close(connection.fd)
-    else
-        websocket.close(connection.fd, code, reason)
-    end
+    websocket.close(connection.fd, code, reason)
     return true
 end
 
----@param _ base.CommandContext
+---@param context base.CommandContext
 ---@param id string
 ---@param code integer
 ---@param reason string
 ---@return boolean
-function Websocket:close_connection(_, id, code, reason)
+function Websocket:close_connection(context, id, code, reason)
+    if context.source ~= self.router then return false end
     local connection = self.connections[id]
     return connection ~= nil and self:_close(connection, code, reason)
-end
-
----@param _ base.CommandContext
----@param id string
----@param client_address integer
----@return boolean
-function Websocket:bind_client(_, id, client_address)
-    local connection = self.connections[id]
-    if not connection or math.type(client_address) ~= "integer" or client_address <= 0 then
-        return false
-    end
-    if connection.client_address and connection.client_address ~= client_address then
-        log.info("websocket", "bind_client", "绑定冲突 connection=%s client_address=%s", id, client_address)
-        return false
-    end
-    connection.client_address = client_address
-    return true
 end
 
 ---@param connection network.Connection
@@ -185,19 +119,13 @@ function Websocket:_write(connection, payload)
     end)
 end
 
----@param context base.CommandContext
----@param id string
+---@param connection network.Connection
 ---@param message_id integer
 ---@param app_id string
 ---@param kind integer
 ---@param body string
 ---@return boolean
-function Websocket:send_response(context, id, message_id, app_id, kind, body)
-    local connection = self.connections[id]
-    if not connection then
-        return false
-    end
-    if context.source ~= connection.client_address and context.source ~= connection.logind then return false end
+function Websocket:_write_frame(connection, message_id, app_id, kind, body)
     if #body + #app_id + 6 > config.socket.max_message_bytes then
         local reason = "业务消息超过网关上限 " .. config.socket.max_message_bytes .. " 字节"
         if kind ~= Frame.response then
@@ -208,13 +136,123 @@ function Websocket:send_response(context, id, message_id, app_id, kind, body)
     end
     local encoded, payload = pcall(Frame.pack, kind, message_id, app_id, body)
     if not encoded then
-        log.failure("websocket", "encode connection=" .. id .. " app=" .. app_id, payload)
+        log.failure("websocket", "encode connection=" .. connection.id .. " app=" .. app_id, payload)
     end
     if not encoded or not self:_write(connection, payload) then
         self:_close(connection, error_code.websocket_internal_error, "服务端响应失败")
         return false
     end
     return true
+end
+
+---@param context base.CommandContext
+---@param id string
+---@param message_id integer
+---@param app_id string
+---@param kind integer
+---@param body string
+---@return boolean
+function Websocket:send_response(context, id, message_id, app_id, kind, body)
+    if context.source ~= self.router then return false end
+    local connection = self.connections[id]
+    if not connection then return false end
+    return self:_write_frame(connection, message_id, app_id, kind, body)
+end
+
+---@param connection network.Connection
+---@param message_id integer
+---@param ret error_code
+---@param message string
+---@param app_id string?
+---@param retryable boolean?
+function Websocket:_fail_login(connection, message_id, ret, message, app_id, retryable)
+    log.info("websocket", "login", "拒绝登录 connection=%s code=%d", connection.id, ret)
+    local kind, body
+    if app_id then
+        kind, body = Frame.routing_error, string.char(ret) .. message
+    else
+        kind = Frame.response
+        body = self.codec:encode_body("LoginRes", {
+            ret = ret,
+            error = { message = message, retryable = retryable == true or ret == error_code.call_fail },
+        })
+    end
+    self:_write_frame(connection, message_id, app_id or "login", kind, body)
+    local close_code = ret == error_code.call_fail
+        and error_code.websocket_internal_error or error_code.websocket_policy_violation
+    self:_close(connection, close_code, message)
+end
+
+---@param connection network.Connection
+---@param message_id integer
+---@param app_id string
+---@param body string
+function Websocket:_handle_login(connection, message_id, app_id, body)
+    if app_id ~= "login" then
+        self:_fail_login(connection, message_id, error_code.invalid_param, "连接尚未登录", app_id)
+        return
+    end
+    local ok, name, args = pcall(self.codec.decode_body, self.codec, body, "Req")
+    if ok and name == "LoginRegistrationStatusReq" then
+        local code, result = rpc.call(".user_manager", "registration_status")
+        if self.connections[connection.id] ~= connection then return end
+        local response = self.codec:encode_body("LoginRegistrationStatusRes", code == error_code.succ and result or {
+            ret = error_code.call_fail,
+            error = { message = "暂时无法读取注册状态", retryable = true },
+        })
+        self:_write_frame(connection, message_id, "login", Frame.response, response)
+        return
+    end
+    if not ok or name ~= "LoginReq" then
+        self:_fail_login(connection, message_id, error_code.invalid_param, "无效登录请求")
+        return
+    end
+    local user_name = username.normalize(args.username)
+    if not user_name then
+        self:_fail_login(connection, message_id, error_code.invalid_param, "用户名须为 1–32 个字符")
+        return
+    end
+    local code, login = rpc.call(".user_manager", "login", user_name, args)
+    if self.connections[connection.id] ~= connection then return end
+    if code ~= error_code.succ or not login then
+        self:_fail_login(connection, message_id, error_code.call_fail, "暂时无法确认用户身份")
+        return
+    end
+    if login.ret ~= error_code.succ then
+        self:_fail_login(connection, message_id, login.ret, login.error.message, nil, login.error.retryable)
+        return
+    end
+    local identity = login.identity
+    local opened, bound = rpc.call(self.router, "open", identity.username, connection.id, skynet.self(), identity, {
+        session = login.session,
+        permissions = login.permissions,
+        expires_at = login.expires_at,
+        absolute_expires_at = login.absolute_expires_at,
+        persistent = login.persistent,
+        agent = login.agent,
+    })
+    if self.connections[connection.id] ~= connection then
+        if opened == error_code.succ and bound then
+            rpc.send(self.router, "disconnect", identity.username, connection.id)
+        end
+        return
+    end
+    if opened ~= error_code.succ or not bound then
+        rpc.send(self.router, "disconnect", identity.username, connection.id)
+        self:_fail_login(connection, message_id, error_code.call_fail, "客户端上下文初始化失败")
+        return
+    end
+    connection.authenticated = true
+    connection.username = identity.username
+    connection.timer.done = true
+    local response = self.codec:encode_body("LoginRes", {
+        ret = error_code.succ,
+        identity = identity,
+        gateway_version = self.version,
+        max_message_bytes = config.socket.max_message_bytes,
+        resume_token = login.resume_token,
+    })
+    self:_write_frame(connection, message_id, "login", Frame.response, response)
 end
 
 ---@param connection network.Connection
@@ -229,7 +267,7 @@ function Websocket:_handle_message(connection, message, message_type)
         self:_close(connection, error_code.websocket_unsupported_data, "仅支持二进制帧")
         return
     end
-    local maximum = connection.client_address and config.socket.max_message_bytes or Fragments.size
+    local maximum = connection.authenticated and config.socket.max_message_bytes or Fragments.size
     local valid, packet, oversized = pcall(Fragments.receive, connection.fragments, message, maximum)
     if oversized then
         self:_close(connection, 1009, oversized)
@@ -257,125 +295,21 @@ function Websocket:_handle_message(connection, message, message_type)
         return
     end
     connection.last_message_id = id
-    local code, handled
-    if connection.client_address then
-        code = rpc.send(connection.client_address, "handle_request", connection.id, id, app_id, body)
-        handled = true
+    if connection.authenticated then
+        local code = rpc.send(self.router, "handle_request", connection.username, connection.id, id, app_id, body)
+        if code ~= error_code.succ then
+            self:_close(connection, error_code.websocket_internal_error, "服务端消息处理失败")
+        end
     else
-        -- 只暂停本连接的读协程；logind 回调本服务时仍可执行绑定和写响应。
-        code, handled = rpc.call(connection.logind, "handle_request", connection.id, id, app_id, body)
+        self:_handle_login(connection, id, app_id, body)
     end
-    if code ~= error_code.succ or handled ~= true then
-        self:_close(connection, error_code.websocket_internal_error, "服务端消息处理失败")
-    end
-end
-
----@param fd integer
----@param method string
----@param path string
----@param header table<string, string>
----@param body string
-function Websocket:_handle_auth_http(fd, method, path, header, body)
-    local action = AUTH_ROUTES[path]
-    if method ~= "POST" then
-        write_json(fd, 405, { ok = false, state = "rejected", message = "仅支持 POST 请求" })
-        return
-    end
-    if header["x-skynet-auth"] ~= "1" then
-        write_json(fd, 403, { ok = false, state = "rejected", message = "缺少认证请求头" })
-        return
-    end
-    local fetch_site = header["sec-fetch-site"]
-    if fetch_site and fetch_site ~= "same-origin" and fetch_site ~= "none" then
-        write_json(fd, 403, { ok = false, state = "rejected", message = "拒绝跨站认证请求" })
-        return
-    end
-    local secure = is_secure_request(header)
-    local cookie_token = extract_cookie(header["cookie"], COOKIE_NAME)
-    if action == "resume" then
-        if not cookie_token or cookie_token == "" then
-            write_json(fd, 200, { ok = false, state = "none" })
-            return
-        end
-        local code, result = rpc.call_timeout(180, ".user_manager", "http_auth", "resume", { token = cookie_token })
-        if code ~= error_code.succ or not result then
-            write_json(fd, 200, {
-                ok = false,
-                state = "unavailable",
-                retryable = true,
-                message = "暂时无法确认登录状态",
-            })
-            return
-        end
-        if result.ret ~= error_code.succ then
-            local retryable = result.error and result.error.retryable == true
-            local clear_cookie = not retryable and build_cookie("", 0, secure) or nil
-            write_json(fd, 200, {
-                ok = false,
-                state = retryable and "unavailable" or "rejected",
-                retryable = retryable,
-                message = result.error and result.error.message or "登录会话已过期，请重新登录",
-            }, clear_cookie)
-            return
-        end
-        local set_cookie = build_cookie(result.cookie_token, result.persistent and result.max_age or nil, secure)
-        write_json(fd, 200, {
-            ok = true,
-            username = result.identity.username,
-            user_id = result.identity.user_id,
-            ticket = result.ticket,
-        }, set_cookie)
-        return
-    end
-    if action == "logout" then
-        local code, result = rpc.call_timeout(180, ".user_manager", "http_auth", "logout", { token = cookie_token })
-        if code ~= error_code.succ or not result or result.ret ~= error_code.succ then
-            write_json(fd, 503, { ok = false, state = "unavailable", retryable = true, message = "退出未确认，请重试" })
-            return
-        end
-        write_json(fd, 200, { ok = true }, build_cookie("", 0, secure))
-        return
-    end
-    local ok, parsed = pcall(cjson.decode, body or "")
-    if not ok or type(parsed) ~= "table" then
-        write_json(fd, 400, { ok = false, state = "rejected", message = "请求格式无效" })
-        return
-    end
-    local code, result = rpc.call_timeout(180, ".user_manager", "http_auth", action, parsed)
-    if code ~= error_code.succ or not result then
-        write_json(fd, 200, {
-            ok = false,
-            state = "unavailable",
-            retryable = true,
-            message = "暂时无法确认用户身份",
-        })
-        return
-    end
-    if result.ret ~= error_code.succ then
-        local retryable = result.error and result.error.retryable == true
-        write_json(fd, 200, {
-            ok = false,
-            state = retryable and "unavailable" or "rejected",
-            retryable = retryable,
-            message = result.error and result.error.message or "账号操作未完成",
-        })
-        return
-    end
-    local set_cookie = build_cookie(result.cookie_token, result.persistent and result.max_age or nil, secure)
-    write_json(fd, 200, {
-        ok = true,
-        username = result.identity.username,
-        user_id = result.identity.user_id,
-        ticket = result.ticket,
-    }, set_cookie)
 end
 
 ---@param _ base.CommandContext
 ---@param fd integer
 ---@param addr string
----@param logind_address integer
-function Websocket:accept(_, fd, addr, logind_address)
-    if self.fds[fd] or self.handshakes[fd] then
+function Websocket:accept(_, fd, addr)
+    if self.handshakes[fd] then
         log.info("websocket", "accept", "重复接入 fd=%d", fd)
         return
     end
@@ -388,29 +322,41 @@ function Websocket:accept(_, fd, addr, logind_address)
         log.failure("websocket", "start fd=" .. tostring(fd), start_err)
         return
     end
-    local token = {}
-    self.handshakes[fd] = token
+    -- 合并握手与登录为单条超时计时器，登录成功或连接关闭即失效。
+    local timer = { fd = fd, connection = nil, done = false }
+    self.handshakes[fd] = timer
     skynet.timeout(config.login_timeout_ticks, function()
-        if self.handshakes[fd] == token then
+        if timer.done then return end
+        timer.done = true
+        if self.handshakes[fd] == timer then
             self.handshakes[fd] = nil
             socket.close(fd)
+        elseif timer.connection and self.connections[timer.connection.id] == timer.connection
+            and not timer.connection.authenticated
+        then
+            log.info("websocket", "timeout", "连接登录超时 connection=%s", timer.connection.id)
+            self:_close(timer.connection, error_code.websocket_policy_violation, "登录超时")
         end
     end)
-    local code, url, method, header, body = httpd.read_request(sockethelper.readfunc(fd), MAX_AUTH_BODY_BYTES)
-    local alive = self.handshakes[fd] == token
-    self.handshakes[fd] = nil
-    if not alive or not code or self.closing then
+    local code, url, method, header, body = httpd.read_request(sockethelper.readfunc(fd), HttpAuth.max_body_bytes)
+    if timer.done or self.handshakes[fd] ~= timer or not code or self.closing then
+        timer.done = true
+        if self.handshakes[fd] == timer then self.handshakes[fd] = nil end
         socket.close(fd)
         return
     end
     if code ~= 200 then
+        timer.done = true
+        self.handshakes[fd] = nil
         pcall(httpd.write_response, sockethelper.writefunc(fd), code)
         socket.close(fd)
         return
     end
     local path = tostring(url):match("^([^?]*)")
-    if AUTH_ROUTES[path] then
-        local ok, err = pcall(self._handle_auth_http, self, fd, method, path, header, body)
+    if HttpAuth.is_route(path) then
+        timer.done = true
+        self.handshakes[fd] = nil
+        local ok, err = pcall(HttpAuth.handle, fd, method, path, header, body)
         if not ok then
             log.failure("websocket", "http_auth path=" .. path, err)
         end
@@ -418,6 +364,8 @@ function Websocket:accept(_, fd, addr, logind_address)
         return
     end
     if path ~= config.socket.path or method ~= "GET" then
+        timer.done = true
+        self.handshakes[fd] = nil
         log.info("websocket", "handshake", "拒绝路径 path=%s method=%s", tostring(path), tostring(method))
         pcall(httpd.write_response, sockethelper.writefunc(fd), path == config.socket.path and 405 or 404)
         socket.close(fd)
@@ -426,24 +374,25 @@ function Websocket:accept(_, fd, addr, logind_address)
     local connection = {
         id = string.format("%s:%x:%d", self.boot_id, skynet.self(), skynet.genid()),
         fd = fd,
-        logind = logind_address,
+        authenticated = false,
+        username = nil,
         last_message_id = 0,
         write_queue = queue(),
         fragments = {},
+        timer = timer,
     }
-    self.connections[connection.id] = connection
-    self.fds[fd] = connection.id
-    skynet.timeout(config.login_timeout_ticks, function()
-        if self.connections[connection.id] == connection and not connection.client_address then
-            log.info("websocket", "timeout", "连接登录超时 connection=%s", connection.id)
-            self:_close(connection, error_code.websocket_policy_violation, "登录超时")
-        end
-    end)
+    timer.connection = connection
     local handle = {}
-    function handle.handshake(_, _, _)
-        if self.connections[connection.id] ~= connection then
+    function handle.handshake()
+        if timer.done or self.closing or self.handshakes[fd] ~= timer then
+            timer.done = true
+            if self.handshakes[fd] == timer then self.handshakes[fd] = nil end
+            websocket.close(fd, 1001, "服务正在关闭")
             return
         end
+        -- 握手完成后才登记 connections，避免 websocket.accept 尚未就绪时的关闭竞态。
+        self.handshakes[fd] = nil
+        self.connections[connection.id] = connection
         log.info("websocket", "handshake", "connection=%s addr=%s", connection.id, addr)
     end
 
@@ -466,14 +415,17 @@ function Websocket:accept(_, fd, addr, logind_address)
     if not accepted or not ok then
         log.failure("websocket", "accept connection=" .. connection.id, accepted and err or ok)
     end
+    timer.done = true
+    if self.handshakes[fd] == timer then self.handshakes[fd] = nil end
     self:_detach(connection)
 end
 
 function Websocket:close()
     self.closing = true
     while true do
-        local fd = next(self.handshakes)
+        local fd, timer = next(self.handshakes)
         if not fd then break end
+        timer.done = true
         self.handshakes[fd] = nil
         socket.close(fd)
     end

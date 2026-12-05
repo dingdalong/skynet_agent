@@ -62,8 +62,6 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供 |
 | `app_center.app_environment`        | 按 `app_id` 映射的环境变量对象，由 `APP_ENVIRONMENT` 提供，禁止覆盖平台保留键 |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。环境变量 `APP_INSTANCES` 优先于覆盖配置文件 |
-| `agent_gateway.instance.client`     | 1–32 的整数                          |
-| `agent_gateway.instance.logind`     | 1–32 的整数                          |
 | `agent_gateway.instance.websocket`  | 1–32 的整数                          |
 | `agent_gateway.login_timeout_ticks` | 正整数；未完成登录连接的存活时间     |
 

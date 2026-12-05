@@ -8,50 +8,83 @@ local Protocol = require("testkit.wire_protocol")
 protobuf.load("../../common/proto", "gateway.proto")
 local codec = Protocol:new()
 codec:init()
-local login = codec:encode_body("LoginRes", { ret = 1 })
+local login_res = codec:encode_body("LoginRes", { ret = 1 })
 
-describe("websocket", function()
-    local scope, instance, handles, timers, sent, writes, closed, call, call_timeout
+describe("websocket（含合并登录与 HTTP 认证）", function()
+    local scope, instance, handles, timers, sent, writes, closed, call
     local fail_write, wait_write, next_id, raw_closed, http_requests, http_responses
+
+    local function find_connection(fd)
+        for _, conn in pairs(instance.connections) do
+            if conn.fd == fd then return conn end
+        end
+    end
 
     local function accept(fd, request)
         http_requests[fd] = request or { 200, "/agent", "GET", { upgrade = "websocket" }, "" }
-        local co = coroutine.create(function() instance:accept({}, fd, "local", 20) end)
+        local co = coroutine.create(function() instance:accept({}, fd, "local") end)
         assert.same({ true, "accepting" }, { coroutine.resume(co) })
+        -- 握手完成前不应出现在 connections 中。
+        assert.is_nil(find_connection(fd))
         handles[fd].handshake(fd, http_requests[fd][4], http_requests[fd][2])
-        return instance.connections[instance.fds[fd]], co
+        return assert(find_connection(fd)), co
     end
 
     local function http_call(fd, url, method, header, body)
         http_requests[fd] = { 200, url, method, header or {}, body or "" }
-        instance:accept({}, fd, "local", 20)
+        instance:accept({}, fd, "local")
         return http_responses[#http_responses]
     end
 
-    local function message(fd, id, name)
-        handles[fd].message(fd, codec:encode_msg(id, name or "LoginReq", {}), "binary")
+    local function login_message(fd, id, args)
+        handles[fd].message(fd, codec:encode_msg(id, "LoginReq", args or { username = "alice", password = "secret" }),
+            "binary")
     end
 
     before_each(function()
         handles, timers, sent, writes, closed = {}, {}, {}, {}, {}
         raw_closed, http_requests, http_responses = {}, {}, {}
         fail_write, wait_write, next_id = false, false, 0
-        call = function() return error_code.succ, true end
-        call_timeout = function() return error_code.succ, { ret = error_code.succ } end
+        call = function(address, command, ...)
+            if address == ".user_manager" and command == "login" then
+                local name = ...
+                return error_code.succ, {
+                    ret = error_code.succ,
+                    identity = { username = name, user_id = "u-" .. name },
+                    session = "sess-" .. name,
+                    permissions = { system_role = "user" },
+                    expires_at = 2000000000,
+                    absolute_expires_at = 2000000000,
+                    persistent = true,
+                }
+            end
+            if address == 30 and command == "open" then
+                local _, _, _, identity = ...
+                return error_code.succ, identity
+            end
+            return error_code.succ, { ret = error_code.succ }
+        end
         scope = Scope.new({
             ["skynet.crypt"] = { randomkey = function() return "salt" end, hexencode = tostring },
+            ["helper.node_version"] = { read = function() return "1.2.3" end },
             ["websocket"] = false,
+            ["http_auth"] = false,
             ["log"] = false,
             ["etc.cfg"] = {
                 agent_gateway = {
-                    socket = { path = "/agent", max_message_bytes = 200000 }, login_timeout_ticks = 1000,
-                }
+                    socket = { path = "/agent", max_message_bytes = 200000 },
+                    login_timeout_ticks = 1000,
+                },
             },
             skynet = {
                 error = function() end,
                 self = function() return 10 end,
+                localname = function(name)
+                    if name == ".router" then return 30 end
+                end,
                 genid = function()
-                    next_id = next_id + 1; return next_id
+                    next_id = next_id + 1
+                    return next_id
                 end,
                 timeout = function(_, callback) timers[#timers + 1] = callback end,
             },
@@ -87,15 +120,16 @@ describe("websocket", function()
             },
             ["rpc"] = {
                 call = function(...) return call(...) end,
-                call_timeout = function(...) return call_timeout(...) end,
                 send = function(...)
-                    sent[#sent + 1] = { ... }; return error_code.succ
+                    sent[#sent + 1] = { ... }
+                    return error_code.succ
                 end,
             },
             ["http.websocket"] = {
-                is_close = function() return false end,
                 accept = function(fd, handle)
-                    handles[fd] = handle; coroutine.yield("accepting"); return true
+                    handles[fd] = handle
+                    coroutine.yield("accepting")
+                    return true
                 end,
                 close = function(fd, code) closed[#closed + 1] = { fd, code } end,
                 write = function(fd, data)
@@ -127,7 +161,7 @@ describe("websocket", function()
         assert.same({ ok = false, state = "none" }, cjson.decode(no_cookie.body))
         assert.is_nil(no_cookie.header["set-cookie"])
 
-        call_timeout = function(_, address, command, action, args)
+        call = function(address, command, action, args)
             assert.are.equal(".user_manager", address)
             assert.are.equal("http_auth", command)
             if action == "login" then
@@ -166,7 +200,6 @@ describe("websocket", function()
             string.rep("b", 64) .. "; Path=/auth/; HttpOnly; SameSite=Strict; Max-Age=604800; Secure",
             logged.header["set-cookie"])
 
-        -- 服务端临时异常不清除 Cookie。
         local transient = http_call(55, "/auth/resume", "POST", {
             ["x-skynet-auth"] = "1",
             cookie = "skynet_session=transient",
@@ -175,7 +208,6 @@ describe("websocket", function()
         assert.are.equal("unavailable", cjson.decode(transient.body).state)
         assert.is_nil(transient.header["set-cookie"])
 
-        -- 服务端明确拒绝时主动清除 Cookie。
         local expired = http_call(56, "/auth/resume", "POST", {
             ["x-skynet-auth"] = "1",
             cookie = "skynet_session=expired",
@@ -185,12 +217,12 @@ describe("websocket", function()
         assert.are.equal("skynet_session=; Path=/auth/; HttpOnly; SameSite=Strict; Max-Age=0",
             expired.header["set-cookie"])
 
-        local previous_call = call_timeout
-        call_timeout = function() return error_code.call_fail end
+        local previous_call = call
+        call = function() return error_code.call_fail end
         local failed_logout = http_call(58, "/auth/logout", "POST", { ["x-skynet-auth"] = "1" })
         assert.are.equal(503, failed_logout.status)
         assert.is_nil(failed_logout.header["set-cookie"])
-        call_timeout = previous_call
+        call = previous_call
 
         local out = http_call(57, "/auth/logout", "POST", {
             ["x-skynet-auth"] = "1",
@@ -201,135 +233,141 @@ describe("websocket", function()
             out.header["set-cookie"])
     end)
 
-    it("未绑定同步路由，绑定后直接转发且忽略重复帧", function()
+    it("websocket 内直接编排登录、打开 .router 并写回 LoginRes，后续业务帧带 username 异步转发", function()
         local connection = accept(1)
-        call = function(address, command, id, message_id)
-            assert.same({ 20, "handle_request", connection.id, 1 }, { address, command, id, message_id })
-            instance:bind_client({}, id, 30)
-            return error_code.succ, true
-        end
-        message(1, 1)
+        login_message(1, 1)
+        assert.is_true(connection.authenticated)
+        assert.are.equal("alice", connection.username)
+        assert.are.equal(1, #writes)
+        local _, name, decoded = codec:decode_msg(writes[1][2])
+        assert.are.equal("LoginRes", name)
+        assert.are.equal(error_code.succ, decoded.ret)
+        assert.are.equal("1.2.3", decoded.gateway_version)
+
         local app_packet = Frame.pack(Frame.request, 2, "echo", "opaque-body")
         handles[1].message(1, app_packet, "binary")
         handles[1].message(1, app_packet, "binary")
-        assert.same({ 30, "handle_request", connection.id, 2, "echo", "opaque-body" }, sent[1])
+        assert.same({ 30, "handle_request", "alice", connection.id, 2, "echo", "opaque-body" }, sent[1])
         assert.are.equal(1, #sent)
     end)
+
+    it("登录前校验身份或打开 .router 失败时写回失败响应再关闭并回收上下文", function()
+        accept(1)
+        local base_call = call
+        call = function(address, command)
+            if address == ".user_manager" and command == "login" then return error_code.call_fail end
+            return base_call(address, command)
+        end
+        login_message(1, 1)
+        assert.are.equal(1, #writes)
+        local _, _, failed = codec:decode_msg(writes[1][2])
+        assert.are.equal(error_code.call_fail, failed.ret)
+        assert.is_true(failed.error.retryable)
+        assert.are.equal(1011, closed[1][2])
+
+        accept(2)
+        call = function(address, command, ...)
+            if address == 30 and command == "open" then return error_code.call_fail end
+            return base_call(address, command, ...)
+        end
+        login_message(2, 1)
+        assert.same({ 30, "disconnect", "alice" }, { sent[1][1], sent[1][2], sent[1][3] })
+        assert.are.equal(1011, closed[2][2])
+    end)
+
     it("分片收齐后只路由一次，断线和错序不会交付半包", function()
         local fragments = require("network.fragments")
-        local frame = require("network.frame")
         local body = string.rep("z", 150000)
-        local packet = frame.pack(frame.request, 1, "echo", body)
+        local packet = Frame.pack(Frame.request, 2, "echo", body)
         local parts = {}
         fragments.write(packet, 200000, function(part) parts[#parts + 1] = part end)
+
         accept(1)
         handles[1].message(1, parts[1], "binary")
         assert.are.equal(1009, closed[1][2])
+
         local old = accept(2)
-        instance:bind_client({}, old.id, 30)
+        login_message(2, 1)
         handles[2].message(2, parts[1], "binary")
         assert.same({}, sent)
         handles[2].close()
         assert.same({}, old.fragments)
-        local other = accept(2)
-        instance:bind_client({}, other.id, 30)
+
+        accept(2)
+        login_message(2, 1)
         handles[2].message(2, parts[2], "binary")
         assert.are.equal(1007, closed[2][2])
+
         local current = accept(2)
-        instance:bind_client({}, current.id, 30)
+        login_message(2, 1)
         handles[2].message(2, string.pack(">BI4I4", 5, #packet, 0) .. packet:sub(1, 11), "binary")
         for offset = 11, #packet - 1, fragments.size do
             local part = string.pack(">BI4I4", 5, #packet, offset) .. packet:sub(offset + 1, offset + fragments.size)
             handles[2].message(2, part, "binary")
         end
-        assert.same({ 30, "handle_request", current.id, 1, "echo", body }, sent[3])
-        assert.are.equal(3, #sent)
+        assert.same({ 30, "handle_request", "alice", current.id, 2, "echo", body }, sent[#sent])
     end)
+
     it("双向整包超限时返回明确错误，不交付截断数据", function()
-        local frame = require("network.frame")
         local maximum = 4 * 1024 * 1024
         package.loaded["etc.cfg"].agent_gateway.socket.max_message_bytes = maximum
         local connection = accept(1)
-        instance:bind_client({}, connection.id, 30)
+        login_message(1, 1)
+        writes = {}
         local body = string.rep("x", maximum - 6 - #"echo" + 1)
-        assert.is_true(instance:send_response({ source = 30 }, connection.id, 7, "echo", frame.response, body))
+        assert.is_true(instance:send_response({ source = 30 }, connection.id, 7, "echo", Frame.response, body))
         assert.are.equal(1, #writes)
-        local kind, id, app, error_body = frame.unpack(writes[1][2])
-        assert.same({ frame.routing_error, 7, "echo" }, { kind, id, app })
+        local kind, id, app, error_body = Frame.unpack(writes[1][2])
+        assert.same({ Frame.routing_error, 7, "echo" }, { kind, id, app })
         assert.matches(tostring(maximum), error_body)
         handles[1].message(1, string.pack(">BI4I4", 5, maximum + 1, 0) .. "x", "binary")
         assert.are.equal(1009, closed[1][2])
-        assert.same({ { 30, "disconnect", connection.id } }, sent)
+        assert.same({ { 30, "disconnect", "alice", connection.id } }, sent)
     end)
-    it("同步等待只阻塞当前连接，回调可绑定并写响应", function()
-        local connection = accept(1)
-        call = function()
-            coroutine.yield("login")
-            instance:bind_client({}, connection.id, 30)
-            return error_code.succ, true
-        end
-        local reader = coroutine.create(function() message(1, 1) end)
-        assert.same({ true, "login" }, { coroutine.resume(reader) })
-        local other = accept(2)
-        assert.is_not_nil(other)
-        assert.is_true(instance:send_response({ source = 20 }, connection.id, 1, "login", 2, login))
-        assert.is_true(coroutine.resume(reader))
-        assert.are.equal(30, connection.client_address)
-    end)
-    it("绑定幂等且拒绝覆盖，关闭仅通知一次", function()
-        local connection = accept(1)
-        assert.is_true(instance:bind_client({}, connection.id, 30))
-        assert.is_true(instance:bind_client({}, connection.id, 30))
-        assert.is_false(instance:bind_client({}, connection.id, 31))
-        instance:close_connection({}, connection.id, 1000, "close")
+
+    it("只合并一条登录超时计时器，登录成功后不超时且断开仅通知一次", function()
+        local first = accept(1)
+        assert.are.equal(1, #timers)
+        accept(2)
+        assert.are.equal(2, #timers)
+        login_message(1, 1)
+        for _, timer in ipairs(timers) do timer() end
+        assert.same({ { 2, 1008 } }, closed)
+
+        instance:close_connection({ source = 30 }, first.id, 1000, "close")
         handles[1].close()
-        instance:close_connection({}, connection.id, 1000, "close")
-        assert.same({ { 30, "disconnect", connection.id } }, sent)
-        assert.are.equal(1, #closed)
-        assert.are.equal(0, #raw_closed)
+        instance:close_connection({ source = 30 }, first.id, 1000, "close")
+        assert.same({ { 30, "disconnect", "alice", first.id } }, sent)
     end)
-    it("WebSocket 尚未登记时直接关闭原始 socket", function()
+
+    it("排队写入期间关闭连接，恢复后不写旧响应；只接受 .router 的写与关连接命令", function()
         local connection = accept(1)
-        package.loaded["http.websocket"].is_close = function() return true end
-        assert.is_true(instance:close_connection({}, connection.id, 1000, "close"))
-        assert.same({ 1 }, raw_closed)
-        assert.are.equal(0, #closed)
-    end)
-    it("旧超时、关闭事件和响应不影响相同 fd 的新连接", function()
-        local old = accept(1)
-        local old_handle = handles[1]
-        local old_timer_count = #timers
-        instance:close_connection({}, old.id, 1000, "close")
-        local current = accept(1)
-        for index = 1, old_timer_count do timers[index]() end
-        old_handle.close()
-        assert.is_false(instance:send_response({ source = 20 }, old.id, 1, "login", 2, login))
-        assert.are.equal(current, instance.connections[current.id])
-        assert.are.equal(1, #closed)
-    end)
-    it("排队写入期间关闭连接，恢复后不写旧响应", function()
-        local connection = accept(1)
+        assert.is_false(instance:send_response({ source = 99 }, connection.id, 1, "login", 2, login_res))
+        assert.is_false(instance:close_connection({ source = 99 }, connection.id, 1000, "forged"))
+
         wait_write = true
         local result
         local writer = coroutine.create(function()
-            result = instance:send_response({ source = 20 }, connection.id, 1, "login", 2, login)
+            result = instance:send_response({ source = 30 }, connection.id, 1, "login", 2, login_res)
         end)
         assert.same({ true, "writing" }, { coroutine.resume(writer) })
-        instance:close_connection({}, connection.id, 1000, "close")
+        instance:close_connection({ source = 30 }, connection.id, 1000, "close")
         assert.is_true(coroutine.resume(writer))
         assert.is_false(result)
         assert.are.equal(0, #writes)
     end)
-    it("写入和编码失败清理连接并通知 client 服务", function()
+
+    it("写入和编码失败清理连接并通知 .router", function()
         local connection = accept(1)
-        instance:bind_client({}, connection.id, 30)
+        login_message(1, 1)
         fail_write = true
-        assert.is_false(instance:send_response({ source = 20 }, connection.id, 1, "login", 2, login))
-        assert.same({ 30, "disconnect", connection.id }, sent[1])
+        assert.is_false(instance:send_response({ source = 30 }, connection.id, 1, "login", 2, login_res))
+        assert.same({ 30, "disconnect", "alice", connection.id }, sent[1])
         local other = accept(2)
-        assert.is_false(instance:send_response({ source = 20 }, other.id, 1, "@invalid", 2, ""))
+        assert.is_false(instance:send_response({ source = 30 }, other.id, 1, "@invalid", 2, ""))
         assert.are.equal(2, #closed)
     end)
+
     for _, case in ipairs({
         { "文本", "text", "text", 1003 },
         { "短帧", "bad", "binary", 1007 },
@@ -340,31 +378,16 @@ describe("websocket", function()
     }) do
         it("拒绝" .. case[1], function()
             local connection = accept(1)
-            instance:bind_client({}, connection.id, 30)
+            login_message(1, 1)
             handles[1].message(1, case[2], case[3])
             assert.are.equal(case[4], closed[1][2])
-            assert.same({ { 30, "disconnect", connection.id } }, sent)
+            assert.same({ { 30, "disconnect", "alice", connection.id } }, sent)
         end)
     end
-    it("接入即开始超时，成功绑定的连接不超时", function()
-        local first = accept(1)
-        accept(2)
-        instance:bind_client({}, first.id, 30)
-        for _, timer in ipairs(timers) do timer() end
-        assert.same({ { 2, 1008 } }, closed)
-    end)
-    it("路由失败关闭，迟到 accept 返回不移除新连接", function()
-        local first, worker = accept(1)
-        call = function() return error_code.timeout end
-        message(1, 1)
-        assert.is_nil(instance.connections[first.id])
-        local current = accept(1)
-        assert.is_true(coroutine.resume(worker))
-        assert.are.equal(current, instance.connections[current.id])
-    end)
+
     it("关闭后收到迟到 accept 立即释放未接管的 fd", function()
         instance:close()
-        instance:accept({}, 91, "late", 20)
+        instance:accept({}, 91, "late")
         assert.same({ 91 }, raw_closed)
         assert.same({}, instance.connections)
     end)

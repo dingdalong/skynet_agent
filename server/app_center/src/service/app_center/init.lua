@@ -13,6 +13,8 @@ local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
 local Packages = require("app_center.client_package_store")
 local Fragments = require("network.fragments")
+
+local HEARTBEAT_TIMEOUT_TICKS = 500
 ---@class app_center.Service
 ---@field apps table<string, table>
 ---@field key string?
@@ -66,7 +68,6 @@ function Center:_reconcile(id)
     if not app then
         app = { app_id = id, image = doc.approved.image_id, count = 0, enabled = false }
         self.apps[id] = app
-        Deployment.watch(self, app)
     end
     if skynet.now() < (app.retry_at or 0) then return end
     if doc.removed then
@@ -79,6 +80,12 @@ function Center:_reconcile(id)
         return
     end
     self.retired[id] = nil
+    if app.address and app.enabled and skynet.now() - (app.last_seen or 0) >= HEARTBEAT_TIMEOUT_TICKS then
+        log.failure("app_center", "heartbeat timeout app=" .. id, "last_seen=" .. tostring(app.last_seen))
+        app.address, app.endpoint, app.count, app.enabled = nil, nil, 0, false
+        app.transition = "unavailable"
+        self:_sync()
+    end
     if app.image ~= doc.approved.image_id then
         local stopped = self:_change(app, false)
         if stopped.ret ~= error_code.succ then return stopped end
@@ -183,18 +190,22 @@ function Center:register(_, id, key, port, generation)
     end
     assert(math.type(port) == "integer" and port > 0 and port <= 65535 and type(generation) == "string")
     local endpoint = "127.0.0.1:" .. port
-    if app.address and app.generation == generation and app.endpoint == endpoint then return true end
+    local gateway_endpoint = config.cluster and config.cluster.peers and config.cluster.peers.gateway or nil
+    if app.address and app.generation == generation and app.endpoint == endpoint then
+        app.last_seen = skynet.now()
+        return true, gateway_endpoint
+    end
     local address = nodes.application(id, endpoint)
-    local code, actual, instance, count, cursor, version = rpc.call(address, "hello", key)
+    local code, actual, instance, count, version = rpc.call(address, "hello", key)
     if code ~= error_code.succ or actual ~= id or instance ~= generation or count < 1 or app.key ~= key
         or self.freezing or not self:_desired(app) or app.transition == "disabling" then
         return false
     end
     app.version = version
-    if app.generation ~= generation then app.cursor = cursor end
     app.address, app.endpoint, app.generation, app.count = address, endpoint, generation, count
+    app.last_seen = skynet.now()
     if app.enabled then self:_sync() end
-    return true
+    return true, gateway_endpoint
 end
 
 function Center:_set(app, enabled)
@@ -385,7 +396,6 @@ function Center:handle_request(identity, name, args)
 end
 
 function Center:_change(app, enabled)
-    app.changing = true
     local ok, err = pcall(self._set, self, app, enabled)
     local response
     if not ok then
@@ -401,7 +411,6 @@ function Center:_change(app, enabled)
         app.retry_at, app.retry_delay = nil, nil
         response = { ret = error_code.succ }
     end
-    app.changing = nil
     return response
 end
 
@@ -414,12 +423,24 @@ end
 
 function Center:close()
     self.freezing = true
-    local succeeded = true
+    local succeeded, remaining, waiter = true, 0, nil
     for id, app in pairs(self.apps) do
         if id ~= "app-center" then
-            local result = AppCatalog.lock(self, id)(self._change, self, app, false)
-            if result.ret ~= error_code.succ then succeeded = false end
+            remaining = remaining + 1
+            skynet.fork(function()
+                local ok, result = pcall(AppCatalog.lock(self, id), self._change, self, app, false)
+                if not ok or type(result) ~= "table" or result.ret ~= error_code.succ then
+                    succeeded = false
+                    if not ok then log.failure("app_center", "close app=" .. id, result) end
+                end
+                remaining = remaining - 1
+                if remaining == 0 and waiter then skynet.wakeup(waiter) end
+            end)
         end
+    end
+    if remaining > 0 then
+        waiter = coroutine.running()
+        skynet.wait(waiter)
     end
     self.closed = true
     return succeeded

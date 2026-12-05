@@ -44,17 +44,17 @@ Verified · Seen: 1× (2026-11-05)
 
 <a id="l-014"></a>
 
-### L-014 向不同服务分发同名命令时保持业务参数一致
+### L-014 路由入口统一显式传递 `username` 并隔离每用户状态
 
-登录前后会切换接收服务。传输来源由 dispatch 的 `source` 提供，单测分别断言登录和已绑定连接的参数顺序。 [websocket.lua](../../server/gateway/src/service/websocket/websocket.lua)、[websocket_service_spec.lua](../../server/gateway/tests/unit/websocket_service_spec.lua)
+Gateway 合并为单实例 `.router` 后，所有用户/连接入口均显式传递 `username`、来源由 dispatch 的 `source` 提供，单测覆盖登录与已认证转发的参数顺序。 [websocket/init.lua](../../server/gateway/src/service/websocket/init.lua)、[router/init.lua](../../server/gateway/src/service/router/init.lua)、[websocket_service_spec.lua](../../server/gateway/tests/unit/websocket_service_spec.lua)
 
 Verified · Seen: 1× (2026-11-05)
 
 <a id="l-016"></a>
 
-### L-016 登录编排由 logind 完成，连接同步等待绑定
+### L-016 登录编排在 websocket 读协程同步完成，握手后才登记连接
 
-连续收到登录和业务帧时，WebSocket 等待 logind 打开 client、绑定连接并响应，再处理下一帧。覆盖绑定失败后的释放路径。 [logind.lua](../../server/gateway/src/service/logind/logind.lua)、[logind_spec.lua](../../server/gateway/tests/unit/logind_spec.lua)
+连续收到登录和业务帧时，WebSocket 在当前连接的读协程同步完成 `user_manager.login → router.open → LoginRes` 再处理下一帧；握手完成后才登记 `connections`，覆盖建连失败后的释放路径。 [websocket/init.lua](../../server/gateway/src/service/websocket/init.lua)、[websocket_service_spec.lua](../../server/gateway/tests/unit/websocket_service_spec.lua)
 
 Verified · Seen: 1× (2026-11-05)
 

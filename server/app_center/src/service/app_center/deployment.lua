@@ -123,27 +123,6 @@ function Deployment.manage(app, action, extra)
     return run_container(payload, ACTION_TIMEOUT_TICKS[action] or 12000)
 end
 
-function Deployment.collect(center, app)
-    local generation = app.generation
-    local code, first, events = rpc.call(app.address, "events", app.key, generation, app.cursor)
-    if app.generation ~= generation then return false end
-    assert(code == error_code.succ and type(events) == "table", "应用节点已断开")
-    for index, event in ipairs(events) do
-        local cursor = first + index - 1
-        if cursor > app.cursor then
-            if center.boot and skynet.now() - center.gateway_seen < 500 then
-                local delivered, accepted = rpc.call(center.gateway, "publish", center.key, center.boot, app.app_id,
-                    generation, event.username, event.body, event.connection, cursor)
-                if delivered ~= error_code.succ or not accepted or app.generation ~= generation then return false end
-            elseif app.transition ~= "disabling" then
-                return false
-            end
-            app.cursor = cursor
-        end
-    end
-    return #events > 0
-end
-
 function Deployment.start(center, app)
     local doc = center.documents[app.app_id]
     local database = doc and not doc.removed and doc.database
@@ -167,24 +146,13 @@ function Deployment.start(center, app)
     app.enabled = true
 end
 
-function Deployment.stop(center, app)
+function Deployment.stop(_, app)
     local wait_exit = false
     if app.address then
-        local code, last = rpc.call_no_timeout(app.address, "drain", app.key, app.generation)
-        if code ~= error_code.succ then
+        local code, drained = rpc.call_no_timeout(app.address, "drain", app.key, app.generation)
+        if code ~= error_code.succ or not drained then
             assert(not Deployment.manage(app, "inspect").running, "运行中的应用未完成清理")
         else
-            while app.cursor < last do
-                if app.collecting then
-                    skynet.sleep(1)
-                else
-                    app.collecting = true
-                    local ok, busy = pcall(Deployment.collect, center, app)
-                    app.collecting = false
-                    assert(ok, busy)
-                    if not busy then skynet.sleep(10) end
-                end
-            end
             local result, accepted = rpc.call(app.address, "finish", app.key, app.generation)
             assert(result == error_code.succ and accepted, "应用节点未接受关闭")
             app.address = nil
@@ -192,30 +160,8 @@ function Deployment.stop(center, app)
         end
     end
     Deployment.manage(app, "stop", { wait_exit = wait_exit })
-    app.key, app.address, app.endpoint, app.generation = nil, nil, nil, nil
+    app.key, app.address, app.endpoint, app.generation, app.last_seen = nil, nil, nil, nil, nil
     app.count, app.enabled = 0, false
-end
-
-function Deployment.watch(center, app)
-    skynet.fork(function()
-        while not center.closed and center.apps[app.app_id] == app do
-            if app.address and not app.collecting then
-                local generation = app.generation
-                app.collecting = true
-                local ok, busy = pcall(Deployment.collect, center, app)
-                app.collecting = false
-                if not ok and not app.changing and app.generation == generation then
-                    log.failure("app_center", "events app=" .. app.app_id, busy)
-                    app.address, app.endpoint, app.count, app.enabled = nil, nil, 0, false
-                    app.transition = "unavailable"
-                    center:_sync()
-                end
-                skynet.sleep(ok and busy and 1 or 10)
-            else
-                skynet.sleep(10)
-            end
-        end
-    end)
 end
 
 return Deployment

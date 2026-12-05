@@ -1,0 +1,170 @@
+local httpd = require("http.httpd")
+local sockethelper = require("http.sockethelper")
+local cjson = require("cjson")
+local rpc = require("rpc")
+local error_code = require("error_code")
+
+local COOKIE_NAME = "skynet_session"
+local AUTH_ROUTES = {
+    ["/auth/login"] = "login",
+    ["/auth/register"] = "register",
+    ["/auth/resume"] = "resume",
+    ["/auth/logout"] = "logout",
+}
+
+local HttpAuth = {
+    max_body_bytes = 8192,
+}
+
+---@param path string?
+---@return boolean
+function HttpAuth.is_route(path)
+    return path ~= nil and AUTH_ROUTES[path] ~= nil
+end
+
+local function extract_cookie(cookie_header, name)
+    if type(cookie_header) ~= "string" then return nil end
+    for part in cookie_header:gmatch("[^;]+") do
+        local key, value = part:match("^%s*([^=%s]+)%s*=%s*(.-)%s*$")
+        if key == name then return value end
+    end
+    return nil
+end
+
+local function is_secure_request(header)
+    local proto = header and header["x-forwarded-proto"]
+    if type(proto) ~= "string" then return false end
+    local first = proto:match("^%s*([^,%s]+)")
+    return first ~= nil and first:lower() == "https"
+end
+
+local function build_cookie(value, max_age, secure)
+    local parts = {
+        COOKIE_NAME .. "=" .. (value or ""),
+        "Path=/auth/",
+        "HttpOnly",
+        "SameSite=Strict",
+    }
+    if max_age ~= nil then
+        parts[#parts + 1] = "Max-Age=" .. tostring(max_age)
+    end
+    if secure then
+        parts[#parts + 1] = "Secure"
+    end
+    return table.concat(parts, "; ")
+end
+
+local function write_json(fd, status, payload, set_cookie)
+    local headers = {
+        ["content-type"] = "application/json; charset=utf-8",
+        ["cache-control"] = "no-store",
+        ["pragma"] = "no-cache",
+        ["connection"] = "close",
+    }
+    if set_cookie then
+        headers["set-cookie"] = set_cookie
+    end
+    httpd.write_response(sockethelper.writefunc(fd), status, cjson.encode(payload), headers)
+end
+
+---@param fd integer
+---@param method string
+---@param path string
+---@param header table<string, string>
+---@param body string
+function HttpAuth.handle(fd, method, path, header, body)
+    local action = AUTH_ROUTES[path]
+    if method ~= "POST" then
+        write_json(fd, 405, { ok = false, state = "rejected", message = "仅支持 POST 请求" })
+        return
+    end
+    if header["x-skynet-auth"] ~= "1" then
+        write_json(fd, 403, { ok = false, state = "rejected", message = "缺少认证请求头" })
+        return
+    end
+    local fetch_site = header["sec-fetch-site"]
+    if fetch_site and fetch_site ~= "same-origin" and fetch_site ~= "none" then
+        write_json(fd, 403, { ok = false, state = "rejected", message = "拒绝跨站认证请求" })
+        return
+    end
+    local secure = is_secure_request(header)
+    local cookie_token = extract_cookie(header["cookie"], COOKIE_NAME)
+    if action == "resume" then
+        if not cookie_token or cookie_token == "" then
+            write_json(fd, 200, { ok = false, state = "none" })
+            return
+        end
+        local code, result = rpc.call(".user_manager", "http_auth", "resume", { token = cookie_token })
+        if code ~= error_code.succ or not result then
+            write_json(fd, 200, {
+                ok = false,
+                state = "unavailable",
+                retryable = true,
+                message = "暂时无法确认登录状态",
+            })
+            return
+        end
+        if result.ret ~= error_code.succ then
+            local retryable = result.error and result.error.retryable == true
+            local clear_cookie = not retryable and build_cookie("", 0, secure) or nil
+            write_json(fd, 200, {
+                ok = false,
+                state = retryable and "unavailable" or "rejected",
+                retryable = retryable,
+                message = result.error and result.error.message or "登录会话已过期，请重新登录",
+            }, clear_cookie)
+            return
+        end
+        local set_cookie = build_cookie(result.cookie_token, result.persistent and result.max_age or nil, secure)
+        write_json(fd, 200, {
+            ok = true,
+            username = result.identity.username,
+            user_id = result.identity.user_id,
+            ticket = result.ticket,
+        }, set_cookie)
+        return
+    end
+    if action == "logout" then
+        local code, result = rpc.call(".user_manager", "http_auth", "logout", { token = cookie_token })
+        if code ~= error_code.succ or not result or result.ret ~= error_code.succ then
+            write_json(fd, 503, { ok = false, state = "unavailable", retryable = true, message = "退出未确认，请重试" })
+            return
+        end
+        write_json(fd, 200, { ok = true }, build_cookie("", 0, secure))
+        return
+    end
+    local ok, parsed = pcall(cjson.decode, body or "")
+    if not ok or type(parsed) ~= "table" then
+        write_json(fd, 400, { ok = false, state = "rejected", message = "请求格式无效" })
+        return
+    end
+    local code, result = rpc.call(".user_manager", "http_auth", action, parsed)
+    if code ~= error_code.succ or not result then
+        write_json(fd, 200, {
+            ok = false,
+            state = "unavailable",
+            retryable = true,
+            message = "暂时无法确认用户身份",
+        })
+        return
+    end
+    if result.ret ~= error_code.succ then
+        local retryable = result.error and result.error.retryable == true
+        write_json(fd, 200, {
+            ok = false,
+            state = retryable and "unavailable" or "rejected",
+            retryable = retryable,
+            message = result.error and result.error.message or "账号操作未完成",
+        })
+        return
+    end
+    local set_cookie = build_cookie(result.cookie_token, result.persistent and result.max_age or nil, secure)
+    write_json(fd, 200, {
+        ok = true,
+        username = result.identity.username,
+        user_id = result.identity.user_id,
+        ticket = result.ticket,
+    }, set_cookie)
+end
+
+return HttpAuth
