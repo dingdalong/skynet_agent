@@ -25,8 +25,6 @@ server/*/luaclib/
 server/*/luaclib/**
 server/*/logs/
 server/*/logs/**
-server/agent/work_dir/
-server/agent/work_dir/**
 server/server_template/3rd/skynet/skynet
 server/server_template/3rd/skynet/cservice
 server/server_template/3rd/skynet/luaclib

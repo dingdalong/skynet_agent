@@ -113,6 +113,7 @@ export APP_CENTER_PORT=19881
 export GATEWAY_CLUSTER_PORT=19882
 export GATEWAY_PORT="$gateway_port"
 export CLUSTER_KEY_FILE="$temp_dir/cluster.key"
+export CLIENT_PACKAGE_ROOT="$temp_dir/client-packages"
 export FIXTURE_DIR="$temp_dir"
 if [ "$probe" = service_control_probe ]; then
     export ECHO_DRAIN_TICKS=550
@@ -167,7 +168,7 @@ AGENT_WS_URL="$gateway_url" AGENT_TEST_SERVER_LOG="$server_log" \
 
 set +e
 AGENT_WS_URL="$gateway_url" AGENT_FAKE_LLM_URL="$fake_llm_url" \
-    AGENT_TEST_SERVER_ROOT="$temp_dir/server" AGENT_TEST_SERVER_LOG="$server_log" AGENT_TEST_APP_LOG="$temp_dir/app.log" \
+    AGENT_TEST_SERVER_LOG="$server_log" AGENT_TEST_APP_LOG="$temp_dir/app.log" \
     "$server_root/tests/integration/run_probe.sh" "$probe" &
 probe_pid=$!
 wait "$probe_pid"

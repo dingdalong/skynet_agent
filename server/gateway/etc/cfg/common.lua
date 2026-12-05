@@ -11,8 +11,7 @@ defaults.cluster = {
         center = "127.0.0.1:" .. center_port,
         gateway = "127.0.0.1:" .. gateway_cluster_port,
     },
-    -- 未设置时，在两个节点共同的上级目录 server/ 下共用同一份密钥。
-    key_file = os.getenv("CLUSTER_KEY_FILE") or "../gateway.key",
+    key_file = os.getenv("CLUSTER_KEY_FILE") or "/cluster/gateway.key",
     exposed = {
         [".app_routes"] = {
             commands = { update = true, publish = true },

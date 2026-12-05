@@ -16,7 +16,7 @@ FROM ${TEMPLATE_RUNTIME_IMAGE} AS template-runtime
 
 FROM ${TEMPLATE_APP_IMAGE} AS agent
 WORKDIR /opt/skynet/server/agent
-ENV APP_SCHEMA=agent/schema.proto AGENT_WORKSPACE_ROOT=/work AGENT_SANDBOX_BACKEND=landlock AGENT_PROJECT_CONTAINERS=1
+ENV APP_SCHEMA=agent/schema.proto AGENT_SANDBOX_BACKEND=landlock AGENT_PROJECT_CONTAINERS=1
 RUN apt-get update && apt-get install -y --no-install-recommends git python3 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /work /run/skynet-web-host

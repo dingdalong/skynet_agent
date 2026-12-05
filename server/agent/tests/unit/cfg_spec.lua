@@ -28,6 +28,17 @@ describe("agent 配置校验", function()
         local cfg = loader.build(common, { runtime = { control_port = 18005 } }, "test", schema)
         assert.is_true(cfg.agent.tools.project_containers)
         assert.are.equal(10240, cfg.agent.storage_limit_mib)
+        assert.are.equal("bubblewrap", cfg.agent.tools.sandbox_backend)
+    end)
+
+    it("工作目录沙盒只接受 bubblewrap 或 landlock", function()
+        local cfg = loader.build(common, { agent = { tools = { sandbox_backend = "landlock" } } }, "test", schema)
+        assert.are.equal("landlock", cfg.agent.tools.sandbox_backend)
+        for _, backend in ipairs({ "native", "" }) do
+            assert.has_error(function()
+                loader.build(common, { agent = { tools = { sandbox_backend = backend } } }, "test", schema)
+            end, "服务器配置 agent.tools.sandbox_backend 必须是 bubblewrap 或 landlock")
+        end
     end)
 
     it("拒绝无效存储上限和无效正则规则", function()

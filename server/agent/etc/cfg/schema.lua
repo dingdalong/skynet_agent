@@ -13,6 +13,9 @@ function Schema.validate(config, loader)
     loader.integer_field(agent.session_title_length, "agent.session_title_length", 1)
     local tools = loader.table_field(agent.tools, "agent.tools")
     loader.string_field(tools.workspace_root, "agent.tools.workspace_root")
+    if tools.sandbox_backend ~= "bubblewrap" and tools.sandbox_backend ~= "landlock" then
+        error("服务器配置 agent.tools.sandbox_backend 必须是 bubblewrap 或 landlock")
+    end
     if tools.web_host_port ~= nil then
         loader.integer_field(tools.web_host_port, "agent.tools.web_host_port", 1, 65535)
     end

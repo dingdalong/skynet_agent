@@ -142,7 +142,7 @@ local function release_container(app, item)
     args.release = true
     local input = fs.temporary_file(json.encode(args))
     local ok, process = pcall(require("agent_process").spawn,
-        assert(fs.realpath("../server_template/bin/process_launcher")), "/",
+        "../server_template/bin/process_launcher", "/",
         { "/opt/skynet/server/server_template/bin/lua", "/opt/skynet/server/agent/deploy/project/client.lua", input },
         {}, false)
     if not ok then

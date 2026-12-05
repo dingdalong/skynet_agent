@@ -37,9 +37,8 @@ local function package_command(action, id, image, timeout)
         __close = function(file) os.remove(file.path) end,
     })
     local config = config.app_center
-    local child = require("agent_process").spawn(assert(fs.realpath("../server_template/bin/process_launcher")),
-        assert(fs.realpath(".")),
-        { assert(fs.realpath("deploy/container.lua")), action, id, image, config.client_package_root, result.path },
+    local child = require("agent_process").spawn("../server_template/bin/process_launcher", ".",
+        { "./deploy/container.lua", action, id, image, config.client_package_root, result.path },
         { "APP_PROJECT=" .. config.project, "PATH=/usr/local/bin:/usr/bin:/bin" }, false)
     local deadline, status = skynet.now() + timeout, child:poll()
     while status == nil and skynet.now() < deadline do

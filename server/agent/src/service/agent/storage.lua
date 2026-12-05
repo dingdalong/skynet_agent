@@ -47,7 +47,7 @@ local function measure(projects, first, last, deadline)
         argv[#argv + 1] = entry.path
         rows[entry.path] = entry
     end
-    local child = require("agent_process").spawn(assert(fs.realpath("../server_template/bin/process_launcher")),
+    local child = require("agent_process").spawn("../server_template/bin/process_launcher",
         "/", argv, { LC_ALL = "C" }, false)
     local code = child:poll()
     while code == nil and skynet.now() < deadline do

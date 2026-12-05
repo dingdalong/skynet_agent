@@ -9,7 +9,7 @@ local rules = require("agent.permission.rules")
 local log = require("log")
 
 ---@class agent.ToolConfig
----@field sandbox_backend string?
+---@field sandbox_backend ("bubblewrap"|"landlock")?
 ---@field tcp_ports string?
 ---@field web_host_port integer?
 ---@field browser_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?

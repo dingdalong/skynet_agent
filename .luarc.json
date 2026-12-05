@@ -34,8 +34,7 @@
         "server/gateway/luaclib",
         "server/app_center/luaclib",
         "server/agent/bin",
-        "server/agent/luaclib",
-        "server/agent/work_dir"
+        "server/agent/luaclib"
     ],
     "diagnostics.neededFileStatus": {
         "codestyle-check": "Any"

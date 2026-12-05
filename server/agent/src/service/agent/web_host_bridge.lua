@@ -1,7 +1,6 @@
 local class = require("class")
 local skynet = require("skynet")
 local native = require("agent_process")
-local filesystem = require("agent_filesystem")
 local log = require("log")
 
 ---@class agent.WebHostBridge
@@ -30,8 +29,7 @@ function WebHostBridge:init(params)
 end
 
 function WebHostBridge:_spawn()
-    local launcher = assert(filesystem.realpath("../server_template/bin/process_launcher"))
-    self.handle = native.spawn(launcher, "/", {
+    self.handle = native.spawn("../server_template/bin/process_launcher", "/", {
         "/opt/skynet/server/server_template/bin/lua",
         "/opt/skynet/server/agent/deploy/project/web_host_bridge.lua",
         self.socket_path,

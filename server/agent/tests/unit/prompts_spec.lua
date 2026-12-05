@@ -31,7 +31,6 @@ describe("Agent 提示词装配", function()
         local templates = Prompts.load_templates()
         local messages = Prompts.initial_messages(templates, {
             workspace = "/workspace",
-            platform = "macos",
             tools = { { name = "exec_command" }, { name = "apply_patch" } },
             permission = { rules_enabled = false },
             tool_config = { timeout_ms = 1000, max_processes = 3, max_output_bytes = 4096, web_host_port = 18788 },
@@ -45,7 +44,7 @@ describe("Agent 提示词装配", function()
             assert.are.equal("app", item.source)
         end
         local environment = messages[4].content
-        for _, field in ipairs({ "工作目录: /workspace", "操作系统: macos",
+        for _, field in ipairs({ "工作目录: /workspace", "操作系统: linux",
             "可用工具: exec_command, apply_patch", "单个命令最长执行毫秒: 1000",
             "会话进程数量上限: 3", "进程输出字节上限: 4096",
             "Web 宿主地址: http://skynet-18788.localhost:18788", "拒绝规则: 关闭" }) do
@@ -58,7 +57,7 @@ describe("Agent 提示词装配", function()
         assert.are.same({ { role = "system", source = "app", content = templates.base } },
             Prompts.initial_messages(templates))
         local messages = Prompts.initial_messages(templates,
-            { workspace = "/workspace", platform = "linux", tools = {} })
+            { workspace = "/workspace", tools = {} })
         assert.are.equal(2, #messages)
         assert.are.equal("developer", messages[2].role)
         assert.is_not_nil(messages[2].content:find("可用工具: 无", 1, true))

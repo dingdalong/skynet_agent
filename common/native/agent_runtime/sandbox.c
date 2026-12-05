@@ -34,39 +34,6 @@ void ar_argv_free(char **argv) {
 }
 char **ar_sandbox(const char *const *argv, const char *root, const char *const *dependencies) {
     Arguments a = {0};
-#ifdef __APPLE__
-    if (access("/usr/bin/sandbox-exec", X_OK))
-        return NULL;
-    ar_buffer profile = {0};
-    puts_buffer(&profile, "(version 1)(deny default)(allow process-exec process-fork)(allow signal (target "
-                          "same-sandbox))(allow process-info* (target same-sandbox))(allow "
-                          "sysctl-read)(allow file-read-metadata)(allow network*)(allow file-read* (literal "
-                          "\"/\"))(allow mach-lookup (global-name \"com.apple.TrustEvaluationAgent\") "
-                          "(global-name \"com.apple.system.opendirectoryd.libinfo\"))(allow file-read* "
-                          "file-write* file-ioctl (literal \"/dev/null\") (literal \"/dev/ptmx\") (regex "
-                          "#\"^/dev/ttys[0-9]+\"))(allow pseudo-tty)(allow file-write* (subpath ");
-    quoted(&profile, root);
-    puts_buffer(&profile, "))");
-    const char *reads[] = {"/System",       "/usr",         "/bin", "/sbin", "/Library/Apple",
-                           "/opt/homebrew", "/private/etc", "/dev", root,    NULL};
-    for (size_t i = 0; reads[i]; ++i) {
-        puts_buffer(&profile, "(allow file-read* (subpath ");
-        quoted(&profile, reads[i]);
-        puts_buffer(&profile, "))");
-    }
-    for (size_t i = 0; dependencies && dependencies[i]; ++i) {
-        puts_buffer(&profile, "(allow file-read* (subpath ");
-        quoted(&profile, dependencies[i]);
-        puts_buffer(&profile, "))");
-    }
-    char *text = finish(&profile);
-    if (!text)
-        return NULL;
-    add(&a, "/usr/bin/sandbox-exec");
-    add(&a, "-p");
-    add(&a, text);
-    free(text);
-#else
     const char *program = access("/usr/bin/bwrap", X_OK) == 0 ? "/usr/bin/bwrap" : "/bin/bwrap";
     if (access(program, X_OK))
         return NULL;
@@ -113,7 +80,6 @@ char **ar_sandbox(const char *const *argv, const char *root, const char *const *
     add(&a, "--chdir");
     add(&a, root);
     add(&a, "--");
-#endif
     for (size_t i = 0; argv[i]; ++i)
         add(&a, argv[i]);
     if (a.failed) {

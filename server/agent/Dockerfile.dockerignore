@@ -22,5 +22,3 @@ server/agent/luaclib/
 server/agent/luaclib/**
 server/agent/logs/
 server/agent/logs/**
-server/agent/work_dir/
-server/agent/work_dir/**

@@ -52,7 +52,6 @@ function Agent:ctor(llm_config, templates, options)
     self.turn = nil
     local facts = options and {
         workspace = options.workspace,
-        platform = require("agent.sandbox").platform(),
         tools = options.tool_registry.specs,
         permission = options.permission,
         tool_config = options.tools

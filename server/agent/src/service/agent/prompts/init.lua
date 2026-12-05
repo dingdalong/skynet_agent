@@ -8,7 +8,6 @@ local Prompts = {}
 
 ---@class agent.PromptFacts
 ---@field workspace string
----@field platform string
 ---@field tools table[]
 ---@field permission agent.PermissionConfig?
 ---@field tool_config agent.ToolConfig?
@@ -57,7 +56,7 @@ function Prompts.initial_messages(templates, facts)
         }
     end
     local environment = { "<environment_context>", "工作目录: " .. facts.workspace,
-        "操作系统: " .. facts.platform, "可用工具: " .. (#names > 0 and table.concat(names, ", ") or "无") }
+        "操作系统: linux", "可用工具: " .. (#names > 0 and table.concat(names, ", ") or "无") }
     if #names > 0 then
         environment[#environment + 1] = "Shell: /bin/bash --noprofile --norc"
         environment[#environment + 1] = "默认执行范围: 当前会话沙盒；默认允许联网"

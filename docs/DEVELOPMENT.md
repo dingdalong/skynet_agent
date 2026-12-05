@@ -10,18 +10,18 @@
 | Git 与 GitHub SSH | 仓库及子模块 |
 | Make、Docker Engine、Buildx 与 Compose v2 | 构建、排版和检查两端共享代码。运行 Agent 或真实网关验收须使用支持 API 1.47 的 Docker Engine。Skynet 节点使用 host 网络，Docker Desktop 需启用 host networking。 |
 | 完整 Xcode、macOS/iOS SDK、Node.js 与 pnpm | Mac 上构建、签名和测试苹果宿主，用 Xcode 自带的 swift-format 排版和检查 Swift |
-| C 编译器、归档工具、OpenSSL 开发文件 | 可选的宿主原生 Skynet、Lua C 模块和公共 C 核心构建 |
+| C 编译器与归档工具 | 可选，用于单独调试公共 C 核心。[构建说明](../common/native/agent_runtime/README.md) |
 
 已有仓库补齐子模块：`git submodule update --init --recursive`。
-模板和业务项目共用的 `luaposix` 子模块位于 `server/server_template/3rd/luaposix`。Docker 在禁网构建步骤中用仓库的 Lua 5.5 头文件编译所需的原生模块，并逐个验证加载。这个步骤只用本地源码和 Debian 构建镜像中的工具链。
-macOS 可通过 Homebrew 安装 OpenSSL；服务端默认从 Homebrew 查找，其他位置可指定
-`OPENSSL_PREFIX`，或 `OPENSSL_INCLUDE_DIR`、`OPENSSL_LIB_DIR`。
-服务端容器内的 Busted 使用项目自带的 Lua 5.5。若要原生构建服务端模板，运行 `make -C server/server_template -f toolchain.mk build`。
+
+在 macOS 或 Linux 开发机上，运行 `make -C server build` 构建服务端镜像，`make -C server check` 运行服务端单元和集成测试，`./server/start.sh` 启动日常部署。编译器、OpenSSL 开发文件和 Lua 5.5 均由 Linux 镜像提供。
+
+模板和业务项目共用的 `luaposix` 子模块位于 `server/server_template/3rd/luaposix`。构建镜像用仓库的 Lua 头文件在禁网步骤中编译所需模块并验证加载。Busted 在测试镜像中使用同一套 Lua。
 
 Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装层不依赖项目源码，修改 Lua 或测试文件不需要重新下载工具。编辑器若要得到相同结果，使用相同的工具版本和项目的 `.editorconfig`。
 服务端工具版本见[服务端模板 Dockerfile](../server/server_template/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
 
-原生 Linux 测试使用 autoconf、bubblewrap 和用户 namespace。Docker 中的 Agent 工作目录沙盒使用 Landlock，要求 Docker 的 Linux 内核支持 ABI 6 或更高版本。
+工具进程集成测试在 Linux 测试容器中使用 bubblewrap 和用户命名空间。日常 Agent 的项目沙盒使用 Landlock，要求 Docker 的 Linux 内核支持 Landlock ABI 6 或更高版本。
 
 ## 目录与日常命令
 
@@ -100,7 +100,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 - 宿主发布号维护在 `client/apps/host/package.json`，macOS 和 iOS 共用。构建时根据宿主代码、工作区和网关协议生成短码。
 - 子应用客户端的发布号维护在各自的 `manifest.json`。宿主从已安装清单及其中的文件摘要识别具体构建。
-- 服务端各项目在根目录维护自己的 `VERSION`（如 `server/gateway/VERSION`、`server/app_center/VERSION`、`server/agent/VERSION`）。新应用镜像在复制完代码后调用 `../server_template/deploy/stamp-version.sh VERSION`，将本镜像中项目文件的摘要追加到发布号。原生源码运行直接读取项目根目录的 `VERSION`。
+- 服务端各项目在根目录维护自己的 `VERSION`（如 `server/gateway/VERSION`、`server/app_center/VERSION`、`server/agent/VERSION`）。新应用镜像在复制完代码后调用 `../server_template/deploy/stamp-version.sh VERSION`，将本镜像中项目文件的摘要追加到发布号。
 - 发布号 `x.y.z` 按产品变更的性质递增：大版本变化升 `x`，新功能升 `y`，现有功能的优化、调整和修复升 `z`。升高一位时将后面的位归零。只调整实际受影响的组件。服务更新仍走镜像审批流程，运维在应用中心的「服务管理」核对待审和已批准的镜像 ID。
 
 ## 服务管理
@@ -187,7 +187,7 @@ App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册�
 `develop` 渠道在业务服务启动完成后同时监听本项目 `src` 与模板 `../server_template/src`（两个目录出现同名模块时启动直接失败）。Compose 默认把源码打入镜像，本机源码改动需要重新构建对应镜像。使用源码绑定挂载的开发环境中，保存已有模块的兼容方法修改即可热修；
 其他渠道不自动监听。启用监听器，以及新增或删除源码文件后，需要重启。
 
-原生开发节点也可通过 Skynet `debug_console` 对指定实例手动发送模块名：
+在使用 Skynet `debug_console` 的测试容器中，可对指定实例发送热修命令。
 
 ```text
 dbgcmd .client_1 HOTFIX client client.user

@@ -31,7 +31,7 @@ function Patch.prepare(action)
 end
 
 function Patch.execute(action, processes, run, record)
-    local worker = assert(filesystem.realpath("bin/agent_worker"))
+    local worker = "/opt/skynet/server/agent/bin/agent_worker"
     local input = filesystem.temporary_file(action.args.patch)
     local argv = { worker, "patch", action.workspace, input }
     local internal = { output = "", internal = true }

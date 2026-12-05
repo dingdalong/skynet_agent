@@ -2,14 +2,6 @@
 
 [返回经验索引](../../LESSONS.md)
 
-<a id="l-048"></a>
-
-### L-048 同时验证 macOS 沙盒内的正常执行与越界拒绝
-
-系统加载器需要访问根目录本身。调整 Seatbelt 规则后，同时验证正常程序启动、越界操作被拒和宿主文件状态。 [sandbox.c](../../common/native/agent_runtime/sandbox.c)
-
-Verified · Seen: 1× (2026-11-08)
-
 <a id="l-050"></a>
 
 ### L-050 Linux 沙盒的临时挂载避开工作目录祖先

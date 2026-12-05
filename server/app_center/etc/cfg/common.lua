@@ -12,8 +12,7 @@ defaults.cluster = {
         center = "127.0.0.1:" .. center_port,
         gateway = "127.0.0.1:" .. gateway_cluster_port,
     },
-    -- 未设置时，在两个节点共同的上级目录 server/ 下共用同一份密钥。
-    key_file = os.getenv("CLUSTER_KEY_FILE") or "../gateway.key",
+    key_file = os.getenv("CLUSTER_KEY_FILE") or "/cluster/gateway.key",
     exposed = {
         [".app_center"] = {
             commands = {
@@ -27,7 +26,7 @@ defaults.cluster = {
 }
 defaults.app_center = {
     user_authdb = "app_credentials",
-    client_package_root = os.getenv("CLIENT_PACKAGE_ROOT") or "/tmp/skynet-client-packages",
+    client_package_root = os.getenv("CLIENT_PACKAGE_ROOT") or "/client-packages",
     client_package_timeout_ticks = 4500,
     project = os.getenv("APP_PROJECT") or "skynet-agent",
     manifest_root = os.getenv("APP_MANIFEST_ROOT") or "/manifests",

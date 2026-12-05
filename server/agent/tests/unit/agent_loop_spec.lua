@@ -26,7 +26,6 @@ describe("Agent 工具循环检查点", function()
         fake_llm, scope = FakeLlm.new({
             ["agent.agent"] = false,
             ["agent.tools"] = Tools,
-            ["agent.sandbox"] = { platform = function() return "macos" end },
         })
         fake_llm.response_handler = function(_, input)
             calls = calls + 1

@@ -7,6 +7,7 @@ local socket = require("skynet.socket")
 local sandbox = require("agent.sandbox")
 local project = require("agent.prompts.project")
 local log = require("log")
+local launcher = "../server_template/bin/process_launcher"
 
 ---@class agent.tools.runtime.Server
 ---@field root string
@@ -16,7 +17,6 @@ local log = require("log")
 ---@field processes table<string, table>
 ---@field sequence integer
 ---@field closed boolean
----@field launcher string
 local Server = class()
 
 function Server:ctor(options)
@@ -25,9 +25,8 @@ function Server:ctor(options)
     assert(not self.config.project_containers or self.container_project, "云端执行缺少项目绑定")
     self.owner, self.session_id = options.owner, options.session_id
     self.processes, self.sequence, self.closed, self.browser_used = {}, 0, false, false
-    self.launcher = assert(filesystem.realpath("../server_template/bin/process_launcher"))
-    log.info("agent.tools.runtime.server", "init", "session=%s sandbox=%s max_processes=%d timeout_ms=%d",
-        self.session_id, sandbox.platform(), self.config.max_processes, self.config.timeout_ms)
+    log.info("agent.tools.runtime.server", "init", "session=%s max_processes=%d timeout_ms=%d",
+        self.session_id, self.config.max_processes, self.config.timeout_ms)
 end
 
 -- 准备和执行在同一容器解析路径；控制进程只持有项目定位信息。
@@ -205,7 +204,7 @@ function Server:spawn(argv, cwd, tty, mode, timeout, dependencies, extra_env, ta
             project_name = self.container_project.project_name,
             task = task
         }))
-        local ok, handle = pcall(native.spawn, self.launcher, "/", {
+        local ok, handle = pcall(native.spawn, launcher, "/", {
             "/opt/skynet/server/server_template/bin/lua", "/opt/skynet/server/agent/deploy/project/client.lua", input
         }, { "PATH=/usr/bin:/bin" }, tty)
         if not ok then
@@ -218,7 +217,7 @@ function Server:spawn(argv, cwd, tty, mode, timeout, dependencies, extra_env, ta
     if mode ~= "require_escalated" then
         argv = sandbox.command(argv, self.root, dependencies, self.config)
     end
-    return native.spawn(self.launcher, cwd, argv, env, tty)
+    return native.spawn(launcher, cwd, argv, env, tty)
 end
 
 function Server:start(argv, cwd, tty, mode, timeout, run, record, dependencies, extra_env, task)
@@ -334,7 +333,7 @@ function Server:close()
             }
         }))
         if ok and input then
-            local spawned, handle = pcall(native.spawn, self.launcher, "/", {
+            local spawned, handle = pcall(native.spawn, launcher, "/", {
                 "/opt/skynet/server/server_template/bin/lua", "/opt/skynet/server/agent/deploy/project/client.lua", input
             }, { "PATH=/usr/bin:/bin" }, false)
             if spawned and handle then

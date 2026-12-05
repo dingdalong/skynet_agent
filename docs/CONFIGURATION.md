@@ -24,14 +24,15 @@
 
 ### 进程和镜像环境变量
 
-以下变量由使用它们的节点或构建镜像按需设置。以原生方式运行时，在对应进程的环境中设置。自定义容器部署时，由镜像或编排显式传入。
+以下变量由节点镜像或部署编排设置，在对应 Linux 容器内生效。
 
 | 变量 | 用途与生效范围 |
 | --- | --- |
 | `GATEWAY_HOST` | Gateway 的监听地址，未设置时为 `127.0.0.1`。日常 Compose 使用回环监听。 |
-| `MONGO_HOST` | 平台节点连接 MongoDB 的地址，未设置时为 `127.0.0.1`。日常 Compose 固定为回环地址，原生运行时可在进程环境中设置。 |
-| `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径。日常部署用镜像设置的 `/work`，该路径挂载项目工作卷。 |
-| `AGENT_SANDBOX_BACKEND` | 取 `native` 或 `landlock`。通用配置回退到 `native`，日常 Agent 镜像使用 `landlock`。 |
+| `MONGO_HOST` | 平台节点连接 MongoDB 的地址，默认 `127.0.0.1`。 |
+| `CLUSTER_KEY_FILE` | Gateway 和 App Center 使用的共享密钥文件，默认 `/cluster/gateway.key`。 |
+| `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work`。部署自定义项目工作卷时传入其容器内挂载路径。 |
+| `AGENT_SANDBOX_BACKEND` | 取 `bubblewrap` 或 `landlock`，其他值在启动时报错。通用配置回退到 `bubblewrap`，日常 Agent 镜像使用 `landlock`。 |
 | `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由部署脚本注入，`APP_SCHEMA` 在应用镜像中设置。 |
 
 ## 渠道与配置加载
@@ -48,7 +49,6 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | 配置                                | 可用值与含义                         |
 | ----------------------------------- | ------------------------------------ |
 | `runtime.control_port`              | 1–65535 的整数；控制台仅监听回环地址 |
-| `runtime.executable_search_path`    | 工具子进程的可执行文件搜索路径字符串 |
 | `database.service`                  | 本节点启动的数据库服务名，默认 `database.base` |
 | `cluster.port`、`cluster.peers`、`cluster.key_file`、`cluster.exposed` | 节点集群监听端口、对端节点表、共享密钥路径及暴露命令白名单 |
 | `protocol.agent_gateway_schema_dir` | 非空 schema 目录路径                 |
@@ -66,7 +66,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 
 平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和启动环境。`cluster-key` 卷供 App Center 和 Gateway 使用。
 
-App Center 使用 `client-packages` 卷保存待审和已批准的客户端包。容器内卷挂载位置由 `CLIENT_PACKAGE_ROOT` 指向，必须是安全的绝对路径。归档提取截止时间由 `app_center.client_package_timeout_ticks` 控制。
+App Center 使用 `client-packages` 卷保存待审和已批准的客户端包，默认挂载在 `/client-packages`。自定义挂载位置用 `CLIENT_PACKAGE_ROOT` 指定，必须是安全的绝对路径。归档提取截止时间由 `app_center.client_package_timeout_ticks` 控制。
 Gateway 通过 `GATEWAY_MAX_MESSAGE_BYTES` 配置已登录会话的单条业务消息上限，最小为 65536 字节。
 
 按 Agent 的 [Compose 清单](../server/agent/deploy/compose.yaml)（由根 `compose.yaml` 只读挂载到 App Center 的 `/manifests/agent/compose.yaml`），`<平台项目名>_agent-work` 卷挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，`web-host-bridge` 卷用于向隔离浏览器容器单向桥接本机 Web 宿主端口，两者均随应用组移除。临时项目与浏览器容器见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。

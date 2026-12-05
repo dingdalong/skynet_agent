@@ -1,5 +1,4 @@
 local filesystem = require("agent_filesystem")
-local sandbox = require("agent.sandbox")
 local workspace = require("agent.workspace")
 local cjson = require("cjson")
 local lfs = require("lfs")
@@ -128,7 +127,7 @@ skynet.start(function()
         end
         processes:close()
         remove(root)
-        print("工具进程验证通过: " .. sandbox.platform() .. " / 沙盒 / 越界阻止 / 沙盒外 / PTY / apply_patch")
+        print("工具进程验证通过: Linux 沙盒 / 越界阻止 / 沙盒外 / PTY / apply_patch")
     end, debug.traceback)
     if not ok then io.stderr:write(tostring(failure), "\n") end
     os.exit(ok and 0 or 1)
