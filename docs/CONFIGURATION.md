@@ -124,13 +124,10 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 | `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
 | `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |
-| `agent.permission.rules_enabled` | `true` 或 `false`；是否启用规则拦截                            |
-| `agent.permission.deny_patterns` | 可选字符串数组；每项为有效 Lua pattern，用于禁止规则           |
 | `agent.permission.timeout_ticks` | 1–12000 的整数；独立权限判断超时                               |
 
 所有 `_ticks` 字段单位为厘秒，工具执行的 `timeout_ms` 单位为毫秒。工具调用次数不设上限。
-规则只能阻止动作，通过规则后仍逐次调用独立权限模型；拒绝、失败或判断无效均不执行工具，
-也不转交人工审批。关闭规则拦截不会关闭模型判断或工作区容器隔离。
+权限判断按风险分级执行：工作区内不含删除的 `apply_patch` 与 `browser` 中除 `navigate`、`evaluate` 以外的交互动作直接免检放行，其余受审动作由独立权限模型以结构化输出（`json_schema`）自动判断；拒绝、失败或判断无效均不执行工具，也不转交人工审批。
 
 所有工具统一在项目工作区容器内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，出站 TCP 端口受 `AGENT_TOOL_TCP_PORTS` 白名单限制（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。
 项目文件独立保留在磁盘卷，不随清空聊天历史或服务端重启自动删除。

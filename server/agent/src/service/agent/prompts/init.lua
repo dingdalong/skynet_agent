@@ -74,10 +74,6 @@ function Prompts.initial_messages(templates, facts)
         if config.max_output_bytes then
             environment[#environment + 1] = "进程输出字节上限: " .. config.max_output_bytes
         end
-        local permission = facts.permission or {}
-        if permission.rules_enabled ~= nil then
-            environment[#environment + 1] = "拒绝规则: " .. (permission.rules_enabled and "启用" or "关闭")
-        end
     end
     environment[#environment + 1] = "</environment_context>"
     messages[#messages + 1] = { role = "developer", source = "app", content = table.concat(environment, "\n") }

@@ -64,6 +64,7 @@ Browser.spec = {
             timeout_ms = { type = "integer" },
             max_elements = { type = "integer" },
             clear = { type = "boolean" },
+            reason = { type = "string" },
         },
         required = { "action" },
         additionalProperties = false
@@ -110,6 +111,7 @@ function Browser.prepare(action)
     local op = args.action
     assert(valid_actions[op], "不支持的浏览器操作: " .. tostring(op))
     action.cwd = action.workspace
+    action.needs_permission = (op == "navigate" or op == "evaluate")
     if op == "navigate" then
         action.browser_url = validate_url(args.url)
     elseif op == "click" or op == "hover" then

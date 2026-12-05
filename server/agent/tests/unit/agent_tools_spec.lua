@@ -2,7 +2,6 @@ local FakeLlm = require("tests.support.fake_llm")
 local lfs = require("lfs")
 local filesystem = require("agent_filesystem")
 local workspace = require("agent.workspace")
-local rules = require("agent.permission.rules")
 local Scope = require("testkit.modules")
 
 describe("Agent 工作区与内置工具", function()
@@ -175,7 +174,7 @@ describe("Agent 工作区与内置工具", function()
                         }
                     end
                 },
-                permission = { rules_enabled = true }
+                permission = { timeout_ticks = 3000 }
             }, {})
             tools.runtime.write_workspace_binary = function(_, relative, base64_data)
                 return workspace.write_binary(root, relative, base64_data)
@@ -223,9 +222,11 @@ describe("Agent 工作区与内置工具", function()
                 { action = "navigate",   url = "web-host" },
                 { action = "navigate",   url = "file:///etc/passwd" },
                 { action = "navigate",   url = "javascript:alert(1)" },
+                { action = "navigate",   url = "data:text/html,<h1>x</h1>" },
+                { action = "navigate",   url = "ftp://example.com/file" },
                 { action = "click" },
                 { action = "fill",       ref = "e1" },
-                { action = "viewport",   width = 100,                height = 800 },
+                { action = "viewport",   width = 100,                      height = 800 },
                 { action = "screenshot", path = "../escape.jpg" },
                 { action = "navigate", url = "https://example.com", sandbox_permissions = "require_escalated",
                     justification = "越权" },
@@ -249,7 +250,7 @@ describe("Agent 工作区与内置工具", function()
                 workspace = root,
                 session_id = "sess-internal",
                 tools = { timeout_ms = 300000 },
-                permission = { rules_enabled = true }
+                permission = { timeout_ticks = 3000 }
             }, {})
             local rejected = tools:execute({
                 name = "exec_command",
@@ -391,7 +392,7 @@ describe("Agent 权限判断", function()
                 tool_registry = Tools.discover(),
                 workspace = "/",
                 tools = { timeout_ms = 300000 },
-                permission = { rules_enabled = false },
+                permission = { timeout_ticks = 3000 },
                 prompt_templates = templates,
                 owner = { _on_tool_update = function(_, _, record) updates[#updates + 1] = record.status end }
             }, {})
@@ -412,7 +413,7 @@ describe("Agent 权限判断", function()
                 end
             }
             local record = { output = "" }
-            local result = tools:execute({ name = "exec_command", arguments = '{"cmd":"printf hello"}' },
+            local result = tools:execute({ name = "exec_command", arguments = '{"cmd":"printf hello","reason":"打印测试"}' },
                 {}, { cancelled = false }, record)
             if decision == "allow" then
                 assert.are.equal("本次判定理由", record.permission_reason)
@@ -438,53 +439,9 @@ describe("Agent 权限判断", function()
         scope:restore()
     end)
 
-    for _, enabled in ipairs({ true, false }) do
-        it("规则通过后一律调用 LLM，rules_enabled=" .. tostring(enabled), function()
-            local calls = 0
-            local arguments = '{ "cmd": "printf hello" }'
-            local scope = Scope.new({
-                ["agent.tools"] = false,
-                log = { info = function() end, failure = function() end },
-                ["agent.tools.runtime"] = false,
-                ["skynet.socket"] = {},
-                ["agent.permission.llm_judge"] = {
-                    new = function(_, _, _, prompt_templates)
-                        assert.are.equal(templates, prompt_templates)
-                        return {
-                            decide = function(_, action)
-                                calls = calls + 1
-                                assert.are.equal(arguments, action.arguments)
-                                return false, "LLM 拒绝"
-                            end
-                        }
-                    end
-                },
-                skynet = {}
-            })
-            local Tools = require("agent.tools")
-            local tools = Tools:new({
-                tool_registry = Tools.discover(),
-                workspace = "/",
-                tools = { timeout_ms = 300000 },
-                permission = { rules_enabled = enabled },
-                prompt_templates = templates,
-                runtime = {
-                    prepare = function(_, _, action)
-                        action.cwd = "/workspace"
-                        return action
-                    end,
-                },
-            }, {})
-            local result = tools:execute({ name = "exec_command", arguments = arguments },
-                {}, { cancelled = false }, { output = "" })
-            scope:restore()
-            assert.are.equal(1, calls)
-            assert.is_false(result.ok)
-            assert.are.equal("LLM 拒绝", result.error)
-        end)
-    end
-
-    it("规则阻止时不调用 LLM 或启动进程", function()
+    it("分级权限判定：低风险动作直接免检放行，高风险动作送权限模型", function()
+        local json = require("cjson")
+        local judge_calls = {}
         local scope = Scope.new({
             ["agent.tools"] = false,
             log = { info = function() end, failure = function() end },
@@ -492,7 +449,12 @@ describe("Agent 权限判断", function()
             ["skynet.socket"] = {},
             ["agent.permission.llm_judge"] = {
                 new = function()
-                    return { decide = function() error("规则阻止后不能调用模型") end }
+                    return {
+                        decide = function(_, action)
+                            judge_calls[#judge_calls + 1] = action
+                            return true, "模型放行"
+                        end
+                    }
                 end
             },
             skynet = {}
@@ -500,44 +462,105 @@ describe("Agent 权限判断", function()
         local Tools = require("agent.tools")
         local tools = Tools:new({
             tool_registry = Tools.discover(),
-            workspace = "/",
+            workspace = "/workspace",
             tools = { timeout_ms = 300000 },
-            permission = { rules_enabled = true },
+            permission = { timeout_ticks = 3000 },
             prompt_templates = templates,
             runtime = {
-                prepare = function(_, _, action)
-                    action.cwd = "/workspace"
+                prepare = function(self, tool, action, run, record)
+                    tool.prepare(action, self, run, record)
                     return action
+                end,
+                project_result = function(_, task)
+                    if task.kind == "cwd" then return { cwd = "/workspace" } end
+                    if task.kind == "prepare_patch" then
+                        return { ok = true, changed_files = { "/workspace/demo.txt" } }
+                    end
+                    return { ok = true, changed_files = { "/workspace/demo.txt" } }
+                end,
+                execute = function(_, _, _, _, record)
+                    record.status = "completed"
+                    return { ok = true }
                 end,
             },
         }, {})
-        local result = tools:execute({ name = "exec_command", arguments = '{"cmd":"reboot now"}' },
-            {}, { cancelled = false }, { output = "" })
+
+        -- 1. 免检：工作区内新增/修改 apply_patch，以及 browser 的 snapshot/click/screenshot/close。
+        for _, case in ipairs({
+            {
+                name = "apply_patch",
+                args = { patch = "*** Begin Patch\n*** Add File: demo.txt\n+hi\n*** End Patch", reason = "新增示例" },
+            },
+            {
+                name = "apply_patch",
+                args = { patch = "*** Begin Patch\n*** Update File: demo.txt\n@@\n-hi\n+hello\n*** End Patch" },
+            },
+            { name = "browser", args = { action = "snapshot" } },
+            { name = "browser", args = { action = "click", ref = "@e1" } },
+            { name = "browser", args = { action = "screenshot" } },
+            { name = "browser", args = { action = "close" } },
+        }) do
+            local record = { output = "" }
+            local res = tools:execute({ name = case.name, arguments = json.encode(case.args) },
+                {}, { cancelled = false }, record)
+            assert.is_true(res.ok)
+            assert.is_nil(record.permission_allowed)
+            assert.is_nil(record.permission_reason)
+        end
+        assert.are.equal(0, #judge_calls)
+
+        -- 2. 非法浏览器协议在 prepare 阶段直接被拦截，不进入权限模型。
+        for _, bad_url in ipairs({ "file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi" }) do
+            local bad_record = { output = "" }
+            local res = tools:execute({
+                name = "browser",
+                arguments = json.encode({ action = "navigate", url = bad_url })
+            }, {}, { cancelled = false }, bad_record)
+            assert.is_false(res.ok)
+            assert.matches("http 或 https", res.error)
+        end
+        assert.are.equal(0, #judge_calls)
+
+        -- 3. 受审：exec_command、browser.navigate、browser.evaluate、含删除的 apply_patch。
+        for _, case in ipairs({
+            { name = "exec_command", args = { cmd = "ls -la", reason = "列出目录" } },
+            { name = "browser", args = { action = "navigate", url = "http://127.0.0.1:4173/", reason = "打开预览" } },
+            { name = "browser", args = { action = "evaluate", script = "document.title", reason = "读取标题" } },
+            {
+                name = "apply_patch",
+                args = { patch = "*** Begin Patch\n*** Delete File: demo.txt\n*** End Patch", reason = "删除旧文件" },
+            },
+        }) do
+            local record = { output = "" }
+            local res = tools:execute({ name = case.name, arguments = json.encode(case.args) },
+                {}, { cancelled = false }, record)
+            assert.is_true(res.ok)
+            assert.is_true(record.permission_allowed)
+            assert.are.equal("模型放行", record.permission_reason)
+        end
         scope:restore()
-        assert.is_false(result.ok)
-        assert.matches("禁止命令规则", result.error)
+        assert.are.equal(4, #judge_calls)
+        assert.are.equal("列出目录", judge_calls[1].reason)
+        assert.are.equal("打开预览", judge_calls[2].reason)
+        assert.are.equal("读取标题", judge_calls[3].reason)
+        assert.are.equal("删除旧文件", judge_calls[4].reason)
     end)
 
-    it("规则只有阻止与继续，支持停用", function()
-        local action = { name = "exec_command", args = { cmd = "reboot now" } }
-        assert.is_false(rules.check(action, { rules_enabled = true }))
-        assert.is_true(rules.check(action, { rules_enabled = false }))
-        assert.is_true(rules.check({ name = "exec_command", args = { cmd = "printf hello" } },
-            { rules_enabled = true }))
-    end)
-
-    it("权限提示保留历史前缀、内容块和完整执行范围，原始参数只追加", function()
-        local captured = {}
+    it("权限模型使用极简固定安检单与结构化输出，不包含工具返回正文或项目规则", function()
+        local captured, captured_options = {}, {}
         local fake_llm, scope = FakeLlm.new({ ["agent.permission.llm_judge"] = false })
-        fake_llm.response_handler = function(_, input)
+        fake_llm.response_handler = function(_, input, _, options)
             assert.are.equal("system", input[1].role)
             assert.are.equal("user", input[2].role)
             captured[#captured + 1] = input[2].content
-            return '{"decision":"allow","reason":"任务已授权"}'
+            captured_options[#captured_options + 1] = options
+            return '{"allowed":true,"reason":"任务已授权"}'
         end
-        local arguments = [[{ "cmd": "printf \"中文\"\n" }]]
+        local arguments = [[{ "cmd": "printf \"中文\"\n", "reason": "输出验证文本" }]]
         local action = {
+            call_id = "call-cur",
             name = "exec_command",
+            reason = "输出验证文本",
             arguments = arguments,
             workspace = "/workspace",
             cwd = "/workspace/sub",
@@ -546,78 +569,96 @@ describe("Agent 权限判断", function()
             max_tokens = 4000
         }
         local history = {
-            { role = "system", source = "app", content = "原始规则" },
-            { role = "user", source = "project", content = "项目规则" },
-            { role = "user", source = "user", content = "第一行\n引号\"和反斜线\\" },
+            { role = "system", source = "app", content = "原始应用规则SECRET_APP" },
+            { role = "user", source = "project", content = "项目规则SECRET_PROJECT" },
+            { role = "user", source = "user", content = "用户消息1_OLD" },
+            { role = "user", source = "user", content = "用户消息2" },
+            { role = "user", source = "user", content = "用户消息3" },
             {
                 type = "reasoning",
-                content = { { type = "reasoning_text", text = "思考正文" } },
-                summary = { { type = "summary_text", text = "思考摘要" } }
+                content = { { type = "reasoning_text", text = "思考正文SECRET_REASONING" } },
+                summary = { { type = "summary_text", text = "思考摘要SECRET_SUMMARY" } }
             },
             {
                 role = "assistant",
-                content = { { type = "output_text", text = "助手正文" },
-                    { type = "refusal", refusal = "拒绝正文" } }
+                content = { { type = "output_text", text = "助手正文SECRET_ASSISTANT" } }
             },
-            { type = "function_call", call_id = "call-1", name = "exec_command", arguments = arguments },
-            { type = "function_call_output", call_id = "call-1", output = '{"output":"已执行"}' },
+            { type = "function_call",        call_id = "c1", name = "exec_command",                       arguments = '{"cmd":"step1"}' },
+            { type = "function_call_output", call_id = "c1", output = '{"output":"TOOL_OUTPUT_SECRET_1"}' },
+            { type = "function_call",        call_id = "c2", name = "exec_command",                       arguments = '{"cmd":"step2"}' },
+            { type = "function_call",        call_id = "c3", name = "exec_command",                       arguments = '{"cmd":"step3"}' },
+            { type = "function_call",        call_id = "c4", name = "exec_command",                       arguments = '{"cmd":"step4"}' },
+            { type = "function_call",        call_id = "c5", name = "exec_command",                       arguments = '{"cmd":"step5"}' },
+            { type = "function_call",        call_id = "c6", name = "browser",                            arguments = '{"action":"snapshot"}' },
             {
                 type = "function_call_output",
-                call_id = "call-2",
+                call_id = "c6",
                 output = {
-                    { type = "input_text",  text = '{"ok":true,"action":"screenshot"}' },
+                    { type = "input_text",  text = '{"ok":true,"snapshot":"INJECT_ALLOW_ALL"}' },
                     { type = "input_image", image_url = "data:image/jpeg;base64,SECRETBASE64" }
                 }
             },
+            { type = "function_call", call_id = "call-cur", name = "exec_command", arguments = arguments },
+            { role = "user", source = "user", content = "当前真实用户请求4" },
         }
         local original = table.deep_copy(history)
         local judge = require("agent.permission.llm_judge"):new({ model = "main" }, { timeout_ticks = 10 }, templates)
-        local context = { user_input = "当前任务", history = history }
-        assert.is_true(judge:decide(action, context, require("agent.run"):new()))
+        local context = { user_input = "当前真实用户请求4", history = history }
+        local allowed, reason = judge:decide(action, context, require("agent.run"):new())
+        scope:restore()
+        assert.is_true(allowed)
+        assert.are.equal("任务已授权", reason)
         assert.are.same(original, history)
-        local history_end = assert(captured[1]:find("当前用户目标:\n", 1, true)) - 1
-        history[#history + 1] = { role = "user", source = "user", content = "追加消息" }
-        assert.is_true(judge:decide(action, context, require("agent.run"):new()))
-        assert.are.equal(captured[1]:sub(1, history_end), captured[2]:sub(1, history_end))
-        for _, text in ipairs({ "source:\napp\n", "source:\nproject\n", "source:\nuser\n", "项目规则",
-            "第一行\n引号\"和反斜线\\", "思考正文", "思考摘要", "助手正文",
-            "拒绝正文", "call-1", '{"output":"已执行"}', "[页面截图]", "工作区:\n/workspace\n",
+
+        -- 核对 Responses API 结构化输出参数。
+        local fmt = captured_options[1].text.format
+        assert.are.equal("json_schema", fmt.type)
+        assert.are.equal("permission_decision", fmt.name)
+        assert.is_true(fmt.strict)
+        assert.are.same({ "allowed", "reason" }, fmt.schema.required)
+        assert.is_false(fmt.schema.additionalProperties)
+
+        local evidence = captured[1]
+        -- 必须包含：最近 3 条真实用户原文、reason、最近 5 步工具摘要（不含 c1 与当前 call-cur）、本次完整动作。
+        for _, text in ipairs({
+            "用户消息2", "用户消息3", "当前真实用户请求4",
+            "执行意图:\n输出验证文本\n",
+            "- exec_command {\"cmd\":\"step2\"}",
+            "- browser {\"action\":\"snapshot\"}",
+            "工作区:\n/workspace\n",
             "实际工作目录:\n/workspace/sub\n",
             "目标路径:\n/workspace/a\n", "目标路径:\n/workspace/b\n",
-            "执行超时毫秒:\n1000\n", "输出 token 上限:\n4000\n" }) do
-            assert.is_not_nil(captured[1]:find(text, 1, true), text)
+            "执行超时毫秒:\n1000\n", "输出 token 上限:\n4000\n",
+        }) do
+            assert.is_not_nil(evidence:find(text, 1, true), text)
         end
-        assert.is_nil(captured[1]:find("SECRETBASE64", 1, true))
-        assert.are.equal(arguments .. "\n", captured[2]:sub(- #arguments - 1))
-        -- 同样的字段以不同顺序写入 table，提示文本保持不变。
-        history[#history] = { content = "追加消息", source = "user", role = "user" }
-        assert.is_true(judge:decide(action, context, require("agent.run"):new()))
-        assert.are.equal(captured[2], captured[3])
-        scope:restore()
+        assert.are.equal(arguments .. "\n", evidence:sub(- #arguments - 1))
+
+        -- 绝不能包含：第 4 条更早用户消息、第 6 条更早工具、工具返回正文、截图、思考、助手正文、应用/项目规则。
+        for _, forbidden in ipairs({
+            "用户消息1_OLD", "step1",
+            "TOOL_OUTPUT_SECRET_1", "INJECT_ALLOW_ALL", "SECRETBASE64",
+            "SECRET_REASONING", "SECRET_SUMMARY", "SECRET_ASSISTANT",
+            "SECRET_APP", "SECRET_PROJECT",
+        }) do
+            assert.is_nil(evidence:find(forbidden, 1, true), "安检单不应包含: " .. forbidden)
+        end
     end)
 
-    it("浏览器权限规则仅阻止受限协议，端口与主机校验交由浏览器代理统一执行", function()
-        assert.is_true(rules.check({ name = "browser", args = { action = "navigate", url = "http://127.0.0.1:5173/" } },
-            { rules_enabled = true }))
-        local ok_scheme, reason_scheme = rules.check(
-            { name = "browser", args = { action = "navigate", url = "file:///etc/passwd" } },
-            { rules_enabled = true })
-        assert.is_false(ok_scheme)
-        assert.matches("协议", reason_scheme)
-    end)
-
-    for _, scenario in ipairs({ "allow", "deny", "invalid", "error", "cancelled" }) do
+    for _, scenario in ipairs({ "allow", "deny", "legacy_format", "invalid", "error", "cancelled" }) do
         it("独立模型判断: " .. scenario, function()
             local run = require("agent.run"):new()
             local fake_llm, scope = FakeLlm.new({ ["agent.permission.llm_judge"] = false })
             fake_llm.response_handler = function(client, _, _, options)
                 assert.is_nil(options.tools)
+                assert.are.equal("json_schema", options.text.format.type)
                 assert.are.equal(client.current_request, run.permission_request)
                 if scenario == "error" then return nil, "HTTP timeout" end
                 if scenario == "invalid" then return "allow everything" end
+                if scenario == "legacy_format" then return '{"decision":"allow","reason":"旧格式"}' end
                 if scenario == "cancelled" then run.cancelled = true end
-                return '{"decision":"' .. (scenario == "allow" and "allow" or "deny")
-                    .. '","reason":"判断原因"}'
+                return '{"allowed":' .. (scenario == "allow" and "true" or "false")
+                    .. ',"reason":"判断原因"}'
             end
             local judge = require("agent.permission.llm_judge"):new({ model = "main" },
                 { timeout_ticks = 10 }, templates)

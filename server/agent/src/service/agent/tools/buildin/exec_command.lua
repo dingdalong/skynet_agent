@@ -15,6 +15,7 @@ Bash.spec = {
             workdir = { type = "string" },
             timeout_ms = { type = "integer" },
             max_output_tokens = { type = "integer" },
+            reason = { type = "string" },
         },
         required = { "cmd" },
         additionalProperties = false
@@ -25,6 +26,7 @@ function Bash.prepare(action, runtime, run)
     local args = action.args
     assert(args.cmd:match("%S") and #args.cmd <= 65536, "命令为空或过长")
     action.cwd = runtime:project_result({ kind = "cwd", cwd = args.workdir or "." }, run).cwd
+    action.needs_permission = true
 end
 
 function Bash.execute(action, runtime, run, record)

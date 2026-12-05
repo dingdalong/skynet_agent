@@ -45,6 +45,10 @@ function Arguments.prepare(tool, args, root, config)
     end
     for _, key in ipairs(spec.parameters.required or {}) do assert(args[key] ~= nil, "缺少工具参数: " .. key) end
     local action = { name = spec.name, args = args, workspace = root }
+    if type(args.reason) == "string" then
+        local trimmed = args.reason:match("^%s*(.-)%s*$")
+        if trimmed ~= "" then action.reason = trimmed end
+    end
     if spec.parameters.properties.max_output_tokens then
         action.max_tokens = number(args, "max_output_tokens", 4000, 1, 16384)
     end

@@ -2,7 +2,6 @@ local class = require("class")
 local cjson = require("cjson")
 local Arguments = require("agent.tools.arguments")
 local Judge = require("agent.permission.llm_judge")
-local rules = require("agent.permission.rules")
 local log = require("log")
 
 local TOOL_DISPLAY_BUDGET = 32 * 1024
@@ -26,9 +25,7 @@ local builtin_modules = {
 ---@field max_output_bytes integer
 
 ---@class agent.PermissionConfig
----@field rules_enabled boolean
 ---@field timeout_ticks integer
----@field deny_patterns string[]?
 
 ---@class agent.ToolCall
 ---@field id string
@@ -264,24 +261,29 @@ function Tools:execute(call, context, run, record)
         local tool = assert(self.registry.by_name[call.name], "未知工具: " .. tostring(call.name))
         local action = Arguments.prepare(tool, args, self.root, self.config)
         action = self.runtime:prepare(tool, action, run, record)
+        action.call_id = call.call_id or call.id
         action.arguments = call.arguments
         record.working_directory = action.cwd or self.root
-        record.status = "judging"
-        self:publish(run, record)
-        local allowed, reason = rules.check(action, self.permission)
-        if allowed then allowed, reason = self.judge:decide(action, context, run) end
-        -- 判定期间任务已停止：工具不会执行，不记录判定结果
-        if run.cancelled then
+        if action.needs_permission ~= false then
+            record.status = "judging"
+            self:publish(run, record)
+            local allowed, reason = self.judge:decide(action, context, run)
+            -- 判定期间任务已停止：工具不会执行，不记录判定结果
+            if run.cancelled then
+                record.status = "cancelled"
+                return { ok = false, error = "任务已停止" }
+            end
+            -- 记录权限最终判定结果与理由，供客户端展示
+            record.permission_allowed, record.permission_reason = allowed, reason
+            if not allowed then
+                record.status = "denied"
+                log.info("agent.permission", "denied", "session=%s tool=%s reason=%s",
+                    self.session_id or "", call.name, reason)
+                return { ok = false, error = reason }
+            end
+        elseif run.cancelled then
             record.status = "cancelled"
             return { ok = false, error = "任务已停止" }
-        end
-        -- 记录权限最终判定结果与理由，供客户端展示
-        record.permission_allowed, record.permission_reason = allowed, reason
-        if not allowed then
-            record.status = "denied"
-            log.info("agent.permission", "denied", "session=%s tool=%s reason=%s",
-                self.session_id or "", call.name, reason)
-            return { ok = false, error = reason }
         end
         record.status = "running"
         self:publish(run, record)

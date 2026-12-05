@@ -42,15 +42,7 @@ function Schema.validate(config, loader)
     loader.integer_field(tools.max_processes, "agent.tools.max_processes", 1, 64)
     loader.integer_field(tools.max_output_bytes, "agent.tools.max_output_bytes", 4096, 4194304)
     local permission = loader.table_field(agent.permission, "agent.permission")
-    loader.boolean_field(permission.rules_enabled, "agent.permission.rules_enabled")
     loader.integer_field(permission.timeout_ticks, "agent.permission.timeout_ticks", 1, 12000)
-    if permission.deny_patterns then
-        loader.table_field(permission.deny_patterns, "agent.permission.deny_patterns")
-        for _, pattern in ipairs(permission.deny_patterns) do
-            loader.string_field(pattern, "agent.permission.deny_patterns[]")
-            assert(pcall(string.match, "", pattern), "权限规则必须是有效的 Lua pattern")
-        end
-    end
     local llm = loader.table_field(agent.llm, "agent.llm")
     loader.integer_field(llm.request_timeout_ticks, "agent.llm.request_timeout_ticks", 1)
 end

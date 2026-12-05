@@ -127,13 +127,26 @@ done
 daily_provider | probe agent_gateway_probe configure_models
 if ! probe agent_gateway_probe live_tools >"$evidence/tools.log" 2>&1; then cat "$evidence/tools.log"; exit 1; fi
 cat "$evidence/tools.log"
-permission_run=$(sed -n 's/.*独立权限模型运行 \(run-[a-zA-Z0-9-]*\)$/\1/p' "$evidence/tools.log")
-if grep -q '独立权限模型运行' "$evidence/tools.log"; then
-    test -n "$permission_run"
+permission_line=$(grep '独立权限模型运行' "$evidence/tools.log" | tail -n 1 || true)
+if [ -n "$permission_line" ]; then
+    permission_run=$(printf '%s\n' "$permission_line" | sed -n 's/.*独立权限模型运行 \(run-[a-zA-Z0-9-]*\).*/\1/p')
+    expected_judged=$(printf '%s\n' "$permission_line" | sed -n 's/.*judged=\([0-9][0-9]*\).*/\1/p')
+    test -n "$permission_run" && test -n "$expected_judged"
     docker logs "$COMPOSE_PROJECT_NAME-app-agent" >"$evidence/llm.log" 2>&1
-    awk -v run="run=$permission_run" '
-        { for (i=2; i<NF; i++) if ($i==run && $(i+1) ~ /^model=/) models[$(i-1)]=$(i+1) }
-        END { exit !(models["purpose=main"] && models["purpose=permission"] && models["purpose=main"]!=models["purpose=permission"]) }
-    ' "$evidence/llm.log" || { echo '同一轮对话的独立权限模型用量记录校验失败' >&2; exit 1; }
+    awk -v run="run=$permission_run" -v expected="$expected_judged" '
+        {
+            for (i=2; i<NF; i++) {
+                if ($i==run && $(i+1) ~ /^model=/) {
+                    models[$(i-1)]=$(i+1)
+                    counts[$(i-1)]++
+                }
+            }
+        }
+        END {
+            exit !(models["purpose=main"] && models["purpose=permission"] &&
+                models["purpose=main"]!=models["purpose=permission"] &&
+                counts["purpose=permission"] == expected + 0)
+        }
+    ' "$evidence/llm.log" || { echo '同一轮对话的独立权限模型用量或免检调用次数校验失败' >&2; exit 1; }
 fi
 probe agent_gateway_probe live

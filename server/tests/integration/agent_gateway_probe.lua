@@ -518,18 +518,28 @@ function M.run(config)
             local session = client:send_message(nil, prompt, 16000)
             local result = last(session)
             support.equal(result.status, enum.message_status.completed)
-            local calls = {}
+            local calls, exempt_count, judged_count = {}, 0, 0
             for _, call in ipairs(result.tool_calls) do
                 assert(call.status == "completed", call.name .. " " .. call.status .. " " .. (call.error or ""))
-                assert(call.permission_allowed, "缺少工具的权限判断")
+                if call.name == "apply_patch" then
+                    assert(call.permission_allowed == nil, "工作区内不含删除的 apply_patch 应直接免检放行")
+                    exempt_count = exempt_count + 1
+                else
+                    assert(call.permission_allowed == true, "受审工具缺少权限允许结果")
+                    assert(type(call.permission_reason) == "string" and call.permission_reason ~= "",
+                        "受审工具缺少权限判定理由")
+                    judged_count = judged_count + 1
+                end
                 calls[call.name] = call
             end
+            assert(exempt_count >= 1 and judged_count >= 1, "应同时覆盖免检与受审工具")
             if alternate then
                 local history = client:request("AgentSessionHistoryReq", { session_id = session.id }).chat_session
                 support.equal(history.model_id, provider.default_model_id)
                 support.equal(history.permission_model_id, alternate)
                 permission_model(original)
-                print("独立权限模型运行 " .. result.run_id)
+                print(string.format("独立权限模型运行 %s exempt=%d judged=%d", result.run_id, exempt_count,
+                    judged_count))
             end
             local patch = assert(calls.apply_patch, "缺少补丁记录")
             assert(table.concat(patch.changed_files, "\n"):find("probe.txt", 1, true), "缺少实际修改的文件")

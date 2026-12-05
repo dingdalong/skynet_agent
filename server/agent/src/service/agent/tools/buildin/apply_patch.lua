@@ -1,3 +1,4 @@
+local workspace = require("agent.workspace")
 local Patch = {}
 
 Patch.spec = {
@@ -10,14 +11,32 @@ Patch.spec = {
         type = "object",
         properties = {
             patch = { type = "string" },
+            reason = { type = "string" },
         },
         required = { "patch" },
         additionalProperties = false
     }
 }
 
+local function has_delete_operation(text)
+    if type(text) ~= "string" then return false end
+    return ("\n" .. text):find("\n%*%*%* Delete File: ") ~= nil
+end
+
+local function has_outside_path(paths, root)
+    if type(paths) ~= "table" or type(root) ~= "string" or root == "" then return false end
+    for _, path in ipairs(paths) do
+        if type(path) == "string" and path ~= "" then
+            local resolved = workspace.resolve(path, root)
+            if not workspace.inside(resolved, root) then return true end
+        end
+    end
+    return false
+end
+
 function Patch.prepare(action, runtime, run)
     action.paths = runtime:project_result({ kind = "prepare_patch", patch = action.args.patch }, run).changed_files
+    action.needs_permission = has_delete_operation(action.args.patch) or has_outside_path(action.paths, action.workspace)
 end
 
 function Patch.execute(action, runtime, run, record)

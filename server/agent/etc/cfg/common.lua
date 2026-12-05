@@ -15,7 +15,7 @@ defaults.agent = {
         max_processes = 8,
         max_output_bytes = 1048576,
     },
-    permission = { rules_enabled = true, timeout_ticks = 3000 },
+    permission = { timeout_ticks = 3000 },
     max_message_length = 20000,
     session_title_length = 24,
     llm = {
