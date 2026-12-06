@@ -1,15 +1,12 @@
 local class = require("class")
 local skynet = require("skynet")
-local queue = require("skynet.queue")
 local socket = require("skynet.socket")
 local websocket = require("http.websocket")
 local httpd = require("http.httpd")
 local sockethelper = require("http.sockethelper")
-local Fragments = require("network.fragments")
 local Frame = require("network.frame")
 local Protocol = require("network.protocol")
 local HttpAuth = require("http_auth")
-local username = require("username")
 local crypt = require("skynet.crypt")
 local rpc = require("rpc")
 local log = require("log")
@@ -22,8 +19,6 @@ local config = require("etc.cfg").agent_gateway
 ---@field authenticated boolean 是否已完成登录并绑定到 .router
 ---@field username string? 所属用户名
 ---@field last_message_id integer 最近一次收到的请求编号
----@field write_queue function 串行写队列
----@field fragments table 分片重组缓冲
 ---@field timer table 登录超时状态
 
 ---@class websocket.Websocket
@@ -69,7 +64,6 @@ function Websocket:_detach(connection)
     end
     self.connections[connection.id] = nil
     connection.timer.done = true
-    connection.fragments = {}
     if connection.authenticated and connection.username then
         rpc.send(self.router, "disconnect", connection.username, connection.id)
     end
@@ -100,49 +94,38 @@ function Websocket:close_connection(context, id, code, reason)
 end
 
 ---@param connection network.Connection
----@param payload string
----@return boolean
-function Websocket:_write(connection, payload)
-    return connection.write_queue(function()
-        if self.connections[connection.id] ~= connection then
-            return false
-        end
-        local ok, err = pcall(Fragments.write, payload, config.socket.max_message_bytes, function(part)
-            websocket.write(connection.fd, part, "binary")
-        end)
-        if not ok then
-            log.failure("websocket", "write connection=" .. connection.id, err)
-            self:_close(connection, error_code.websocket_internal_error, "业务消息发送失败")
-            return false
-        end
-        return self.connections[connection.id] == connection
-    end)
-end
-
----@param connection network.Connection
 ---@param message_id integer
 ---@param app_id string
 ---@param kind integer
 ---@param body string
 ---@return boolean
 function Websocket:_write_frame(connection, message_id, app_id, kind, body)
-    if #body + #app_id + 6 > config.socket.max_message_bytes then
-        local reason = "业务消息超过网关上限 " .. config.socket.max_message_bytes .. " 字节"
+    if self.connections[connection.id] ~= connection then
+        return false
+    end
+    local total = #body + #app_id + 6
+    if total > Frame.max_bytes then
+        log.failure("websocket", "oversized connection=" .. connection.id .. " app=" .. app_id,
+            string.format("kind=%d bytes=%d limit=%d", kind, total, Frame.max_bytes))
         if kind ~= Frame.response then
-            self:_close(connection, 1009, reason)
             return false
         end
-        kind, body = Frame.routing_error, string.char(error_code.invalid_param) .. reason
+        kind, body = Frame.routing_error, string.char(error_code.invalid_param)
+            .. "业务消息超过单帧上限 " .. Frame.max_bytes .. " 字节"
     end
     local encoded, payload = pcall(Frame.pack, kind, message_id, app_id, body)
     if not encoded then
         log.failure("websocket", "encode connection=" .. connection.id .. " app=" .. app_id, payload)
-    end
-    if not encoded or not self:_write(connection, payload) then
         self:_close(connection, error_code.websocket_internal_error, "服务端响应失败")
         return false
     end
-    return true
+    local ok, err = pcall(websocket.write, connection.fd, payload, "binary")
+    if not ok then
+        log.failure("websocket", "write connection=" .. connection.id, err)
+        self:_close(connection, error_code.websocket_internal_error, "业务消息发送失败")
+        return false
+    end
+    return self.connections[connection.id] == connection
 end
 
 ---@param context base.CommandContext
@@ -193,26 +176,11 @@ function Websocket:_handle_login(connection, message_id, app_id, body)
         return
     end
     local ok, name, args = pcall(self.codec.decode_body, self.codec, body, "Req")
-    if ok and name == "LoginRegistrationStatusReq" then
-        local code, result = rpc.call(".user_manager", "registration_status")
-        if self.connections[connection.id] ~= connection then return end
-        local response = self.codec:encode_body("LoginRegistrationStatusRes", code == error_code.succ and result or {
-            ret = error_code.call_fail,
-            error = { message = "暂时无法读取注册状态", retryable = true },
-        })
-        self:_write_frame(connection, message_id, "login", Frame.response, response)
-        return
-    end
-    if not ok or name ~= "LoginReq" then
+    if not ok or name ~= "LoginReq" or type(args.ticket) ~= "string" or args.ticket == "" then
         self:_fail_login(connection, message_id, error_code.invalid_param, "无效登录请求")
         return
     end
-    local user_name = username.normalize(args.username)
-    if not user_name then
-        self:_fail_login(connection, message_id, error_code.invalid_param, "用户名须为 1–32 个字符")
-        return
-    end
-    local code, login = rpc.call(".user_manager", "login", user_name, args)
+    local code, login = rpc.call(".user_manager", "login", args.ticket)
     if self.connections[connection.id] ~= connection then return end
     if code ~= error_code.succ or not login then
         self:_fail_login(connection, message_id, error_code.call_fail, "暂时无法确认用户身份")
@@ -249,8 +217,6 @@ function Websocket:_handle_login(connection, message_id, app_id, body)
         ret = error_code.succ,
         identity = identity,
         gateway_version = self.version,
-        max_message_bytes = config.socket.max_message_bytes,
-        resume_token = login.resume_token,
     })
     self:_write_frame(connection, message_id, "login", Frame.response, response)
 end
@@ -267,19 +233,12 @@ function Websocket:_handle_message(connection, message, message_type)
         self:_close(connection, error_code.websocket_unsupported_data, "仅支持二进制帧")
         return
     end
-    local maximum = connection.authenticated and config.socket.max_message_bytes or Fragments.size
-    local valid, packet, oversized = pcall(Fragments.receive, connection.fragments, message, maximum)
-    if oversized then
-        self:_close(connection, 1009, oversized)
+    if #message > Frame.max_bytes then
+        log.failure("websocket", "receive oversized connection=" .. connection.id, "bytes=" .. #message)
+        self:_close(connection, 1009, "业务消息超过单帧上限 " .. Frame.max_bytes .. " 字节")
         return
     end
-    if not valid then
-        log.failure("websocket", "fragment connection=" .. connection.id, packet)
-        self:_close(connection, error_code.websocket_invalid_payload_data, "无效的业务消息分片")
-        return
-    end
-    if not packet then return end
-    local decoded, kind, id, app_id, body = pcall(Frame.unpack, packet)
+    local decoded, kind, id, app_id, body = pcall(Frame.unpack, message)
     if not decoded then
         log.failure("websocket", "decode connection=" .. connection.id, kind)
         self:_close(connection, error_code.websocket_invalid_payload_data, "无效公共帧")
@@ -377,8 +336,6 @@ function Websocket:accept(_, fd, addr)
         authenticated = false,
         username = nil,
         last_message_id = 0,
-        write_queue = queue(),
-        fragments = {},
         timer = timer,
     }
     timer.connection = connection

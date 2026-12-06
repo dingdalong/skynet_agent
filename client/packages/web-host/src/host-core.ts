@@ -10,6 +10,7 @@ import type {
     Workspace,
 } from "@skynet/contracts";
 import { encodePacket } from "@skynet/app-sdk/platform";
+import { gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
 import { digest, type AppEntry } from "./app-catalog";
 import {
     createCookieAuthClient,
@@ -240,9 +241,7 @@ export class HostCore {
         try {
             const result = await this.auth.resume();
             if (result.ok) {
-                await this.startAccount(result.username, {
-                    session_ticket: result.ticket,
-                });
+                await this.startAccount(result.username, result.ticket);
                 return;
             }
             if (result.state === "none") {
@@ -284,9 +283,9 @@ export class HostCore {
         }
     }
 
-    private async startAccount(username: string, credential: Data) {
+    private async startAccount(username: string, ticket: string) {
         await this.#accountClosing;
-        await this.gateway.login(username, credential);
+        await this.gateway.login(ticket, username);
         const user = this.gateway.user;
         const generation = this.gateway.generation;
         try {
@@ -385,8 +384,7 @@ export class HostCore {
         if (["login", "register", "registration.status"].includes(name)) {
             if (input.url !== this.gateway.url)
                 throw new HostError("network", "Web 只能连接当前页面的网关");
-            if (name === "registration.status")
-                return this.gateway.registrationStatus();
+            if (name === "registration.status") return this.auth.status();
             if (
                 typeof input.username !== "string" ||
                 typeof input.password !== "string"
@@ -413,9 +411,7 @@ export class HostCore {
                     auth.state === "unavailable" ? "unavailable" : "rejected",
                     auth.message ?? "账号操作未完成",
                 );
-            await this.startAccount(auth.username, {
-                session_ticket: auth.ticket,
-            });
+            await this.startAccount(auth.username, auth.ticket);
             return this.snapshot();
         }
         const account = this.#account;
@@ -655,7 +651,7 @@ export class HostCore {
         this.requireCurrent(actor);
         const maximum =
             actor.entry.id === "agent"
-                ? 1_048_576 + 8 * this.gateway.maximum
+                ? 1_048_576 + 8 * gatewayMaxMessageBytes
                 : 1_048_576;
         const value: Transition = await actor.runtime.request(
             { state: actor.state, ...input },
@@ -772,10 +768,8 @@ export class HostCore {
                 this.requireCurrent(actor);
                 if (actor.tasks.get(id) !== token || typeof ticket !== "string")
                     throw new HostError("login", "Agent 票据无效");
-                const user = this.gateway.user!;
                 const data = encodePacket("LoginReq", Number(input.id), {
-                    username: user.username,
-                    agent_ticket: ticket,
+                    ticket,
                 });
                 return actor.resources.request("socket.send", {
                     key: input.key,

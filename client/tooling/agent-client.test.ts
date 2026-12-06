@@ -132,7 +132,6 @@ class Client {
             "LoginRes",
             {
                 ret: 1,
-                max_message_bytes: 2_000_000,
                 identity: { user_id: "u1", username: "alice" },
             },
             this.pending("LoginReq"),
@@ -284,7 +283,6 @@ describe("Agent client lifecycle and projects", () => {
             "LoginRes",
             {
                 ret: 1,
-                max_message_bytes: 2_000_000,
                 identity: { user_id: "u1", username: "alice" },
             },
             client.pending("LoginReq"),
@@ -328,7 +326,6 @@ describe("Agent client lifecycle and projects", () => {
             "LoginRes",
             {
                 ret: 1,
-                max_message_bytes: 2_000_000,
                 identity: { username: "alice", user_id: "u1" },
             },
             client.pending("LoginReq"),
@@ -456,7 +453,6 @@ describe("Agent client lifecycle and projects", () => {
             "LoginRes",
             {
                 ret: 1,
-                max_message_bytes: 2_000_000,
                 identity: { username: "alice", user_id: "other" },
             },
             client.pending("LoginReq"),
@@ -468,7 +464,7 @@ describe("Agent client lifecycle and projects", () => {
 describe("public protobuf protocol", () => {
     it("matches shared Lua/C envelope vectors and UTF-8 payloads", () => {
         expect(hash("skynet.agent.v1.LoginReq")).toBe(vectors.hashes.login_req);
-        expect(hex(encodePacket("LoginReq", 1, { username: "alice" }))).toBe(
+        expect(hex(encodePacket("LoginReq", 1, { ticket: "alice" }))).toBe(
             vectors.frames.login_request,
         );
         expect(

@@ -19,13 +19,11 @@ function Schema.env(loader)
             }
         end
     end
-    local max_bytes = loader.env_number("GATEWAY_MAX_MESSAGE_BYTES")
     local port = loader.env_number("GATEWAY_PORT")
     local host = loader.env("GATEWAY_HOST")
-    if max_bytes ~= nil or port ~= nil or host then
+    if port ~= nil or host then
         env.agent_gateway = {
             socket = {
-                max_message_bytes = max_bytes,
                 port = port,
                 host = host,
             },
@@ -47,7 +45,6 @@ function Schema.validate(config, loader)
     local socket = loader.table_field(gateway.socket, "agent_gateway.socket")
     loader.string_field(socket.host, "agent_gateway.socket.host")
     loader.integer_field(socket.port, "agent_gateway.socket.port", 1, 65535)
-    loader.integer_field(socket.max_message_bytes, "agent_gateway.socket.max_message_bytes", 65536, 0xffffffff)
     local socket_path = loader.string_field(socket.path, "agent_gateway.socket.path")
     if socket_path:sub(1, 1) ~= "/" then
         error("服务器配置 agent_gateway.socket.path 必须以 / 开头")

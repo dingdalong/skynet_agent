@@ -58,7 +58,6 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | `agent_gateway.socket.host`         | 非空监听地址                         |
 | `agent_gateway.socket.port`         | 1–65535 的整数                       |
 | `agent_gateway.socket.path`         | 以 `/` 开头的 WebSocket 路径         |
-| `agent_gateway.socket.max_message_bytes` | 65536–4294967295 的整数。单条完整业务消息的字节上限，包含公共帧头。 |
 | `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供 |
 | `app_center.app_environment`        | 按 `app_id` 映射的环境变量对象，由 `APP_ENVIRONMENT` 提供，禁止覆盖平台保留键 |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。环境变量 `APP_INSTANCES` 优先于覆盖配置文件 |
@@ -68,7 +67,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和启动环境。`cluster-key` 卷供 App Center 和 Gateway 使用。
 
 App Center 使用 `client-packages` 卷保存待审和已批准的客户端包，默认挂载在 `/client-packages`。自定义挂载位置用 `CLIENT_PACKAGE_ROOT` 指定，必须是安全的绝对路径。归档提取截止时间由 `app_center.client_package_timeout_ticks` 控制。
-Gateway 通过 `GATEWAY_MAX_MESSAGE_BYTES` 配置已登录会话的单条业务消息上限，最小为 65536 字节。
+WebSocket 单条业务消息固定上限为 256 KiB（含公共帧头），不提供动态协商或分片配置。
 
 按 Agent 的 [Compose 清单](../server/agent/deploy/compose.yaml)（由根 `compose.yaml` 只读挂载到 App Center 的 `/manifests/agent/compose.yaml`），`<平台项目名>_agent-work` 外部卷由 `server/start.sh` 或测试夹具预先创建，挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，`browser-control` 卷由执行器按浏览器实例分子目录挂载控制 socket，两者均随应用组移除。临时工作区与浏览器容器由执行器直连 Docker Engine API 按需创建，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 

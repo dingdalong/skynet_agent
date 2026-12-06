@@ -5,7 +5,7 @@ local M = {
     max_manifest = 64 * 1024,
     max_file = 16 * 1024 * 1024,
     max_package = 64 * 1024 * 1024,
-    max_chunk = 512 * 1024,
+    max_chunk = 192 * 1024,
 }
 
 function M.valid_digest(value)

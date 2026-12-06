@@ -21,7 +21,7 @@ export async function verifyReleaseLimits(context, url, origin, watch) {
                 "wire-history-fixture"
             ]?.session.messages.some((message) =>
                 message.reasoning?.some(
-                    (block) => block.text.length === 1_200_000,
+                    (block) => block.text.length === 180_000,
                 ),
             ),
         );

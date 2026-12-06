@@ -10,7 +10,7 @@ local function unhex(text)
     return (text:gsub("..", function(pair) return string.char(tonumber(pair, 16)) end))
 end
 
-describe("user_manager 持久化免登录会话与权限缓存", function()
+describe("user_manager 统一会话存储、不透明令牌与分类淘汰", function()
     local scope, manager, accounts, sessions, settings, sent, db_reads, now_ticks, now_sec, original_time, token_seq
 
     local function new_manager()
@@ -133,15 +133,6 @@ describe("user_manager 持久化免登录会话与权限缓存", function()
                         end
                         return error_code.succ, count
                     end
-                    if command == "replace_user_session" then
-                        local filter, doc = args[1], args[2]
-                        local existing = sessions[filter._id]
-                        if existing and matches(existing, filter) then
-                            sessions[doc._id] = table.deep_copy(doc)
-                            return error_code.succ, 1
-                        end
-                        return error_code.succ, 0
-                    end
                     if command == "delete_user_session" then
                         local filter = args[1]
                         local removed = 0
@@ -169,24 +160,33 @@ describe("user_manager 持久化免登录会话与权限缓存", function()
         scope:restore()
     end)
 
-    it("缓存 initialized 与 registration_open，注册状态查询与修改不重复读库", function()
+    local function http_login(username, remember_me)
+        return manager:http_auth({}, "login", {
+            username = username,
+            password = "secret-password",
+            remember_me = remember_me == true,
+        })
+    end
+
+    it("缓存 initialized 与 registration_open，经 http_auth status 查询不重复读库", function()
         local before = db_reads
-        assert.same({ ret = error_code.succ, status = "closed" }, manager:registration_status({}))
+        assert.same({ ret = error_code.succ, status = "closed" }, manager:http_auth({}, "status"))
         assert.are.equal(before, db_reads)
 
-        local admin = manager:login({}, "alice", { password = "secret-password", remember_me = false })
+        local admin = http_login("alice", false)
         local updated = manager:platform_request({}, admin.session, "UserManagementSetRegistrationReq",
             { enabled = true })
         assert.are.equal(error_code.succ, updated.ret)
         local after_update = db_reads
-        assert.same({ ret = error_code.succ, status = "open" }, manager:registration_status({}))
+        assert.same({ ret = error_code.succ, status = "open" }, manager:http_auth({}, "status"))
         assert.are.equal(after_update, db_reads)
     end)
 
     it("权限写库失败时重读库内真实权限并保持缓存，不清空为 nil 导致永久失权", function()
-        local admin = manager:login({}, "alice", { password = "secret-password", remember_me = false })
-        local bob_login = manager:login({}, "bob", { password = "secret-password", remember_me = false })
-        assert.same({ system_role = "user", app_admin_ids = { "agent" } }, bob_login.permissions)
+        local admin = http_login("alice", false)
+        local bob_auth = http_login("bob", false)
+        local bob_ws = manager:login({}, bob_auth.ticket)
+        assert.same({ system_role = "user", app_admin_ids = { "agent" } }, bob_ws.permissions)
 
         local rpc = require("rpc")
         local original = rpc.call_no_timeout
@@ -202,7 +202,6 @@ describe("user_manager 持久化免登录会话与权限缓存", function()
             })
         end)
         rpc.call_no_timeout = original
-        -- 缓存保留原权限而非被清空。
         assert.same({ system_role = "user", app_admin_ids = { "agent" } }, manager.permissions["user-bob"])
         assert.same({
             ".router",
@@ -212,210 +211,148 @@ describe("user_manager 持久化免登录会话与权限缓存", function()
         }, sent[#sent])
     end)
 
-    it("保持登录只存令牌摘要，Gateway 重启后可恢复并返回最新权限与到期时间", function()
-        local first = manager:login({}, "alice", {
-            password = "secret-password",
-            remember_me = true,
-        })
-        assert.are.equal(error_code.succ, first.ret)
-        assert.are.equal(64, #first.resume_token)
-        assert.same({ system_role = "super_admin" }, first.permissions)
-        local stored = sessions[first.session]
-        assert.is_table(stored)
-        assert.are_not.equal(first.resume_token, stored.token_hash)
-        assert.are.equal(hex(credentials.sha256(first.resume_token)), stored.token_hash)
-        assert.are.equal(now_sec + 7 * 86400, stored.expires_at)
-        assert.are.equal(now_sec + 30 * 86400, stored.absolute_expires_at)
+    it("持久与临时会话统一落库且只存 SHA-256 摘要，Gateway 重启后均可恢复且不轮换令牌", function()
+        local persistent = http_login("alice", true)
+        assert.are.equal(error_code.succ, persistent.ret)
+        assert.is_true(persistent.persistent)
+        assert.are.equal(64, #persistent.token)
+        assert.are.equal(30 * 86400, persistent.max_age)
+        local stored_p = sessions[persistent.session]
+        assert.is_table(stored_p)
+        assert.is_true(stored_p.persistent)
+        assert.are_not.equal(persistent.token, stored_p.token_hash)
+        assert.are.equal(hex(credentials.sha256(persistent.token)), stored_p.token_hash)
+        assert.are.equal(now_sec + 7 * 86400, stored_p.expires_at)
+        assert.are.equal(now_sec + 30 * 86400, stored_p.absolute_expires_at)
 
+        local ephemeral = http_login("bob", false)
+        assert.are.equal(error_code.succ, ephemeral.ret)
+        assert.is_false(ephemeral.persistent)
+        assert.is_nil(ephemeral.max_age)
+        local stored_e = sessions[ephemeral.session]
+        assert.is_table(stored_e)
+        assert.is_false(stored_e.persistent)
+        assert.are.equal(now_sec + 86400, stored_e.expires_at)
+        assert.are.equal(now_sec + 86400, stored_e.absolute_expires_at)
+
+        -- 模拟 Gateway 重启后恢复两者。
         accounts.alice.system_role = "user"
         accounts.alice.app_admin_ids = { "agent" }
-        now_sec = now_sec + 3 * 86400
+        now_sec = now_sec + 3600
         local restarted = new_manager()
-        local resumed = restarted:login({}, "alice", { resume_token = first.resume_token })
-        assert.are.equal(error_code.succ, resumed.ret)
-        assert.are.equal(first.session, resumed.session)
-        assert.are_not.equal(first.resume_token, resumed.resume_token)
-        assert.are.equal(now_sec + 7 * 86400, sessions[first.session].expires_at)
-        assert.same({ system_role = "user", app_admin_ids = { "agent" } }, resumed.permissions)
-        assert.are.equal(now_sec + 7 * 86400, resumed.expires_at)
+
+        local resumed_p = restarted:http_auth({}, "resume", { token = persistent.token })
+        assert.are.equal(error_code.succ, resumed_p.ret)
+        assert.are.equal(persistent.session, resumed_p.session)
+        assert.is_nil(resumed_p.token)
+        assert.are.equal(now_sec + 7 * 86400, sessions[persistent.session].expires_at)
+        local ws_p = restarted:login({}, resumed_p.ticket)
+        assert.are.equal(error_code.succ, ws_p.ret)
+        assert.is_false(ws_p.agent)
+        assert.same({ system_role = "user", app_admin_ids = { "agent" } }, ws_p.permissions)
+
+        local resumed_e = restarted:http_auth({}, "resume", { token = ephemeral.token })
+        assert.are.equal(error_code.succ, resumed_e.ret)
+        assert.are.equal(ephemeral.session, resumed_e.session)
+        -- 临时会话不滑动延长过期时间。
+        assert.are.equal(stored_e.expires_at, sessions[ephemeral.session].expires_at)
+        local ws_e = restarted:login({}, resumed_e.ticket)
+        assert.are.equal(error_code.succ, ws_e.ret)
+        assert.is_false(ws_e.persistent)
     end)
 
-    it("不勾选保持登录时只存内存不写库，重启后拒绝恢复", function()
-        local login = manager:login({}, "alice", {
-            password = "secret-password",
-            remember_me = false,
-        })
-        assert.are.equal(error_code.succ, login.ret)
-        assert.is_nil(next(sessions))
+    it("WS 一次性票据保留宿主与 Agent 类型区分，且只能消费一次", function()
+        local web = http_login("alice", true)
+        local ws_host = manager:login({}, web.ticket)
+        assert.are.equal(error_code.succ, ws_host.ret)
+        assert.is_false(ws_host.agent)
+        assert.are_not.equal(error_code.succ, manager:login({}, web.ticket).ret)
 
-        local restarted = new_manager()
-        local refused = restarted:login({}, "alice", { resume_token = login.resume_token })
-        assert.are_not.equal(error_code.succ, refused.ret)
-        assert.is_false(refused.error.retryable)
-    end)
+        local agent_ticket = manager:platform_request({}, web.session, "LoginAgentTicketReq", {})
+        assert.are.equal(error_code.succ, agent_ticket.ret)
+        assert.are.equal(64, #agent_ticket.ticket)
+        local ws_agent = manager:login({}, agent_ticket.ticket)
+        assert.are.equal(error_code.succ, ws_agent.ret)
+        assert.is_true(ws_agent.agent)
+        assert.are_not.equal(error_code.succ, manager:login({}, agent_ticket.ticket).ret)
 
-    it("旧令牌在宽限期内允许一次网络重试，再次重放或超时重放直接吊销并推送 .router", function()
-        local initial = manager:login({}, "alice", {
-            password = "secret-password",
-            remember_me = true,
-        })
-        local rotated = manager:login({}, "alice", { resume_token = initial.resume_token })
-        assert.are.equal(error_code.succ, rotated.ret)
-
-        now_sec = now_sec + 10
-        local recovered = manager:login({}, "alice", { resume_token = initial.resume_token })
-        assert.are.equal(error_code.succ, recovered.ret)
-        assert.are_not.equal(rotated.resume_token, recovered.resume_token)
-
-        local stolen = manager:login({}, "alice", { resume_token = initial.resume_token })
-        assert.are_not.equal(error_code.succ, stolen.ret)
-        assert.is_nil(sessions[initial.session])
-        assert.same({ ".router", "session_expired", "alice", initial.session }, sent[#sent])
-
-        local second = manager:login({}, "alice", {
-            password = "secret-password",
-            remember_me = true,
-        })
-        local second_next = manager:login({}, "alice", { resume_token = second.resume_token })
-        assert.are.equal(error_code.succ, second_next.ret)
-        now_sec = now_sec + 31
-        local replay = manager:login({}, "alice", { resume_token = second.resume_token })
-        assert.are_not.equal(error_code.succ, replay.ret)
-        assert.is_nil(sessions[second.session])
-    end)
-
-    it("超过 7 天不活跃或 30 天绝对上限自动失效并清理数据库记录", function()
-        local idle = manager:login({}, "alice", {
-            password = "secret-password",
-            remember_me = true,
-        })
-        now_sec = now_sec + 7 * 86400 + 1
-        local expired = manager:login({}, "alice", { resume_token = idle.resume_token })
-        assert.are_not.equal(error_code.succ, expired.ret)
-        assert.is_nil(sessions[idle.session])
-
-        local active = manager:login({}, "alice", {
-            password = "secret-password",
-            remember_me = true,
-        })
-        local current_token = active.resume_token
-        for _ = 1, 5 do
-            now_sec = now_sec + 5 * 86400
-            local step = manager:login({}, "alice", { resume_token = current_token })
-            assert.are.equal(error_code.succ, step.ret)
-            current_token = step.resume_token
-        end
-        now_sec = now_sec + 6 * 86400
-        local capped = manager:login({}, "alice", { resume_token = current_token })
-        assert.are_not.equal(error_code.succ, capped.ret)
-        assert.is_nil(sessions[active.session])
-    end)
-
-    it("HTTP 认证签发一次性宿主票据，不能跨类型使用且退出时彻底吊销", function()
-        local web = manager:http_auth({}, "login", {
-            username = "alice",
-            password = "secret-password",
-            remember_me = true,
-        })
-        assert.are.equal(error_code.succ, web.ret)
-        assert.is_true(web.persistent)
-        assert.are.equal(30 * 86400, web.max_age)
-        assert.are.equal(64, #web.cookie_token)
-        assert.are.equal(64, #web.ticket)
-
-        local wrong_kind = manager:login({}, "alice", { agent_ticket = web.ticket })
-        assert.are_not.equal(error_code.succ, wrong_kind.ret)
-
-        local resumed = manager:http_auth({}, "resume", { token = web.cookie_token })
-        assert.are.equal(error_code.succ, resumed.ret)
-        assert.are_not.equal(web.cookie_token, resumed.cookie_token)
-        local ws = manager:login({}, "alice", { session_ticket = resumed.ticket })
-        assert.are.equal(error_code.succ, ws.ret)
-        assert.is_nil(ws.resume_token)
-        assert.is_false(ws.agent)
-        assert.same({ system_role = "super_admin" }, ws.permissions)
-        local reused_ticket = manager:login({}, "alice", { session_ticket = resumed.ticket })
-        assert.are_not.equal(error_code.succ, reused_ticket.ret)
-
-        local out = manager:http_auth({}, "logout", { token = resumed.cookie_token })
+        -- 登出后原令牌立即失效并通知 .router。
+        local out = manager:http_auth({}, "logout", { token = web.token })
         assert.are.equal(error_code.succ, out.ret)
         assert.is_nil(sessions[web.session])
         assert.same({ ".router", "session_expired", "alice", web.session }, sent[#sent])
-        local after_logout = manager:http_auth({}, "resume", { token = resumed.cookie_token })
-        assert.are_not.equal(error_code.succ, after_logout.ret)
+        assert.are_not.equal(error_code.succ, manager:http_auth({}, "resume", { token = web.token }).ret)
     end)
 
-    it("单账号持久化会话超过 32 条时自动淘汰最久未使用的会话", function()
-        local oldest
+    it("持久与临时会话分别按 32 条上限分类淘汰，33 次临时登录不会挤掉持久会话", function()
+        local keeper = http_login("alice", true)
+        assert.are.equal(error_code.succ, keeper.ret)
+
+        local oldest_ephemeral
         for index = 1, 33 do
             now_sec = now_sec + 1
-            if index == 33 then
-                local rpc = require("rpc")
-                local original = rpc.call_no_timeout
-                rpc.call_no_timeout = function(address, command, ...)
-                    if command == "insert_user_session" then return error_code.call_fail end
-                    return original(address, command, ...)
-                end
-                assert.is_false(pcall(manager.login, manager, {}, "alice", {
-                    password = "secret-password", remember_me = true,
-                }))
-                assert.is_table(sessions[oldest])
-                rpc.call_no_timeout = original
+            now_ticks = now_ticks + 100
+            local temp = http_login("alice", false)
+            assert.are.equal(error_code.succ, temp.ret)
+            if index == 1 then oldest_ephemeral = temp.session end
+        end
+        assert.is_nil(sessions[oldest_ephemeral])
+        assert.is_table(sessions[keeper.session])
+        assert.are.equal(error_code.succ, manager:http_auth({}, "resume", { token = keeper.token }).ret)
+
+        local ephemeral_count, persistent_count = 0, 0
+        for _, doc in pairs(sessions) do
+            if doc.persistent then
+                persistent_count = persistent_count + 1
+            else
+                ephemeral_count = ephemeral_count + 1
             end
-            local created = manager:login({}, "alice", {
-                password = "secret-password",
-                remember_me = true,
-            })
-            assert.are.equal(error_code.succ, created.ret)
-            if index == 1 then oldest = created.session end
         end
-        assert.is_nil(sessions[oldest])
-        local count = 0
-        for _ in pairs(sessions) do count = count + 1 end
-        assert.are.equal(32, count)
+        assert.are.equal(1, persistent_count)
+        assert.are.equal(32, ephemeral_count)
+
+        -- 再创建 32 条持久会话时仅淘汰最旧持久会话（keeper），不影响 32 条临时会话。
+        for _ = 1, 32 do
+            now_sec = now_sec + 1
+            now_ticks = now_ticks + 100
+            assert.are.equal(error_code.succ, http_login("alice", true).ret)
+        end
+        assert.is_nil(sessions[keeper.session])
+        ephemeral_count, persistent_count = 0, 0
+        for _, doc in pairs(sessions) do
+            if doc.persistent then
+                persistent_count = persistent_count + 1
+            else
+                ephemeral_count = ephemeral_count + 1
+            end
+        end
+        assert.are.equal(32, persistent_count)
+        assert.are.equal(32, ephemeral_count)
     end)
 
-    it("跨多次轮换仍识别旧令牌，拒绝并关闭绑定的会话", function()
-        local first = manager:login({}, "alice", { password = "secret-password", remember_me = true })
-        local function resume(token)
-            return manager:login({}, "alice", { resume_token = token })
+    it("超过 7 天不活跃、30 天绝对上限或 24 小时临时期限自动失效并清理数据库记录", function()
+        local temp = http_login("bob", false)
+        now_sec = now_sec + 86400 + 1
+        assert.are_not.equal(error_code.succ, manager:http_auth({}, "resume", { token = temp.token }).ret)
+        assert.is_nil(sessions[temp.session])
+
+        local idle = http_login("alice", true)
+        now_sec = now_sec + 7 * 86400 + 1
+        assert.are_not.equal(error_code.succ, manager:http_auth({}, "resume", { token = idle.token }).ret)
+        assert.is_nil(sessions[idle.session])
+
+        local active = http_login("alice", true)
+        for _ = 1, 5 do
+            now_sec = now_sec + 5 * 86400
+            assert.are.equal(error_code.succ, manager:http_auth({}, "resume", { token = active.token }).ret)
         end
-        local second = resume(first.resume_token)
-        assert.are.equal(error_code.succ, resume(second.resume_token).ret)
-        assert.are_not.equal(error_code.succ, resume(first.resume_token).ret)
-        assert.is_nil(sessions[first.session])
+        now_sec = now_sec + 6 * 86400
+        assert.are_not.equal(error_code.succ, manager:http_auth({}, "resume", { token = active.token }).ret)
+        assert.is_nil(sessions[active.session])
     end)
 
-    it("轮换确认丢失后从持久记录恢复，删除失败保留退出重试能力", function()
-        local first = manager:login({}, "alice", { password = "secret-password", remember_me = true })
-        local rpc = require("rpc")
-        local original = rpc.call_no_timeout
-        rpc.call_no_timeout = function(address, command, ...)
-            local code, value = original(address, command, ...)
-            if command == "replace_user_session" then return error_code.call_fail end
-            return code, value
-        end
-        local function resume()
-            return manager:login({}, "alice", { resume_token = first.resume_token })
-        end
-        assert.is_false(pcall(resume))
-        rpc.call_no_timeout = original
-        assert.are.equal(error_code.succ, resume().ret)
-        local function logout()
-            return manager:platform_request({}, first.session, "LoginLogoutReq", {})
-        end
-        rpc.call_no_timeout = function(address, command, ...)
-            if command == "delete_user_session" then return error_code.call_fail end
-            return original(address, command, ...)
-        end
-        assert.is_false(pcall(logout))
-        rpc.call_no_timeout = original
-        assert.are.equal(error_code.succ, logout().ret)
-        assert.is_nil(sessions[first.session])
-    end)
-
-    it("批量 touch_sessions 延长空闲期并遵守 30 天绝对上限", function()
-        local first = manager:login({}, "alice", { password = "secret-password", remember_me = true })
+    it("批量 touch_sessions 延长持久会话空闲期并遵守 30 天绝对上限", function()
+        local first = http_login("alice", true)
         for _ = 1, 29 do
             now_sec = now_sec + 86400
             assert.are.equal(1, manager:touch_sessions({}, { { id = first.session, last_used_at = now_sec } }))

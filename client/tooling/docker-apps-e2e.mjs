@@ -310,8 +310,87 @@ try {
             client.close();
         }
     };
-    const loginOnce = (username, credential = { password: fixturePassword }) =>
-        fresh("LoginReq", { username, ...credential });
+    const authPost = async (
+        action,
+        body,
+        { bearer, bearerMode = false } = {},
+    ) => {
+        const headers = { "X-Skynet-Auth": "1" };
+        if (bearerMode) headers["X-Skynet-Auth-Mode"] = "bearer";
+        if (bearer) headers.Authorization = `Bearer ${bearer}`;
+        if (body !== undefined) headers["Content-Type"] = "application/json";
+        const response = await fetch(
+            `http://127.0.0.1:${gatewayPort}/auth/${action}`,
+            {
+                method: "POST",
+                headers,
+                body: body === undefined ? undefined : JSON.stringify(body),
+            },
+        );
+        return await response.json();
+    };
+    const registrationStatus = async () => {
+        const result = await until(async () => {
+            try {
+                const payload = await authPost("status");
+                return payload.ok ? payload : false;
+            } catch {
+                return false;
+            }
+        }, "网关认证接口");
+        return result.status;
+    };
+    const authAction = async (
+        username,
+        credential = { password: fixturePassword },
+    ) => {
+        if (credential.registration) {
+            return authPost(
+                "register",
+                {
+                    username,
+                    password: credential.registration.password,
+                    bootstrap_key: credential.registration.bootstrap_key,
+                    remember_me: credential.remember_me === true,
+                },
+                { bearerMode: true },
+            );
+        }
+        if (credential.resume_token) {
+            return authPost("resume", undefined, {
+                bearer: credential.resume_token,
+            });
+        }
+        return authPost(
+            "login",
+            {
+                username,
+                password: credential.password,
+                remember_me: credential.remember_me === true,
+            },
+            { bearerMode: true },
+        );
+    };
+    const loginOnce = async (
+        username,
+        credential = { password: fixturePassword },
+    ) => {
+        if (credential.ticket) {
+            return fresh("LoginReq", { ticket: credential.ticket });
+        }
+        const auth = await authAction(username, credential);
+        if (!auth.ok) {
+            return {
+                ret: 2,
+                error: {
+                    message: auth.message || "",
+                    retryable: auth.retryable === true,
+                },
+            };
+        }
+        const ws = await fresh("LoginReq", { ticket: auth.ticket });
+        return { ...ws, token: auth.token };
+    };
     const bootstrapKey = () =>
         until(async () => {
             const { stdout } = await compose("logs", "--no-color", "gateway");
@@ -320,10 +399,7 @@ try {
             )?.[1];
         }, "首次注册 key");
 
-    assert.equal(
-        (await fresh("LoginRegistrationStatusReq")).status,
-        "setup_required",
-    );
+    assert.equal(await registrationStatus(), "setup_required");
     const initialKey = await bootstrapKey();
     assert.notEqual((await loginOnce("docker-probe")).ret, 1);
     assert.notEqual(
@@ -376,7 +452,7 @@ try {
         ).ret,
         1,
     );
-    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "closed");
+    assert.equal(await registrationStatus(), "closed");
     assert.notEqual(
         (await loginOnce(ownerName, { password: randomUUID() })).ret,
         1,
@@ -394,32 +470,35 @@ try {
         run,
         credential = { password: fixturePassword },
     ) => {
+        let ticket = credential.ticket;
+        let token;
+        if (!ticket) {
+            const auth = await authAction(username, credential);
+            assert.equal(auth.ok, true, JSON.stringify(auth));
+            ticket = auth.ticket;
+            token = auth.token;
+        }
         const client = await connect();
         let id = 1;
         const ask = async (name, body = {}) =>
             (await exchange(client, name, ++id, body)).body;
         try {
-            const login = (
-                await exchange(client, "LoginReq", id, {
-                    username,
-                    ...credential,
-                })
-            ).body;
+            const login = (await exchange(client, "LoginReq", id, { ticket }))
+                .body;
             assert.equal(login.ret, 1);
-            return await run(ask, login, client);
+            return await run(ask, { ...login, token }, client);
         } finally {
             client.close();
         }
     };
     const messages = [];
     const directoryFrames = new WeakMap();
-    let maximum;
+    const maximum = 256 * 1024;
     const listen = async () => {
-        maximum = 65_536;
         const receive = receiver();
         socket = await connect();
         socket.on("message", (part) => {
-            const data = receive(part, maximum);
+            const data = receive(part);
             if (!data) return;
             const packet = codec.decodePacket(data.toString("base64"));
             if (packet.name === "AppCenterListRes")
@@ -434,7 +513,6 @@ try {
         sendGateway(
             socket,
             Buffer.from(codec.encodePacket(name, id, body), "base64"),
-            maximum,
         );
         return until(() => messages.find((packet) => packet.id === id), name);
     };
@@ -443,16 +521,15 @@ try {
     ).stdout.trim();
     let loginId;
     const loginAdmin = async () => {
-        const login = (
-            await request("LoginReq", {
-                username: ownerName,
-                password: fixturePassword,
-            })
-        ).body;
+        const auth = await authAction(ownerName, {
+            password: fixturePassword,
+            remember_me: true,
+        });
+        assert.equal(auth.ok, true, JSON.stringify(auth));
+        const login = (await request("LoginReq", { ticket: auth.ticket })).body;
         assert.equal(login.ret, 1);
         assert.match(login.gateway_version, /^\d+\.\d+\.\d+\+[0-9a-f]{12}$/);
         assert.equal(login.gateway_version, packagedGateway);
-        maximum = login.max_message_bytes;
         loginId ??= login.identity.user_id;
         assert.equal(login.identity.user_id, loginId);
         await until(
@@ -647,14 +724,14 @@ try {
         1,
     );
     assert.equal((await manage("SetRegistration", { enabled: true })).ret, 1);
-    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "open");
-    assert.equal(
+    assert.equal(await registrationStatus(), "open");
+    assert.notEqual(
         (
             await loginOnce("public-account", {
                 registration: { password: fixturePassword.slice(1) },
             })
         ).ret,
-        12,
+        1,
     );
     assert.equal(
         (
@@ -726,91 +803,104 @@ try {
     await listen();
     await loginAdmin();
     await until(agentReady, "单独重启网关后以原用户 ID 访问运行中的 Agent");
-    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "open");
+    assert.equal(await registrationStatus(), "open");
     assert.equal((await manage("SetRegistration", { enabled: false })).ret, 1);
-    assert.equal((await fresh("LoginRegistrationStatusReq")).status, "closed");
-    await withAccount("docker-reader", async (ask, login) => {
-        const { ticket } = await ask("LoginAgentTicketReq");
-        assert.equal(
-            (
-                await loginOnce("docker-reader", {
-                    resume_token: login.resume_token,
-                })
-            ).ret,
-            1,
-        );
-        await withAccount(
-            "docker-reader",
-            async (agent, _, agentSocket) => {
-                assert.equal(
-                    (await agent("AgentStoragePolicyGetReq")).storage_limit,
-                    null,
-                );
-                assert.equal(
-                    (
-                        await manage("SetAppAdmin", {
-                            user_id: reader.user_id,
-                            app_id: "agent",
-                            enabled: true,
-                        })
-                    ).ret,
-                    1,
-                );
-                assert.equal(
-                    (await agent("AgentStoragePolicyGetReq")).storage_limit
-                        .limit_mib,
-                    64,
-                );
-                assert.equal(
-                    (
-                        await agent("AgentStoragePolicySetReq", {
-                            use_default: true,
-                        })
-                    ).ret,
-                    1,
-                );
-                assert.notEqual((await agent("AppCenterListReq")).ret, 1);
-                assert.equal(
-                    (await ask("AppCenterListReq")).administrator ?? false,
-                    false,
-                );
-                assert.equal(
-                    (
-                        await manage("SetAppAdmin", {
-                            user_id: reader.user_id,
-                            app_id: "agent",
-                            enabled: false,
-                        })
-                    ).ret,
-                    1,
-                );
-                assert.notEqual(
-                    (await agent("AgentStoragePolicySetReq", { limit_mib: 1 }))
-                        .ret,
-                    1,
-                );
-                assert.notEqual(
-                    (await loginOnce("docker-reader", { agent_ticket: ticket }))
-                        .ret,
-                    1,
-                );
-                const closed = once(agentSocket, "close", {
-                    signal: AbortSignal.timeout(5000),
-                });
-                assert.equal((await ask("LoginLogoutReq")).ret, 1);
-                await closed;
-            },
-            { agent_ticket: ticket },
-        );
-        assert.notEqual(
-            (
-                await loginOnce("docker-reader", {
-                    resume_token: login.resume_token,
-                })
-            ).ret,
-            1,
-        );
-    });
+    assert.equal(await registrationStatus(), "closed");
+    await withAccount(
+        "docker-reader",
+        async (ask, login) => {
+            const { ticket } = await ask("LoginAgentTicketReq");
+            assert.equal(
+                (
+                    await loginOnce("docker-reader", {
+                        resume_token: login.token,
+                    })
+                ).ret,
+                1,
+            );
+            await withAccount(
+                "docker-reader",
+                async (agent, _, agentSocket) => {
+                    assert.equal(
+                        (await agent("AgentStoragePolicyGetReq")).storage_limit,
+                        null,
+                    );
+                    assert.equal(
+                        (
+                            await manage("SetAppAdmin", {
+                                user_id: reader.user_id,
+                                app_id: "agent",
+                                enabled: true,
+                            })
+                        ).ret,
+                        1,
+                    );
+                    assert.equal(
+                        (await agent("AgentStoragePolicyGetReq")).storage_limit
+                            .limit_mib,
+                        64,
+                    );
+                    assert.equal(
+                        (
+                            await agent("AgentStoragePolicySetReq", {
+                                use_default: true,
+                            })
+                        ).ret,
+                        1,
+                    );
+                    assert.notEqual((await agent("AppCenterListReq")).ret, 1);
+                    assert.equal(
+                        (await ask("AppCenterListReq")).administrator ?? false,
+                        false,
+                    );
+                    assert.equal(
+                        (
+                            await manage("SetAppAdmin", {
+                                user_id: reader.user_id,
+                                app_id: "agent",
+                                enabled: false,
+                            })
+                        ).ret,
+                        1,
+                    );
+                    assert.notEqual(
+                        (
+                            await agent("AgentStoragePolicySetReq", {
+                                limit_mib: 1,
+                            })
+                        ).ret,
+                        1,
+                    );
+                    assert.notEqual(
+                        (await loginOnce("docker-reader", { ticket })).ret,
+                        1,
+                    );
+                    const closed = once(agentSocket, "close", {
+                        signal: AbortSignal.timeout(5000),
+                    });
+                    assert.equal(
+                        (
+                            await authPost("logout", undefined, {
+                                bearer: login.token,
+                            })
+                        ).ok,
+                        true,
+                    );
+                    await closed;
+                },
+                { ticket },
+            );
+            assert.notEqual(
+                (
+                    await loginOnce("docker-reader", {
+                        resume_token: login.token,
+                    })
+                ).ret,
+                1,
+            );
+        },
+        { password: fixturePassword, remember_me: true },
+    );
     console.log("账号、首次注册、系统角色、在线授权及 Agent 会话隔离通过");
     const emptySnapshot = (await request("AgentSnapshotReq")).body.snapshot;
     assert.deepEqual(emptySnapshot.models, []);
@@ -1470,7 +1560,7 @@ try {
     }
     const payload = { item: { echo_value: "独立协议" } };
     assert.deepEqual((await request("EchoRepeatReq", payload)).body, payload);
-    for (const size of [65_536, 65_537, 300 * 1024, maximum, maximum + 1]) {
+    for (const size of [65_536, 65_537, maximum, maximum + 1]) {
         let value = "x".repeat(size - 20);
         const body = () => ({ item: { echo_value: value } });
         const encoded = () =>
@@ -1487,7 +1577,7 @@ try {
         if (size > maximum) {
             await assert.rejects(
                 request("EchoRepeatReq", body()),
-                /exceeds negotiated limit/,
+                /exceeds single-frame limit/,
             );
         } else {
             const result = await request("EchoRepeatReq", body());
@@ -1802,17 +1892,6 @@ try {
         ),
     );
     assert.deepEqual((await request("EchoRepeatReq", payload)).body, payload);
-    // Lower only this project's Gateway limit, then log in to its new container.
-    const changedMaximum = 64 * 1024;
-    environment.GATEWAY_MAX_MESSAGE_BYTES = String(changedMaximum);
-    await compose("up", "-d", "--wait", "--no-deps", "--no-build", "gateway");
-    assert.equal(
-        (await loginOnce(ownerName)).max_message_bytes,
-        changedMaximum,
-    );
-    socket.terminate();
-    await listen();
-    await loginAdmin();
     await verifyClientPackages({
         project,
         docker,
@@ -1823,7 +1902,6 @@ try {
         request,
         withAccount,
         until,
-        maximum,
     });
     console.log(
         "Docker 应用接入、数据库隔离与归档、审批恢复、通知、沙盒和容器启停通过",

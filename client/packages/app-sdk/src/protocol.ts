@@ -1,6 +1,6 @@
 import protobuf from "protobufjs/light.js";
 import { prepareStaticProtocol } from "./static-protocol.ts";
-export const gatewayChunkBytes = 65_536;
+export const gatewayMaxMessageBytes = 256 * 1024;
 
 export function hash(name: string): number {
     let value = 0x811c9dc5;

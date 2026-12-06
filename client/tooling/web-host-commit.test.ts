@@ -26,8 +26,6 @@ function socket() {
                     ? encodePacket("LoginRes", id, {
                           ret: 1,
                           identity: { user_id: "fixture", username: "fixture" },
-                          resume_token: "fixture-token",
-                          max_message_bytes: 65_536,
                       })
                     : encodePacket("UserManagementSelfRes", id, {
                           ret: 1,
@@ -130,6 +128,7 @@ it("waits for an in-flight commit on close and does not execute the old effects"
         },
         { version: "test", build: "fixture" },
         {
+            status: async () => ({ status: "open" }),
             login: async (username) => ({
                 ok: true,
                 username,

@@ -91,7 +91,7 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
     factory.sockets[2].onopen?.();
     const second = await reopening;
     expect(second).not.toEqual(first);
-    const data = encodePacket("LoginReq", 1, { username: "fixture" });
+    const data = encodePacket("LoginReq", 1, { ticket: "fixture" });
     const send = (connection: { connectionId?: unknown }) =>
         broker.request("socket.send", { key: "agent", data, ...connection });
     await expect(send(first)).rejects.toThrow("连接已失效");
@@ -101,7 +101,7 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
         open(String(index)).catch((error: Error) => error.message),
     );
     await expect(open("overflow")).rejects.toThrow("数量已达上限");
-    factory.sockets[2].bufferedAmount = 200_000;
+    factory.sockets[2].bufferedAmount = 600_000;
     const backedUp = Promise.allSettled(
         Array.from({ length: 64 }, () => send(second)),
     );
@@ -123,15 +123,14 @@ it("authenticates with session tickets and rejects expired or mismatched request
     const loginResponse = (username: string) => ({
         ret: 1,
         identity: { username, user_id: "fixture-id" },
-        max_message_bytes: 131_072,
     });
     const wrongIdentity = expect(
-        session.login("fixture", { session_ticket: "ticket-1" }),
+        session.login("ticket-1", "fixture"),
     ).rejects.toThrow("身份无效");
     await vi.advanceTimersByTimeAsync(0);
     fixture.receive(fixture.sockets[0], "LoginRes", 1, loginResponse("other"));
     await wrongIdentity;
-    const login = session.login("fixture", { session_ticket: "ticket-2" });
+    const login = session.login("ticket-2", "fixture");
     await vi.advanceTimersByTimeAsync(0);
     fixture.receive(
         fixture.sockets[1],
@@ -144,7 +143,6 @@ it("authenticates with session tickets and rejects expired or mismatched request
         userId: "fixture-id",
         url,
     });
-    expect(session.maximum).toBe(131_072);
     fixture.receive(fixture.sockets[1], "UserManagementChangedNtf", 0, {});
     expect(notify).toHaveBeenCalledWith("UserManagementChangedNtf");
 

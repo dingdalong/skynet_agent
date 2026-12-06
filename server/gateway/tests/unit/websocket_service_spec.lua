@@ -10,9 +10,9 @@ local codec = Protocol:new()
 codec:init()
 local login_res = codec:encode_body("LoginRes", { ret = 1 })
 
-describe("websocket（含合并登录与 HTTP 认证）", function()
+describe("websocket（单帧 256 KiB 与统一 HTTP 认证）", function()
     local scope, instance, handles, timers, sent, writes, closed, call
-    local fail_write, wait_write, next_id, raw_closed, http_requests, http_responses
+    local fail_write, next_id, raw_closed, http_requests, http_responses
 
     local function find_connection(fd)
         for _, conn in pairs(instance.connections) do
@@ -37,21 +37,19 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
     end
 
     local function login_message(fd, id, args)
-        handles[fd].message(fd, codec:encode_msg(id, "LoginReq", args or { username = "alice", password = "secret" }),
-            "binary")
+        handles[fd].message(fd, codec:encode_msg(id, "LoginReq", args or { ticket = string.rep("a", 64) }), "binary")
     end
 
     before_each(function()
         handles, timers, sent, writes, closed = {}, {}, {}, {}, {}
         raw_closed, http_requests, http_responses = {}, {}, {}
-        fail_write, wait_write, next_id = false, false, 0
+        fail_write, next_id = false, 0
         call = function(address, command, ...)
             if address == ".user_manager" and command == "login" then
-                local name = ...
                 return error_code.succ, {
                     ret = error_code.succ,
-                    identity = { username = name, user_id = "u-" .. name },
-                    session = "sess-" .. name,
+                    identity = { username = "alice", user_id = "u-alice" },
+                    session = "sess-alice",
                     permissions = { system_role = "user" },
                     expires_at = 2000000000,
                     absolute_expires_at = 2000000000,
@@ -72,7 +70,7 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
             ["log"] = false,
             ["etc.cfg"] = {
                 agent_gateway = {
-                    socket = { path = "/agent", max_message_bytes = 200000 },
+                    socket = { path = "/agent" },
                     login_timeout_ticks = 1000,
                 },
             },
@@ -88,12 +86,6 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
                 end,
                 timeout = function(_, callback) timers[#timers + 1] = callback end,
             },
-            ["skynet.queue"] = function()
-                return function(callback)
-                    if wait_write then coroutine.yield("writing") end
-                    return callback()
-                end
-            end,
             ["skynet.socket"] = {
                 start = function() return true end,
                 close_fd = function(fd) raw_closed[#raw_closed + 1] = fd end,
@@ -143,7 +135,7 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
     end)
     after_each(function() scope:restore() end)
 
-    it("HTTP 认证端点签发 HttpOnly SameSite=Strict Cookie 且防御 CSRF", function()
+    it("HTTP 认证端点统一支持 /auth/{status,login,register,resume,logout} 与 Cookie/Bearer 双模式", function()
         local bad_method = http_call(50, "/auth/login", "GET", { ["x-skynet-auth"] = "1" })
         assert.are.equal(405, bad_method.status)
 
@@ -156,6 +148,14 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
         }, "{}")
         assert.are.equal(403, cross_site.status)
 
+        -- 浏览器带 Sec-Fetch-Site 时禁止请求 bearer 模式。
+        local browser_bearer = http_call(59, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            ["sec-fetch-site"] = "same-origin",
+            ["x-skynet-auth-mode"] = "bearer",
+        }, "{}")
+        assert.are.equal(403, browser_bearer.status)
+
         local no_cookie = http_call(53, "/auth/resume", "POST", { ["x-skynet-auth"] = "1" })
         assert.are.equal(200, no_cookie.status)
         assert.same({ ok = false, state = "none" }, cjson.decode(no_cookie.body))
@@ -164,13 +164,16 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
         call = function(address, command, action, args)
             assert.are.equal(".user_manager", address)
             assert.are.equal("http_auth", command)
+            if action == "status" then
+                return error_code.succ, { ret = error_code.succ, status = "setup_required" }
+            end
             if action == "login" then
                 assert.are.equal("alice", args.username)
                 return error_code.succ, {
                     ret = error_code.succ,
                     identity = { username = "alice", user_id = "u1" },
                     ticket = string.rep("a", 64),
-                    cookie_token = string.rep("b", 64),
+                    token = string.rep("b", 64),
                     persistent = true,
                     max_age = 604800,
                 }
@@ -181,9 +184,22 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
             if action == "resume" and args.token == "expired" then
                 return error_code.succ, { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
             end
+            if action == "resume" and args.token == string.rep("b", 64) then
+                return error_code.succ, {
+                    ret = error_code.succ,
+                    identity = { username = "alice", user_id = "u1" },
+                    ticket = string.rep("c", 64),
+                    persistent = true,
+                }
+            end
             return error_code.succ, { ret = error_code.succ }
         end
 
+        local status_res = http_call(49, "/auth/status", "POST", { ["x-skynet-auth"] = "1" })
+        assert.are.equal(200, status_res.status)
+        assert.same({ ok = true, status = "setup_required" }, cjson.decode(status_res.body))
+
+        -- Web Cookie 模式：签发 HttpOnly Cookie，不在响应体暴露 token。
         local logged = http_call(54, "/auth/login", "POST", {
             ["x-skynet-auth"] = "1",
             ["x-forwarded-proto"] = "https",
@@ -193,12 +209,46 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
         assert.is_true(payload.ok)
         assert.are.equal("alice", payload.username)
         assert.are.equal(string.rep("a", 64), payload.ticket)
-        assert.is_nil(payload.cookie_token)
-        assert.is_nil(payload.resume_token)
+        assert.is_nil(payload.token)
         assert.are.equal(
             "skynet_session=" ..
             string.rep("b", 64) .. "; Path=/auth/; HttpOnly; SameSite=Strict; Max-Age=604800; Secure",
             logged.header["set-cookie"])
+
+        -- 续期不轮换令牌，不下发新 Set-Cookie。
+        local resumed_cookie = http_call(60, "/auth/resume", "POST", {
+            ["x-skynet-auth"] = "1",
+            cookie = "skynet_session=" .. string.rep("b", 64),
+        })
+        assert.are.equal(200, resumed_cookie.status)
+        assert.are.equal(string.rep("c", 64), cjson.decode(resumed_cookie.body).ticket)
+        assert.is_nil(resumed_cookie.header["set-cookie"])
+
+        -- 原生 Bearer 模式：登录在响应体返回 token 且不设 Cookie，resume/logout 读 Authorization。
+        local native_login = http_call(61, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            ["x-skynet-auth-mode"] = "bearer",
+        }, cjson.encode({ username = "alice", password = "secret", remember_me = true }))
+        assert.are.equal(200, native_login.status)
+        assert.is_nil(native_login.header["set-cookie"])
+        local native_payload = cjson.decode(native_login.body)
+        assert.are.equal(string.rep("b", 64), native_payload.token)
+        assert.are.equal(string.rep("a", 64), native_payload.ticket)
+
+        local native_resume = http_call(62, "/auth/resume", "POST", {
+            ["x-skynet-auth"] = "1",
+            authorization = "Bearer " .. string.rep("b", 64),
+        })
+        assert.are.equal(200, native_resume.status)
+        assert.is_nil(native_resume.header["set-cookie"])
+        assert.are.equal(string.rep("c", 64), cjson.decode(native_resume.body).ticket)
+
+        local native_logout = http_call(63, "/auth/logout", "POST", {
+            ["x-skynet-auth"] = "1",
+            authorization = "Bearer " .. string.rep("b", 64),
+        })
+        assert.are.equal(200, native_logout.status)
+        assert.is_nil(native_logout.header["set-cookie"])
 
         local transient = http_call(55, "/auth/resume", "POST", {
             ["x-skynet-auth"] = "1",
@@ -233,7 +283,7 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
             out.header["set-cookie"])
     end)
 
-    it("websocket 内直接编排登录、打开 .router 并写回 LoginRes，后续业务帧带 username 异步转发", function()
+    it("websocket 仅用一次性 ticket 编排登录，打开 .router 并写回 LoginRes", function()
         local connection = accept(1)
         login_message(1, 1)
         assert.is_true(connection.authenticated)
@@ -275,52 +325,24 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
         assert.are.equal(1011, closed[2][2])
     end)
 
-    it("分片收齐后只路由一次，断线和错序不会交付半包", function()
-        local fragments = require("network.fragments")
-        local body = string.rep("z", 150000)
-        local packet = Frame.pack(Frame.request, 2, "echo", body)
-        local parts = {}
-        fragments.write(packet, 200000, function(part) parts[#parts + 1] = part end)
-
-        accept(1)
-        handles[1].message(1, parts[1], "binary")
-        assert.are.equal(1009, closed[1][2])
-
-        local old = accept(2)
-        login_message(2, 1)
-        handles[2].message(2, parts[1], "binary")
-        assert.same({}, sent)
-        handles[2].close()
-        assert.same({}, old.fragments)
-
-        accept(2)
-        login_message(2, 1)
-        handles[2].message(2, parts[2], "binary")
-        assert.are.equal(1007, closed[2][2])
-
-        local current = accept(2)
-        login_message(2, 1)
-        handles[2].message(2, string.pack(">BI4I4", 5, #packet, 0) .. packet:sub(1, 11), "binary")
-        for offset = 11, #packet - 1, fragments.size do
-            local part = string.pack(">BI4I4", 5, #packet, offset) .. packet:sub(offset + 1, offset + fragments.size)
-            handles[2].message(2, part, "binary")
-        end
-        assert.same({ 30, "handle_request", "alice", current.id, 2, "echo", body }, sent[#sent])
-    end)
-
-    it("双向整包超限时返回明确错误，不交付截断数据", function()
-        local maximum = 4 * 1024 * 1024
-        package.loaded["etc.cfg"].agent_gateway.socket.max_message_bytes = maximum
+    it("严格单帧 256 KiB：发方向超限拒发响应返回 RoutingError、拒发通知不断链，收方向超限关闭 1009", function()
         local connection = accept(1)
         login_message(1, 1)
         writes = {}
-        local body = string.rep("x", maximum - 6 - #"echo" + 1)
-        assert.is_true(instance:send_response({ source = 30 }, connection.id, 7, "echo", Frame.response, body))
+        local oversized_body = string.rep("x", Frame.max_bytes - 6 - #"echo" + 1)
+        -- 响应超限：返回 RoutingError 而不发送超大帧。
+        assert.is_true(instance:send_response({ source = 30 }, connection.id, 7, "echo", Frame.response, oversized_body))
         assert.are.equal(1, #writes)
         local kind, id, app, error_body = Frame.unpack(writes[1][2])
         assert.same({ Frame.routing_error, 7, "echo" }, { kind, id, app })
-        assert.matches(tostring(maximum), error_body)
-        handles[1].message(1, string.pack(">BI4I4", 5, maximum + 1, 0) .. "x", "binary")
+        assert.matches(tostring(Frame.max_bytes), error_body)
+        -- 通知超限：直接拒发，不关闭连接。
+        assert.is_false(instance:send_response({ source = 30 }, connection.id, 0, "echo", Frame.notification,
+            oversized_body))
+        assert.are.equal(1, #writes)
+        assert.are.equal(0, #closed)
+        -- 收方向超限：关闭 1009 并通知 .router 断开。
+        handles[1].message(1, string.rep("x", Frame.max_bytes + 1), "binary")
         assert.are.equal(1009, closed[1][2])
         assert.same({ { 30, "disconnect", "alice", connection.id } }, sent)
     end)
@@ -340,25 +362,11 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
         assert.same({ { 30, "disconnect", "alice", first.id } }, sent)
     end)
 
-    it("排队写入期间关闭连接，恢复后不写旧响应；只接受 .router 的写与关连接命令", function()
+    it("只接受 .router 的写与关连接命令，写入和编码失败清理连接并通知 .router", function()
         local connection = accept(1)
         assert.is_false(instance:send_response({ source = 99 }, connection.id, 1, "login", 2, login_res))
         assert.is_false(instance:close_connection({ source = 99 }, connection.id, 1000, "forged"))
 
-        wait_write = true
-        local result
-        local writer = coroutine.create(function()
-            result = instance:send_response({ source = 30 }, connection.id, 1, "login", 2, login_res)
-        end)
-        assert.same({ true, "writing" }, { coroutine.resume(writer) })
-        instance:close_connection({ source = 30 }, connection.id, 1000, "close")
-        assert.is_true(coroutine.resume(writer))
-        assert.is_false(result)
-        assert.are.equal(0, #writes)
-    end)
-
-    it("写入和编码失败清理连接并通知 .router", function()
-        local connection = accept(1)
         login_message(1, 1)
         fail_write = true
         assert.is_false(instance:send_response({ source = 30 }, connection.id, 1, "login", 2, login_res))
@@ -372,6 +380,7 @@ describe("websocket（含合并登录与 HTTP 认证）", function()
         { "文本", "text", "text", 1003 },
         { "短帧", "bad", "binary", 1007 },
         { "零 ID", string.pack(">BI4s1", 1, 0, "login"), "binary", 1007 },
+        { "旧分片帧", string.pack(">BI4I4", 5, 70000, 0) .. "abc", "binary", 1007 },
         { "响应方向", codec:encode_msg(1, "LoginRes", {}), "binary", 1008 },
         { "通知方向", Frame.pack(Frame.notification, 0, "echo", "opaque"), "binary", 1008 },
         { "空应用 ID", string.pack(">BI4s1", 1, 1, ""), "binary", 1007 },

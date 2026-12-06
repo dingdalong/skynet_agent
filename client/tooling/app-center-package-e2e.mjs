@@ -16,9 +16,8 @@ export async function verifyClientPackages({
     request,
     withAccount,
     until,
-    maximum,
 }) {
-    assert.equal(maximum, 65_536);
+    const chunkBytes = 192 * 1024;
     const dir = await mkdtemp(join(tmpdir(), "skynet-package-e2e-"));
     const tags = [];
     const image = async (name, base, instructions, context = "-") => {
@@ -55,7 +54,7 @@ export async function verifyClientPackages({
             digest,
             path,
             offset,
-            max_bytes: maximum - 64,
+            max_bytes: chunkBytes,
         });
     const extractionContainers = async () => {
         const result = await docker(
@@ -116,7 +115,7 @@ LUA`,
         const files = {
             "ui/index.html": Buffer.from("<!doctype html><title>Echo</title>"),
             "runtime.js": Buffer.from("globalThis.SkynetApp = {};"),
-            "sample.bin": Buffer.alloc(3 * maximum + 11, 0xa7),
+            "sample.bin": Buffer.alloc(3 * chunkBytes + 11, 0xa7),
         };
         // 合并批量 sha256sum 后小文件极快完成，用多份中等载荷确保真实提取过程可被并发观测。
         for (let index = 0; index < 12; index++)
@@ -301,8 +300,7 @@ LUA`,
                 .pending.client.digest,
             digest,
         );
-        await withAccount("docker-reader", async (reader, login) => {
-            assert.equal(login.max_message_bytes, maximum);
+        await withAccount("docker-reader", async (reader) => {
             assert.notEqual(
                 (await read(reader, digest, "manifest.json")).ret,
                 1,
@@ -359,7 +357,7 @@ LUA`,
                     assert.equal(response.ret, 1);
                     assert.equal(response.size, expected.length);
                     const bytes = Buffer.from(response.data, "base64");
-                    assert.ok(bytes.length > 0 && bytes.length <= maximum - 64);
+                    assert.ok(bytes.length > 0 && bytes.length <= chunkBytes);
                     parts.push(bytes);
                     offset += bytes.length;
                 } while (offset < expected.length);

@@ -275,7 +275,7 @@ end
 function Router:_platform(user, state, id, message_id, app_id, body)
     local ok, name, args = pcall(self.codec.decode_body, self.codec, body, "Req")
     if not ok or not (app_id == "user-management" and PLATFORM_REQUESTS[name]
-            or app_id == "login" and (name == "LoginAgentTicketReq" or name == "LoginLogoutReq")) then
+            or app_id == "login" and name == "LoginAgentTicketReq") then
         if app_id == "login" then
             rpc.send(state.websocket, "close_connection", id, error_code.websocket_policy_violation, "连接已登录")
         else
@@ -290,11 +290,6 @@ function Router:_platform(user, state, id, message_id, app_id, body)
         response = { ret = error_code.call_fail, error = { message = "用户管理操作未确认，请刷新后重试", retryable = true } }
     end
     local result = self.codec:encode_body(name:gsub("Req$", "Res"), response)
-    if name == "LoginLogoutReq" and response.ret == error_code.succ then
-        rpc.call(state.websocket, "send_response", id, message_id, app_id, Frame.response, result)
-        self:_close_session(user, state.session, "已退出登录")
-        return
-    end
     rpc.send(state.websocket, "send_response", id, message_id, app_id, Frame.response, result)
 end
 

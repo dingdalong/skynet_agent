@@ -28,14 +28,23 @@ import { validateLoginInput } from "../../../packages/workspace/src/presentation
 type RegistrationStatus = "setup_required" | "open" | "closed";
 export type GatewayInput = { url: string; isFixed: boolean };
 
-function discoveryMode(url: string): "local" | "remote" | undefined {
+function discoveryMode(
+    url: string,
+    isFixed: boolean,
+): "local" | "remote" | undefined {
     try {
         const address = new URL(url);
+        if (
+            isFixed &&
+            (address.protocol === "ws:" || address.protocol === "wss:")
+        )
+            return "local";
         // A remote Gateway may require native trust confirmation. Wait for an explicit action.
         if (address.protocol === "wss:") return "remote";
         if (
             address.protocol === "ws:" &&
-            ["127.0.0.1", "localhost", "[::1]"].includes(address.hostname)
+            (["127.0.0.1", "localhost", "[::1]"].includes(address.hostname) ||
+                address.hostname.endsWith(".localhost"))
         )
             return "local";
     } catch {
@@ -97,7 +106,9 @@ export function Login({
     const registration = needsAdmin || registering;
     const registrationClosed = registration && status === "closed";
     const discovery =
-        checked?.url !== address ? discoveryMode(address) : undefined;
+        checked?.url !== address
+            ? discoveryMode(address, gateway.isFixed)
+            : undefined;
     const checking = !retrying && discovery === "local";
     const connecting = discovery === "remote";
     const action = registration ? "注册账号" : "登录";

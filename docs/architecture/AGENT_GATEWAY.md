@@ -257,18 +257,18 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 
 | 请求                                                   | 成功内容                           |
 | ------------------------------------------------------ | ---------------------------------- |
-| `LoginRegistrationStatusReq`                           | 登录前查询网关是否待初始化或开放注册 |
-| `LoginReq(username, credential)`                       | 用户身份、网关版本和消息上限。密码登录或注册时另返回 `resume_token` |
+| `LoginReq(ticket)`                                     | 用 HTTP `/auth/*` 或 `LoginAgentTicketReq` 签发的一次性票据绑定 WebSocket 连接，返回用户身份和网关版本 |
 | `LoginAgentTicketReq`                                  | 已登录的宿主取得供内置 Agent 建连的一次性票据 |
-| `LoginLogoutReq`                                       | 已登录的宿主撤销当前登录会话 |
 | `AgentSnapshotReq`                                     | 用户设置、云端项目和会话摘要 |
 | `AgentSessionHistoryReq(session_id, before?)` | 按时间从早到晚排列的一页消息 |
 | `AgentChatReq(session_id?, text, retry_run_id?, model_id?)` | 接受确认和 `ChatSession`           |
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 
-按[登录协议](../../common/proto/login.proto)，`LoginReq` 需要从 `password`、`registration`、`resume_token`、`agent_ticket` 和 `session_ticket` 中选一种凭据，并可通过 `remember_me` 指定是否持久化免登录。
-持久化会话记录在平台库 `user_sessions`（仅保存令牌 SHA-256 摘要，已认证业务请求和恢复登录均更新活动时间，7 天无活动过期、30 天绝对上限，单账号最多保留 32 条并淘汰最久未使用会话）；每次恢复都会轮换新令牌，为旧令牌保留 30 秒单次宽限以应对握手断网，超时或重复使用旧令牌会直接吊销会话。Web 端通过同源 HTTP 端点 `/auth/login`、`/auth/register`、`/auth/resume`、`/auth/logout` 读写 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie（仅发送到部署专属主机的 /auth/ 路径，浏览器最长保留至绝对期限，空闲期限由 Gateway 校验）并换取一次性 `session_ticket` 接入 WebSocket，防止持久化令牌进入浏览器脚本。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
+登录、注册、续期、退出和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，并校验 `Sec-Fetch-Site`）：
+Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie（仅发送到 `/auth/` 路径）持有会话，响应体不返回原始令牌；原生端通过 `X-Skynet-Auth-Mode: bearer`（登录/注册）与 `Authorization: Bearer <token>`（续期/退出）收发令牌，浏览器请求（含 `Sec-Fetch-Site`）禁止使用 Bearer 模式。
+所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天绝对过期，临时会话最长 24 小时过期；单账号按持久化与临时分别保留最多 32 条会话，互不淘汰，Gateway 重启后均保持有效直至自然过期或显式退出。
+按[登录协议](../../common/proto/login.proto)，WebSocket 建连后仅通过 `LoginReq(ticket)` 消费一次性票据完成绑定。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
 `AgentSnapshot.chat_sessions` 是 `ChatSession` 列表，允许为空。每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。
@@ -284,9 +284,8 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 每页最多 20 条，按 protobuf 编码后的真实字节以 192 KiB 为预算切页；单条工具展示记录限制在 32 KiB 以内，整条 `ChatMessage` 展示副本也严格受 192 KiB 预算约束（只裁剪展示副本，不影响模型历史）。消息状态分为生成中、完成、停止和失败。
 时间为毫秒时间戳，业务 ID 为不透明字符串；`run_id` 跨连接稳定，与线路请求编号分离。
 
-网关只接受二进制请求帧。文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭。
-应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginRegistrationStatusReq` 和 `LoginReq`，其他业务请求先返回登录错误，
-再以 1008 关闭。登录成功后，`LoginRes.max_message_bytes` 给出本连接完整业务包的字节上限，包含公共帧头。超过 64 KiB 时，两个方向都按顺序发送独立的二进制消息，每片以类别 5、整包长度和从零开始的偏移开头（后两项为大端 uint32）。接收端收齐后再路由；断开时清空半包。`server/gateway/etc/cfg/common.lua` 随 Gateway 镜像构建。调整 `agent_gateway.socket.max_message_bytes` 后，重新构建镜像并更新 Gateway 容器，客户端重新登录即可取得新上限。
+网关只接受单帧不超过 256 KiB（含公共帧头）的二进制请求帧，不再支持业务层分片或动态上限协商。文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭，超过 256 KiB 的入站帧以 1009 关闭；出站方向若业务响应超过 256 KiB，记录日志并返回路由错误（通知超限时记录日志并丢弃）。
+应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginReq(ticket)`，其他业务请求先返回登录错误，再以 1008 关闭。App Center 目录按 64 KiB 分页，客户端包分块下载上限固定为 192 KiB，确保所有业务消息天然落在 256 KiB 单帧边界内。
 
 ## 客户端请求与取消
 

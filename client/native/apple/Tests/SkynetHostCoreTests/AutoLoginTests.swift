@@ -61,7 +61,7 @@ final class AutoLoginTests: XCTestCase {
         return snapshot
     }
 
-    func testRememberedLoginAutoRestoresAndRotatesToken() throws {
+    func testRememberedLoginAutoRestoresWithOpaqueToken() throws {
         let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
         let gatewayURL = "\(endpoint)/agent"
         let store = InMemoryCredentialStore()
@@ -84,7 +84,7 @@ final class AutoLoginTests: XCTestCase {
         first.shutdown { stopped.fulfill() }
         wait(for: [stopped], timeout: 5)
 
-        // Fresh host simulates relaunching the app: restores automatically and saves rotated token.
+        // Fresh host simulates relaunching the app: restores automatically with the same opaque token.
         let second = try makeHost(credentials: store)
         defer {
             let done = expectation(description: "second host shutdown")
@@ -99,7 +99,7 @@ final class AutoLoginTests: XCTestCase {
         let user = try XCTUnwrap(snapshot["user"] as? [String: Any])
         XCTAssertEqual(user["username"] as? String, "auto-login-user")
         let savedSecond = try XCTUnwrap(store.load())
-        XCTAssertNotEqual(savedFirst.token, savedSecond.token)
+        XCTAssertEqual(savedFirst.token, savedSecond.token)
 
         // Explicit logout clears stored credentials.
         _ = try workspace(second, "logout")

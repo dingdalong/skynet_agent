@@ -55,7 +55,6 @@ services:
     environment:
       <<: *cluster
       GATEWAY_PORT: ${GATEWAY_PORT:-18787}
-      GATEWAY_MAX_MESSAGE_BYTES: ${GATEWAY_MAX_MESSAGE_BYTES:-4194304}
     volumes:
       - cluster-key:/cluster:ro
   web-client:

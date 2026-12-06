@@ -102,11 +102,8 @@ function M.run(config)
         support.contains(database(18004, '"find_one", "name", { _id = "shared" }'), "version:1")
         local initial = agents(app_status)
         support.equal(#initial, 2)
-        local idle = connect()
-        support.equal(
-            idle:request("LoginReq",
-                { username = "control-stream", registration = { password = gateway.fixture_password } })
-            .ret, 1)
+        local idle = gateway.open_account(config.gateway_url, "control-stream", gateway.fixture_password, true)
+        clients[#clients + 1] = idle
         local streaming = login("control-stream")
         support.equal(idle:request("AgentSnapshotReq").ret, 1)
         local saved = streaming:send_message(nil, "[e2e:history-set]")
@@ -159,10 +156,13 @@ function M.run(config)
             end
             return base_decode(proto, data)
         end
-        support.equal(echo_client:request("LoginReq", {
+        local echo_auth_st, echo_auth = gateway.auth_post(config.gateway_url, "register", {
             username = "drain-observer",
-            registration = { password = gateway.fixture_password },
-        }).ret, 1)
+            password = gateway.fixture_password,
+        }, { bearer_mode = true })
+        support.equal(echo_auth_st, 200)
+        assert(echo_auth and echo_auth.ok == true)
+        support.equal(echo_client:request("LoginReq", { ticket = echo_auth.ticket }).ret, 1)
         local req_id = echo_client:allocate_message_id()
         echo_client:send_frame(Frame.pack(
             Frame.request, req_id, "echo", encode_echo_request(echo_state, { item = { echo_value = "before-drain" } })

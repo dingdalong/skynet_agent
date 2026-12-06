@@ -12,9 +12,9 @@ local Frame = require("network.frame")
 local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
 local Packages = require("app_center.client_package_store")
-local Fragments = require("network.fragments")
 
 local HEARTBEAT_TIMEOUT_TICKS = 500
+local CATALOG_PAGE_MAX_BYTES = 64 * 1024
 ---@class app_center.Service
 ---@field apps table<string, table>
 ---@field key string?
@@ -327,8 +327,8 @@ function Center:_catalog_page(administrator, after)
                 if service then page.services[#page.services + 1] = service end
                 local previous = page.next_app_id
                 page.next_app_id = id
-                -- 限制整页的实际编码长度，不依赖 Gateway 的部署配置。
-                if count == 64 or #self.codec:encode_body("AppCenterListRes", page) + 6 + #"app-center" > Fragments.size then
+                -- 限制整页的实际编码长度，控制在单帧上限以内。
+                if count == 64 or #self.codec:encode_body("AppCenterListRes", page) + 6 + #"app-center" > CATALOG_PAGE_MAX_BYTES then
                     if count == 0 then return failure("应用目录单条记录超过消息上限") end
                     if catalog then table.remove(page.catalog) end
                     if service then table.remove(page.services) end

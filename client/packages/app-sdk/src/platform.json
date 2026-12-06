@@ -153,56 +153,14 @@
                     "ticket": { "id": 3, "type": "string" }
                   }
                 },
-                "LoginLogoutReq": { "fields": {} },
-                "LoginLogoutRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" }
-                  }
-                },
-                "LoginRegistration": {
-                  "fields": {
-                    "bootstrap_key": { "id": 2, "type": "string" },
-                    "password": { "id": 1, "type": "string" }
-                  }
-                },
-                "LoginRegistrationStatusReq": { "fields": {} },
-                "LoginRegistrationStatusRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" },
-                    "status": { "id": 3, "type": "string" }
-                  }
-                },
                 "LoginReq": {
-                  "fields": {
-                    "agent_ticket": { "id": 5, "type": "string" },
-                    "password": { "id": 2, "type": "string" },
-                    "registration": { "id": 3, "type": "LoginRegistration" },
-                    "remember_me": { "id": 7, "type": "bool" },
-                    "resume_token": { "id": 4, "type": "string" },
-                    "session_ticket": { "id": 6, "type": "string" },
-                    "username": { "id": 1, "type": "string" }
-                  },
-                  "oneofs": {
-                    "credential": {
-                      "oneof": [
-                        "password",
-                        "registration",
-                        "resume_token",
-                        "agent_ticket",
-                        "session_ticket"
-                      ]
-                    }
-                  }
+                  "fields": { "ticket": { "id": 1, "type": "string" } }
                 },
                 "LoginRes": {
                   "fields": {
                     "error": { "id": 3, "type": "ErrorInfo" },
                     "gateway_version": { "id": 6, "type": "string" },
                     "identity": { "id": 4, "type": "UserIdentity" },
-                    "max_message_bytes": { "id": 5, "type": "uint32" },
-                    "resume_token": { "id": 7, "type": "string" },
                     "ret": { "id": 2, "type": "int32" }
                   }
                 },

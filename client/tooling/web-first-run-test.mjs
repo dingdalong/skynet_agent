@@ -69,13 +69,16 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     const settings = page.frameLocator('iframe[title="设置"]');
     await settings.getByText("用户管理", { exact: true }).first().click();
     await settings
-        .getByRole("button", { name: "创建普通账号", exact: true })
+        .getByRole("button", { name: "创建账号", exact: true })
         .click();
-    await settings
+    const createDialog = settings.getByRole("dialog");
+    await createDialog
         .getByRole("textbox", { name: "用户名", exact: true })
         .fill(username);
-    await settings.locator('input[autocomplete="new-password"]').fill(password);
-    await settings
+    await createDialog
+        .locator('input[autocomplete="new-password"]')
+        .fill(password);
+    await createDialog
         .getByRole("button", { name: "创建账号", exact: true })
         .click();
     await settings
@@ -113,7 +116,10 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         name: "刷新模型",
         exact: true,
     });
-    await page.getByRole("button", { name: "Agent 设置", exact: true }).click();
+    await agent
+        .getByRole("button", { name: "Agent 设置", exact: true })
+        .first()
+        .click();
     const form = agent.getByRole("form", { name: "模型服务" });
     await form.getByLabel("服务地址", { exact: false }).fill(provider.base_url);
     for (const [i, model] of provider.models.entries()) {

@@ -2,26 +2,25 @@ import Foundation
 
 /// A download stays in the host's serial queue and writes only to its private staging folder.
 final class ClientPackageDownload {
+    static let chunkSize = 192 * 1024
     typealias Request = (_ input: [String: Any], _ reply: @escaping HostCore.Reply) -> Void
 
     private let id: String
     private let digest: String
     private let folder: URL
-    private let chunk: Int
+    private let chunk = ClientPackageDownload.chunkSize
     private let request: Request
     private let active: () -> Bool
     private let progress: () -> Void
     private var total = 0
 
     init(
-        id: String, digest: String, folder: URL, messageLimit: Int, request: @escaping Request,
+        id: String, digest: String, folder: URL, request: @escaping Request,
         active: @escaping () -> Bool, progress: @escaping () -> Void
     ) {
         self.id = id
         self.digest = digest
         self.folder = folder
-        // Frame header, message hash, protobuf tags, lengths and bounded integer fields.
-        self.chunk = min(512 * 1024, messageLimit - 64)
         self.request = request
         self.active = active
         self.progress = progress

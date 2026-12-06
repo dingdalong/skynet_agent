@@ -2,8 +2,6 @@ local gateway = require("testkit.gateway_socket")
 local support = require("testkit.support")
 local enum = require("enum")
 local crypt = require("skynet.crypt")
-local httpc = require("http.httpc")
-local cjson = require("cjson")
 
 local M = {}
 
@@ -153,80 +151,87 @@ local function app_center_flow(login, config)
 end
 
 local function persistent_auth_flow(connect, gateway_url)
-    local host = assert(gateway_url:match("^ws://([^/]+)"))
     local username = "persist-" .. crypt.hexencode(crypt.randomkey())
 
-    -- 1. 原生客户端路径：注册 + remember_me -> resume_token 自动重连并轮换 -> 退出吊销。
-    local first = connect()
-    local reg = first:request("LoginReq", {
+    -- 1. 原生 Bearer 路径：POST /auth/register (bearer) -> WS ticket 建连 -> /auth/resume 不轮换令牌 -> /auth/logout 吊销。
+    local reg_status, reg_body, reg_cookie = gateway.auth_post(gateway_url, "register", {
         username = username,
-        registration = { password = gateway.fixture_password },
+        password = gateway.fixture_password,
         remember_me = true,
-    })
-    support.equal(reg.ret, 1)
-    assert(type(reg.resume_token) == "string" and #reg.resume_token == 64)
+    }, { bearer_mode = true })
+    support.equal(reg_status, 200)
+    assert(reg_body.ok == true and type(reg_body.ticket) == "string" and #reg_body.ticket == 64)
+    assert(type(reg_body.token) == "string" and #reg_body.token == 64)
+    assert(reg_cookie == nil, "Bearer 模式不应设置 Cookie")
+    local first = connect()
+    local first_ws = first:request("LoginReq", { ticket = reg_body.ticket })
+    support.equal(first_ws.ret, 1)
     first:close()
 
+    local resume_st, resume_b, resume_ck = gateway.auth_post(gateway_url, "resume", nil, { bearer = reg_body.token })
+    support.equal(resume_st, 200)
+    assert(resume_b.ok == true and resume_b.username == username and resume_b.token == nil)
+    assert(resume_ck == nil)
     local second = connect()
-    local resumed = second:request("LoginReq", { username = username, resume_token = reg.resume_token })
-    support.equal(resumed.ret, 1)
-    assert(type(resumed.resume_token) == "string" and #resumed.resume_token == 64)
-    assert(resumed.resume_token ~= reg.resume_token, "恢复登录后应轮换新令牌")
-    support.equal(second:request("LoginLogoutReq").ret, 1)
+    support.equal(second:request("LoginReq", { ticket = resume_b.ticket }).ret, 1)
+    local logout_st, logout_b = gateway.auth_post(gateway_url, "logout", nil, { bearer = reg_body.token })
+    support.equal(logout_st, 200)
+    assert(logout_b.ok == true)
     second:wait_for_close()
 
-    local revoked = connect()
-    assert(revoked:request("LoginReq", { username = username, resume_token = resumed.resume_token }).ret ~= 1)
-    revoked:wait_for_close()
+    local dead_st, dead_b = gateway.auth_post(gateway_url, "resume", nil, { bearer = reg_body.token })
+    support.equal(dead_st, 200)
+    support.equal(dead_b.state, "rejected")
 
-    -- 2. Web HttpOnly Cookie 路径：POST /auth/login -> session_ticket 建连 -> /auth/resume 轮换 -> /auth/logout。
-    local function post_auth(path, payload, cookie)
-        local recv = {}
-        local headers = {
-            ["content-type"] = "application/json",
-            ["x-skynet-auth"] = "1",
-        }
-        if cookie then headers.cookie = cookie end
-        local status, body = httpc.request("POST", host, path, recv, headers,
-            payload and cjson.encode(payload) or "")
-        return status, cjson.decode(body), recv["set-cookie"]
-    end
-
-    local login_status, login_body, login_cookie = post_auth("/auth/login", {
+    -- 2. Web HttpOnly Cookie 路径：POST /auth/login -> WS ticket -> /auth/resume 不轮换 -> 33 次临时登录不挤掉持久会话 -> /auth/logout。
+    local login_status, login_body, login_cookie = gateway.auth_post(gateway_url, "login", {
         username = username,
         password = gateway.fixture_password,
         remember_me = true,
     })
     support.equal(login_status, 200)
     assert(login_body.ok == true and type(login_body.ticket) == "string" and #login_body.ticket == 64)
+    assert(login_body.token == nil, "Web Cookie 模式不得在响应体返回持久令牌")
     assert(type(login_cookie) == "string" and login_cookie:find("HttpOnly", 1, true))
     assert(login_cookie:find("SameSite=Strict", 1, true))
     local first_cookie = assert(login_cookie:match("(skynet_session=%x+)"))
 
     local web_socket = connect()
-    local ticket_res = web_socket:request("LoginReq", { username = username, session_ticket = login_body.ticket })
+    local ticket_res = web_socket:request("LoginReq", { ticket = login_body.ticket })
     support.equal(ticket_res.ret, 1)
-    assert((ticket_res.resume_token or "") == "", "Web 票据登录不得向脚本回传持久令牌")
     web_socket:close()
 
-    local resume_status, resume_body, resume_cookie = post_auth("/auth/resume", nil, first_cookie)
+    -- 连续 33 次不勾选保持登录后，持久会话仍有效。
+    for _ = 1, 33 do
+        local st, body = gateway.auth_post(gateway_url, "login", {
+            username = username,
+            password = gateway.fixture_password,
+            remember_me = false,
+        }, { bearer_mode = true })
+        support.equal(st, 200)
+        assert(body.ok == true)
+    end
+
+    local resume_status, resume_body, resume_cookie = gateway.auth_post(gateway_url, "resume", nil,
+        { cookie = first_cookie })
     support.equal(resume_status, 200)
     assert(resume_body.ok == true and resume_body.username == username)
-    local rotated_cookie = assert(resume_cookie:match("(skynet_session=%x+)"))
-    assert(rotated_cookie ~= first_cookie, "HTTP 恢复应轮换 HttpOnly Cookie")
+    assert(resume_cookie == nil, "不透明令牌不轮换，/auth/resume 不应覆写 Cookie")
 
-    local logout_status, logout_body, cleared_cookie = post_auth("/auth/logout", nil, rotated_cookie)
+    local logout_status, logout_body, cleared_cookie = gateway.auth_post(gateway_url, "logout", nil,
+        { cookie = first_cookie })
     support.equal(logout_status, 200)
     assert(logout_body.ok == true)
     assert(type(cleared_cookie) == "string" and cleared_cookie:find("Max-Age=0", 1, true))
 
-    local dead_status, dead_body, dead_cookie = post_auth("/auth/resume", nil, rotated_cookie)
+    local dead_status, dead_body, dead_cookie = gateway.auth_post(gateway_url, "resume", nil,
+        { cookie = first_cookie })
     support.equal(dead_status, 200)
     support.equal(dead_body.state, "rejected")
     assert(type(dead_cookie) == "string" and dead_cookie:find("Max-Age=0", 1, true))
 end
 
-local function protocol_flow(connect)
+local function protocol_flow(connect, gateway_url)
     local function rejected(payload, code, format)
         local client = connect()
         client:send_frame(payload, format)
@@ -235,7 +240,7 @@ local function protocol_flow(connect)
     rejected("invalid", 1003, "text")
     rejected("\0\1", 1007)
     local temporary = connect()
-    local compressed = temporary.protocol:encode_msg(1, "LoginReq", { username = "alice" })
+    local compressed = temporary.protocol:encode_msg(1, "LoginReq", { ticket = "alice" })
     temporary:close()
     rejected("\255" .. compressed:sub(2), 1007)
     local oversized = connect()
@@ -244,20 +249,24 @@ local function protocol_flow(connect)
     assert(sent or failure == require("http.sockethelper").socket_error, failure)
     support.equal(oversized:wait_for_close(), 1006)
     local empty = connect()
-    support.equal(empty:request("LoginReq", { username = "" }).ret, 12)
+    support.equal(empty:request("LoginReq", { ticket = "" }).ret, 12)
     support.equal(empty:wait_for_close(), 1008)
     local prelogin = connect()
     prelogin:send_request(1, "AgentChatReq")
     support.equal(prelogin:wait_for(function(event) return event.name == "RoutingError" end).payload.ret, 12)
     support.equal(prelogin:wait_for_close(), 1008)
+    local st, ordered_auth = gateway.auth_post(gateway_url, "register", {
+        username = "ordered-" .. crypt.hexencode(crypt.randomkey()),
+        password = gateway.fixture_password,
+    }, { bearer_mode = true })
+    support.equal(st, 200)
+    assert(ordered_auth.ok == true)
     local ordered = connect()
-    ordered:send_request(1, "LoginReq", {
-        username = "ordered-" .. crypt.hexencode(crypt.randomkey()), registration = { password = gateway.fixture_password },
-    })
+    ordered:send_request(1, "LoginReq", { ticket = ordered_auth.ticket })
     ordered:send_request(2, "AgentCloudProjectCreateReq", { name = "有序请求" })
     support.equal(ordered:wait_for(function(event) return event.message_id == 1 end).payload.ret, 1)
     support.equal(ordered:wait_for(function(event) return event.message_id == 2 end).payload.ret, 1)
-    ordered:send_request(3, "LoginReq", { username = "second" })
+    ordered:send_request(3, "LoginReq", { ticket = "second" })
     support.equal(ordered:wait_for_close(), 1008)
 end
 
@@ -433,20 +442,21 @@ function M.run(config)
             return
         end
         if config.mode == "approve_agent" then
-            local admin = connect()
-            local status = admin:request("LoginRegistrationStatusReq").status
-            if status == "setup_required" then
+            local status_code, status_body = gateway.auth_post(config.gateway_url, "status")
+            support.equal(status_code, 200)
+            assert(status_body and status_body.ok == true)
+            local admin
+            if status_body.status == "setup_required" then
                 local key = os.getenv("AGENT_TEST_BOOTSTRAP_KEY")
                 if not key and config.server_log then
                     local file <close> = assert(io.open(config.server_log))
                     key = file:read("a"):match("首次超管注册 key=(%x+)")
                 end
-                support.equal(admin:request("LoginReq", {
-                    username = "fixture-reviewer", registration = { password = gateway.fixture_password, bootstrap_key = assert(key) },
-                }).ret, 1)
+                admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password, true,
+                    { bootstrap_key = assert(key) })
+                clients[#clients + 1] = admin
                 support.equal(admin:request("UserManagementSetRegistrationReq", { enabled = true }).ret, 1)
             else
-                admin:close()
                 admin = fixture_admin()
             end
             local request_id = assert(os.getenv("AGENT_TEST_REQUEST_ID"))
@@ -582,7 +592,7 @@ function M.run(config)
             print("真实模型通过 Agent 重启前后两轮上下文验证")
             return
         end
-        protocol_flow(connect)
+        protocol_flow(connect, config.gateway_url)
         persistent_auth_flow(connect, config.gateway_url)
         chat_flow(login, config.app_log)
         multi_user_flow(login)

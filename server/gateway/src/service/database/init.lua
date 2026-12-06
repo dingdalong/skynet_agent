@@ -12,7 +12,6 @@ Database.commands = setmetatable({
     insert_user_account = true,
     touch_user_sessions = true,
     insert_user_session = true,
-    replace_user_session = true,
     delete_user_session = true,
 }, { __index = Base.commands })
 
@@ -61,12 +60,6 @@ end
 function Database:insert_user_session(context, document)
     assert_user_manager(context)
     return self:write("insert", "user_sessions", "documents", with_session_ttl(document))
-end
-
-function Database:replace_user_session(context, filter, document)
-    assert_user_manager(context)
-    return self:write("update", "user_sessions", "updates",
-        { q = filter, u = with_session_ttl(document), multi = false })
 end
 
 function Database:touch_user_sessions(context, touches)

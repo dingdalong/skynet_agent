@@ -1,5 +1,6 @@
 import type { HostUser } from "@skynet/contracts";
 import { decodePacket, encodePacket, ownerOf } from "@skynet/app-sdk/platform";
+import { gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
 import { GatewaySocket, type SocketFactory } from "./gateway-transport";
 import { deferred, HostError, object } from "./support";
 
@@ -12,6 +13,7 @@ export type AuthResult =
       };
 
 export interface AuthClient {
+    status(): Promise<{ status: string }>;
     login(
         username: string,
         password: string,
@@ -32,10 +34,10 @@ export function createCookieAuthClient(
     fetcher: typeof fetch = fetch,
 ): AuthClient {
     const origin = new URL(gatewayUrl.replace(/^ws/, "http")).origin;
-    async function post(
-        action: "login" | "register" | "resume" | "logout",
+    async function postRaw(
+        action: "status" | "login" | "register" | "resume" | "logout",
         payload?: Record<string, unknown>,
-    ): Promise<AuthResult> {
+    ): Promise<{ status: number; body: Record<string, unknown> }> {
         let response: Response;
         try {
             response = await fetcher(`${origin}/auth/${action}`, {
@@ -49,9 +51,12 @@ export function createCookieAuthClient(
             });
         } catch {
             return {
-                ok: false,
-                state: "unavailable",
-                message: "暂时无法连接服务器，请稍后重试",
+                status: 0,
+                body: {
+                    ok: false,
+                    state: "unavailable",
+                    message: "暂时无法连接服务器，请稍后重试",
+                },
             };
         }
         let body: Record<string, unknown> = {};
@@ -60,7 +65,15 @@ export function createCookieAuthClient(
         } catch {
             body = {};
         }
-        if (response.status >= 500) {
+        return { status: response.status, body };
+    }
+
+    async function post(
+        action: "login" | "register" | "resume" | "logout",
+        payload?: Record<string, unknown>,
+    ): Promise<AuthResult> {
+        const { status, body } = await postRaw(action, payload);
+        if (status === 0 || status >= 500) {
             return {
                 ok: false,
                 state: "unavailable",
@@ -70,7 +83,7 @@ export function createCookieAuthClient(
                         : "服务器暂时不可用，请稍后重试",
             };
         }
-        if (response.status >= 400) {
+        if (status >= 400) {
             return {
                 ok: false,
                 state: "rejected",
@@ -125,6 +138,24 @@ export function createCookieAuthClient(
     }
 
     return {
+        status: async () => {
+            const { status, body } = await postRaw("status");
+            if (
+                status >= 200 &&
+                status < 300 &&
+                body.ok === true &&
+                typeof body.status === "string" &&
+                body.status
+            ) {
+                return { status: body.status };
+            }
+            throw new HostError(
+                status >= 400 && status < 500 ? "rejected" : "unavailable",
+                typeof body.message === "string" && body.message
+                    ? body.message
+                    : "暂时无法读取注册状态",
+            );
+        },
         login: (username, password, rememberMe) =>
             post("login", { username, password, remember_me: rememberMe }),
         register: (username, password, bootstrapKey, rememberMe) =>
@@ -161,10 +192,6 @@ export class GatewaySession {
         }
     >();
 
-    get maximum() {
-        return this.#connection?.frames.maximum ?? 65_536;
-    }
-
     constructor(
         readonly url: string,
         private readonly factory: SocketFactory,
@@ -172,7 +199,7 @@ export class GatewaySession {
     ) {}
 
     private receive(data: string) {
-        const packet = decodePacket(data, this.#connection?.frames.maximum);
+        const packet = decodePacket(data, gatewayMaxMessageBytes);
         if (!packet.id) {
             this.event(packet.name);
             return;
@@ -206,16 +233,6 @@ export class GatewaySession {
         );
     }
 
-    async registrationStatus() {
-        const session = new GatewaySession(this.url, this.factory, () => {});
-        try {
-            await session.open();
-            return await session.request("LoginRegistrationStatusReq", {});
-        } finally {
-            session.close();
-        }
-    }
-
     private async open() {
         if (this.#connection) throw new HostError("login", "登录连接已存在");
         this.#id = 0;
@@ -231,22 +248,19 @@ export class GatewaySession {
             throw new HostError("network", "连接已失效");
     }
 
-    async login(
-        username: string,
-        credential: Record<string, unknown>,
-    ): Promise<HostUser> {
+    async login(ticket: string, expectedUsername?: string): Promise<HostUser> {
         await this.open();
         try {
             const generation = this.generation;
-            const body = await this.request("LoginReq", {
-                username,
-                ...credential,
-            });
+            const body = await this.request("LoginReq", { ticket });
             if (this.generation !== generation)
                 throw new HostError("network", "登录连接已失效");
             const identity = object(body.identity);
+            const username =
+                typeof identity.username === "string" ? identity.username : "";
             if (
-                identity.username !== username ||
+                !username ||
+                (expectedUsername && username !== expectedUsername) ||
                 typeof identity.user_id !== "string" ||
                 !identity.user_id
             )
@@ -273,7 +287,7 @@ export class GatewaySession {
             id,
             input,
             undefined,
-            connection.frames.maximum,
+            gatewayMaxMessageBytes,
         );
         const reply = deferred<Record<string, unknown>>();
         const managed = ["AppCenterSetReq", "AppCenterRemoveReq"].includes(
@@ -288,11 +302,7 @@ export class GatewaySession {
                           new HostError("timeout", "等待网关响应超时"),
                       );
                   },
-                  name === "LoginLogoutReq"
-                      ? 2_000
-                      : name === "AppCenterReviewReq"
-                        ? 120_000
-                        : 15_000,
+                  name === "AppCenterReviewReq" ? 120_000 : 15_000,
               );
         this.#pending.set(id, {
             name: name.replace(/Req$/, "Res"),

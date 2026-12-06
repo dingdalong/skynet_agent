@@ -17,7 +17,6 @@ defaults.cluster = {
 }
 defaults.agent_gateway = {
     socket = {
-        max_message_bytes = 4194304,
         port = 18787,
         host = "127.0.0.1",
         path = "/agent",

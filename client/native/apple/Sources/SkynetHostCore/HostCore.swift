@@ -464,9 +464,8 @@ public final class HostCore {
                     do {
                         _ = try approval.get()
                         guard !self.stopped, !self.suspended else { throw failure("login", "登录已中断") }
-                        try self.gateway.login(
-                            url: url, username: saved.username,
-                            credential: ["resume_token": saved.token], completion: finish)
+                        try self.gateway.resume(
+                            url: url, username: saved.username, token: saved.token, completion: finish)
                     } catch { finish(.failure(error)) }
                 }
             }
@@ -553,18 +552,14 @@ public final class HostCore {
                                 guard !self.suspended, !self.stopped else { throw failure("login", "登录已中断") }
                                 if status {
                                     try self.gateway.registrationStatus(url: url, completion: finished)
+                                } else if command == "register" {
+                                    try self.gateway.register(
+                                        url: url, username: username, password: password,
+                                        bootstrapKey: input["bootstrapKey"] as? String ?? "",
+                                        rememberMe: rememberMe, completion: finished)
                                 } else {
-                                    let credential: [String: Any] =
-                                        command == "register"
-                                        ? [
-                                            "registration": [
-                                                "password": password,
-                                                "bootstrap_key": input["bootstrapKey"] as? String ?? "",
-                                            ]
-                                        ]
-                                        : ["password": password]
                                     try self.gateway.login(
-                                        url: url, username: username, credential: credential,
+                                        url: url, username: username, password: password,
                                         rememberMe: rememberMe, completion: finished)
                                 }
                             } catch { finished(.failure(error)) }
@@ -580,7 +575,7 @@ public final class HostCore {
                 guard self.gateway.user != nil else { throw failure("login", "请先登录宿主应用") }
                 if command == "logout" {
                     self.loggingOut = true
-                    self.gateway.request("LoginLogoutReq", input: [:]) { result in
+                    self.gateway.logout { result in
                         defer { self.loggingOut = false }
                         if case .failure(let error) = result {
                             completion?(.failure(error))
@@ -635,7 +630,8 @@ public final class HostCore {
         let code = try String(contentsOf: entry.root.appendingPathComponent("runtime.js"), encoding: .utf8)
         if entry.builtin && id == "agent" {
             // A turn can carry the previous JSON state alongside a Base64 event and escaped tool text.
-            actor.maximumFrame += max(gateway.maximum * 8, try jsonData(["state": actor.state]).count * 2)
+            actor.maximumFrame += max(
+                GatewaySession.maxMessageBytes * 8, try jsonData(["state": actor.state]).count * 2)
         }
         let runtime = try makeRuntime(queue, generation, actor.maximumFrame)
         actor.runtime = runtime
@@ -810,7 +806,7 @@ public final class HostCore {
                     try resources.request(
                         appId: appId, generation: actor.generation,
                         kind: kind, input: input, origins: [try ServerOrigin.parse(url)],
-                        loginLimit: gateway.loginLimit, completion: complete
+                        completion: complete
                     )
                 } else {
                     try resources.request(
@@ -1102,7 +1098,7 @@ public final class HostCore {
             let folder = try appCatalog.downloadDirectory()
             operation.staging = folder
             let downloader = ClientPackageDownload(
-                id: id, digest: digest, folder: folder, messageLimit: gateway.maximum,
+                id: id, digest: digest, folder: folder,
                 request: { args, answer in
                     self.gateway.request("AppCenterClientPackageFileReq", input: args, completion: answer)
                 },
@@ -1314,7 +1310,7 @@ public final class HostCore {
                     self.publish()
                     completion?()
                 }
-                do { try self.gateway.login(url: url, username: username, completion: restored) } catch {
+                do { try self.gateway.resume(url: url, username: username, completion: restored) } catch {
                     restored(.failure(error))
                 }
                 return

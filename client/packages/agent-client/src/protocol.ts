@@ -5,7 +5,7 @@ export {
     fromBase64,
     toBase64,
     hash,
-    gatewayChunkBytes,
+    gatewayMaxMessageBytes,
     type Packet,
 } from "@skynet/app-sdk/protocol";
 export const { encodePacket, decodePacket, ownerOf } = createCodec([

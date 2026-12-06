@@ -8,10 +8,7 @@ import {
     createCookieAuthClient,
     type AuthClient,
 } from "../packages/web-host/src/gateway-session";
-import {
-    GatewayFrames,
-    GatewaySocket,
-} from "../packages/web-host/src/gateway-transport";
+import { GatewaySocket } from "../packages/web-host/src/gateway-transport";
 import { HostCore } from "../packages/web-host/src/host-core";
 import type { DocumentStore } from "../packages/web-host/src/indexed-db-store";
 import { deferred } from "../packages/web-host/src/support";
@@ -98,11 +95,11 @@ const accepted = (id: number) =>
     encodePacket("LoginRes", id, {
         ret: 1,
         identity: { user_id: "fixture-id", username: "fixture" },
-        max_message_bytes: 65_536,
     });
 
 function defaultAuth(): AuthClient {
     return {
+        status: async () => ({ status: "open" }),
         login: async (username) => ({
             ok: true,
             username,
@@ -469,6 +466,12 @@ describe("browser host restore", () => {
             init?: RequestInit,
         ) => {
             requests.push({ url: String(input), init });
+            if (String(input).endsWith("/auth/status")) {
+                return new Response(
+                    JSON.stringify({ ok: true, status: "bootstrap" }),
+                    { status: 200 },
+                );
+            }
             if (String(input).endsWith("/auth/resume")) {
                 return new Response(
                     JSON.stringify({ ok: false, state: "none" }),
@@ -485,6 +488,7 @@ describe("browser host restore", () => {
                 { status: 200 },
             );
         }) as typeof fetch);
+        expect(await client.status()).toEqual({ status: "bootstrap" });
         expect(await client.resume()).toEqual({ ok: false, state: "none" });
         expect(await client.login("alice", "secret123", true)).toEqual({
             ok: true,
@@ -492,14 +496,15 @@ describe("browser host restore", () => {
             userId: "u1",
             ticket: "t1",
         });
-        expect(requests[1].url).toBe("http://127.0.0.1:18788/auth/login");
-        expect(requests[1].init?.credentials).toBe("same-origin");
+        expect(requests[0].url).toBe("http://127.0.0.1:18788/auth/status");
+        expect(requests[2].url).toBe("http://127.0.0.1:18788/auth/login");
+        expect(requests[2].init?.credentials).toBe("same-origin");
         expect(
-            (requests[1].init?.headers as Record<string, string>)[
+            (requests[2].init?.headers as Record<string, string>)[
                 "X-Skynet-Auth"
             ],
         ).toBe("1");
-        expect(JSON.parse(String(requests[1].init?.body))).toEqual({
+        expect(JSON.parse(String(requests[2].init?.body))).toEqual({
             username: "alice",
             password: "secret123",
             remember_me: true,
@@ -632,54 +637,23 @@ describe("browser runtime deadline", () => {
 });
 
 describe("browser Gateway transport rules", () => {
-    const fragment = (total: number, offset: number, length: number) => {
-        const frame = new Uint8Array(9 + length);
-        const view = new DataView(frame.buffer);
-        frame[0] = 5;
-        view.setUint32(1, total);
-        view.setUint32(5, offset);
-        frame.fill(offset % 251, 9);
-        return frame;
-    };
-
-    it("accepts fragments shorter than a chunk and rejects empty or oversized parts", () => {
-        const frames = new GatewayFrames();
-        frames.maximum = 200_000;
-        expect(frames.accept(fragment(70_000, 0, 30_000))).toBeUndefined();
-        expect(frames.accept(fragment(70_000, 30_000, 40_000))).toHaveLength(
-            70_000,
-        );
-        expect(() => frames.accept(fragment(70_000, 0, 0))).toThrow("分片");
-        const overflow = new GatewayFrames();
-        overflow.maximum = 200_000;
-        expect(overflow.accept(fragment(70_000, 0, 65_536))).toBeUndefined();
-        expect(() => overflow.accept(fragment(70_000, 65_536, 4_465))).toThrow(
-            "分片",
-        );
-    });
-
-    it("takes the message limit only from the first successful login", async () => {
+    it("rejects single frames larger than 256 KiB on send and receive", async () => {
         const network = gateway(accepted);
+        const closed: string[] = [];
         const connection = new GatewaySocket(
             url,
             network.factory,
             () => {},
-            () => {},
+            (error) => closed.push(error.message),
         );
         await connection.opened;
-        const login = (id: number, max: number) =>
-            deliver(
-                network.sockets[0],
-                encodePacket("LoginRes", id, {
-                    ret: 1,
-                    identity: { user_id: "fixture-id", username: "fixture" },
-                    max_message_bytes: max,
-                }),
-            );
-        login(1, 131_072);
-        expect(connection.frames.maximum).toBe(131_072);
-        login(2, 262_144);
-        expect(connection.frames.maximum).toBe(131_072);
+        const oversized = new Uint8Array(256 * 1024 + 1);
+        oversized[0] = 1;
+        await expect(connection.send(toBase64(oversized))).rejects.toThrow(
+            "过大",
+        );
+        deliver(network.sockets[0], oversized);
+        expect(closed[0]).toContain("单帧上限");
         connection.close();
     });
 });
