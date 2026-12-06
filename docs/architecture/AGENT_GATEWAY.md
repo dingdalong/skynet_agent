@@ -197,7 +197,7 @@ WebSocket 提供以下通用命令，第一参均为基础层上下文：
 
 WebSocket 校验公共帧类别和请求编号。单实例 `.router` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，除路由表外所有用户状态均按 `username` 隔离；所有用户/连接入口显式携带 `username`，便于后续按 `username` 哈希水平切分。
 
-单实例 `.router` 容量基线（Linux `aarch64` 容器，Skynet `thread=8`，4 个模拟 WebSocket VM、100 在线用户，经真实本机 `clusterd`/`clusterproxy` 往返，通过 `debug STAT` 采样 `cpu` 与 `mqlen`）：
+单实例 `.router` 容量基线（压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-router` 离线复现；Linux `aarch64` 容器，Skynet `thread=8`，4 个模拟 WebSocket VM、100 在线用户，经真实本机 `clusterd`/`clusterproxy` 往返，通过 `debug STAT` 采样 `cpu` 与 `mqlen`）：
 
 | 压测场景 | 吞吐 | `.router` CPU 占用 | `.router` `mqlen`（均值 / 峰值） |
 | --- | --- | --- | --- |

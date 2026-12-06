@@ -37,6 +37,7 @@
 | `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua`。 |
 | `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp`。同容器运行多节点时各自指定独立目录。 |
 | `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `debug_console`，仅供测试与排查使用。 |
+| `SSL_CERT_FILE`、`SSL_CERT_DIR` | OpenSSL 根证书文件或目录路径。Agent 发起 HTTPS 模型请求时默认校验系统根证书；对接自建私有 CA 模型网关时，可将私有根证书打入 Agent 镜像的系统信任库，或在 `APP_ENVIRONMENT` 中为 `agent` 设置这两个变量指向挂载的根证书文件/目录。 |
 
 ## 配置加载顺序
 
@@ -104,7 +105,7 @@ flowchart LR
 #### 模型服务
 
 Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API、流式输出和工具调用的服务。
-填写 HTTP 或 HTTPS 基础地址，可含路径前缀，请求时追加 `/responses`。首次配置和变更地址时须填写 API Key。
+填写 HTTP 或 HTTPS 基础地址，可含路径前缀，请求时追加 `/responses`。HTTPS 连接严格校验服务端证书与主机名/IP，默认使用容器系统根证书；若对接自建私有 CA 网关，须将私有根证书装入镜像或通过 `SSL_CERT_FILE` / `SSL_CERT_DIR` 指定。首次配置和变更地址时须填写 API Key。
 地址不变时留空沿用已存密钥。模型清单包含 1–32 个唯一 ID 和显示名称，分别最多为 256 和 128 个 UTF-8 字节。每个模型可配置「支持图片输入」（`image_input`，可用值 `true`、`false`，缺省为 `false`）。工具截图的原图保留在会话历史中。关闭图片输入的模型收到本次请求的纯文本说明，切回开启图片输入的模型后，同一张历史截图会随请求提供。
 默认模型必须在清单中，权限判断模型可从清单选择或跟随会话模型。
 

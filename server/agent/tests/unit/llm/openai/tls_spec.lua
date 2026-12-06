@@ -167,6 +167,16 @@ describe("agent_tls 证书与主机名校验", function()
         luassert.truthy(tostring(err):find("证书校验失败", 1, true))
     end)
 
+    it("默认系统根证书上下文在 VM 内复用于多次会话并拒绝未受信任自签名证书", function()
+        for _ = 1, 3 do
+            local client <close> = agent_tls.new_client("api.example.test")
+            local server <close> = agent_tls.new_server(self_crt, self_key)
+            local ok, err = pcall(drive_handshake, client, server)
+            luassert.is_false(ok)
+            luassert.truthy(tostring(err):find("证书校验失败", 1, true))
+        end
+    end)
+
     it("Transport.request_stream 走 HTTPS 校验有效证书并拦截域名不匹配", function()
         local function run_https_case(request_url, cert_file, key_file)
             local server <close> = agent_tls.new_server(cert_file, key_file)

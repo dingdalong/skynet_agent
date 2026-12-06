@@ -15,7 +15,22 @@ typedef struct {
     BIO *out_bio;
 } AgentTls;
 
+typedef struct {
+    SSL_CTX *ctx;
+} CachedClientCtx;
+
 static const char *const tls_type = "agent.tls";
+static const char *const tls_ctx_cache_type = "agent.tls.ctx_cache";
+static const char *const tls_ctx_cache_key = "agent.tls.default_client_ctx";
+
+static int free_cached_ctx(lua_State *L) {
+    CachedClientCtx *cache = luaL_checkudata(L, 1, tls_ctx_cache_type);
+    if (cache->ctx) {
+        SSL_CTX_free(cache->ctx);
+        cache->ctx = NULL;
+    }
+    return 0;
+}
 
 static AgentTls *check_tls(lua_State *L) {
     AgentTls *self = luaL_checkudata(L, 1, tls_type);
@@ -114,6 +129,42 @@ static void attach_bios(lua_State *L, AgentTls *self) {
     self->out_bio = out_bio;
 }
 
+static SSL_CTX *acquire_default_client_ctx(lua_State *L) {
+    lua_getfield(L, LUA_REGISTRYINDEX, tls_ctx_cache_key);
+    if (!lua_isnil(L, -1)) {
+        CachedClientCtx *cache = luaL_checkudata(L, -1, tls_ctx_cache_type);
+        SSL_CTX *ctx = cache->ctx;
+        lua_pop(L, 1);
+        if (ctx) {
+            if (SSL_CTX_up_ref(ctx) != 1)
+                luaL_error(L, "TLS 上下文引用失败");
+            return ctx;
+        }
+    } else {
+        lua_pop(L, 1);
+    }
+
+    CachedClientCtx *cache = lua_newuserdatauv(L, sizeof(*cache), 0);
+    *cache = (CachedClientCtx){0};
+    luaL_setmetatable(L, tls_ctx_cache_type);
+
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx)
+        push_tls_error(L, NULL, "初始化", 0);
+    cache->ctx = ctx;
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1)
+        push_tls_error(L, NULL, "配置协议版本", 0);
+    if (SSL_CTX_set_default_verify_paths(ctx) != 1)
+        push_tls_error(L, NULL, "加载系统根证书", 0);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+
+    lua_setfield(L, LUA_REGISTRYINDEX, tls_ctx_cache_key);
+    if (SSL_CTX_up_ref(ctx) != 1)
+        luaL_error(L, "TLS 上下文引用失败");
+    return ctx;
+}
+
 static int new_client(lua_State *L) {
     size_t host_len = 0;
     const char *host = luaL_checklstring(L, 1, &host_len);
@@ -138,20 +189,18 @@ static int new_client(lua_State *L) {
     luaL_setmetatable(L, tls_type);
 
     ERR_clear_error();
-    self->ctx = SSL_CTX_new(TLS_client_method());
-    if (!self->ctx)
-        return push_tls_error(L, NULL, "初始化", 0);
-    if (SSL_CTX_set_min_proto_version(self->ctx, TLS1_2_VERSION) != 1)
-        return push_tls_error(L, NULL, "配置协议版本", 0);
-
     if (ca_file) {
+        self->ctx = SSL_CTX_new(TLS_client_method());
+        if (!self->ctx)
+            return push_tls_error(L, NULL, "初始化", 0);
+        if (SSL_CTX_set_min_proto_version(self->ctx, TLS1_2_VERSION) != 1)
+            return push_tls_error(L, NULL, "配置协议版本", 0);
         if (SSL_CTX_load_verify_locations(self->ctx, ca_file, NULL) != 1)
             return push_tls_error(L, NULL, "加载根证书", 0);
+        SSL_CTX_set_verify(self->ctx, SSL_VERIFY_PEER, NULL);
     } else {
-        if (SSL_CTX_set_default_verify_paths(self->ctx) != 1)
-            return push_tls_error(L, NULL, "加载系统根证书", 0);
+        self->ctx = acquire_default_client_ctx(L);
     }
-    SSL_CTX_set_verify(self->ctx, SSL_VERIFY_PEER, NULL);
 
     self->ssl = SSL_new(self->ctx);
     if (!self->ssl)
@@ -298,6 +347,14 @@ int luaopen_agent_tls(lua_State *L) {
         {NULL, NULL},
     };
     luaL_setfuncs(L, methods, 0);
+    lua_pop(L, 1);
+
+    luaL_newmetatable(L, tls_ctx_cache_type);
+    const luaL_Reg cache_methods[] = {
+        {"__gc", free_cached_ctx},
+        {NULL, NULL},
+    };
+    luaL_setfuncs(L, cache_methods, 0);
     lua_pop(L, 1);
 
     const luaL_Reg module[] = {

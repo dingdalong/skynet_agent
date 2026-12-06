@@ -75,7 +75,6 @@ Router.commands = {
     handle_request = true,
     disconnect = true,
     update = true,
-    publish = true,
     publish_batch = true,
     user_permissions_changed = true,
     session_expired = true,
@@ -518,16 +517,6 @@ function Router:_deliver_notification(app_id, generation, username, body, connec
             rpc.send(state.websocket, "send_response", id, 0, app_id, Frame.notification, body)
         end
     end
-end
-
-function Router:publish(_, app_id, generation, key, username, body, connection_id)
-    local app = self.apps[app_id]
-    if not app or app_id == "app-center" or app.generation ~= generation
-        or not app.key or app.key ~= key then
-        return false
-    end
-    self:_deliver_notification(app_id, generation, username, body, connection_id)
-    return true
 end
 
 function Router:publish_batch(_, app_id, generation, key, items)

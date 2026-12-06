@@ -314,24 +314,6 @@ describe("网关单实例 .router 路由服务", function()
         assert.is_nil(service.users.alice)
     end)
 
-    it("应用直推 publish 按 app_id + generation + key 校验来源并投递目标连接", function()
-        open_conn("alice", "c1")
-        open_conn("alice", "c2")
-        service:handle_request({ source = 100 }, "alice", "c1", 1, "echo", "bind")
-        events = {}
-        assert.is_false(service:publish({}, "echo", "gen-1", "wrong-key", "alice", "bad", nil))
-        assert.is_false(service:publish({}, "echo", "old-gen", "app-key", "alice", "bad", nil))
-        assert.is_false(service:publish({}, "app-center", "e1", "app-key", "alice", "bad", nil))
-        assert.are.equal(0, #events)
-
-        assert.is_true(service:publish({}, "echo", "gen-1", "app-key", "alice", "ntf-1", "c2"))
-        assert.are.equal(0, #events)
-        assert.is_true(service:publish({}, "echo", "gen-1", "app-key", "alice", "ntf-2", nil))
-        assert.are.equal(1, #events)
-        assert.are.equal("c1", events[1].id)
-        assert.are.equal("ntf-2", events[1].body)
-    end)
-
     it("最后一条连接断开时清理 self.users，session_expired 立即摘除连接并建立短时吊销屏障", function()
         open_conn("alice", "c1", { session = "s1", ws = 100 })
         open_conn("alice", "c2", { session = "s1", ws = 200 })
@@ -367,20 +349,29 @@ describe("网关单实例 .router 路由服务", function()
 
     it("publish_batch 校验应用代次与密钥并按顺序批量投递给对应用户连接", function()
         assert.are.equal(error_code.succ, open_conn("alice", "c1", { session = "s1" }).ret)
+        assert.are.equal(error_code.succ, open_conn("alice", "c3", { session = "s1" }).ret)
         assert.are.equal(error_code.succ, open_conn("bob", "c2", { session = "s2" }).ret)
-        service.users.alice.connections.c1.targets.echo = "gen-1"
+        service:handle_request({ source = 100 }, "alice", "c1", 1, "echo", "bind")
         service.users.bob.connections.c2.targets.echo = "gen-1"
+        events = {}
 
         assert.is_false(service:publish_batch({}, "echo", "gen-1", "wrong-key", {
+            { username = "alice", body = "n1" },
+        }))
+        assert.is_false(service:publish_batch({}, "echo", "old-gen", "app-key", {
+            { username = "alice", body = "n1" },
+        }))
+        assert.is_false(service:publish_batch({}, "app-center", "e1", "app-key", {
             { username = "alice", body = "n1" },
         }))
         assert.are.equal(0, #events)
 
         assert.is_true(service:publish_batch({}, "echo", "gen-1", "app-key", {
+            { username = "alice",   body = "skip-unbound", connection = "c3" },
             { username = "alice",   body = "n1" },
             { username = "offline", body = "ignored" },
-            { username = "bob",     body = "n2",     connection = "c2" },
-            { username = "bob",     body = "n3",     connection = "other" },
+            { username = "bob",     body = "n2",           connection = "c2" },
+            { username = "bob",     body = "n3",           connection = "other" },
         }))
         assert.are.equal(2, #events)
         assert.are.equal("c1", events[1].id)

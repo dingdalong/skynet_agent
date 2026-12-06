@@ -1092,4 +1092,123 @@ describe("Agent actor", () => {
             { id: "model1", name: "模型一", image_input: false },
         ]);
     });
+
+    it("prevents concurrent snapshot pagination chains when resync fires during model refresh", () => {
+        const s1 = session(2, 2);
+        const s2 = session(1, 2);
+        s2.session.id = "s2";
+        const client = new Client();
+        client.login([s1, s2]);
+        client.open(s1);
+        client.command("draft.set", { target: "s1", text: "未发送草稿" });
+        expect(client.state.selectedId).toBe("s1");
+        expect(client.state.drafts.s1).toBe("未发送草稿");
+
+        // 点击「刷新模型」发出快照第 1 页，尚未收到回复。
+        client.command("models.refresh");
+        const snapshotIds = () =>
+            Object.entries(client.state.connection.pending)
+                .filter(([, req]) => req.name === "AgentSnapshotReq")
+                .map(([id]) => Number(id));
+        expect(snapshotIds()).toHaveLength(1);
+        const page1Id = snapshotIds()[0];
+        const chainId = client.state.connection.pending[page1Id].chain;
+        expect(chainId).toBe(page1Id);
+
+        // 第 1 页在途期间收到版本号断层通知触发 resync：应仅缓冲推送，不再起第二条快照链。
+        client.resource("AgentMessageDeltaNtf", {
+            session_id: "s1",
+            run_id: "r1",
+            message_id: "m_delta",
+            revision: 5,
+            delta: "增量",
+        });
+        expect(snapshotIds()).toEqual([page1Id]);
+        expect(client.state.syncing).toBe(true);
+        expect(client.state.buffered).toHaveLength(1);
+
+        // 模拟极端交错：即便手动存在一条旧链的迟到分页，也会因 chain 不匹配被丢弃而不破坏新链。
+        client.state.connection.pending["999"] = {
+            name: "AgentSnapshotReq",
+            target: "",
+            text: "",
+            draftVersion: client.state.draftVersion,
+            cursor: "s:stale",
+            page: 2,
+            chain: chainId! - 1,
+            age: 0,
+        };
+
+        // 第 1 页返回：携带模型、项目与 s1，并指向下一页。
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    username: "alice",
+                    user_id: "u1",
+                    projects: [{ id: "project/p1", cloud_project: "演示" }],
+                    chat_sessions: [
+                        { ...s1, session: { ...s1.session, messages: [] } },
+                    ],
+                    models: [{ id: "model1", name: "模型一" }],
+                    default_model_id: "model1",
+                    next_cursor: "s:s1",
+                },
+            },
+            page1Id,
+        );
+        const page2Id = snapshotIds().find((id) => id !== 999)!;
+        expect(client.state.connection.pending[page2Id].chain).toBe(chainId);
+
+        // 旧链迟到末页到达：编号不匹配，直接丢弃，不清空当前篮子。
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    username: "alice",
+                    user_id: "u1",
+                    projects: [],
+                    chat_sessions: [
+                        { ...s2, session: { ...s2.session, messages: [] } },
+                    ],
+                    models: [],
+                    default_model_id: "",
+                    next_cursor: "",
+                },
+            },
+            999,
+        );
+        expect(client.state.snapshotBuffer?.chain).toBe(chainId);
+
+        // 正常第 2 页（末页）到达：完整拼合模型、项目、全部会话，并保留选中会话与草稿。
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    username: "alice",
+                    user_id: "u1",
+                    projects: [],
+                    chat_sessions: [
+                        { ...s2, session: { ...s2.session, messages: [] } },
+                    ],
+                    models: [],
+                    default_model_id: "",
+                    next_cursor: "",
+                },
+            },
+            page2Id,
+        );
+        expect(client.state.snapshotBuffer).toBeNull();
+        expect(client.state.syncing).toBe(false);
+        expect(Object.keys(client.state.sessions).sort()).toEqual(["s1", "s2"]);
+        expect(activeCloudProjects(client.state)).toEqual(["演示"]);
+        expect(client.state.models).toEqual([
+            { id: "model1", name: "模型一", image_input: false },
+        ]);
+        expect(client.state.selectedId).toBe("s1");
+        expect(client.state.drafts.s1).toBe("未发送草稿");
+    });
 });

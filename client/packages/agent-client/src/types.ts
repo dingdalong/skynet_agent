@@ -101,6 +101,7 @@ export interface AgentSnapshot {
     next_cursor?: string;
 }
 export interface SnapshotBuffer {
+    chain: number;
     user_id: string;
     username: string;
     projects: AgentProject[];
@@ -118,6 +119,7 @@ export interface PendingRequest {
     before?: number;
     cursor?: string;
     page?: number;
+    chain?: number;
     age: number;
 }
 export interface CloudStorageUsage {

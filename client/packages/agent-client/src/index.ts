@@ -179,6 +179,7 @@ class Turn {
         before?: number,
         cursor?: string,
         page?: number,
+        chain?: number,
     ) {
         const { connection } = this.state;
         if (!connection.id) throw Error("请先连接服务器");
@@ -208,6 +209,7 @@ class Turn {
             before,
             cursor,
             page,
+            chain: chain ?? (name === "AgentSnapshotReq" ? id : undefined),
             draftVersion: this.state.draftVersion,
             age: 0,
         };
@@ -241,9 +243,12 @@ class Turn {
             return;
         }
         this.state.buffered.push(packet);
+        const snapshotInFlight = Object.values(
+            this.state.connection.pending,
+        ).some((request) => request.name === "AgentSnapshotReq");
         if (!this.state.syncing) {
             this.state.syncing = true;
-            this.request("AgentSnapshotReq", {});
+            if (!snapshotInFlight) this.request("AgentSnapshotReq", {});
         }
     }
     history(before = 0) {
@@ -721,26 +726,37 @@ class Turn {
                 )
                     throw Error("服务器快照身份不匹配");
                 const isLogin = Boolean(pending.target);
+                const chain = pending.chain ?? packet.id;
                 const nextCursor = page.next_cursor ?? "";
+                if (
+                    this.state.snapshotBuffer &&
+                    this.state.snapshotBuffer.chain > chain
+                )
+                    break;
+                if (
+                    pending.cursor &&
+                    (!this.state.snapshotBuffer ||
+                        this.state.snapshotBuffer.chain !== chain)
+                )
+                    break;
                 if (!nextCursor && !pending.cursor) {
                     this.state.snapshotBuffer = null;
                     this.snapshot(page, isLogin);
                     break;
                 }
-                const buffer =
-                    pending.cursor && this.state.snapshotBuffer
-                        ? this.state.snapshotBuffer
-                        : {
-                              user_id: page.user_id,
-                              username: page.username,
-                              projects: [],
-                              chat_sessions: [],
-                              models: page.models ?? [],
-                              default_model_id: page.default_model_id ?? "",
-                              permission_model_id:
-                                  page.permission_model_id ?? "",
-                              login: isLogin,
-                          };
+                const buffer = pending.cursor
+                    ? this.state.snapshotBuffer!
+                    : {
+                          chain,
+                          user_id: page.user_id,
+                          username: page.username,
+                          projects: [],
+                          chat_sessions: [],
+                          models: page.models ?? [],
+                          default_model_id: page.default_model_id ?? "",
+                          permission_model_id: page.permission_model_id ?? "",
+                          login: isLogin,
+                      };
                 buffer.projects.push(...(page.projects ?? []));
                 buffer.chat_sessions.push(...(page.chat_sessions ?? []));
                 if (nextCursor) {
@@ -757,6 +773,7 @@ class Turn {
                         undefined,
                         nextCursor,
                         nextPage,
+                        chain,
                     );
                     break;
                 }
