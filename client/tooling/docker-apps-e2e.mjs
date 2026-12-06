@@ -1,4 +1,10 @@
-import { receiver, sendGateway } from "./gateway-wire.mjs";
+import {
+    fragmentChunkBytes,
+    maxFrameBytes,
+    maxMessageBytes,
+    receiver,
+    sendGateway,
+} from "./gateway-wire.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomInt, randomUUID } from "node:crypto";
@@ -289,9 +295,21 @@ try {
         }
     };
     const fixturePassword = randomUUID().slice(0, 6);
+    const socketReceivers = new WeakMap();
+    const receiverFor = (client) => {
+        let receive = socketReceivers.get(client);
+        if (!receive) {
+            receive = receiver();
+            socketReceivers.set(client, receive);
+        }
+        return receive;
+    };
     const exchange = async (client, name, id, body = {}) => {
+        const receive = receiverFor(client);
         const response = new Promise((resolve, reject) => {
-            const received = (data) => {
+            const received = (part) => {
+                const data = receive(part);
+                if (!data) return;
                 const packet = codec.decodePacket(data.toString("base64"));
                 if (packet.id === id) done(() => resolve(packet));
             };
@@ -306,7 +324,10 @@ try {
             );
             client.on("message", received);
         });
-        client.send(Buffer.from(codec.encodePacket(name, id, body), "base64"));
+        sendGateway(
+            client,
+            Buffer.from(codec.encodePacket(name, id, body), "base64"),
+        );
         const packet = await response;
         assert.ok(
             [name.replace(/Req$/, "Res"), "RoutingError"].includes(packet.name),
@@ -514,7 +535,6 @@ try {
     };
     const messages = [];
     const directoryFrames = new WeakMap();
-    const maximum = 256 * 1024;
     let sequence = 0;
     const listen = async (token) => {
         const receive = receiver();
@@ -1577,32 +1597,67 @@ try {
     }
     const payload = { item: { echo_value: "独立协议" } };
     assert.deepEqual((await request("EchoRepeatReq", payload)).body, payload);
-    for (const size of [65_536, 65_537, maximum, maximum + 1]) {
-        let value = "x".repeat(size - 20);
+    const makeEchoBody = (targetBytes) => {
+        let value = "x".repeat(targetBytes - 24);
         const body = () => ({ item: { echo_value: value } });
         const encoded = () =>
             Buffer.from(
                 codec.encodePacket("EchoRepeatReq", 1, body()),
                 "base64",
             );
-        const difference = size - encoded().length;
+        const difference = targetBytes - encoded().length;
         value =
             difference < 0
                 ? value.slice(0, difference)
                 : value + "x".repeat(difference);
-        assert.equal(encoded().length, size);
-        if (size > maximum) {
+        assert.equal(encoded().length, targetBytes);
+        return { value, body: body() };
+    };
+    for (const size of [
+        65_536,
+        fragmentChunkBytes,
+        fragmentChunkBytes + 1,
+        512 * 1024,
+        3_500_000,
+        maxMessageBytes,
+        maxMessageBytes + 1,
+    ]) {
+        const { value, body } = makeEchoBody(size);
+        if (size > maxMessageBytes) {
             await assert.rejects(
-                request("EchoRepeatReq", body()),
-                /exceeds single-frame limit/,
+                request("EchoRepeatReq", body),
+                /packet exceeds message limit/,
             );
+            // 1. 声明总长 > 4 MiB 的分片帧触发 1009 关闭
+            const badFrag = await connect({
+                Authorization: `Bearer ${adminToken}`,
+            });
+            badFrag.on("error", () => {});
+            try {
+                const closed = once(badFrag, "close");
+                const frame = Buffer.alloc(9 + fragmentChunkBytes, 0x41);
+                frame[0] = 5;
+                frame.writeUInt32BE(maxMessageBytes + 1, 1);
+                frame.writeUInt32BE(0, 5);
+                badFrag.send(frame);
+                const [code] = await Promise.race([
+                    closed,
+                    delay(5000).then(() => {
+                        throw Error("网关未断开超过 4 MiB 整包上限的分片连接");
+                    }),
+                ]);
+                assert.equal(code, 1009);
+            } finally {
+                badFrag.terminate();
+            }
+            // 2. 单帧超过 256 KiB 触发断开
             const probe = await connect({
                 Authorization: `Bearer ${adminToken}`,
             });
             probe.on("error", () => {});
             try {
                 const closed = once(probe, "close");
-                probe.send(Buffer.alloc(size, 0x41));
+                probe.send(Buffer.alloc(maxFrameBytes + 1, 0x41));
                 await Promise.race([
                     closed,
                     delay(5000).then(() => {
@@ -1613,8 +1668,8 @@ try {
                 probe.terminate();
             }
         } else {
-            const result = await request("EchoRepeatReq", body());
-            assert.deepEqual(result.body, body());
+            const result = await request("EchoRepeatReq", body);
+            assert.deepEqual(result.body, body);
             await until(
                 () =>
                     messages.find(
@@ -1622,10 +1677,44 @@ try {
                             p.name === "EchoRepeatedNtf" &&
                             p.body.item.echo_value === value,
                     ),
-                "完整的大消息通知",
+                `完整的大消息通知 (${size}B)`,
             );
             assert.equal(messages.filter((p) => p.id === result.id).length, 1);
         }
+    }
+    // 大包（3.5 MiB）与紧随其后的小包并发发送：Cluster 与 WS 均不得穿插或乱序。
+    {
+        const beforeOrder = messages.length;
+        const { value: bigValue, body: bigBody } = makeEchoBody(3_500_000);
+        const smallBody = { item: { echo_value: "order-after-big" } };
+        const [bigRes, smallRes] = await Promise.all([
+            request("EchoRepeatReq", bigBody),
+            request("EchoRepeatReq", smallBody),
+        ]);
+        assert.deepEqual(bigRes.body, bigBody);
+        assert.deepEqual(smallRes.body, smallBody);
+        await until(() => {
+            const tail = messages
+                .slice(beforeOrder)
+                .filter((p) => p.name === "EchoRepeatedNtf");
+            return (
+                tail.some((p) => p.body.item.echo_value === bigValue) &&
+                tail.some((p) => p.body.item.echo_value === "order-after-big")
+            );
+        }, "大包与小包并发通知完整到达");
+        const orderNtfs = messages
+            .slice(beforeOrder)
+            .filter((p) => p.name === "EchoRepeatedNtf");
+        const bigIdx = orderNtfs.findIndex(
+            (p) => p.body.item.echo_value === bigValue,
+        );
+        const smallIdx = orderNtfs.findIndex(
+            (p) => p.body.item.echo_value === "order-after-big",
+        );
+        assert.ok(
+            bigIdx >= 0 && smallIdx > bigIdx,
+            `大包通知应先于紧随其后的小包通知到达 (big=${bigIdx}, small=${smallIdx})`,
+        );
     }
     await compose("pause", "mongodb");
     try {

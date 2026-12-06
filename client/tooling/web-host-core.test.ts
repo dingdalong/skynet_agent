@@ -712,23 +712,88 @@ describe("browser runtime deadline", () => {
 });
 
 describe("browser Gateway transport rules", () => {
-    it("rejects single frames larger than 256 KiB on send and receive", async () => {
-        const network = gateway();
+    it("passes <= 192 KiB raw, fragments up to 4 MiB, and rejects oversized or malformed frames", async () => {
+        const sockets: (FakeSocket & { sent: Uint8Array[] })[] = [];
+        const factory = () => {
+            const sent: Uint8Array[] = [];
+            const socket: FakeSocket & { sent: Uint8Array[] } = {
+                readyState: WebSocket.OPEN,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null,
+                onmessage: null,
+                onclose: null,
+                onerror: null,
+                sent,
+                send(bytes) {
+                    sent.push(new Uint8Array(bytes));
+                },
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            sockets.push(socket);
+            queueMicrotask(() => socket.onopen?.());
+            return socket as unknown as WebSocket;
+        };
+        const received: string[] = [];
         const closed: string[] = [];
         const connection = new GatewaySocket(
             url,
-            network.factory,
-            () => {},
+            factory,
+            (data) => received.push(data),
             (error) => closed.push(error.message),
         );
         await connection.opened;
-        const oversized = new Uint8Array(256 * 1024 + 1);
-        oversized[0] = 1;
-        await expect(connection.send(toBase64(oversized))).rejects.toThrow(
+
+        // 1. <= 192 KiB raw passthrough
+        const raw = new Uint8Array(192 * 1024);
+        raw[0] = 1;
+        await connection.send(toBase64(raw));
+        expect(sockets[0].sent).toHaveLength(1);
+        expect(sockets[0].sent[0].byteLength).toBe(192 * 1024);
+
+        // 2. > 192 KiB fragments into <= 256 KiB WS frames and reassembles cleanly
+        const medium = new Uint8Array(512 * 1024);
+        medium[0] = 2;
+        medium[medium.length - 1] = 0x7f;
+        await connection.send(toBase64(medium));
+        const sentChunks = sockets[0].sent.slice(1);
+        expect(sentChunks).toHaveLength(3);
+        for (const chunk of sentChunks) {
+            expect(chunk.byteLength).toBeLessThanOrEqual(256 * 1024);
+            expect(chunk[0]).toBe(5);
+            deliver(sockets[0], chunk);
+        }
+        expect(received).toHaveLength(1);
+        expect(received[0]).toBe(toBase64(medium));
+
+        // 3. > 4 MiB rejected before send
+        const oversizedMsg = new Uint8Array(4 * 1024 * 1024 + 1);
+        oversizedMsg[0] = 1;
+        await expect(connection.send(toBase64(oversizedMsg))).rejects.toThrow(
             "过大",
         );
-        deliver(network.sockets[0], oversized);
+
+        // 4. Single incoming WS frame > 256 KiB closes socket
+        const oversizedFrame = new Uint8Array(256 * 1024 + 1);
+        oversizedFrame[0] = 1;
+        deliver(sockets[0], oversizedFrame);
         expect(closed[0]).toContain("单帧上限");
         connection.close();
+
+        // 5. Interleaved raw frame mid-fragment closes socket
+        const closed2: string[] = [];
+        const connection2 = new GatewaySocket(
+            url,
+            factory,
+            () => {},
+            (error) => closed2.push(error.message),
+        );
+        await connection2.opened;
+        deliver(sockets[1], sentChunks[0]);
+        deliver(sockets[1], new Uint8Array([2, 0, 0, 0, 1, 1, 97]));
+        expect(closed2[0]).toContain("分片传输未完成");
+        connection2.close();
     });
 });

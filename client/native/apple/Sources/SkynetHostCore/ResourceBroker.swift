@@ -14,7 +14,7 @@ private final class SocketPolicy: NSObject, URLSessionTaskDelegate {
 }
 
 final class ResourceBroker {
-    private static let maxBase64Bytes = ((GatewaySession.maxMessageBytes + 2) / 3) * 4
+    private static let maxBase64Bytes = ((WireLimits.maxFrameBytes + 2) / 3) * 4
 
     private struct Connection {
         let token: UUID
@@ -83,7 +83,7 @@ final class ResourceBroker {
                 })
             else { throw failure("network", "Socket origin denied or resource limit exceeded") }
             let task = session.webSocketTask(with: url)
-            task.maximumMessageSize = GatewaySession.maxMessageBytes
+            task.maximumMessageSize = WireLimits.maxFrameBytes
             let connection = Connection(token: UUID(), task: task, generation: generation)
             connections[appId, default: [:]][key] = connection
             task.resume()
@@ -99,12 +99,12 @@ final class ResourceBroker {
             }
             let message: URLSessionWebSocketTask.Message
             if let text = input["text"] as? String, input["data"] == nil,
-                text.utf8.count <= GatewaySession.maxMessageBytes
+                text.utf8.count <= WireLimits.maxFrameBytes
             {
                 message = .string(text)
             } else if let raw = input["data"] as? String, input["text"] == nil,
                 raw.utf8.count <= Self.maxBase64Bytes, let data = Data(base64Encoded: raw),
-                data.count <= GatewaySession.maxMessageBytes
+                data.count <= WireLimits.maxFrameBytes
             {
                 message = .data(data)
             } else {

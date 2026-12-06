@@ -266,6 +266,9 @@ local function protocol_flow(connect, gateway_url)
     local sample = temporary.protocol:encode_msg(1, "UserManagementSelfReq", {})
     temporary:close()
     rejected("\255" .. sample:sub(2), 1007)
+    -- 畸形分片帧：总长超 4 MiB 返回 1009，首片非 0 偏移返回 1007。
+    rejected(string.pack(">BI4I4", 5, 4 * 1024 * 1024 + 1, 0) .. string.rep("a", 192 * 1024), 1009)
+    rejected(string.pack(">BI4I4", 5, 200 * 1024, 1) .. string.rep("a", 192 * 1024), 1007)
     local oversized = connect(headers)
     -- Linux 可能在发送方写完之前断开，仍应检测到异常关闭。
     local sent, failure = pcall(oversized.send_frame, oversized, string.rep("\0", 256 * 1024 + 1))

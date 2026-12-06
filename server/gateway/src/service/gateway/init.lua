@@ -5,6 +5,7 @@ local websocket = require("http.websocket")
 local httpd = require("http.httpd")
 local sockethelper = require("http.sockethelper")
 local Frame = require("network.frame")
+local Fragments = require("network.fragments")
 local HttpAuth = require("gateway.http_auth")
 local AuthStore = require("gateway.auth_store")
 local AppRouter = require("gateway.app_router")
@@ -22,6 +23,7 @@ local MAX_IN_FLIGHT_PER_CONNECTION = 64
 ---@field last_message_id integer 最近一次收到的请求编号
 ---@field in_flight integer 当前在途请求数
 ---@field targets table<string, string> 已访问应用的代次绑定
+---@field fragment network.FragmentState 正在拼装的入站分片状态
 ---@field detached boolean 是否已完成断线回收
 
 ---@class gateway.UserState
@@ -124,6 +126,7 @@ function Gateway:_detach(connection, skip_touch)
         return false
     end
     connection.detached = true
+    connection.fragment = {}
     if self.connections[connection.id] == connection then
         self.connections[connection.id] = nil
     end
@@ -162,14 +165,14 @@ function Gateway:write_frame(connection, message_id, app_id, kind, body)
         return false
     end
     local total = #body + #app_id + 6
-    if total > Frame.max_bytes then
+    if total > Frame.max_message_bytes then
         log.failure("gateway", "oversized connection=" .. connection.id .. " app=" .. app_id,
-            string.format("kind=%d bytes=%d limit=%d", kind, total, Frame.max_bytes))
+            string.format("kind=%d bytes=%d limit=%d", kind, total, Frame.max_message_bytes))
         if kind ~= Frame.response then
             return false
         end
         kind, body = Frame.routing_error, string.char(error_code.invalid_param)
-            .. "业务消息超过单帧上限 " .. Frame.max_bytes .. " 字节"
+            .. "业务消息超过整包上限 " .. Frame.max_message_bytes .. " 字节"
     end
     local encoded, payload = pcall(Frame.pack, kind, message_id, app_id, body)
     if not encoded then
@@ -177,7 +180,10 @@ function Gateway:write_frame(connection, message_id, app_id, kind, body)
         self:_close(connection, error_code.websocket_internal_error, "服务端响应失败")
         return false
     end
-    local ok, err = pcall(websocket.write, connection.fd, payload, "binary")
+    -- Skynet 明文 ws 的 websocket.write 直接调不让出的 C driver.send，同一消息的全部分片同步连续入队，天然不穿插。
+    local ok, err = pcall(Fragments.write, payload, function(chunk)
+        websocket.write(connection.fd, chunk, "binary")
+    end)
     if not ok then
         log.failure("gateway", "write connection=" .. connection.id, err)
         self:_close(connection, error_code.websocket_internal_error, "业务消息发送失败")
@@ -198,7 +204,19 @@ function Gateway:_handle_message(connection, message, message_type)
         self:_close(connection, error_code.websocket_unsupported_data, "仅支持二进制帧")
         return
     end
-    local decoded, kind, id, app_id, body = pcall(Frame.unpack, message)
+    local packet, err_kind, err_msg = Fragments.receive(connection.fragment, message)
+    if err_kind then
+        local close_code = err_kind == "size"
+            and error_code.websocket_message_too_big
+            or error_code.websocket_invalid_payload_data
+        log.info("gateway", "fragment", "拒绝无效分片 connection=%s reason=%s", connection.id, tostring(err_msg))
+        self:_close(connection, close_code, err_msg or "无效分片帧")
+        return
+    end
+    if not packet then
+        return
+    end
+    local decoded, kind, id, app_id, body = pcall(Frame.unpack, packet)
     if not decoded then
         log.failure("gateway", "decode connection=" .. connection.id, kind)
         self:_close(connection, error_code.websocket_invalid_payload_data, "无效公共帧")
@@ -354,6 +372,7 @@ function Gateway:_serve(fd, addr)
         last_message_id = 0,
         in_flight = 0,
         targets = {},
+        fragment = {},
         detached = false,
     }
     local handle = {}

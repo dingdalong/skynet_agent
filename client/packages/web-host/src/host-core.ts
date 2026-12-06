@@ -724,8 +724,9 @@ export class HostCore {
     ) {
         this.requireCurrent(actor);
         const maximum =
+            actor.entry.permissions.includes("gateway") ||
             actor.entry.id === "agent"
-                ? 1_048_576 + 8 * gatewayMaxMessageBytes
+                ? 1_048_576 + 4 * gatewayMaxMessageBytes
                 : 1_048_576;
         const value: Transition = await actor.runtime.request(
             { state: actor.state, ...input },

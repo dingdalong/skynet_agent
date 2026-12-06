@@ -1,5 +1,6 @@
 local Scope = require("testkit.modules")
 local Frame = require("network.frame")
+local Fragments = require("network.fragments")
 local error_code = require("error_code")
 local cjson = require("cjson")
 
@@ -91,7 +92,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             ["gateway.http_auth"] = false,
             ["gateway.auth_store"] = { new = function() return auth_store_mock end },
             ["gateway.app_router"] = { new = function() return router_mock end },
-            ["helper.node_version"] = { read = function() return "1.4.0" end },
+            ["helper.node_version"] = { read = function() return "1.5.0" end },
             ["etc.cfg"] = {
                 agent_gateway = {
                     socket = { host = "127.0.0.1", port = 18787, path = "/agent" },
@@ -176,7 +177,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         listen_cb(10, "127.0.0.1:50001")
         assert.are.equal(1, #http_responses)
         assert.are.equal(200, http_responses[1].status)
-        assert.are.equal("1.4.0", http_responses[1].body.gateway_version)
+        assert.are.equal("1.5.0", http_responses[1].body.gateway_version)
         assert.is_nil(http_responses[1].body.ticket)
         assert.is_nil(http_responses[1].body.token)
         local cookie = http_responses[1].headers["set-cookie"]
@@ -253,6 +254,67 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         assert.is_nil(next(service.connections))
         assert.is_nil(next(service.users))
         assert.are.equal("sess-alice", auth_store_mock.last_closed.id)
+    end)
+
+    it("入站与出站支持固定上限分片，并拒绝畸形分片和超 4 MiB 响应", function()
+        local valid_token = string.rep("a", 64)
+        http_request = {
+            code = 200,
+            url = "/agent",
+            method = "GET",
+            header = { host = "127.0.0.1:18787", authorization = "Bearer " .. valid_token },
+            body = "",
+        }
+        local big_body = string.rep("m", 300 * 1024)
+        local big_req = Frame.pack(Frame.request, 1, "agent", big_body)
+        local req_chunks = {}
+        Fragments.write(big_req, function(chunk) req_chunks[#req_chunks + 1] = chunk end)
+        assert.are.equal(2, #req_chunks)
+
+        ws_accept_fn = function(_, handle)
+            handle.handshake()
+            local _, conn = next(service.connections)
+            -- 1. 分片入站：首片不触发路由，末片拼装完成后路由
+            handle.message(40, req_chunks[1], "binary")
+            assert.are.equal(0, #routed)
+            handle.message(40, req_chunks[2], "binary")
+            assert.are.equal(1, #routed)
+            assert.are.equal(big_body, routed[1].body)
+
+            -- 2. 大包出站：自动切片且每片 <= 256 KiB，拼回完整公共帧
+            assert.is_true(service:write_frame(conn, 1, "agent", Frame.response, big_body))
+            assert.are.equal(2, #ws_writes)
+            local rx_state = {}
+            local assembled
+            for _, item in ipairs(ws_writes) do
+                assert.is_true(#item.payload <= Frame.max_frame_bytes)
+                local packet, err_kind = Fragments.receive(rx_state, item.payload)
+                assert.is_nil(err_kind)
+                if packet then assembled = packet end
+            end
+            local kind, id, app_id, body = Frame.unpack(assembled)
+            assert.are.equal(Frame.response, kind)
+            assert.are.equal(1, id)
+            assert.are.equal("agent", app_id)
+            assert.are.equal(big_body, body)
+
+            -- 3. 超 4 MiB 响应转为 RoutingError
+            local before_writes = #ws_writes
+            assert.is_true(service:write_frame(conn, 2, "agent", Frame.response,
+                string.rep("x", Frame.max_message_bytes)))
+            assert.are.equal(before_writes + 1, #ws_writes)
+            local err_kind_frame, err_id = Frame.unpack(ws_writes[#ws_writes].payload)
+            assert.are.equal(Frame.routing_error, err_kind_frame)
+            assert.are.equal(2, err_id)
+
+            -- 4. 声明总长 > 4 MiB 的入站分片按 1009 关闭连接
+            local bad = string.pack(">BI4I4", Frame.fragment, Frame.max_message_bytes + 1, 0)
+                .. string.rep("a", Frame.fragment_chunk_bytes)
+            handle.message(40, bad, "binary")
+            return true
+        end
+        listen_cb(40, "127.0.0.1:50007")
+        assert.are.equal(error_code.websocket_message_too_big, ws_closes[1].code)
     end)
 
     it("close() 先向在线连接发 1001 并刷回活跃持久化会话", function()

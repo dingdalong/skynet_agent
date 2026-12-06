@@ -307,6 +307,59 @@ final class AutoLoginTests: XCTestCase {
         XCTAssertNil(store.load(), "in-flight restore must not rewrite forgotten credentials")
         XCTAssertNil(latestSnapshot(host)["user"] as? [String: Any])
     }
+
+    func testGatewayFragmentCodecRoundTripAndValidation() throws {
+        XCTAssertEqual(WireLimits.maxFrameBytes, 262_144)
+        XCTAssertEqual(WireLimits.fragmentChunkBytes, 196_608)
+        XCTAssertEqual(WireLimits.maxMessageBytes, 4_194_304)
+
+        // 1. <= 192 KiB raw passthrough
+        var rawPacket = Data(repeating: 0x41, count: WireLimits.fragmentChunkBytes)
+        rawPacket[0] = 1
+        let rawFrames = try GatewayFragmentCodec.encode(rawPacket)
+        XCTAssertEqual(rawFrames.count, 1)
+        XCTAssertEqual(rawFrames[0], rawPacket)
+        var rx = GatewayFragmentCodec()
+        XCTAssertEqual(try rx.receive(rawFrames[0]), rawPacket)
+
+        // 2. > 192 KiB multi-chunk round-trip (512 KiB -> 3 chunks)
+        var medium = Data(repeating: 0x42, count: 512 * 1024)
+        medium[0] = 2
+        let mediumFrames = try GatewayFragmentCodec.encode(medium)
+        XCTAssertEqual(mediumFrames.count, 3)
+        var assembled: Data?
+        for frame in mediumFrames {
+            XCTAssertLessThanOrEqual(frame.count, WireLimits.maxFrameBytes)
+            XCTAssertEqual(frame[0], GatewayFragmentCodec.marker)
+            if let packet = try rx.receive(frame) { assembled = packet }
+        }
+        XCTAssertEqual(assembled, medium)
+
+        // 3. Exact 4 MiB round-trip (22 chunks) & > 4 MiB rejected
+        var maxPacket = Data(repeating: 0x43, count: WireLimits.maxMessageBytes)
+        maxPacket[0] = 3
+        let maxFrames = try GatewayFragmentCodec.encode(maxPacket)
+        XCTAssertEqual(maxFrames.count, 22)
+        var maxAssembled: Data?
+        for frame in maxFrames {
+            if let packet = try rx.receive(frame) { maxAssembled = packet }
+        }
+        XCTAssertEqual(maxAssembled, maxPacket)
+        XCTAssertThrowsError(
+            try GatewayFragmentCodec.encode(Data(repeating: 0x44, count: WireLimits.maxMessageBytes + 1)))
+
+        // 4. Reject oversized single frame, total > 4 MiB, and interleaved raw frame
+        var badRx = GatewayFragmentCodec()
+        XCTAssertThrowsError(
+            try badRx.receive(Data(repeating: 1, count: WireLimits.maxFrameBytes + 1)))
+        var overTotal = Data([5, 0x00, 0x40, 0x00, 0x01, 0, 0, 0, 0])
+        overTotal.append(Data(repeating: 0x45, count: WireLimits.fragmentChunkBytes))
+        XCTAssertThrowsError(try badRx.receive(overTotal))
+
+        var interleaveRx = GatewayFragmentCodec()
+        XCTAssertNil(try interleaveRx.receive(mediumFrames[0]))
+        XCTAssertThrowsError(try interleaveRx.receive(Data([1, 0, 0, 0, 1, 5, 97, 103, 101, 110, 116])))
+    }
 }
 
 private final class StubHTTPServer {

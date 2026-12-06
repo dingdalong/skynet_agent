@@ -15,6 +15,7 @@
 !client/packages/**
 !client/tooling/**
 !client/native/core/**
+!client/native/apple/Sources/SkynetHostCore/WireLimits.swift
 !common/proto/**
 **/.git
 **/.git/**

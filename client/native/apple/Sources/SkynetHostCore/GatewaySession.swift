@@ -51,8 +51,117 @@ private final class GatewaySocketDelegate: NSObject, URLSessionWebSocketDelegate
     }
 }
 
+struct GatewayFragmentCodec {
+    static let marker: UInt8 = 5
+    static let headerBytes = 9
+
+    private var total: Int?
+    private var received = 0
+    private var parts: [Data] = []
+
+    mutating func reset() {
+        total = nil
+        received = 0
+        parts.removeAll(keepingCapacity: false)
+    }
+
+    static func encode(_ packet: Data) throws -> [Data] {
+        guard !packet.isEmpty, packet.count <= WireLimits.maxMessageBytes else {
+            throw failure("size", "业务消息超过整包上限 \(WireLimits.maxMessageBytes) 字节")
+        }
+        if packet.count <= WireLimits.fragmentChunkBytes {
+            return [packet]
+        }
+        let chunkSize = WireLimits.fragmentChunkBytes
+        var frames: [Data] = []
+        frames.reserveCapacity((packet.count + chunkSize - 1) / chunkSize)
+        var offset = 0
+        var totalBE = UInt32(packet.count).bigEndian
+        while offset < packet.count {
+            let end = min(offset + chunkSize, packet.count)
+            var offsetBE = UInt32(offset).bigEndian
+            var frame = Data(capacity: headerBytes + (end - offset))
+            frame.append(marker)
+            withUnsafeBytes(of: &totalBE) { frame.append(contentsOf: $0) }
+            withUnsafeBytes(of: &offsetBE) { frame.append(contentsOf: $0) }
+            frame.append(packet[offset..<end])
+            frames.append(frame)
+            offset = end
+        }
+        return frames
+    }
+
+    mutating func receive(_ frame: Data) throws -> Data? {
+        guard !frame.isEmpty else {
+            throw failure("protocol", "空消息帧")
+        }
+        guard frame.count <= WireLimits.maxFrameBytes else {
+            throw failure("size", "单帧消息超过上限 \(WireLimits.maxFrameBytes) 字节")
+        }
+        if frame[frame.startIndex] != Self.marker {
+            guard total == nil else {
+                throw failure("protocol", "分片传输未完成时收到非分片帧")
+            }
+            return frame
+        }
+        guard frame.count > Self.headerBytes else {
+            throw failure("protocol", "分片帧头或载荷不完整")
+        }
+        let start = frame.startIndex
+        let declaredTotal = Int(
+            (UInt32(frame[start + 1]) << 24)
+                | (UInt32(frame[start + 2]) << 16)
+                | (UInt32(frame[start + 3]) << 8)
+                | UInt32(frame[start + 4]))
+        let offset = Int(
+            (UInt32(frame[start + 5]) << 24)
+                | (UInt32(frame[start + 6]) << 16)
+                | (UInt32(frame[start + 7]) << 8)
+                | UInt32(frame[start + 8]))
+        let chunk = frame[(start + Self.headerBytes)...]
+        guard declaredTotal <= WireLimits.maxMessageBytes else {
+            throw failure("size", "业务消息超过整包上限 \(WireLimits.maxMessageBytes) 字节")
+        }
+        guard declaredTotal > WireLimits.fragmentChunkBytes else {
+            throw failure("protocol", "小消息不允许分片")
+        }
+        guard chunk.count <= WireLimits.fragmentChunkBytes else {
+            throw failure("size", "分片载荷超过上限")
+        }
+        guard offset + chunk.count <= declaredTotal else {
+            throw failure("protocol", "分片偏移越界")
+        }
+        if offset + chunk.count < declaredTotal && chunk.count != WireLimits.fragmentChunkBytes {
+            throw failure("protocol", "非末片大小无效")
+        }
+        if total == nil {
+            guard offset == 0 else {
+                throw failure("protocol", "首片偏移必须为 0")
+            }
+            total = declaredTotal
+            received = chunk.count
+            parts = [Data(chunk)]
+            return nil
+        }
+        guard declaredTotal == total, offset == received else {
+            throw failure("protocol", "分片总长或偏移不连续")
+        }
+        parts.append(Data(chunk))
+        received = offset + chunk.count
+        if received < declaredTotal {
+            return nil
+        }
+        var complete = Data(capacity: declaredTotal)
+        for part in parts { complete.append(part) }
+        reset()
+        return complete
+    }
+}
+
 final class GatewaySession {
-    static let maxMessageBytes = 256 * 1024
+    static let maxFrameBytes = WireLimits.maxFrameBytes
+    static let fragmentChunkBytes = WireLimits.fragmentChunkBytes
+    static let maxMessageBytes = WireLimits.maxMessageBytes
 
     private enum PendingRequest {
         case platform(app: String, expected: String, reply: HostCore.Reply)
@@ -84,6 +193,9 @@ final class GatewaySession {
     private var paused = false
     private(set) var isOnline = false
     private var pending: [Int: PendingRequest] = [:]
+    private var fragmentCodec = GatewayFragmentCodec()
+    private var writeQueue: [(id: Int, frames: [Data], index: Int)] = []
+    private var writing = false
     private var authTasks: [UUID: (isLogout: Bool, task: URLSessionDataTask)] = [:]
     private(set) var version: String?
     private(set) var user: [String: Any]?
@@ -225,9 +337,12 @@ final class GatewaySession {
         request.timeoutInterval = 15
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let task = wsSession.webSocketTask(with: request)
-        task.maximumMessageSize = Self.maxMessageBytes
+        task.maximumMessageSize = Self.maxFrameBytes
         let tokenId = UUID()
         nextId = 1
+        fragmentCodec.reset()
+        writeQueue.removeAll()
+        writing = false
         socketToken = tokenId
         activeTask = task
         openCompletion = completion
@@ -270,6 +385,9 @@ final class GatewaySession {
         openTimer = nil
         activeTask = nil
         socketToken = nil
+        fragmentCodec.reset()
+        writeQueue.removeAll()
+        writing = false
         let wasOnline = isOnline
         isOnline = false
         task.cancel(with: .goingAway, reason: nil)
@@ -533,18 +651,39 @@ final class GatewaySession {
         return bytes
     }
 
-    private func sendBytes(
-        _ bytes: Data, id: Int, timeout: TimeInterval?, tokenId: UUID, task: URLSessionWebSocketTask
-    ) {
-        task.send(.data(bytes)) { [weak self] error in
+    private func pumpWrites(task: URLSessionWebSocketTask, tokenId: UUID) {
+        guard !writing, socketToken == tokenId, activeTask === task, !writeQueue.isEmpty else { return }
+        let entry = writeQueue[0]
+        let frame = entry.frames[entry.index]
+        writing = true
+        task.send(.data(frame)) { [weak self] error in
             guard let self else { return }
             self.queue.async {
-                guard self.socketToken == tokenId else { return }
+                guard self.socketToken == tokenId, self.activeTask === task else { return }
+                self.writing = false
                 if let error {
-                    self.pending.removeValue(forKey: id)?.fail(error)
+                    self.pending.removeValue(forKey: entry.id)?.fail(error)
+                    self.handleSocketDisconnected(task: task, closeCode: .goingAway, error: error)
+                    return
                 }
+                if !self.writeQueue.isEmpty {
+                    if self.writeQueue[0].index + 1 < self.writeQueue[0].frames.count {
+                        self.writeQueue[0].index += 1
+                    } else {
+                        self.writeQueue.removeFirst()
+                    }
+                }
+                self.pumpWrites(task: task, tokenId: tokenId)
             }
         }
+    }
+
+    private func sendBytes(
+        _ bytes: Data, id: Int, timeout: TimeInterval?, tokenId: UUID, task: URLSessionWebSocketTask
+    ) throws {
+        let frames = try GatewayFragmentCodec.encode(bytes)
+        writeQueue.append((id: id, frames: frames, index: 0))
+        pumpWrites(task: task, tokenId: tokenId)
         if let timeout {
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 guard let self, self.socketToken == tokenId else { return }
@@ -566,7 +705,7 @@ final class GatewaySession {
             pending[id] = .platform(app: app, expected: String(name.dropLast(3)) + "Res", reply: completion)
             let managed = ["AppCenterSetReq", "AppCenterRemoveReq"].contains(name)
             let timeout: TimeInterval? = managed ? nil : (name == "AppCenterReviewReq" ? 120 : 15)
-            sendBytes(bytes, id: id, timeout: timeout, tokenId: tokenId, task: task)
+            try sendBytes(bytes, id: id, timeout: timeout, tokenId: tokenId, task: task)
         } catch { completion(.failure(error)) }
     }
 
@@ -584,7 +723,7 @@ final class GatewaySession {
             nextId += 1
             let bytes = try packAppFrame(id: id, appId: appId, bodyBase64: data)
             pending[id] = .app(app: appId, reply: completion)
-            sendBytes(bytes, id: id, timeout: 15, tokenId: tokenId, task: task)
+            try sendBytes(bytes, id: id, timeout: 15, tokenId: tokenId, task: task)
         } catch { completion(.failure(error)) }
     }
 
@@ -631,12 +770,21 @@ final class GatewaySession {
             self.queue.async {
                 guard self.socketToken == tokenId, self.activeTask === task else { return }
                 switch result {
-                case .success(.data(let bytes)):
-                    guard !bytes.isEmpty, bytes.count <= Self.maxMessageBytes,
-                        self.handleIncoming(bytes)
-                    else {
-                        self.handleSocketDisconnected(
-                            task: task, closeCode: .protocolError, error: failure("protocol", "无效的网关二进制帧"))
+                case .success(.data(let frame)):
+                    do {
+                        if let packet = try self.fragmentCodec.receive(frame) {
+                            guard self.handleIncoming(packet) else {
+                                self.handleSocketDisconnected(
+                                    task: task, closeCode: .invalidFramePayloadData,
+                                    error: failure("protocol", "无效的网关二进制帧"))
+                                return
+                            }
+                        }
+                    } catch {
+                        let code: URLSessionWebSocketTask.CloseCode =
+                            (error as? HostError)?.code == "size"
+                            ? .messageTooBig : .invalidFramePayloadData
+                        self.handleSocketDisconnected(task: task, closeCode: code, error: error)
                         return
                     }
                     self.receive(task: task, tokenId: tokenId)
@@ -742,6 +890,9 @@ final class GatewaySession {
         let task = activeTask
         activeTask = nil
         socketToken = nil
+        fragmentCodec.reset()
+        writeQueue.removeAll()
+        writing = false
         let pendingOpen = openCompletion
         openCompletion = nil
         task?.cancel(with: .normalClosure, reason: nil)

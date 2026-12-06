@@ -691,10 +691,10 @@ public final class HostCore {
             actor.tasks = Dictionary(uniqueKeysWithValues: actor.interrupted.map { ($0, UUID()) })
         }
         let code = try String(contentsOf: entry.root.appendingPathComponent("runtime.js"), encoding: .utf8)
-        if entry.builtin && id == "agent" {
+        if entry.manifest.permissions.contains("gateway") || (entry.builtin && id == "agent") {
             // A turn can carry the previous JSON state alongside a Base64 event and escaped tool text.
             actor.maximumFrame += max(
-                GatewaySession.maxMessageBytes * 8, try jsonData(["state": actor.state]).count * 2)
+                GatewaySession.maxMessageBytes * 4, try jsonData(["state": actor.state]).count * 2)
         }
         let runtime = try makeRuntime(queue, generation, actor.maximumFrame)
         actor.runtime = runtime

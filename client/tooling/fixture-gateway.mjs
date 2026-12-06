@@ -237,7 +237,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 ok: true,
                 username: existing.username,
                 user_id: existing.userId,
-                gateway_version: "1.4.0",
+                gateway_version: "1.5.0",
             });
             return;
         }
@@ -277,7 +277,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             ok: true,
             username,
             user_id: userId,
-            gateway_version: "1.4.0",
+            gateway_version: "1.5.0",
         };
         if (isBearer) payload.token = nextToken;
         sendJson(
@@ -406,6 +406,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             data = receive(data);
+            if (!data) return;
             const name =
                 data.length >= 10 + data[5] &&
                 names.find(

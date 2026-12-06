@@ -1,6 +1,13 @@
 import protobuf from "protobufjs/light.js";
 import { prepareStaticProtocol } from "./static-protocol.ts";
-export const gatewayMaxMessageBytes = 256 * 1024;
+import { wireLimits } from "./wire.ts";
+
+export { wireLimits } from "./wire.ts";
+export const gatewayMaxFrameBytes = wireLimits.maxFrameBytes;
+export const gatewayFragmentChunkBytes = wireLimits.fragmentChunkBytes;
+export const gatewayMaxMessageBytes = wireLimits.maxMessageBytes;
+export const gatewayFragmentMarker = 5;
+export const gatewayFragmentHeaderBytes = 9;
 
 export function hash(name: string): number {
     let value = 0x811c9dc5;

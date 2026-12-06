@@ -14,6 +14,7 @@ local error_code = {
     websocket_unsupported_data = 1003,
     websocket_invalid_payload_data = 1007,
     websocket_policy_violation = 1008,
+    websocket_message_too_big = 1009,
     websocket_internal_error = 1011,
 }
 

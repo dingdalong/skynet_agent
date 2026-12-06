@@ -107,7 +107,7 @@ WebKit 与业务初始化并行，SDK 等待初始化状态提交后发送 `view
 当前支持 `gateway.request`、`socket.open`、`socket.send`、`socket.close`、`timer.wait` 和 `apps.call` 效果。
 任何在清单中声明并获得 `gateway` 权限的平台子应用（含内置 Agent 及未来扩展应用）均可通过 `gateway.request` 复用宿主唯一一条已鉴权 WebSocket 连接：宿主强制以该子应用的真实 `app_id` 封装公共帧，并将该应用的推送通知及平台上下线状态经内部命令 `$gateway` 投递给子应用，子应用无需单独建连或二次鉴权。
 `socket.send` 在 `text` 与 base64 `data` 之间二选一，收包使用相同字段区分帧类型；
-可以绑定 `connectionId` 拒绝旧连接发送。所有 WebSocket 连接统一按单帧 256 KiB 上限收发消息，不做业务层分片与重组。
+可以绑定 `connectionId` 拒绝旧连接发送。宿主与 Gateway 之间的唯一连接按共享 [wire.json](../../common/proto/wire.json) 执行固定上限透明分片（单帧 ≤ 256 KiB、≤ 192 KiB 直发、> 192 KiB 分片、整包 ≤ 4 MiB，子应用无感知）；第三方应用的原生 `ResourceBroker` 外部直连仍保持单帧 256 KiB 上限。
 `timer.wait` 由宿主执行，按应用和 key 管理，替换同 key 时旧任务收到失败；退出应用时清理。
 计时范围和并发数量有硬限制，不能在 reducer 或 Web 页面持有业务重连计时器。
 网络权限需要 manifest 声明并得到安装授权；仅允许精确 `wss` 来源及显式回环 `ws`。
