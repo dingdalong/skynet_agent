@@ -10,7 +10,7 @@ defaults.cluster = {
     },
     key_file = "/cluster/gateway.key",
     exposed = {
-        [".router"] = {
+        [".gateway"] = {
             commands = { update = true, publish_batch = true },
         },
     },
@@ -21,7 +21,7 @@ defaults.agent_gateway = {
         host = "127.0.0.1",
         path = "/agent",
     },
-    login_timeout_ticks = 1000,
+    handshake_timeout_ticks = 1000,
 }
 
 return defaults

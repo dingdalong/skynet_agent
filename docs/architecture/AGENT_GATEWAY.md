@@ -24,15 +24,16 @@ Agent 容器启动时创建配置数量的 `agent` 服务，每个实例在独�
 | `AgentSession` | 单个会话，保存展示消息、模型选择与生成任务             |
 | `ChatSession`  | 单会话协议包装，包含会话状态及模型 ID                  |
 | `Agent`        | 模型调用与历史管理对象，由 `agent.agent` 导出          |
-| `user`         | `.router` 按 `username` 隔离持有的用户身份、权限快照与连接集合 |
+| `user`         | `.gateway` 按 `username` 隔离持有的用户身份、权限快照与连接集合 |
 
 ```mermaid
 flowchart LR
-    Registry["App Center 节点"] -->|"目录版本与应用监听地址"| R["Gateway 单实例 .router"]
-    R -->|"1:N（按 username 隔离）"| U["user"]
-    R -->|"1:N"| N["connection 订阅"]
-    R -->|"app_id、代次、身份与原始字节"| E["Agent 容器的 app_endpoint"]
-    E -->|"独立发送协程直推通知"| R
+    Registry["App Center 节点"] -->|"目录版本与应用监听地址"| G["Gateway 单实例 .gateway"]
+    G -->|"仅密码派生"| SC[".scrypt"]
+    G -->|"1:N（按 username 隔离）"| U["user"]
+    G -->|"1:N"| N["connection 订阅"]
+    G -->|"app_id、代次、身份与原始字节"| E["Agent 容器的 app_endpoint"]
+    E -->|"独立发送协程直推通知"| G
     E -->|"按用户名固定路由"| P["agent 服务池中的一个实例"]
     P -->|"1:N"| B["用户的 Agent 上下文"]
     B --> H["Chat"]
@@ -60,7 +61,7 @@ flowchart LR
 停用、重启和升级沿用原库。下架时撤销专属账号并保留旧库数据。重新批准时分配新库。
 
 App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
-App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷由部署脚本或测试夹具预先创建）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`AGENT_BLOCKED_TCP_PORTS` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由单实例 `.router` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
+App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷由部署脚本或测试夹具预先创建）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`AGENT_BLOCKED_TCP_PORTS` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有用户管理协议，由单实例 `.gateway` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
 
 应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/server_template/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 
@@ -85,8 +86,8 @@ App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_i
 | `server_template/src/lualib/base/rpc.lua`       | 固定 Lua 协议、有超时与无超时调用、状态码、完整多返回值     |
 | `server_template/src/lualib/helper/`            | Protobuf 加载与接入、服务池轮询与固定路由、节点版本读取、请求驱动热修协调器 |
 | `server_template/src/service/app_endpoint/`     | 应用节点 Cluster 握手（首参显式验 `key`）、消息编解码、有界队列直推通知和排空 |
-| `gateway/src/main.lua`                          | 加载登录与用户管理协议，按依赖顺序启动 5 类网关服务              |
-| `gateway/src/service/{gateway,websocket,router,user_manager,database}/` | 网关监听、连接与登录编排（含 `lualib/http_auth.lua`）、单实例应用路由与本地会话守卫、账号与会话管理、账号库命令 |
+| `gateway/src/main.lua`                          | 加载用户管理协议，按依赖顺序启动 `.database`、`.scrypt`、`.gateway` 3 个单实例服务 |
+| `gateway/src/service/{database,scrypt,gateway}/` | 账号库命令、无状态密码派生服务、单 VM 网关服务（监听、HTTP `/auth/*`、WS Upgrade 鉴权、会话与权限管理、应用路由） |
 | `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用容器启停、心跳判活、路由发布与专属库分配/撤销 |
 | `agent/src/main.lua`、`agent/src/service/{agent,database}/` | 复用 `app_host` 启动 Agent 服务池，管理会话、模型、工具与本地存储上限策略 |
 
@@ -141,83 +142,63 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 `send` 成功仅表示消息已交给 Skynet，不能当作远端执行确认。
 
 所有节点默认通过 `NODE_CONTROL_DIR` 下的控制文件就绪、停服和热修；仅在显式配置 `SKYNET_DEBUG_CONSOLE_PORT` 时启动回环调试控制台（不加入 `Node.services`），用于测试与排查。操作入口见[服务管理](../DEVELOPMENT.md#服务管理)。
-工作服务使用 `.agent_1`、`.websocket_1` 等注册名，单实例服务使用 `.gateway`、`.router`、`.user_manager`、`.database`。状态查询并行收集服务状态，失联服务显示 `unavailable`。
+工作服务使用 `.agent_1` 等注册名，单实例服务使用 `.gateway`、`.scrypt`、`.database`。状态查询并行收集服务状态，失联服务显示 `unavailable`。
 
 ## 连接与内部消息
 
 ```mermaid
 sequenceDiagram
-    participant C as 客户端
-    participant G as gateway
-    participant W as websocket
-    participant D as Gateway 的 .user_manager
-    participant R as Gateway 单实例 .router
+    participant C as 客户端（唯一 1 条宿主 WS）
+    participant G as Gateway 单实例 .gateway
+    participant S as .scrypt
     participant P as agent (.app_endpoint)
-    G->>W: accept(fd, address)
-    C->>W: LoginReq(ticket)
-    W->>R: call open(ticket, connection_id)
-    R->>D: call login(ticket)
-    D-->>R: 身份、会话、权限快照与版本号、到期时间
-    R-->>W: 用户身份
-    W-->>C: LoginRes
-    C->>W: AgentSnapshotReq
-    W->>R: send handle_request(username, connection_id, ...)
-    R->>P: 本地校验到期与权限后按应用转发
-    P-->>R: 模型、会话、项目
-    R-->>W: AgentSnapshotRes
-    W-->>C: AgentSnapshotRes
-    C->>W: AgentChatReq(session_id?, text, model_id?)
-    W->>R: send handle_request(username, connection_id, ...)
-    R->>P: 转发绑定的用户身份、连接 ID 和请求
+    C->>G: POST /auth/login（账号密码）
+    G->>S: derive(password, salt)
+    S-->>G: hash
+    G-->>C: 200（Web 写 Path=/ Cookie；原生返 Bearer token + gateway_version）
+    C->>G: GET /agent Upgrade（带 Cookie 或 Bearer）
+    G-->>C: 101 Switching Protocols（已绑定用户身份与权限）
+    C->>G: AgentSnapshotReq
+    G->>P: 本地校验到期与权限后按应用转发
+    P-->>G: 模型、会话、项目
+    G-->>C: AgentSnapshotRes
+    C->>G: AgentChatReq(session_id?, text, model_id?)
+    G->>P: 转发绑定的用户身份和请求
     P->>P: 查找或创建 AgentSession，登记本轮生成
-    P->>R: 独立发送协程批量直推 publish_batch(app_id, generation, key, items)
-    R->>W: send send_response(AgentSessionUpdatedNtf)
-    W-->>C: 已包含首条消息的 ChatSession
-    P-->>R: AgentChatRes 业务结果
-    R->>W: send send_response(AgentChatRes)
-    W-->>C: 任务已接受及 ChatSession
-    P->>R: publish_batch
-    R->>W: 向该用户已使用此应用的连接推送更新
-    W-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
+    P->>G: 独立发送协程批量直推 publish_batch(app_id, generation, key, items)
+    G-->>C: 已包含首条消息的 AgentSessionUpdatedNtf
+    P-->>G: AgentChatRes 业务结果
+    G-->>C: 任务已接受及 ChatSession
+    P->>G: publish_batch
+    G-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
 ```
 
-WebSocket 在握手完成后才登记 `connections`，按连接是否已登录分流：未登录时由当前连接的读协程同步调用 `.router:open(ticket, connection_id)`（由 `.router` 向 `.user_manager` 消费一次性票据并加防撤销/版本屏障，其他连接仍并发处理），返回后再写 `LoginRes`；登录后带 `username` 异步转发给单实例 `.router`。
+`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头。WS 建连在 HTTP Upgrade 阶段直接校验 Cookie（`Origin == Host` + `Sec-Fetch-Site`）或 Bearer 令牌（浏览器禁止 Bearer），验签并绑定在线用户和会话后返回 `101 Switching Protocols`，不再经过 `LoginReq` 或一次性 `ticket`。
 
-普通登录不会自动创建账号。建连时 `.user_manager` 把 `{ user_id, session_id, 权限, perm_version, 到期时间 }` 交给 `.router`，`.router` 按 `session_id` 聚合该会话下的多条连接（如宿主与 Agent 共享滑动窗口），业务热路径完全在本地检查到期与管理员权限（不调用 `.user_manager`），每小时将活跃持久化会话批量同步发给 `.user_manager` 刷新 `last_used_at`（失败时保留待刷记录并在关服时排空）。登出、淘汰、改权限由 `.user_manager` 主动推送给 `.router` 立即生效并同步摘除目标连接。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
-绑定先于成功响应，客户端收到成功响应后可以立即发送业务消息。失败时先同步写响应，再关闭连接；连接断开或写入失败由 WebSocket 通知 `.router` 并清理用户连接（最后一条连接断开时释放用户条目）。
+普通登录不会自动创建账号。`.gateway` 内部不设后台定时协程：上线（WS Upgrade 或 `/auth/resume`）时若持久化会话距上次写库超 1 小时则顺延 `expires_at`；在线热路径仅在内存检查 `absolute_expires_at` 与权限，0 数据库读写；该会话最后一条连接断开或正常关服时回写一次最新 `expires_at` 并立刻从内存移除该会话（离线 0 残留）。登出、淘汰、改权限在写库后于同一 VM 内同步踢出连接或更新 `user.permissions` 并推送 `UserManagementChangedNtf`。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
 
-每次接入生成独立 `connection_id`，服务之间用该标识操作连接，fd 只用于本地 socket。
-迟到回调、超时回调和写队列执行前都检查连接对象身份，避免 fd 复用时影响新连接。
-连接移除与 `.router` 断线通知至多发生一次。握手与登录共享一条登录超时计时器，覆盖未完成握手的连接。
+每次接入生成独立 `connection_id`，所有状态回调均检查当前连接对象身份，连接清理至多发生一次。单实例 `.gateway` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，并通过 `skynet.fork` 异步派发每条业务请求（单连接在途上限 64）避免阻塞读帧循环。
 
-WebSocket 提供以下通用命令，第一参均为基础层上下文：
+单实例 `.gateway` 容量基线（压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-gateway` 离线复现；Linux `aarch64` 容器，Skynet `thread=8`，100 条真实 WebSocket 连接，经真实本机 `clusterd`/`clusterproxy` 往返，通过 `debug STAT` 采样 `cpu` 与 `mqlen`）：
 
-- `send_response(connection_id, message_id, app_id, kind, body)` 添加公共帧头后串行写入，写完返回 `true`。
-- `close_connection(connection_id, code, reason)`：移除连接、通知 `.router` 并关闭；重复操作无副作用。
-
-WebSocket 校验公共帧类别和请求编号。单实例 `.router` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，除路由表外所有用户状态均按 `username` 隔离；所有用户/连接入口显式携带 `username`，便于后续按 `username` 哈希水平切分。
-
-单实例 `.router` 容量基线（压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-router` 离线复现；Linux `aarch64` 容器，Skynet `thread=8`，4 个模拟 WebSocket VM、100 在线用户，经真实本机 `clusterd`/`clusterproxy` 往返，通过 `debug STAT` 采样 `cpu` 与 `mqlen`）：
-
-| 压测场景 | 吞吐 | `.router` CPU 占用 | `.router` `mqlen`（均值 / 峰值） |
+| 压测场景 | 吞吐 | `.gateway` CPU 占用 | `.gateway` `mqlen`（均值 / 峰值） |
 | --- | --- | --- | --- |
-| 100 用户混合负载（512 B 请求 + 256 B 流式通知 32 条合批） | 820 req/s + 4,895 ntf/s | 0.046 core | 5.0 / 38 |
-| `publish_batch` 合批推送峰值（32 条/批，256 B/条） | 378,205 ntf/s | 0.375 core | 0.8 / 4 |
-| 100 用户连续请求饱和（512 B 请求经 Cluster 往返） | 39,787 req/s | 0.556 core | 56.1 / 99 |
+| 100 用户真实 WS 混合负载（512 B 请求 + 256 B 流式通知 32 条合批） | 971 req/s + 4,604 ntf/s | 0.132 core | 7.9 / 100 |
+| `publish_batch` 合批推送峰值（32 条/批，256 B/条） | 104,301 ntf/s | 0.321 core | 0.6 / 4 |
 
-单实例 `.router` 在百人并发流式场景下 CPU 占用不足 0.05 核；仅当线上持续观察到单实例 CPU 长期高于 0.5 核或 `mqlen` 持续堆积时，再按 `username` 拆分为多实例路由池。
+单实例 `.gateway` 在百人并发真实 WebSocket 流式场景下 CPU 占用约 0.13 核；如后续突破单节点上限，可通过前端多节点水平扩展承载。
 应用节点完成 Cluster 握手后进入路由表，并通过 1 秒 `register` 心跳续活（超时 5 秒触发 App Center 自动拉起）及获取 Gateway 集群地址。其 `app_endpoint` 解码消息并按 `FNV-1a32(用户名) % N + 1` 选择 Actor，N 为应用配置的实例数。
-应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程按最多 32 条且总载荷不超过 192 KiB 合批，经 `publish_batch` 直推 Gateway `.router`（校验 `app_id + generation + key`，不强绑旧 `boot`）；Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。
+应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程按最多 32 条且总载荷不超过 192 KiB 合批，经 `publish_batch` 直推 Gateway `.gateway`（校验 `app_id + generation + key`）；Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。Skynet Cluster 通过模板层的 `clusteragent.lua` / `clustersender.lua` 包装器统一将 `socket.lwrite` 指向 `socket.write`，保证大包与小包同优先级严格保序。
 
 管理员停用应用时，主服先撤回新请求的路由，Agent 取消在途任务、等待发送协程带超时推完缓存通知后退出，App Center 通过 Docker 确认退出状态。再次启用时生成新的代次，沿用专属库和工作卷，Gateway 的登录会话不受影响。
 Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架后再批准分配新的空库，旧库和工作卷仍保留。
 应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 通过心跳超时发现并重启容器，等待新实例通过注册握手；关服时并发停用全部应用。单独重启 Gateway 会断开当前 WebSocket 连接，但所有登录会话均持久化保存在平台库 `user_sessions` 中（仅存令牌 SHA-256 摘要，以 `persistent` 区分持久化与临时会话），Gateway 恢复后客户端可自动免登录重连，且不会停止运行中的 Agent。
 
 Agent 服务校验路由来源和用户 ID，再从 `agent.handler.REQUEST` 动态查找方法。
-返回结果只发给请求连接。应用通知由 `.router` 按应用代次、密钥、用户和目标连接筛选投递。
+返回结果只发给请求连接。应用通知由 `.gateway` 按应用代次、密钥和用户推送到已访问该应用的活跃连接。
 协议命名见[公共隐式约定](../../隐式约定.md#公共协议)，handler 与分发规则见
 [服务端隐式约定](../../server/隐式约定.md)。
-重复登录以 1008 关闭。未知应用、应用下线或远端调用失败会收到与原 `app_id` 和请求编号匹配的路由错误。
+未知应用、应用下线或远端调用失败会收到与原 `app_id` 和请求编号匹配的路由错误。
 
 ## 配置与传输
 
@@ -231,7 +212,7 @@ main 在整个进程生命周期内存活，不提前释放 schema。
 
 ### Protobuf 编解码
 
-Gateway 加载 `gateway.proto`，它汇集 `login.proto` 和 `user_management/schema.proto`。App Center 加载 `app_center/schema.proto`，由自己的节点处理目录与审批请求。客户端宿主的 `platform.proto` 汇集 Gateway 与 App Center 的协议。业务应用加载镜像内 `APP_SCHEMA` 指定的入口，例如 `agent/schema.proto`。
+Gateway 加载 `gateway.proto`（汇集 `user_management/schema.proto`）。App Center 加载 `app_center/schema.proto`，由自己的节点处理目录与审批请求。客户端宿主的 `platform.proto` 汇集用户管理与应用中心的协议。业务应用加载镜像内 `APP_SCHEMA` 指定的入口，例如 `agent/schema.proto`。
 
 业务服务在初始化阶段调用 `attach()`，随后按完整消息类型名编解码，例如：
 
@@ -241,10 +222,8 @@ local protobuf = require("helper.protobuf")
 -- 接入本节点 main 持有的协议。
 protobuf.attach()
 
-local data = protobuf.encode("skynet.agent.v1.LoginReq", {
-    ticket = "one-time-ticket",
-})
-local message = protobuf.decode("skynet.agent.v1.LoginReq", data)
+local data = protobuf.encode("skynet.agent.v1.UserManagementSelfReq", {})
+local message = protobuf.decode("skynet.agent.v1.UserManagementSelfReq", data)
 ```
 
 `network.protocol` 管理节点内的类型哈希。新增应用协议时，发布应用客户端并更新其容器。主服可持续运行。
@@ -265,8 +244,6 @@ WebSocket 负责消息边界、长度和分片重组，业务层不额外增加�
 
 | 请求                                                   | 成功内容                           |
 | ------------------------------------------------------ | ---------------------------------- |
-| `LoginReq(ticket)`                                     | 用 HTTP `/auth/*` 或 `LoginAgentTicketReq` 签发的一次性票据绑定 WebSocket 连接，返回用户身份和网关版本 |
-| `LoginAgentTicketReq`                                  | 已登录的宿主取得供内置 Agent 建连的一次性票据 |
 | `AgentSnapshotReq(cursor?)`                            | 按 192 KiB 真实编码预算分页返回用户设置、云端项目和会话摘要；未完时附带 `next_cursor` |
 | `AgentSessionHistoryReq(session_id, before?)` | 按时间从早到晚排列的一页消息 |
 | `AgentChatReq(session_id?, text, model_id?)`           | 接受确认和 `ChatSession`           |
@@ -274,9 +251,9 @@ WebSocket 负责消息边界、长度和分片重组，业务层不额外增加�
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 
 登录、注册、续期、退出和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，校验 `Sec-Fetch-Site` 及 `Origin` 与 `Host` 一致，并限制正文 ≤ 8 KiB）：
-Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie（仅发送到 `/auth/` 路径）持有会话，响应体不返回原始令牌；原生端通过 `X-Skynet-Auth-Mode: bearer`（登录/注册）与 `Authorization: Bearer <token>`（续期/退出）收发令牌，浏览器请求（含 `Origin` 或 `Sec-Fetch-*` 头）禁止使用 Bearer 模式。
-所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天绝对过期，临时会话最长 24 小时过期；单账号按持久化与临时分别保留最多 32 条会话，互不淘汰，Gateway 重启后均保持有效直至自然过期或显式退出。
-按[登录协议](../../common/proto/login.proto)，WebSocket 建连后仅通过 `LoginReq(ticket)` 消费一次性票据完成绑定。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
+Web 端通过 `Path=/; HttpOnly; SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie 持有会话，响应体返回 `gateway_version` 而不返回原始令牌；原生端通过 `X-Skynet-Auth-Mode: bearer`（登录/注册）与 `Authorization: Bearer <token>`（续期/退出/WS Upgrade）收发令牌，浏览器请求（含 `Origin` 或 `Sec-Fetch-*` 头）禁止使用 Bearer 模式。
+所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天绝对过期，临时会话最长 24 小时过期；单账号统一保留最多 32 条会话，按创建时间淘汰最老，Gateway 重启后均保持有效直至自然过期或显式退出。
+WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身份，用户管理请求直接由已认证的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
 `AgentSnapshot` 按 192 KiB 真实 protobuf 编码字节预算分页返回 `projects` 与 `chat_sessions`：首页附带 `models`、`default_model_id` 与 `permission_model_id`，未返回完时通过 `next_cursor` 指向下一页，客户端透明续拉并合并期间缓冲的推送。`chat_sessions` 是 `ChatSession` 列表，允许为空；每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。
@@ -293,7 +270,7 @@ Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie
 时间为毫秒时间戳，业务 ID 为不透明字符串；`run_id` 跨连接稳定，与线路请求编号分离。
 
 网关只接受单帧不超过 256 KiB（含公共帧头）的二进制请求帧，不提供业务层分片或动态上限协商。超过 256 KiB 的入站帧由底层 WebSocket 协议层直接拒绝并断开连接；文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭；出站方向若业务响应超过 256 KiB，记录日志并返回路由错误（通知超限时记录日志并丢弃）。
-应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginReq(ticket)`，其他业务请求先返回登录错误，再以 1008 关闭。App Center 目录按 64 KiB 分页，Agent 快照与历史消息均按 192 KiB 真实编码预算分页，客户端包分块下载上限固定为 192 KiB，确保所有业务消息天然落在 256 KiB 单帧边界内。
+应用节点校验业务类型哈希和 `Req` 后缀。App Center 目录按 64 KiB 分页，Agent 快照与历史消息均按 192 KiB 真实编码预算分页，客户端包分块下载上限固定为 192 KiB，确保所有业务消息天然落在 256 KiB 单帧边界内。
 
 ## 客户端请求与取消
 

@@ -32,14 +32,6 @@ function Schema.env(loader)
     return env
 end
 
-function Schema.normalize(config)
-    local loader = require("config.loader")
-    local gateway = loader.table_field(config.agent_gateway, "agent_gateway")
-    gateway.instance = loader.table_field(gateway.instance or {}, "agent_gateway.instance")
-    local instance = gateway.instance
-    instance.websocket = instance.websocket or config.worker_thread
-end
-
 function Schema.validate(config, loader)
     local gateway = loader.table_field(config.agent_gateway, "agent_gateway")
     local socket = loader.table_field(gateway.socket, "agent_gateway.socket")
@@ -49,10 +41,7 @@ function Schema.validate(config, loader)
     if socket_path:sub(1, 1) ~= "/" then
         error("服务器配置 agent_gateway.socket.path 必须以 / 开头")
     end
-    loader.integer_field(gateway.login_timeout_ticks, "agent_gateway.login_timeout_ticks", 1)
-
-    local instance = loader.table_field(gateway.instance, "agent_gateway.instance")
-    loader.integer_field(instance.websocket, "agent_gateway.instance.websocket", 1, 32)
+    loader.integer_field(gateway.handshake_timeout_ticks, "agent_gateway.handshake_timeout_ticks", 1)
 end
 
 return Schema

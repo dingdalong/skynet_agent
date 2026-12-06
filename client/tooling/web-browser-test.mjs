@@ -80,8 +80,12 @@ try {
                 "skynet-" + new URL(url).port + ".localhost",
             );
             const initialCookies = await context.cookies(authUrl);
+            assert(
+                (await context.cookies(origin + "/agent")).some(
+                    (item) => item.name === "skynet_session",
+                ),
+            );
             for (const unrelated of [
-                origin + "/agent",
                 url + "/auth/resume",
                 "http://skynet-1.localhost:1/auth/resume",
             ]) {
@@ -102,10 +106,18 @@ try {
             await app.getByRole("menuitem", { name: "原生验收项目" }).click();
             await sendAgent(page, "Web 流式验收");
             await app.getByText("binary✓", { exact: false }).first().waitFor();
-            const agentLogin = gateway.requests.find(
-                (request) => request.agentTicket,
+            const hostUpgrade = gateway.requests.find(
+                (request) => request.name === "Upgrade",
             );
-            assert(agentLogin);
+            const firstChat = gateway.requests.find(
+                (request) => request.name === "AgentChatReq",
+            );
+            assert(hostUpgrade && firstChat);
+            assert.equal(
+                firstChat.connectionId,
+                hostUpgrade.connectionId,
+                "Agent 应复用宿主唯一 WebSocket 连接",
+            );
             const before = await (
                 await agentDocument(page)
             ).evaluate(() => window.__skynetPresentationId);
@@ -123,9 +135,9 @@ try {
             );
             assert.deepEqual(
                 gateway.requests
-                    .filter((request) => request.agentTicket)
+                    .filter((request) => request.name === "Upgrade")
                     .map((request) => request.connectionId),
-                [agentLogin.connectionId],
+                [hostUpgrade.connectionId],
             );
             await frame(page)
                 .getByText("binary✓", { exact: false })
@@ -149,7 +161,7 @@ try {
                 1,
             );
             assert.equal(
-                gateway.requests.filter((request) => request.agentTicket)
+                gateway.requests.filter((request) => request.name === "Upgrade")
                     .length,
                 2,
             );

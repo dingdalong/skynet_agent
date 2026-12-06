@@ -12,10 +12,9 @@ RUN mkdir -p luaclib \
 
 FROM ${TEMPLATE_RUNTIME_IMAGE} AS gateway
 WORKDIR /opt/skynet/server/gateway
-COPY common/proto/common.proto common/proto/login.proto common/proto/gateway.proto ../../common/proto/
+COPY common/proto/common.proto common/proto/gateway.proto ../../common/proto/
 COPY common/proto/user_management ../../common/proto/user_management
-RUN ../server_template/bin/lua ../server_template/deploy/check_protocol.lua login login.proto \
-    && ../server_template/bin/lua ../server_template/deploy/check_protocol.lua user-management user_management/schema.proto
+RUN ../server_template/bin/lua ../server_template/deploy/check_protocol.lua user-management user_management/schema.proto
 COPY --from=build /opt/skynet/server/gateway/luaclib/user_credentials.so ./luaclib/
 COPY server/gateway/etc ./etc
 COPY server/gateway/src ./src

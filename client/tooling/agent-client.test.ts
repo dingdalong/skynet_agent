@@ -7,9 +7,11 @@ import {
 } from "../packages/agent-client/src/index";
 import {
     decodePacket,
+    encodeBody,
     encodePacket,
     fromBase64,
     hash,
+    ownerOf,
     toBase64,
 } from "../packages/agent-client/src/protocol";
 import type {
@@ -66,6 +68,7 @@ function session(revision = 1, status = 1): ChatSession {
         cloud_project: "演示",
     };
 }
+
 class Client {
     state = initialAgentState();
     last: Transition<AgentState> = { state: this.state };
@@ -74,22 +77,31 @@ class Client {
         this.state = this.last.state;
         return this.last;
     }
-    effect(id: string, value: Json = {}) {
-        return this.command("$effect", { id, value });
-    }
-    resource(name: string, body: object, id = 0) {
-        return this.command("$resource", {
-            key: this.state.connection.key,
-            connectionId: this.state.connection.id,
-            data: encodePacket(name, id, body),
-        });
-    }
-    pending(name: string) {
-        return Number(
-            Object.entries(this.state.connection.pending).find(
-                ([, value]) => value.name === name,
-            )?.[0],
+    effect(id: string, value?: Json, error?: string) {
+        return this.command(
+            "$effect",
+            error !== undefined ? { id, error } : { id, value: value ?? {} },
         );
+    }
+    resource(name: string, body: object, id?: string) {
+        const app = ownerOf(name)!;
+        const data = encodeBody(name, body, app);
+        if (id !== undefined) {
+            return this.effect(id, { kind: 2, data });
+        }
+        return this.command("$gateway", { kind: "notification", app, data });
+    }
+    routingError(id: string, ret: number, message = "应用服务已下线") {
+        const text = new TextEncoder().encode(message);
+        const bytes = new Uint8Array(1 + text.length);
+        bytes[0] = ret;
+        bytes.set(text, 1);
+        return this.effect(id, { kind: 4, data: toBase64(bytes) });
+    }
+    pending(name: string): string | undefined {
+        return Object.entries(this.state.connection.pending).find(
+            ([, value]) => value.name === name,
+        )?.[0];
     }
     snapshot(sessions: ChatSession[] = []) {
         return {
@@ -108,7 +120,7 @@ class Client {
         this.resource(
             "AgentSessionHistoryRes",
             { ret: 1, chat_session: chat },
-            this.pending("AgentSessionHistoryReq"),
+            this.pending("AgentSessionHistoryReq")!,
         );
     }
     open(chat = session()) {
@@ -116,34 +128,23 @@ class Client {
         this.history(chat);
     }
     connect() {
-        const result = this.command("$user", {
+        this.command("$user", {
             url: `${origin}/agent`,
             username: "alice",
             userId: "u1",
         });
-        this.effect(
-            result.effects!.find((effect) => effect.kind === "socket.open")!.id,
-            { connectionId: "physical1" },
-        );
+        this.command("$gateway", { kind: "status", status: "online" });
     }
     login(sessions: ChatSession[] = []) {
         this.connect();
         this.restore(sessions);
     }
     restore(sessions: ChatSession[] = []) {
-        this.resource(
-            "LoginRes",
-            {
-                ret: 1,
-                identity: { user_id: "u1", username: "alice" },
-            },
-            this.pending("LoginReq"),
-        );
         expect(this.state.connection.status).toBe("restoring");
         this.resource(
             "AgentSnapshotRes",
             { ret: 1, snapshot: this.snapshot(sessions) },
-            this.pending("AgentSnapshotReq"),
+            this.pending("AgentSnapshotReq")!,
         );
     }
 }
@@ -157,7 +158,7 @@ describe("Agent client lifecycle and projects", () => {
             client.resource(
                 "AgentModelProviderGetRes",
                 { ret: 1, model_provider: settings },
-                client.pending("AgentModelProviderGetReq"),
+                client.pending("AgentModelProviderGetReq")!,
             );
         load();
         get();
@@ -189,14 +190,14 @@ describe("Agent client lifecycle and projects", () => {
         get({ ...request, api_key: undefined });
         const result = client.command("model_provider.set", request);
         const wire = result.effects?.find(
-            (effect) => effect.kind === "socket.send",
+            (effect) => effect.kind === "gateway.request",
         );
         expect(wire).toBeTruthy();
         expect(JSON.stringify(client.state)).not.toContain(request.api_key);
         client.resource(
             "AgentModelProviderSetRes",
             { ret: 2, error: { message: "模型服务配置已被修改，请重新加载" } },
-            client.pending("AgentModelProviderSetReq"),
+            client.pending("AgentModelProviderSetReq")!,
         );
         expect(client.state.modelProvider.error).toContain("重新加载");
         expect(client.state.modelProvider.settings?.revision).toBe("one");
@@ -204,10 +205,10 @@ describe("Agent client lifecycle and projects", () => {
         client.resource(
             "AgentModelProviderSetRes",
             { ret: 1 },
-            client.pending("AgentModelProviderSetReq"),
+            client.pending("AgentModelProviderSetReq")!,
         );
         expect(client.state.modelProvider.notice).toBe("模型服务已更新");
-        expect(client.pending("AgentModelProviderGetReq")).toBeGreaterThan(0);
+        expect(client.pending("AgentModelProviderGetReq")).toBeTruthy();
         client.resource(
             "AgentSnapshotRes",
             {
@@ -218,15 +219,15 @@ describe("Agent client lifecycle and projects", () => {
                     default_model_id: "",
                 },
             },
-            client.pending("AgentSnapshotReq"),
+            client.pending("AgentSnapshotReq")!,
         );
         client.command("chat.send", { target: "", text: "测试" });
         expect(client.state.error).toBe("Agent 管理员尚未配置模型服务");
         client.command("models.refresh");
-        expect(client.pending("AgentSnapshotReq")).toBeGreaterThan(0);
+        expect(client.pending("AgentSnapshotReq")).toBeTruthy();
     });
 
-    it("loads personal usage, refreshes on authorization changes and changes the cloud threshold on the Agent connection", () => {
+    it("loads personal usage, refreshes on authorization changes and changes the cloud threshold on the shared Gateway channel", () => {
         const client = new Client();
         client.login();
         client.command("storage.load");
@@ -240,18 +241,18 @@ describe("Agent client lifecycle and projects", () => {
                     { project_id: "p1", name: "演示", used_bytes: 4096 },
                 ],
             },
-            client.pending("AgentStorageUsageReq"),
+            client.pending("AgentStorageUsageReq")!,
         );
         client.resource(
             "AgentStoragePolicyGetRes",
             { ret: 1 },
-            client.pending("AgentStoragePolicyGetReq"),
+            client.pending("AgentStoragePolicyGetReq")!,
         );
         expect(client.state.cloudStorage.usage?.projects[0].used_bytes).toBe(
             4096,
         );
         expect(client.state.cloudStorage.policy).toBeNull();
-        client.resource("UserManagementChangedNtf", {}, 0);
+        client.resource("UserManagementChangedNtf", {});
         client.resource(
             "AgentStoragePolicyGetRes",
             {
@@ -262,40 +263,32 @@ describe("Agent client lifecycle and projects", () => {
                     overridden: false,
                 },
             },
-            client.pending("AgentStoragePolicyGetReq"),
+            client.pending("AgentStoragePolicyGetReq")!,
         );
         expect(client.state.cloudStorage.policy?.limit_mib).toBe(64);
         client.command("storage.limit.set", { limit_mib: 20 });
         client.resource(
             "AgentStoragePolicySetRes",
             { ret: 1 },
-            client.pending("AgentStoragePolicySetReq"),
+            client.pending("AgentStoragePolicySetReq")!,
         );
-        expect(client.pending("AgentStorageUsageReq")).toBeGreaterThan(0);
-        expect(client.pending("AgentStoragePolicyGetReq")).toBeGreaterThan(0);
+        expect(client.pending("AgentStorageUsageReq")).toBeTruthy();
+        expect(client.pending("AgentStoragePolicyGetReq")).toBeTruthy();
         expect(client.state.cloudStorage.notice).toContain("上限已更新");
         client.command("connection.reconnect");
         expect(client.state.cloudStorage.policy).toBeNull();
         expect(client.state.cloudStorage.usage).toBeNull();
     });
-    it("clears deleted session drafts on snapshot and keeps the connection through service retirement", () => {
+    it("clears deleted session drafts on snapshot and keeps the host channel through service retirement", () => {
         const client = new Client();
         client.state = startAgent(client.state).state;
         client.connect();
-        client.resource(
-            "LoginRes",
-            {
-                ret: 1,
-                identity: { user_id: "u1", username: "alice" },
-            },
-            client.pending("LoginReq"),
-        );
         client.state.selectedId = "deleted";
         client.state.drafts = { deleted: "private", "": "keep" };
         client.resource(
             "AgentSnapshotRes",
             { ret: 1, snapshot: client.snapshot([session()]) },
-            client.pending("AgentSnapshotReq"),
+            client.pending("AgentSnapshotReq")!,
         );
         expect(client.state.connection.status).toBe("online");
         expect(client.state.drafts).toEqual({ "": "keep" });
@@ -308,7 +301,7 @@ describe("Agent client lifecycle and projects", () => {
             });
         change(false);
         expect(client.state.connection.status).toBe("unavailable");
-        expect(client.state.connection.id).toBe("physical1");
+        expect(client.state.connection.gatewayOnline).toBe(true);
         client.resource("AgentSessionUpdatedNtf", { chat_session: session() });
         expect(client.state.sessions).toEqual({});
         change(true);
@@ -316,35 +309,22 @@ describe("Agent client lifecycle and projects", () => {
         client.resource(
             "AgentSnapshotRes",
             { ret: 1, snapshot: client.snapshot() },
-            client.pending("AgentSnapshotReq"),
+            client.pending("AgentSnapshotReq")!,
         );
         expect(client.state.connection.status).toBe("online");
-        expect(client.state.connection.id).toBe("physical1");
-        expect(client.pending("AgentChatReq")).toBeNaN();
+        expect(client.state.connection.gatewayOnline).toBe(true);
+        expect(client.pending("AgentChatReq")).toBeUndefined();
     });
-    it("waits on the logged-in connection when Agent is offline at first open", () => {
+    it("waits on the shared host channel when Agent is offline at first open", () => {
         const client = new Client();
         client.connect();
-        client.resource(
-            "LoginRes",
-            {
-                ret: 1,
-                identity: { username: "alice", user_id: "u1" },
-            },
-            client.pending("LoginReq"),
-        );
-        client.resource(
-            "AgentSnapshotRes",
-            { ret: 4 },
-            client.pending("AgentSnapshotReq"),
-        );
+        client.routingError(client.pending("AgentSnapshotReq")!, 4);
         expect(client.state.connection.status).toBe("unavailable");
         client.resource("AppCenterChangedNtf", {
             app_id: "agent",
             enabled: true,
         });
-        expect(client.pending("AgentSnapshotReq")).toBeGreaterThan(0);
-        expect(client.pending("LoginReq")).toBeNaN();
+        expect(client.pending("AgentSnapshotReq")).toBeTruthy();
     });
     it("keeps repeated model selection idempotent without adding an error above history", () => {
         const client = new Client();
@@ -355,16 +335,16 @@ describe("Agent client lifecycle and projects", () => {
             name: "Model 2",
         });
         client.command("model.select", { id: "model2" });
-        const next = client.state.connection.nextId;
+        const sequence = client.state.sequence;
         client.command("model.select", { id: "model2" });
         expect(client.state.error).toBe("");
-        expect(client.state.connection.nextId).toBe(next);
+        expect(client.state.sequence).toBe(sequence);
         const updated = session(2, 2);
         updated.model_id = "model2";
         client.resource(
             "AgentSessionModelSetRes",
             { ret: 1, chat_session: updated },
-            client.pending("AgentSessionModelSetReq"),
+            client.pending("AgentSessionModelSetReq")!,
         );
         expect(
             client.command("model.select", { id: "model2" }).effects,
@@ -381,7 +361,7 @@ describe("Agent client lifecycle and projects", () => {
         client.resource(
             "AgentCloudProjectCreateRes",
             { ret: 2 },
-            client.pending("AgentCloudProjectCreateReq"),
+            client.pending("AgentCloudProjectCreateReq")!,
         );
         expect(client.state.drafts[""]).toBe("first");
         client.command("project.create", { id: "项目 A" });
@@ -398,7 +378,7 @@ describe("Agent client lifecycle and projects", () => {
         client.resource(
             "AgentCloudProjectCreateRes",
             { ret: 1, name: "项目 A", project: createdProject },
-            client.pending("AgentCloudProjectCreateReq"),
+            client.pending("AgentCloudProjectCreateReq")!,
         );
         expect(activeCloudProjects(client.state)).toEqual(["演示", "项目 A"]);
         expect(
@@ -412,16 +392,20 @@ describe("Agent client lifecycle and projects", () => {
             text: "first",
         });
         const sendWire = firstSend.effects?.find(
-            (effect) => effect.kind === "socket.send",
+            (effect) => effect.kind === "gateway.request",
         );
         expect((sendWire?.input as { data: string }).data).toBe(
-            encodePacket("AgentChatReq", client.pending("AgentChatReq"), {
-                session_id: "",
-                text: "first",
-                model_id: "model1",
-                cloud_project: "项目 A",
-                project_id: "project/a",
-            }),
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "",
+                    text: "first",
+                    model_id: "model1",
+                    cloud_project: "项目 A",
+                    project_id: "project/a",
+                },
+                "agent",
+            ),
         );
         client.command("project.select", { id: "演示" });
         expect(draftProject(client.state)).toBe("项目 A");
@@ -429,7 +413,7 @@ describe("Agent client lifecycle and projects", () => {
         client.resource(
             "AgentChatRes",
             { ret: 1, chat_session: chat },
-            client.pending("AgentChatReq"),
+            client.pending("AgentChatReq")!,
         );
         client.command("project.select", { id: "演示" });
         expect(client.state.error).toContain("固定");
@@ -445,7 +429,7 @@ describe("Agent client lifecycle and projects", () => {
         const client = new Client();
         client.login();
         client.command("project.create", { id: "  项目 B  " });
-        const createId = client.pending("AgentCloudProjectCreateReq");
+        const createId = client.pending("AgentCloudProjectCreateReq")!;
         client.resource("AgentCloudProjectCreatedNtf", {
             name: "项目 B",
             project: {
@@ -486,7 +470,7 @@ describe("Agent client lifecycle and projects", () => {
         });
         client.command("session.select", { id: "s1" });
         client.command("project.restore");
-        const restoreId = client.pending("AgentCloudProjectCreateReq");
+        const restoreId = client.pending("AgentCloudProjectCreateReq")!;
         const restoredProject = {
             id: "project/lost",
             cloud_project: "丢失项目",
@@ -521,16 +505,16 @@ describe("Agent client lifecycle and projects", () => {
         expect(pendingSnapshots).toHaveLength(1);
         expect(client.state.connection.status).toBe("online");
     });
-    it("binds the Agent transport to the identity confirmed by the host", () => {
+    it("rejects mismatched snapshot identity against the host user", () => {
         const client = new Client();
         client.connect();
         client.resource(
-            "LoginRes",
+            "AgentSnapshotRes",
             {
                 ret: 1,
-                identity: { username: "alice", user_id: "other" },
+                snapshot: { ...client.snapshot(), user_id: "other" },
             },
-            client.pending("LoginReq"),
+            client.pending("AgentSnapshotReq")!,
         );
         expect(client.state.error).toContain("身份不匹配");
     });
@@ -538,9 +522,8 @@ describe("Agent client lifecycle and projects", () => {
 
 describe("public protobuf protocol", () => {
     it("matches shared Lua/C envelope vectors and UTF-8 payloads", () => {
-        expect(hash("skynet.agent.v1.LoginReq")).toBe(vectors.hashes.login_req);
-        expect(hex(encodePacket("LoginReq", 1, { ticket: "alice" }))).toBe(
-            vectors.frames.login_request,
+        expect(hash("skynet.agent.v1.AgentChatReq")).toBe(
+            vectors.hashes.chat_req,
         );
         expect(
             hex(
@@ -550,12 +533,6 @@ describe("public protobuf protocol", () => {
                 }),
             ),
         ).toBe(vectors.frames.chat_request);
-        const login = decodePacket(frame(vectors.frames.login_success));
-        expect(login.id).toBe(1);
-        expect(login.body.identity).toEqual({
-            username: "alice",
-            user_id: "user-1",
-        });
         for (const key of [
             "message_streaming",
             "message_completed",
@@ -565,17 +542,19 @@ describe("public protobuf protocol", () => {
             expect(decodePacket(frame(vectors.frames[key])).id).toBe(0);
     });
     it("rejects invalid direction, compression, sizes and request numbers", () => {
-        expect(() => decodePacket(encodePacket("LoginReq", 1, {}))).toThrow(
-            "方向",
-        );
-        expect(() => decodePacket(encodePacket("LoginRes", 0, {}))).toThrow(
-            "方向",
-        );
-        const bytes = fromBase64(encodePacket("LoginRes", 1, {}));
+        expect(() =>
+            decodePacket(encodePacket("UserManagementSelfReq", 1, {})),
+        ).toThrow("方向");
+        expect(() =>
+            decodePacket(encodePacket("UserManagementSelfRes", 0, {})),
+        ).toThrow("方向");
+        const bytes = fromBase64(encodePacket("UserManagementSelfRes", 1, {}));
         bytes[0] = 1;
         expect(() => decodePacket(toBase64(bytes))).toThrow("帧");
         expect(() => decodePacket("bad")).toThrow();
-        expect(() => encodePacket("LoginReq", 0x1_0000_0000, {})).toThrow();
+        expect(() =>
+            encodePacket("UserManagementSelfReq", 0x1_0000_0000, {}),
+        ).toThrow();
         expect(() =>
             encodePacket(
                 "AgentChatReq",
@@ -589,7 +568,7 @@ describe("public protobuf protocol", () => {
 });
 
 describe("Agent actor", () => {
-    it("buffers notifications arriving before login and preserves newer full snapshots", () => {
+    it("buffers notifications arriving before snapshot and preserves newer full snapshots", () => {
         const client = new Client();
         client.connect();
         const newer = session(3, 2);
@@ -611,10 +590,10 @@ describe("Agent actor", () => {
         const other = session();
         other.session.id = "s2";
         client.login([page, other]);
-        expect(client.pending("AgentSessionHistoryReq")).toBeNaN();
+        expect(client.pending("AgentSessionHistoryReq")).toBeUndefined();
         client.open(page);
         client.command("history.load", { target: "s1" });
-        const pending = client.pending("AgentSessionHistoryReq");
+        const pending = client.pending("AgentSessionHistoryReq")!;
         expect(client.state.connection.pending[pending].before).toBe(2);
         expect(
             client.command("history.load", { target: "s1" }).effects,
@@ -642,7 +621,7 @@ describe("Agent actor", () => {
             ["m1", "live"],
         ]);
         client.command("history.load", { target: "s1" });
-        const late = client.pending("AgentSessionHistoryReq");
+        const late = client.pending("AgentSessionHistoryReq")!;
         client.command("session.select", { id: "s2" });
         client.resource(
             "AgentSessionHistoryRes",
@@ -664,7 +643,7 @@ describe("Agent actor", () => {
             revision: 3,
         });
         expect(client.state.syncing).toBe(true);
-        const id = client.pending("AgentSnapshotReq");
+        const id = client.pending("AgentSnapshotReq")!;
         const newer = session(4, 2);
         newer.session.messages[0].content = "完整文本";
         client.resource("AgentSessionUpdatedNtf", { chat_session: newer });
@@ -768,7 +747,7 @@ describe("Agent actor", () => {
         client.command("project.select", { id: "演示" });
         client.command("draft.set", { target: "", text: "新任务" });
         client.command("chat.send", { target: "", text: "新任务" });
-        const id = client.pending("AgentChatReq");
+        const id = client.pending("AgentChatReq")!;
         client.command("session.select", { id: "s1" });
         client.command("draft.set", { target: "s1", text: "另一份草稿" });
         const created = session();
@@ -783,7 +762,7 @@ describe("Agent actor", () => {
         client.login();
         client.command("project.select", { id: "演示" });
         client.command("chat.send", { target: "", text: "第一条" });
-        const id = client.pending("AgentChatReq");
+        const id = client.pending("AgentChatReq")!;
         client.command("draft.set", { target: "", text: "准备的下一条" });
         client.resource(
             "AgentChatRes",
@@ -821,7 +800,7 @@ describe("Agent actor", () => {
         client.login([session()]);
         client.open();
         client.command("chat.cancel", { target: "s1", runId: "r1" });
-        const cancelled = client.pending("AgentMessageCancelReq");
+        const cancelled = client.pending("AgentMessageCancelReq")!;
         client.resource("AgentMessageCancelRes", { ret: 1 }, cancelled);
         expect(client.state.sessions.s1.session.run_id).toBe("r1");
         client.resource("AgentSessionUpdatedNtf", {
@@ -858,7 +837,7 @@ describe("Agent actor", () => {
         client.login([initial]);
         client.open(initial);
         client.command("chat.cancel", { target: "s1", runId: "expired" });
-        expect(client.pending("AgentMessageCancelReq")).toBeNaN();
+        expect(client.pending("AgentMessageCancelReq")).toBeUndefined();
         const failed = session(2, 4);
         failed.session.messages = [
             initial.session.messages[0],
@@ -870,20 +849,24 @@ describe("Agent actor", () => {
         client.resource("AgentSessionUpdatedNtf", { chat_session: failed });
         client.command("draft.set", { target: "s1", text: "下一条草稿" });
         client.command("chat.retry", { target: "s1", runId: "expired" });
-        expect(client.pending("AgentChatReq")).toBeNaN();
+        expect(client.pending("AgentChatReq")).toBeUndefined();
         const sent = client.command("chat.retry", {
             target: "s1",
             runId: "r1",
         });
         const wire = sent.effects?.find(
-            (effect) => effect.kind === "socket.send",
+            (effect) => effect.kind === "gateway.request",
         );
         expect((wire?.input as { data: string }).data).toBe(
-            encodePacket("AgentChatReq", client.pending("AgentChatReq"), {
-                session_id: "s1",
-                text: "原提问",
-                model_id: "model1",
-            }),
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "s1",
+                    text: "原提问",
+                    model_id: "model1",
+                },
+                "agent",
+            ),
         );
         const retried = session(3);
         retried.session.run_id = "r2";
@@ -907,7 +890,7 @@ describe("Agent actor", () => {
         client.resource(
             "AgentChatRes",
             { ret: 1, chat_session: retried },
-            client.pending("AgentChatReq"),
+            client.pending("AgentChatReq")!,
         );
         expect(
             client.state.sessions.s1.session.messages.map((item) => item.id),
@@ -916,31 +899,35 @@ describe("Agent actor", () => {
         expect(client.state.sessions.s1.session.run_id).toBe("r2");
         expect(client.state.drafts.s1).toBe("下一条草稿");
     });
-    it("bounds timeouts, rejects stale identities and never automatically replays chat", () => {
+    it("protects unconfirmed chat on host offline, ignores stale effect replies, and never replays chat on reconnect", () => {
         const client = new Client();
         client.login();
         client.command("project.select", { id: "演示" });
         client.command("chat.send", { target: "", text: "hello" });
-        const connection = { ...client.state.connection };
-        for (let i = 0; i < 15; i++)
-            client.effect(client.state.connection.clock);
+        const chatEffectId = client.pending("AgentChatReq")!;
+        client.command("$gateway", {
+            kind: "status",
+            status: "offline",
+            message: "网关连接已断开",
+        });
         expect(client.state.connection.status).toBe("retrying");
         expect(client.state.notice).toContain("未确认");
         expect(client.state.drafts[""]).toBe("hello");
-        const reconnect = client.state.connection.clock;
-        client.command("$resource", {
-            key: connection.key,
-            connectionId: connection.id,
-            data: encodePacket("AgentChatRes", 2, {
-                ret: 1,
-                chat_session: session(),
-            }),
-        });
+        // 断线前在途请求的迟到回执被忽略。
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: session() },
+            chatEffectId,
+        );
         expect(client.state.sessions).toEqual({});
-        const result = client.effect(reconnect);
-        expect(
-            result.effects?.some((effect) => effect.kind === "socket.send"),
-        ).toBe(false);
+        // 宿主重连恢复 online 时仅拉取快照，不重放聊天发送。
+        const reconnected = client.command("$gateway", {
+            kind: "status",
+            status: "online",
+        });
+        expect(reconnected.state.connection.status).toBe("restoring");
+        expect(client.pending("AgentSnapshotReq")).toBeTruthy();
+        expect(client.pending("AgentChatReq")).toBeUndefined();
     });
     it("rejects incomplete identities, stale send targets and invalid retry requests", () => {
         const client = new Client();
@@ -969,8 +956,8 @@ describe("Agent actor", () => {
         ];
         client.login([failedOnly]);
         client.open(failedOnly);
-        const autoHistoryId = client.pending("AgentSessionHistoryReq");
-        expect(autoHistoryId).toBeGreaterThan(0);
+        const autoHistoryId = client.pending("AgentSessionHistoryReq")!;
+        expect(autoHistoryId).toBeTruthy();
         expect(client.state.connection.pending[autoHistoryId].before).toBe(1);
         // 在上一页尚未返回时触发重试应提示正在加载原提问，而非误报找不到。
         client.command("chat.retry", { target: "s1", runId: "r1" });
@@ -997,19 +984,11 @@ describe("Agent actor", () => {
             client.state.sessions.s1.session.messages.map((m) => m.id),
         ).toEqual(["u0", "m1"]);
         client.command("chat.retry", { target: "s1", runId: "r1" });
-        expect(client.pending("AgentChatReq")).toBeGreaterThan(0);
+        expect(client.pending("AgentChatReq")).toBeTruthy();
     });
     it("reassembles paginated AgentSnapshotRes pages transparently and replays buffered notifications", () => {
         const client = new Client();
         client.connect();
-        client.resource(
-            "LoginRes",
-            {
-                ret: 1,
-                identity: { user_id: "u1", username: "alice" },
-            },
-            client.pending("LoginReq"),
-        );
         const s1 = session(1, 2);
         const s2 = session(1, 2);
         s2.session.id = "s2";
@@ -1032,11 +1011,11 @@ describe("Agent actor", () => {
                     next_cursor: "s:",
                 },
             },
-            client.pending("AgentSnapshotReq"),
+            client.pending("AgentSnapshotReq")!,
         );
         expect(client.state.connection.status).toBe("restoring");
-        const page2Id = client.pending("AgentSnapshotReq");
-        expect(page2Id).toBeGreaterThan(0);
+        const page2Id = client.pending("AgentSnapshotReq")!;
+        expect(page2Id).toBeTruthy();
         expect(client.state.connection.pending[page2Id].cursor).toBe("s:");
 
         // 翻页中途到达的通知先缓存，最后一页合齐后再重放。
@@ -1061,7 +1040,7 @@ describe("Agent actor", () => {
             },
             page2Id,
         );
-        const page3Id = client.pending("AgentSnapshotReq");
+        const page3Id = client.pending("AgentSnapshotReq")!;
         expect(client.state.connection.pending[page3Id].cursor).toBe("s:s1");
 
         // 第 3 页（末页）：提交全量快照并回放页间通知。
@@ -1109,11 +1088,11 @@ describe("Agent actor", () => {
         const snapshotIds = () =>
             Object.entries(client.state.connection.pending)
                 .filter(([, req]) => req.name === "AgentSnapshotReq")
-                .map(([id]) => Number(id));
+                .map(([id]) => id);
         expect(snapshotIds()).toHaveLength(1);
         const page1Id = snapshotIds()[0];
-        const chainId = client.state.connection.pending[page1Id].chain;
-        expect(chainId).toBe(page1Id);
+        const chainId = client.state.connection.pending[page1Id].chain!;
+        expect(chainId).toBeGreaterThan(0);
 
         // 第 1 页在途期间收到版本号断层通知触发 resync：应仅缓冲推送，不再起第二条快照链。
         client.resource("AgentMessageDeltaNtf", {
@@ -1128,15 +1107,14 @@ describe("Agent actor", () => {
         expect(client.state.buffered).toHaveLength(1);
 
         // 模拟极端交错：即便手动存在一条旧链的迟到分页，也会因 chain 不匹配被丢弃而不破坏新链。
-        client.state.connection.pending["999"] = {
+        client.state.connection.pending["stale-chain"] = {
             name: "AgentSnapshotReq",
             target: "",
             text: "",
             draftVersion: client.state.draftVersion,
             cursor: "s:stale",
             page: 2,
-            chain: chainId! - 1,
-            age: 0,
+            chain: chainId - 1,
         };
 
         // 第 1 页返回：携带模型、项目与 s1，并指向下一页。
@@ -1158,7 +1136,7 @@ describe("Agent actor", () => {
             },
             page1Id,
         );
-        const page2Id = snapshotIds().find((id) => id !== 999)!;
+        const page2Id = snapshotIds().find((id) => id !== "stale-chain")!;
         expect(client.state.connection.pending[page2Id].chain).toBe(chainId);
 
         // 旧链迟到末页到达：编号不匹配，直接丢弃，不清空当前篮子。
@@ -1178,7 +1156,7 @@ describe("Agent actor", () => {
                     next_cursor: "",
                 },
             },
-            999,
+            "stale-chain",
         );
         expect(client.state.snapshotBuffer?.chain).toBe(chainId);
 

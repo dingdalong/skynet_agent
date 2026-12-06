@@ -49,10 +49,7 @@ const deliver = (socket: FakeSocket, frame: string | Uint8Array) =>
             .buffer as ArrayBuffer,
     });
 
-function gateway(
-    login: (id: number) => string | Uint8Array,
-    catalog?: (id: number) => string | Uint8Array,
-) {
+function gateway(catalog?: (id: number) => string | Uint8Array) {
     const sockets: FakeSocket[] = [];
     const factory = () => {
         const socket: FakeSocket = {
@@ -65,9 +62,7 @@ function gateway(
             onerror: null,
             send(bytes) {
                 const { app, id } = readFrame(toBase64(bytes));
-                if (app === "login")
-                    queueMicrotask(() => deliver(socket, login(id)));
-                else if (app === "app-center" && catalog)
+                if (app === "app-center" && catalog)
                     queueMicrotask(() => deliver(socket, catalog(id)));
                 else if (app === "user-management")
                     queueMicrotask(() =>
@@ -91,12 +86,6 @@ function gateway(
     return { factory, sockets };
 }
 
-const accepted = (id: number) =>
-    encodePacket("LoginRes", id, {
-        ret: 1,
-        identity: { user_id: "fixture-id", username: "fixture" },
-    });
-
 function defaultAuth(): AuthClient {
     return {
         status: async () => ({ status: "open" }),
@@ -104,13 +93,13 @@ function defaultAuth(): AuthClient {
             ok: true,
             username,
             userId: "fixture-id",
-            ticket: "fixture-ticket",
+            gatewayVersion: "1.4.0",
         }),
         register: async (username) => ({
             ok: true,
             username,
             userId: "fixture-id",
-            ticket: "fixture-ticket",
+            gatewayVersion: "1.4.0",
         }),
         resume: async () => ({ ok: false, state: "none" }),
         logout: async () => {},
@@ -122,15 +111,15 @@ async function harness(
     {
         entry = {},
         records = new Map<string, unknown>(),
-        login = accepted,
         catalog,
         auth = defaultAuth(),
+        factoryOverride,
     }: {
         entry?: Partial<AppEntry>;
         records?: Map<string, unknown>;
-        login?: (id: number) => string | Uint8Array;
         catalog?: (id: number) => string | Uint8Array;
         auth?: AuthClient;
+        factoryOverride?: () => WebSocket;
     } = {},
 ) {
     const path = process.env.SKYNET_WORKSPACE_WASM;
@@ -145,7 +134,7 @@ async function harness(
         build: "fixture",
         size: 0,
         networkOrigins: [],
-        permissions: ["network"],
+        permissions: ["network", "gateway"],
         defaults: {},
         actions: {},
         html: "<head></head>",
@@ -163,7 +152,7 @@ async function harness(
     };
     const seen: Input[] = [];
     const events: string[] = [];
-    const network = gateway(login, catalog);
+    const network = gateway(catalog);
     const host = new HostCore(
         url,
         new Map([[app.id, app]]),
@@ -176,7 +165,7 @@ async function harness(
             },
             stop() {},
         }),
-        network.factory,
+        factoryOverride ?? network.factory,
         (kind) => events.push(kind),
         { version: "test", build: "fixture" },
         auth,
@@ -354,44 +343,79 @@ describe("browser host actors", () => {
 });
 
 describe("browser host restore", () => {
-    const refused = (retryable: boolean) => (id: number) =>
-        encodePacket("LoginRes", id, {
-            ret: 2,
-            error: { message: "暂时无法确认用户身份", retryable },
-        });
-    const routing = (id: number) => {
-        const message = new TextEncoder().encode("login 暂不可用");
-        const frame = new Uint8Array(12 + message.length);
-        frame[0] = 4;
-        new DataView(frame.buffer).setUint32(1, id);
-        frame[5] = 5;
-        frame.set(new TextEncoder().encode("login"), 6);
-        frame[11] = 3;
-        frame.set(message, 12);
-        return frame;
-    };
-
-    it.each([
-        ["a retryable failure", refused(true), "retry"],
-        ["a routing error", routing, "retry"],
-        ["a definitive rejection", refused(false), "idle"],
-    ] as const)(
-        "transitions auth state appropriately for %s during ticket exchange",
-        async (_name, login, expectedStatus) => {
-            vi.spyOn(console, "warn").mockImplementation(() => {});
-            const auth = defaultAuth();
-            auth.resume = async () => ({
-                ok: true,
-                username: "fixture",
-                userId: "fixture-id",
-                ticket: "one-time-ticket",
+    it("preserves open apps during transient WS disconnect and ends account only on 1006 rejected probe", async () => {
+        vi.useFakeTimers();
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        let nextFails = false;
+        let resumeState: "unavailable" | "rejected" = "unavailable";
+        const sockets: FakeSocket[] = [];
+        const factoryOverride = () => {
+            const socket: FakeSocket = {
+                readyState: WebSocket.OPEN,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null,
+                onmessage: null,
+                onclose: null,
+                onerror: null,
+                send(bytes) {
+                    const { app, id } = readFrame(toBase64(bytes));
+                    if (app === "user-management")
+                        queueMicrotask(() =>
+                            deliver(
+                                socket,
+                                encodePacket("UserManagementSelfRes", id, {
+                                    ret: 1,
+                                    system_role: "user",
+                                }),
+                            ),
+                        );
+                },
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            sockets.push(socket);
+            queueMicrotask(() => {
+                if (nextFails) socket.onclose?.({ code: 1006 });
+                else socket.onopen?.();
             });
-            const fixture = await harness(tasks(), { login, auth });
-            await fixture.host.restore();
-            expect(fixture.host.snapshot().user).toBeNull();
-            expect(fixture.host.snapshot().auth?.status).toBe(expectedStatus);
-        },
-    );
+            return socket as unknown as WebSocket;
+        };
+        const auth: AuthClient = {
+            ...defaultAuth(),
+            resume: async () =>
+                resumeState === "unavailable"
+                    ? { ok: false, state: "unavailable", message: "重启中" }
+                    : { ok: false, state: "rejected", message: "会话已过期" },
+        };
+        const fixture = await harness(tasks(), { auth, factoryOverride });
+        await fixture.open();
+        // 首次断线：保持已登录和已打开的 Agent，向子应用发 $gateway offline 并退避重试。
+        nextFails = true;
+        sockets[0].onclose?.({ code: 1001 });
+        await vi.advanceTimersByTimeAsync(500);
+        expect(fixture.host.snapshot().user?.username).toBe("fixture");
+        expect(fixture.host.snapshot().apps[0].status).toBe("running");
+        expect(
+            fixture
+                .named("$gateway")
+                .some(
+                    (item) =>
+                        item.payload?.kind === "status" &&
+                        item.payload?.status === "offline",
+                ),
+        ).toBe(true);
+
+        // 重试时 /auth/resume 确认会话被明确吊销，退出账号并回到登录页。
+        resumeState = "rejected";
+        await vi.advanceTimersByTimeAsync(2_000);
+        await vi.waitFor(() => expect(fixture.host.snapshot().user).toBeNull());
+        expect(fixture.host.snapshot().auth).toMatchObject({
+            status: "idle",
+            message: "会话已过期",
+        });
+    });
 
     it("handles HttpOnly cookie resume states, retry, and forget cleanly", async () => {
         const logout = vi.fn(async () => {});
@@ -416,7 +440,7 @@ describe("browser host restore", () => {
                     ok: true,
                     username: "fixture",
                     userId: "fixture-id",
-                    ticket: "fresh-ticket",
+                    gatewayVersion: "1.4.0",
                 };
             },
         };
@@ -459,7 +483,7 @@ describe("browser host restore", () => {
         });
     });
 
-    it("enters retry state when logout fails after WebSocket disconnect", async () => {
+    it("keeps account active and resumes reconnect when logout fails after WebSocket disconnect", async () => {
         const started = deferred<void>();
         const blocker = deferred<void>();
         const auth: AuthClient = {
@@ -477,12 +501,8 @@ describe("browser host restore", () => {
         fixture.sockets[0].onclose?.({ code: 1006 });
         blocker.resolve();
         await expect(pendingLogout).rejects.toThrow("服务端登出失败");
-        expect(fixture.host.snapshot().user).toBeNull();
-        expect(fixture.host.snapshot().auth).toMatchObject({
-            status: "retry",
-            username: "fixture",
-            message: "服务端登出失败",
-        });
+        expect(fixture.host.snapshot().user?.username).toBe("fixture");
+        fixture.host.gateway.close();
     });
 
     it("cookie auth client sends X-Skynet-Auth header and preserves transient errors", async () => {
@@ -509,7 +529,7 @@ describe("browser host restore", () => {
                     ok: true,
                     username: "alice",
                     user_id: "u1",
-                    ticket: "t1",
+                    gateway_version: "1.4.0",
                 }),
                 { status: 200 },
             );
@@ -520,7 +540,7 @@ describe("browser host restore", () => {
             ok: true,
             username: "alice",
             userId: "u1",
-            ticket: "t1",
+            gatewayVersion: "1.4.0",
         });
         expect(requests[0].url).toBe("http://127.0.0.1:18788/auth/status");
         expect(requests[2].url).toBe("http://127.0.0.1:18788/auth/login");
@@ -693,7 +713,7 @@ describe("browser runtime deadline", () => {
 
 describe("browser Gateway transport rules", () => {
     it("rejects single frames larger than 256 KiB on send and receive", async () => {
-        const network = gateway(accepted);
+        const network = gateway();
         const closed: string[] = [];
         const connection = new GatewaySocket(
             url,

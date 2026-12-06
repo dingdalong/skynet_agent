@@ -8,7 +8,8 @@ export {
     gatewayMaxMessageBytes,
     type Packet,
 } from "@skynet/app-sdk/protocol";
-export const { encodePacket, decodePacket, ownerOf } = createCodec([
-    { id: "agent", schema, namespace: "skynet.agent.v1" },
-    ...platform,
-]);
+export const { encodePacket, decodePacket, encodeBody, decodeBody, ownerOf } =
+    createCodec([
+        { id: "agent", schema, namespace: "skynet.agent.v1" },
+        ...platform,
+    ]);

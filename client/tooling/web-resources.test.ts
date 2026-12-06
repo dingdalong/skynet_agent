@@ -91,7 +91,7 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
     factory.sockets[2].onopen?.();
     const second = await reopening;
     expect(second).not.toEqual(first);
-    const data = encodePacket("LoginReq", 1, { ticket: "fixture" });
+    const data = encodePacket("UserManagementSelfReq", 1, {});
     const send = (connection: { connectionId?: unknown }) =>
         broker.request("socket.send", { key: "agent", data, ...connection });
     await expect(send(first)).rejects.toThrow("连接已失效");
@@ -115,48 +115,56 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
     expect(events).not.toHaveBeenCalled();
 });
 
-it("authenticates with session tickets and rejects expired or mismatched requests", async () => {
+it("connects directly on upgrade, multiplexes app requests, and reconnects or rejects on 1006", async () => {
     vi.useFakeTimers();
     const fixture = fixtureSockets();
     const notify = vi.fn();
-    const session = new GatewaySession(url, fixture.factory, notify);
-    const loginResponse = (username: string) => ({
-        ret: 1,
-        identity: { username, user_id: "fixture-id" },
-    });
-    const wrongIdentity = expect(
-        session.login("ticket-1", "fixture"),
-    ).rejects.toThrow("身份无效");
-    await vi.advanceTimersByTimeAsync(0);
-    fixture.receive(fixture.sockets[0], "LoginRes", 1, loginResponse("other"));
-    await wrongIdentity;
-    const login = session.login("ticket-2", "fixture");
-    await vi.advanceTimersByTimeAsync(0);
-    fixture.receive(
-        fixture.sockets[1],
-        "LoginRes",
-        1,
-        loginResponse("fixture"),
+    let resumeResult: Awaited<
+        ReturnType<
+            import("../packages/web-host/src/gateway-session").AuthClient["resume"]
+        >
+    > = {
+        ok: false,
+        state: "rejected",
+        message: "登录会话已过期，请重新登录",
+    };
+    const session = new GatewaySession(
+        url,
+        fixture.factory,
+        { resume: async () => resumeResult },
+        notify,
     );
-    await expect(login).resolves.toEqual({
+    await expect(session.connect("", "fixture-id", "1.4.0")).rejects.toThrow(
+        "身份无效",
+    );
+    const connected = session.connect("fixture", "fixture-id", "1.4.0");
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(connected).resolves.toEqual({
         username: "fixture",
         userId: "fixture-id",
         url,
     });
-    fixture.receive(fixture.sockets[1], "UserManagementChangedNtf", 0, {});
-    expect(notify).toHaveBeenCalledWith("UserManagementChangedNtf");
+    expect(session.version).toBe("1.4.0");
+    fixture.receive(fixture.sockets[0], "UserManagementChangedNtf", 0, {});
+    expect(notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+            kind: "platform",
+            name: "UserManagementChangedNtf",
+            app: "user-management",
+        }),
+    );
 
     const response = session.request("UserManagementSelfReq", {});
     await vi.advanceTimersByTimeAsync(0);
-    fixture.receive(fixture.sockets[1], "AppCenterListRes", 2, { ret: 1 });
-    fixture.receive(fixture.sockets[1], "UserManagementSelfRes", 2, { ret: 1 });
+    fixture.receive(fixture.sockets[0], "AppCenterListRes", 1, { ret: 1 });
+    fixture.receive(fixture.sockets[0], "UserManagementSelfRes", 1, { ret: 1 });
     await expect(response).resolves.toMatchObject({ ret: 1 });
     const timeout = expect(
         session.request("UserManagementSelfReq", {}),
     ).rejects.toThrow("超时");
     await vi.advanceTimersByTimeAsync(15_000);
     await timeout;
-    expect(fixture.frames.map(({ id }) => id)).toEqual([1, 1, 2, 3]);
+    expect(fixture.frames.map(({ id }) => id)).toEqual([1, 2]);
 
     const queue = Promise.allSettled(
         Array.from({ length: 64 }, () =>
@@ -170,5 +178,5 @@ it("authenticates with session tickets and rejects expired or mismatched request
     expect((await queue).every(({ status }) => status === "rejected")).toBe(
         true,
     );
-    expect(notify).toHaveBeenLastCalledWith("logout");
+    expect(session.user).toBeUndefined();
 });

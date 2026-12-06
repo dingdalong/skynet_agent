@@ -4,8 +4,5 @@ return {
         socket = {
             port = 18791,
         },
-        instance = {
-            websocket = 2,
-        },
     },
 }

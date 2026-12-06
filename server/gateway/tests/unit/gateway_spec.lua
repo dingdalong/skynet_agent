@@ -1,47 +1,277 @@
 local Scope = require("testkit.modules")
+local Frame = require("network.frame")
 local error_code = require("error_code")
+local cjson = require("cjson")
 
-describe("gateway", function()
-    local scope, gateway, listener, sent, closed, failure
+describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade 鉴权与转发）", function()
+    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed
+    local listen_cb, http_request, ws_accept_fn, auth_store_mock, router_mock
+
     before_each(function()
-        sent, closed = {}, {}
-        failure = false
-        scope = Scope.new({
-            ["gateway"] = false,
-            ["log"] = false,
-            skynet = { error = function() end },
-            ["etc.cfg"] = { agent_gateway = { socket = { host = "127.0.0.1", port = 18787 } } },
-            ["rpc"] = {
-                send = function(address, command, ...)
-                    sent[#sent + 1] = { address, command, ... }
-                    return failure and error_code.call_fail or error_code.succ
+        http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed = {}, {}, {}, {}, {}, {}
+        listen_cb, http_request, ws_accept_fn = nil, nil, nil
+
+        auth_store_mock = {
+            init = function() end,
+            sessions = {},
+            http_auth = function(_, action, args)
+                if action == "status" then return { ret = error_code.succ, status = "open" } end
+                if action == "login" then
+                    return {
+                        ret = error_code.succ,
+                        identity = { username = args.username, user_id = "id-" .. args.username },
+                        token = string.rep("a", 64),
+                        persistent = args.remember_me == true,
+                        max_age = args.remember_me and 30 * 86400 or nil,
+                    }
                 end
+                if action == "resume" then
+                    if args.token == string.rep("a", 64) then
+                        return {
+                            ret = error_code.succ,
+                            identity = { username = "alice", user_id = "id-alice" },
+                        }
+                    end
+                    return { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
+                end
+                if action == "logout" then return { ret = error_code.succ } end
+                return { ret = error_code.fail }
+            end,
+            open_connection = function(self, token)
+                if token ~= string.rep("a", 64) then
+                    return { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
+                end
+                local session = {
+                    id = "sess-alice",
+                    identity = { username = "alice", user_id = "id-alice" },
+                    persistent = true,
+                    absolute_expires_at = os.time() + 86400,
+                    count = 1,
+                }
+                self.sessions[session.id] = session
+                return {
+                    ret = error_code.succ,
+                    session = session,
+                    identity = session.identity,
+                    permissions = { system_role = "user" },
+                }
+            end,
+            is_session_active = function(self, id) return self.sessions[id] ~= nil end,
+            get_online_session = function(self, id) return self.sessions[id] end,
+            close_connection = function(self, id, skip_touch)
+                self.last_closed = { id = id, skip_touch = skip_touch }
+                self.sessions[id] = nil
+            end,
+            take_active_sessions = function(self)
+                local snap = self.sessions
+                self.sessions = {}
+                return snap
+            end,
+            flush_sessions = function(self, snap) self.flushed = snap end,
+        }
+
+        router_mock = {
+            init = function() end,
+            update = function() return true end,
+            publish_batch = function() return true end,
+            encode_permissions_changed = function() return "perm-ntf" end,
+            handle_request = function(_, connection, user, id, app_id, body)
+                routed[#routed + 1] = {
+                    conn_id = connection.id,
+                    username = user.identity.username,
+                    id = id,
+                    app_id = app_id,
+                    body = body,
+                }
+            end,
+        }
+
+        scope = Scope.new({
+            gateway = false,
+            ["gateway.http_auth"] = false,
+            ["gateway.auth_store"] = { new = function() return auth_store_mock end },
+            ["gateway.app_router"] = { new = function() return router_mock end },
+            ["helper.node_version"] = { read = function() return "1.4.0" end },
+            ["etc.cfg"] = {
+                agent_gateway = {
+                    socket = { host = "127.0.0.1", port = 18787, path = "/agent" },
+                    handshake_timeout_ticks = 1000,
+                },
+            },
+            log = { info = function() end, failure = function() end },
+            skynet = {
+                fork = function(fn) fn() end,
+                timeout = function(_, fn) timeouts[#timeouts + 1] = fn end,
             },
             ["skynet.socket"] = {
-                listen = function() return 90 end,
-                start = function(_, callback) listener = callback end,
-                close = function(fd) closed[#closed + 1] = fd end,
-                close_fd = function(fd) closed[#closed + 1] = fd end,
+                listen = function(host, port)
+                    assert.are.equal("127.0.0.1", host)
+                    assert.are.equal(18787, port)
+                    return 99
+                end,
+                start = function(fd, cb)
+                    if fd == 99 then
+                        listen_cb = cb
+                        return true
+                    end
+                    return true
+                end,
+                close = function(fd) socket_closes[#socket_closes + 1] = fd end,
+                close_fd = function(fd) socket_closes[#socket_closes + 1] = fd end,
+            },
+            ["http.sockethelper"] = {
+                readfunc = function(fd) return fd end,
+                writefunc = function(fd) return fd end,
+            },
+            ["http.httpd"] = {
+                read_request = function()
+                    return http_request.code, http_request.url, http_request.method, http_request.header,
+                        http_request.body
+                end,
+                write_response = function(fd, status, body, headers)
+                    http_responses[#http_responses + 1] = {
+                        fd = fd,
+                        status = status,
+                        body = body and cjson.decode(body) or nil,
+                        headers = headers or {},
+                    }
+                end,
+            },
+            ["http.websocket"] = {
+                accept = function(fd, handle)
+                    if ws_accept_fn then
+                        return ws_accept_fn(fd, handle)
+                    end
+                    handle.handshake()
+                    return true
+                end,
+                write = function(fd, payload, fmt)
+                    ws_writes[#ws_writes + 1] = { fd = fd, payload = payload, fmt = fmt }
+                end,
+                close = function(fd, code, reason)
+                    ws_closes[#ws_closes + 1] = { fd = fd, code = code, reason = reason }
+                end,
             },
         })
-        gateway = require("gateway"):new()
-        gateway:init({ websockets = { 10, 20 } })
+        service = require("gateway"):new()
+        service:init()
     end)
-    after_each(function() scope:restore() end)
 
-    it("轮询分发新连接到 websocket 服务池", function()
-        listener(1, "a")
-        listener(2, "b")
-        listener(3, "c")
-        assert.same({ 10, "accept", 1, "a" }, sent[1])
-        assert.same({ 20, "accept", 2, "b" }, sent[2])
-        assert.same({ 10, "accept", 3, "c" }, sent[3])
+    after_each(function()
+        scope:restore()
     end)
-    it("分发失败关闭尚未移交的 fd，停止监听幂等", function()
-        failure = true
-        listener(1, "a")
-        gateway:close()
-        gateway:close()
-        assert.same({ 1, 90 }, closed)
+
+    it("HTTP /auth/login 为 Web 签发 Path=/ HttpOnly Cookie 并返回 gateway_version（无 ticket）", function()
+        http_request = {
+            code = 200,
+            url = "/auth/login",
+            method = "POST",
+            header = {
+                host = "127.0.0.1:18788",
+                origin = "http://127.0.0.1:18788",
+                ["x-skynet-auth"] = "1",
+            },
+            body = cjson.encode({ username = "alice", password = "secret", remember_me = true }),
+        }
+        listen_cb(10, "127.0.0.1:50001")
+        assert.are.equal(1, #http_responses)
+        assert.are.equal(200, http_responses[1].status)
+        assert.are.equal("1.4.0", http_responses[1].body.gateway_version)
+        assert.is_nil(http_responses[1].body.ticket)
+        assert.is_nil(http_responses[1].body.token)
+        local cookie = http_responses[1].headers["set-cookie"]
+        assert.is_truthy(cookie:find("Path=/;", 1, true))
+        assert.is_truthy(cookie:find("HttpOnly", 1, true))
+        assert.is_truthy(cookie:find("SameSite=Strict", 1, true))
+    end)
+
+    it("WS Upgrade 在握手前拒绝无凭证、跨站与浏览器 Bearer 请求并返回 401/403", function()
+        -- 1. 缺少凭证 -> 401
+        http_request = { code = 200, url = "/agent", method = "GET", header = { host = "127.0.0.1:18787" }, body = "" }
+        listen_cb(11, "127.0.0.1:50002")
+        assert.are.equal(401, http_responses[1].status)
+
+        -- 2. 跨站 Origin -> 403
+        http_request = {
+            code = 200,
+            url = "/agent",
+            method = "GET",
+            header = {
+                host = "127.0.0.1:18788",
+                origin = "https://evil.example",
+                cookie = "skynet_session=" .. string.rep("a", 64),
+            },
+            body = "",
+        }
+        listen_cb(12, "127.0.0.1:50003")
+        assert.are.equal(403, http_responses[2].status)
+
+        -- 3. 浏览器携带 Bearer -> 403
+        http_request = {
+            code = 200,
+            url = "/agent",
+            method = "GET",
+            header = {
+                host = "127.0.0.1:18788",
+                origin = "http://127.0.0.1:18788",
+                authorization = "Bearer " .. string.rep("a", 64),
+            },
+            body = "",
+        }
+        listen_cb(13, "127.0.0.1:50004")
+        assert.are.equal(403, http_responses[3].status)
+    end)
+
+    it("WS Upgrade 通过 Cookie 或 Bearer 鉴权后即登录，直接转发业务帧并处理协议错误", function()
+        local valid_token = string.rep("a", 64)
+        http_request = {
+            code = 200,
+            url = "/agent",
+            method = "GET",
+            header = {
+                host = "127.0.0.1:18787",
+                authorization = "Bearer " .. valid_token,
+            },
+            body = "",
+        }
+        ws_accept_fn = function(_, handle)
+            handle.handshake()
+            local frame1 = Frame.pack(Frame.request, 1, "agent", "payload-1")
+            handle.message(20, frame1, "binary")
+            -- 重复 message_id 被忽略。
+            handle.message(20, frame1, "binary")
+            -- 非二进制帧触发 1003 关闭。
+            handle.message(20, "text-frame", "text")
+            return true
+        end
+        listen_cb(20, "127.0.0.1:50005")
+        assert.are.equal(1, #routed)
+        assert.are.equal("alice", routed[1].username)
+        assert.are.equal("agent", routed[1].app_id)
+        assert.are.equal("payload-1", routed[1].body)
+        assert.are.equal(error_code.websocket_unsupported_data, ws_closes[1].code)
+        assert.is_nil(next(service.connections))
+        assert.is_nil(next(service.users))
+        assert.are.equal("sess-alice", auth_store_mock.last_closed.id)
+    end)
+
+    it("close() 先向在线连接发 1001 并刷回活跃持久化会话", function()
+        local valid_token = string.rep("a", 64)
+        http_request = {
+            code = 200,
+            url = "/agent",
+            method = "GET",
+            header = { host = "127.0.0.1:18787", authorization = "Bearer " .. valid_token },
+            body = "",
+        }
+        ws_accept_fn = function(_, handle)
+            handle.handshake()
+            -- 模拟连接保持在线直至外部 close()
+            assert.is_true(service:close())
+            return true
+        end
+        listen_cb(30, "127.0.0.1:50006")
+        assert.are.equal(error_code.websocket_going_away, ws_closes[1].code)
+        assert.is_not_nil(auth_store_mock.flushed["sess-alice"])
     end)
 end)

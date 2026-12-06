@@ -1,30 +1,30 @@
 import type { Command, Effect, Json, Transition } from "@skynet/contracts";
 import {
+    decodeBody,
+    encodeBody,
     gatewayMaxMessageBytes,
-    decodePacket,
-    encodePacket,
-    ownerOf,
     type Packet,
 } from "./protocol";
 import type {
+    AgentModelProvider,
     AgentProject,
+    AgentSnapshot,
     AgentState,
     ChatSession,
-    ReasoningBlock,
-    ToolCall,
-    AgentSnapshot,
-    AgentModelProvider,
     CloudStorage,
     CloudStorageLimit,
     CloudStorageUsage,
+    PendingRequest,
+    ReasoningBlock,
+    ToolCall,
 } from "./types";
 export type * from "./types";
 import {
     activeCloudProjects,
-    isSending,
-    draftProject,
-    projectPreferenceKey,
     creatingProject,
+    draftProject,
+    isSending,
+    projectPreferenceKey,
 } from "./selectors";
 
 function emptyModelProvider(): AgentState["modelProvider"] {
@@ -54,13 +54,7 @@ export function initialAgentState(): AgentState {
         connection: {
             status: "offline",
             epoch: 0,
-            id: "",
-            key: "",
-            attempt: 0,
-            nextId: 1,
-            opening: "",
-            clock: "",
-            clockMode: "watch",
+            gatewayOnline: false,
             pending: {},
         },
         sessions: {},
@@ -91,22 +85,8 @@ class Turn {
             ...JSON.parse(JSON.stringify(previous)),
         };
     }
-    emit(kind: Effect["kind"], input: Effect["input"]): string {
-        const id = `${this.state.connection.epoch}:${++this.state.sequence}:${kind}`;
-        this.effects.push({ id, kind, input });
-        return id;
-    }
-    clock(mode: "watch" | "reconnect", milliseconds = 1_000) {
-        const connection = this.state.connection;
-        if (connection.clock && connection.clockMode === mode) return;
-        connection.clockMode = mode;
-        connection.clock = this.emit("timer.wait", {
-            key: "agent.clock",
-            milliseconds,
-        });
-    }
-    connect() {
-        const { connection } = this.state;
+    restoreSnapshot() {
+        const { connection, configuration } = this.state;
         if (
             Object.values(connection.pending).some(
                 (request) => request.name === "AgentChatReq",
@@ -114,28 +94,26 @@ class Turn {
         )
             this.state.notice =
                 "发送结果尚未确认，请先查看服务器恢复的会话，避免重复发送。";
-        if (connection.key) this.emit("socket.close", { key: connection.key });
         connection.epoch++;
-        connection.key = `agent.${connection.epoch}`;
-        connection.id = "";
-        connection.opening = "";
-        connection.clock = "";
-        connection.nextId = 1;
         connection.pending = {};
-        connection.status = "connecting";
         this.state.buffered = [];
         this.state.snapshotBuffer = null;
         this.state.syncing = false;
         this.state.error = "";
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
-        connection.opening = this.emit("socket.open", {
-            key: connection.key,
-            url: this.state.configuration.url,
-        });
-        this.clock("watch");
+        if (!configuration.enabled || !configuration.userId) {
+            connection.status = "offline";
+            return;
+        }
+        if (!connection.gatewayOnline) {
+            connection.status = "retrying";
+            return;
+        }
+        connection.status = "restoring";
+        this.request("AgentSnapshotReq", {}, configuration.userId);
     }
-    lost(message: string, retry = true) {
+    offline(message: string, retry = true) {
         const { connection } = this.state;
         if (
             Object.values(connection.pending).some(
@@ -144,12 +122,8 @@ class Turn {
         )
             this.state.notice =
                 "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
-        if (connection.key) this.emit("socket.close", { key: connection.key });
-        connection.key = "";
-        connection.id = "";
-        connection.opening = "";
+        connection.epoch++;
         connection.pending = {};
-        connection.clock = "";
         this.state.syncing = false;
         this.state.buffered = [];
         this.state.snapshotBuffer = null;
@@ -158,18 +132,11 @@ class Turn {
         this.state.modelProvider = emptyModelProvider();
         if (retry && this.state.configuration.enabled) {
             connection.status = "retrying";
-            connection.attempt++;
-            this.clock(
-                "reconnect",
-                Math.min(
-                    1_000 * 2 ** Math.min(connection.attempt - 1, 4),
-                    15_000,
-                ),
-            );
-        } else
+        } else {
             connection.status = this.state.configuration.enabled
                 ? "error"
                 : "offline";
+        }
     }
     request(
         name: string,
@@ -182,50 +149,28 @@ class Turn {
         chain?: number,
     ) {
         const { connection } = this.state;
-        if (!connection.id) throw Error("请先连接服务器");
+        if (!connection.gatewayOnline) throw Error("请先连接服务器");
         if (Object.keys(connection.pending).length >= 16)
             throw Error("在途请求过多，请稍后再试");
-        if (connection.nextId > 0xffff_ffff) {
-            this.lost("连接请求编号已耗尽，正在重新连接");
-            return;
-        }
-        const id = connection.nextId;
-        // Encoding must succeed before registering the request or its timer.
-        const data =
-            name === "LoginReq"
-                ? null
-                : encodePacket(
-                      name,
-                      id,
-                      body,
-                      undefined,
-                      gatewayMaxMessageBytes,
-                  );
-        connection.nextId++;
-        connection.pending[String(id)] = {
+        // Encoding must succeed before registering the request.
+        const data = encodeBody(name, body, "agent", gatewayMaxMessageBytes);
+        const seq = ++this.state.sequence;
+        const effectId = `gw:${connection.epoch}:${seq}`;
+        connection.pending[effectId] = {
             name,
             target,
             text,
             before,
             cursor,
             page,
-            chain: chain ?? (name === "AgentSnapshotReq" ? id : undefined),
+            chain: chain ?? (name === "AgentSnapshotReq" ? seq : undefined),
             draftVersion: this.state.draftVersion,
-            age: 0,
         };
         this.effects.push({
-            id: `wire:${connection.epoch}:${id}`,
-            kind: data === null ? "agent.socket.authenticate" : "socket.send",
-            input:
-                data === null
-                    ? { key: connection.key, connectionId: connection.id, id }
-                    : {
-                          key: connection.key,
-                          connectionId: connection.id,
-                          data,
-                      },
+            id: effectId,
+            kind: "gateway.request",
+            input: { data },
         });
-        this.clock("watch");
     }
     onlineRequest(name: string, body: object = {}) {
         if (this.state.connection.status !== "online")
@@ -239,7 +184,7 @@ class Turn {
     }
     resync(packet: Packet) {
         if (this.state.buffered.length >= 128) {
-            this.lost("服务器更新积压，正在重新获取会话");
+            this.restoreSnapshot();
             return;
         }
         this.state.buffered.push(packet);
@@ -255,7 +200,7 @@ class Turn {
         const id = this.state.selectedId;
         if (
             !id ||
-            !this.state.connection.id ||
+            !this.state.connection.gatewayOnline ||
             this.state.connection.status === "unavailable"
         )
             return;
@@ -378,7 +323,6 @@ class Turn {
             this.state.selectedId = "";
         if (login) {
             this.state.connection.status = "online";
-            this.state.connection.attempt = 0;
             this.state.error = "";
         }
         this.state.syncing = false;
@@ -428,21 +372,14 @@ class Turn {
             return;
         }
         if (packet.name === "AppCenterChangedNtf") {
-            if (
-                packet.body.app_id !== "agent" ||
-                Object.values(connection.pending).some(
-                    (request) => request.name === "LoginReq",
-                )
-            )
-                return;
+            if (packet.body.app_id !== "agent") return;
             if (!packet.body.enabled) this.unavailable();
-            else if (connection.status === "unavailable") {
-                connection.status = "restoring";
-                this.request(
-                    "AgentSnapshotReq",
-                    {},
-                    this.state.configuration.userId,
-                );
+            else if (
+                connection.status === "unavailable" &&
+                connection.gatewayOnline &&
+                this.state.configuration.enabled
+            ) {
+                this.restoreSnapshot();
             }
             return;
         }
@@ -451,8 +388,7 @@ class Turn {
             this.state.connection.status === "restoring" ||
             this.state.snapshotBuffer
         ) {
-            if (this.state.buffered.length >= 128)
-                this.lost("登录期间更新过多，正在重连");
+            if (this.state.buffered.length >= 128) this.restoreSnapshot();
             else this.state.buffered.push(packet);
             return;
         }
@@ -468,8 +404,7 @@ class Turn {
                     p.target === this.state.selectedId,
             )
         ) {
-            if (this.state.buffered.length >= 128)
-                this.lost("会话更新积压，正在重连");
+            if (this.state.buffered.length >= 128) this.restoreSnapshot();
             else this.state.buffered.push(packet);
             return;
         }
@@ -482,7 +417,7 @@ class Turn {
             ) {
                 if (Object.keys(connection.pending).length < 16)
                     this.request("AgentSnapshotReq", {});
-                else this.lost("服务器请求积压，正在重新同步");
+                else this.restoreSnapshot();
             }
             return;
         }
@@ -616,17 +551,13 @@ class Turn {
     rememberProject(id: string) {
         this.state.projectPreferences[projectPreferenceKey(this.state)] = id;
     }
-    response(packet: Packet) {
-        const connection = this.state.connection;
-        const pending = connection.pending[String(packet.id)];
-        if (!pending) return; // Timed-out and previous-connection responses never release a new operation.
+    response(pending: PendingRequest, packet: Omit<Packet, "id">) {
         if (
-            packet.app !== ownerOf(pending.name) ||
+            packet.app !== "agent" ||
             (packet.name !== "RoutingError" &&
                 packet.name !== pending.name.replace(/Req$/, "Res"))
         )
             throw Error("服务器响应类型与请求不匹配");
-        delete connection.pending[String(packet.id)];
         if (packet.body.ret !== 1) {
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
@@ -654,13 +585,10 @@ class Turn {
                 this.state.cloudStorage.policy = null;
                 return;
             }
-            if (pending.name === "LoginReq") this.lost(message, false);
-            else if (
-                pending.name === "AgentSnapshotReq" &&
-                packet.body.ret === 4
-            )
+            if (pending.name === "AgentSnapshotReq" && packet.body.ret === 4)
                 this.unavailable();
-            else if (pending.name === "AgentSnapshotReq") this.lost(message);
+            else if (pending.name === "AgentSnapshotReq")
+                this.offline(message, !this.state.connection.gatewayOnline);
             else if (
                 pending.name !== "AgentSessionHistoryReq" ||
                 pending.target === this.state.selectedId
@@ -703,20 +631,6 @@ class Turn {
                 this.onlineRequest("AgentStoragePolicyGetReq");
                 this.onlineRequest("AgentStorageUsageReq");
                 break;
-            case "LoginReq": {
-                const identity = packet.body.identity as {
-                    username: string;
-                    user_id: string;
-                };
-                if (
-                    !identity?.user_id ||
-                    identity.user_id !== this.state.configuration.userId ||
-                    identity.username !== this.state.configuration.username
-                )
-                    throw Error("服务器登录身份不匹配");
-                this.request("AgentSnapshotReq", {}, identity.user_id);
-                break;
-            }
             case "AgentSnapshotReq": {
                 const page = packet.body.snapshot as AgentSnapshot;
                 if (
@@ -726,7 +640,7 @@ class Turn {
                 )
                     throw Error("服务器快照身份不匹配");
                 const isLogin = Boolean(pending.target);
-                const chain = pending.chain ?? packet.id;
+                const chain = pending.chain ?? 0;
                 const nextCursor = page.next_cursor ?? "";
                 if (
                     this.state.snapshotBuffer &&
@@ -875,53 +789,73 @@ class Turn {
     }
     effect(payload: Record<string, unknown>) {
         const connection = this.state.connection;
-        const id = String(payload.id);
-        if (id === connection.opening) {
-            connection.opening = "";
-            if (payload.error) {
-                this.lost(String(payload.error));
-                return;
+        const id = String(payload.id ?? "");
+        const pending = connection.pending[id];
+        if (!pending) return;
+        delete connection.pending[id];
+        if (payload.error) {
+            const message = String(payload.error);
+            if (pending.name === "AgentChatReq") {
+                this.state.notice =
+                    "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
             }
-            connection.id = String(
-                (payload.value as Record<string, unknown>).connectionId,
-            );
-            connection.status = "restoring";
-            this.request("LoginReq", {});
-        } else if (id === connection.clock) {
-            connection.clock = "";
-            if (payload.error) {
-                this.lost("宿主计时失败，请重新连接", false);
-                return;
-            }
-            if (connection.clockMode === "reconnect") {
-                this.connect();
-                return;
-            }
-            for (const request of Object.values(connection.pending))
-                request.age++;
             if (
-                Object.values(connection.pending).some(
-                    (request) => request.age >= 15,
-                ) ||
-                (connection.status === "connecting" && !connection.id)
+                pending.name === "AgentModelProviderGetReq" ||
+                pending.name === "AgentModelProviderSetReq"
             ) {
-                // URLSession may still be completing the handshake; it is bounded independently too.
-                if (
-                    connection.status !== "connecting" ||
-                    ++connection.attempt >= 15
-                )
-                    this.lost("服务器请求超时，正在恢复连接");
+                this.state.modelProvider.error = message;
+                this.state.modelProvider.notice = "";
+                if (pending.name === "AgentModelProviderGetReq")
+                    this.state.modelProvider.settings = null;
+                return;
             }
-            if (connection.opening || Object.keys(connection.pending).length)
-                this.clock("watch");
-        } else if (
-            id.startsWith(`wire:${connection.epoch}:`) &&
-            payload.error
-        ) {
-            const requestId = id.split(":")[2];
-            if (connection.pending[requestId])
-                this.lost(`发送失败：${String(payload.error)}`);
+            if (pending.name === "AgentStorageUsageReq") {
+                this.state.cloudStorage.usageError = message;
+                return;
+            }
+            if (
+                [
+                    "AgentStoragePolicyGetReq",
+                    "AgentStoragePolicySetReq",
+                ].includes(pending.name)
+            ) {
+                this.state.cloudStorage.adminError = message;
+                this.state.cloudStorage.policy = null;
+                return;
+            }
+            if (pending.name === "AgentSnapshotReq") {
+                this.offline(message, !connection.gatewayOnline);
+                return;
+            }
+            if (
+                pending.name !== "AgentSessionHistoryReq" ||
+                pending.target === this.state.selectedId
+            ) {
+                this.state.error = message;
+                if (
+                    pending.name === "AgentSessionHistoryReq" &&
+                    !pending.before
+                )
+                    this.state.buffered = [];
+            }
+            return;
         }
+        const value = (payload.value ?? {}) as {
+            kind?: unknown;
+            data?: unknown;
+        };
+        if (
+            (value.kind !== 2 && value.kind !== 4) ||
+            typeof value.data !== "string"
+        )
+            throw Error("网关响应格式无效");
+        const decoded = decodeBody(
+            "agent",
+            value.kind,
+            value.data,
+            gatewayMaxMessageBytes,
+        );
+        this.response(pending, decoded);
     }
     finish(): Transition<AgentState> {
         return { state: this.state, effects: this.effects };
@@ -940,11 +874,7 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
     )
         turn.state.notice = "上次发送的结果未确认，请先查看服务器恢复的会话。";
     connection.pending = {};
-    connection.key = "";
-    connection.id = "";
-    connection.opening = "";
-    connection.clock = "";
-    connection.attempt = 0;
+    connection.gatewayOnline = false;
     turn.state.buffered = [];
     turn.state.snapshotBuffer = null;
     turn.state.syncing = false;
@@ -968,18 +898,39 @@ export function reduceAgent(
             case "$effect":
                 turn.effect(body);
                 break;
-            case "$resource":
-                if (
-                    body.key !== state.connection.key ||
-                    body.connectionId !== state.connection.id
-                )
-                    break;
-                if (body.error) turn.lost(`连接中断：${String(body.error)}`);
-                else if (typeof body.data === "string") {
-                    const packet = decodePacket(body.data);
-                    if (packet.id === 0) turn.notification(packet);
-                    else turn.response(packet);
-                } else throw Error("服务器应发送二进制 protobuf 消息");
+            case "$gateway":
+                if (body.kind === "status") {
+                    if (body.status === "online") {
+                        state.connection.gatewayOnline = true;
+                        if (
+                            state.configuration.enabled &&
+                            state.configuration.userId
+                        )
+                            turn.restoreSnapshot();
+                    } else if (body.status === "offline") {
+                        state.connection.gatewayOnline = false;
+                        turn.offline(
+                            typeof body.message === "string"
+                                ? body.message
+                                : "",
+                            true,
+                        );
+                    }
+                } else if (body.kind === "notification") {
+                    if (!state.configuration.enabled) break;
+                    if (
+                        typeof body.app !== "string" ||
+                        typeof body.data !== "string"
+                    )
+                        throw Error("服务器应发送二进制 protobuf 消息");
+                    const decoded = decodeBody(
+                        body.app,
+                        3,
+                        body.data,
+                        gatewayMaxMessageBytes,
+                    );
+                    turn.notification({ ...decoded, id: 0 });
+                }
                 break;
             case "$user": {
                 const url = String(body.url ?? "").trim();
@@ -1002,8 +953,7 @@ export function reduceAgent(
                     state.draftVersion++;
                     state.notice = "";
                 }
-                state.connection.attempt = 0;
-                turn.connect();
+                if (state.connection.gatewayOnline) turn.restoreSnapshot();
                 break;
             }
             case "project.update":
@@ -1112,12 +1062,12 @@ export function reduceAgent(
             case "connection.reconnect":
                 if (!state.configuration.username) throw Error("请先配置连接");
                 state.configuration.enabled = true;
-                state.connection.attempt = 0;
-                turn.connect();
+                if (state.connection.gatewayOnline) turn.restoreSnapshot();
+                else state.connection.status = "retrying";
                 break;
             case "connection.disconnect":
                 state.configuration.enabled = false;
-                turn.lost("", false);
+                turn.offline("", false);
                 break;
             case "session.new": {
                 if (body.id !== undefined) {
@@ -1352,7 +1302,8 @@ export function reduceAgent(
         }
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (command.type === "$resource") turn.lost(message, false);
+        if (command.type === "$gateway" || command.type === "$effect")
+            turn.offline(message, false);
         else state.error = message;
     }
     return turn.finish();

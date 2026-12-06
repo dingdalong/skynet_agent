@@ -40,7 +40,13 @@ public final class HostCore {
     private var permissionsRevision = 0
     private lazy var gateway = GatewaySession(builtins: builtins, queue: queue) { [weak self] event in
         guard let self else { return }
-        if event == "logout" {
+        switch event {
+        case .online:
+            self.refreshSystemRole()
+            self.broadcastGateway(["kind": "status", "status": "online"])
+        case .offline(let message):
+            self.broadcastGateway(["kind": "status", "status": "offline", "message": message])
+        case .rejected(let message):
             for operation in Array(self.appOperations.values) {
                 self.finish(operation, .failure(failure("lease", "网关连接已结束")))
             }
@@ -48,30 +54,45 @@ public final class HostCore {
             for id in Array(self.apps.keys) { self.stopApp(id) }
             if !self.suspended && !self.stopped {
                 if !self.loggingOut {
-                    if let saved = self.credentials.load() {
-                        self.authState = [
-                            "status": "retry",
-                            "url": saved.url,
-                            "username": saved.username,
-                            "message": "与服务器的连接已断开",
-                        ]
-                    } else {
-                        self.authState = ["status": "idle"]
+                    let saved = self.credentials.load()
+                    self.credentials.clear()
+                    var nextAuth: [String: Any] = ["status": "idle", "message": message]
+                    if let saved {
+                        nextAuth["url"] = saved.url
+                        nextAuth["username"] = saved.username
                     }
+                    self.authState = nextAuth
                 }
                 self.rememberSession = false
                 self.endAccount()
             }
-        } else if event == "UserManagementChangedNtf" {
-            self.refreshSystemRole()
-        }
-        if event == "AppCenterChangedNtf" || event == "UserManagementChangedNtf" {
-            self.catalogRevision += 1
-            if self.apps["app-center"] != nil {
-                self.enqueue("app-center", type: "command", name: "$appCatalog", payload: [:]) { _ in }
+            self.publish()
+        case .notification(let app, let data):
+            if self.apps[app] != nil, (try? self.require(app, "gateway")) != nil {
+                self.enqueue(
+                    app, type: "command", name: "$gateway",
+                    payload: ["kind": "notification", "app": app, "data": data]
+                ) { _ in }
             }
+        case .platform(let name, let app, let data):
+            if name == "UserManagementChangedNtf" {
+                self.refreshSystemRole()
+            }
+            if name == "AppCenterChangedNtf" || name == "UserManagementChangedNtf" {
+                self.catalogRevision += 1
+                if self.apps["app-center"] != nil {
+                    self.enqueue("app-center", type: "command", name: "$appCatalog", payload: [:]) { _ in }
+                }
+                self.broadcastGateway(["kind": "notification", "app": app, "data": data])
+            }
+            self.publish()
         }
-        self.publish()
+    }
+
+    private func broadcastGateway(_ payload: [String: Any]) {
+        for id in Array(apps.keys) where (try? require(id, "gateway")) != nil {
+            enqueue(id, type: "command", name: "$gateway", payload: payload) { _ in }
+        }
     }
 
     private func refreshSystemRole() {
@@ -596,9 +617,11 @@ public final class HostCore {
                     let logoutUsername = currentUser?["username"] as? String
                     let hadSavedCredentials = self.rememberSession || self.credentials.load() != nil
                     self.loggingOut = true
+                    self.gateway.setPaused(true)
                     self.gateway.logout { result in
                         defer { self.loggingOut = false }
                         if case .failure(let error) = result {
+                            self.gateway.setPaused(false)
                             if self.gateway.user == nil && !self.stopped && !self.suspended {
                                 if hadSavedCredentials, let url = logoutURL, let username = logoutUsername {
                                     self.authState = [
@@ -714,6 +737,18 @@ public final class HostCore {
                 startup.append((["type": "start", "name": "$start", "payload": NSNull()], { _ in }))
                 if (try? self.require(id, "user.identity")) != nil {
                     startup.append((["type": "command", "name": "$user", "payload": user], { _ in }))
+                }
+                if (try? self.require(id, "gateway")) != nil {
+                    startup.append(
+                        (
+                            [
+                                "type": "command", "name": "$gateway",
+                                "payload": [
+                                    "kind": "status",
+                                    "status": self.gateway.isOnline ? "online" : "offline",
+                                ],
+                            ], { _ in }
+                        ))
                 }
                 actor.mailbox.insert(contentsOf: startup, at: 0)
                 actor.ready = true
@@ -838,43 +873,19 @@ public final class HostCore {
                 try call(
                     caller: appId, target: target, action: name, input: input["input"] ?? NSNull(),
                     completion: complete)
+            case "gateway.request":
+                try require(appId, "gateway")
+                guard let data = input["data"] as? String, !data.isEmpty else {
+                    throw failure("protocol", "网关请求负载无效")
+                }
+                gateway.sendAppRequest(appId: appId, data: data, completion: complete)
             case "socket.open", "socket.send", "socket.close":
                 try require(appId, "network")
-                if appId == "agent", actor.entry.builtin, kind == "socket.open" {
-                    guard let url = gateway.user?["url"] as? String, input["url"] as? String == url
-                    else { throw failure("network", "Agent 必须使用宿主登录的服务器") }
-                    try resources.request(
-                        appId: appId, generation: actor.generation,
-                        kind: kind, input: input, origins: [try ServerOrigin.parse(url)],
-                        completion: complete
-                    )
-                } else {
-                    try resources.request(
-                        appId: appId, generation: actor.generation, kind: kind, input: input,
-                        origins: actor.entry.installation?.networkOrigins
-                            ?? actor.entry.manifest.networkOrigins,
-                        completion: complete)
-                }
-            case "agent.socket.authenticate":
-                try requireBuiltinAgent(appId)
-                guard let id = input["id"] as? Int, id > 0, id <= Int(UInt32.max),
-                    let key = input["key"] as? String, let connection = input["connectionId"] as? String
-                else {
-                    throw failure("login", "Agent 连接身份无效")
-                }
-                gateway.request("LoginAgentTicketReq", input: [:]) { result in
-                    do {
-                        guard self.apps[appId] === actor, let ticket = try result.get()["ticket"] as? String
-                        else {
-                            throw failure("login", "无法确认 Agent 登录会话")
-                        }
-                        let data = try self.gateway.agentLoginPacket(id: id, ticket: ticket)
-                        try self.resources.request(
-                            appId: appId, generation: actor.generation, kind: "socket.send",
-                            input: ["key": key, "connectionId": connection, "data": data], origins: [],
-                            completion: complete)
-                    } catch { complete(.failure(error)) }
-                }
+                try resources.request(
+                    appId: appId, generation: actor.generation, kind: kind, input: input,
+                    origins: actor.entry.installation?.networkOrigins
+                        ?? actor.entry.manifest.networkOrigins,
+                    completion: complete)
             case "timer.wait":
                 try resources.request(
                     appId: appId, generation: actor.generation, kind: kind, input: input,
@@ -900,11 +911,6 @@ public final class HostCore {
             entry.builtin || entry.installation?.permissions.contains(permission) == true
         else {
             throw failure("permission", "\(appId) lacks \(permission)")
-        }
-    }
-    private func requireBuiltinAgent(_ appId: String) throws {
-        guard appId == "agent", appCatalog.entries[appId]?.builtin == true else {
-            throw failure("permission", "仅受信任的内置 Agent 可以使用宿主认证连接")
         }
     }
 

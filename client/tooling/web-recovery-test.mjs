@@ -75,25 +75,15 @@ await browserTest(async ({ page, url }) => {
     console.log("Agent 独立重启后保持登录、恢复历史且不续跑任务");
 
     await docker(["restart", "--timeout", "15", gateway]);
-    await page
-        .getByRole("button", { name: "重试自动登录", exact: true })
-        .or(page.getByRole("button", { name: "登录", exact: true }))
-        .first()
-        .waitFor({ timeout: 45_000 });
-    await page.waitForFunction(
-        () =>
-            new Promise((resolve) => {
-                const socket = new WebSocket(
-                    "ws://" + location.host + "/agent",
-                );
-                socket.onopen = () => {
-                    socket.close();
-                    resolve(true);
-                };
-                socket.onerror = () => resolve(false);
-            }),
-        null,
-        { timeout: 45_000, polling: 300 },
+    // 宿主单 WS 原地退避重连，Gateway 重启恢复后已打开的 Agent 窗口自动回到在线状态，不踢回登录页。
+    await (
+        await agentDocument(page)
+    ).waitForFunction(
+        (id) =>
+            window.__webTestSnapshot?.state?.connection?.status === "online" &&
+            window.__webTestSnapshot.state.sessions[id],
+        session,
+        { timeout: 45_000 },
     );
     await page.reload();
     await page
@@ -101,6 +91,6 @@ await browserTest(async ({ page, url }) => {
         .first()
         .waitFor({ timeout: 45_000 });
     console.log(
-        "Gateway 独立重启后通过持久会话与 HttpOnly Cookie 自动免登录恢复",
+        "Gateway 独立重启后宿主单 WS 原地重连，且页面刷新通过 HttpOnly Cookie 自动免登录恢复",
     );
 });

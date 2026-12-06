@@ -264,7 +264,8 @@ public final class AppCatalog {
             guard permission.count <= 160,
                 !permission.hasPrefix("host.") || (builtin && reserved.contains(permission)),
                 permission == "storage" || reserved.contains(permission)
-                    || permission == "network" || permission == "user.identity"
+                    || permission == "network" || permission == "gateway"
+                    || permission == "user.identity"
                     || permission.hasPrefix("apps.call:")
             else {
                 throw failure("permission", "Unsupported app permission: \(permission)")

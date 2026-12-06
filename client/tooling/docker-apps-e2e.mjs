@@ -264,10 +264,10 @@ try {
         ),
         (error) => /不能覆盖平台保留键/.test(error.stdout + error.stderr),
     );
-    const connect = async () => {
+    const connect = async (headers = {}) => {
         const origin = `127.0.0.1:${gatewayPort}`;
         return until(async () => {
-            const client = new WebSocket(`ws://${origin}/agent`);
+            const client = new WebSocket(`ws://${origin}/agent`, { headers });
             try {
                 await once(client, "open");
                 return client;
@@ -276,6 +276,17 @@ try {
                 return false;
             }
         }, "网关");
+    };
+    const tryConnect = async (headers = {}) => {
+        const origin = `127.0.0.1:${gatewayPort}`;
+        const client = new WebSocket(`ws://${origin}/agent`, { headers });
+        try {
+            await once(client, "open");
+            return client;
+        } catch {
+            client.terminate();
+            return null;
+        }
     };
     const fixturePassword = randomUUID().slice(0, 6);
     const exchange = async (client, name, id, body = {}) => {
@@ -301,14 +312,6 @@ try {
             [name.replace(/Req$/, "Res"), "RoutingError"].includes(packet.name),
         );
         return packet;
-    };
-    const fresh = async (name, body) => {
-        const client = await connect();
-        try {
-            return (await exchange(client, name, 1, body)).body;
-        } finally {
-            client.close();
-        }
     };
     const authPost = async (
         action,
@@ -375,9 +378,6 @@ try {
         username,
         credential = { password: fixturePassword },
     ) => {
-        if (credential.ticket) {
-            return fresh("LoginReq", { ticket: credential.ticket });
-        }
         const auth = await authAction(username, credential);
         if (!auth.ok) {
             return {
@@ -388,8 +388,25 @@ try {
                 },
             };
         }
-        const ws = await fresh("LoginReq", { ticket: auth.ticket });
-        return { ...ws, token: auth.token };
+        const token = auth.token ?? credential.token;
+        const client = await tryConnect({
+            Authorization: `Bearer ${token}`,
+        });
+        if (!client) {
+            return { ret: 2, error: { message: "WS Upgrade 被拒绝" } };
+        }
+        try {
+            const self = (await exchange(client, "UserManagementSelfReq", 1))
+                .body;
+            return {
+                ret: self.ret,
+                identity: { username: auth.username, user_id: auth.user_id },
+                gateway_version: auth.gateway_version,
+                token,
+            };
+        } finally {
+            client.close();
+        }
     };
     const bootstrapKey = () =>
         until(async () => {
@@ -470,23 +487,27 @@ try {
         run,
         credential = { password: fixturePassword },
     ) => {
-        let ticket = credential.ticket;
-        let token;
-        if (!ticket) {
-            const auth = await authAction(username, credential);
-            assert.equal(auth.ok, true, JSON.stringify(auth));
-            ticket = auth.ticket;
-            token = auth.token;
-        }
-        const client = await connect();
-        let id = 1;
+        const auth = await authAction(username, credential);
+        assert.equal(auth.ok, true, JSON.stringify(auth));
+        const token = auth.token ?? credential.token;
+        const client = await connect({ Authorization: `Bearer ${token}` });
+        let id = 0;
         const ask = async (name, body = {}) =>
             (await exchange(client, name, ++id, body)).body;
         try {
-            const login = (await exchange(client, "LoginReq", id, { ticket }))
-                .body;
-            assert.equal(login.ret, 1);
-            return await run(ask, { ...login, token }, client);
+            return await run(
+                ask,
+                {
+                    ret: 1,
+                    identity: {
+                        username: auth.username,
+                        user_id: auth.user_id,
+                    },
+                    gateway_version: auth.gateway_version,
+                    token,
+                },
+                client,
+            );
         } finally {
             client.close();
         }
@@ -494,9 +515,10 @@ try {
     const messages = [];
     const directoryFrames = new WeakMap();
     const maximum = 256 * 1024;
-    const listen = async () => {
+    let sequence = 0;
+    const listen = async (token) => {
         const receive = receiver();
-        socket = await connect();
+        socket = await connect({ Authorization: `Bearer ${token}` });
         socket.on("message", (part) => {
             const data = receive(part);
             if (!data) return;
@@ -506,8 +528,6 @@ try {
             messages.push(packet);
         });
     };
-    await listen();
-    let sequence = 0;
     const request = async (name, body = {}) => {
         const id = ++sequence;
         sendGateway(
@@ -520,18 +540,19 @@ try {
         await compose("exec", "-T", "gateway", "cat", "VERSION")
     ).stdout.trim();
     let loginId;
+    let adminToken;
     const loginAdmin = async () => {
         const auth = await authAction(ownerName, {
             password: fixturePassword,
             remember_me: true,
         });
         assert.equal(auth.ok, true, JSON.stringify(auth));
-        const login = (await request("LoginReq", { ticket: auth.ticket })).body;
-        assert.equal(login.ret, 1);
-        assert.match(login.gateway_version, /^\d+\.\d+\.\d+\+[0-9a-f]{12}$/);
-        assert.equal(login.gateway_version, packagedGateway);
-        loginId ??= login.identity.user_id;
-        assert.equal(login.identity.user_id, loginId);
+        assert.match(auth.gateway_version, /^\d+\.\d+\.\d+\+[0-9a-f]{12}$/);
+        assert.equal(auth.gateway_version, packagedGateway);
+        loginId ??= auth.user_id;
+        assert.equal(auth.user_id, loginId);
+        adminToken = auth.token;
+        await listen(auth.token);
         await until(
             async () =>
                 (await request("AppCenterListReq")).body.administrator === true,
@@ -751,7 +772,7 @@ try {
         await closed;
         await run("./server/control.sh", ["stop"], options);
         await compose("up", "-d", "gateway");
-        await listen();
+        await registrationStatus();
         await loginAdmin();
     };
     const list = async () => (await request("AppCenterListReq")).body.services;
@@ -800,7 +821,7 @@ try {
     await until(agentReady, "Agent 批准后就绪");
     assert.deepEqual(await agentServices(), ["agent", "project-executor"]);
     await compose("restart", "--no-deps", "gateway");
-    await listen();
+    await registrationStatus();
     await loginAdmin();
     await until(agentReady, "单独重启网关后以原用户 ID 访问运行中的 Agent");
     assert.equal(await registrationStatus(), "open");
@@ -808,8 +829,7 @@ try {
     assert.equal(await registrationStatus(), "closed");
     await withAccount(
         "docker-reader",
-        async (ask, login) => {
-            const { ticket } = await ask("LoginAgentTicketReq");
+        async (ask, login, readerSocket) => {
             assert.equal(
                 (
                     await loginOnce("docker-reader", {
@@ -818,77 +838,69 @@ try {
                 ).ret,
                 1,
             );
-            await withAccount(
-                "docker-reader",
-                async (agent, _, agentSocket) => {
-                    assert.equal(
-                        (await agent("AgentStoragePolicyGetReq")).storage_limit,
-                        null,
-                    );
-                    assert.equal(
-                        (
-                            await manage("SetAppAdmin", {
-                                user_id: reader.user_id,
-                                app_id: "agent",
-                                enabled: true,
-                            })
-                        ).ret,
-                        1,
-                    );
-                    assert.equal(
-                        (await agent("AgentStoragePolicyGetReq")).storage_limit
-                            .limit_mib,
-                        64,
-                    );
-                    assert.equal(
-                        (
-                            await agent("AgentStoragePolicySetReq", {
-                                use_default: true,
-                            })
-                        ).ret,
-                        1,
-                    );
-                    assert.notEqual((await agent("AppCenterListReq")).ret, 1);
-                    assert.equal(
-                        (await ask("AppCenterListReq")).administrator ?? false,
-                        false,
-                    );
-                    assert.equal(
-                        (
-                            await manage("SetAppAdmin", {
-                                user_id: reader.user_id,
-                                app_id: "agent",
-                                enabled: false,
-                            })
-                        ).ret,
-                        1,
-                    );
-                    assert.notEqual(
-                        (
-                            await agent("AgentStoragePolicySetReq", {
-                                limit_mib: 1,
-                            })
-                        ).ret,
-                        1,
-                    );
-                    assert.notEqual(
-                        (await loginOnce("docker-reader", { ticket })).ret,
-                        1,
-                    );
-                    const closed = once(agentSocket, "close", {
-                        signal: AbortSignal.timeout(5000),
-                    });
-                    assert.equal(
-                        (
-                            await authPost("logout", undefined, {
-                                bearer: login.token,
-                            })
-                        ).ok,
-                        true,
-                    );
-                    await closed;
-                },
-                { ticket },
+            assert.equal(
+                (await ask("AgentStoragePolicyGetReq")).storage_limit,
+                null,
+            );
+            assert.equal(
+                (
+                    await manage("SetAppAdmin", {
+                        user_id: reader.user_id,
+                        app_id: "agent",
+                        enabled: true,
+                    })
+                ).ret,
+                1,
+            );
+            assert.equal(
+                (await ask("AgentStoragePolicyGetReq")).storage_limit.limit_mib,
+                64,
+            );
+            assert.equal(
+                (
+                    await ask("AgentStoragePolicySetReq", {
+                        use_default: true,
+                    })
+                ).ret,
+                1,
+            );
+            assert.equal(
+                (await ask("AppCenterListReq")).administrator ?? false,
+                false,
+            );
+            assert.equal(
+                (
+                    await manage("SetAppAdmin", {
+                        user_id: reader.user_id,
+                        app_id: "agent",
+                        enabled: false,
+                    })
+                ).ret,
+                1,
+            );
+            assert.notEqual(
+                (
+                    await ask("AgentStoragePolicySetReq", {
+                        limit_mib: 1,
+                    })
+                ).ret,
+                1,
+            );
+            const closed = once(readerSocket, "close", {
+                signal: AbortSignal.timeout(5000),
+            });
+            assert.equal(
+                (
+                    await authPost("logout", undefined, {
+                        bearer: login.token,
+                    })
+                ).ok,
+                true,
+            );
+            await closed;
+            assert.equal(
+                await tryConnect({ Authorization: `Bearer ${login.token}` }),
+                null,
             );
             assert.notEqual(
                 (
@@ -901,7 +913,7 @@ try {
         },
         { password: fixturePassword, remember_me: true },
     );
-    console.log("账号、首次注册、系统角色、在线授权及 Agent 会话隔离通过");
+    console.log("账号、首次注册、系统角色、在线授权及单连接复用通过");
     const emptySnapshot = (await request("AgentSnapshotReq")).body.snapshot;
     assert.deepEqual(emptySnapshot.models, []);
     assert.equal(
@@ -1584,7 +1596,9 @@ try {
                 request("EchoRepeatReq", body()),
                 /exceeds single-frame limit/,
             );
-            const probe = await connect();
+            const probe = await connect({
+                Authorization: `Bearer ${adminToken}`,
+            });
             probe.on("error", () => {});
             try {
                 const closed = once(probe, "close");

@@ -55,10 +55,10 @@ end
 
 function M.run(config)
     local clients = {}
-    local function connect()
+    local function connect(headers)
         local client = gateway.AgentSocket:new(config.gateway_url)
         clients[#clients + 1] = client
-        return client:connect()
+        return client:connect(headers)
     end
     local function login(username)
         local client, snapshot = gateway.login(config.gateway_url, username)
@@ -76,12 +76,11 @@ function M.run(config)
     local ok, failure = xpcall(function()
         local output = support.control(config, "status", 500)
         for _, name in ipairs({
-            "router", "websocket_1", "websocket_2", "gateway",
+            "database", "scrypt", "gateway",
         }) do
             assert(output:match("%." .. name .. " :[%da-f]+ ready"), output)
         end
         support.contains(output, "<CMD OK>")
-        assert(output:match("%.database :[%da-f]+ ready"), output)
         local app_status = support.console(18003, 'call .main "status"')
         assert(app_status:match("%.database :[%da-f]+ ready"), app_status)
         local center_status = support.console(18004, 'call .main "status"')
@@ -146,7 +145,13 @@ function M.run(config)
         end, "Echo 应用未在预期时间内上线", 1500)
 
         local echo_state = load_echo_state()
-        local echo_client = connect()
+        local echo_auth_st, echo_auth = gateway.auth_post(config.gateway_url, "register", {
+            username = "drain-observer",
+            password = gateway.fixture_password,
+        }, { bearer_mode = true })
+        support.equal(echo_auth_st, 200)
+        assert(echo_auth and echo_auth.ok == true and type(echo_auth.token) == "string")
+        local echo_client = connect({ Authorization = "Bearer " .. echo_auth.token })
         local base_decode = echo_client.protocol.decode_msg
         echo_client.protocol.decode_msg = function(proto, data)
             local kind, id, app, body = Frame.unpack(data)
@@ -156,13 +161,6 @@ function M.run(config)
             end
             return base_decode(proto, data)
         end
-        local echo_auth_st, echo_auth = gateway.auth_post(config.gateway_url, "register", {
-            username = "drain-observer",
-            password = gateway.fixture_password,
-        }, { bearer_mode = true })
-        support.equal(echo_auth_st, 200)
-        assert(echo_auth and echo_auth.ok == true)
-        support.equal(echo_client:request("LoginReq", { ticket = echo_auth.ticket }).ret, 1)
         local req_id = echo_client:allocate_message_id()
         echo_client:send_frame(Frame.pack(
             Frame.request, req_id, "echo", encode_echo_request(echo_state, { item = { echo_value = "before-drain" } })

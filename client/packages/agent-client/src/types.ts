@@ -120,7 +120,6 @@ export interface PendingRequest {
     cursor?: string;
     page?: number;
     chain?: number;
-    age: number;
 }
 export interface CloudStorageUsage {
     used_bytes: number;
@@ -158,13 +157,7 @@ export interface AgentState {
             | "retrying"
             | "error";
         epoch: number;
-        id: string;
-        key: string;
-        attempt: number;
-        nextId: number;
-        opening: string;
-        clock: string;
-        clockMode: "watch" | "reconnect";
+        gatewayOnline: boolean;
         pending: Record<string, PendingRequest>;
     };
     sessions: Record<string, ChatSession>;

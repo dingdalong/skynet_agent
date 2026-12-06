@@ -145,31 +145,6 @@
                   },
                   "reserved": [[1, 1], "code"]
                 },
-                "LoginAgentTicketReq": { "fields": {} },
-                "LoginAgentTicketRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" },
-                    "ticket": { "id": 3, "type": "string" }
-                  }
-                },
-                "LoginReq": {
-                  "fields": { "ticket": { "id": 1, "type": "string" } }
-                },
-                "LoginRes": {
-                  "fields": {
-                    "error": { "id": 3, "type": "ErrorInfo" },
-                    "gateway_version": { "id": 6, "type": "string" },
-                    "identity": { "id": 4, "type": "UserIdentity" },
-                    "ret": { "id": 2, "type": "int32" }
-                  }
-                },
-                "UserIdentity": {
-                  "fields": {
-                    "user_id": { "id": 1, "type": "string" },
-                    "username": { "id": 2, "type": "string" }
-                  }
-                },
                 "UserManagementAccount": {
                   "fields": {
                     "app_admin_ids": {

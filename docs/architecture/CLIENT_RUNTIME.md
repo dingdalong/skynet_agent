@@ -104,16 +104,16 @@ WebKit 与业务初始化并行，SDK 等待初始化状态提交后发送 `view
 - `src/runtime.ts`：纯同步状态转换，可导出带输入、输出 schema 的动作。
 - `src/view.tsx`：Web 界面，通过 SDK 订阅状态和请求命令。
 
-当前支持 `socket.open`、`socket.send`、`socket.close`、`timer.wait` 和 `apps.call` 效果。
-内置 Agent 独占 `agent.socket.authenticate` 效果，用于经宿主票据建立业务连接；
-即使普通包声明相似权限，也不能获得该能力。
+当前支持 `gateway.request`、`socket.open`、`socket.send`、`socket.close`、`timer.wait` 和 `apps.call` 效果。
+任何在清单中声明并获得 `gateway` 权限的平台子应用（含内置 Agent 及未来扩展应用）均可通过 `gateway.request` 复用宿主唯一一条已鉴权 WebSocket 连接：宿主强制以该子应用的真实 `app_id` 封装公共帧，并将该应用的推送通知及平台上下线状态经内部命令 `$gateway` 投递给子应用，子应用无需单独建连或二次鉴权。
 `socket.send` 在 `text` 与 base64 `data` 之间二选一，收包使用相同字段区分帧类型；
-可以绑定 `connectionId` 拒绝旧连接发送。所有 WebSocket 连接（含宿主、内置 Agent 与第三方连接）统一按单帧 256 KiB 上限收发消息，不做业务层分片与重组。
+可以绑定 `connectionId` 拒绝旧连接发送。所有 WebSocket 连接统一按单帧 256 KiB 上限收发消息，不做业务层分片与重组。
 `timer.wait` 由宿主执行，按应用和 key 管理，替换同 key 时旧任务收到失败；退出应用时清理。
 计时范围和并发数量有硬限制，不能在 reducer 或 Web 页面持有业务重连计时器。
 网络权限需要 manifest 声明并得到安装授权；仅允许精确 `wss` 来源及显式回环 `ws`。
-宿主登录新的远程网关时弹出原生确认框。原生端通过 Gateway 的 `POST /auth/{status,login,register,resume,logout}` 端点（Bearer 模式）完成认证并用一次性票据接入 WebSocket；会话令牌仅由宿主层管理，未勾选「保持登录状态」时仅留在原生宿主内存，勾选后保存在苹果 Data Protection Keychain（仅本机、解锁后可读、绑定规范化网关地址），不轮换，子应用永远不可见。内置 Agent 的业务连接仅能打开当前登录的网关，宿主使用一次性票据为该连接认证。
-连接由 ResourceBroker 持有，不因 WebView 卸载而关闭。
+宿主登录新的远程网关时弹出原生确认框。原生端通过 Gateway 的 `POST /auth/{status,login,register,resume,logout}` 端点（Bearer 模式）获取会话令牌并在唯一宿主 WebSocket 的 HTTP Upgrade 头携带 `Authorization: Bearer <token>` 完成鉴权；Web 端经 `Path=/; HttpOnly; SameSite=Strict` Cookie 自动在同源 WS Upgrade 阶段完成鉴权。会话令牌仅由宿主层管理，未勾选「保持登录状态」时仅留在原生宿主内存，勾选后保存在苹果 Data Protection Keychain（仅本机、解锁后可读、绑定规范化网关地址），不轮换，子应用永远不可见。
+宿主唯一 WebSocket 遇到网络抖动或 Gateway 重启时原地退避重连，保留已打开的子应用界面与草稿并向子应用广播 `$gateway` 的 `offline`/`online` 状态；仅在确认会话失效（原生 HTTP 401 或 Web 补调 `/auth/resume` 确认 `rejected`）或主动登出时才清理账号上下文。
+外部外网连接由 ResourceBroker 持有，不因 WebView 卸载而关闭。
 应用可定义同步 `start(state)`，在业务进程加载并处理上次中断后执行一次；
 安装探测和界面订阅不会执行它。恢复连接等启动效果仍遵循先持久提交、后执行的规则。
 运行时构建注入纯 JavaScript 的标准文本编解码实现，补足 JavaScriptCore 的环境差异；

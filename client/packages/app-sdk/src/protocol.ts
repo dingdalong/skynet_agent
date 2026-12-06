@@ -40,6 +40,39 @@ export interface AppProtocol {
 const validApp = (id: string) =>
     id.length <= 63 && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id);
 
+export function packFrame(
+    kind: number,
+    id: number,
+    app: string,
+    bodyBase64: string,
+    maximum = 0xffff_ffff,
+): string {
+    if (!validApp(app)) throw Error("无效应用 ID");
+    if (!Number.isInteger(id) || id < 0 || id > 0xffff_ffff)
+        throw Error("请求编号超出范围");
+    if (kind < 1 || kind > 4 || (kind === 3) !== (id === 0))
+        throw Error("无效的消息方向或帧");
+    const offset = 6 + app.length;
+    if (offset > maximum) throw Error(`业务消息超过网关上限 ${maximum} 字节`);
+    const body = fromBase64(bodyBase64, maximum - offset);
+    if (offset + body.length > maximum)
+        throw Error(`业务消息超过网关上限 ${maximum} 字节`);
+    const bytes = new Uint8Array(offset + body.length);
+    const view = new DataView(bytes.buffer);
+    bytes[0] = kind;
+    view.setUint32(1, id);
+    bytes[5] = app.length;
+    for (let index = 0; index < app.length; index++)
+        bytes[6 + index] = app.charCodeAt(index);
+    bytes.set(body, offset);
+    return toBase64(bytes);
+}
+
+export function unpackFrame(data: string, maximum = 0xffff_ffff) {
+    const { app, kind, id, payload } = readFrame(data, maximum);
+    return { app, kind, id, body: toBase64(payload) };
+}
+
 export function readFrame(data: string, maximum = 0xffff_ffff) {
     const bytes = fromBase64(data, maximum);
     const offset = 6 + bytes[5];
@@ -98,6 +131,72 @@ export function createCodec(applications: AppProtocol[]) {
         if (owners.length > 1) throw Error(`消息 ${name} 需要指定应用 ID`);
         return owners[0]?.id;
     }
+    function encodeBody(
+        name: string,
+        payload: object,
+        app = ownerOf(name),
+        maximum = 0xffff_ffff,
+    ): string {
+        const type = app && scopes.get(app)?.names.get(name);
+        if (!type) throw Error("未知应用消息");
+        const error = type.verify(payload);
+        if (error) throw Error(`协议输入无效：${error}`);
+        const body = type.encode(type.create(payload)).finish();
+        if (6 + app.length + 4 + body.length > maximum)
+            throw Error(`业务消息超过网关上限 ${maximum} 字节`);
+        const bytes = new Uint8Array(4 + body.length);
+        new DataView(bytes.buffer).setUint32(0, hash(type.fullName.slice(1)));
+        bytes.set(body, 4);
+        return toBase64(bytes);
+    }
+    function decodeBodyBytes(
+        app: string,
+        kind: number,
+        payload: Uint8Array,
+    ): Omit<Packet, "id"> {
+        if (kind === 4 && payload.length)
+            return {
+                app,
+                name: "RoutingError",
+                body: {
+                    ret: payload[0],
+                    error: {
+                        message: protobuf.util.utf8.read(
+                            payload,
+                            1,
+                            payload.length,
+                        ),
+                    },
+                },
+            };
+        if ((kind !== 2 && kind !== 3) || payload.length < 4)
+            throw Error("无效的服务端消息方向或帧");
+        const type = scopes
+            .get(app)
+            ?.types.get(
+                new DataView(payload.buffer, payload.byteOffset).getUint32(0),
+            );
+        if (!type || !type.name.endsWith(kind === 3 ? "Ntf" : "Res"))
+            throw Error("无效的服务端消息方向");
+        return {
+            app,
+            name: type.name,
+            body: type.toObject(type.decode(payload.subarray(4)), {
+                defaults: true,
+                arrays: true,
+                longs: Number,
+                bytes: String,
+            }),
+        };
+    }
+    function decodeBody(
+        app: string,
+        kind: number,
+        data: string,
+        maximum = 0xffff_ffff,
+    ): Omit<Packet, "id"> {
+        return decodeBodyBytes(app, kind, fromBase64(data, maximum));
+    }
     function encodePacket(
         name: string,
         id: number,
@@ -136,42 +235,7 @@ export function createCodec(applications: AppProtocol[]) {
     }
     function decodePacket(data: string, maximum = 0xffff_ffff): Packet {
         const { app, id, kind, payload } = readFrame(data, maximum);
-        if (kind === 4 && payload.length)
-            return {
-                app,
-                id,
-                name: "RoutingError",
-                body: {
-                    ret: payload[0],
-                    error: {
-                        message: protobuf.util.utf8.read(
-                            payload,
-                            1,
-                            payload.length,
-                        ),
-                    },
-                },
-            };
-        if ((kind !== 2 && kind !== 3) || payload.length < 4)
-            throw Error("无效的服务端消息方向或帧");
-        const type = scopes
-            .get(app)
-            ?.types.get(
-                new DataView(payload.buffer, payload.byteOffset).getUint32(0),
-            );
-        if (!type || !type.name.endsWith(kind === 3 ? "Ntf" : "Res"))
-            throw Error("无效的服务端消息方向");
-        return {
-            app,
-            id,
-            name: type.name,
-            body: type.toObject(type.decode(payload.subarray(4)), {
-                defaults: true,
-                arrays: true,
-                longs: Number,
-                bytes: String,
-            }),
-        };
+        return { id, ...decodeBodyBytes(app, kind, payload) };
     }
-    return { encodePacket, decodePacket, ownerOf };
+    return { encodePacket, decodePacket, encodeBody, decodeBody, ownerOf };
 }

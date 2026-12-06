@@ -9,13 +9,13 @@ import type {
     SystemRole,
     Workspace,
 } from "@skynet/contracts";
-import { encodePacket } from "@skynet/app-sdk/platform";
 import { gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
 import { digest, type AppEntry } from "./app-catalog";
 import {
     createCookieAuthClient,
     GatewaySession,
     type AuthClient,
+    type GatewayEvent,
 } from "./gateway-session";
 import type { SocketFactory } from "./gateway-transport";
 import type { DocumentStore } from "./indexed-db-store";
@@ -117,30 +117,70 @@ export class HostCore {
     ) {
         this.auth = auth ?? createCookieAuthClient(url);
         this.#workspace = initialWorkspace(this.known());
-        this.gateway = new GatewaySession(url, makeSocket, (name) => {
-            if (name === "logout") {
-                if (!this.#loggingOut && this.#account) {
-                    this.#auth = {
-                        status: "retry",
-                        url: this.gateway.url,
-                        username: this.#lastUsername,
-                        message: "与服务器的连接已断开",
-                    };
-                }
-                void this.endAccount();
+        this.gateway = new GatewaySession(url, makeSocket, this.auth, (event) =>
+            this.onGatewayEvent(event),
+        );
+    }
+
+    private broadcastGateway(payload: Data) {
+        for (const actor of this.#actors.values()) {
+            if (actor.entry.permissions.includes("gateway"))
+                this.internal(actor, "$gateway", payload);
+        }
+    }
+
+    private onGatewayEvent(event: GatewayEvent) {
+        if (event.kind === "rejected") {
+            if (!this.#loggingOut) {
+                this.#lastUsername = undefined;
+                this.#auth = {
+                    status: "idle",
+                    url: this.gateway.url,
+                    message: event.message,
+                };
             }
-            if (name === "UserManagementChangedNtf") void this.refreshRole();
-            if (
-                name === "AppCenterChangedNtf" ||
-                name === "UserManagementChangedNtf"
-            ) {
-                ++this.#catalogRevision;
-                for (const actor of this.#actors.values())
-                    this.publishApp(actor);
-                const catalog = this.#actors.get("app-center");
-                if (catalog) this.internal(catalog, "$appCatalog", {});
+            void this.endAccount();
+            return;
+        }
+        if (event.kind === "offline") {
+            this.broadcastGateway({
+                kind: "status",
+                status: "offline",
+                message: event.message,
+            });
+            return;
+        }
+        if (event.kind === "online") {
+            void this.refreshRole();
+            this.broadcastGateway({ kind: "status", status: "online" });
+            return;
+        }
+        if (event.kind === "notification") {
+            const actor = this.#actors.get(event.app);
+            if (actor && actor.entry.permissions.includes("gateway")) {
+                this.internal(actor, "$gateway", {
+                    kind: "notification",
+                    app: event.app,
+                    data: event.data,
+                });
             }
-        });
+            return;
+        }
+        if (event.name === "UserManagementChangedNtf") void this.refreshRole();
+        if (
+            event.name === "AppCenterChangedNtf" ||
+            event.name === "UserManagementChangedNtf"
+        ) {
+            ++this.#catalogRevision;
+            for (const actor of this.#actors.values()) this.publishApp(actor);
+            const catalog = this.#actors.get("app-center");
+            if (catalog) this.internal(catalog, "$appCatalog", {});
+            this.broadcastGateway({
+                kind: "notification",
+                app: event.app,
+                data: event.data,
+            });
+        }
     }
 
     private known() {
@@ -241,7 +281,11 @@ export class HostCore {
         try {
             const result = await this.auth.resume();
             if (result.ok) {
-                await this.startAccount(result.username, result.ticket);
+                await this.startAccount(
+                    result.username,
+                    result.userId,
+                    result.gatewayVersion,
+                );
                 return;
             }
             if (result.state === "none") {
@@ -283,9 +327,13 @@ export class HostCore {
         }
     }
 
-    private async startAccount(username: string, ticket: string) {
+    private async startAccount(
+        username: string,
+        userId: string,
+        gatewayVersion: string,
+    ) {
         await this.#accountClosing;
-        await this.gateway.login(ticket, username);
+        await this.gateway.connect(username, userId, gatewayVersion);
         const user = this.gateway.user;
         const generation = this.gateway.generation;
         try {
@@ -411,13 +459,18 @@ export class HostCore {
                     auth.state === "unavailable" ? "unavailable" : "rejected",
                     auth.message ?? "账号操作未完成",
                 );
-            await this.startAccount(auth.username, auth.ticket);
+            await this.startAccount(
+                auth.username,
+                auth.userId,
+                auth.gatewayVersion,
+            );
             return this.snapshot();
         }
         const account = this.#account;
         if (!account) throw new HostError("login", "请先登录");
         if (name === "logout") {
             this.#loggingOut = true;
+            this.gateway.setPaused(true);
             try {
                 await this.auth.logout();
                 this.#lastUsername = undefined;
@@ -425,6 +478,7 @@ export class HostCore {
                 this.gateway.close();
                 await this.endAccount();
             } catch (error) {
+                this.gateway.setPaused(false);
                 if (!this.gateway.user) {
                     this.#auth = {
                         status: "retry",
@@ -561,6 +615,15 @@ export class HostCore {
                     type: "command",
                     name: "$user",
                     payload: user,
+                });
+            if (actor.entry.permissions.includes("gateway"))
+                await this.transition(actor, {
+                    type: "command",
+                    name: "$gateway",
+                    payload: {
+                        kind: "status",
+                        status: this.gateway.isOnline ? "online" : "offline",
+                    },
                 });
             this.requireCurrent(actor);
             actor.ready = true;
@@ -756,38 +819,18 @@ export class HostCore {
                     input.name,
                     input.input,
                 );
-            if (actor.entry.id !== "agent")
-                throw new HostError("capability", "应用没有该宿主能力");
+            if (kind === "gateway.request") {
+                if (!actor.entry.permissions.includes("gateway"))
+                    throw new HostError("permission", "应用没有该宿主权限");
+                if (typeof input.data !== "string" || !input.data)
+                    throw new HostError("protocol", "网关请求负载无效");
+                return this.gateway.sendAppRequest(actor.entry.id, input.data);
+            }
             if (
                 ["socket.open", "socket.send", "socket.close"].includes(kind) &&
                 actor.entry.permissions.includes("network")
             )
                 return actor.resources.request(kind, input);
-            if (kind === "agent.socket.authenticate") {
-                if (
-                    !Number.isInteger(input.id) ||
-                    Number(input.id) <= 0 ||
-                    Number(input.id) > 0xffff_ffff ||
-                    typeof input.connectionId !== "string" ||
-                    typeof input.key !== "string"
-                )
-                    throw new HostError("login", "Agent 连接身份无效");
-                const { ticket } = await this.gateway.request(
-                    "LoginAgentTicketReq",
-                    {},
-                );
-                this.requireCurrent(actor);
-                if (actor.tasks.get(id) !== token || typeof ticket !== "string")
-                    throw new HostError("login", "Agent 票据无效");
-                const data = encodePacket("LoginReq", Number(input.id), {
-                    ticket,
-                });
-                return actor.resources.request("socket.send", {
-                    key: input.key,
-                    connectionId: input.connectionId,
-                    data,
-                });
-            }
             throw new HostError("capability", "不支持的宿主能力");
         })().then(
             (value) => deliver({ value }),

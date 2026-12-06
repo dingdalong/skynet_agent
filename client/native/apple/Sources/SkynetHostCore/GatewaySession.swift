@@ -1,6 +1,14 @@
 import Foundation
 import JavaScriptCore
 
+enum GatewayEvent {
+    case online
+    case offline(String)
+    case rejected(String)
+    case platform(name: String, app: String, data: String)
+    case notification(app: String, data: String)
+}
+
 private final class AuthRedirectPolicy: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession, task: URLSessionTask,
@@ -11,38 +19,118 @@ private final class AuthRedirectPolicy: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private final class GatewaySocketDelegate: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
+    var onOpen: ((URLSessionWebSocketTask) -> Void)?
+    var onClose: ((URLSessionWebSocketTask, URLSessionWebSocketTask.CloseCode, Data?) -> Void)?
+    var onComplete: ((URLSessionTask, Error?) -> Void)?
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        onOpen?(webSocketTask)
+    }
+
+    func urlSession(
+        _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
+    ) {
+        onClose?(webSocketTask, closeCode, reason)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        onComplete?(task, error)
+    }
+}
+
 final class GatewaySession {
     static let maxMessageBytes = 256 * 1024
 
+    private enum PendingRequest {
+        case platform(app: String, expected: String, reply: HostCore.Reply)
+        case app(app: String, reply: HostCore.Reply)
+
+        func fail(_ error: Error) {
+            switch self {
+            case .platform(_, _, let reply), .app(_, let reply):
+                reply(.failure(error))
+            }
+        }
+    }
+
     private let codecURL: URL
     private let queue: DispatchQueue
-    private let event: (String) -> Void
+    private let event: (GatewayEvent) -> Void
     private let authSession: URLSession
+    private let wsSession: URLSession
+    private let wsDelegate = GatewaySocketDelegate()
     private var codec: JSContext?
     private(set) var generation = 0
     private var nextId = 1
-    private var connected = false
-    private var pending: [Int: (String, HostCore.Reply)] = [:]
+    private var socketToken: UUID?
+    private var activeTask: URLSessionWebSocketTask?
+    private var openCompletion: ((Result<Void, Error>) -> Void)?
+    private var openTimer: DispatchWorkItem?
+    private var reconnectTimer: DispatchWorkItem?
+    private var reconnectAttempt = 0
+    private var paused = false
+    private(set) var isOnline = false
+    private var pending: [Int: PendingRequest] = [:]
     private var authTasks: [UUID: (isLogout: Bool, task: URLSessionDataTask)] = [:]
-    private lazy var broker = ResourceBroker(queue: queue) { [weak self] _, message in
-        self?.receive(message)
-    }
     private(set) var version: String?
     private(set) var user: [String: Any]?
     private var authURL: String?
     private var resumeToken: String?
     var currentResumeToken: String? { resumeToken }
 
-    init(builtins: URL, queue: DispatchQueue, event: @escaping (String) -> Void) {
+    init(builtins: URL, queue: DispatchQueue, event: @escaping (GatewayEvent) -> Void) {
         self.codecURL = builtins.appendingPathComponent("gateway.js")
         self.queue = queue
         self.event = event
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForRequest = 15
+        let authConfig = URLSessionConfiguration.ephemeral
+        authConfig.httpCookieStorage = nil
+        authConfig.urlCredentialStorage = nil
+        authConfig.timeoutIntervalForRequest = 15
         self.authSession = URLSession(
-            configuration: configuration, delegate: AuthRedirectPolicy(), delegateQueue: nil)
+            configuration: authConfig, delegate: AuthRedirectPolicy(), delegateQueue: nil)
+        let wsConfig = URLSessionConfiguration.ephemeral
+        wsConfig.httpCookieStorage = nil
+        wsConfig.urlCredentialStorage = nil
+        wsConfig.timeoutIntervalForRequest = 15
+        self.wsSession = URLSession(
+            configuration: wsConfig, delegate: wsDelegate, delegateQueue: nil)
+        wsDelegate.onOpen = { [weak self] task in
+            self?.queue.async { self?.handleSocketOpen(task) }
+        }
+        wsDelegate.onClose = { [weak self] task, closeCode, _ in
+            self?.queue.async {
+                self?.handleSocketDisconnected(task: task, closeCode: closeCode, error: nil)
+            }
+        }
+        wsDelegate.onComplete = { [weak self] task, error in
+            guard let wsTask = task as? URLSessionWebSocketTask else { return }
+            self?.queue.async {
+                self?.handleSocketDisconnected(task: wsTask, closeCode: wsTask.closeCode, error: error)
+            }
+        }
+    }
+
+    private func ensureCodec() throws -> JSContext {
+        if let codec { return codec }
+        let source = try String(contentsOf: codecURL, encoding: .utf8)
+        guard let context = JSContext() else { throw failure("protocol", "网关协议初始化失败") }
+        context.evaluateScript(source)
+        guard context.exception == nil else { throw failure("protocol", "无法加载网关协议") }
+        codec = context
+        return context
     }
 
     private func authEndpoint(url: String, action: String) throws -> URL {
@@ -123,75 +211,155 @@ final class GatewaySession {
         task.resume()
     }
 
-    private func open(url: String, completion: @escaping HostCore.Reply) throws {
-        guard !connected else { throw failure("login", "登录连接已存在") }
-        let origin = try ServerOrigin.parse(url)
-        if codec == nil {
-            let source = try String(contentsOf: codecURL, encoding: .utf8)
-            guard let context = JSContext() else { throw failure("protocol", "网关协议初始化失败") }
-            context.evaluateScript(source)
-            guard context.exception == nil else { throw failure("protocol", "无法加载网关协议") }
-            codec = context
+    private func openSocket(url: String, token: String, completion: @escaping (Result<Void, Error>) -> Void)
+        throws
+    {
+        guard activeTask == nil else { throw failure("login", "登录连接已存在") }
+        _ = try ServerOrigin.parse(url)
+        _ = try ensureCodec()
+        guard let wsURL = URL(string: url), wsURL.user == nil, wsURL.password == nil, wsURL.fragment == nil
+        else {
+            throw failure("network", "服务器地址无效")
         }
+        var request = URLRequest(url: wsURL)
+        request.timeoutInterval = 15
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let task = wsSession.webSocketTask(with: request)
+        task.maximumMessageSize = Self.maxMessageBytes
+        let tokenId = UUID()
         nextId = 1
-        let expectedGeneration = generation
-        try broker.request(
-            appId: "host", generation: expectedGeneration, kind: "socket.open",
-            input: ["key": "gateway", "url": url], origins: [origin]
-        ) { result in
-            guard self.generation == expectedGeneration else {
-                completion(.failure(failure("login", "登录已中断")))
-                return
+        socketToken = tokenId
+        activeTask = task
+        openCompletion = completion
+        openTimer?.cancel()
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.socketToken == tokenId, self.activeTask === task, self.openCompletion != nil
+            else { return }
+            self.handleSocketDisconnected(
+                task: task, closeCode: .invalid, error: failure("timeout", "连接网关超时"))
+        }
+        openTimer = timer
+        queue.asyncAfter(deadline: .now() + 15, execute: timer)
+        task.resume()
+    }
+
+    private func handleSocketOpen(_ task: URLSessionWebSocketTask) {
+        guard activeTask === task, let tokenId = socketToken else { return }
+        openTimer?.cancel()
+        openTimer = nil
+        isOnline = true
+        reconnectAttempt = 0
+        receive(task: task, tokenId: tokenId)
+        let done = openCompletion
+        openCompletion = nil
+        done?(.success(()))
+    }
+
+    private func failPending(_ error: Error) {
+        let waiting = pending
+        pending.removeAll()
+        for (_, request) in waiting { request.fail(error) }
+    }
+
+    private func handleSocketDisconnected(
+        task: URLSessionWebSocketTask, closeCode: URLSessionWebSocketTask.CloseCode, error: Error?
+    ) {
+        guard activeTask === task else { return }
+        let statusCode = (task.response as? HTTPURLResponse)?.statusCode
+        openTimer?.cancel()
+        openTimer = nil
+        activeTask = nil
+        socketToken = nil
+        let wasOnline = isOnline
+        isOnline = false
+        task.cancel(with: .goingAway, reason: nil)
+        failPending(failure("gateway", "网关连接已断开"))
+        if let done = openCompletion {
+            openCompletion = nil
+            if statusCode == 401 {
+                done(.failure(failure("rejected", "登录会话已过期，请重新登录")))
+            } else if statusCode == 403 {
+                done(.failure(failure("rejected", "网关拒绝连接")))
+            } else {
+                done(.failure(error ?? failure("unavailable", "无法连接网关")))
             }
-            guard case .success = result else {
-                completion(result)
-                return
-            }
-            self.connected = true
-            completion(.success([:]))
+            return
+        }
+        guard wasOnline, user != nil else { return }
+        let reason = error?.localizedDescription ?? "与服务器的连接已断开"
+        event(.offline(reason))
+        if !paused {
+            scheduleReconnect(delayOverride: closeCode == .policyViolation ? 0.05 : 0.5)
         }
     }
 
-    private func authenticateSocket(
-        url: String, username: String, ticket: String, token: String, expectedGeneration: Int,
-        preserveResumeOnFailure: Bool, completion: @escaping HostCore.Reply
+    private func scheduleReconnect(delayOverride: TimeInterval? = nil) {
+        guard user != nil, !paused, reconnectTimer == nil else { return }
+        let accountGeneration = generation
+        let delay =
+            delayOverride ?? min(pow(2.0, Double(min(reconnectAttempt, 4))), 15.0)
+        reconnectAttempt += 1
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.reconnectTimer = nil
+            self.attemptReconnect(accountGeneration: accountGeneration)
+        }
+        reconnectTimer = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attemptReconnect(accountGeneration: Int) {
+        guard generation == accountGeneration, let url = authURL, let token = resumeToken,
+            user != nil, activeTask == nil, !paused
+        else { return }
+        do {
+            try openSocket(url: url, token: token) { [weak self] result in
+                guard let self, self.generation == accountGeneration, !self.paused else { return }
+                switch result {
+                case .success:
+                    self.event(.online)
+                case .failure(let error):
+                    if (error as? HostError)?.code == "rejected" {
+                        let reason = String(describing: error)
+                        self.close()
+                        self.event(.rejected(reason))
+                    } else {
+                        self.scheduleReconnect()
+                    }
+                }
+            }
+        } catch {
+            scheduleReconnect()
+        }
+    }
+
+    private func connectSocket(
+        url: String, username: String, userId: String, gatewayVersion: String, token: String,
+        expectedGeneration: Int, preserveResumeOnFailure: Bool, completion: @escaping HostCore.Reply
     ) {
         guard self.generation == expectedGeneration else {
             completion(.failure(failure("login", "登录已中断")))
             return
         }
         do {
-            try open(url: url) { result in
+            try openSocket(url: url, token: token) { [weak self] result in
+                guard let self else { return }
                 guard self.generation == expectedGeneration else {
                     completion(.failure(failure("login", "登录已中断")))
                     return
                 }
-                guard case .success = result else {
-                    completion(result)
-                    return
-                }
-                self.request("LoginReq", input: ["ticket": ticket]) { response in
-                    guard self.generation == expectedGeneration else {
-                        completion(.failure(failure("login", "登录已中断")))
-                        return
+                switch result {
+                case .success:
+                    self.version = gatewayVersion
+                    self.authURL = url
+                    self.resumeToken = token
+                    self.user = ["username": username, "userId": userId, "url": url]
+                    completion(.success(self.user!))
+                case .failure(let error):
+                    if self.generation == expectedGeneration {
+                        self.close(preserveResume: preserveResumeOnFailure)
                     }
-                    do {
-                        let body = try response.get()
-                        guard let identity = body["identity"] as? [String: Any],
-                            identity["username"] as? String == username,
-                            let id = identity["user_id"] as? String, !id.isEmpty
-                        else { throw failure("login", "服务器返回了无效的用户身份") }
-                        self.version = body["gateway_version"] as? String
-                        self.authURL = url
-                        self.resumeToken = token
-                        self.user = ["username": username, "userId": id, "url": url]
-                        completion(.success(self.user!))
-                    } catch {
-                        if self.generation == expectedGeneration {
-                            self.close(preserveResume: preserveResumeOnFailure)
-                        }
-                        completion(.failure(error))
-                    }
+                    completion(.failure(error))
                 }
             }
         } catch {
@@ -218,7 +386,7 @@ final class GatewaySession {
         url: String, username: String, password: String, rememberMe: Bool,
         completion: @escaping HostCore.Reply
     ) throws {
-        guard !connected else { throw failure("login", "登录连接已存在") }
+        guard activeTask == nil, user == nil else { throw failure("login", "登录连接已存在") }
         let current = generation
         try authPost(
             url: url, action: "login",
@@ -231,12 +399,15 @@ final class GatewaySession {
             }
             do {
                 let payload = try result.get()
-                guard let ticket = payload["ticket"] as? String, !ticket.isEmpty,
+                guard let returnedUser = payload["username"] as? String, returnedUser == username,
+                    let userId = payload["user_id"] as? String, !userId.isEmpty,
                     let token = payload["token"] as? String, !token.isEmpty
                 else { throw failure("login", "服务器没有返回有效会话") }
-                self.authenticateSocket(
-                    url: url, username: username, ticket: ticket, token: token,
-                    expectedGeneration: current, preserveResumeOnFailure: false, completion: completion)
+                let gatewayVersion = payload["gateway_version"] as? String ?? ""
+                self.connectSocket(
+                    url: url, username: returnedUser, userId: userId, gatewayVersion: gatewayVersion,
+                    token: token, expectedGeneration: current, preserveResumeOnFailure: false,
+                    completion: completion)
             } catch {
                 completion(.failure(error))
             }
@@ -247,7 +418,7 @@ final class GatewaySession {
         url: String, username: String, password: String, bootstrapKey: String, rememberMe: Bool,
         completion: @escaping HostCore.Reply
     ) throws {
-        guard !connected else { throw failure("login", "登录连接已存在") }
+        guard activeTask == nil, user == nil else { throw failure("login", "登录连接已存在") }
         let current = generation
         var body: [String: Any] = [
             "username": username,
@@ -264,12 +435,15 @@ final class GatewaySession {
             }
             do {
                 let payload = try result.get()
-                guard let ticket = payload["ticket"] as? String, !ticket.isEmpty,
+                guard let returnedUser = payload["username"] as? String, returnedUser == username,
+                    let userId = payload["user_id"] as? String, !userId.isEmpty,
                     let token = payload["token"] as? String, !token.isEmpty
                 else { throw failure("login", "服务器没有返回有效会话") }
-                self.authenticateSocket(
-                    url: url, username: username, ticket: ticket, token: token,
-                    expectedGeneration: current, preserveResumeOnFailure: false, completion: completion)
+                let gatewayVersion = payload["gateway_version"] as? String ?? ""
+                self.connectSocket(
+                    url: url, username: returnedUser, userId: userId, gatewayVersion: gatewayVersion,
+                    token: token, expectedGeneration: current, preserveResumeOnFailure: false,
+                    completion: completion)
             } catch {
                 completion(.failure(error))
             }
@@ -279,7 +453,7 @@ final class GatewaySession {
     func resume(
         url: String, username: String, token: String? = nil, completion: @escaping HostCore.Reply
     ) throws {
-        guard !connected else { throw failure("login", "登录连接已存在") }
+        guard activeTask == nil, user == nil else { throw failure("login", "登录连接已存在") }
         guard let activeToken = token ?? resumeToken, !activeToken.isEmpty else {
             throw failure("rejected", "登录已过期，请重新输入密码")
         }
@@ -291,15 +465,32 @@ final class GatewaySession {
             }
             do {
                 let payload = try result.get()
-                guard let ticket = payload["ticket"] as? String, !ticket.isEmpty else {
+                guard let returnedUser = payload["username"] as? String, returnedUser == username,
+                    let userId = payload["user_id"] as? String, !userId.isEmpty
+                else {
                     throw failure("login", "服务器没有返回有效会话")
                 }
-                self.authenticateSocket(
-                    url: url, username: username, ticket: ticket, token: activeToken,
-                    expectedGeneration: current, preserveResumeOnFailure: true, completion: completion)
+                let gatewayVersion = payload["gateway_version"] as? String ?? ""
+                self.connectSocket(
+                    url: url, username: returnedUser, userId: userId, gatewayVersion: gatewayVersion,
+                    token: activeToken, expectedGeneration: current, preserveResumeOnFailure: true,
+                    completion: completion)
             } catch {
                 completion(.failure(error))
             }
+        }
+    }
+
+    func setPaused(_ value: Bool) {
+        paused = value
+        if value {
+            reconnectTimer?.cancel()
+            reconnectTimer = nil
+            return
+        }
+        if user != nil && !isOnline && activeTask == nil {
+            reconnectAttempt = 0
+            scheduleReconnect(delayOverride: 0.05)
         }
     }
 
@@ -317,51 +508,83 @@ final class GatewaySession {
         }
     }
 
-    func agentLoginPacket(id: Int, ticket: String) throws -> String {
-        guard user != nil else { throw failure("login", "宿主尚未登录") }
-        return try encode("LoginReq", id: id, input: ["ticket": ticket])
+    private func encodePlatform(_ name: String, id: Int, input: [String: Any]) throws -> (String, Data) {
+        let codec = try ensureCodec()
+        codec.exception = nil
+        guard let proto = codec.objectForKeyedSubscript("GatewayProtocol"),
+            let app = proto.invokeMethod("ownerOf", withArguments: [name])?.toString(), !app.isEmpty,
+            let packet = proto.invokeMethod(
+                "encodePacket", withArguments: [name, id, input, app, Self.maxMessageBytes]),
+            codec.exception == nil, packet.isString, let base64 = packet.toString(),
+            let bytes = Data(base64Encoded: base64), bytes.count <= Self.maxMessageBytes
+        else { throw failure("protocol", "无法编码网关请求") }
+        return (app, bytes)
     }
 
-    private func encode(_ name: String, id: Int, input: [String: Any]) throws -> String {
-        guard let codec else { throw failure("protocol", "网关协议不可用") }
+    private func packAppFrame(id: Int, appId: String, bodyBase64: String) throws -> Data {
+        let codec = try ensureCodec()
         codec.exception = nil
-        guard
-            let packet = codec.objectForKeyedSubscript("GatewayProtocol")?
-                .invokeMethod("encodePacket", withArguments: [name, id, input]),
-            codec.exception == nil, packet.isString, let data = packet.toString()
-        else { throw failure("protocol", "无法编码网关请求") }
-        return data
+        guard let proto = codec.objectForKeyedSubscript("GatewayProtocol"),
+            let packet = proto.invokeMethod(
+                "packFrame", withArguments: [1, id, appId, bodyBase64, Self.maxMessageBytes]),
+            codec.exception == nil, packet.isString, let base64 = packet.toString(),
+            let bytes = Data(base64Encoded: base64), bytes.count <= Self.maxMessageBytes
+        else { throw failure("protocol", "无法封装网关请求") }
+        return bytes
+    }
+
+    private func sendBytes(
+        _ bytes: Data, id: Int, timeout: TimeInterval?, tokenId: UUID, task: URLSessionWebSocketTask
+    ) {
+        task.send(.data(bytes)) { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                guard self.socketToken == tokenId else { return }
+                if let error {
+                    self.pending.removeValue(forKey: id)?.fail(error)
+                }
+            }
+        }
+        if let timeout {
+            queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self, self.socketToken == tokenId else { return }
+                self.pending.removeValue(forKey: id)?.fail(failure("timeout", "网关请求超时"))
+            }
+        }
     }
 
     func request(_ name: String, input: [String: Any], completion: @escaping HostCore.Reply) {
         do {
-            guard connected, nextId <= Int(UInt32.max), pending.count < 64 else {
+            guard isOnline, let task = activeTask, let tokenId = socketToken,
+                nextId <= Int(UInt32.max), pending.count < 64
+            else {
                 throw failure("gateway", "网关连接不可用")
             }
             let id = nextId
             nextId += 1
-            let data = try encode(name, id: id, input: input)
-            pending[id] = (String(name.dropLast(3)) + "Res", completion)
-            let current = generation
-            do {
-                try broker.request(
-                    appId: "host", generation: current, kind: "socket.send",
-                    input: ["key": "gateway", "data": data], origins: []
-                ) { result in
-                    if case .failure = result, current == self.generation {
-                        self.pending.removeValue(forKey: id)?.1(result)
-                    }
-                }
-            } catch {
-                pending.removeValue(forKey: id)
-                throw error
+            let (app, bytes) = try encodePlatform(name, id: id, input: input)
+            pending[id] = .platform(app: app, expected: String(name.dropLast(3)) + "Res", reply: completion)
+            let managed = ["AppCenterSetReq", "AppCenterRemoveReq"].contains(name)
+            let timeout: TimeInterval? = managed ? nil : (name == "AppCenterReviewReq" ? 120 : 15)
+            sendBytes(bytes, id: id, timeout: timeout, tokenId: tokenId, task: task)
+        } catch { completion(.failure(error)) }
+    }
+
+    func sendAppRequest(appId: String, data: String, completion: @escaping HostCore.Reply) {
+        do {
+            guard isOnline, let task = activeTask, let tokenId = socketToken, pending.count < 64 else {
+                throw failure("gateway", "网关连接不可用")
             }
-            guard !["AppCenterSetReq", "AppCenterRemoveReq"].contains(name) else { return }
-            let timeout: TimeInterval = name == "AppCenterReviewReq" ? 120 : 15
-            queue.asyncAfter(deadline: .now() + timeout) {
-                guard self.generation == current else { return }
-                self.pending.removeValue(forKey: id)?.1(.failure(failure("timeout", "网关请求超时")))
+            guard nextId <= Int(UInt32.max) else {
+                handleSocketDisconnected(
+                    task: task, closeCode: .goingAway, error: failure("gateway", "连接请求编号已耗尽"))
+                throw failure("gateway", "连接请求编号已耗尽，正在重连")
             }
+            let id = nextId
+            nextId += 1
+            let bytes = try packAppFrame(id: id, appId: appId, bodyBase64: data)
+            pending[id] = .app(app: appId, reply: completion)
+            sendBytes(bytes, id: id, timeout: 15, tokenId: tokenId, task: task)
         } catch { completion(.failure(error)) }
     }
 
@@ -402,51 +625,110 @@ final class GatewaySession {
         page("")
     }
 
-    private func receive(_ message: [String: Any]) {
-        guard let data = message["data"] as? String, let codec else {
-            close()
-            return
+    private func receive(task: URLSessionWebSocketTask, tokenId: UUID) {
+        task.receive { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard self.socketToken == tokenId, self.activeTask === task else { return }
+                switch result {
+                case .success(.data(let bytes)):
+                    guard !bytes.isEmpty, bytes.count <= Self.maxMessageBytes,
+                        self.handleIncoming(bytes)
+                    else {
+                        self.handleSocketDisconnected(
+                            task: task, closeCode: .protocolError, error: failure("protocol", "无效的网关二进制帧"))
+                        return
+                    }
+                    self.receive(task: task, tokenId: tokenId)
+                case .success(.string):
+                    self.handleSocketDisconnected(
+                        task: task, closeCode: .unsupportedData, error: failure("protocol", "网关必须发送二进制消息"))
+                case .success:
+                    self.receive(task: task, tokenId: tokenId)
+                case .failure(let error):
+                    self.handleSocketDisconnected(task: task, closeCode: task.closeCode, error: error)
+                }
+            }
         }
+    }
+
+    private func handleIncoming(_ bytes: Data) -> Bool {
+        guard let codec, let proto = codec.objectForKeyedSubscript("GatewayProtocol") else { return false }
         codec.exception = nil
         guard
-            let packet = codec.objectForKeyedSubscript("GatewayProtocol")?
-                .invokeMethod("decodePacket", withArguments: [data])?.toDictionary(),
-            codec.exception == nil, let name = packet["name"] as? String, let id = packet["id"] as? Int,
-            let body = packet["body"] as? [String: Any]
-        else {
-            close()
-            return
-        }
-        if id == 0 {
-            event(name)
-            return
-        }
-        guard let (expected, reply) = pending[id], let appId = packet["app"] as? String,
-            codec.objectForKeyedSubscript("GatewayProtocol")?
-                .invokeMethod("ownerOf", withArguments: [expected])?.toString() == appId
-        else { return }
-        pending.removeValue(forKey: id)
-        guard expected == name, body["ret"] as? Int == 1 else {
-            let err = dictionary(body["error"])
-            let message = err["message"] as? String ?? "服务器拒绝请求"
-            let code: String
-            if name == "RoutingError" {
-                code = "unavailable"
-            } else if name != expected {
-                code = "protocol"
-            } else {
-                code = err["retryable"] as? Bool == true ? "unavailable" : "rejected"
+            let frame = proto.invokeMethod(
+                "unpackFrame", withArguments: [bytes.base64EncodedString(), Self.maxMessageBytes])?
+                .toDictionary(),
+            codec.exception == nil,
+            let app = frame["app"] as? String,
+            let kind = frame["kind"] as? Int,
+            let id = frame["id"] as? Int,
+            let body = frame["body"] as? String
+        else { return false }
+        if kind == 3 {
+            if app == "user-management" || app == "app-center" {
+                codec.exception = nil
+                guard
+                    let decoded = proto.invokeMethod(
+                        "decodeBody", withArguments: [app, 3, body, Self.maxMessageBytes])?.toDictionary(),
+                    codec.exception == nil,
+                    let name = decoded["name"] as? String
+                else { return false }
+                event(.platform(name: name, app: app, data: body))
+                return true
             }
-            reply(.failure(failure(code, message)))
-            return
+            event(.notification(app: app, data: body))
+            return true
         }
-        reply(.success(body))
+        guard let entry = pending[id] else { return true }
+        switch entry {
+        case .app(let expectedApp, let reply):
+            guard expectedApp == app else { return true }
+            pending.removeValue(forKey: id)
+            reply(.success(["kind": kind, "data": body]))
+            return true
+        case .platform(let expectedApp, let expectedName, let reply):
+            guard expectedApp == app else { return true }
+            pending.removeValue(forKey: id)
+            codec.exception = nil
+            guard
+                let decoded = proto.invokeMethod(
+                    "decodeBody", withArguments: [app, kind, body, Self.maxMessageBytes])?.toDictionary(),
+                codec.exception == nil,
+                let name = decoded["name"] as? String,
+                let payload = decoded["body"] as? [String: Any]
+            else {
+                reply(.failure(failure("protocol", "无法解码网关响应")))
+                return true
+            }
+            guard expectedName == name, payload["ret"] as? Int == 1 else {
+                let err = dictionary(payload["error"])
+                let message = err["message"] as? String ?? "服务器拒绝请求"
+                let code: String
+                if name == "RoutingError" {
+                    code = "unavailable"
+                } else if name != expectedName {
+                    code = "protocol"
+                } else {
+                    code = err["retryable"] as? Bool == true ? "unavailable" : "rejected"
+                }
+                reply(.failure(failure(code, message)))
+                return true
+            }
+            reply(.success(payload))
+            return true
+        }
     }
 
     func close(preserveResume: Bool = false) {
-        let hadUser = user != nil
         generation += 1
-        connected = false
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
+        openTimer?.cancel()
+        openTimer = nil
+        paused = false
+        reconnectAttempt = 0
+        isOnline = false
         version = nil
         user = nil
         if !preserveResume {
@@ -457,11 +739,14 @@ final class GatewaySession {
             authTasks.removeValue(forKey: taskId)
             entry.task.cancel()
         }
-        broker.close(appId: "host")
-        let waiting = pending
-        pending.removeAll()
-        for (_, request) in waiting { request.1(.failure(failure("gateway", "网关连接已关闭"))) }
-        if hadUser { event("logout") }
+        let task = activeTask
+        activeTask = nil
+        socketToken = nil
+        let pendingOpen = openCompletion
+        openCompletion = nil
+        task?.cancel(with: .normalClosure, reason: nil)
+        pendingOpen?(.failure(failure("gateway", "网关连接已关闭")))
+        failPending(failure("gateway", "网关连接已关闭"))
     }
 
     func shutdown() {
@@ -470,6 +755,6 @@ final class GatewaySession {
         authTasks.removeAll()
         for (_, entry) in remaining { entry.task.cancel() }
         authSession.invalidateAndCancel()
-        broker.shutdown()
+        wsSession.invalidateAndCancel()
     }
 }

@@ -86,7 +86,9 @@ end
 
 local function valid_permission(permission)
     if not valid_text(permission, 1, 160) then return false end
-    if permission == "storage" or permission == "network" or permission == "user.identity" then return true end
+    if permission == "storage" or permission == "network" or permission == "gateway" or permission == "user.identity" then
+        return true
+    end
     local target = permission:match("^apps%.call:([a-z0-9%-]+):[a-z][a-zA-Z0-9.]*$")
     return target ~= nil and Frame.valid_app(target)
 end

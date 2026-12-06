@@ -895,12 +895,12 @@ final class ProcessTests: XCTestCase {
         wait(for: [ready], timeout: 5)
         let online = expectation(description: "Agent logs in over binary socket")
         var onlineOnce = false
-        var connectionId = ""
+        var connectionEpoch = 0
         let observer = host.attach(appId: "agent") { snapshot in
             let connection = dictionary(dictionary(snapshot["state"])["connection"])
             if connection["status"] as? String == "online", !onlineOnce {
                 onlineOnce = true
-                connectionId = connection["id"] as? String ?? ""
+                connectionEpoch = connection["epoch"] as? Int ?? 0
                 online.fulfill()
             }
         }
@@ -941,10 +941,11 @@ final class ProcessTests: XCTestCase {
             {
                 completedOnce = true
                 XCTAssertEqual(messages.first?["content"] as? String, "binary✓")
-                XCTAssertEqual(dictionary(state["connection"])["id"] as? String, connectionId)
+                XCTAssertEqual(dictionary(state["connection"])["epoch"] as? Int, connectionEpoch)
+                XCTAssertEqual(dictionary(state["connection"])["gatewayOnline"] as? Bool, true)
                 XCTAssertEqual(state["selectedId"] as? String, "session")
                 XCTAssertEqual(state["syncing"] as? Bool, false)
-                XCTAssertGreaterThanOrEqual(dictionary(state["connection"])["nextId"] as? Int ?? 0, 5)
+                XCTAssertGreaterThanOrEqual(state["sequence"] as? Int ?? 0, 3)
                 completed.fulfill()
             }
         }

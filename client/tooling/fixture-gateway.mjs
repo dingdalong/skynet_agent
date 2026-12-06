@@ -12,11 +12,9 @@ const messageHash = (name) => {
     return hash;
 };
 const names = [
-    "LoginReq",
     "AppCenterListReq",
     "AppCenterClientPackageFileReq",
     "AppCenterReviewReq",
-    "LoginAgentTicketReq",
     "UserManagementSelfReq",
     "AppCenterSetReq",
     "AgentSnapshotReq",
@@ -79,13 +77,11 @@ const broken = clientPackage("broken", "1.0.0", [], true);
 const send = (socket, name, id, body) => {
     const type = schema.lookupType(`skynet.agent.v1.${name}`);
     const payload = type.encode(type.create(body)).finish();
-    const app = name.startsWith("Login")
-        ? "login"
-        : name.startsWith("AppCenter")
-          ? "app-center"
-          : name.startsWith("UserManagement")
-            ? "user-management"
-            : "agent";
+    const app = name.startsWith("AppCenter")
+        ? "app-center"
+        : name.startsWith("UserManagement")
+          ? "user-management"
+          : "agent";
     const offset = 6 + app.length;
     const packet = Buffer.alloc(payload.length + offset + 4);
     packet[0] = id === 0 ? 3 : 2;
@@ -114,7 +110,13 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         default_model_id: "fixture",
         permission_model_id: "",
     };
-    const tickets = new Map();
+    const activeSockets = new Map();
+    const closeTokenSockets = (tokenValue) => {
+        const list = activeSockets.get(tokenValue);
+        if (!list) return;
+        activeSockets.delete(tokenValue);
+        for (const ws of list) ws.close(1008, "登录会话已过期，请重新登录");
+    };
     const randomToken = () => randomBytes(32).toString("hex");
     const parseCookie = (header, name) => {
         if (!header) return undefined;
@@ -129,7 +131,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     const buildCookie = (value, maxAge) => {
         const parts = [
             `skynet_session=${value}`,
-            "Path=/auth/",
+            "Path=/",
             "HttpOnly",
             "SameSite=Strict",
         ];
@@ -199,7 +201,10 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             ? bearerToken
             : parseCookie(req.headers.cookie, "skynet_session");
         if (path === "/auth/logout") {
-            if (tokenValue) sessions.delete(tokenValue);
+            if (tokenValue) {
+                sessions.delete(tokenValue);
+                closeTokenSockets(tokenValue);
+            }
             sendJson(
                 res,
                 200,
@@ -227,17 +232,12 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 );
                 return;
             }
-            const ticket = randomToken();
-            tickets.set(ticket, {
-                token: tokenValue,
-                kind: "host",
-                resumed: true,
-            });
+            existing.resumed = true;
             sendJson(res, 200, {
                 ok: true,
                 username: existing.username,
                 user_id: existing.userId,
-                ticket,
+                gateway_version: "1.4.0",
             });
             return;
         }
@@ -267,10 +267,18 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             username === "native-agent" ? "native" : "user-" + username;
         const persistent = body.remember_me === true;
         const nextToken = randomToken();
-        sessions.set(nextToken, { username, userId, persistent });
-        const ticket = randomToken();
-        tickets.set(ticket, { token: nextToken, kind: "host", resumed: false });
-        const payload = { ok: true, username, user_id: userId, ticket };
+        sessions.set(nextToken, {
+            username,
+            userId,
+            persistent,
+            resumed: false,
+        });
+        const payload = {
+            ok: true,
+            username,
+            user_id: userId,
+            gateway_version: "1.4.0",
+        };
         if (isBearer) payload.token = nextToken;
         sendJson(
             res,
@@ -283,8 +291,35 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     });
 
     httpServer.on("upgrade", (request, socket, head) => {
+        const path = (request.url ?? "").split("?")[0];
+        if (path === "/agent") {
+            const bearerMatch =
+                typeof request.headers.authorization === "string"
+                    ? request.headers.authorization.match(
+                          /^\s*Bearer\s+(\S+)\s*$/i,
+                      )
+                    : null;
+            const tokenValue =
+                bearerMatch?.[1] ??
+                parseCookie(request.headers.cookie, "skynet_session");
+            const session = tokenValue ? sessions.get(tokenValue) : undefined;
+            if (!session) {
+                socket.write(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                socket.destroy();
+                return;
+            }
+            server.handleUpgrade(request, socket, head, (ws) => {
+                server.emit("connection", ws, request, {
+                    token: tokenValue,
+                    session,
+                });
+            });
+            return;
+        }
         server.handleUpgrade(request, socket, head, (ws) => {
-            server.emit("connection", ws, request);
+            server.emit("connection", ws, request, null);
         });
     });
 
@@ -293,10 +328,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         httpServer.once("error", reject);
         httpServer.listen(port, "127.0.0.1");
     });
-    server.on("connection", (socket) => {
+    server.on("connection", (socket, _request, auth) => {
         const receive = receiver();
         let administrator = false;
-        let token;
         let agentEnabled = true;
         let calendarVersion = 0;
         const id = randomUUID();
@@ -314,6 +348,58 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 },
             ],
         };
+        if (auth) {
+            let group = activeSockets.get(auth.token);
+            if (!group) {
+                group = new Set();
+                activeSockets.set(auth.token, group);
+            }
+            group.add(socket);
+            socket.once("close", () => group.delete(socket));
+            administrator = auth.session.username === "app-center-test";
+            snapshot.username = auth.session.username;
+            snapshot.user_id = auth.session.userId;
+            if (persistChats)
+                snapshot.chat_sessions =
+                    savedChats.get(auth.session.username) ?? [];
+            if (auth.session.username === "fragment-history") {
+                snapshot.chat_sessions.push({
+                    model_id: "fixture",
+                    cloud_project: "原生验收项目",
+                    session: {
+                        id: "wire-history-fixture",
+                        title: "大消息验收",
+                        revision: 1,
+                        messages: [
+                            ...Array.from({ length: 29 }, (_, i) => ({
+                                id: "history-" + i,
+                                role: 1,
+                                status: 2,
+                                content: "历史记录 " + i,
+                            })),
+                            {
+                                id: "a",
+                                role: 2,
+                                status: 2,
+                                content: "已记住代号青舟17。",
+                                reasoning: [
+                                    {
+                                        id: "block",
+                                        status: "completed",
+                                        text: "x".repeat(180_000),
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                });
+            }
+            requests.push({
+                name: "Upgrade",
+                connectionId: id,
+                resumed: auth.session.resumed === true,
+            });
+        }
         socket.on("message", (data, binary) => {
             if (!binary) {
                 socket.send(id);
@@ -337,86 +423,12 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             requests.push({
                 name,
                 connectionId: id,
-                agentTicket: false,
-                resumed: false,
+                resumed: auth?.session?.resumed === true,
             });
-            if (name === "LoginAgentTicketReq") {
-                const ticket = randomToken();
-                if (sessions.has(token))
-                    tickets.set(ticket, { token, kind: "agent" });
-                send(socket, "LoginAgentTicketRes", requestId, {
-                    ret: tickets.has(ticket) ? 1 : 2,
-                    ticket,
-                });
-                return;
-            }
             if (name === "UserManagementSelfReq") {
                 send(socket, "UserManagementSelfRes", requestId, {
                     ret: 1,
                     system_role: "user",
-                });
-                return;
-            }
-            if (name === "LoginReq") {
-                const entry = request.ticket
-                    ? tickets.get(request.ticket)
-                    : undefined;
-                if (request.ticket) tickets.delete(request.ticket);
-                const session = entry ? sessions.get(entry.token) : undefined;
-                if (!entry || !session) {
-                    send(socket, "LoginRes", requestId, {
-                        ret: 2,
-                        error: { message: "登录会话已过期，请重新登录" },
-                    });
-                    return;
-                }
-                token = entry.token;
-                if (entry.kind === "agent") requests.at(-1).agentTicket = true;
-                if (entry.resumed) requests.at(-1).resumed = true;
-                administrator = session.username === "app-center-test";
-                snapshot.username = session.username;
-                snapshot.user_id = session.userId;
-                if (persistChats)
-                    snapshot.chat_sessions =
-                        savedChats.get(session.username) ?? [];
-                if (session.username === "fragment-history") {
-                    snapshot.chat_sessions.push({
-                        model_id: "fixture",
-                        cloud_project: "原生验收项目",
-                        session: {
-                            id: "wire-history-fixture",
-                            title: "大消息验收",
-                            revision: 1,
-                            messages: [
-                                ...Array.from({ length: 29 }, (_, i) => ({
-                                    id: "history-" + i,
-                                    role: 1,
-                                    status: 2,
-                                    content: "历史记录 " + i,
-                                })),
-                                {
-                                    id: "a",
-                                    role: 2,
-                                    status: 2,
-                                    content: "已记住代号青舟17。",
-                                    reasoning: [
-                                        {
-                                            id: "block",
-                                            status: "completed",
-                                            text: "x".repeat(180_000),
-                                        },
-                                    ],
-                                },
-                            ],
-                        },
-                    });
-                }
-                send(socket, "LoginRes", requestId, {
-                    ret: 1,
-                    identity: {
-                        username: session.username,
-                        user_id: snapshot.user_id,
-                    },
                 });
                 return;
             }

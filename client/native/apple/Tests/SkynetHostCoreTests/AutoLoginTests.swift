@@ -280,10 +280,11 @@ final class AutoLoginTests: XCTestCase {
     }
 
     func testAuthForgetCancelsInFlightRestoreWithoutRewritingCredentials() throws {
+        let body = "{\"ok\":true,\"username\":\"race-user\",\"user_id\":\"u1\",\"gateway_version\":\"1.4.0\"}"
         let server = try StubHTTPServer(
             response:
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 75\r\n\r\n"
-                + "{\"ok\":true,\"username\":\"race-user\",\"user_id\":\"u1\",\"ticket\":\"late-ticket\"}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n"
+                + body,
             delayMs: 300)
         defer { server.stop() }
         let gatewayURL = "ws://127.0.0.1:\(server.port)/agent"

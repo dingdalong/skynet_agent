@@ -20,17 +20,11 @@ function socket() {
         onmessage: null as ((event: { data: ArrayBuffer }) => void) | null,
         close() {},
         send(bytes: Uint8Array) {
-            const { app, id } = readFrame(toBase64(bytes));
-            const frame =
-                app === "login"
-                    ? encodePacket("LoginRes", id, {
-                          ret: 1,
-                          identity: { user_id: "fixture", username: "fixture" },
-                      })
-                    : encodePacket("UserManagementSelfRes", id, {
-                          ret: 1,
-                          system_role: "user",
-                      });
+            const { id } = readFrame(toBase64(bytes));
+            const frame = encodePacket("UserManagementSelfRes", id, {
+                ret: 1,
+                system_role: "user",
+            });
             queueMicrotask(() =>
                 value.onmessage?.({
                     data: fromBase64(frame).buffer as ArrayBuffer,
@@ -133,13 +127,13 @@ it("waits for an in-flight commit on close and does not execute the old effects"
                 ok: true,
                 username,
                 userId: "fixture",
-                ticket: "fixture-ticket",
+                gatewayVersion: "1.4.0",
             }),
             register: async (username) => ({
                 ok: true,
                 username,
                 userId: "fixture",
-                ticket: "fixture-ticket",
+                gatewayVersion: "1.4.0",
             }),
             resume: async () => ({ ok: false, state: "none" }),
             logout: async () => {},

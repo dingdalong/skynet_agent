@@ -30,6 +30,7 @@ export interface AppSummary {
 const permissionLabels: Record<string, string> = {
     storage: "保存应用数据",
     network: "网络访问",
+    gateway: "访问当前登录的平台网关",
     "user.identity": "读取当前用户身份",
     "host.preferences": "修改工作区偏好",
     "host.apps": "管理已安装应用",
@@ -203,7 +204,7 @@ export interface Effect {
         | "socket.send"
         | "socket.close"
         | "timer.wait"
-        | "agent.socket.authenticate"
+        | "gateway.request"
         | "apps.call";
     input: Record<string, Json>;
 }

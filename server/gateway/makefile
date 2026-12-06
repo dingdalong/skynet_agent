@@ -3,19 +3,19 @@ IMAGE ?= skynet-gateway:local
 
 include ../server_template/project.mk
 
-.PHONY: help build bench-router
+.PHONY: help build bench-gateway
 
 help:
 	@printf '%s\n' \
-		"  make build         构建 Gateway 运行镜像" \
-		"  make dev-image     构建 Gateway 开发测试镜像" \
-		"  make test          运行 Gateway 离线单元测试" \
-		"  make bench-router  运行单实例 .router 容量基线压测"
+		"  make build          构建 Gateway 运行镜像" \
+		"  make dev-image      构建 Gateway 开发测试镜像" \
+		"  make test           运行 Gateway 离线单元测试" \
+		"  make bench-gateway  运行单实例 .gateway 容量基线压测"
 
 build: template-images
 	@cd "$(REPOSITORY)" && docker buildx build --load -f server/gateway/Dockerfile --target gateway -t "$(IMAGE)" .
 
-bench-router: dev-image
+bench-gateway: dev-image
 	@$(DEV_RUN) --network none \
 		-e SKYNET_CFG_OVERRIDE=./tests/bench/override.lua \
 		-e CLUSTER_KEY_FILE=/tmp/bench.key \

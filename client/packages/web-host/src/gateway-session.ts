@@ -1,11 +1,17 @@
 import type { HostUser } from "@skynet/contracts";
-import { decodePacket, encodePacket, ownerOf } from "@skynet/app-sdk/platform";
+import {
+    decodeBody,
+    encodePacket,
+    ownerOf,
+    packFrame,
+    unpackFrame,
+} from "@skynet/app-sdk/platform";
 import { gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
 import { GatewaySocket, type SocketFactory } from "./gateway-transport";
 import { deferred, HostError, object } from "./support";
 
 export type AuthResult =
-    | { ok: true; username: string; userId: string; ticket: string }
+    | { ok: true; username: string; userId: string; gatewayVersion: string }
     | {
           ok: false;
           state: "none" | "rejected" | "unavailable";
@@ -28,6 +34,13 @@ export interface AuthClient {
     resume(): Promise<AuthResult>;
     logout(): Promise<void>;
 }
+
+export type GatewayEvent =
+    | { kind: "online" }
+    | { kind: "offline"; message: string }
+    | { kind: "rejected"; message: string }
+    | { kind: "platform"; name: string; app: string; data: string }
+    | { kind: "notification"; app: string; data: string };
 
 export function createCookieAuthClient(
     gatewayUrl: string,
@@ -138,9 +151,9 @@ export function createCookieAuthClient(
             if (
                 action === "logout" ||
                 (typeof body.username === "string" &&
-                    typeof body.ticket === "string" &&
+                    typeof body.user_id === "string" &&
                     body.username &&
-                    body.ticket)
+                    body.user_id)
             ) {
                 return {
                     ok: true,
@@ -148,13 +161,16 @@ export function createCookieAuthClient(
                         typeof body.username === "string" ? body.username : "",
                     userId:
                         typeof body.user_id === "string" ? body.user_id : "",
-                    ticket: typeof body.ticket === "string" ? body.ticket : "",
+                    gatewayVersion:
+                        typeof body.gateway_version === "string"
+                            ? body.gateway_version
+                            : "",
                 };
             }
             return {
                 ok: false,
                 state: "unavailable",
-                message: "服务器返回的登录凭证无效",
+                message: "服务器返回的登录身份无效",
             };
         }
         if (body.state === "none") return { ok: false, state: "none" };
@@ -234,49 +250,95 @@ export function createCookieAuthClient(
     };
 }
 
+type PendingEntry =
+    | {
+          mode: "platform";
+          app: string;
+          name: string;
+          reply: ReturnType<typeof deferred<Record<string, unknown>>>;
+          timer?: ReturnType<typeof setTimeout>;
+      }
+    | {
+          mode: "app";
+          app: string;
+          reply: ReturnType<typeof deferred<{ kind: number; data: string }>>;
+          timer?: ReturnType<typeof setTimeout>;
+      };
+
 export class GatewaySession {
     user?: HostUser;
     version?: string;
     generation = 0;
     #connection?: GatewaySocket;
+    #online = false;
+    #paused = false;
+    #reconnectAttempt = 0;
+    #reconnectTimer?: ReturnType<typeof setTimeout>;
     #id = 0;
-    #pending = new Map<
-        number,
-        {
-            name: string;
-            reply: ReturnType<typeof deferred<Record<string, unknown>>>;
-            timer?: ReturnType<typeof setTimeout>;
-        }
-    >();
+    #pending = new Map<number, PendingEntry>();
 
     constructor(
         readonly url: string,
         private readonly factory: SocketFactory,
-        private readonly event: (name: string) => void,
+        private readonly auth: Pick<AuthClient, "resume">,
+        private readonly event: (event: GatewayEvent) => void,
     ) {}
 
+    get isOnline(): boolean {
+        return this.#connection !== undefined && this.#online;
+    }
+
     private receive(data: string) {
-        const packet = decodePacket(data, gatewayMaxMessageBytes);
-        if (!packet.id) {
-            this.event(packet.name);
+        const frame = unpackFrame(data, gatewayMaxMessageBytes);
+        if (frame.kind === 3) {
+            if (frame.app === "user-management" || frame.app === "app-center") {
+                const decoded = decodeBody(
+                    frame.app,
+                    3,
+                    frame.body,
+                    gatewayMaxMessageBytes,
+                );
+                this.event({
+                    kind: "platform",
+                    name: decoded.name,
+                    app: frame.app,
+                    data: frame.body,
+                });
+                return;
+            }
+            this.event({
+                kind: "notification",
+                app: frame.app,
+                data: frame.body,
+            });
             return;
         }
-        const request = this.#pending.get(packet.id);
-        if (!request || packet.app !== ownerOf(request.name)) return;
+        const request = this.#pending.get(frame.id);
+        if (!request || request.app !== frame.app) return;
         clearTimeout(request.timer);
-        this.#pending.delete(packet.id);
-        if (packet.name === request.name && packet.body.ret === 1) {
-            request.reply.resolve(packet.body);
+        this.#pending.delete(frame.id);
+        if (request.mode === "app") {
+            request.reply.resolve({ kind: frame.kind, data: frame.body });
             return;
         }
-        request.reply.reject(GatewaySession.failure(request.name, packet));
+        const decoded = decodeBody(
+            frame.app,
+            frame.kind,
+            frame.body,
+            gatewayMaxMessageBytes,
+        );
+        if (decoded.name === request.name && decoded.body.ret === 1) {
+            request.reply.resolve(decoded.body);
+            return;
+        }
+        request.reply.reject(GatewaySession.failure(request.name, decoded));
     }
 
     // Only a definitive business answer is "rejected"; callers may discard
     // credentials for it. Routing errors and retryable failures are transient.
     private static failure(
         expected: string,
-        packet: ReturnType<typeof decodePacket>,
+        packet: ReturnType<typeof decodeBody>,
     ) {
         const error = object(packet.body.error);
         const text = String(error.message ?? "服务器拒绝请求");
@@ -290,60 +352,162 @@ export class GatewaySession {
         );
     }
 
-    private async open() {
-        if (this.#connection) throw new HostError("login", "登录连接已存在");
+    private rejectPending(error: HostError) {
+        for (const entry of this.#pending.values()) {
+            clearTimeout(entry.timer);
+            entry.reply.reject(error);
+        }
+        this.#pending.clear();
+    }
+
+    private openSocket() {
         this.#id = 0;
         const connection = new GatewaySocket(
             this.url,
             this.factory,
             (data) => this.receive(data),
-            () => this.close(),
+            (error) => this.onSocketDisconnected(connection, error),
         );
         this.#connection = connection;
-        await connection.opened;
-        if (this.#connection !== connection)
-            throw new HostError("network", "连接已失效");
+        return connection;
     }
 
-    async login(ticket: string, expectedUsername?: string): Promise<HostUser> {
-        await this.open();
+    private onSocketDisconnected(connection: GatewaySocket, error: HostError) {
+        if (this.#connection !== connection) return;
+        this.#connection = undefined;
+        const wasOnline = this.#online;
+        this.#online = false;
+        this.rejectPending(new HostError("network", "网关连接已断开"));
+        if (!this.user || !wasOnline) return;
+        this.event({ kind: "offline", message: error.message });
+        if (!this.#paused) this.scheduleReconnect(500);
+    }
+
+    private scheduleReconnect(delayOverride?: number) {
+        if (!this.user || this.#paused || this.#reconnectTimer) return;
+        const accountGeneration = this.generation;
+        const delay =
+            delayOverride ??
+            Math.min(1_000 * 2 ** Math.min(this.#reconnectAttempt, 4), 15_000);
+        this.#reconnectAttempt++;
+        this.#reconnectTimer = setTimeout(() => {
+            this.#reconnectTimer = undefined;
+            void this.attemptReconnect(accountGeneration);
+        }, delay);
+    }
+
+    private async attemptReconnect(accountGeneration: number) {
+        if (
+            this.generation !== accountGeneration ||
+            !this.user ||
+            this.#connection ||
+            this.#paused
+        )
+            return;
+        const connection = this.openSocket();
         try {
-            const generation = this.generation;
-            const body = await this.request("LoginReq", { ticket });
-            if (this.generation !== generation)
-                throw new HostError("network", "登录连接已失效");
-            const identity = object(body.identity);
-            const username =
-                typeof identity.username === "string" ? identity.username : "";
+            await connection.opened;
             if (
-                !username ||
-                (expectedUsername && username !== expectedUsername) ||
-                typeof identity.user_id !== "string" ||
-                !identity.user_id
+                this.generation !== accountGeneration ||
+                this.#connection !== connection
+            ) {
+                connection.close();
+                return;
+            }
+            this.#online = true;
+            this.#reconnectAttempt = 0;
+            this.event({ kind: "online" });
+        } catch {
+            if (this.generation !== accountGeneration || this.#paused) return;
+            // 浏览器 WS 握手失败只暴露 1006，补调一次 /auth/resume 区分明确失效与服务暂不可达。
+            let probe: AuthResult;
+            try {
+                probe = await this.auth.resume();
+            } catch {
+                probe = { ok: false, state: "unavailable" };
+            }
+            if (this.generation !== accountGeneration || this.#paused) return;
+            if (
+                !probe.ok &&
+                (probe.state === "rejected" || probe.state === "none")
+            ) {
+                const reason = probe.message ?? "登录会话已过期，请重新登录";
+                this.close();
+                this.event({ kind: "rejected", message: reason });
+                return;
+            }
+            if (probe.ok) {
+                if (probe.gatewayVersion) this.version = probe.gatewayVersion;
+                this.scheduleReconnect(200);
+                return;
+            }
+            this.scheduleReconnect();
+        }
+    }
+
+    async connect(
+        username: string,
+        userId: string,
+        gatewayVersion: string,
+    ): Promise<HostUser> {
+        if (this.#connection || this.user)
+            throw new HostError("login", "登录连接已存在");
+        if (!username || !userId)
+            throw new HostError("protocol", "服务器返回的身份无效");
+        const generation = this.generation;
+        const connection = this.openSocket();
+        try {
+            await connection.opened;
+            if (
+                this.generation !== generation ||
+                this.#connection !== connection
             )
-                throw new HostError("protocol", "服务器返回的身份无效");
-            this.version =
-                typeof body.gateway_version === "string"
-                    ? body.gateway_version
-                    : "";
-            this.user = { username, userId: identity.user_id, url: this.url };
+                throw new HostError("network", "连接已失效");
+            this.version = gatewayVersion;
+            this.user = { username, userId, url: this.url };
+            this.#online = true;
+            this.#reconnectAttempt = 0;
             return this.user;
         } catch (error) {
-            this.close();
+            this.#connection =
+                this.#connection === connection ? undefined : this.#connection;
+            connection.close();
             throw error;
+        }
+    }
+
+    setPaused(paused: boolean) {
+        this.#paused = paused;
+        if (paused) {
+            if (this.#reconnectTimer) {
+                clearTimeout(this.#reconnectTimer);
+                this.#reconnectTimer = undefined;
+            }
+            return;
+        }
+        if (this.user && !this.#online && !this.#connection) {
+            this.#reconnectAttempt = 0;
+            this.scheduleReconnect(0);
         }
     }
 
     async request(name: string, input: Record<string, unknown>) {
         const connection = this.#connection;
-        if (!connection || this.#pending.size >= 64 || this.#id >= 0xffff_ffff)
+        const app = ownerOf(name);
+        if (
+            !connection ||
+            !this.#online ||
+            !app ||
+            this.#pending.size >= 64 ||
+            this.#id >= 0xffff_ffff
+        )
             throw new HostError("network", "网关不可用或有太多在途请求");
         const id = ++this.#id;
         const payload = encodePacket(
             name,
             id,
             input,
-            undefined,
+            app,
             gatewayMaxMessageBytes,
         );
         const reply = deferred<Record<string, unknown>>();
@@ -362,6 +526,8 @@ export class GatewaySession {
                   name === "AppCenterReviewReq" ? 120_000 : 15_000,
               );
         this.#pending.set(id, {
+            mode: "platform",
+            app,
             name: name.replace(/Req$/, "Res"),
             reply,
             timer,
@@ -375,20 +541,52 @@ export class GatewaySession {
         return reply.promise;
     }
 
-    close() {
+    async sendAppRequest(appId: string, bodyBase64: string) {
         const connection = this.#connection;
-        if (!connection) return;
+        if (!connection || !this.#online || this.#pending.size >= 64)
+            throw new HostError("network", "网关不可用或有太多在途请求");
+        if (this.#id >= 0xffff_ffff) {
+            connection.close(new HostError("network", "请求编号已耗尽"));
+            throw new HostError("network", "连接请求编号已耗尽，正在重连");
+        }
+        const id = ++this.#id;
+        const payload = packFrame(
+            1,
+            id,
+            appId,
+            bodyBase64,
+            gatewayMaxMessageBytes,
+        );
+        const reply = deferred<{ kind: number; data: string }>();
+        const timer = setTimeout(() => {
+            this.#pending.delete(id);
+            reply.reject(new HostError("timeout", "等待网关响应超时"));
+        }, 15_000);
+        this.#pending.set(id, { mode: "app", app: appId, reply, timer });
+        void connection.send(payload).catch((error: unknown) => {
+            if (this.#connection !== connection) return;
+            clearTimeout(timer);
+            this.#pending.delete(id);
+            reply.reject(error);
+        });
+        return reply.promise;
+    }
+
+    close() {
+        if (this.#reconnectTimer) {
+            clearTimeout(this.#reconnectTimer);
+            this.#reconnectTimer = undefined;
+        }
+        const connection = this.#connection;
         this.#connection = undefined;
-        const wasLoggedIn = this.user !== undefined;
+        this.#online = false;
+        this.#paused = false;
+        this.#reconnectAttempt = 0;
+        const hadSession = connection !== undefined || this.user !== undefined;
         this.user = undefined;
         this.version = undefined;
-        this.generation++;
-        connection.close();
-        for (const { timer, reply } of this.#pending.values()) {
-            clearTimeout(timer);
-            reply.reject(new HostError("network", "网关连接已关闭"));
-        }
-        this.#pending.clear();
-        if (wasLoggedIn) this.event("logout");
+        if (hadSession) this.generation++;
+        connection?.close();
+        this.rejectPending(new HostError("network", "网关连接已关闭"));
     }
 }

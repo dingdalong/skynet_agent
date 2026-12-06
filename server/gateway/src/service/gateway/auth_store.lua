@@ -14,59 +14,52 @@ local REGISTRATION = { _id = "user_registration" }
 local EPHEMERAL_SESSION_SECONDS = 24 * 60 * 60
 local PERSISTENT_SLIDING_SECONDS = 7 * 24 * 60 * 60
 local PERSISTENT_MAX_SECONDS = 30 * 24 * 60 * 60
-local MAX_PERSISTENT_SESSIONS = 32
-local MAX_EPHEMERAL_SESSIONS = 32
-local MAX_SESSION_TICKETS = 8
+local TOUCH_MIN_INTERVAL_SECONDS = 60 * 60
+local MAX_SESSIONS_PER_USER = 32
 local MAX_AUTH_QUEUE_DEPTH = 64
-local TICKET_TICKS = 60 * 100
 local FAILURE_TICKS = 60 * 100
 local ROLES = { user = true, admin = true, super_admin = true }
 local APPS = { ["app-center"] = true, agent = true }
 
----@class user_manager.Session
+---@class gateway.OnlineSession
 ---@field id string 会话标识（不作为外部密钥传递）
 ---@field identity { username: string, user_id: string }
 ---@field persistent boolean 是否为持久化免登录会话
 ---@field token_hash string 有效不透明令牌的 SHA-256 十六进制摘要
 ---@field created_at integer 创建时间戳（Unix 秒）
----@field last_used_at integer 最近使用时间戳（Unix 秒）
+---@field last_used_at integer 最近活跃时间戳（Unix 秒）
+---@field last_persisted_at integer 上次确认写库的时间戳（Unix 秒）
 ---@field expires_at integer 当前过期时间戳（Unix 秒）
 ---@field absolute_expires_at integer 绝对过期上限时间戳（Unix 秒）
+---@field count integer 绑定到此会话的活跃连接数
 
----@class user_manager.Service
+---@class gateway.AuthStore
+---@field new fun(self: gateway.AuthStore, gateway: gateway.Gateway): gateway.AuthStore
+---@field gateway gateway.Gateway
 ---@field write_queue function 串行确认账号、会话、授权和注册配置的修改
 ---@field bootstrap_key string? 未完成初始化时，本次启动生成的注册凭据
----@field initialized boolean 平台是否已完成首次超管初始化（内存缓存）
----@field registration_open boolean 公开注册是否开放（内存缓存）
----@field sessions table<string, user_manager.Session> 按 session_id 索引的活跃登录会话缓存
----@field user_sessions table<string, table<string, boolean>> 按 user_id 索引的活跃会话集合
----@field tickets table<string, { session: string, kind: string, expires: integer }> 一次性连接票据
----@field session_tickets table<string, table<string, boolean>> 按 session_id 索引的在途票据反向索引
----@field permissions table<string, { system_role: string, app_admin_ids: string[]? }> 已登录账号的授权
----@field perm_version integer 权限快照单调递增版本号
----@field queue_depth integer 当前排队等待认证串行队列的请求数
----@field attempts table<string, table> 用户名对应的失败次数和到期时间
+---@field initialized boolean 平台是否已完成首次超管初始化
+---@field registration_open boolean 公开注册是否开放
+---@field sessions table<string, gateway.OnlineSession> 仅保存在线活跃会话，最后一条连接下线即移除
+---@field queue_depth integer 当前排队等待认证处理的请求数
+---@field attempts table<string, { expires: integer, failures: integer }> 用户名对应的失败次数和到期时间（惰性清理）
 ---@field rate_after integer
 ---@field rate_remaining integer
 ---@field resume_rate_after integer
 ---@field resume_rate_remaining integer
 ---@field dummy_salt string
----@field closed boolean
-local Manager = class()
-Manager.commands = {
-    login = true,
-    http_auth = true,
-    touch_sessions = true,
-    platform_request = true,
-}
-Manager.closing_commands = {
-    touch_sessions = true,
-}
+local AuthStore = class()
 
 local function db(command, ...)
-    local code, result = rpc.call_no_timeout(".database", command, ...)
+    local code, result = rpc.call(".database", command, ...)
     assert(code == error_code.succ, "用户数据操作未确认")
     return result
+end
+
+local function derive_password(password, salt)
+    local code, derived = rpc.call_no_timeout(".scrypt", "derive", password, salt)
+    assert(code == error_code.succ and type(derived) == "string", "密码校验服务不可用")
+    return derived
 end
 
 local function random(length)
@@ -81,8 +74,16 @@ local function valid_token(value)
     return type(value) == "string" and #value == 64 and value:match("^%x+$") ~= nil
 end
 
+local function valid_password(password)
+    return type(password) == "string" and #password >= 6 and #password <= 256
+end
+
 local function failure(message, code, retryable)
     return { ret = code or error_code.fail, error = { message = message, retryable = retryable == true } }
+end
+
+local function token_session_id(hash)
+    return "sess-" .. hash
 end
 
 local function load_registration_open()
@@ -116,15 +117,18 @@ local function account(doc)
 end
 
 local function hydrate_session(doc)
+    local persisted = doc.last_used_at or doc.created_at or 0
     return {
         id = doc._id,
         identity = { username = doc.username, user_id = doc.user_id },
         persistent = doc.persistent == true,
         token_hash = doc.token_hash,
         created_at = doc.created_at,
-        last_used_at = doc.last_used_at,
+        last_used_at = persisted,
+        last_persisted_at = persisted,
         expires_at = doc.expires_at,
         absolute_expires_at = doc.absolute_expires_at,
+        count = 0,
     }
 end
 
@@ -136,100 +140,76 @@ local function session_document(session)
         persistent = session.persistent == true,
         token_hash = session.token_hash,
         created_at = session.created_at,
+        created_seq = session.created_seq,
         last_used_at = session.last_used_at,
         expires_at = session.expires_at,
         absolute_expires_at = session.absolute_expires_at,
     }
 end
 
-function Manager:ctor()
+function AuthStore:ctor(gateway)
+    self.gateway = gateway
     self.write_queue = queue()
     self.bootstrap_key = nil
     self.initialized = false
     self.registration_open = false
     self.sessions = {}
-    self.user_sessions = {}
-    self.tickets = {}
-    self.session_tickets = {}
-    self.permissions = {}
-    self.perm_version = 0
+    self.session_seq = 0
     self.queue_depth = 0
     self.attempts = {}
     self.rate_after, self.rate_remaining = 0, 0
     self.resume_rate_after, self.resume_rate_remaining = 0, 0
     self.dummy_salt = ""
-    self.closed = false
 end
 
-function Manager:_delete_ticket(ticket)
-    local entry = self.tickets[ticket]
-    if not entry then return end
-    self.tickets[ticket] = nil
-    local index = self.session_tickets[entry.session]
-    if index then
-        index[ticket] = nil
-        if not next(index) then
-            self.session_tickets[entry.session] = nil
-        end
-    end
-end
-
-function Manager:_sweep()
-    local now_sec = os.time()
-    local now_ticks = skynet.now()
-    for id, session in pairs(self.sessions) do
-        if session.expires_at <= now_sec or session.absolute_expires_at <= now_sec then
-            self:_drop_session(id)
-            rpc.send(".router", "session_expired", session.identity.username, id)
-        end
-    end
-    for ticket, entry in pairs(self.tickets) do
-        if entry.expires <= now_ticks then self:_delete_ticket(ticket) end
-    end
-    for name, entry in pairs(self.attempts) do
-        if entry.expires <= now_ticks then self.attempts[name] = nil end
-    end
-end
-
-function Manager:init()
+function AuthStore:init()
     self.dummy_salt = credentials.random_bytes(16)
     self.initialized = load_initialized()
     self.registration_open = load_registration_open()
     if not self.initialized then
         self.bootstrap_key = random(32)
-        log.info("user_manager", "bootstrap", "首次超管注册 key=%s", self.bootstrap_key)
+        log.info("gateway.auth", "bootstrap", "首次超管注册 key=%s", self.bootstrap_key)
     end
-    log.info("user_manager", "init", "用户管理已就绪 bootstrap=%s", tostring(self.bootstrap_key ~= nil))
-    skynet.fork(function()
-        while not self.closed do
-            skynet.sleep(6000)
-            if self.closed then break end
-            local ok, err = pcall(self.write_queue, function()
-                self:_sweep()
-            end)
-            if not ok then log.failure("user_manager", "sweep", err) end
-        end
-    end)
+    log.info("gateway.auth", "init", "用户认证模块已就绪 bootstrap=%s", tostring(self.bootstrap_key ~= nil))
 end
 
-function Manager:close()
-    self.closed = true
+---正常关服前原子取走在线会话集合（同步无让出），随后统一刷新持久化会话离线时间。
+function AuthStore:flush_sessions(sessions)
     self.bootstrap_key = nil
+    local now = os.time()
+    for id, session in pairs(sessions) do
+        if session.persistent and now < session.absolute_expires_at then
+            local next_expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
+            local ok, err = pcall(db, "touch_user_session", session.id, now, next_expires)
+            if not ok then
+                log.failure("gateway.auth", "close_touch session=" .. id, err)
+            end
+        end
+    end
 end
 
-function Manager:_registration_status()
+function AuthStore:take_active_sessions()
+    local snapshot = self.sessions
+    self.sessions = {}
+    return snapshot
+end
+
+function AuthStore:_registration_status()
     if not self.initialized then return { ret = error_code.succ, status = "setup_required" } end
     return { ret = error_code.succ, status = self.registration_open and "open" or "closed" }
 end
 
-function Manager:_can_attempt_password(username)
+function AuthStore:_can_attempt_password(username)
     local now = skynet.now()
     local entry = self.attempts[username]
-    return not (entry and entry.expires > now and entry.failures >= 8)
+    if entry and entry.expires <= now then
+        self.attempts[username] = nil
+        return true
+    end
+    return not (entry and entry.failures >= 8)
 end
 
----密码校验在这一 VM 中同步执行，最多一个 scrypt 同时运行。
-function Manager:_admit_password(username)
+function AuthStore:_admit_password(username)
     if not self:_can_attempt_password(username) then return false end
     local now = skynet.now()
     if now >= self.rate_after then
@@ -240,7 +220,7 @@ function Manager:_admit_password(username)
     return true
 end
 
-function Manager:_admit_resume()
+function AuthStore:_admit_resume()
     local now = skynet.now()
     if now >= self.resume_rate_after then
         self.resume_rate_after, self.resume_rate_remaining = now + 1000, 120
@@ -250,133 +230,90 @@ function Manager:_admit_resume()
     return true
 end
 
-function Manager:_password_failure(username)
+function AuthStore:_password_failure(username)
     local now = skynet.now()
+    for name, item in pairs(self.attempts) do
+        if item.expires <= now then self.attempts[name] = nil end
+    end
     local entry = self.attempts[username]
-    if not entry or entry.expires <= now then
+    if not entry then
         entry = { expires = now + FAILURE_TICKS, failures = 0 }
         self.attempts[username] = entry
     end
     entry.failures = entry.failures + 1
 end
 
-local function valid_password(password)
-    return type(password) == "string" and #password >= 6 and #password <= 256
+---@param session_id string
+---@return boolean
+function AuthStore:is_session_active(session_id)
+    return self.sessions[session_id] ~= nil
 end
 
-function Manager:_cache_session(session)
-    self.sessions[session.id] = session
-    local user_id = session.identity.user_id
-    local set = self.user_sessions[user_id]
-    if not set then
-        set = {}
-        self.user_sessions[user_id] = set
-    end
-    set[session.id] = true
+---@param session_id string
+---@return gateway.OnlineSession?
+function AuthStore:get_online_session(session_id)
+    return self.sessions[session_id]
 end
 
-function Manager:_drop_session(session_id)
-    local session = self.sessions[session_id]
-    self.sessions[session_id] = nil
-    local index = self.session_tickets[session_id]
-    if index then
-        for ticket in pairs(index) do
-            self.tickets[ticket] = nil
-        end
-        self.session_tickets[session_id] = nil
-    end
-    if session then
-        local user_id = session.identity.user_id
-        local set = self.user_sessions[user_id]
-        if set then
-            set[session_id] = nil
-            if not next(set) then
-                self.user_sessions[user_id] = nil
-                self.permissions[user_id] = nil
-            end
-        end
-    end
-end
-
-function Manager:_revoke_session(session_id, username, notify_router)
+function AuthStore:_revoke_session(session_id, username)
     db("delete_user_session", { _id = session_id })
-    self:_drop_session(session_id)
-    if notify_router then
-        rpc.send(".router", "session_expired", username, session_id)
+    local online = self.sessions[session_id]
+    self.sessions[session_id] = nil
+    local name = username or (online and online.identity.username)
+    if name then
+        self.gateway:close_session_connections(name, session_id, "登录会话已过期，请重新登录")
     end
 end
 
-function Manager:_evict_excess_sessions(user_id, persistent, created_id)
-    local limit = persistent and MAX_PERSISTENT_SESSIONS or MAX_EPHEMERAL_SESSIONS
+---单账号统一一个 32 条会话配额池，先清已过期项，再按创建时间淘汰最老会话。
+function AuthStore:_evict_excess_sessions(user_id, created_id)
     local rows = db("find", SESSIONS, {
         user_id = user_id,
-        persistent = persistent == true,
         _id = { ["$ne"] = created_id },
     })
     local now = os.time()
     local active = {}
     for _, row in ipairs(rows) do
-        if (row.expires_at or 0) <= now or (row.absolute_expires_at or 0) <= now then
-            self:_revoke_session(row._id, row.username, true)
+        local online = self.sessions[row._id]
+        local expired = online and ((row.absolute_expires_at or 0) <= now)
+            or (not online and ((row.expires_at or 0) <= now or (row.absolute_expires_at or 0) <= now))
+        if expired then
+            self:_revoke_session(row._id, row.username)
         else
             active[#active + 1] = row
         end
     end
-    if #active < limit then return end
+    if #active < MAX_SESSIONS_PER_USER then return end
     table.sort(active, function(left, right)
-        local left_time = left.last_used_at or left.created_at or 0
-        local right_time = right.last_used_at or right.created_at or 0
+        local left_time = left.created_at or 0
+        local right_time = right.created_at or 0
         if left_time ~= right_time then return left_time < right_time end
+        local left_seq = left.created_seq or 0
+        local right_seq = right.created_seq or 0
+        if left_seq ~= right_seq then return left_seq < right_seq end
         return tostring(left._id) < tostring(right._id)
     end)
-    local remove_count = #active - limit + 1
+    local remove_count = #active - MAX_SESSIONS_PER_USER + 1
     for index = 1, remove_count do
         local row = active[index]
-        self:_revoke_session(row._id, row.username, true)
+        self:_revoke_session(row._id, row.username)
     end
 end
 
-function Manager:_issue_ticket(session_id, kind)
-    local now = skynet.now()
-    local index = self.session_tickets[session_id]
-    local active = 0
-    if index then
-        for existing in pairs(index) do
-            local entry = self.tickets[existing]
-            if not entry or entry.expires <= now then
-                self:_delete_ticket(existing)
-            else
-                active = active + 1
-            end
-        end
-    end
-    if active >= MAX_SESSION_TICKETS then
-        return nil, failure("连接票据请求过于频繁，请稍后重试", error_code.server_busy, true)
-    end
-    local ticket = random(32)
-    self.tickets[ticket] = { session = session_id, kind = kind, expires = now + TICKET_TICKS }
-    index = self.session_tickets[session_id]
-    if not index then
-        index = {}
-        self.session_tickets[session_id] = index
-    end
-    index[ticket] = true
-    return ticket
-end
-
-function Manager:_create(name, password, first)
+function AuthStore:_create_account(name, password, first)
     if not valid_password(password) then return nil, failure("密码长度须为 6–256 字节", error_code.invalid_param) end
     if not self:_admit_password(name) then return nil, failure("尝试过于频繁，请稍后重试", error_code.server_busy, true) end
     if db("find_one", ACCOUNT, { _id = name }) then
         return nil, failure("用户名已存在，请登录或选择其他用户名")
     end
     local salt = credentials.random_bytes(16)
+    local derived = derive_password(password, salt)
     local doc = {
         _id = name,
         user_id = "user-" .. random(16),
         system_role = first and "super_admin" or "user",
         password_salt = crypt.hexencode(salt),
-        password_hash = crypt.hexencode(credentials.derive(password, salt)),
+        password_hash = crypt.hexencode(derived),
     }
     if first then doc.bootstrap = true end
     if not db("insert_user_account", doc) then
@@ -385,7 +322,7 @@ function Manager:_create(name, password, first)
     return doc
 end
 
-function Manager:_register(name, args)
+function AuthStore:_register(name, args)
     local first = not self.initialized
     local key = args.bootstrap_key
     if first then
@@ -395,22 +332,22 @@ function Manager:_register(name, args)
     elseif (type(key) == "string" and key ~= "") or not self.registration_open then
         return nil, failure("首次注册已完成或公开注册未开放，请刷新注册状态")
     end
-    local doc, err = self:_create(name, args.password, first)
+    local doc, err = self:_create_account(name, args.password, first)
     if doc then
         if first then
             self.initialized = true
             self.bootstrap_key = nil
         end
-        log.info("user_manager", "register", "user_id=%s first=%s", doc.user_id, tostring(first))
+        log.info("gateway.auth", "register", "user_id=%s first=%s", doc.user_id, tostring(first))
     end
     return doc, err
 end
 
-function Manager:_authenticate(name, password)
+function AuthStore:_authenticate(name, password)
     if not self:_admit_password(name) then return nil, failure("尝试过于频繁，请稍后重试", error_code.server_busy, true) end
     local doc = db("find_one", ACCOUNT, { _id = name })
     local salt = doc and crypt.hexdecode(doc.password_salt) or self.dummy_salt
-    local hash = credentials.derive(password, salt)
+    local hash = derive_password(password, salt)
     if not doc or not credentials.equals(hash, crypt.hexdecode(doc.password_hash)) then
         self:_password_failure(name)
         return nil, failure("用户名或密码不正确")
@@ -419,72 +356,47 @@ function Manager:_authenticate(name, password)
     return doc
 end
 
-function Manager:_session(session_id)
-    local session = self.sessions[session_id]
+function AuthStore:_issue_session(doc, persistent)
     local now = os.time()
-    if session and session.expires_at > now and session.absolute_expires_at > now then return session end
-end
-
-function Manager:_remember_permissions(doc)
-    self.perm_version = self.perm_version + 1
-    self.permissions[doc.user_id] = permission_snapshot(doc)
-    return self.perm_version
-end
-
-local function token_session_id(hash)
-    return "sess-" .. hash
-end
-
-function Manager:_find_session_by_hash(hash)
-    local id = token_session_id(hash)
-    local cached = self.sessions[id]
-    if cached then return cached end
-    local doc = db("find_one", SESSIONS, { _id = id })
-    return doc and hydrate_session(doc)
-end
-
-function Manager:_resume_token(raw_token)
-    if not valid_token(raw_token) then
-        return failure("登录会话已过期，请重新登录")
+    local raw_token = random(32)
+    local token_hash = sha256_hex(raw_token)
+    local session_id = token_session_id(token_hash)
+    local bound = identity(doc)
+    local expires_at = persistent and (now + PERSISTENT_SLIDING_SECONDS) or (now + EPHEMERAL_SESSION_SECONDS)
+    local absolute_expires_at = persistent and (now + PERSISTENT_MAX_SECONDS) or expires_at
+    self.session_seq = (self.session_seq or 0) + 1
+    local session = {
+        id = session_id,
+        identity = bound,
+        persistent = persistent,
+        token_hash = token_hash,
+        created_at = now,
+        created_seq = self.session_seq,
+        last_used_at = now,
+        last_persisted_at = now,
+        expires_at = expires_at,
+        absolute_expires_at = absolute_expires_at,
+    }
+    assert(db("insert_user_session", session_document(session)) == 1, "登录会话写入未确认")
+    local ok, evict_err = pcall(self._evict_excess_sessions, self, bound.user_id, session_id)
+    if not ok then
+        local del_ok, del_err = pcall(db, "delete_user_session", { _id = session_id })
+        if not del_ok then
+            log.failure("gateway.auth", "rollback session=" .. session_id, del_err)
+        end
+        error(evict_err)
     end
-    if not self:_admit_resume() then
-        return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
-    end
-    local hash = sha256_hex(raw_token)
-    local session = self:_find_session_by_hash(hash)
-    if not session or not credentials.equals(session.token_hash, hash) then
-        return failure("登录会话已过期，请重新登录")
-    end
-    local now = os.time()
-    if now >= session.expires_at or now >= session.absolute_expires_at then
-        self:_revoke_session(session.id, session.identity.username, true)
-        return failure("登录会话已过期，请重新登录")
-    end
-    local doc = db("find_one", ACCOUNT, { _id = session.identity.username, user_id = session.identity.user_id })
-    if not doc or not ROLES[doc.system_role] then
-        self:_revoke_session(session.id, session.identity.username, true)
-        return failure("账号不存在或状态无效")
-    end
-    self:_remember_permissions(doc)
-    if session.persistent and now > session.last_used_at then
-        local next_expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
-        db("touch_user_sessions", { { id = session.id, last_used_at = now, expires_at = next_expires } })
-        session.last_used_at = now
-        session.expires_at = math.max(session.expires_at, next_expires)
-    end
-    self:_cache_session(session)
-    local ticket, ticket_err = self:_issue_ticket(session.id, "host")
-    if not ticket then return ticket_err end
     return {
         ret = error_code.succ,
-        identity = session.identity,
-        session = session.id,
-        ticket = ticket,
-        persistent = session.persistent,
+        identity = bound,
+        session = session_id,
+        token = raw_token,
+        persistent = persistent,
+        max_age = persistent and (absolute_expires_at - now) or nil,
     }
 end
 
-function Manager:_password_login(name, args)
+function AuthStore:_password_login(name, args)
     local doc, err
     if args.registration then
         doc, err = self:_register(name, args.registration)
@@ -494,98 +406,165 @@ function Manager:_password_login(name, args)
         return failure("用户名或密码不正确")
     end
     if not doc then return err end
+    return self:_issue_session(doc, args.remember_me == true)
+end
+
+function AuthStore:_find_session_doc(hash)
+    local id = token_session_id(hash)
+    local online = self.sessions[id]
+    if online then return online, true end
+    local doc = db("find_one", SESSIONS, { _id = id })
+    return doc and hydrate_session(doc) or nil, false
+end
+
+function AuthStore:_resume_token(raw_token)
+    if not valid_token(raw_token) then
+        return failure("登录会话已过期，请重新登录")
+    end
+    if not self:_admit_resume() then
+        return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
+    end
+    local hash = sha256_hex(raw_token)
+    local session, is_online = self:_find_session_doc(hash)
+    if not session or not credentials.equals(session.token_hash, hash) then
+        return failure("登录会话已过期，请重新登录")
+    end
     local now = os.time()
-    local persistent = args.remember_me == true
-    local raw_token = random(32)
-    local token_hash = sha256_hex(raw_token)
-    local session_id = token_session_id(token_hash)
-    local bound = identity(doc)
-    local expires_at = persistent and (now + PERSISTENT_SLIDING_SECONDS) or (now + EPHEMERAL_SESSION_SECONDS)
-    local absolute_expires_at = persistent and (now + PERSISTENT_MAX_SECONDS) or expires_at
-    local session = {
-        id = session_id,
-        identity = bound,
-        persistent = persistent,
-        token_hash = token_hash,
-        created_at = now,
-        last_used_at = now,
-        expires_at = expires_at,
-        absolute_expires_at = absolute_expires_at,
-    }
-    assert(db("insert_user_session", session_document(session)) == 1, "登录会话写入未确认")
-    local ok, evict_err = pcall(self._evict_excess_sessions, self, bound.user_id, persistent, session_id)
-    if not ok then
-        local del_ok, del_err = pcall(db, "delete_user_session", { _id = session_id })
-        if not del_ok then
-            log.failure("user_manager", "rollback session=" .. session_id, del_err)
-        end
-        error(evict_err)
-    end
-    self:_remember_permissions(doc)
-    self:_cache_session(session)
-    local ticket, ticket_err = self:_issue_ticket(session_id, "host")
-    if not ticket then return ticket_err end
-    return {
-        ret = error_code.succ,
-        identity = bound,
-        session = session_id,
-        ticket = ticket,
-        token = raw_token,
-        persistent = persistent,
-        max_age = persistent and (absolute_expires_at - now) or nil,
-    }
-end
-
-function Manager:_logout_token(raw_token)
-    if valid_token(raw_token) then
-        local hash = sha256_hex(raw_token)
-        local session = self:_find_session_by_hash(hash)
-        if session and credentials.equals(session.token_hash, hash) then
-            self:_revoke_session(session.id, session.identity.username, true)
-        end
-    end
-    return { ret = error_code.succ }
-end
-
-function Manager:_enqueue_auth(fn, ...)
-    if self.queue_depth >= MAX_AUTH_QUEUE_DEPTH then
-        return failure("认证服务繁忙，请稍后重试", error_code.server_busy, true)
-    end
-    self.queue_depth = self.queue_depth + 1
-    local ok, result = pcall(self.write_queue, fn, self, ...)
-    self.queue_depth = self.queue_depth - 1
-    if not ok then error(result, 0) end
-    return result
-end
-
----WebSocket 仅接受由 HTTP /auth/* 或 LoginAgentTicketReq 签发的一次性票据。
-function Manager:login(_, ticket)
-    if not valid_token(ticket) then
+    if now >= session.absolute_expires_at or (not is_online and now >= session.expires_at) then
+        self:_revoke_session(session.id, session.identity.username)
         return failure("登录会话已过期，请重新登录")
     end
-    local entry = self.tickets[ticket]
-    self:_delete_ticket(ticket)
-    if not entry or entry.expires <= skynet.now() then
-        return failure("登录会话已过期，请重新登录")
-    end
-    local session = self:_session(entry.session)
-    if not session then
-        return failure("登录会话已过期，请重新登录")
+    local doc = db("find_one", ACCOUNT, { _id = session.identity.username, user_id = session.identity.user_id })
+    if not doc or not ROLES[doc.system_role] then
+        self:_revoke_session(session.id, session.identity.username)
+        return failure("账号不存在或状态无效")
     end
     return {
         ret = error_code.succ,
         identity = session.identity,
         session = session.id,
-        permissions = permission_snapshot(self.permissions[session.identity.user_id]),
-        perm_version = self.perm_version,
-        expires_at = session.expires_at,
-        absolute_expires_at = session.absolute_expires_at,
         persistent = session.persistent,
-        agent = entry.kind == "agent",
     }
 end
 
-function Manager:http_auth(_, action, args)
+function AuthStore:_logout_token(raw_token)
+    if valid_token(raw_token) then
+        local hash = sha256_hex(raw_token)
+        local session = self:_find_session_doc(hash)
+        if session and credentials.equals(session.token_hash, hash) then
+            self:_revoke_session(session.id, session.identity.username)
+        end
+    end
+    return { ret = error_code.succ }
+end
+
+function AuthStore:_enqueue_auth(fn, ...)
+    if self.queue_depth >= MAX_AUTH_QUEUE_DEPTH then
+        return failure("认证服务繁忙，请稍后重试", error_code.server_busy, true)
+    end
+    self.queue_depth = self.queue_depth + 1
+    local args = table.pack(...)
+    local ok, result = pcall(self.write_queue, function()
+        return fn(self, table.unpack(args, 1, args.n))
+    end)
+    self.queue_depth = self.queue_depth - 1
+    if not ok then error(result, 0) end
+    return result
+end
+
+---WebSocket Upgrade 阶段按令牌鉴权并登记在线会话；上线时若距上次续期超过 1 小时顺手刷新库内过期时间。
+---@param raw_token string
+---@return table
+function AuthStore:open_connection(raw_token)
+    if not valid_token(raw_token) then
+        return failure("登录会话已过期，请重新登录")
+    end
+    local ok, result = pcall(self._enqueue_auth, self, self._open_connection, raw_token)
+    if not ok then
+        log.failure("gateway.auth", "open_connection", result)
+        return failure("暂时无法确认用户身份", error_code.call_fail, true)
+    end
+    return result
+end
+
+function AuthStore:_open_connection(raw_token)
+    local hash = sha256_hex(raw_token)
+    local session_id = token_session_id(hash)
+    local now = os.time()
+    local online = self.sessions[session_id]
+    if online then
+        if not credentials.equals(online.token_hash, hash) then
+            return failure("登录会话已过期，请重新登录")
+        end
+        if now >= online.absolute_expires_at then
+            self:_revoke_session(session_id, online.identity.username)
+            return failure("登录会话已过期，请重新登录")
+        end
+        online.count = online.count + 1
+        return {
+            ret = error_code.succ,
+            session = online,
+            identity = online.identity,
+            permissions = self.gateway:user_permissions(online.identity.username) or online.permissions,
+        }
+    end
+    local doc = db("find_one", SESSIONS, { _id = session_id })
+    if not doc or not credentials.equals(doc.token_hash, hash) then
+        return failure("登录会话已过期，请重新登录")
+    end
+    local session = hydrate_session(doc)
+    if now >= session.expires_at or now >= session.absolute_expires_at then
+        self:_revoke_session(session.id, session.identity.username)
+        return failure("登录会话已过期，请重新登录")
+    end
+    local account_doc = db("find_one", ACCOUNT, { _id = session.identity.username, user_id = session.identity.user_id })
+    if not account_doc or not ROLES[account_doc.system_role] then
+        self:_revoke_session(session.id, session.identity.username)
+        return failure("账号不存在或状态无效")
+    end
+    if session.persistent and now - session.last_persisted_at >= TOUCH_MIN_INTERVAL_SECONDS then
+        local next_expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
+        db("touch_user_session", session.id, now, next_expires)
+        session.last_used_at = now
+        session.last_persisted_at = now
+        session.expires_at = math.max(session.expires_at, next_expires)
+    end
+    session.permissions = permission_snapshot(account_doc)
+    session.count = 1
+    self.sessions[session_id] = session
+    return {
+        ret = error_code.succ,
+        session = session,
+        identity = session.identity,
+        permissions = session.permissions,
+    }
+end
+
+---连接断开时扣减会话引用；最后一条连接下线时刷新持久化会话过期时间（带 1 小时节流）并立刻从内存删除。
+---@param session_id string
+---@param skip_touch boolean?
+function AuthStore:close_connection(session_id, skip_touch)
+    local session = self.sessions[session_id]
+    if not session then return end
+    session.count = session.count - 1
+    if session.count > 0 then return end
+    self.sessions[session_id] = nil
+    if skip_touch or not session.persistent then return end
+    local now = os.time()
+    if now >= session.absolute_expires_at or now - session.last_persisted_at < TOUCH_MIN_INTERVAL_SECONDS then
+        return
+    end
+    local next_expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
+    local ok, err = pcall(db, "touch_user_session", session.id, now, next_expires)
+    if not ok then
+        log.failure("gateway.auth", "disconnect_touch session=" .. session.id, err)
+    end
+end
+
+---@param action string
+---@param args table?
+---@return table
+function AuthStore:http_auth(action, args)
     args = type(args) == "table" and args or {}
     if action == "status" then
         return self:_registration_status()
@@ -630,45 +609,6 @@ function Manager:http_auth(_, action, args)
     return self:_enqueue_auth(self._password_login, name, payload)
 end
 
-function Manager:_touch_sessions(touches)
-    local updates = {}
-    for _, item in ipairs(touches) do
-        local session = self.sessions[item.id]
-        local now = item.last_used_at
-        if session and session.persistent and type(now) == "number"
-            and now < session.absolute_expires_at and now < session.expires_at
-            and now > session.last_used_at
-        then
-            local expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
-            updates[#updates + 1] = { id = session.id, last_used_at = now, expires_at = expires }
-        end
-    end
-    if #updates == 0 then return 0, true end
-    local ok, count = pcall(db, "touch_user_sessions", updates)
-    if not ok then
-        log.failure("user_manager", "touch_sessions", count)
-        return 0, false
-    end
-    for _, item in ipairs(updates) do
-        local session = self.sessions[item.id]
-        if session then
-            session.last_used_at = math.max(session.last_used_at, item.last_used_at)
-            session.expires_at = math.max(session.expires_at, item.expires_at)
-        end
-    end
-    return count, true
-end
-
-function Manager:touch_sessions(_, touches)
-    if type(touches) ~= "table" or #touches == 0 then return 0, true end
-    return self.write_queue(self._touch_sessions, self, touches)
-end
-
-function Manager:_notify(target, version)
-    rpc.send(".router", "user_permissions_changed", target._id, permission_snapshot(target), version or self
-        .perm_version)
-end
-
 local function apply_role(target, role)
     if not ROLES[role] then return failure("系统角色无效", error_code.invalid_param) end
     if target.system_role == "super_admin" and role ~= "super_admin" then
@@ -690,14 +630,24 @@ local function apply_app(target, app_id, enabled)
     target.app_admin_ids = #grants > 0 and grants or nil
 end
 
-function Manager:_manage(actor, name, args)
+function AuthStore:_sync_permissions(doc)
+    local updated = permission_snapshot(doc)
+    for _, online in pairs(self.sessions) do
+        if online.identity.username == doc._id then
+            online.permissions = updated
+        end
+    end
+    self.gateway:apply_permissions(doc._id, updated)
+end
+
+function AuthStore:_manage(actor, name, args)
     local super = actor.system_role == "super_admin"
     if name == "UserManagementCreateReq" then
         local username = usernames.normalize(args.username)
         if not username then return failure("用户名须为 1–32 个字符", error_code.invalid_param) end
-        local doc, err = self:_create(username, args.password, false)
+        local doc, err = self:_create_account(username, args.password, false)
         if not doc then return err end
-        log.info("user_manager", "create", "actor=%s user_id=%s", actor.user_id, doc.user_id)
+        log.info("gateway.auth", "create", "actor=%s user_id=%s", actor.user_id, doc.user_id)
         return { ret = error_code.succ, account = account(doc) }
     end
     if name == "UserManagementSetRegistrationReq" and super then
@@ -707,7 +657,7 @@ function Manager:_manage(actor, name, args)
         assert(db("store_fields", "platform_settings", REGISTRATION, { enabled = args.enabled == true }) == 1,
             "注册设置写入未确认")
         self.registration_open = args.enabled == true
-        log.info("user_manager", "registration", "actor=%s enabled=%s", actor.user_id, tostring(args.enabled == true))
+        log.info("gateway.auth", "registration", "actor=%s enabled=%s", actor.user_id, tostring(args.enabled == true))
         return { ret = error_code.succ }
     end
     if name ~= "UserManagementSetSystemRoleReq" and name ~= "UserManagementSetAppAdminReq" then
@@ -725,23 +675,22 @@ function Manager:_manage(actor, name, args)
     if err then return err end
     local ok, written = pcall(db, "replace_one", ACCOUNT, { _id = target._id }, target)
     if not ok or written ~= 1 then
-        -- 写入结果不确定时尝试重读库内真实权限并同步，不清空缓存导致永久失权。
         local read_ok, fresh = pcall(db, "find_one", ACCOUNT, { _id = target._id })
         if read_ok and fresh then
-            local version = self:_remember_permissions(fresh)
-            self:_notify(fresh, version)
+            self:_sync_permissions(fresh)
         end
         error("权限写入未确认")
     end
-    local version = self:_remember_permissions(target)
-    self:_notify(target, version)
-    log.info("user_manager", "permission", "actor=%s user_id=%s request=%s", actor.user_id, target.user_id, name)
+    self:_sync_permissions(target)
+    log.info("gateway.auth", "permission", "actor=%s user_id=%s request=%s", actor.user_id, target.user_id, name)
     return { ret = error_code.succ }
 end
 
-function Manager:_platform(session_id, name, args)
-    local session = self:_session(session_id)
-    if not session then return failure("登录会话已过期，请重新登录") end
+function AuthStore:_platform(session_id, name, args)
+    local session = self.sessions[session_id]
+    if not session or os.time() >= session.absolute_expires_at then
+        return failure("登录会话已过期，请重新登录")
+    end
     local actor = db("find_one", ACCOUNT, { user_id = session.identity.user_id })
     if not actor or not ROLES[actor.system_role] then return failure("账号不存在或状态无效") end
     if name == "UserManagementSelfReq" then return { ret = error_code.succ, system_role = actor.system_role } end
@@ -763,14 +712,23 @@ function Manager:_platform(session_id, name, args)
     return self:_manage(actor, name, args)
 end
 
-function Manager:platform_request(_, session_id, name, args)
-    if not self:_session(session_id) then return failure("登录会话已过期，请重新登录") end
-    if name == "LoginAgentTicketReq" then
-        local ticket, ticket_err = self:_issue_ticket(session_id, "agent")
-        if not ticket then return ticket_err end
-        return { ret = error_code.succ, ticket = ticket }
+---@param session_id string
+---@param name string
+---@param args table
+---@return table
+function AuthStore:platform_request(session_id, name, args)
+    local session = self.sessions[session_id]
+    if not session or os.time() >= session.absolute_expires_at then
+        return failure("登录会话已过期，请重新登录")
     end
-    return self.write_queue(self._platform, self, session_id, name, args)
+    local ok, result = pcall(self.write_queue, function()
+        return self:_platform(session_id, name, args)
+    end)
+    if not ok then
+        log.failure("gateway.auth", "platform_request name=" .. tostring(name), result)
+        return failure("用户管理操作未确认，请刷新后重试", error_code.call_fail, true)
+    end
+    return result
 end
 
-return Manager
+return AuthStore

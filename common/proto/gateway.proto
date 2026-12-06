@@ -1,4 +1,3 @@
 syntax = "proto3";
 
-import public "login.proto";
 import public "user_management/schema.proto";

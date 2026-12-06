@@ -177,7 +177,7 @@ describe("应用中心公开目录", function()
 
     it("申请入口拒绝无效或平台保留的应用 ID", function()
         center.key = "deployment-key"
-        for _, id in ipairs({ "login", "app-center", "user-management", "Invalid" }) do
+        for _, id in ipairs({ "app-center", "user-management", "Invalid" }) do
             local response = center:submit({}, center.key, { app_id = id, name = "Demo" })
             assert.are.equal(error_code.fail, response.ret)
             assert.are.equal("应用 ID 无效", response.error.message)
