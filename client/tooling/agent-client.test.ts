@@ -972,6 +972,9 @@ describe("Agent actor", () => {
         const autoHistoryId = client.pending("AgentSessionHistoryReq");
         expect(autoHistoryId).toBeGreaterThan(0);
         expect(client.state.connection.pending[autoHistoryId].before).toBe(1);
+        // 在上一页尚未返回时触发重试应提示正在加载原提问，而非误报找不到。
+        client.command("chat.retry", { target: "s1", runId: "r1" });
+        expect(client.state.error).toContain("正在加载原提问");
         const earlier = session(2, 2);
         earlier.session.message_start = 0;
         earlier.session.messages = [
@@ -995,5 +998,98 @@ describe("Agent actor", () => {
         ).toEqual(["u0", "m1"]);
         client.command("chat.retry", { target: "s1", runId: "r1" });
         expect(client.pending("AgentChatReq")).toBeGreaterThan(0);
+    });
+    it("reassembles paginated AgentSnapshotRes pages transparently and replays buffered notifications", () => {
+        const client = new Client();
+        client.connect();
+        client.resource(
+            "LoginRes",
+            {
+                ret: 1,
+                identity: { user_id: "u1", username: "alice" },
+            },
+            client.pending("LoginReq"),
+        );
+        const s1 = session(1, 2);
+        const s2 = session(1, 2);
+        s2.session.id = "s2";
+        const s2Updated = session(2, 2);
+        s2Updated.session.id = "s2";
+        s2Updated.session.title = "页间更新";
+
+        // 第 1 页：仅返回项目与模型清单，携带下一页游标。
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    username: "alice",
+                    user_id: "u1",
+                    projects: [{ id: "project/p1", cloud_project: "演示" }],
+                    chat_sessions: [],
+                    models: [{ id: "model1", name: "模型一" }],
+                    default_model_id: "model1",
+                    next_cursor: "s:",
+                },
+            },
+            client.pending("AgentSnapshotReq"),
+        );
+        expect(client.state.connection.status).toBe("restoring");
+        const page2Id = client.pending("AgentSnapshotReq");
+        expect(page2Id).toBeGreaterThan(0);
+        expect(client.state.connection.pending[page2Id].cursor).toBe("s:");
+
+        // 翻页中途到达的通知先缓存，最后一页合齐后再重放。
+        client.resource("AgentSessionUpdatedNtf", { chat_session: s2Updated });
+
+        // 第 2 页：返回第一批会话。
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    username: "alice",
+                    user_id: "u1",
+                    projects: [{ id: "project/p2", cloud_project: "扩展项目" }],
+                    chat_sessions: [
+                        { ...s1, session: { ...s1.session, messages: [] } },
+                    ],
+                    models: [],
+                    default_model_id: "",
+                    next_cursor: "s:s1",
+                },
+            },
+            page2Id,
+        );
+        const page3Id = client.pending("AgentSnapshotReq");
+        expect(client.state.connection.pending[page3Id].cursor).toBe("s:s1");
+
+        // 第 3 页（末页）：提交全量快照并回放页间通知。
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    username: "alice",
+                    user_id: "u1",
+                    projects: [],
+                    chat_sessions: [
+                        { ...s2, session: { ...s2.session, messages: [] } },
+                    ],
+                    models: [],
+                    default_model_id: "",
+                    next_cursor: "",
+                },
+            },
+            page3Id,
+        );
+        expect(client.state.connection.status).toBe("online");
+        expect(client.state.snapshotBuffer).toBeNull();
+        expect(activeCloudProjects(client.state)).toEqual(["演示", "扩展项目"]);
+        expect(Object.keys(client.state.sessions).sort()).toEqual(["s1", "s2"]);
+        expect(client.state.sessions.s2.session.title).toBe("页间更新");
+        expect(client.state.models).toEqual([
+            { id: "model1", name: "模型一", image_input: false },
+        ]);
     });
 });

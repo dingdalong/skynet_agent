@@ -46,7 +46,7 @@ Verified · Seen: 1× (2026-11-05)
 
 ### L-034 重试绑定原会话和显示中的运行身份
 
-用户切换会话或输入下一条草稿后，旧失败仍可能到达。原位重试已移除，客户端重试改为以原提问文本新起一轮 `AgentChatReq` 并保留失败轮次历史；仍按原会话和显示中的 `run_id` 校验点击归属，并验证发起重试后保留新草稿。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[CLIENT_AGENT.md](../../docs/architecture/CLIENT_AGENT.md)
+用户切换会话或输入下一条草稿后，旧失败仍可能到达。客户端重试以原提问文本新起一轮 `AgentChatReq` 并保留失败轮次历史，同时按原会话和显示中的 `run_id` 校验点击归属，并验证发起重试后保留新草稿。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[CLIENT_AGENT.md](../../docs/architecture/CLIENT_AGENT.md)
 
 Verified · Seen: 1× (2026-11-06)
 
@@ -68,9 +68,9 @@ Verified · Seen: 1× (2026-11-07)
 
 <a id="l-049"></a>
 
-### L-049 主模型与权限模型使用各自的 HTTP 超时配置
+### L-049 主模型与权限模型使用各自独立的请求截止时间
 
-HTTP 模块的可变超时会污染并行请求。连接前在同 VM 内同步设置 `httpc.timeout` 且中间不让出，让 `connect()` 按值捕获超时，交错发起两个期限不同的请求验证。 [client.lua](../../server/agent/src/service/agent/llm/openai/client.lua)、[client_spec.lua](../../server/agent/tests/unit/llm/openai/client_spec.lua)
+`transport.lua` 为每次模型请求绑定独立的截止时间与可取消句柄，覆盖 TCP 建连、TLS 握手、响应头读取与流式正文，并发请求互不共享或篡改超时状态；交错发起两个期限不同的请求验证互不干扰。 [transport.lua](../../server/agent/src/service/agent/llm/openai/transport.lua)、[client_spec.lua](../../server/agent/tests/unit/llm/openai/client_spec.lua)
 
 Verified · Seen: 1× (2026-11-08)
 
@@ -102,7 +102,7 @@ Verified · Seen: 1× (2026-11-14)
 
 ### L-104 按消息、工具身份与 revision 定位工具状态更新
 
-交互式 `write_stdin` 与跨轮次后台工具续写已移除，客户端仍按会话、消息、工具身份和 revision 更新工具记录，避免依赖当前运行态或被迟到通知覆盖新状态。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
+客户端按会话、消息、工具身份和 revision 定位并更新工具记录，不依赖当前运行态，避免迟到通知覆盖新状态。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
 
 Verified · Seen: 1× (2026-11-14)
 

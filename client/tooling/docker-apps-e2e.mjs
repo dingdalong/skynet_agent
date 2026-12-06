@@ -356,9 +356,9 @@ try {
                 { bearerMode: true },
             );
         }
-        if (credential.resume_token) {
+        if (credential.token) {
             return authPost("resume", undefined, {
-                bearer: credential.resume_token,
+                bearer: credential.token,
             });
         }
         return authPost(
@@ -813,7 +813,7 @@ try {
             assert.equal(
                 (
                     await loginOnce("docker-reader", {
-                        resume_token: login.token,
+                        token: login.token,
                     })
                 ).ret,
                 1,
@@ -893,7 +893,7 @@ try {
             assert.notEqual(
                 (
                     await loginOnce("docker-reader", {
-                        resume_token: login.token,
+                        token: login.token,
                     })
                 ).ret,
                 1,

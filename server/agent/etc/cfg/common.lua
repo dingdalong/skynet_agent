@@ -11,6 +11,7 @@ defaults.agent = {
     tools = {
         broker_socket = "/run/skynet-project/broker.sock",
         workspace_root = "/work",
+        blocked_tcp_ports = "18000,18081,18082,18083",
         timeout_ms = 300000,
         max_processes = 8,
         max_output_bytes = 1048576,

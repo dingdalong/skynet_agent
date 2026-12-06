@@ -3,12 +3,19 @@ local log = require("log")
 local Provider = require("agent.model_provider")
 local REQUEST = {}
 
-function REQUEST:AgentSnapshotReq()
-    -- A timed-out first write may have created no session. Confirm it before listing it again.
-    for _, session in pairs(self.sessions) do
-        if session.storage_failed and not session.run then require("agent.persistence").reload(self, session) end
+function REQUEST:AgentSnapshotReq(args)
+    local cursor = args and args.cursor or ""
+    if cursor == "" then
+        -- A timed-out first write may have created no session. Confirm it before listing it again.
+        for _, session in pairs(self.sessions) do
+            if session.storage_failed and not session.run then require("agent.persistence").reload(self, session) end
+        end
     end
-    return { ret = error_code.succ, snapshot = self:snapshot() }
+    local snapshot, err = self:snapshot(cursor)
+    if not snapshot then
+        return { ret = error_code.invalid_param, error = { message = err } }
+    end
+    return { ret = error_code.succ, snapshot = snapshot }
 end
 
 function REQUEST:AgentSessionHistoryReq(args)

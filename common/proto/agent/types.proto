@@ -122,4 +122,5 @@ message AgentSnapshot {
   string default_model_id = 5;
   // Empty means permission requests follow each session's selected model.
   string permission_model_id = 6;
+  string next_cursor = 10;
 }

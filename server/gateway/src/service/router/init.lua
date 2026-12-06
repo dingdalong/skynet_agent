@@ -76,6 +76,7 @@ Router.commands = {
     disconnect = true,
     update = true,
     publish = true,
+    publish_batch = true,
     user_permissions_changed = true,
     session_expired = true,
 }
@@ -509,17 +510,35 @@ function Router:session_expired(context, username, session_id)
     if user then self:_close_session(user, session_id, "登录会话已过期，请重新登录") end
 end
 
+function Router:_deliver_notification(app_id, generation, username, body, connection_id)
+    local user = self.users[username]
+    if not user then return end
+    for id, state in pairs(user.connections) do
+        if state.targets[app_id] == generation and (not connection_id or id == connection_id) then
+            rpc.send(state.websocket, "send_response", id, 0, app_id, Frame.notification, body)
+        end
+    end
+end
+
 function Router:publish(_, app_id, generation, key, username, body, connection_id)
     local app = self.apps[app_id]
     if not app or app_id == "app-center" or app.generation ~= generation
         or not app.key or app.key ~= key then
         return false
     end
-    local user = self.users[username]
-    if not user then return true end
-    for id, state in pairs(user.connections) do
-        if state.targets[app_id] == generation and (not connection_id or id == connection_id) then
-            rpc.send(state.websocket, "send_response", id, 0, app_id, Frame.notification, body)
+    self:_deliver_notification(app_id, generation, username, body, connection_id)
+    return true
+end
+
+function Router:publish_batch(_, app_id, generation, key, items)
+    local app = self.apps[app_id]
+    if not app or app_id == "app-center" or app.generation ~= generation
+        or not app.key or app.key ~= key or type(items) ~= "table" then
+        return false
+    end
+    for _, item in ipairs(items) do
+        if type(item) == "table" and type(item.username) == "string" and type(item.body) == "string" then
+            self:_deliver_notification(app_id, generation, item.username, item.body, item.connection)
         end
     end
     return true

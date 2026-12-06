@@ -865,4 +865,67 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.same({ true, false }, { coroutine.resume(closing) })
         assert.is_true(bob.agent.closed)
     end)
+
+    it("大量项目与会话按 192 KiB 真实编码预算分页，单页不超 256 KiB 且游标不重不漏", function()
+        local AgentSession = require("agent.session")
+        open("a", "alice")
+        local user = apps.alice
+        local expected_projects, expected_sessions = {}, {}
+        for i = 1, 300 do
+            local key = string.format("%032x", i)
+            local name = string.format("云端项目-%03d-%s", i, string.rep("目", 40))
+            local id = "project/" .. key
+            user.project_catalog.records["cloud/" .. name] = {
+                id = id,
+                cloud_project = name,
+                display_name = name,
+                storage_key = storage_key,
+            }
+            expected_projects[id] = true
+        end
+        for i = 1, 1400 do
+            local id = string.format("session-%06d-%s", i, string.rep("x", 24))
+            local s = AgentSession:new(user, "test", id, "项目")
+            s.title = string.format("长期会话标题 %04d %s", i, string.rep("话", 18))
+            s.updated_at = 1700000000000 + i
+            user.sessions[id] = s
+            user.session_order[#user.session_order + 1] = id
+            expected_sessions[id] = true
+        end
+
+        local seen_projects, seen_sessions = {}, {}
+        local cursor, pages = "", 0
+        while true do
+            pages = pages + 1
+            local res = request("AgentSnapshotReq", cursor ~= "" and { cursor = cursor } or {})
+            assert.are.equal(error_code.succ, res.ret)
+            local encoded = protobuf.encode("skynet.agent.v1.AgentSnapshotRes", res)
+            assert.is_true(#encoded <= 200 * 1024, "分页响应字节过大: " .. tostring(#encoded))
+            if pages == 1 then
+                assert.is_true(#res.snapshot.models > 0)
+            else
+                assert.are.equal(0, #(res.snapshot.models or {}))
+            end
+            for _, p in ipairs(res.snapshot.projects or {}) do
+                assert.is_nil(seen_projects[p.id])
+                seen_projects[p.id] = true
+            end
+            for _, chat in ipairs(res.snapshot.chat_sessions or {}) do
+                assert.is_nil(seen_sessions[chat.session.id])
+                seen_sessions[chat.session.id] = true
+            end
+            local next_cursor = res.snapshot.next_cursor or ""
+            if next_cursor == "" then break end
+            assert.are_not.equal(cursor, next_cursor)
+            cursor = next_cursor
+            assert.is_true(pages < 20, "分页次数异常")
+        end
+
+        assert.is_true(pages >= 2)
+        for id in pairs(expected_projects) do assert.is_true(seen_projects[id]) end
+        for id in pairs(expected_sessions) do assert.is_true(seen_sessions[id]) end
+
+        local bad = request("AgentSnapshotReq", { cursor = "invalid-cursor" })
+        assert.are.equal(error_code.invalid_param, bad.ret)
+    end)
 end)

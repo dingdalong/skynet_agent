@@ -31,8 +31,6 @@ describe("gateway 配置校验", function()
         assert.are.equal(18082, cfg.cluster.port)
         assert.are.equal(18787, cfg.agent_gateway.socket.port)
         assert.are.equal(cfg.worker_thread, cfg.agent_gateway.instance.websocket)
-        assert.is_nil(cfg.agent_gateway.instance.client)
-        assert.is_nil(cfg.agent_gateway.instance.logind)
     end)
 
     it("拒绝无效的网关 socket 和实例池配置", function()

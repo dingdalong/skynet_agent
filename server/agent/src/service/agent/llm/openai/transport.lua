@@ -5,17 +5,11 @@ local internal = require("http.internal")
 
 local Transport = {}
 
----@param host string
----@return boolean
-local function is_ip_host(host)
-    return host:find("^%d+%.%d+%.%d+%.%d+$") ~= nil or host:find(":", 1, true) ~= nil
-end
-
 ---@param scheme string
 ---@param fd integer
----@param hostname string?
+---@param host string
 ---@return table
-local function make_interface(scheme, fd, hostname)
+local function make_interface(scheme, fd, host)
     if scheme == "http" then
         return {
             init = nil,
@@ -26,15 +20,113 @@ local function make_interface(scheme, fd, hostname)
         }
     end
     if scheme == "https" then
-        local tls = require("http.tlshelper")
-        local ssl_ctx = tls.newctx()
-        local tls_ctx = tls.newtls("client", ssl_ctx, hostname)
+        local agent_tls = require("agent_tls")
+        local tls_ctx = agent_tls.new_client(host)
+        local raw_read = sockethelper.readfunc(fd)
+        local raw_write = sockethelper.writefunc(fd)
+        local read_buff = ""
+        local first_read = true
+        local tls_eof = false
+
+        local function read_more()
+            if tls_eof then
+                error(sockethelper.socket_error("tls closed fd = " .. fd))
+            end
+            while true do
+                local ds = ""
+                if first_read then
+                    first_read = false
+                else
+                    ds = raw_read()
+                end
+                local plain, eof, reply = tls_ctx:read(ds)
+                if reply then
+                    raw_write(reply)
+                end
+                if eof then
+                    tls_eof = true
+                end
+                if #plain > 0 then
+                    return plain
+                end
+                if tls_eof then
+                    error(sockethelper.socket_error("tls closed fd = " .. fd))
+                end
+            end
+        end
+
         return {
-            init = tls.init_requestfunc(fd, tls_ctx),
-            close = tls.closefunc(tls_ctx),
-            read = tls.readfunc(fd, tls_ctx),
-            write = tls.writefunc(fd, tls_ctx),
-            readall = tls.readallfunc(fd, tls_ctx),
+            init = function()
+                local out = tls_ctx:handshake()
+                if out then
+                    raw_write(out)
+                end
+                while not tls_ctx:finished() do
+                    local incoming = raw_read()
+                    local reply = tls_ctx:handshake(incoming)
+                    if reply then
+                        raw_write(reply)
+                    end
+                end
+            end,
+            close = function()
+                tls_ctx:close()
+            end,
+            read = function(sz)
+                if not sz then
+                    if #read_buff > 0 then
+                        local out = read_buff
+                        read_buff = ""
+                        return out
+                    end
+                    return read_more()
+                end
+                while #read_buff < sz do
+                    read_buff = read_buff .. read_more()
+                end
+                local out = read_buff:sub(1, sz)
+                read_buff = read_buff:sub(sz + 1)
+                return out
+            end,
+            write = function(content)
+                local encrypted = tls_ctx:write(content)
+                if #encrypted > 0 then
+                    return raw_write(encrypted)
+                end
+            end,
+            readall = function()
+                local chunks = {}
+                if #read_buff > 0 then
+                    chunks[#chunks + 1] = read_buff
+                    read_buff = ""
+                end
+                if not tls_eof then
+                    if first_read then
+                        first_read = false
+                        local plain, eof, reply = tls_ctx:read("")
+                        if reply then
+                            raw_write(reply)
+                        end
+                        if #plain > 0 then
+                            chunks[#chunks + 1] = plain
+                        end
+                        if eof then
+                            tls_eof = true
+                        end
+                    end
+                    if not tls_eof then
+                        local ds = sockethelper.readall(fd)
+                        if ds and #ds > 0 then
+                            local plain = tls_ctx:read(ds)
+                            if #plain > 0 then
+                                chunks[#chunks + 1] = plain
+                            end
+                        end
+                        tls_eof = true
+                    end
+                end
+                return table.concat(chunks)
+            end,
         }
     end
     error("不支持的协议: " .. tostring(scheme))
@@ -113,8 +205,7 @@ function Transport.request_stream(parsed, method, path, headers, body, deadline,
     if not fd then
         error(conn_err or "connect failed", 0)
     end
-    local sni = not is_ip_host(parsed.host) and parsed.host or nil
-    local interface_ok, interface = pcall(make_interface, parsed.scheme, fd, sni)
+    local interface_ok, interface = pcall(make_interface, parsed.scheme, fd, parsed.host)
     if not interface_ok then
         pcall(socket.close, fd)
         error(interface, 0)
@@ -157,7 +248,7 @@ function Transport.request_stream(parsed, method, path, headers, body, deadline,
     end)
     local ok, statuscode, response_body, response_header = pcall(function()
         if interface.init then
-            interface.init(sni)
+            interface.init()
         end
         return internal.request(interface, method, parsed.authority, path, nil, headers, body)
     end)

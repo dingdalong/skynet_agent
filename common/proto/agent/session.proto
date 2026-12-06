@@ -5,7 +5,9 @@ package skynet.agent.v1;
 import "common.proto";
 import "agent/types.proto";
 
-message AgentSnapshotReq {}
+message AgentSnapshotReq {
+  string cursor = 1;
+}
 
 message AgentSnapshotRes {
   int32 ret = 2;

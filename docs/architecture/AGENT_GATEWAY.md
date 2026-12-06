@@ -60,7 +60,7 @@ flowchart LR
 停用、重启和升级沿用原库。下架时撤销专属账号并保留旧库数据。重新批准时分配新库。
 
 App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
-App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷由部署脚本或测试夹具预先创建）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`WEB_CLIENT_PORT` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先排空应用，等待退出（超时回退 `docker stop`，非 0 退出记日志不卡死），再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由单实例 `.router` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
+App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷由部署脚本或测试夹具预先创建）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`AGENT_BLOCKED_TCP_PORTS` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有登录与用户管理协议，由单实例 `.router` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
 
 应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/server_template/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 
@@ -170,13 +170,13 @@ sequenceDiagram
     W->>R: send handle_request(username, connection_id, ...)
     R->>P: 转发绑定的用户身份、连接 ID 和请求
     P->>P: 查找或创建 AgentSession，登记本轮生成
-    P->>R: 独立发送协程直推 publish(app_id, generation, key, ...)
+    P->>R: 独立发送协程批量直推 publish_batch(app_id, generation, key, items)
     R->>W: send send_response(AgentSessionUpdatedNtf)
     W-->>C: 已包含首条消息的 ChatSession
     P-->>R: AgentChatRes 业务结果
     R->>W: send send_response(AgentChatRes)
     W-->>C: 任务已接受及 ChatSession
-    P->>R: publish
+    P->>R: publish_batch
     R->>W: 向该用户已使用此应用的连接推送更新
     W-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
 ```
@@ -195,9 +195,19 @@ WebSocket 提供以下通用命令，第一参均为基础层上下文：
 - `send_response(connection_id, message_id, app_id, kind, body)` 添加公共帧头后串行写入，写完返回 `true`。
 - `close_connection(connection_id, code, reason)`：移除连接、通知 `.router` 并关闭；重复操作无副作用。
 
-WebSocket 校验公共帧类别和请求编号。单实例 `.router` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，除路由表外所有用户状态均按 `username` 隔离；所有用户/连接入口显式携带 `username`，便于必要时水平切分。
+WebSocket 校验公共帧类别和请求编号。单实例 `.router` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，除路由表外所有用户状态均按 `username` 隔离；所有用户/连接入口显式携带 `username`，便于后续按 `username` 哈希水平切分。
+
+单实例 `.router` 容量基线（Linux `aarch64` 容器，Skynet `thread=8`，4 个模拟 WebSocket VM、100 在线用户，经真实本机 `clusterd`/`clusterproxy` 往返，通过 `debug STAT` 采样 `cpu` 与 `mqlen`）：
+
+| 压测场景 | 吞吐 | `.router` CPU 占用 | `.router` `mqlen`（均值 / 峰值） |
+| --- | --- | --- | --- |
+| 100 用户混合负载（512 B 请求 + 256 B 流式通知 32 条合批） | 820 req/s + 4,895 ntf/s | 0.046 core | 5.0 / 38 |
+| `publish_batch` 合批推送峰值（32 条/批，256 B/条） | 378,205 ntf/s | 0.375 core | 0.8 / 4 |
+| 100 用户连续请求饱和（512 B 请求经 Cluster 往返） | 39,787 req/s | 0.556 core | 56.1 / 99 |
+
+单实例 `.router` 在百人并发流式场景下 CPU 占用不足 0.05 核；仅当线上持续观察到单实例 CPU 长期高于 0.5 核或 `mqlen` 持续堆积时，再按 `username` 拆分为多实例路由池。
 应用节点完成 Cluster 握手后进入路由表，并通过 1 秒 `register` 心跳续活（超时 5 秒触发 App Center 自动拉起）及获取 Gateway 集群地址。其 `app_endpoint` 解码消息并按 `FNV-1a32(用户名) % N + 1` 选择 Actor，N 为应用配置的实例数。
-应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程直推 Gateway `.router`（校验 `app_id + generation + key`，不强绑旧 `boot`），Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。
+应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程按最多 32 条且总载荷不超过 192 KiB 合批，经 `publish_batch` 直推 Gateway `.router`（校验 `app_id + generation + key`，不强绑旧 `boot`）；Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。
 
 管理员停用应用时，主服先撤回新请求的路由，Agent 取消在途任务、等待发送协程带超时推完缓存通知后退出，App Center 通过 Docker 确认退出状态。再次启用时生成新的代次，沿用专属库和工作卷，Gateway 的登录会话不受影响。
 Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架后再批准分配新的空库，旧库和工作卷仍保留。
@@ -247,7 +257,7 @@ Agent 的会话、执行和业务类型位于 `common/proto/agent/`。客户端 
 每帧是 `类别 u8 | 请求编号 u32 | app_id 长度 u8 | app_id ASCII | 载荷`，整数使用网络字节序。
 类别 1、2、3 分别表示请求、响应、通知。其载荷为 `完整消息名 FNV-1a32 u32 | Protobuf 字节`。
 类别 4 表示平台路由错误，载荷为 `错误码 u8 | UTF-8 说明`。App ID 长度为 1–63 字节，采用小写字母、数字和单个连字符分段，以字母开头。
-WebSocket 负责消息边界、长度和分片重组，业务层不再增加长度字段。
+WebSocket 负责消息边界、长度和分片重组，业务层不额外增加长度字段。
 
 请求消息 ID 从 1 严格递增，达到 `2^32 - 1` 后关闭连接，服务端忽略已处理 ID。
 普通响应复用请求 ID；`Ntf` 主动推送使用 ID 0，不进入请求的 pending 表。
@@ -257,7 +267,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 | ------------------------------------------------------ | ---------------------------------- |
 | `LoginReq(ticket)`                                     | 用 HTTP `/auth/*` 或 `LoginAgentTicketReq` 签发的一次性票据绑定 WebSocket 连接，返回用户身份和网关版本 |
 | `LoginAgentTicketReq`                                  | 已登录的宿主取得供内置 Agent 建连的一次性票据 |
-| `AgentSnapshotReq`                                     | 用户设置、云端项目和会话摘要 |
+| `AgentSnapshotReq(cursor?)`                            | 按 192 KiB 真实编码预算分页返回用户设置、云端项目和会话摘要；未完时附带 `next_cursor` |
 | `AgentSessionHistoryReq(session_id, before?)` | 按时间从早到晚排列的一页消息 |
 | `AgentChatReq(session_id?, text, model_id?)`           | 接受确认和 `ChatSession`           |
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
@@ -268,7 +278,7 @@ Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie
 所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天绝对过期，临时会话最长 24 小时过期；单账号按持久化与临时分别保留最多 32 条会话，互不淘汰，Gateway 重启后均保持有效直至自然过期或显式退出。
 按[登录协议](../../common/proto/login.proto)，WebSocket 建连后仅通过 `LoginReq(ticket)` 消费一次性票据完成绑定。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
-`AgentSnapshot.chat_sessions` 是 `ChatSession` 列表，允许为空。每项的 `session` 为 `SessionState`，
+`AgentSnapshot` 按 192 KiB 真实 protobuf 编码字节预算分页返回 `projects` 与 `chat_sessions`：首页附带 `models`、`default_model_id` 与 `permission_model_id`，未返回完时通过 `next_cursor` 指向下一页，客户端透明续拉并合并期间缓冲的推送。`chat_sessions` 是 `ChatSession` 列表，允许为空；每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。
 快照的 `models` 提供公开模型清单，`default_model_id` 用于新草稿；快照中的 `permission_model_id`
 为空时表示权限模型跟随会话选择，否则使用指定模型。
@@ -282,8 +292,8 @@ Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie
 每页最多 20 条，按 protobuf 编码后的真实字节以 192 KiB 为预算切页；单条工具展示记录限制在 32 KiB 以内，整条 `ChatMessage` 展示副本也严格受 192 KiB 预算约束（只裁剪展示副本，不影响模型历史）。消息状态分为生成中、完成、停止和失败。
 时间为毫秒时间戳，业务 ID 为不透明字符串；`run_id` 跨连接稳定，与线路请求编号分离。
 
-网关只接受单帧不超过 256 KiB（含公共帧头）的二进制请求帧，不再支持业务层分片或动态上限协商。超过 256 KiB 的入站帧由底层 WebSocket 协议层直接拒绝并断开连接；文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭；出站方向若业务响应超过 256 KiB，记录日志并返回路由错误（通知超限时记录日志并丢弃）。
-应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginReq(ticket)`，其他业务请求先返回登录错误，再以 1008 关闭。App Center 目录按 64 KiB 分页，客户端包分块下载上限固定为 192 KiB，确保所有业务消息天然落在 256 KiB 单帧边界内。
+网关只接受单帧不超过 256 KiB（含公共帧头）的二进制请求帧，不提供业务层分片或动态上限协商。超过 256 KiB 的入站帧由底层 WebSocket 协议层直接拒绝并断开连接；文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭；出站方向若业务响应超过 256 KiB，记录日志并返回路由错误（通知超限时记录日志并丢弃）。
+应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginReq(ticket)`，其他业务请求先返回登录错误，再以 1008 关闭。App Center 目录按 64 KiB 分页，Agent 快照与历史消息均按 192 KiB 真实编码预算分页，客户端包分块下载上限固定为 192 KiB，确保所有业务消息天然落在 256 KiB 单帧边界内。
 
 ## 客户端请求与取消
 
@@ -332,7 +342,7 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 首条 `AgentChatReq` 通过 `cloud_project` 和 `project_id` 绑定已创建的云端项目及其代次。服务端校验身份并锁定会话项目，续聊和重试只需会话 ID。
 `AgentCloudProjectCreateReq` 按账号创建命名项目，重复请求复用目录。项目名通过响应和 `AgentCloudProjectCreatedNtf` 返回，重连通过快照同步。项目文件可跨会话使用，历史、任务和进程按会话隔离。项目规则从当前项目目录读取。
 
-Docker 部署中，Agent 通过 `luaposix` 直连私有 Unix socket（`broker.sock`）并交给 `skynet.socket.bind` 收发，向项目执行服务申请执行。执行服务通过 `docker/engine.lua` 的原生 Unix socket HTTP 客户端直接调用 Docker Engine API 按需创建并启动工作区容器（基于干净的 `agent-workspace` 镜像，仅含 `bash`/`git`/`python3`、`workspace-sandbox` 与 `task.lua`，不含 `/opt/skynet` 服务端源码），容器按 `<项目>-ws-<短编号>` 命名，`io.skynet.project-name` 标签保留完整的侧栏显示名，重名时自动加长后缀。同一账号的同一项目按完整标识复用实例。每个容器通过 Docker volume subpath 单独挂载本项目到 `/workspace`，使用非 root、只读根文件系统、降权和 `/tmp` 临时挂载。工具准备、规则读取、二进制写入与补丁均在 `task.lua` 进程内直接执行；Shell 命令经 `process_launcher` 与收窄后的 `workspace-sandbox`（Landlock ABI ≥ 6 仅保留 `AGENT_TOOL_TCP_PORTS` 出站 TCP 端口白名单并禁内部端口，以及信号/抽象 Unix socket 作用域隔离）执行。本地预览服务可通过 `setsid nohup … >/tmp/preview.log 2>&1 &` 脱离命令进程组在容器内运行，并通过 `browser` 工具验收。最后一个操作结束 60 秒后回收容器，移除项目时先回收容器再清理文件。执行服务下线时工具调用失败，重启后清理本部署遗留的执行容器。
+Docker 部署中，Agent 通过 `luaposix` 直连私有 Unix socket（`broker.sock`）并交给 `skynet.socket.bind` 收发，向项目执行服务申请执行。执行服务通过 `docker/engine.lua` 的原生 Unix socket HTTP 客户端直接调用 Docker Engine API 按需创建并启动工作区容器（基于干净的 `agent-workspace` 镜像，仅含 `bash`/`git`/`python3`、`workspace-sandbox` 与 `task.lua`，不含 `/opt/skynet` 服务端源码），容器按 `<项目>-ws-<短编号>` 命名，`io.skynet.project-name` 标签保留完整的侧栏显示名，重名时自动加长后缀。同一账号的同一项目按完整标识复用实例。每个容器通过 Docker volume subpath 单独挂载本项目到 `/workspace`，使用非 root、只读根文件系统、降权和 `/tmp` 临时挂载。工具准备、规则读取、二进制写入与补丁均在 `task.lua` 进程内直接执行；Shell 命令经 `process_launcher` 与 `workspace-sandbox`（Landlock ABI ≥ 6 执行 `AGENT_TOOL_TCP_PORTS` 出站 TCP 端口白名单与 `AGENT_BLOCKED_TCP_PORTS` 内部禁连清单，以及信号/抽象 Unix socket 作用域隔离）执行。本地预览服务可通过 `setsid nohup … >/tmp/preview.log 2>&1 &` 脱离命令进程组在容器内运行，并通过 `browser` 工具验收。最后一个操作结束 60 秒后回收容器，移除项目时先回收容器再清理文件。执行服务下线时工具调用失败，重启后清理本部署遗留的执行容器。
 
 当会话调用 `browser` 工具时，项目执行服务另行通过 Docker Engine API 按需创建隔离的 `browser` 容器（基于 `agent-browser` 镜像，命名 `<项目>-browser-<短编号>`，内置 Playwright 与无头 Chromium），与所属项目的 `workspace` 容器共享网络命名空间以便直接访问项目内的回环预览端口，同时不挂载 `/workspace` 目录，保持非 root、只读根文件系统、降权及内存/进程数限额运行。浏览器控制套接字（`daemon.sock`）存放在独立的 `browser-control` 卷中，由执行器在启动前创建按实例隔离的子目录并赋权给 `65532:65532`，仅挂给对应浏览器容器与执行器，执行器直连 `daemon.sock` 收发并在销毁浏览器容器时同步删除子目录。浏览器守护进程按聊天会话隔离 `BrowserContext`，支持跨 `srcdoc` `iframe` 生成会话内单调递增的 `@eN` 交互元素引用、采集控制台与页面错误，并通过内置代理阻止 SSRF、私网地址与平台内部端口；单个动作设有整体截止时间，操作超时或被取消时自动关闭并重置该会话的浏览器上下文，避免页面死循环阻塞后续操作。截图原图保留在会话历史中，开启「支持图片输入」的模型随请求收到原图，关闭该能力的模型只收到本次请求的纯文本说明（权限判断历史中脱敏为 `[页面截图]`），指定工作区相对路径时经项目容器拒绝符号链接后安全写入。包含浏览器的项目租约空闲回收周期与浏览器会话寿命对齐（5 分钟），移除项目或执行服务下线时按先 `browser` 后 `workspace` 的顺序回收；会话关闭时仅清理仍存活的浏览器容器，不触发容器重建。
 
@@ -347,7 +357,7 @@ Web 与原生核心均检查版本连续性，出现缺口重新获取当前会�
 模型清单、默认模型和服务凭据由 Agent 管理员配置，保存在 Agent 专属库的 `app_settings` 集合中。Agent 快照只包含公开模型描述。`AgentSessionModelSetReq/Res` 按会话设置模型，
 `ChatSession` 包装同时返回当前模型和实际权限模型 ID。切换不取消正在进行的模型请求，后续请求获取最新配置快照。
 `agent.llm.base` 统一管理模型配置、客户端生命周期、回调派发与用量日志；
-`server/agent/src/service/agent/llm/openai/client.lua` 直接通过 Skynet `http.httpc.request_stream` 与 `sse.lua` 访问 Responses API（`POST <base_url>/responses`），流式边读边解析且连接前同步设置每请求超时。
+`server/agent/src/service/agent/llm/openai/client.lua` 经 `transport.lua` 与 `sse.lua` 访问 Responses API（`POST <base_url>/responses`）：HTTPS 连接由 `server/agent/native/agent_tls.c`（`luaclib/agent_tls.so`）基于 OpenSSL 启用 `SSL_VERIFY_PEER` 与系统根证书校验，并按目标主机自动执行 DNS 主机名（含 SNI）或 IP SAN 严格比对；流式边读边解析且每次请求持有独立截止时间与取消句柄。
 主模型与权限模型各持有独立客户端实例，单次 HTTP 请求的取消状态由 `Base.Request` 管理，类表从模块导出以支持原位热修。`agent.Run` 管理整轮任务与结构化错误码日志。
 
 服务端按 run ID 记录失败阶段和结构化错误码。在 Agent 日志中查找 `run=<任务 ID>`，

@@ -17,9 +17,10 @@
 | `MONGO_PORT` | MongoDB 在主机回环地址上的端口，默认 18083。Compose 部署中 Gateway 与 App Center 固定通过 `127.0.0.1` 连接。 |
 | `MONGO_ROOT_PASSWORD` | 实例管理员 `root` 的密码，认证库为 `admin`。Compose 将此密码提供给 MongoDB、Gateway 和 App Center。 |
 | `APP_MANIFEST_ROOT` | App Center 读取部署方 Compose 清单的只读目录，默认 `/manifests`。所有应用统一经 Docker Compose 启停；存在 `<manifest_root>/<app_id>/compose.yaml` 时以此为主清单并叠加主服务配置，不存在时在内存生成默认单服务 Compose 定义经 `-f -` 启停。 |
-| `APP_ENVIRONMENT` | 交给 App Center 的 JSON 对象，按 `app_id` 为对应应用注入附加环境变量（同时用于主服务环境和 Compose 变量插值），只放非机密配置。禁止覆盖平台保留键，也不能使用 `PATH`、`HOME` 及 `DOCKER_`、`COMPOSE_`、`LD_` 开头的变量，以免改变 App Center 执行的 Docker 命令。根 `compose.yaml` 默认将 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS` 与 `AGENT_STORAGE_LIMIT_MIB` 组装给 `agent`。 |
+| `APP_ENVIRONMENT` | 交给 App Center 的 JSON 对象，按 `app_id` 为对应应用注入附加环境变量（同时用于主服务环境和 Compose 变量插值），只放非机密配置。禁止覆盖平台保留键，也不能使用 `PATH`、`HOME` 及 `DOCKER_`、`COMPOSE_`、`LD_` 开头的变量，以免改变 App Center 执行的 Docker 命令。根 `compose.yaml` 默认将 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`AGENT_BLOCKED_TCP_PORTS` 与 `AGENT_STORAGE_LIMIT_MIB` 组装给 `agent`。 |
 | `APP_INSTANCES` | Agent 的 Actor 数量，范围 1–32。自定义应用可在镜像或 `APP_ENVIRONMENT` 中单独设置。 |
-| `AGENT_TOOL_TCP_PORTS` | 工作区容器与隔离浏览器允许连接的出站 TCP 端口，逗号分隔，默认 `53,80,443`。预留节点控制与 Cluster 端口 `18000,18081,18082`。 |
+| `AGENT_TOOL_TCP_PORTS` | 工作区容器与隔离浏览器允许连接的出站 TCP 端口，逗号分隔，默认 `53,80,443`。禁止包含 `AGENT_BLOCKED_TCP_PORTS` 中的平台内部端口。 |
+| `AGENT_BLOCKED_TCP_PORTS` | 工作区沙箱与隔离浏览器禁止访问的平台内部 TCP 端口，逗号分隔。默认自动跟随 `18000` 及部署时的 `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT`、`MONGO_PORT`（默认 `18000,18081,18082,18083`）。 |
 
 ### 进程和镜像环境变量
 
@@ -120,6 +121,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 | -------------------------------- | -------------------------------------------------------------- |
 | `agent.tools.broker_socket`      | 非空路径；项目执行服务 Unix socket 路径，默认 `/run/skynet-project/broker.sock`，可由 `AGENT_BROKER_SOCKET` 提供 |
 | `agent.tools.workspace_root`     | 非空路径；云端工作目录根路径，可由 `AGENT_WORKSPACE_ROOT` 提供 |
+| `agent.tools.blocked_tcp_ports`  | 逗号分隔端口列表；工作区沙箱与浏览器禁止连接的平台内部端口，默认 `18000,18081,18082,18083`，可由 `AGENT_BLOCKED_TCP_PORTS` 提供 |
 | `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
 | `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |
@@ -128,7 +130,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 所有 `_ticks` 字段单位为厘秒，工具执行的 `timeout_ms` 单位为毫秒。工具调用次数不设上限。
 权限判断按风险分级执行：工作区内不含删除的 `apply_patch` 与 `browser` 中除 `navigate`、`evaluate` 以外的交互动作直接免检放行，其余受审动作由独立权限模型以结构化输出（`json_schema`）自动判断；拒绝、失败或判断无效均不执行工具，也不转交人工审批。
 
-所有工具统一在项目工作区容器内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，出站 TCP 端口受 `AGENT_TOOL_TCP_PORTS` 白名单限制（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。
+所有工具统一在项目工作区容器内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，出站 TCP 端口受 `AGENT_TOOL_TCP_PORTS` 白名单与 `AGENT_BLOCKED_TCP_PORTS` 内部禁连清单双重约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。
 项目文件独立保留在磁盘卷，不随清空聊天历史或服务端重启自动删除。
 
 执行、取消和重试机制见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。

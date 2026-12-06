@@ -70,6 +70,7 @@ export function initialAgentState(): AgentState {
         drafts: { "": "" },
         draftVersion: 0,
         buffered: [],
+        snapshotBuffer: null,
         syncing: false,
         error: "",
         notice: "",
@@ -123,6 +124,7 @@ class Turn {
         connection.pending = {};
         connection.status = "connecting";
         this.state.buffered = [];
+        this.state.snapshotBuffer = null;
         this.state.syncing = false;
         this.state.error = "";
         this.state.cloudStorage = emptyStorage();
@@ -150,6 +152,7 @@ class Turn {
         connection.clock = "";
         this.state.syncing = false;
         this.state.buffered = [];
+        this.state.snapshotBuffer = null;
         this.state.error = message;
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
@@ -174,6 +177,8 @@ class Turn {
         target = "",
         text = "",
         before?: number,
+        cursor?: string,
+        page?: number,
     ) {
         const { connection } = this.state;
         if (!connection.id) throw Error("请先连接服务器");
@@ -201,6 +206,8 @@ class Turn {
             target,
             text,
             before,
+            cursor,
+            page,
             draftVersion: this.state.draftVersion,
             age: 0,
         };
@@ -382,6 +389,7 @@ class Turn {
         this.state.selectedId = "";
         this.state.projects = [];
         this.state.buffered = [];
+        this.state.snapshotBuffer = null;
         this.state.syncing = false;
         this.state.error = "";
         this.state.cloudStorage = emptyStorage();
@@ -434,7 +442,10 @@ class Turn {
             return;
         }
         if (connection.status === "unavailable") return;
-        if (this.state.connection.status === "restoring") {
+        if (
+            this.state.connection.status === "restoring" ||
+            this.state.snapshotBuffer
+        ) {
             if (this.state.buffered.length >= 128)
                 this.lost("登录期间更新过多，正在重连");
             else this.state.buffered.push(packet);
@@ -674,7 +685,7 @@ class Turn {
                 this.state.modelProvider.notice = "模型服务已更新";
                 this.state.modelProvider.error = "";
                 this.onlineRequest("AgentModelProviderGetReq");
-                this.request("AgentSnapshotReq", {});
+                this.onlineRequest("AgentSnapshotReq");
                 break;
             case "AgentStoragePolicyGetReq":
                 this.state.cloudStorage.policy =
@@ -702,10 +713,66 @@ class Turn {
                 break;
             }
             case "AgentSnapshotReq": {
-                const snapshot = packet.body.snapshot as AgentSnapshot;
-                if (pending.target && pending.target !== snapshot?.user_id)
+                const page = packet.body.snapshot as AgentSnapshot;
+                if (
+                    !page ||
+                    page.username !== this.state.configuration.username ||
+                    (pending.target && pending.target !== page.user_id)
+                )
                     throw Error("服务器快照身份不匹配");
-                this.snapshot(snapshot, Boolean(pending.target));
+                const isLogin = Boolean(pending.target);
+                const nextCursor = page.next_cursor ?? "";
+                if (!nextCursor && !pending.cursor) {
+                    this.state.snapshotBuffer = null;
+                    this.snapshot(page, isLogin);
+                    break;
+                }
+                const buffer =
+                    pending.cursor && this.state.snapshotBuffer
+                        ? this.state.snapshotBuffer
+                        : {
+                              user_id: page.user_id,
+                              username: page.username,
+                              projects: [],
+                              chat_sessions: [],
+                              models: page.models ?? [],
+                              default_model_id: page.default_model_id ?? "",
+                              permission_model_id:
+                                  page.permission_model_id ?? "",
+                              login: isLogin,
+                          };
+                buffer.projects.push(...(page.projects ?? []));
+                buffer.chat_sessions.push(...(page.chat_sessions ?? []));
+                if (nextCursor) {
+                    const nextPage = (pending.page ?? 1) + 1;
+                    if (nextCursor === (pending.cursor ?? "") || nextPage > 200)
+                        throw Error("服务器快照分页游标无效");
+                    this.state.snapshotBuffer = buffer;
+                    if (!buffer.login) this.state.syncing = true;
+                    this.request(
+                        "AgentSnapshotReq",
+                        { cursor: nextCursor },
+                        pending.target,
+                        "",
+                        undefined,
+                        nextCursor,
+                        nextPage,
+                    );
+                    break;
+                }
+                this.state.snapshotBuffer = null;
+                this.snapshot(
+                    {
+                        user_id: buffer.user_id,
+                        username: buffer.username,
+                        projects: buffer.projects,
+                        chat_sessions: buffer.chat_sessions,
+                        models: buffer.models,
+                        default_model_id: buffer.default_model_id,
+                        permission_model_id: buffer.permission_model_id,
+                    },
+                    buffer.login,
+                );
                 break;
             }
             case "AgentSessionHistoryReq": {
@@ -862,6 +929,7 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
     connection.clock = "";
     connection.attempt = 0;
     turn.state.buffered = [];
+    turn.state.snapshotBuffer = null;
     turn.state.syncing = false;
     connection.status = "offline";
     turn.state.cloudStorage = emptyStorage();
@@ -1182,8 +1250,22 @@ export function reduceAgent(
                     retry && previousUser?.role === 1
                         ? previousUser.content
                         : "";
-                if (retry && !retryText.trim())
-                    throw Error("无法找到原提问内容，请重新输入");
+                if (retry && !retryText.trim()) {
+                    const loadingEarlier =
+                        session &&
+                        session.session.messages.length === 1 &&
+                        (session.session.message_start ?? 0) > 0 &&
+                        Object.values(state.connection.pending).some(
+                            (item) =>
+                                item.name === "AgentSessionHistoryReq" &&
+                                item.target === state.selectedId,
+                        );
+                    throw Error(
+                        loadingEarlier
+                            ? "正在加载原提问，请稍后重试"
+                            : "无法找到原提问内容，请重新输入",
+                    );
+                }
                 if (!session && (!selectedProject || creatingProject(state)))
                     throw Error("请先选择项目");
                 if (!retry && !text.trim()) throw Error("请输入消息");

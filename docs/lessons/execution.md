@@ -4,9 +4,9 @@
 
 <a id="l-050"></a>
 
-### L-050 容器边界替代文件系统沙盒后，仍分别核对容器内与卷上边界
+### L-050 核验容器隔离边界时分别检查容器内视图与卷上边界
 
-历史 bubblewrap 沙盒已移除，工作区文件系统隔离改由干净的 `agent-workspace` 镜像、只读根文件系统和按项目 `subpath` 挂载承担，Landlock 仅保留出站 TCP 端口白名单与信号/抽象 socket 作用域。核验隔离边界时仍分别检查容器内视图与卷内其他项目目录，避免伪成功掩盖越界。 [workspace_sandbox.c](../../server/agent/native/workspace_sandbox.c)、[project_containers.sh](../../server/agent/tests/integration/project_containers.sh)
+工作区文件系统隔离由干净的 `agent-workspace` 镜像、只读根文件系统和按项目 `subpath` 挂载承担，Landlock 负责出站 TCP 端口白名单与信号/抽象 socket 作用域。核验隔离边界时分别检查容器内视图与卷内其他项目目录，避免伪成功掩盖越界。 [workspace_sandbox.c](../../server/agent/native/workspace_sandbox.c)、[project_containers.sh](../../server/agent/tests/integration/project_containers.sh)
 
 Verified · Seen: 1× (2026-11-08)
 

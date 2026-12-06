@@ -11,7 +11,7 @@ defaults.cluster = {
     key_file = "/cluster/gateway.key",
     exposed = {
         [".router"] = {
-            commands = { update = true, publish = true },
+            commands = { update = true, publish = true, publish_batch = true },
         },
     },
 }

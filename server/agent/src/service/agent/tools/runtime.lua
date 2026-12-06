@@ -357,6 +357,7 @@ function Runtime:run_shell(action, run, record)
         argv = { "/bin/bash", "--noprofile", "--norc", "-c", action.args.cmd },
         cwd = action.cwd,
         ports = self.config.tcp_ports or "53,80,443",
+        blocked_ports = self.config.blocked_tcp_ports or "18000,18081,18082,18083",
     }
     local process = self:start(task, action.timeout, run, record)
     while not process.done do skynet.sleep(1) end

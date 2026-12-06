@@ -364,4 +364,30 @@ describe("网关单实例 .router 路由服务", function()
         service:disconnect({ source = 100 }, nil, "c3")
         assert.is_nil(service.users.alice)
     end)
+
+    it("publish_batch 校验应用代次与密钥并按顺序批量投递给对应用户连接", function()
+        assert.are.equal(error_code.succ, open_conn("alice", "c1", { session = "s1" }).ret)
+        assert.are.equal(error_code.succ, open_conn("bob", "c2", { session = "s2" }).ret)
+        service.users.alice.connections.c1.targets.echo = "gen-1"
+        service.users.bob.connections.c2.targets.echo = "gen-1"
+
+        assert.is_false(service:publish_batch({}, "echo", "gen-1", "wrong-key", {
+            { username = "alice", body = "n1" },
+        }))
+        assert.are.equal(0, #events)
+
+        assert.is_true(service:publish_batch({}, "echo", "gen-1", "app-key", {
+            { username = "alice",   body = "n1" },
+            { username = "offline", body = "ignored" },
+            { username = "bob",     body = "n2",     connection = "c2" },
+            { username = "bob",     body = "n3",     connection = "other" },
+        }))
+        assert.are.equal(2, #events)
+        assert.are.equal("c1", events[1].id)
+        assert.are.equal(Frame.notification, events[1].kind)
+        assert.are.equal("n1", events[1].body)
+        assert.are.equal("c2", events[2].id)
+        assert.are.equal(Frame.notification, events[2].kind)
+        assert.are.equal("n2", events[2].body)
+    end)
 end)

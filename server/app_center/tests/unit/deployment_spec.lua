@@ -256,7 +256,9 @@ describe("应用容器操作", function()
 
     it("停用应用时传递 wait_exit，非 0 退出告警只记日志不抛错", function()
         local rpc = require("rpc")
-        rpc.call_no_timeout = function(_, cmd)
+        local seen_timeout
+        rpc.call_timeout = function(ticks, _, cmd)
+            seen_timeout = ticks
             assert.are.equal("drain", cmd)
             return error_code.succ, true
         end
@@ -275,6 +277,7 @@ describe("应用容器操作", function()
             count = 1,
         }
         Deployment.stop({}, app)
+        assert.are.equal(6000, seen_timeout)
         assert.are.equal("stop", spawned[1].req.action)
         assert.is_true(spawned[1].req.wait_exit)
         assert.is_nil(app.address)
@@ -283,5 +286,36 @@ describe("应用容器操作", function()
         assert.is_false(app.enabled)
         assert.are.equal(1, #warnings)
         assert.matches("非正常退出", warnings[1].detail)
+    end)
+
+    it("应用排空超时时记告警并直接强制停止容器，避免卡死停用与关服", function()
+        local rpc = require("rpc")
+        local finish_called = false
+        rpc.call_timeout = function(_, _, cmd)
+            assert.are.equal("drain", cmd)
+            return error_code.timeout
+        end
+        rpc.call = function(_, cmd)
+            if cmd == "finish" then finish_called = true end
+            return error_code.succ, true
+        end
+        local app = {
+            app_id = "hung",
+            image = "sha256:abc",
+            address = 99,
+            key = "reg-key-1",
+            generation = "g1",
+            last_seen = 100,
+            enabled = true,
+            count = 1,
+        }
+        Deployment.stop({}, app)
+        assert.is_false(finish_called)
+        assert.are.equal("stop", spawned[1].req.action)
+        assert.is_false(spawned[1].req.wait_exit)
+        assert.is_nil(app.address)
+        assert.is_false(app.enabled)
+        assert.is_true(#warnings >= 1)
+        assert.matches("drain_timeout", warnings[1].tag)
     end)
 end)

@@ -220,6 +220,7 @@
                       "rule": "repeated",
                       "type": "ModelOption"
                     },
+                    "next_cursor": { "id": 10, "type": "string" },
                     "permission_model_id": { "id": 6, "type": "string" },
                     "projects": {
                       "id": 9,
@@ -230,7 +231,9 @@
                     "username": { "id": 2, "type": "string" }
                   }
                 },
-                "AgentSnapshotReq": { "fields": {} },
+                "AgentSnapshotReq": {
+                  "fields": { "cursor": { "id": 1, "type": "string" } }
+                },
                 "AgentSnapshotRes": {
                   "fields": {
                     "error": { "id": 3, "type": "ErrorInfo" },

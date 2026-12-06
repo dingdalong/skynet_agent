@@ -169,6 +169,7 @@ local function start_browser(ctx, image_id, key, workspace_cid, header)
         User = "65532:65532",
         Env = {
             "AGENT_TOOL_TCP_PORTS=" .. (os.getenv("AGENT_TOOL_TCP_PORTS") or "53,80,443"),
+            "AGENT_BLOCKED_TCP_PORTS=" .. (os.getenv("AGENT_BLOCKED_TCP_PORTS") or "18000,18081,18082,18083"),
             "SKYNET_BROWSER_SOCKET=/run/skynet-browser/daemon.sock",
         },
         Labels = {

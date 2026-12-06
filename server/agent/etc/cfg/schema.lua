@@ -8,15 +8,17 @@ function Schema.env(loader)
     local storage_limit = loader.env_number("AGENT_STORAGE_LIMIT_MIB")
     local broker_socket = loader.env("AGENT_BROKER_SOCKET")
     local tcp_ports = loader.env("AGENT_TOOL_TCP_PORTS")
+    local blocked_tcp_ports = loader.env("AGENT_BLOCKED_TCP_PORTS")
     local workspace_root = loader.env("AGENT_WORKSPACE_ROOT")
-    if storage_limit ~= nil or broker_socket or tcp_ports or workspace_root then
+    if storage_limit ~= nil or broker_socket or tcp_ports or blocked_tcp_ports or workspace_root then
         env.agent = {
             storage_limit_mib = storage_limit,
         }
-        if broker_socket or tcp_ports or workspace_root then
+        if broker_socket or tcp_ports or blocked_tcp_ports or workspace_root then
             env.agent.tools = {
                 broker_socket = broker_socket,
                 tcp_ports = tcp_ports,
+                blocked_tcp_ports = blocked_tcp_ports,
                 workspace_root = workspace_root,
             }
         end
@@ -38,9 +40,23 @@ function Schema.validate(config, loader)
     local tools = loader.table_field(agent.tools, "agent.tools")
     loader.string_field(tools.broker_socket, "agent.tools.broker_socket")
     loader.string_field(tools.workspace_root, "agent.tools.workspace_root")
+    local blocked_raw = loader.string_field(tools.blocked_tcp_ports, "agent.tools.blocked_tcp_ports")
+    local blocked = {}
+    do
+        local pos = 1
+        while true do
+            local comma = blocked_raw:find(",", pos, true)
+            local token = comma and blocked_raw:sub(pos, comma - 1) or blocked_raw:sub(pos)
+            local port = token:match("^%d+$") and math.tointeger(token) or nil
+            assert(port and port >= 1 and port <= 65535,
+                "服务器配置 agent.tools.blocked_tcp_ports 包含无效端口")
+            blocked[port] = true
+            if not comma then break end
+            pos = comma + 1
+        end
+    end
     if tools.tcp_ports ~= nil then
         local raw = loader.string_field(tools.tcp_ports, "agent.tools.tcp_ports")
-        local blocked = { [18000] = true, [18081] = true, [18082] = true, [18083] = true }
         local pos = 1
         while true do
             local comma = raw:find(",", pos, true)

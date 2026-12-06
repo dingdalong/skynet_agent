@@ -18,6 +18,7 @@ local builtin_modules = {
 ---@class agent.ToolConfig
 ---@field broker_socket string?
 ---@field tcp_ports string?
+---@field blocked_tcp_ports string?
 ---@field browser_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
 ---@field workspace_root string
 ---@field timeout_ms integer

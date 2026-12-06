@@ -6,6 +6,15 @@ local error_code = require("error_code")
 local handler = require("agent.handler")
 local Provider = require("agent.model_provider")
 
+local SNAPSHOT_FRAME_BUDGET = 192 * 1024
+local SNAPSHOT_ENTRY_OVERHEAD = 8
+
+local function encoded_size(type_name, value)
+    local protobuf = require("helper.protobuf")
+    protobuf.attach()
+    return #protobuf.encode(type_name, value)
+end
+
 ---@class agent.App
 ---@field model_provider agent.ModelProvider?
 ---@field model_provider_loaded boolean
@@ -46,28 +55,82 @@ function App:default_model_id()
     return self.model_provider and self.model_provider.default_model_id or ""
 end
 
-function App:snapshot()
-    local projects = require("agent.projects").list(self)
+function App:snapshot(cursor)
+    cursor = cursor or ""
+    local phase, after
+    if cursor == "" then
+        phase, after = "p", ""
+    else
+        phase, after = cursor:match("^([ps]):(.*)$")
+        if not phase then return nil, "快照分页游标无效" end
+    end
+    local all_projects = require("agent.projects").list(self)
     local available = {}
-    for _, item in ipairs(projects) do
+    for _, item in ipairs(all_projects) do
         if not item.removed then available[item.cloud_project] = true end
     end
     for _, session in pairs(self.sessions) do
         if session.cloud_project then session.needs_workspace = not available[session.cloud_project] end
     end
-    local chat_sessions = {}
-    for _, id in ipairs(self.session_order) do
-        chat_sessions[#chat_sessions + 1] = self.sessions[id]:snapshot(0, 0)
+    table.sort(all_projects, function(a, b) return (a.id or "") < (b.id or "") end)
+
+    local session_ids = {}
+    for id in pairs(self.sessions) do
+        session_ids[#session_ids + 1] = id
     end
-    return {
+    table.sort(session_ids)
+
+    local is_first_page = cursor == ""
+    local result = {
         user_id = self.identity.user_id,
         username = self.identity.username,
-        projects = projects,
-        chat_sessions = chat_sessions,
-        models = Provider.public(self.model_provider),
-        default_model_id = self:default_model_id(),
-        permission_model_id = self.model_provider and self.model_provider.permission_model_id or "",
+        projects = {},
+        chat_sessions = {},
+        models = is_first_page and Provider.public(self.model_provider) or {},
+        default_model_id = is_first_page and self:default_model_id() or "",
+        permission_model_id = is_first_page
+            and (self.model_provider and self.model_provider.permission_model_id or "") or "",
+        next_cursor = "",
     }
+    local used = encoded_size("skynet.agent.v1.AgentSnapshot", result)
+    local count = 0
+
+    if phase == "p" then
+        local last_project_id
+        for _, item in ipairs(all_projects) do
+            local key = item.id or ""
+            if key > after or (after == "" and key == "") then
+                local item_size = encoded_size("skynet.agent.v1.AgentProject", item) + SNAPSHOT_ENTRY_OVERHEAD
+                if count > 0 and used + item_size > SNAPSHOT_FRAME_BUDGET then
+                    result.next_cursor = "p:" .. last_project_id
+                    return result
+                end
+                result.projects[#result.projects + 1] = item
+                used = used + item_size
+                count = count + 1
+                last_project_id = key
+            end
+        end
+        phase, after = "s", ""
+    end
+
+    local last_session_id
+    for _, id in ipairs(session_ids) do
+        if id > after then
+            local summary = self.sessions[id]:snapshot(0, 0)
+            local item_size = encoded_size("skynet.agent.v1.ChatSession", summary) + SNAPSHOT_ENTRY_OVERHEAD
+            if count > 0 and used + item_size > SNAPSHOT_FRAME_BUDGET then
+                result.next_cursor = "s:" .. (last_session_id or "")
+                return result
+            end
+            result.chat_sessions[#result.chat_sessions + 1] = summary
+            used = used + item_size
+            count = count + 1
+            last_session_id = id
+        end
+    end
+
+    return result
 end
 
 function App:publish(name, args, id)

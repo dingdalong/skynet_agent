@@ -98,6 +98,17 @@ export interface AgentSnapshot {
     models: ModelOption[];
     default_model_id: string;
     permission_model_id: string;
+    next_cursor?: string;
+}
+export interface SnapshotBuffer {
+    user_id: string;
+    username: string;
+    projects: AgentProject[];
+    chat_sessions: ChatSession[];
+    models: ModelOption[];
+    default_model_id: string;
+    permission_model_id: string;
+    login: boolean;
 }
 export interface PendingRequest {
     name: string;
@@ -105,6 +116,8 @@ export interface PendingRequest {
     draftVersion: number;
     text: string;
     before?: number;
+    cursor?: string;
+    page?: number;
     age: number;
 }
 export interface CloudStorageUsage {
@@ -159,6 +172,7 @@ export interface AgentState {
     drafts: Record<string, string>;
     draftVersion: number;
     buffered: import("./protocol").Packet[];
+    snapshotBuffer?: SnapshotBuffer | null;
     syncing: boolean;
     error: string;
     notice: string;

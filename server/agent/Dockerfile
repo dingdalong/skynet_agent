@@ -6,7 +6,11 @@ ARG TEMPLATE_DEV_IMAGE=skynet-server-template-dev:local
 FROM ${TEMPLATE_BUILD_IMAGE} AS build
 WORKDIR /opt/skynet/server/agent
 COPY server/agent/native ./native
-RUN cc -O2 -Wall -Wextra -Werror native/workspace_sandbox.c -o /tmp/workspace-sandbox
+RUN mkdir -p luaclib \
+    && cc -O2 -Wall -Wextra -Werror native/workspace_sandbox.c -o /tmp/workspace-sandbox \
+    && cc -O2 -Wall -Wextra -Werror -shared -fPIC \
+        -I../server_template/3rd/skynet/3rd/lua \
+        -o luaclib/agent_tls.so native/agent_tls.c -lssl -lcrypto
 
 FROM ${TEMPLATE_RUNTIME_IMAGE} AS template-runtime
 
@@ -16,6 +20,7 @@ ENV APP_SCHEMA=agent/schema.proto
 RUN install -d -o 65532 -g 65532 /work
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
+COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/
 COPY server/agent/etc ./etc
 COPY server/agent/src ./src
 COPY server/agent/VERSION ./VERSION
@@ -83,6 +88,7 @@ FROM ${TEMPLATE_DEV_IMAGE} AS dev
 COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 WORKDIR /opt/skynet/server/agent
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
+COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
 COPY server/agent/etc ./etc

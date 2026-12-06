@@ -18,6 +18,7 @@ local ACTION_TIMEOUT_TICKS = {
     remove = 12000,
     ["package-cleanup"] = 1500,
 }
+local DRAIN_TIMEOUT_TICKS = 6000
 
 local function validate_app(app)
     assert(Frame.valid_app(app.app_id), "应用 ID 无效")
@@ -182,8 +183,11 @@ end
 function Deployment.stop(_, app)
     local wait_exit = false
     if app.address then
-        local code, drained = rpc.call_no_timeout(app.address, "drain", app.key, app.generation)
-        if code ~= error_code.succ or not drained then
+        local code, drained = rpc.call_timeout(DRAIN_TIMEOUT_TICKS, app.address, "drain", app.key, app.generation)
+        if code == error_code.timeout then
+            log.failure("app_center.deployment", "drain_timeout app=" .. tostring(app.app_id),
+                "timeout_ticks=" .. tostring(DRAIN_TIMEOUT_TICKS))
+        elseif code ~= error_code.succ or not drained then
             assert(not Deployment.manage(app, "inspect").running, "运行中的应用未完成清理")
         else
             local result, accepted = rpc.call(app.address, "finish", app.key, app.generation)

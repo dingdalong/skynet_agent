@@ -5,6 +5,7 @@ import test from "node:test";
 import {
     isBlockedIp,
     parseAllowedPorts,
+    parseBlockedPorts,
     resolveProxyTarget,
     startBrowserProxy,
     validateNavigationUrl,
@@ -65,6 +66,15 @@ test("validateNavigationUrl 校验协议、端口与内网/元数据地址", () 
     ]) {
         assert.throws(() => validateNavigationUrl(bad, opts), `应拒绝 ${bad}`);
     }
+
+    const customBlocked = parseBlockedPorts("18000,28081,28082,28083");
+    const customOpts = {
+        allowedPorts: parseAllowedPorts("53,80,443,28083", customBlocked),
+        blockedPorts: customBlocked,
+    };
+    assert.equal(customOpts.allowedPorts.has(28083), false);
+    assert.throws(() => validateNavigationUrl("http://127.0.0.1:28083/", customOpts));
+    assert.equal(validateNavigationUrl("http://127.0.0.1:18083/", customOpts), "http://127.0.0.1:18083/");
 });
 
 test("resolveProxyTarget 阻止非白名单端口和 DNS 解析到内网地址", async () => {

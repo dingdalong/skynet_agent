@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { chromium } from "playwright-core";
-import { parseAllowedPorts, startBrowserProxy, validateNavigationUrl } from "./proxy.mjs";
+import { parseAllowedPorts, parseBlockedPorts, startBrowserProxy, validateNavigationUrl } from "./proxy.mjs";
 import { captureSnapshot, resolveFrame } from "./snapshot.mjs";
 
 const SOCKET_PATH = process.env.SKYNET_BROWSER_SOCKET || "/run/skynet-browser/daemon.sock";
@@ -361,7 +361,10 @@ class BrowserDaemon {
         const page = session.page;
 
         if (action === "navigate") {
-            const url = validateNavigationUrl(task.url, { allowedPorts: this.proxy.allowedPorts });
+            const url = validateNavigationUrl(task.url, {
+                allowedPorts: this.proxy.allowedPorts,
+                blockedPorts: this.proxy.blockedPorts,
+            });
             const waitUntil = ["load", "domcontentloaded", "networkidle"].includes(task.wait_until)
                 ? task.wait_until
                 : "load";
@@ -795,8 +798,9 @@ function writeFramed(socket, object) {
 }
 
 ensureRuntimeDirs();
-const allowedPorts = parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS);
-const proxy = await startBrowserProxy({ allowedPorts });
+const blockedPorts = parseBlockedPorts(process.env.AGENT_BLOCKED_TCP_PORTS);
+const allowedPorts = parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS, blockedPorts);
+const proxy = await startBrowserProxy({ allowedPorts, blockedPorts });
 const daemon = new BrowserDaemon(proxy);
 
 if (existsSync(SOCKET_PATH)) unlinkSync(SOCKET_PATH);

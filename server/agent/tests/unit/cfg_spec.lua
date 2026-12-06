@@ -47,5 +47,17 @@ describe("agent 配置校验", function()
         end
         local ok_cfg = loader.build(common, { agent = { tools = { tcp_ports = "53,80,443,8080" } } }, schema)
         assert.are.equal("53,80,443,8080", ok_cfg.agent.tools.tcp_ports)
+        assert.are.equal("18000,18081,18082,18083", ok_cfg.agent.tools.blocked_tcp_ports)
+
+        assert.has_error(function()
+            loader.build(common, {
+                agent = { tools = { blocked_tcp_ports = "18000,28081,28082,28083", tcp_ports = "53,80,28083" } },
+            }, schema)
+        end)
+        local custom_cfg = loader.build(common, {
+            agent = { tools = { blocked_tcp_ports = "18000,28081,28082,28083", tcp_ports = "53,80,18083" } },
+        }, schema)
+        assert.are.equal("18000,28081,28082,28083", custom_cfg.agent.tools.blocked_tcp_ports)
+        assert.are.equal("53,80,18083", custom_cfg.agent.tools.tcp_ports)
     end)
 end)
