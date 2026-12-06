@@ -24,7 +24,9 @@ function Projects.list(app)
     local result = {}
     for _, item in pairs(app.project_catalog.records) do
         if item.cloud_project and item.storage_key then
-            result[#result + 1] = item
+            local entry = table.copy(item)
+            entry.removed = not pcall(Projects.cloud, app, item.cloud_project, item.id)
+            result[#result + 1] = entry
         end
     end
     table.sort(result, function(a, b) return a.cloud_project < b.cloud_project end)

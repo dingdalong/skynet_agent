@@ -203,11 +203,19 @@ function Agent() {
         );
     const messages = session?.session.messages ?? [];
     const last = latestAssistant(session);
+    const previousUser =
+        messages.length >= 2 &&
+        messages[messages.length - 1]?.id === last?.id &&
+        messages[messages.length - 2]?.role === 1
+            ? messages[messages.length - 2]
+            : undefined;
     const error = bridgeError || state.error;
     const online = state.connection.status === "online";
     const restoringProject = creatingProject(state);
     const canRetryLast =
         !!last &&
+        !!previousUser &&
+        previousUser.content.trim().length > 0 &&
         last.status === 4 &&
         !!last.error?.retryable &&
         !session?.session.run_id &&

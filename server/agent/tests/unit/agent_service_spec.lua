@@ -286,7 +286,7 @@ describe("Agent 应用服务、会话与持久化", function()
         for _, args in ipairs({
             {}, { text = "缺少项目" }, { text = "无效项目", cloud_project = "不存在" },
             { text = "" }, { text = string.rep("x", 101) }, { text = "\255" },
-            { text = "问题", model_id = "unknown" }, { text = "问题", retry_run_id = "old" },
+            { text = "问题", model_id = "unknown" },
         }) do
             local response = request("AgentChatReq", args)
             assert.are.equal(error_code.invalid_param, response.ret)
@@ -492,7 +492,7 @@ describe("Agent 应用服务、会话与持久化", function()
         end
     end)
 
-    it("失败历史与错误状态保留，重试原位替换且不污染上下文", function()
+    it("失败历史与错误状态保留，重试以原文新起一轮且不污染上下文", function()
         open("a", "alice")
         model.fail = true
         local created = first()
@@ -502,13 +502,16 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal(enum.message_status.failed, session.messages[2].status)
         assert.same({}, session.agent.messages)
         model.fail = false
-        send(session.id, "", "alice", "a", { retry_run_id = failed_id })
-        assert.are.equal(2, #session.messages)
+        local retried = send(session.id, "问题", "alice", "a")
+        assert.are.equal(error_code.succ, retried.ret)
+        assert.are.equal(4, #session.messages)
         assert.are.equal(message_id, session.messages[2].id)
-        assert.are_not.equal(failed_id, session.messages[2].run_id)
+        assert.are.equal(enum.message_status.failed, session.messages[2].status)
+        assert.are_not.equal(message_id, session.messages[4].id)
+        assert.are_not.equal(failed_id, session.messages[4].run_id)
         assert.is_true(coroutine.resume(tasks[2]))
+        assert.are.equal(enum.message_status.completed, session.messages[4].status)
         assert.same({ "问题" }, session.agent.messages)
-        assert.are.equal(error_code.invalid_param, send(session.id, "", "alice", "a", { retry_run_id = failed_id }).ret)
     end)
 
     it("连续生成只推送合并增量，快照、工具与取消均保持版本顺序", function()

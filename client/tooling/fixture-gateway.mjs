@@ -304,7 +304,15 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             username: "native-agent",
             user_id: "native",
             chat_sessions: [],
-            cloud_projects: ["原生验收项目"],
+            projects: [
+                {
+                    id: "project/native-fixture",
+                    cloud_project: "原生验收项目",
+                    display_name: "原生验收项目",
+                    pinned: false,
+                    removed: false,
+                },
+            ],
         };
         socket.on("message", (data, binary) => {
             if (!binary) {
@@ -571,7 +579,19 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "AgentCloudProjectCreateReq") {
-                snapshot.cloud_projects.push(request.name);
+                if (
+                    !snapshot.projects.some(
+                        (item) => item.cloud_project === request.name,
+                    )
+                ) {
+                    snapshot.projects.push({
+                        id: "project/" + randomUUID(),
+                        cloud_project: request.name,
+                        display_name: request.name,
+                        pinned: false,
+                        removed: false,
+                    });
+                }
                 send(socket, "AgentCloudProjectCreateRes", requestId, {
                     ret: 1,
                     name: request.name,

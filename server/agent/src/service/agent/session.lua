@@ -512,15 +512,6 @@ function AgentSession:send_message(args)
         return failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
     end
     local text = args.text
-    local retry_id = args.retry_run_id or ""
-    local previous = self.messages[#self.messages]
-    if retry_id ~= "" then
-        if not previous or previous.run_id ~= retry_id or previous.status ~= enum.message_status.failed
-            or not previous.error or not previous.error.retryable then
-            return failure(error_code.invalid_param, "该消息已不能重试")
-        end
-        text = self.messages[#self.messages - 1].content
-    end
     if not self.valid_text(text) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
@@ -529,29 +520,19 @@ function AgentSession:send_message(args)
     run.id = make_id("run")
     run.owner = self
     run.session_id = self.id
-    run.retry = retry_id ~= ""
-    if retry_id == "" then
-        self.messages[#self.messages + 1] = {
-            id = make_id("message"),
-            role = 1,
-            content = text,
-            created_at = now_ms(),
-            status = enum.message_status.completed,
-        }
-        run.assistant = {
-            id = make_id("message"), role = 2, created_at = now_ms(), reasoning = {}, tool_calls = {}, replies = {}
-        }
-        self.messages[#self.messages + 1] = run.assistant
-    else
-        run.assistant = previous
-        for _, blocks in ipairs({ previous.reasoning or {}, previous.tool_calls or {}, previous.replies or {} }) do
-            for _, block in ipairs(blocks) do
-                run.message_position = math.max(run.message_position, block.position or 0)
-            end
-        end
-    end
+    self.messages[#self.messages + 1] = {
+        id = make_id("message"),
+        role = 1,
+        content = text,
+        created_at = now_ms(),
+        status = enum.message_status.completed,
+    }
+    run.assistant = {
+        id = make_id("message"), role = 2, created_at = now_ms(), reasoning = {}, tool_calls = {}, replies = {}
+    }
+    self.messages[#self.messages + 1] = run.assistant
     run.message_id = run.assistant.id
-    run.assistant.content = run.retry and run.assistant.content or ""
+    run.assistant.content = ""
     run.assistant.status = enum.message_status.streaming
     run.assistant.run_id = run.id
     run.assistant.error = nil
@@ -570,7 +551,6 @@ function AgentSession:send_message(args)
         cloud_project = self.cloud_project,
         project_id = self.project_id,
         title = self.title,
-        retry = run.retry,
     })
     if not saved then
         run:log_failure("save_question", save_error)

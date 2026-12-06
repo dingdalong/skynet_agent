@@ -21,7 +21,7 @@
 Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装层不依赖项目源码，修改 Lua 或测试文件不需要重新下载工具。编辑器若要得到相同结果，使用相同的工具版本和项目的 `.editorconfig`。
 服务端工具版本见[服务端模板 Dockerfile](../server/server_template/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
 
-工具进程集成测试在 Linux 测试容器中使用 bubblewrap 和用户命名空间。日常 Agent 的项目沙盒使用 Landlock，要求 Docker 的 Linux 内核支持 Landlock ABI 6 或更高版本。
+Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只读容器中，并由 `workspace-sandbox` 施加 Landlock 网络端口白名单与信号/抽象 socket 作用域隔离，要求 Docker 的 Linux 内核支持 Landlock ABI 6 或更高版本。
 
 ## 目录与日常命令
 

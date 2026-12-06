@@ -116,7 +116,6 @@ message AgentProject {
 
 message AgentSnapshot {
   repeated AgentProject projects = 9;
-  repeated string cloud_projects = 8;
   string user_id = 1;
   string username = 2;
   repeated ChatSession chat_sessions = 3;

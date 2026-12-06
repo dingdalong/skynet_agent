@@ -46,7 +46,7 @@ Verified · Seen: 1× (2026-11-05)
 
 ### L-034 重试绑定原会话和显示中的运行身份
 
-用户切换会话或输入下一条草稿后，旧失败仍可能到达。按原会话、消息和 run 定位操作，验证恢复后保留新草稿。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[CLIENT_AGENT.md](../../docs/architecture/CLIENT_AGENT.md)
+用户切换会话或输入下一条草稿后，旧失败仍可能到达。原位重试已移除，客户端重试改为以原提问文本新起一轮 `AgentChatReq` 并保留失败轮次历史；仍按原会话和显示中的 `run_id` 校验点击归属，并验证发起重试后保留新草稿。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[CLIENT_AGENT.md](../../docs/architecture/CLIENT_AGENT.md)
 
 Verified · Seen: 1× (2026-11-06)
 

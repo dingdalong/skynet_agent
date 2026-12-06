@@ -170,7 +170,7 @@ local function apply(s, state, kind, d)
     if kind == "ask" then
         assert(type(d.text) == "string" and type(d.run) == "string" and type(d.message) == "string")
         assert(type(d.user_message) == "string" and type(d.model_id) == "string")
-        if not d.retry then close_question(s, state) end
+        close_question(s, state)
         settle(s, state)
         s.model_id = d.model_id
         assert(d.cloud_project ~= nil, "缺少会话项目")
@@ -179,23 +179,13 @@ local function apply(s, state, kind, d)
         s.project_id = d.project_id or s.project_id
         s.updated_at = math.tointeger(d.time) or 0
         s.title = type(d.title) == "string" and d.title or d.text:match("^[^\n]+") or "会话"
-        local previous = state.message
-        if d.retry then
-            assert(previous and previous.id == d.message)
-            for i, message in ipairs(s.messages) do
-                if message == previous then
-                    table.remove(s.messages, i); break
-                end
-            end
-        else
-            table.insert(s.messages, {
-                id = d.user_message,
-                role = 1,
-                status = enum.message_status.completed,
-                content = d.text,
-                created_at = s.updated_at,
-            })
-        end
+        table.insert(s.messages, {
+            id = d.user_message,
+            role = 1,
+            status = enum.message_status.completed,
+            content = d.text,
+            created_at = s.updated_at,
+        })
         state.message = {
             id = d.message,
             role = 2,
@@ -209,13 +199,8 @@ local function apply(s, state, kind, d)
             error = { message = "服务中断，可发送消息继续" },
         }
         table.insert(s.messages, state.message)
-        if d.retry then
-            state.message.tool_calls, state.message.reasoning = previous.tool_calls, previous.reasoning
-            state.message.replies, state.message.content = previous.replies, previous.content
-        else
-            state.position, state.has_response = 0, false
-        end
-        state.reply_start = #state.message.replies + 1
+        state.position, state.has_response = 0, false
+        state.reply_start = 1
         state.text, state.finished = d.text, false
     elseif kind == "model" then
         assert(type(d.model_id) == "string")

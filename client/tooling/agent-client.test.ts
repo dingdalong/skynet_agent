@@ -92,7 +92,7 @@ class Client {
         return {
             username: "alice",
             user_id: "u1",
-            cloud_projects: ["演示"],
+            projects: [{ id: "project/demo", cloud_project: "演示" }],
             chat_sessions: sessions.map((chat) => ({
                 ...chat,
                 session: { ...chat.session, messages: [] },
@@ -761,33 +761,83 @@ describe("Agent actor", () => {
         expect(resumed.effects).toEqual([]);
         expect(resumed.state.connection.pending).toEqual({});
     });
-    it("binds cancel and retry to the displayed run and preserves prepared input", () => {
+    it("binds cancel and retry to the displayed run, starts a new turn and preserves prepared input", () => {
         const client = new Client();
-        client.login([session()]);
-        client.open();
+        const initial = session();
+        initial.session.messages = [
+            {
+                id: "u1",
+                role: 1,
+                content: "原提问",
+                created_at: 1,
+                status: 2,
+                run_id: "",
+                error: null,
+                ret: 0,
+                tool_calls: [],
+                reasoning: [],
+                replies: [],
+            },
+            initial.session.messages[0],
+        ];
+        client.login([initial]);
+        client.open(initial);
         client.command("chat.cancel", { target: "s1", runId: "expired" });
         expect(client.pending("AgentMessageCancelReq")).toBeNaN();
         const failed = session(2, 4);
-        failed.session.messages[0].error = {
-            message: "temporary",
-            retryable: true,
-        };
+        failed.session.messages = [
+            initial.session.messages[0],
+            {
+                ...failed.session.messages[0],
+                error: { message: "temporary", retryable: true },
+            },
+        ];
         client.resource("AgentSessionUpdatedNtf", { chat_session: failed });
         client.command("draft.set", { target: "s1", text: "下一条草稿" });
         client.command("chat.retry", { target: "s1", runId: "expired" });
         expect(client.pending("AgentChatReq")).toBeNaN();
-        client.command("chat.retry", { target: "s1", runId: "r1" });
+        const sent = client.command("chat.retry", {
+            target: "s1",
+            runId: "r1",
+        });
+        const wire = sent.effects?.find(
+            (effect) => effect.kind === "socket.send",
+        );
+        expect((wire?.input as { data: string }).data).toBe(
+            encodePacket("AgentChatReq", client.pending("AgentChatReq"), {
+                session_id: "s1",
+                text: "原提问",
+                model_id: "model1",
+            }),
+        );
         const retried = session(3);
         retried.session.run_id = "r2";
-        retried.session.messages[0].run_id = "r2";
+        retried.session.message_start = 2;
+        retried.session.messages = [
+            {
+                id: "u2",
+                role: 1,
+                content: "原提问",
+                created_at: 2,
+                status: 2,
+                run_id: "",
+                error: null,
+                ret: 0,
+                tool_calls: [],
+                reasoning: [],
+                replies: [],
+            },
+            { ...retried.session.messages[0], id: "m2", run_id: "r2" },
+        ];
         client.resource(
             "AgentChatRes",
             { ret: 1, chat_session: retried },
             client.pending("AgentChatReq"),
         );
-        expect(client.state.sessions.s1.session.messages[0].id).toBe(
-            failed.session.messages[0].id,
-        );
+        expect(
+            client.state.sessions.s1.session.messages.map((item) => item.id),
+        ).toEqual(["u1", "m1", "u2", "m2"]);
+        expect(client.state.sessions.s1.session.messages[1].status).toBe(4);
         expect(client.state.sessions.s1.session.run_id).toBe("r2");
         expect(client.state.drafts.s1).toBe("下一条草稿");
     });

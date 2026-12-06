@@ -11,7 +11,6 @@
                     "cloud_project": { "id": 7, "type": "string" },
                     "model_id": { "id": 5, "type": "string" },
                     "project_id": { "id": 8, "type": "string" },
-                    "retry_run_id": { "id": 4, "type": "string" },
                     "session_id": { "id": 2, "type": "string" },
                     "text": { "id": 3, "type": "string" }
                   }
@@ -210,11 +209,6 @@
                       "id": 3,
                       "rule": "repeated",
                       "type": "ChatSession"
-                    },
-                    "cloud_projects": {
-                      "id": 8,
-                      "rule": "repeated",
-                      "type": "string"
                     },
                     "default_model_id": { "id": 5, "type": "string" },
                     "models": {

@@ -45,9 +45,11 @@ function App:default_model_id()
 end
 
 function App:snapshot()
-    local projects = require("agent.projects").names(self)
+    local projects = require("agent.projects").list(self)
     local available = {}
-    for _, name in ipairs(projects) do available[name] = true end
+    for _, item in ipairs(projects) do
+        if not item.removed then available[item.cloud_project] = true end
+    end
     for _, session in pairs(self.sessions) do
         if session.cloud_project then session.needs_workspace = not available[session.cloud_project] end
     end
@@ -58,8 +60,7 @@ function App:snapshot()
     return {
         user_id = self.identity.user_id,
         username = self.identity.username,
-        cloud_projects = projects,
-        projects = require("agent.projects").list(self),
+        projects = projects,
         chat_sessions = chat_sessions,
         models = Provider.public(self.model_provider),
         default_model_id = self:default_model_id(),
@@ -81,9 +82,6 @@ function App:chat(args)
             return failure(error_code.invalid_param, "已有会话的项目已固定")
         end
         return session:send_message(args)
-    end
-    if args.retry_run_id and args.retry_run_id ~= "" then
-        return failure(error_code.invalid_param, "新会话不能重试消息")
     end
     if not AgentSession.valid_text(args.text) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")

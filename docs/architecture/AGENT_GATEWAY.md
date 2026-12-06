@@ -114,9 +114,9 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 在途命令异常也会释放计数。每个 Agent 服务继续跟踪分配到本实例的所有用户的离线生成任务。
 
 关服与用户取消都会主动关闭模型和权限判断响应流，并终止当前轮涉及的命令，等待生成协程收尾。
-工具调用与结果属于会话历史；副作用发生后失败或取消不会丢弃执行事实，重试从检查点继续。
+工具调用与结果属于会话历史；副作用发生后失败或取消不会丢弃已执行事实，用户可基于已有历史继续提问。
 云端项目按账号存储。所有云端项目按不可变项目 ID 统一持久化在账号的 `projects-by-id/<存储键>` 目录中，项目显示名称、稳定标识和文件位置分别管理。重启后会话按保存的项目重新打开目录，目录丢失时保留历史。
-交互式进程由会话执行器持有，跨轮次保留并受到执行期限限制；关服同时回收所有后台进程。
+命令执行由独立的工作区容器承载，超时或取消时终止整组进程；浏览器会话按项目隔离运行，关服时同步回收。
 底层 HTTP 在连接建立及响应头返回前没有可用流句柄，此阶段先标记取消，取得流后立即释放；
 模型请求超时仍生效，关服等待不另设截止时间。请求上下文通过稳定 Client 类传给 HTTP 兼容层，
 各请求互不串扰。
@@ -261,7 +261,7 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 | `LoginAgentTicketReq`                                  | 已登录的宿主取得供内置 Agent 建连的一次性票据 |
 | `AgentSnapshotReq`                                     | 用户设置、云端项目和会话摘要 |
 | `AgentSessionHistoryReq(session_id, before?)` | 按时间从早到晚排列的一页消息 |
-| `AgentChatReq(session_id?, text, retry_run_id?, model_id?)` | 接受确认和 `ChatSession`           |
+| `AgentChatReq(session_id?, text, model_id?)`           | 接受确认和 `ChatSession`           |
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 
@@ -275,8 +275,8 @@ Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie
 快照的 `models` 提供公开模型清单，`default_model_id` 用于新草稿；快照中的 `permission_model_id`
 为空时表示权限模型跟随会话选择，否则使用指定模型。
 
-`AgentChatReq.session_id` 缺省或空串时，先校验文本、模型和重试参数，再创建会话并发送首条消息。
-无会话 ID 不能重试；非空但不存在的 ID 返回失败，不创建会话。`model_id` 仅在首次创建时生效。
+`AgentChatReq.session_id` 缺省或空串时，先校验文本和模型参数，再创建会话并发送首条消息。
+非空但不存在的会话 ID 返回失败，不创建会话。`model_id` 仅在首次创建时生效。
 `AgentChatRes`、`AgentSessionModelSetRes` 与 `AgentSessionUpdatedNtf` 统一通过 `chat_session` 返回会话元数据和最近两条消息；若最近两条消息合计超过 192 KiB，自动降级为仅携带最近一条。
 `AgentSessionUpdatedNtf` 在开始生成、模型切换、取消请求和最终完成时更新会话状态。
 `AgentMessageDeltaNtf` 携带会话、任务、消息 ID、增量和递增会话版本。
@@ -302,8 +302,7 @@ Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie
 取消已结束任务幂等成功，不存在的会话返回失败；服务关闭时取消任务并等待上游资源释放。
 
 历史保留全部轮次，模型上下文保留已完成响应和已执行工具事实；流式中间片段不落盘，仅用于实时显示，终态（完成、取消或失败）一次落盘并保留已收到的思考与正文。
-最新失败轮次支持原位重试，保留用户和助手消息 ID，为新一轮生成分配新 run_id；
-后续已有新消息时旧失败轮次不能重试。用户身份保存在平台库。Agent 通过本节点的 `.database` 在专属库中保存 `settings`、`sessions` 和 `history`，
+最新可重试失败轮次由客户端以原提问文本新起一轮 `AgentChatReq`，保留原失败轮次历史并分配新的消息 ID 与 `run_id`，不做原位替换。用户身份保存在平台库。Agent 通过本节点的 `.database` 在专属库中保存 `settings`、`sessions` 和 `history`，
 登录恢复直接按 `user_id` 查询 `sessions` 元数据集合，展开会话时按需分页重放 `history`。首条提问包含会话格式版本，每条事件带独立版本。
 完整工具请求写入成功后才派发，结果写入成功后才继续调用模型。恢复时将缺少结果的请求标为执行中断，要求模型核查副作用。
 未知版本和上下文缺口会让受影响的会话只读，其余会话独立恢复。

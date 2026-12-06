@@ -16,7 +16,6 @@ local class = require("class")
 ---@field owner agent.session.AgentSession?
 ---@field message_id string?
 ---@field assistant agent.session.Message
----@field retry boolean?
 ---@field close_error string?
 ---@field stage string 当前执行阶段，只用于服务端诊断
 ---@field message_position integer
@@ -105,7 +104,6 @@ function Run:ctor()
     self.session_id = nil
     self.message_id = nil
     self.assistant = { reasoning = {}, tool_calls = {}, replies = {} }
-    self.retry = nil
     self.owner = nil
     self.message_position = 0
     self.context_count = nil

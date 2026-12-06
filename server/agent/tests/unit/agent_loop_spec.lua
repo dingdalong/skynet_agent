@@ -113,14 +113,18 @@ describe("Agent 工具循环检查点", function()
         assert.are.equal(2, created)
     end)
 
-    it("工具完成后模型失败，重试从结果继续而不重复副作用", function()
+    it("工具完成后模型失败保留已执行事实，新一轮提问可见结果且不重读规则", function()
         set_rules("失败前规则")
         model = function(index, input)
             if index == 1 then return tool_response() end
-            assert.are.equal("function_call_output", input[#input].type)
             assert.is_true(has_text(input, "失败前规则"))
             assert.is_false(has_text(input, "失败后规则"))
-            if index == 2 then return nil, "模型暂时失败" end
+            if index == 2 then
+                assert.are.equal("function_call_output", input[#input].type)
+                return nil, "模型暂时失败"
+            end
+            assert.are.equal("function_call_output", input[#input - 1].type)
+            assert.are.equal("继续处理", input[#input].content)
             return "最终回答"
         end
         local text, err = agent:chat("修改文件", function() end, request)
@@ -128,12 +132,16 @@ describe("Agent 工具循环检查点", function()
         assert.matches("模型暂时失败", tostring(assert(err)))
         assert.are.equal(1, effects)
         set_rules("失败后规则")
-        request.retry = true
-        text, err = agent:chat("修改文件", function() end, request)
+        local next_run = {
+            stage = "start",
+            cancelled = false,
+            assistant = { tool_calls = {} },
+            next_position = function() return 1 end,
+        }
+        text, err = agent:chat("继续处理", function() end, next_run)
         assert.is_nil(err)
         assert.are.equal("最终回答", text)
         assert.are.equal(1, effects)
-        assert.are.equal(1, #request.assistant.tool_calls)
         assert.are.equal(1, loads)
     end)
 
@@ -167,16 +175,15 @@ describe("Agent 工具循环检查点", function()
         assert.are.equal(2, loads)
     end)
 
-    it("首轮读取规则失败后修复重试，不复用上个失败任务", function()
+    it("首轮读取规则失败后修复再提问，重新读取规则且不携带失败任务", function()
         model = function() return nil, "上个任务失败" end
         assert.is_nil(agent:chat("上个任务", function() end, request))
         assert.is_false(agent.project_loaded)
         load_error = "规则读取失败"
         assert.is_nil(agent:chat("本次任务", function() end, request))
-        assert.is_nil(agent.turn)
+        assert.is_false(agent.project_loaded)
         load_error = nil
         set_rules("修复规则")
-        request.retry = true
         model = function(_, input)
             assert.are.equal("本次任务", input[#input].content)
             assert.is_false(has_text(input, "上个任务"))

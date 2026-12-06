@@ -17,8 +17,6 @@
         "server/app_center/src/service",
         "server/agent/src/lualib",
         "server/agent/src/service",
-        "server/agent/3rd/lua-openai",
-        "server/agent/3rd/tableshape",
         "${3rd}/skynet/library",
         "${3rd}/busted/library",
         "${3rd}/luassert/library",

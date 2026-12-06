@@ -344,7 +344,14 @@ class Turn {
         for (const id of Object.keys(this.state.drafts)) {
             if (id && !this.state.sessions[id]) delete this.state.drafts[id];
         }
-        this.state.cloudProjects = snapshot.cloud_projects ?? [];
+        this.state.cloudProjects = this.state.projects
+            .filter(
+                (
+                    project,
+                ): project is typeof project & { cloud_project: string } =>
+                    !project.removed && Boolean(project.cloud_project),
+            )
+            .map((project) => project.cloud_project);
         this.state.models = snapshot.models;
         this.state.defaultModelId = snapshot.default_model_id;
         if (
@@ -1113,6 +1120,7 @@ export function reduceAgent(
                 if (!state.models.some((model) => model.id === modelId))
                     throw Error("原模型不可用，请重新选择");
                 const last = session?.session.messages.at(-1);
+                const previousUser = session?.session.messages.at(-2);
                 const retry = command.type === "chat.retry";
                 if (
                     retry &&
@@ -1128,6 +1136,12 @@ export function reduceAgent(
                         body.runId !== last!.run_id)
                 )
                     throw Error("失败轮次已变化，请重新选择重试");
+                const retryText =
+                    retry && previousUser?.role === 1
+                        ? previousUser.content
+                        : "";
+                if (retry && !retryText.trim())
+                    throw Error("无法找到原提问内容，请重新输入");
                 if (!session && (!selectedProject || creatingProject(state)))
                     throw Error("请先选择项目");
                 if (!retry && !text.trim()) throw Error("请输入消息");
@@ -1137,8 +1151,7 @@ export function reduceAgent(
                     "AgentChatReq",
                     {
                         session_id: state.selectedId,
-                        text: retry ? "" : text,
-                        retry_run_id: retry ? last!.run_id : "",
+                        text: retry ? retryText : text,
                         model_id: modelId,
                         ...(!session
                             ? {

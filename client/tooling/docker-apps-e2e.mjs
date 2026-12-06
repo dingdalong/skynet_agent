@@ -1270,7 +1270,12 @@ try {
     assert.equal(sessions["has-result"].session.title, "恢复检查");
     assert.ok(!sessions["has-result"].read_only);
     assert.equal(sessions["has-result"].cloud_project, projectName);
-    assert.deepEqual(restoredSnapshot.cloud_projects, [projectName]);
+    assert.deepEqual(
+        restoredSnapshot.projects
+            .filter((item) => !item.removed)
+            .map((item) => item.cloud_project),
+        [projectName],
+    );
     assert.equal(
         restoredSnapshot.chat_sessions.find(
             (item) => item.session.id === "has-result",

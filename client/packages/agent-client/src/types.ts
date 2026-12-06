@@ -93,7 +93,6 @@ export interface AgentProject {
 }
 export interface AgentSnapshot {
     projects?: AgentProject[];
-    cloud_projects?: string[];
     user_id: string;
     username: string;
     chat_sessions: ChatSession[];
