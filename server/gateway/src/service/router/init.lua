@@ -2,7 +2,6 @@ local class = require("class")
 local skynet = require("skynet")
 local queue = require("skynet.queue")
 local cluster = require("skynet.cluster")
-local crypt = require("skynet.crypt")
 local nodes = require("network.nodes")
 local rpc = require("rpc")
 local log = require("log")
@@ -61,7 +60,6 @@ local PLATFORM_REQUESTS = {
 ---@field user_manager integer? 本机 .user_manager 服务地址
 ---@field center integer? App Center 集群代理
 ---@field key string? 集群共享密钥
----@field boot string? 本次 Gateway 启动代次
 ---@field epoch string? App Center 当前纪元
 ---@field version integer 已安装的路由快照版本号
 ---@field refresh boolean 是否存在未建连应用需在下次目录心跳重拉
@@ -101,7 +99,6 @@ function Router:ctor()
     self.user_manager = nil
     self.center = nil
     self.key = nil
-    self.boot = nil
     self.epoch = nil
     self.version = 0
     self.refresh = false
@@ -134,17 +131,19 @@ function Router:_install(snapshot)
         local id = definition.app_id
         assert(not apps[id] and Frame.valid_app(id), "应用目录无效")
         local app = table.copy(definition)
-        if id ~= "app-center" then
-            if app.endpoint then
-                local ok, address = self:_resolve_proxy(id, app.endpoint)
-                if ok then
-                    app.address = address
-                else
-                    app.enabled, app.notification, refresh = false, app.offline_notification, true
-                end
+        if id == "app-center" then
+            app.address = self.center
+            app.key = self.key
+            app.no_timeout = true
+        elseif app.endpoint then
+            local ok, address = self:_resolve_proxy(id, app.endpoint)
+            if ok then
+                app.address = address
             else
-                self.proxies[id] = nil
+                app.enabled, app.notification, refresh = false, app.offline_notification, true
             end
+        else
+            self.proxies[id] = nil
         end
         apps[id] = app
         local previous = self.apps[id]
@@ -219,7 +218,7 @@ function Router:_poll_directory()
     self:_prune_revoked()
     local epoch = self.epoch
     local revision = self.refresh and 0 or self.version
-    local result, next_snapshot = rpc.call(self.center, "directory", self.key, self.boot, epoch, revision)
+    local result, next_snapshot = rpc.call(self.center, "directory", self.key, epoch, revision)
     if result == error_code.succ and next_snapshot and epoch == self.epoch then
         self:_apply(next_snapshot)
     end
@@ -228,7 +227,7 @@ end
 function Router:init()
     self.codec:init("user-management")
     self.user_manager = skynet.localname(".user_manager")
-    self.key, self.boot = nodes.key(), crypt.hexencode(crypt.randomkey())
+    self.key = nodes.key()
     cluster.register("gateway")
     local deadline = skynet.now() + 1500
     local snapshot
@@ -236,7 +235,7 @@ function Router:init()
         local ok, address = pcall(cluster.proxy, "center", "@center")
         if ok then
             self.center = address
-            local code, directory = rpc.call(self.center, "directory", self.key, self.boot)
+            local code, directory = rpc.call(self.center, "directory", self.key)
             if code == error_code.succ then snapshot = directory end
         end
         if not snapshot then skynet.sleep(20) end
@@ -272,8 +271,8 @@ function Router:close()
     return true
 end
 
-function Router:update(_, key, boot, snapshot)
-    assert(key == self.key and boot == self.boot)
+function Router:update(_, key, snapshot)
+    assert(key == self.key)
     if self.epoch ~= snapshot.epoch then return false end
     return self:_apply(snapshot)
 end
@@ -290,12 +289,6 @@ function Router:_detach_connection(user, id, state)
     end
     if not next(user.connections) then
         self.users[user.identity.username] = nil
-    end
-    for app_id, generation in pairs(state.targets) do
-        local app = self.apps[app_id]
-        if app_id ~= "app-center" and app and app.address and app.generation == generation then
-            rpc.send(app.address, "disconnect", app.key, generation, user.identity, id)
-        end
     end
 end
 
@@ -454,9 +447,7 @@ function Router:handle_request(context, username, id, message_id, app_id, body)
     end
     local app = self.apps[app_id]
     if not app then return failed(error_code.invalid_param, "未知应用") end
-    local draining = app.transition == "disabling" or app.transition == "disable_failed"
-    local has_target = app_id == "app-center" and self.center ~= nil or app.address ~= nil
-    if not has_target or (not app.enabled and not (draining and state.targets[app_id] == app.generation)) then
+    if not app.address or not app.enabled then
         return failed(error_code.server_busy, "应用服务已下线")
     end
     local request_identity = {
@@ -466,11 +457,10 @@ function Router:handle_request(context, username, id, message_id, app_id, body)
     }
     state.targets[app_id] = app.generation
     local code, result
-    if app_id == "app-center" then
-        code, result = rpc.call_no_timeout(self.center, "request", self.key, self.boot,
-            app.generation, request_identity, id, body)
+    if app.no_timeout then
+        code, result = rpc.call_no_timeout(app.address, "request", app.key, app.generation, request_identity, body)
     else
-        code, result = rpc.call(app.address, "request", app.key, app.generation, request_identity, id, body, draining)
+        code, result = rpc.call_timeout(1500, app.address, "request", app.key, app.generation, request_identity, body)
     end
     if self.users[username] ~= user or user.connections[id] ~= state then return end
     local current = self.apps[app_id]
@@ -509,11 +499,11 @@ function Router:session_expired(context, username, session_id)
     if user then self:_close_session(user, session_id, "登录会话已过期，请重新登录") end
 end
 
-function Router:_deliver_notification(app_id, generation, username, body, connection_id)
+function Router:_deliver_notification(app_id, generation, username, body)
     local user = self.users[username]
     if not user then return end
     for id, state in pairs(user.connections) do
-        if state.targets[app_id] == generation and (not connection_id or id == connection_id) then
+        if state.targets[app_id] == generation then
             rpc.send(state.websocket, "send_response", id, 0, app_id, Frame.notification, body)
         end
     end
@@ -527,7 +517,7 @@ function Router:publish_batch(_, app_id, generation, key, items)
     end
     for _, item in ipairs(items) do
         if type(item) == "table" and type(item.username) == "string" and type(item.body) == "string" then
-            self:_deliver_notification(app_id, generation, item.username, item.body, item.connection)
+            self:_deliver_notification(app_id, generation, item.username, item.body)
         end
     end
     return true

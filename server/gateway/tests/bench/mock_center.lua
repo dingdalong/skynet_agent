@@ -25,7 +25,7 @@ skynet.start(function()
     }
     skynet.dispatch("lua", function(_, _, cmd, ...)
         if cmd == "directory" then
-            local _, _, _, rev = ...
+            local _, _, rev = ...
             if rev == snapshot.revision then
                 skynet.ret(skynet.pack(error_code.succ, nil))
             else

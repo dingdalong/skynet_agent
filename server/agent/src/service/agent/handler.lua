@@ -46,12 +46,12 @@ function REQUEST:AgentPreferenceSetReq(args)
     return { ret = error_code.succ, model_id = args.model_id }
 end
 
-function REQUEST:AgentModelProviderGetReq(_, _, administrator)
+function REQUEST:AgentModelProviderGetReq(_, administrator)
     return { ret = error_code.succ, model_provider = administrator and Provider.admin_view(self.model_provider) or nil }
 end
 
 -- 日志只记录账号、版本和清单规模，不记录地址与密钥。
-function REQUEST:AgentModelProviderSetReq(args, _, administrator)
+function REQUEST:AgentModelProviderSetReq(args, administrator)
     local user = self.identity.user_id
     if not administrator then return { ret = error_code.fail, error = { message = "需要 Agent 管理员权限" } } end
     local base = args.revision or ""
@@ -109,12 +109,12 @@ function REQUEST:AgentStorageUsageReq()
     return { ret = error_code.call_fail, error = { message = "云端项目用量统计未完成，请重试", retryable = true } }
 end
 
-function REQUEST:AgentStoragePolicyGetReq(_, _, administrator)
+function REQUEST:AgentStoragePolicyGetReq(_, administrator)
     if not administrator then return { ret = error_code.succ } end
     return { ret = error_code.succ, storage_limit = require("agent.storage").policy() }
 end
 
-function REQUEST:AgentStoragePolicySetReq(args, _, administrator)
+function REQUEST:AgentStoragePolicySetReq(args, administrator)
     if not administrator then
         return { ret = error_code.fail, error = { message = "需要 Agent 管理员权限" } }
     end

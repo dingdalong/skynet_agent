@@ -110,10 +110,29 @@ describe("应用中心公开目录", function()
 
     it("网关重连取得完整路由，同代次相同版本无需重传", function()
         center.key, center.epoch, center.gateway = "key", "epoch", 81
-        assert.are.equal("epoch", center:directory({}, "key", "boot").epoch)
-        assert.is_nil(center:directory({}, "key", "boot", "epoch", 0))
-        assert.is_table(center:directory({}, "key", "next"))
-        assert.are.equal("next", center.boot)
+        assert.are.equal("epoch", center:directory({}, "key").epoch)
+        assert.is_nil(center:directory({}, "key", "epoch", 0))
+        assert.is_table(center:directory({}, "key", "other", 0))
+        assert.is_table(center:directory({}, "key", "epoch", 99))
+    end)
+
+    it("request 使用统一签名并单次同步推送目录变更，无自旋等待", function()
+        local pushed = {}
+        package.loaded.rpc.call = function(addr, command, key, snapshot)
+            pushed[#pushed + 1] = { addr = addr, command = command, key = key, revision = snapshot.revision }
+            return error_code.call_fail
+        end
+        center.key, center.epoch, center.gateway = "key", "epoch", 81
+        center:_sync()
+        assert.are.equal(1, #pushed)
+        assert.are.equal("update", pushed[1].command)
+        assert.are.equal("key", pushed[1].key)
+
+        local body = center.codec:encode_body("AppCenterListReq", {})
+        local raw = center:request({}, "key", "epoch", { username = "alice", user_id = "u1" }, body)
+        local name, decoded = center.codec:decode_body(raw, "Res")
+        assert.are.equal("AppCenterListRes", name)
+        assert.are.equal(error_code.succ, decoded.ret)
     end)
 
     it("拒绝未知、停用和启动凭据不匹配的实例注册；合法注册返回 Gateway 集群地址并刷新心跳", function()
@@ -173,7 +192,7 @@ describe("应用中心公开目录", function()
         assert.is_true(center:close())
         assert.is_true(center.freezing)
         assert.is_true(center.closed)
-        assert.are.equal("epoch", center:directory({}, "key", "boot").epoch)
+        assert.are.equal("epoch", center:directory({}, "key").epoch)
         local denied = center:submit({}, center.key, { app_id = "echo", name = "Echo" })
         assert.are.equal(error_code.fail, denied.ret)
         assert.are.equal("节点正在关闭", denied.error.message)

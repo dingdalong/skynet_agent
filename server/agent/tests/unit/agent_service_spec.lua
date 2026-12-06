@@ -193,20 +193,19 @@ describe("Agent 应用服务、会话与持久化", function()
         return { username = name, user_id = "id-" .. name }
     end
 
-    local function request(name, args, username, connection)
-        return instance:handle_request({ source = 10 }, identity_of(username or "alice"), connection or "a", name,
-            args or {})
+    local function request(name, args, username)
+        return instance:handle_request({ source = 10 }, identity_of(username or "alice"), name, args or {})
     end
 
-    local function open(connection, username)
-        return request("AgentSnapshotReq", {}, username, connection).snapshot
+    local function open(_, username)
+        return request("AgentSnapshotReq", {}, username).snapshot
     end
 
-    local function send(session_id, text, username, connection, extra)
+    local function send(session_id, text, username, _, extra)
         local args = extra or {}
         args.session_id, args.text = session_id, text
         if not session_id or session_id == "" then args.cloud_project = args.cloud_project or "项目" end
-        return request("AgentChatReq", args, username, connection)
+        return request("AgentChatReq", args, username)
     end
 
     local function first(text, extra)
@@ -346,7 +345,7 @@ describe("Agent 应用服务、会话与持久化", function()
         local saved = require("agent.session"):new(app, "test", "saved")
         app.sessions[saved.id] = saved
         local function history()
-            return app:handle_request("a", "AgentSessionHistoryReq", { session_id = saved.id })
+            return app:handle_request("AgentSessionHistoryReq", { session_id = saved.id })
         end
         provider_unavailable = true
         local failed = history()
@@ -396,7 +395,6 @@ describe("Agent 应用服务、会话与持久化", function()
         open("a", "alice")
         local created = first()
         assert.are.equal(enum.message_status.streaming, created.messages[2].status)
-        instance:disconnect({ source = 10 }, identity_of("alice"), "a")
         assert.is_true(coroutine.resume(tasks[1]))
         local restored = open("b", "alice")
         assert.same({}, restored.chat_sessions[1].session.messages)
@@ -406,21 +404,20 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal("回答", session.messages[2].content)
     end)
 
-    it("应用只接受本节点入口绑定的身份和断线事件，并隔离不同用户", function()
+    it("应用只接受本节点入口绑定的身份，并隔离不同用户", function()
         local identity = identity_of("alice")
         local function snapshot(source, user)
-            return instance:handle_request({ source = source }, user, "a", "AgentSnapshotReq", {})
+            return instance:handle_request({ source = source }, user, "AgentSnapshotReq", {})
         end
         assert.has_error(function() snapshot(11, identity) end)
         assert.is_nil(apps.alice)
         assert.are.equal(error_code.succ, snapshot(10, identity).ret)
         assert.has_error(function() snapshot(10, { username = "alice", user_id = "other" }) end)
-        assert.has_error(function() instance:disconnect({ source = 11 }, identity, "a") end)
         local bob = identity_of("bob")
         assert.are.equal(error_code.succ, snapshot(10, bob).ret)
         local created = send(nil, "共享", "alice", "a").chat_session.session
         assert.are.equal(error_code.fail, send(created.id, "越权", "bob", "a").ret)
-        instance:disconnect({ source = 10 }, bob, "a")
+        assert.is_nil(instance.commands.disconnect)
         assert.is_nil(apps.alice.connections)
     end)
 

@@ -133,8 +133,8 @@ function App:snapshot(cursor)
     return result
 end
 
-function App:publish(name, args, id)
-    return rpc.send(self.router, "publish", self.identity.username, name, args, id)
+function App:publish(name, args)
+    return rpc.send(self.router, "publish", self.identity.username, name, args)
 end
 
 ---@param args table
@@ -208,7 +208,7 @@ local needs_provider = {
     AgentPreferenceSetReq = true,
 }
 
-function App:handle_request(id, name, args, administrator)
+function App:handle_request(name, args, administrator)
     local method = assert(handler.REQUEST[name], "未知 Agent 请求")
     local first_history = name == "AgentSessionHistoryReq" and not self.model_provider_loaded
     if first_history or needs_provider[name]
@@ -224,7 +224,7 @@ function App:handle_request(id, name, args, administrator)
             return failure(error_code.server_busy, "应用服务已下线", true)
         end
     end
-    return method(self, args, id, administrator == true)
+    return method(self, args, administrator == true)
 end
 
 return App

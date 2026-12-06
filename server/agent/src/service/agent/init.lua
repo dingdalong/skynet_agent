@@ -17,10 +17,9 @@ local queue = require("skynet.queue")
 
 AgentService.commands = {
     handle_request = true,
-    disconnect = true,
     drain = true,
 }
-AgentService.closing_commands = { disconnect = true, handle_request = true }
+AgentService.closing_commands = { handle_request = true }
 
 function AgentService:ctor()
     self.users = {}
@@ -45,16 +44,16 @@ function AgentService:_user(identity, source)
     return app
 end
 
-function AgentService:handle_request(context, identity, id, name, args, draining)
+function AgentService:handle_request(context, identity, name, args)
     self:_user(identity, context.source)
     local key = identity.user_id
     self.locks[key] = self.locks[key] or queue()
-    return self.locks[key](self._handle, self, context, identity, id, name, args, draining)
+    return self.locks[key](self._handle, self, context, identity, name, args)
 end
 
-function AgentService:_handle(context, identity, id, name, args, draining)
+function AgentService:_handle(context, identity, name, args)
     local app = self:_user(identity, context.source)
-    if draining or not self.available then
+    if not self.available then
         return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
     end
     if not app then
@@ -87,17 +86,13 @@ function AgentService:_handle(context, identity, id, name, args, draining)
             return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
         end
     end
-    local ok, result = pcall(app.handle_request, app, id, name, args, identity.administrator)
+    local ok, result = pcall(app.handle_request, app, name, args, identity.administrator)
     if ok then return result end
     log.info("agent", "request", "请求未确认 name=%s", name)
     return {
         ret = error_code.call_fail,
         error = { message = "操作未确认，请重新同步并重试", retryable = true }
     }
-end
-
-function AgentService:disconnect(context, identity)
-    self:_user(identity, context.source)
 end
 
 function AgentService:close()

@@ -20,9 +20,6 @@ local CATALOG_PAGE_MAX_BYTES = 64 * 1024
 ---@field key string?
 ---@field epoch string?
 ---@field gateway integer?
----@field boot string?
----@field gateway_seen integer
----@field acknowledged integer
 ---@field documents table<string, table>
 ---@field locks table
 ---@field reconciling table
@@ -48,8 +45,7 @@ Center.closing_commands = {
 
 function Center:ctor()
     self.apps = {}
-    self.key, self.epoch, self.gateway, self.boot = nil, nil, nil, nil
-    self.gateway_seen, self.acknowledged = 0, 0
+    self.key, self.epoch, self.gateway = nil, nil, nil
     self.documents, self.locks, self.reconciling, self.uncertain, self.retired = {}, {}, {}, {}, {}
     self.revision = 0
     self.closed = false
@@ -163,29 +159,16 @@ function Center:_desired(app)
     return doc and doc.approved and not doc.removed and doc.desired
 end
 
-function Center:directory(_, key, boot, epoch, revision)
-    assert(key == self.key and type(boot) == "string")
+function Center:directory(_, key, epoch, revision)
+    assert(key == self.key)
     if not self.gateway then self.gateway = cluster.proxy("gateway", "@gateway") end
-    if self.boot ~= boot then
-        self.boot, self.acknowledged = boot, 0
-    end
-    self.gateway_seen = skynet.now()
-    if epoch == self.epoch then self.acknowledged = math.max(self.acknowledged, revision) end
     if epoch ~= self.epoch or revision ~= self.revision then return self:_snapshot() end
 end
 
-function Center:_sync(wait)
+function Center:_sync()
     self.revision = self.revision + 1
-    local revision = self.revision
-    local boot = self.boot
-    if boot and skynet.now() - self.gateway_seen < 500 then
-        local code, applied = rpc.call(self.gateway, "update", self.key, boot, self:_snapshot())
-        if code == error_code.succ and applied and boot == self.boot then
-            self.acknowledged = math.max(self.acknowledged, revision)
-        end
-        while wait and boot == self.boot and self.acknowledged < revision and skynet.now() - self.gateway_seen < 500 do
-            skynet.sleep(5)
-        end
+    if self.gateway then
+        rpc.call(self.gateway, "update", self.key, self:_snapshot())
     end
 end
 
@@ -219,10 +202,10 @@ function Center:_set(app, enabled)
     if enabled and app.enabled and not app.transition then return end
     app.transition = enabled and "enabling" or "disabling"
     app.enabled = false
-    self:_sync(true)
+    self:_sync()
     if enabled then Deployment.start(self, app) else Deployment.stop(self, app) end
     app.transition, app.checked = nil, true
-    self:_sync(true)
+    self:_sync()
 end
 
 local function failure(message, retryable)
@@ -421,8 +404,8 @@ function Center:_change(app, enabled)
     return response
 end
 
-function Center:request(_, key, boot, generation, identity, _, body)
-    assert(key == self.key and boot == self.boot and generation == self.epoch, "无效的目录请求")
+function Center:request(_, key, generation, identity, body)
+    assert(key == self.key and generation == self.epoch, "无效的目录请求")
     local name, args = self.codec:decode_body(body, "Req")
     local response = self:handle_request(identity, name, args)
     return self.codec:encode_body(name:gsub("Req$", "Res"), response)

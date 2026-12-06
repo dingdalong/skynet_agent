@@ -105,26 +105,21 @@ describe("网关单实例 .router 路由服务", function()
                         }
                     end
                     if command == "request" then
+                        local key, generation, identity, body = ...
                         if address == 80 then
-                            local key, boot, generation, identity, conn_id, body = ...
                             center_requests[#center_requests + 1] = {
                                 key = key,
-                                boot = boot,
                                 generation = generation,
                                 identity = identity,
-                                conn_id = conn_id,
                                 body = body,
                             }
                             return error_code.succ, "center:" .. body
                         end
-                        local key, generation, identity, conn_id, body, draining = ...
                         app_requests[#app_requests + 1] = {
                             address = address,
                             generation = generation,
                             identity = identity,
-                            conn_id = conn_id,
                             body = body,
-                            draining = draining,
                             key = key,
                         }
                         return error_code.succ, "reply:" .. body
@@ -196,7 +191,7 @@ describe("网关单实例 .router 路由服务", function()
         assert.are.equal(1, #proxy_calls)
         assert.same({ id = "echo", endpoint = "127.0.0.1:21001" }, proxy_calls[1])
         -- 相同 endpoint 的新版本快照直接复用原代理。
-        assert.is_true(service:update({}, "cluster-key", "boot", {
+        assert.is_true(service:update({}, "cluster-key", {
             epoch = "e1",
             revision = 2,
             apps = {
@@ -206,14 +201,24 @@ describe("网关单实例 .router 路由服务", function()
                     endpoint = "127.0.0.1:21001",
                     generation = "gen-1",
                     enabled = false,
+                    transition = "disabling",
                     key = "app-key",
                     notification = "ntf-echo-off",
                 },
             },
         }))
         assert.are.equal(1, #proxy_calls)
+        -- 停用排空期的新请求在网关当场拒绝，不再跨节点转发。
+        open_conn("alice", "c-drain")
+        service.users.alice.connections["c-drain"].targets.echo = "gen-1"
+        events = {}
+        service:handle_request({ source = 100 }, "alice", "c-drain", 1, "echo", "blocked")
+        assert.are.equal(0, #app_requests)
+        assert.are.equal(Frame.routing_error, events[#events].kind)
+        assert.are.equal(error_code.server_busy, events[#events].body.ret)
+
         -- 端口变化时才重建代理。
-        assert.is_true(service:update({}, "cluster-key", "boot", {
+        assert.is_true(service:update({}, "cluster-key", {
             epoch = "e1",
             revision = 3,
             apps = {
@@ -331,8 +336,8 @@ describe("网关单实例 .router 路由服务", function()
             if event.command == "close_connection" then closed_ids[event.args[1]] = true end
         end
         assert.same({ c1 = true, c2 = true }, closed_ids)
-        -- c1、c2 已立即摘除并通知应用断开，排队请求不再执行。
-        assert.are.equal(1, #disconnects)
+        -- c1、c2 已立即摘除，应用不感知单连接故不发跨节点 disconnect，排队请求不再执行。
+        assert.are.equal(0, #disconnects)
         local before = #app_requests
         service:handle_request({ source = 100 }, "alice", "c1", 2, "echo", "queued")
         assert.are.equal(before, #app_requests)
@@ -342,7 +347,7 @@ describe("网关单实例 .router 路由服务", function()
 
         -- websocket 随后上报的 disconnect 幂等无副作用；支持仅传 connection_id 清理。
         service:disconnect({ source = 100 }, "alice", "c1")
-        assert.are.equal(1, #disconnects)
+        assert.are.equal(0, #disconnects)
         service:disconnect({ source = 100 }, nil, "c3")
         assert.is_nil(service.users.alice)
     end)
@@ -367,11 +372,9 @@ describe("网关单实例 .router 路由服务", function()
         assert.are.equal(0, #events)
 
         assert.is_true(service:publish_batch({}, "echo", "gen-1", "app-key", {
-            { username = "alice",   body = "skip-unbound", connection = "c3" },
             { username = "alice",   body = "n1" },
             { username = "offline", body = "ignored" },
-            { username = "bob",     body = "n2",           connection = "c2" },
-            { username = "bob",     body = "n3",           connection = "other" },
+            { username = "bob",     body = "n2" },
         }))
         assert.are.equal(2, #events)
         assert.are.equal("c1", events[1].id)
