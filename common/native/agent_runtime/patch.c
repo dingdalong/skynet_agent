@@ -97,7 +97,7 @@ static int mkdirs(const char *path) {
     free(p);
     return 0;
 }
-static char *target(const char *path, const char *root, int escalated) {
+static char *target(const char *path, const char *root) {
     char *parts = strdup(path);
     if (!parts)
         return NULL;
@@ -119,7 +119,7 @@ static char *target(const char *path, const char *root, int escalated) {
     if (!result)
         return NULL;
     struct stat st;
-    if ((!escalated && !ar_inside(result, root)) || (!lstat(result, &st) && S_ISLNK(st.st_mode))) {
+    if (!ar_inside(result, root) || (!lstat(result, &st) && S_ISLNK(st.st_mode))) {
         free(result);
         errno = EACCES;
         return NULL;
@@ -177,7 +177,7 @@ static void append_diff(ar_buffer *output, const Operation *op) {
     quoted(output, op->diff);
     puts_buffer(output, "}");
 }
-static char *patch_run(const char *text, const char *root, int escalated, int apply) {
+static char *patch_run(const char *text, const char *root, int apply) {
     Lines patch = {0}, changed = {0};
     ar_buffer diffs = {0};
     Operation *ops = NULL;
@@ -219,7 +219,7 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
         memset(op, 0, sizeof(*op));
         op->action = action;
         op->display_path = path;
-        op->path = target(path, root, escalated);
+        op->path = target(path, root);
         if (!op->path) {
             error = "补丁路径无效或越界";
             goto done;
@@ -230,7 +230,7 @@ static char *patch_run(const char *text, const char *root, int escalated, int ap
                 goto done;
             }
             op->display_move = patch.items[i++] + 13;
-            op->move = target(op->display_move, root, escalated);
+            op->move = target(op->display_move, root);
             if (!op->move) {
                 error = "移动路径无效或越界";
                 goto done;
@@ -502,9 +502,9 @@ done:;
     return finish(&json);
 }
 
-char *ar_patch(const char *text, const char *root, int escalated) {
-    return patch_run(text, root, escalated, 1);
+char *ar_patch(const char *text, const char *root) {
+    return patch_run(text, root, 1);
 }
-char *ar_prepare_patch(const char *text, const char *root, int escalated) {
-    return patch_run(text, root, escalated, 0);
+char *ar_prepare_patch(const char *text, const char *root) {
+    return patch_run(text, root, 0);
 }

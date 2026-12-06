@@ -15,11 +15,15 @@ local Run = require("agent.run")
 ---@field error? string|table
 ---@field message? string
 
+local MAX_BUFFER_BYTES = 1024 * 1024
+local MAX_EVENT_BYTES = 1024 * 1024
+
 ---@class agent.llm.openai.sse.Parser
 ---@field new fun(self: agent.llm.openai.sse.Parser, on_event: fun(event: agent.llm.openai.sse.Event)): agent.llm.openai.sse.Parser
 ---@field on_event fun(event: agent.llm.openai.sse.Event)
 ---@field buffer string
 ---@field data_lines string[]
+---@field data_bytes integer
 ---@field event_name string?
 ---@field finished boolean
 
@@ -36,6 +40,7 @@ local function dispatch(parser)
 
     local data = table.concat(parser.data_lines, "\n")
     parser.data_lines = {}
+    parser.data_bytes = 0
 
     if data ~= "[DONE]" then
         local ok, event = pcall(cjson.decode, data)
@@ -76,6 +81,10 @@ local function process_line(parser, line)
     end
 
     if field == "data" then
+        parser.data_bytes = parser.data_bytes + #value + 1
+        if parser.data_bytes > MAX_EVENT_BYTES then
+            error(Run.error("llm_sse_too_large", "SSE 事件体超过大小上限"), 0)
+        end
         parser.data_lines[#parser.data_lines + 1] = value
     elseif field == "event" then
         parser.event_name = value
@@ -116,8 +125,14 @@ function sse.Parser:feed(chunk, err)
         return chunk
     end
     if chunk then
+        if #self.buffer + #chunk > MAX_BUFFER_BYTES then
+            error(Run.error("llm_sse_too_large", "SSE 流缓冲超过大小上限"), 0)
+        end
         self.buffer = self.buffer .. chunk
         consume_lines(self)
+        if #self.buffer > MAX_BUFFER_BYTES then
+            error(Run.error("llm_sse_too_large", "SSE 流单行超过大小上限"), 0)
+        end
     else
         self.finished = true
         if self.buffer:sub(-1) == "\r" then
@@ -138,6 +153,7 @@ function sse.Parser:ctor(on_event)
     self.on_event = on_event
     self.buffer = ""
     self.data_lines = {}
+    self.data_bytes = 0
     self.event_name = nil
     self.finished = false
 end

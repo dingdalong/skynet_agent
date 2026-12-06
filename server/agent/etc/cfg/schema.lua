@@ -38,6 +38,20 @@ function Schema.validate(config, loader)
     local tools = loader.table_field(agent.tools, "agent.tools")
     loader.string_field(tools.broker_socket, "agent.tools.broker_socket")
     loader.string_field(tools.workspace_root, "agent.tools.workspace_root")
+    if tools.tcp_ports ~= nil then
+        local raw = loader.string_field(tools.tcp_ports, "agent.tools.tcp_ports")
+        local blocked = { [18000] = true, [18081] = true, [18082] = true, [18083] = true }
+        local pos = 1
+        while true do
+            local comma = raw:find(",", pos, true)
+            local token = comma and raw:sub(pos, comma - 1) or raw:sub(pos)
+            local port = token:match("^%d+$") and math.tointeger(token) or nil
+            assert(port and port >= 1 and port <= 65535 and not blocked[port],
+                "服务器配置 agent.tools.tcp_ports 包含无效或保留端口")
+            if not comma then break end
+            pos = comma + 1
+        end
+    end
     loader.integer_field(tools.timeout_ms, "agent.tools.timeout_ms", 1, 3600000)
     loader.integer_field(tools.max_processes, "agent.tools.max_processes", 1, 64)
     loader.integer_field(tools.max_output_bytes, "agent.tools.max_output_bytes", 4096, 4194304)

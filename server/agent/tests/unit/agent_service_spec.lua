@@ -644,7 +644,12 @@ describe("Agent 应用服务、会话与持久化", function()
                 { position = 5, text = "答" },
             },
         })
-        require("rpc").call_timeout = function(_, _, command)
+        local healed_meta
+        require("rpc").call_timeout = function(_, _, command, collection, _, fields)
+            if command == "store_fields" and collection == "sessions" then
+                healed_meta = fields
+                return error_code.succ, 1
+            end
             assert.are.equal("find_page", command)
             return error_code.succ, { rows = rows }
         end
@@ -653,6 +658,10 @@ describe("Agent 应用服务、会话与持久化", function()
         local answer = restored.messages[2]
         assert.are.equal(#rows, restored.sequence)
         assert.is_false(restored.read_only)
+        assert.is_true(restored.project_loaded)
+        assert.are.equal(1, healed_meta.schema_version)
+        assert.are.equal("项目", healed_meta.cloud_project)
+        assert.are.equal("test", healed_meta.model_id)
         assert.are.equal("问题", restored.messages[1].content)
         assert.are.equal("答复", answer.content)
         assert.are.equal("主助手分析", answer.reasoning[1].text)
@@ -670,6 +679,65 @@ describe("Agent 应用服务、会话与持久化", function()
         end
         assert.are.same({ { position = 5, text = "答" }, { position = 6, text = "复" } }, answer.replies)
         assert.matches("未授权", restored.saved_context[3].output)
+
+        -- 首轮仅写入 ask 即崩溃恢复时，project_loaded 保持 false，避免后续永久漏读 AGENTS.md。
+        local ask_only = { rows[1] }
+        require("rpc").call_timeout = function(_, _, command, collection)
+            if command == "store_fields" and collection == "sessions" then return error_code.succ, 1 end
+            assert.are.equal("find_page", command)
+            return error_code.succ, { rows = ask_only }
+        end
+        require("agent.persistence").reload(app, restored)
+        local crash_restored = app.sessions[session.id]
+        assert.is_false(crash_restored.project_loaded)
+        crash_restored:open_agent()
+        assert.is_false(crash_restored.agent.project_loaded)
+    end)
+
+    it("模型切换、结束与删除会话维护完整元数据，且删除未加载会话不重放历史", function()
+        open("a", "alice")
+        local created = first("元数据测试")
+        local session = apps.alice.sessions[created.id]
+        assert.is_true(coroutine.resume(tasks[1]))
+
+        -- finish 写入的 sessions 元数据必须包含完整核心字段。
+        local last_meta
+        for _, write in ipairs(db_writes) do
+            if write.cmd == "store_fields" and write.collection == "sessions" then
+                last_meta = write.arg2
+            end
+        end
+        assert.are.equal(1, last_meta.schema_version)
+        assert.are.equal("项目", last_meta.cloud_project)
+        assert.are.equal("test", last_meta.model_id)
+
+        -- 未加载会话执行删除时直接删库，不触发 find_page 历史重放。
+        session.unloaded = true
+        local orig_call = require("rpc").call_timeout
+        local find_page_called = false
+        require("rpc").call_timeout = function(timeout, addr, cmd, collection, arg1, arg2)
+            if cmd == "find_page" then find_page_called = true end
+            return orig_call(timeout, addr, cmd, collection, arg1, arg2)
+        end
+        local deleted = request("AgentSessionDeleteReq", { session_id = created.id })
+        require("rpc").call_timeout = orig_call
+        assert.are.equal(error_code.succ, deleted.ret)
+        assert.is_false(find_page_called)
+    end)
+
+    it("模型配置读取让出期间服务进入关闭时拒绝启动新任务", function()
+        open("a", "alice")
+        local orig_call = require("rpc").call_timeout
+        require("rpc").call_timeout = function(timeout, addr, cmd, collection, arg1, arg2)
+            if cmd == "find_one" and collection == "app_settings" then
+                instance:close()
+            end
+            return orig_call(timeout, addr, cmd, collection, arg1, arg2)
+        end
+        local res = send(nil, "关服竞态")
+        require("rpc").call_timeout = orig_call
+        assert.are.equal(error_code.server_busy, res.ret)
+        assert.are.equal(0, #tasks)
     end)
 
     it("192 KiB 单帧硬预算：多工具超大展示副本裁剪并标记，通知超限时自动降级为最近 1 条", function()

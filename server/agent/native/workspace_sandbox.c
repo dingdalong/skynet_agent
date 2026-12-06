@@ -14,18 +14,29 @@ static void fail(const char *operation) {
 }
 
 static void allow_tcp_ports(int rules, const char *ports) {
-    while (*ports) {
+    if (!*ports) {
+        fputs("Invalid workspace TCP port\n", stderr);
+        exit(125);
+    }
+    for (;;) {
+        if (*ports < '0' || *ports > '9') {
+            fputs("Invalid workspace TCP port\n", stderr);
+            exit(125);
+        }
         char *end;
+        errno = 0;
         unsigned long number = strtoul(ports, &end, 10);
-        if (end == ports || (*end && *end != ',') || number < 1 || number > 65535 ||
-            number == 18000 || number == 18081 || number == 18082) {
+        if (errno != 0 || end == ports || (*end && *end != ',') || number < 1 || number > 65535 ||
+            number == 18000 || number == 18081 || number == 18082 || number == 18083) {
             fputs("Invalid workspace TCP port\n", stderr);
             exit(125);
         }
         struct landlock_net_port_attr port = {.port = number, .allowed_access = LANDLOCK_ACCESS_NET_CONNECT_TCP};
         if (syscall(SYS_landlock_add_rule, rules, LANDLOCK_RULE_NET_PORT, &port, 0) != 0)
             fail("landlock network");
-        ports = *end ? end + 1 : end;
+        if (!*end)
+            break;
+        ports = end + 1;
     }
 }
 

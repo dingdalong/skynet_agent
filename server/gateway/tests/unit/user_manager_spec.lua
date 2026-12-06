@@ -169,6 +169,7 @@ describe("user_manager 统一会话存储、不透明令牌与分类淘汰", fun
     end
 
     it("缓存 initialized 与 registration_open，经 http_auth status 查询不重复读库", function()
+        assert.is_nil(manager.commands.registration_status)
         local before = db_reads
         assert.same({ ret = error_code.succ, status = "closed" }, manager:http_auth({}, "status"))
         assert.are.equal(before, db_reads)
@@ -208,7 +209,9 @@ describe("user_manager 统一会话存储、不透明令牌与分类淘汰", fun
             "user_permissions_changed",
             "bob",
             { system_role = "user", app_admin_ids = { "agent" } },
+            manager.perm_version,
         }, sent[#sent])
+        assert.is_true(manager.perm_version > bob_ws.perm_version)
     end)
 
     it("持久与临时会话统一落库且只存 SHA-256 摘要，Gateway 重启后均可恢复且不轮换令牌", function()
@@ -359,6 +362,65 @@ describe("user_manager 统一会话存储、不透明令牌与分类淘汰", fun
             assert.are.equal(now_sec, sessions[first.session].last_used_at)
         end
         now_sec = now_sec + 86400
-        assert.are.equal(0, manager:touch_sessions({}, { { id = first.session, last_used_at = now_sec } }))
+        local count, confirmed = manager:touch_sessions({}, { { id = first.session, last_used_at = now_sec } })
+        assert.are.equal(0, count)
+        assert.is_true(confirmed)
+    end)
+
+    it("限制单会话并发票据上限、登出回收权限缓存，且非法 resume 不消耗限流", function()
+        local login = http_login("bob", false)
+        assert.are.equal(error_code.succ, login.ret)
+        assert.is_table(manager.permissions["user-bob"])
+        -- 已有 1 张 host 票据，再签 7 张达到 8 张上限，第 9 张触发限流。
+        for _ = 1, 7 do
+            assert.are.equal(error_code.succ,
+                manager:platform_request({}, login.session, "LoginAgentTicketReq", {}).ret)
+        end
+        local overflow = manager:platform_request({}, login.session, "LoginAgentTicketReq", {})
+        assert.are.equal(error_code.server_busy, overflow.ret)
+        assert.is_true(overflow.error.retryable)
+
+        -- 大量格式错误的 resume 不得消耗全局续期配额。
+        for _ = 1, 150 do
+            local bad = manager:http_auth({}, "resume", { token = "invalid" })
+            assert.are.equal(error_code.fail, bad.ret)
+        end
+        local still_ok = manager:http_auth({}, "logout", { token = login.token })
+        assert.are.equal(error_code.succ, still_ok.ret)
+        assert.is_nil(manager.permissions["user-bob"])
+        assert.is_nil(manager.session_tickets[login.session])
+    end)
+
+    it("会话淘汰先清理已过期记录，不误踢仍在有效期内的会话", function()
+        local active = {}
+        for _ = 1, 5 do
+            now_sec = now_sec + 1
+            local s = http_login("alice", false)
+            assert.are.equal(error_code.succ, s.ret)
+            active[#active + 1] = s.session
+        end
+        -- 写入 30 条已过期记录（总计 35 条 >= 32 上限）。
+        for index = 1, 30 do
+            local expired_id = "sess-expired-" .. index
+            sessions[expired_id] = {
+                _id = expired_id,
+                user_id = "user-alice",
+                username = "alice",
+                persistent = false,
+                token_hash = string.rep("0", 64),
+                created_at = now_sec - 100000,
+                last_used_at = now_sec - 100000,
+                expires_at = now_sec - 10,
+                absolute_expires_at = now_sec - 10,
+            }
+        end
+        now_sec = now_sec + 1
+        local latest = http_login("alice", false)
+        assert.are.equal(error_code.succ, latest.ret)
+        for _, id in ipairs(active) do
+            assert.is_table(sessions[id])
+        end
+        assert.is_table(sessions[latest.session])
+        assert.is_nil(sessions["sess-expired-1"])
     end)
 end)

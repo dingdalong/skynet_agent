@@ -30,7 +30,7 @@ Verified · Seen: 2× (2026-11-04, 2026-11-08)
 
 ### L-009 进程配置由实际消费者读取
 
-`etc.cfg` 在启动时确定渠道配置。把配置和连接回调分开，业务模块读取配置，调用方传递每个实例独有的数据。 [init.lua](../../server/server_template/src/lualib/config/loader.lua)、[编码与协作规范.md](../../server/编码与协作规范.md)
+`etc.cfg` 在启动时结合默认配置、可选覆盖文件与环境变量确定节点配置。把配置和连接回调分开，业务模块读取配置，调用方传递每个实例独有的数据。 [loader.lua](../../server/server_template/src/lualib/config/loader.lua)、[编码与协作规范.md](../../server/编码与协作规范.md)
 
 Verified · Seen: 1× (2026-11-04)
 
@@ -54,7 +54,7 @@ Verified · Seen: 1× (2026-11-05)
 
 ### L-016 登录编排在 websocket 读协程同步完成，握手后才登记连接
 
-连续收到登录和业务帧时，WebSocket 在当前连接的读协程同步完成 `user_manager.login → router.open → LoginRes` 再处理下一帧；握手完成后才登记 `connections`，覆盖建连失败后的释放路径。 [websocket/init.lua](../../server/gateway/src/service/websocket/init.lua)、[websocket_service_spec.lua](../../server/gateway/tests/unit/websocket_service_spec.lua)
+连续收到登录和业务帧时，WebSocket 在当前连接的读协程同步完成 `router.open(ticket, id) → LoginRes`（由 `.router` 向 `.user_manager` 消费票据并加防撤销屏障）再处理下一帧；握手完成后才登记 `connections`，覆盖建连失败后的释放路径。 [websocket/init.lua](../../server/gateway/src/service/websocket/init.lua)、[websocket_service_spec.lua](../../server/gateway/tests/unit/websocket_service_spec.lua)
 
 Verified · Seen: 1× (2026-11-05)
 

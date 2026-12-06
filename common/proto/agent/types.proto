@@ -62,14 +62,13 @@ message PatchFileDiff {
 }
 
 message ToolCall {
-  reserved 15;
-  reserved "reasoning";
+  reserved 6, 15;
+  reserved "permission_mode", "reasoning";
   string id = 1;
   string name = 2;
   string arguments = 3;
   string status = 4;
   string permission_reason = 5;
-  string permission_mode = 6;
   string output = 7;
   optional int32 exit_code = 8;
   bool truncated = 9;

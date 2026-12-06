@@ -424,6 +424,17 @@ export class HostCore {
                 this.#auth = { status: "idle" };
                 this.gateway.close();
                 await this.endAccount();
+            } catch (error) {
+                if (!this.gateway.user) {
+                    this.#auth = {
+                        status: "retry",
+                        url: this.gateway.url,
+                        username: this.#lastUsername,
+                        message: message(error),
+                    };
+                    this.publish();
+                }
+                throw error;
             } finally {
                 this.#loggingOut = false;
             }

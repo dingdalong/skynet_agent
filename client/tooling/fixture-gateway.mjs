@@ -501,7 +501,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                         ? pkg.files[request.path]
                         : null;
                 const offset = Number(request.offset);
-                const size = Math.min(request.max_bytes, 512 * 1024);
+                const size = Math.min(request.max_bytes, 192 * 1024);
                 // catalog-slow 的新版本文件分块迟到，用于验证宿主超时与中途退出不会提交。
                 const stalled =
                     snapshot.username === "catalog-slow" &&
@@ -579,22 +579,30 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "AgentCloudProjectCreateReq") {
-                if (
-                    !snapshot.projects.some(
-                        (item) => item.cloud_project === request.name,
-                    )
-                ) {
-                    snapshot.projects.push({
+                let project = snapshot.projects.find(
+                    (item) => item.cloud_project === request.name,
+                );
+                if (!project) {
+                    project = {
                         id: "project/" + randomUUID(),
                         cloud_project: request.name,
                         display_name: request.name,
                         pinned: false,
                         removed: false,
-                    });
+                    };
+                    snapshot.projects.push(project);
+                } else {
+                    project.removed = false;
                 }
+                send(socket, "AgentProjectsChangedNtf", 0, {});
+                send(socket, "AgentCloudProjectCreatedNtf", 0, {
+                    name: request.name,
+                    project,
+                });
                 send(socket, "AgentCloudProjectCreateRes", requestId, {
                     ret: 1,
                     name: request.name,
+                    project,
                 });
                 return;
             }

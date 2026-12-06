@@ -19,6 +19,10 @@ function Arguments.check_spec(spec, path)
     for name, property in pairs(params.properties) do
         assert(type(name) == "string" and type(property) == "table" and scalar_types[property.type],
             "工具参数类型无效: " .. path .. " " .. tostring(name))
+        if property.enum ~= nil then
+            assert(type(property.enum) == "table" and #property.enum > 0,
+                "工具参数枚举无效: " .. path .. " " .. tostring(name))
+        end
     end
     if params.required ~= nil then
         assert(type(params.required) == "table", "工具必填参数声明无效: " .. path)
@@ -42,6 +46,16 @@ function Arguments.prepare(tool, args, root, config)
         assert(type(value) == (property.type == "integer" and "number" or property.type), "参数类型无效: " .. key)
         if property.type == "integer" then assert(value % 1 == 0, "参数必须为整数: " .. key) end
         if type(value) == "string" then assert(not value:find("%z"), "参数不能包含 NUL") end
+        if type(property.enum) == "table" then
+            local matched = false
+            for _, allowed in ipairs(property.enum) do
+                if allowed == value then
+                    matched = true
+                    break
+                end
+            end
+            assert(matched, "参数值不在允许范围内: " .. key)
+        end
     end
     for _, key in ipairs(spec.parameters.required or {}) do assert(args[key] ~= nil, "缺少工具参数: " .. key) end
     local action = { name = spec.name, args = args, workspace = root }

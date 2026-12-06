@@ -12,12 +12,13 @@ function FakeHttp.new(config)
     }, FakeHttp)
 end
 
-function FakeHttp:as_httpc()
-    local proxy = {}
-    proxy.request_stream = function(...)
-        return self:request_stream(proxy.timeout, ...)
-    end
-    return proxy
+function FakeHttp:as_transport()
+    return {
+        request_stream = function(parsed, method, path, headers, body, deadline)
+            local target = parsed.scheme .. "://" .. parsed.authority
+            return self:request_stream(deadline, method, target, path, nil, headers, body)
+        end,
+    }
 end
 
 function FakeHttp:request_stream(timeout, method, target, path, recv_headers, headers, body)

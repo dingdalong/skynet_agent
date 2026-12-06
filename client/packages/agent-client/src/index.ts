@@ -7,6 +7,7 @@ import {
     type Packet,
 } from "./protocol";
 import type {
+    AgentProject,
     AgentState,
     ChatSession,
     ReasoningBlock,
@@ -19,6 +20,7 @@ import type {
 } from "./types";
 export type * from "./types";
 import {
+    activeCloudProjects,
     isSending,
     draftProject,
     projectPreferenceKey,
@@ -71,7 +73,6 @@ export function initialAgentState(): AgentState {
         syncing: false,
         error: "",
         notice: "",
-        cloudProjects: [],
         projects: [],
         projectPreferences: {},
         cloudStorage: emptyStorage(),
@@ -310,6 +311,18 @@ class Turn {
             }
         }
         this.state.sessions[next.id] = chat;
+        if (
+            keepMessages &&
+            this.state.connection.status === "online" &&
+            next.messages.length === 1 &&
+            (next.message_start ?? 0) > 0 &&
+            !next.run_id &&
+            Object.keys(this.state.connection.pending).length < 16
+        ) {
+            const only = next.messages[0];
+            if (only.role === 2 && only.status === 4 && only.error?.retryable)
+                this.history(next.message_start);
+        }
     }
     snapshot(snapshot: AgentSnapshot, login: boolean) {
         if (
@@ -344,14 +357,6 @@ class Turn {
         for (const id of Object.keys(this.state.drafts)) {
             if (id && !this.state.sessions[id]) delete this.state.drafts[id];
         }
-        this.state.cloudProjects = this.state.projects
-            .filter(
-                (
-                    project,
-                ): project is typeof project & { cloud_project: string } =>
-                    !project.removed && Boolean(project.cloud_project),
-            )
-            .map((project) => project.cloud_project);
         this.state.models = snapshot.models;
         this.state.defaultModelId = snapshot.default_model_id;
         if (
@@ -375,7 +380,6 @@ class Turn {
         this.state.connection.pending = {};
         this.state.sessions = {};
         this.state.selectedId = "";
-        this.state.cloudProjects = [];
         this.state.projects = [];
         this.state.buffered = [];
         this.state.syncing = false;
@@ -401,10 +405,12 @@ class Turn {
                         delete connection.pending[id];
                 }
                 this.state.modelProvider = emptyModelProvider();
-                this.onlineRequest("AgentModelProviderGetReq");
+                if (Object.keys(connection.pending).length < 16)
+                    this.onlineRequest("AgentModelProviderGetReq");
                 this.state.cloudStorage.policy = null;
                 this.state.cloudStorage.notice = "";
-                this.onlineRequest("AgentStoragePolicyGetReq");
+                if (Object.keys(connection.pending).length < 16)
+                    this.onlineRequest("AgentStoragePolicyGetReq");
             }
             return;
         }
@@ -452,7 +458,16 @@ class Turn {
             return;
         }
         if (packet.name === "AgentProjectsChangedNtf") {
-            this.request("AgentSnapshotReq", {});
+            if (
+                connection.status === "online" &&
+                !Object.values(connection.pending).some(
+                    (request) => request.name === "AgentSnapshotReq",
+                )
+            ) {
+                if (Object.keys(connection.pending).length < 16)
+                    this.request("AgentSnapshotReq", {});
+                else this.lost("服务器请求积压，正在重新同步");
+            }
             return;
         }
         if (packet.name === "AgentSessionUpdatedNtf") {
@@ -460,7 +475,10 @@ class Turn {
             return;
         }
         if (packet.name === "AgentCloudProjectCreatedNtf") {
-            this.addCloudProject(String(body.name));
+            this.addCloudProject(
+                String(body.name ?? ""),
+                body.project as AgentProject | undefined,
+            );
             return;
         }
         const session = this.state.sessions[String(body.session_id)];
@@ -545,12 +563,31 @@ class Turn {
         }
         session.session.revision = revision;
     }
-    addCloudProject(name: string) {
-        if (!name) return;
-        if (!this.state.cloudProjects.includes(name))
-            this.state.cloudProjects.push(name);
+    addCloudProject(name: string, project?: AgentProject) {
+        const cloudName = project?.cloud_project || name;
+        if (!cloudName) return;
+        const existingIndex = this.state.projects.findIndex(
+            (item) =>
+                (project?.id && item.id === project.id) ||
+                item.cloud_project === cloudName,
+        );
+        if (existingIndex >= 0) {
+            const existing = this.state.projects[existingIndex];
+            this.state.projects[existingIndex] = {
+                ...existing,
+                ...(project ?? {}),
+                cloud_project: cloudName,
+                removed: false,
+            };
+        } else {
+            this.state.projects.push(
+                project
+                    ? { ...project, cloud_project: cloudName, removed: false }
+                    : { id: "", cloud_project: cloudName, removed: false },
+            );
+        }
         for (const chat of Object.values(this.state.sessions)) {
-            if (chat.cloud_project === name && chat.needs_workspace) {
+            if (chat.cloud_project === cloudName && chat.needs_workspace) {
                 chat.needs_workspace = false;
                 if (
                     chat.recovery_notice ===
@@ -736,8 +773,10 @@ class Turn {
                 break;
             }
             case "AgentCloudProjectCreateReq": {
-                const name = String(packet.body.name);
-                this.addCloudProject(name);
+                const project = packet.body.project as AgentProject | undefined;
+                const name =
+                    project?.cloud_project || String(packet.body.name ?? "");
+                this.addCloudProject(name, project);
                 if (
                     !this.state.selectedId &&
                     this.state.draftVersion === pending.draftVersion
@@ -874,7 +913,6 @@ export function reduceAgent(
                     state.defaultModelId = "";
                     state.selectedId = "";
                     state.drafts = { "": "" };
-                    state.cloudProjects = [];
                     state.projects = [];
                     state.draftVersion++;
                     state.notice = "";
@@ -960,7 +998,7 @@ export function reduceAgent(
                         name: trimmed,
                     });
                 } else {
-                    if (id && !state.cloudProjects.includes(id))
+                    if (id && !activeCloudProjects(state).includes(id))
                         throw Error("云端项目不可用");
                     turn.rememberProject(id);
                     state.draftVersion++;
@@ -1004,7 +1042,7 @@ export function reduceAgent(
                     )
                         throw Error("请等待当前请求完成");
                     const id = String(body.id ?? "");
-                    if (id && !state.cloudProjects.includes(id))
+                    if (id && !activeCloudProjects(state).includes(id))
                         throw Error("云端项目不可用");
                     state.draftVersion++;
                     turn.rememberProject(id);
@@ -1015,7 +1053,9 @@ export function reduceAgent(
                         state.draftVersion++;
                         if (
                             current.cloud_project &&
-                            state.cloudProjects.includes(current.cloud_project)
+                            activeCloudProjects(state).includes(
+                                current.cloud_project,
+                            )
                         )
                             turn.rememberProject(current.cloud_project);
                     }
@@ -1094,6 +1134,8 @@ export function reduceAgent(
                 const session = state.sessions[state.selectedId];
                 if (session?.read_only)
                     throw Error("此会话仅可阅读，请另开会话");
+                if (command.type === "chat.retry" && session?.needs_workspace)
+                    throw Error("原项目目录不可用，请先重建项目目录");
                 if (
                     Object.values(state.connection.pending).some(
                         (item) => item.name === "AgentPreferenceSetReq",

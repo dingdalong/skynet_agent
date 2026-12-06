@@ -8,6 +8,8 @@ describe("Agent 工具循环检查点", function()
         effects, calls = 0, 0
         instructions, loads, load_error = { workspace = "/test" }, 0, nil
         local Tools = require("class")()
+        Tools.format_model_output = require("cjson").encode
+        Tools.cap_tool_display = function(record) return record end
         function Tools:ctor()
             self.runtime = {
                 project = function()
@@ -254,5 +256,12 @@ describe("Agent 工具循环检查点", function()
         assert.is_false(request:cancel())
         assert.is_true(permission_closed)
         assert.are.equal("主请求关闭失败", request.close_error)
+    end)
+
+    it("Run.is_error 动态读取模块 Error 元表以兼容热更新", function()
+        local Run = require("agent.run")
+        local err = Run.error("llm_timeout", "超时")
+        assert.is_true(Run.is_error(err))
+        assert.are.equal(Run.Error, getmetatable(err))
     end)
 end)

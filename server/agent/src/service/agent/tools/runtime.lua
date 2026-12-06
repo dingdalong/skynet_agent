@@ -23,6 +23,7 @@ local MAX_FRAME_BYTES = 4 * 1024 * 1024
 ---@field sequence integer
 ---@field closed boolean
 ---@field browser_used boolean
+---@field browser_url string? 当前浏览器会话最近访问的页面 URL
 local Runtime = class()
 
 local function text_bytes(bytes, final)
@@ -51,9 +52,15 @@ local function connect_broker(socket_path)
     while true do
         local fd, err = posix_socket.socket(posix_socket.AF_UNIX, posix_socket.SOCK_STREAM, 0)
         assert(fd, "创建项目执行连接失败: " .. tostring(err))
-        assert(fcntl.fcntl(fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC))
-        local flags = assert(fcntl.fcntl(fd, fcntl.F_GETFL))
-        assert(fcntl.fcntl(fd, fcntl.F_SETFL, flags | fcntl.O_NONBLOCK))
+        local configured, cfg_err = pcall(function()
+            assert(fcntl.fcntl(fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC))
+            local flags = assert(fcntl.fcntl(fd, fcntl.F_GETFL))
+            assert(fcntl.fcntl(fd, fcntl.F_SETFL, flags | fcntl.O_NONBLOCK))
+        end)
+        if not configured then
+            pcall(unistd.close, fd)
+            error(cfg_err, 0)
+        end
         local ok, cerr, code = posix_socket.connect(fd, { family = posix_socket.AF_UNIX, path = path })
         if ok or code == errno.EINPROGRESS then
             local bound, sid = pcall(socket.bind, fd)
@@ -138,6 +145,7 @@ function Runtime:ctor(options)
     self.sequence = 0
     self.closed = false
     self.browser_used = false
+    self.browser_url = nil
     log.info("agent.tools.runtime", "init", "session=%s max_processes=%d timeout_ms=%d",
         tostring(self.session_id), self.config.max_processes or 0, self.config.timeout_ms or 0)
 end
@@ -230,6 +238,8 @@ function Runtime:_read(process)
     if internal then
         process.pending = table.concat(raw_chunks)
     end
+    -- 先置 closing 再让出关闭，避免超时或取消回调在 socket.close 期间覆写已完成的退出状态。
+    process.closing = true
     -- Skynet 的 socket.bind 不会关闭底层 OS fd，必须先 socket.close 再 unistd.close。
     process.sid = nil
     pcall(socket.close, sid)
@@ -250,6 +260,7 @@ end
 
 function Runtime:start(task, timeout, run, record)
     if self.closed then error(Run.error("runtime_closed", "工具执行器已经关闭"), 0) end
+    if run and run.cancelled then error(Run.error("llm_cancelled", "任务已取消"), 0) end
     assert(self.binding, "云端执行缺少项目绑定")
     local active, count = 0, 0
     for id, process in pairs(self.processes) do
@@ -268,6 +279,12 @@ function Runtime:start(task, timeout, run, record)
         task = request_task,
     })
     local sid, fd = connect_broker(self.config.broker_socket)
+    if self.closed or (run and run.cancelled) then
+        pcall(socket.close, sid)
+        pcall(unistd.close, fd)
+        if self.closed then error(Run.error("runtime_closed", "工具执行器已经关闭"), 0) end
+        error(Run.error("llm_cancelled", "任务已取消"), 0)
+    end
     local written_ok, written = pcall(socket.write, sid, packet)
     if not written_ok or not written then
         pcall(socket.close, sid)
@@ -286,6 +303,7 @@ function Runtime:start(task, timeout, run, record)
         published_at = skynet.now(),
         dirty = false,
         done = false,
+        closing = false,
         stopping = false,
         timed_out = false,
         truncated = false,
@@ -295,7 +313,7 @@ function Runtime:start(task, timeout, run, record)
     if run.executions then run.executions[id] = self end
     record.process_id, record.status = id, "running"
     skynet.timeout(math.max(1, math.ceil(timeout / 10)), function()
-        if not process.done and not process.stopping then
+        if not process.done and not process.closing and not process.stopping then
             process.record.error = "命令执行超时"
             process.timed_out = true
             self:terminate(id)
@@ -400,7 +418,7 @@ end
 
 function Runtime:terminate(id)
     local process = self.processes[id]
-    if process and not process.done and not process.stopping then
+    if process and not process.done and not process.closing and not process.stopping then
         process.stopping = true
         if process.fd then pcall(posix_socket.shutdown, process.fd, posix_socket.SHUT_RDWR) end
         if process.sid then pcall(socket.shutdown, process.sid) end

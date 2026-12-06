@@ -15,10 +15,8 @@ int ar_poll(ar_process *process, int *exit_code);
 void ar_terminate(ar_process *process);
 void ar_close(ar_process *process);
 void ar_take_fds(ar_process *process, int *output, int *errors);
-ssize_t ar_read(ar_process *process, void *buffer, size_t capacity);
-ssize_t ar_write(ar_process *process, const void *buffer, size_t length);
-char *ar_patch(const char *patch, const char *root, int escalated);
-char *ar_prepare_patch(const char *patch, const char *root, int escalated);
+char *ar_patch(const char *patch, const char *root);
+char *ar_prepare_patch(const char *patch, const char *root);
 char *ar_resolve(const char *path, const char *base);
 int ar_inside(const char *path, const char *root);
 #endif

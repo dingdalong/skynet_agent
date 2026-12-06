@@ -20,53 +20,53 @@ static int test_patch_diffs(const char *root) {
     CHECK(!ar_atomic_write(path, before, strlen(before), 1));
     const char *patch = "*** Begin Patch\n*** Update File: report.md\n@@\n-| category |\n+dingdalong\n+| category |\n"
                         "@@\n-old\n+new\n*** End Patch";
-    char *result = ar_prepare_patch(patch, root, 0);
+    char *result = ar_prepare_patch(patch, root);
     CHECK(result && strstr(result, "\"ok\":true") && !strstr(result, "patch_diff"));
     ar_free(result);
-    result = ar_patch(patch, root, 0);
+    result = ar_patch(patch, root);
     CHECK(result && strstr(result, "\"ok\":true"));
     CHECK(strstr(result, "\"path\":\"report.md\",\"operation\":\"update\""));
     CHECK(strstr(result, "@@ -2,2 +2,3 @@\\u000a heading\\u000a+dingdalong\\u000a | category |\\u000a"));
     CHECK(strstr(result, "@@ -7,3 +8,3 @@\\u000a marker\\u000a-old\\u000a+new\\u000a last\\u000a"));
     ar_free(result);
-    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-new\n+new\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-new\n+new\n*** End Patch", root);
     CHECK(result && strstr(result, "\"unified_diff\":\"\""));
     ar_free(result);
     CHECK(!ar_remove_file(path));
 
     CHECK(!ar_atomic_write(path, "heading\nsame\nend\n", 17, 1));
-    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n heading\n+same\n same\n end\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n heading\n+same\n same\n end\n*** End Patch", root);
     CHECK(result && strstr(result, "@@ -1,2 +1,3 @@\\u000a heading\\u000a+same\\u000a same\\u000a"));
     ar_free(result);
-    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n heading\n same\n-same\n end\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n heading\n same\n-same\n end\n*** End Patch", root);
     CHECK(result && strstr(result, "@@ -2,3 +2,2 @@\\u000a same\\u000a-same\\u000a end\\u000a"));
     ar_free(result);
     CHECK(!ar_remove_file(path));
 
     CHECK(!ar_atomic_write(path, "a\nb", 3, 1));
-    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-b\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-b\n*** End Patch", root);
     CHECK(result && strstr(result, "@@ -1,2 +1,1 @@\\u000a-a\\u000a-b\\u000a\\\\ No newline"));
     ar_free(result);
     CHECK(!ar_remove_file(path));
     CHECK(!ar_atomic_write(path, "a\n\nb", 4, 1));
-    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-b\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Update File: report.md\n@@\n-b\n*** End Patch", root);
     CHECK(result && strstr(result, "@@ -1,3 +1,1 @@\\u000a a\\u000a-\\u000a-b"));
     ar_free(result);
     CHECK(!ar_remove_file(path));
 
     result = ar_patch("*** Begin Patch\n*** Add File: report.md\n+new file\n"
-                      "*** Add File: report.md/child\n+cannot write below a file\n*** End Patch", root, 0);
+                      "*** Add File: report.md/child\n+cannot write below a file\n*** End Patch", root);
     CHECK(result && strstr(result, "\"ok\":false") && strstr(result, "@@ -0,0 +1,1 @@"));
     CHECK(!strstr(result, "cannot write below a file"));
     ar_free(result);
-    result = ar_patch("*** Begin Patch\n*** Delete File: report.md\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Delete File: report.md\n*** End Patch", root);
     CHECK(result && strstr(result, "\"operation\":\"delete\"") && strstr(result, "@@ -1,1 +0,0 @@\\u000a-new file"));
     ar_free(result);
 
     char big[50 * 1024];
     memset(big, 'a', sizeof(big));
     CHECK(!ar_atomic_write(path, big, sizeof(big), 1));
-    result = ar_patch("*** Begin Patch\n*** Delete File: report.md\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Delete File: report.md\n*** End Patch", root);
     CHECK(result && strstr(result, "\"ok\":true") && strstr(result, "\"patch_diff_omitted\":true") && access(path, F_OK));
     ar_free(result);
     return 0;
@@ -88,17 +88,21 @@ int main(int argc, char **argv) {
     CHECK(ar_atomic_write(link, "bad", 3, 0) == -1);
     size_t length;
     CHECK(!ar_read_file(link, 128, &length));
+    char missing_parent[8192];
+    snprintf(missing_parent, sizeof missing_parent, "%s/nonexistent-dir/file", root);
+    errno = 0;
+    CHECK(!ar_read_file(missing_parent, 128, &length) && errno == ENOENT);
     char *rejected =
-        ar_prepare_patch("*** Begin Patch\n*** Update File: link\n@@\n-a\n+bad\n*** End Patch", root, 0);
+        ar_prepare_patch("*** Begin Patch\n*** Update File: link\n@@\n-a\n+bad\n*** End Patch", root);
     CHECK(rejected && strstr(rejected, "\"ok\":false"));
     ar_free(rejected);
     const char *patch =
         "*** Begin Patch\n*** Update File: first\n*** Move to: moved\n@@\n a\n-b\n+c\n*** End Patch\n";
-    char *result = ar_prepare_patch(patch, root, 0);
+    char *result = ar_prepare_patch(patch, root);
     CHECK(result && strstr(result, "\"ok\":true"));
     ar_free(result);
     CHECK(!access(file, F_OK) && access(moved, F_OK));
-    result = ar_patch(patch, root, 0);
+    result = ar_patch(patch, root);
     CHECK(result && strstr(result, "\"ok\":true"));
     CHECK(strstr(result, "\"move_to\":\"moved\"") && strstr(result, "@@ -1,2 +1,2 @@"));
     ar_free(result);
@@ -106,55 +110,72 @@ int main(int argc, char **argv) {
     CHECK(text && length == 6 && !memcmp(text, "a\r\nc\r\n", 6));
     ar_free(text);
     result = ar_patch(
-        "*** Begin Patch\n*** Add File: safe\n+one\n*** Add File: ../outside\n+no\n*** End Patch", root, 0);
+        "*** Begin Patch\n*** Add File: safe\n+one\n*** Add File: ../outside\n+no\n*** End Patch", root);
     CHECK(result && strstr(result, "\"ok\":false"));
     ar_free(result);
     snprintf(file, sizeof file, "%s/safe", root);
     CHECK(access(file, F_OK));
     result = ar_patch(
         "*** Begin Patch\n*** Add File: safe\n+你好\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch",
-        root, 0);
+        root);
     CHECK(result && strstr(result, "\"ok\":false") && access(file, F_OK));
     ar_free(result);
     result = ar_patch("*** Begin Patch\n*** Add File: safe\n+one\n*** Add File: safe\n+two\n*** End Patch",
-                      root, 0);
+                      root);
     CHECK(result && strstr(result, "\"ok\":false") && access(file, F_OK));
     ar_free(result);
     result = ar_patch("*** Begin Patch\n*** Add File: safe\n+你好\n*** Delete File: moved\n*** End Patch",
-                      root, 0);
+                      root);
     CHECK(result && strstr(result, "\"ok\":true"));
     ar_free(result);
     text = ar_read_file(file, 128, &length);
     CHECK(text && !strcmp(text, "你好\n") && access(moved, F_OK));
     ar_free(text);
-    result = ar_patch("*** Begin Patch\n*** Add File: safe\n+overwrite\n*** End Patch", root, 0);
+    result = ar_patch("*** Begin Patch\n*** Add File: safe\n+overwrite\n*** End Patch", root);
     CHECK(result && strstr(result, "\"ok\":false"));
     ar_free(result);
     const char *command[] = {"/bin/bash", "-c", "printf core-ok", NULL};
     const char *env[] = {"PATH=/usr/bin:/bin", NULL};
     ar_process *process = ar_spawn(argv[1], root, command, env);
     CHECK(process);
+    int out_fd = -1, err_fd = -1;
+    ar_take_fds(process, &out_fd, &err_fd);
+    CHECK(out_fd >= 0 && err_fd >= 0);
     int code = 0, done = 0;
     char output[128] = "";
     size_t used = 0;
     for (int i = 0; i < 1000; ++i) {
-        ssize_t n = ar_read(process, output + used, sizeof output - 1 - used);
+        ssize_t n = read(out_fd, output + used, sizeof output - 1 - used);
         if (n > 0)
             used += (size_t)n;
         done = ar_poll(process, &code);
         if (done) {
-            ssize_t tail = ar_read(process, output + used, sizeof output - 1 - used);
+            ssize_t tail = read(out_fd, output + used, sizeof output - 1 - used);
             if (tail > 0)
                 used += (size_t)tail;
             break;
         }
         usleep(1000);
     }
+    close(out_fd);
+    close(err_fd);
     CHECK(done == 1 && code == 0 && !strcmp(output, "core-ok"));
     ar_close(process);
-    const char *slow[] = {"/bin/bash", "-c", "sleep 10", NULL};
-    process = ar_spawn(argv[1], root, slow, env);
+    const char *graceful[] = {"/bin/bash", "-c",
+                              "trap 'sleep 0.08; exit 42' TERM; printf ready; while :; do sleep 0.02; done", NULL};
+    process = ar_spawn(argv[1], root, graceful, env);
     CHECK(process);
+    ar_take_fds(process, &out_fd, &err_fd);
+    char ready_buf[16] = "";
+    size_t ready_used = 0;
+    for (int i = 0; i < 1000 && ready_used < 5; ++i) {
+        ssize_t n = read(out_fd, ready_buf + ready_used, sizeof ready_buf - 1 - ready_used);
+        if (n > 0)
+            ready_used += (size_t)n;
+        else
+            usleep(1000);
+    }
+    CHECK(ready_used == 5 && !strcmp(ready_buf, "ready"));
     ar_terminate(process);
     done = 0;
     for (int i = 0; i < 1000; ++i) {
@@ -163,7 +184,34 @@ int main(int argc, char **argv) {
             break;
         usleep(1000);
     }
-    CHECK(done == 1 && code != 0);
+    close(out_fd);
+    close(err_fd);
+    CHECK(done == 1 && code == 42);
+    ar_close(process);
+    const char *stubborn[] = {"/bin/bash", "-c", "trap '' TERM; printf up; while :; do sleep 0.05; done", NULL};
+    process = ar_spawn(argv[1], root, stubborn, env);
+    CHECK(process);
+    ar_take_fds(process, &out_fd, &err_fd);
+    ready_used = 0;
+    for (int i = 0; i < 1000 && ready_used < 2; ++i) {
+        ssize_t n = read(out_fd, ready_buf + ready_used, 2 - ready_used);
+        if (n > 0)
+            ready_used += (size_t)n;
+        else
+            usleep(1000);
+    }
+    CHECK(ready_used == 2);
+    ar_terminate(process);
+    done = 0;
+    for (int i = 0; i < 2000; ++i) {
+        done = ar_poll(process, &code);
+        if (done)
+            break;
+        usleep(1000);
+    }
+    close(out_fd);
+    close(err_fd);
+    CHECK(done == 1 && code == 128 + 9);
     ar_close(process);
     unlink(link);
     unlink(moved);

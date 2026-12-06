@@ -40,5 +40,12 @@ describe("agent 配置校验", function()
         assert.has_error(function()
             loader.build(common, { agent = { permission = { timeout_ticks = 0 } } }, schema)
         end)
+        for _, bad_ports in ipairs({ "", "80,", "abc", "0", "70000", "53,18083" }) do
+            assert.has_error(function()
+                loader.build(common, { agent = { tools = { tcp_ports = bad_ports } } }, schema)
+            end)
+        end
+        local ok_cfg = loader.build(common, { agent = { tools = { tcp_ports = "53,80,443,8080" } } }, schema)
+        assert.are.equal("53,80,443,8080", ok_cfg.agent.tools.tcp_ports)
     end)
 end)

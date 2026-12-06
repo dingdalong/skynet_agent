@@ -1,7 +1,7 @@
 local class = require("class")
 local cjson = require("cjson")
-local httpc = require("http.httpc")
 local skynet = require("skynet")
+local transport = require("agent.llm.openai.transport")
 local sse = require("agent.llm.openai.sse")
 local url = require("agent.llm.openai.url")
 local Run = require("agent.run")
@@ -70,7 +70,7 @@ function Client:create_response(input, options, on_event, request)
 
     local headers = {
         Host = parsed.authority,
-        Accept = "application/json",
+        Accept = on_event and "text/event-stream, application/json" or "application/json",
         ["Content-Type"] = "application/json",
         Authorization = "Bearer " .. self.api_key,
     }
@@ -78,14 +78,10 @@ function Client:create_response(input, options, on_event, request)
     if parsed.query then
         path = path .. "?" .. parsed.query
     end
-    local target = parsed.scheme .. "://" .. parsed.authority
 
-    -- 同一 VM 内连接前同步设置 httpc.timeout 且中间不让出，Skynet connect() 按值捕获超时，
-    -- 主模型与权限模型互不干扰（L-049）；总截止时间同时覆盖连接、响应头、流读取和关闭（L-021）。
-    local timeout_ticks = self.request_timeout_ticks
-    local deadline = skynet.now() + timeout_ticks
-    httpc.timeout = timeout_ticks
-    local request_ok, stream = pcall(httpc.request_stream, "POST", target, path, nil, headers, body)
+    -- 单一截止时间预算统一覆盖 TCP 建连、TLS 握手、响应头、流式读取和关闭，且任意阶段均可立即取消。
+    local deadline = skynet.now() + self.request_timeout_ticks
+    local request_ok, stream = pcall(transport.request_stream, parsed, "POST", path, headers, body, deadline, request)
     if request and request.cancelled then
         if request_ok and stream then
             pcall(stream.close, stream)
@@ -93,7 +89,7 @@ function Client:create_response(input, options, on_event, request)
         return nil, Run.error("llm_cancelled", "用户已取消生成")
     end
     if not request_ok then
-        if skynet.now() >= deadline then
+        if skynet.now() >= deadline or tostring(stream) == "timeout" then
             return nil, Run.error("llm_timeout", "LLM 请求超时")
         end
         return nil, Run.error("llm_http_request_failed", "Skynet HTTP 请求失败: " .. tostring(stream))
@@ -102,30 +98,51 @@ function Client:create_response(input, options, on_event, request)
         return nil, Run.error("llm_http_no_stream", "Skynet HTTP 没有返回响应流")
     end
 
-    -- 请求内装饰 close，先置位再释放，防止定时器、取消和正常结束重复关闭 socket。
+    -- 同时接管 _onclose（覆盖 Skynet internal EOF 路径）与 close，确保先置位再释放，避免重复关闭或 EOF 误判超时。
+    local original_onclose = stream._onclose
     local original_close = stream.close
     local closed = false
+    local finished = false
     local close_error
     local timed_out = false
-    function stream:close()
+    local function perform_close(target)
         if close_error then
             error(close_error, 0)
         end
         if not closed then
             closed = true
-            local ok, err = pcall(original_close, self)
+            local ok, err
+            if original_onclose then
+                ok, err = pcall(original_onclose, target)
+            elseif original_close then
+                ok, err = pcall(original_close, target)
+            else
+                ok = true
+            end
             if not ok then
                 close_error = err
                 error(err, 0)
             end
         end
     end
+    if original_onclose then
+        stream._onclose = perform_close
+    end
+    function stream:close()
+        perform_close(self)
+    end
 
     if request then
         request.stream = stream
     end
-    skynet.timeout(math.max(1, deadline - skynet.now()), function()
-        if not closed then
+    local remaining = deadline - skynet.now()
+    if remaining <= 0 then
+        pcall(stream.close, stream)
+        if request and request.stream == stream then request.stream = nil end
+        return nil, Run.error("llm_timeout", "LLM 请求超时")
+    end
+    skynet.timeout(remaining, function()
+        if not finished and not closed then
             timed_out = true
             pcall(stream.close, stream)
         end
@@ -168,6 +185,7 @@ function Client:create_response(input, options, on_event, request)
             response_body = decoded_ok and decoded or raw
         end
     end, debug.traceback)
+    finished = true
 
     local close_ok, close_err = pcall(stream.close, stream)
     if request and not close_ok then

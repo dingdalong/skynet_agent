@@ -18,6 +18,7 @@ local Provider = require("agent.model_provider")
 ---@field sessions table<string, agent.session.AgentSession>
 ---@field session_order string[]
 ---@field prompt_templates agent.PromptTemplates
+---@field closed boolean
 local App = class()
 
 local function failure(code, message, retryable)
@@ -37,6 +38,7 @@ function App:ctor(identity, router, templates, tool_registry)
     self.sessions = {}
     self.session_order = {}
     self.prompt_templates = templates
+    self.closed = false
 end
 
 function App:default_model_id()
@@ -155,6 +157,9 @@ function App:handle_request(id, name, args, administrator)
         end
         self.model_provider = doc
         self.model_provider_loaded = true
+        if self.closed then
+            return failure(error_code.server_busy, "应用服务已下线", true)
+        end
     end
     return method(self, args, id, administrator == true)
 end

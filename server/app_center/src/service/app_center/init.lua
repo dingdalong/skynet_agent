@@ -61,6 +61,7 @@ end
 function Center:_reconcile(id)
     if self.freezing then return end
     AppCatalog.refresh(self, id)
+    if self.freezing then return end
     local doc = self.documents[id]
     if not doc or not doc.approved then return end
     if doc.removed and not doc.database and self.retired[id] then return end
@@ -73,7 +74,9 @@ function Center:_reconcile(id)
     if doc.removed then
         local stopped = self:_change(app, false)
         if stopped.ret ~= error_code.succ then return stopped end
+        if self.freezing then return end
         Deployment.manage(app, "remove")
+        if self.freezing then return end
         AppCatalog.archive_database(self, id)
         self.retired[id], self.apps[id] = true, nil
         self:_sync()
@@ -86,17 +89,21 @@ function Center:_reconcile(id)
         app.transition = "unavailable"
         self:_sync()
     end
+    if self.freezing then return end
     if app.image ~= doc.approved.image_id then
         local stopped = self:_change(app, false)
         if stopped.ret ~= error_code.succ then return stopped end
+        if self.freezing then return end
         app.image = doc.approved.image_id
     end
     if app.enabled ~= doc.desired or not app.checked or app.transition then
+        if self.freezing then return end
         return self:_change(app, doc.desired)
     end
 end
 
 function Center:_reconcile_all()
+    if self.freezing or self.closed then return end
     local ids = table.copy(self.uncertain)
     for id in pairs(self.documents) do ids[id] = true end
     for id in pairs(ids) do
@@ -125,7 +132,7 @@ function Center:init()
     }
     self:_sync()
     skynet.fork(function()
-        while not self.closed do
+        while not self.freezing and not self.closed do
             local ok, err = pcall(self._reconcile_all, self)
             if not ok then log.failure("app_center", "reconcile", err) end
             skynet.sleep(100)
@@ -423,20 +430,29 @@ end
 
 function Center:close()
     self.freezing = true
+    local targets = {}
+    for id in pairs(self.apps) do
+        if id ~= "app-center" then targets[id] = true end
+    end
+    for id in pairs(self.reconciling) do
+        if id ~= "app-center" then targets[id] = true end
+    end
     local succeeded, remaining, waiter = true, 0, nil
-    for id, app in pairs(self.apps) do
-        if id ~= "app-center" then
-            remaining = remaining + 1
-            skynet.fork(function()
-                local ok, result = pcall(AppCatalog.lock(self, id), self._change, self, app, false)
-                if not ok or type(result) ~= "table" or result.ret ~= error_code.succ then
-                    succeeded = false
-                    if not ok then log.failure("app_center", "close app=" .. id, result) end
-                end
-                remaining = remaining - 1
-                if remaining == 0 and waiter then skynet.wakeup(waiter) end
+    for id in pairs(targets) do
+        remaining = remaining + 1
+        skynet.fork(function()
+            local ok, result = pcall(AppCatalog.lock(self, id), function()
+                local app = self.apps[id]
+                if not app then return { ret = error_code.succ } end
+                return self:_change(app, false)
             end)
-        end
+            if not ok or type(result) ~= "table" or result.ret ~= error_code.succ then
+                succeeded = false
+                if not ok then log.failure("app_center", "close app=" .. id, result) end
+            end
+            remaining = remaining - 1
+            if remaining == 0 and waiter then skynet.wakeup(waiter) end
+        end)
     end
     if remaining > 0 then
         waiter = coroutine.running()

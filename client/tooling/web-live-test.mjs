@@ -44,7 +44,9 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         await agentDocument(page)
     ).waitForFunction(
         (name) =>
-            window.__webTestSnapshot?.state?.cloudProjects?.includes(name),
+            window.__webTestSnapshot?.state?.projects?.some(
+                (project) => !project.removed && project.cloud_project === name,
+            ),
         marker,
     );
     const choose = app.getByRole("button", { name: "选择项目", exact: true });

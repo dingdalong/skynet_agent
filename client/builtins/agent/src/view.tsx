@@ -219,6 +219,9 @@ function Agent() {
         last.status === 4 &&
         !!last.error?.retryable &&
         !session?.session.run_id &&
+        !session?.read_only &&
+        !session?.needs_workspace &&
+        !state.syncing &&
         online &&
         !isSending(state, state.selectedId);
     const retryLast = () => {

@@ -37,12 +37,20 @@ export function createCookieAuthClient(
     async function postRaw(
         action: "status" | "login" | "register" | "resume" | "logout",
         payload?: Record<string, unknown>,
-    ): Promise<{ status: number; body: Record<string, unknown> }> {
+    ): Promise<{
+        status: number;
+        body: Record<string, unknown>;
+        parsed: boolean;
+    }> {
         let response: Response;
         try {
             response = await fetcher(`${origin}/auth/${action}`, {
                 method: "POST",
                 credentials: "same-origin",
+                redirect: "error",
+                signal: AbortSignal.timeout(
+                    action === "logout" ? 5_000 : 15_000,
+                ),
                 headers: {
                     "Content-Type": "application/json",
                     "X-Skynet-Auth": "1",
@@ -57,23 +65,35 @@ export function createCookieAuthClient(
                     state: "unavailable",
                     message: "暂时无法连接服务器，请稍后重试",
                 },
+                parsed: false,
             };
         }
         let body: Record<string, unknown> = {};
+        let parsed = false;
         try {
-            body = object(await response.json());
+            const raw: unknown = await response.json();
+            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                body = raw as Record<string, unknown>;
+                parsed = true;
+            }
         } catch {
             body = {};
         }
-        return { status: response.status, body };
+        return { status: response.status, body, parsed };
     }
 
     async function post(
         action: "login" | "register" | "resume" | "logout",
         payload?: Record<string, unknown>,
     ): Promise<AuthResult> {
-        const { status, body } = await postRaw(action, payload);
-        if (status === 0 || status >= 500) {
+        const { status, body, parsed } = await postRaw(action, payload);
+        if (
+            status === 0 ||
+            status >= 500 ||
+            status === 408 ||
+            status === 429 ||
+            (status >= 300 && status < 400)
+        ) {
             return {
                 ok: false,
                 state: "unavailable",
@@ -84,6 +104,20 @@ export function createCookieAuthClient(
             };
         }
         if (status >= 400) {
+            if (
+                !parsed ||
+                body.retryable === true ||
+                body.state === "unavailable"
+            ) {
+                return {
+                    ok: false,
+                    state: "unavailable",
+                    message:
+                        typeof body.message === "string" && body.message
+                            ? body.message
+                            : "服务器暂时不可用，请稍后重试",
+                };
+            }
             return {
                 ok: false,
                 state: "rejected",
@@ -91,6 +125,13 @@ export function createCookieAuthClient(
                     typeof body.message === "string" && body.message
                         ? body.message
                         : "认证请求被拒绝",
+            };
+        }
+        if (status < 200 || status >= 300 || !parsed) {
+            return {
+                ok: false,
+                state: "unavailable",
+                message: "认证服务响应格式无效，请稍后重试",
             };
         }
         if (body.ok === true) {
@@ -127,30 +168,46 @@ export function createCookieAuthClient(
                         : "暂时无法确认登录状态",
             };
         }
+        if (body.state === "rejected" || body.ok === false) {
+            return {
+                ok: false,
+                state: "rejected",
+                message:
+                    typeof body.message === "string" && body.message
+                        ? body.message
+                        : "登录会话已过期，请重新登录",
+            };
+        }
         return {
             ok: false,
-            state: "rejected",
-            message:
-                typeof body.message === "string" && body.message
-                    ? body.message
-                    : "登录会话已过期，请重新登录",
+            state: "unavailable",
+            message: "认证服务响应格式无效，请稍后重试",
         };
     }
 
     return {
         status: async () => {
-            const { status, body } = await postRaw("status");
+            const { status, body, parsed } = await postRaw("status");
             if (
                 status >= 200 &&
                 status < 300 &&
+                parsed &&
                 body.ok === true &&
                 typeof body.status === "string" &&
                 body.status
             ) {
                 return { status: body.status };
             }
+            const rejected =
+                parsed &&
+                status >= 400 &&
+                status < 500 &&
+                status !== 408 &&
+                status !== 429 &&
+                body.retryable !== true &&
+                body.state !== "unavailable";
             throw new HostError(
-                status >= 400 && status < 500 ? "rejected" : "unavailable",
+                rejected ? "rejected" : "unavailable",
                 typeof body.message === "string" && body.message
                     ? body.message
                     : "暂时无法读取注册状态",

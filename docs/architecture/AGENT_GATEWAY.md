@@ -107,8 +107,7 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 
 ### 启停边界与热更新
 
-初始化只能执行一次。服务就绪前拒绝业务命令；初始化期间仅放行 `initializing_commands` 显式登记的
-命令。关闭由初始化所有者发起并保持幂等，等待在途命令和并发关闭调用通过 `skynet.wait`/`wakeup` 唤醒。
+初始化只能执行一次。服务就绪前拒绝业务命令。关闭由初始化所有者发起并保持幂等，等待在途命令和并发关闭调用通过 `skynet.wait`/`wakeup` 唤醒。
 `close` 成功表示清理完成，重复调用返回同一次结果。关闭期间拒绝新业务，仅允许
 `closing_commands` 显式登记的收尾与协调命令，例如回收迟到的接入 fd、断线清理和 App Center 关服排空期间的 `directory` 心跳。
 在途命令异常也会释放计数。每个 Agent 服务继续跟踪分配到本实例的所有用户的离线生成任务。
@@ -117,8 +116,8 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 工具调用与结果属于会话历史；副作用发生后失败或取消不会丢弃已执行事实，用户可基于已有历史继续提问。
 云端项目按账号存储。所有云端项目按不可变项目 ID 统一持久化在账号的 `projects-by-id/<存储键>` 目录中，项目显示名称、稳定标识和文件位置分别管理。重启后会话按保存的项目重新打开目录，目录丢失时保留历史。
 命令执行由独立的工作区容器承载，超时或取消时终止整组进程；浏览器会话按项目隔离运行，关服时同步回收。
-底层 HTTP 在连接建立及响应头返回前没有可用流句柄，此阶段先标记取消，取得流后立即释放；
-模型请求超时仍生效，关服等待不另设截止时间。请求上下文通过稳定 Client 类传给 HTTP 兼容层，
+底层 HTTP 建连、TLS 握手与读响应头共享单次截止时间，并向 `Run` 暴露可取消句柄，取消或超时立即关闭底层连接；
+关服等待不另设截止时间。请求上下文通过稳定 Client 类传给 HTTP 兼容层，
 各请求互不串扰。
 基础层不对整个服务加串行锁，因为同一服务中的其他连接及跨服务回调必须继续运行。
 长期对象的状态保存在实例中，方法位于模块导出的稳定类表，长期回调通过 `self:method()` 查找实现。
@@ -155,10 +154,10 @@ sequenceDiagram
     participant R as Gateway 单实例 .router
     participant P as agent (.app_endpoint)
     G->>W: accept(fd, address)
-    C->>W: LoginReq(username, credential)
-    W->>D: call login(username, args)
-    D-->>W: 身份、会话、权限快照与到期时间
-    W->>R: call open(username, connection_id, ws, identity, session_info)
+    C->>W: LoginReq(ticket)
+    W->>R: call open(ticket, connection_id)
+    R->>D: call login(ticket)
+    D-->>R: 身份、会话、权限快照与版本号、到期时间
     R-->>W: 用户身份
     W-->>C: LoginRes
     C->>W: AgentSnapshotReq
@@ -182,9 +181,9 @@ sequenceDiagram
     W-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
 ```
 
-WebSocket 合并了登录编排并在握手完成后才登记 `connections`，按连接是否已登录分流：未登录时由当前连接的读协程同步完成 `user_manager.login → router.open → LoginRes`（其他连接仍并发处理）；登录后带 `username` 异步转发给单实例 `.router`。
+WebSocket 在握手完成后才登记 `connections`，按连接是否已登录分流：未登录时由当前连接的读协程同步调用 `.router:open(ticket, connection_id)`（由 `.router` 向 `.user_manager` 消费一次性票据并加防撤销/版本屏障，其他连接仍并发处理），返回后再写 `LoginRes`；登录后带 `username` 异步转发给单实例 `.router`。
 
-普通登录不会自动创建账号。建连时 `.user_manager` 把 `{ user_id, session_id, 权限, 到期时间 }` 交给 `.router`；业务热路径由 `.router` 完全在本地检查到期与管理员权限（不调用 `.user_manager`），每小时将活跃持久化会话批量异步发给 `.user_manager` 刷新 `last_used_at`。登出、淘汰、改权限由 `.user_manager` 主动推送给 `.router` 立即生效。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
+普通登录不会自动创建账号。建连时 `.user_manager` 把 `{ user_id, session_id, 权限, perm_version, 到期时间 }` 交给 `.router`，`.router` 按 `session_id` 聚合该会话下的多条连接（如宿主与 Agent 共享滑动窗口），业务热路径完全在本地检查到期与管理员权限（不调用 `.user_manager`），每小时将活跃持久化会话批量同步发给 `.user_manager` 刷新 `last_used_at`（失败时保留待刷记录并在关服时排空）。登出、淘汰、改权限由 `.user_manager` 主动推送给 `.router` 立即生效并同步摘除目标连接。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
 绑定先于成功响应，客户端收到成功响应后可以立即发送业务消息。失败时先同步写响应，再关闭连接；连接断开或写入失败由 WebSocket 通知 `.router` 并清理用户连接（最后一条连接断开时释放用户条目）。
 
 每次接入生成独立 `connection_id`，服务之间用该标识操作连接，fd 只用于本地 socket。
@@ -202,7 +201,7 @@ WebSocket 校验公共帧类别和请求编号。单实例 `.router` 直接从 A
 
 管理员停用应用时，主服先撤回新请求的路由，Agent 取消在途任务、等待发送协程带超时推完缓存通知后退出，App Center 通过 Docker 确认退出状态。再次启用时生成新的代次，沿用专属库和工作卷，Gateway 的登录会话不受影响。
 Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架后再批准分配新的空库，旧库和工作卷仍保留。
-应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 通过心跳超时发现并重启容器，等待新实例通过注册握手；关服时并发停用全部应用。单独重启 Gateway 会清空内存中的临时会话，但勾选「保持登录状态」创建的持久化会话保存在平台库 `user_sessions` 中（仅存令牌 SHA-256 摘要），Gateway 恢复后客户端可自动免登录重连，且不会停止运行中的 Agent。
+应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 通过心跳超时发现并重启容器，等待新实例通过注册握手；关服时并发停用全部应用。单独重启 Gateway 会断开当前 WebSocket 连接，但所有登录会话均持久化保存在平台库 `user_sessions` 中（仅存令牌 SHA-256 摘要，以 `persistent` 区分持久化与临时会话），Gateway 恢复后客户端可自动免登录重连，且不会停止运行中的 Agent。
 
 Agent 服务校验路由来源和用户 ID，再从 `agent.handler.REQUEST` 动态查找方法。
 返回结果只发给请求连接。应用通知由 `.router` 按应用代次、密钥、用户和目标连接筛选投递。
@@ -212,7 +211,7 @@ Agent 服务校验路由来源和用户 ID，再从 `agent.handler.REQUEST` 动�
 
 ## 配置与传输
 
-渠道加载、监听地址、服务实例数、模型与工具参数统一见[配置说明](../CONFIGURATION.md)。
+配置加载、监听地址、服务实例数、模型与工具参数统一见[配置说明](../CONFIGURATION.md)。
 模型请求使用从发送到流结束的总截止时间，包含停滞流；超时后关闭
 供应商连接并释放该会话的本轮占用。客户端发送命令只等待接受确认，任务通过推送跟踪。
 
@@ -233,8 +232,7 @@ local protobuf = require("helper.protobuf")
 protobuf.attach()
 
 local data = protobuf.encode("skynet.agent.v1.LoginReq", {
-    username = "example",
-    password = "example-password",
+    ticket = "one-time-ticket",
 })
 local message = protobuf.decode("skynet.agent.v1.LoginReq", data)
 ```
@@ -265,8 +263,8 @@ WebSocket 负责消息边界、长度和分片重组，业务层不再增加长�
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 
-登录、注册、续期、退出和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，并校验 `Sec-Fetch-Site`）：
-Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie（仅发送到 `/auth/` 路径）持有会话，响应体不返回原始令牌；原生端通过 `X-Skynet-Auth-Mode: bearer`（登录/注册）与 `Authorization: Bearer <token>`（续期/退出）收发令牌，浏览器请求（含 `Sec-Fetch-Site`）禁止使用 Bearer 模式。
+登录、注册、续期、退出和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，校验 `Sec-Fetch-Site` 及 `Origin` 与 `Host` 一致，并限制正文 ≤ 8 KiB）：
+Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie（仅发送到 `/auth/` 路径）持有会话，响应体不返回原始令牌；原生端通过 `X-Skynet-Auth-Mode: bearer`（登录/注册）与 `Authorization: Bearer <token>`（续期/退出）收发令牌，浏览器请求（含 `Origin` 或 `Sec-Fetch-*` 头）禁止使用 Bearer 模式。
 所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天绝对过期，临时会话最长 24 小时过期；单账号按持久化与临时分别保留最多 32 条会话，互不淘汰，Gateway 重启后均保持有效直至自然过期或显式退出。
 按[登录协议](../../common/proto/login.proto)，WebSocket 建连后仅通过 `LoginReq(ticket)` 消费一次性票据完成绑定。用户管理请求由已登录的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
@@ -284,7 +282,7 @@ Web 端通过 `HttpOnly` + `SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie
 每页最多 20 条，按 protobuf 编码后的真实字节以 192 KiB 为预算切页；单条工具展示记录限制在 32 KiB 以内，整条 `ChatMessage` 展示副本也严格受 192 KiB 预算约束（只裁剪展示副本，不影响模型历史）。消息状态分为生成中、完成、停止和失败。
 时间为毫秒时间戳，业务 ID 为不透明字符串；`run_id` 跨连接稳定，与线路请求编号分离。
 
-网关只接受单帧不超过 256 KiB（含公共帧头）的二进制请求帧，不再支持业务层分片或动态上限协商。文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭，超过 256 KiB 的入站帧以 1009 关闭；出站方向若业务响应超过 256 KiB，记录日志并返回路由错误（通知超限时记录日志并丢弃）。
+网关只接受单帧不超过 256 KiB（含公共帧头）的二进制请求帧，不再支持业务层分片或动态上限协商。超过 256 KiB 的入站帧由底层 WebSocket 协议层直接拒绝并断开连接；文本帧以 1003 关闭，无效公共帧以 1007 关闭，错误帧方向以 1008 关闭；出站方向若业务响应超过 256 KiB，记录日志并返回路由错误（通知超限时记录日志并丢弃）。
 应用节点校验业务类型哈希和 `Req` 后缀。未绑定时只接受 `LoginReq(ticket)`，其他业务请求先返回登录错误，再以 1008 关闭。App Center 目录按 64 KiB 分页，客户端包分块下载上限固定为 192 KiB，确保所有业务消息天然落在 256 KiB 单帧边界内。
 
 ## 客户端请求与取消

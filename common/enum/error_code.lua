@@ -10,6 +10,7 @@ local error_code = {
     invalid_command = 19,
 
     -- WebSocket 关闭码
+    websocket_going_away = 1001,
     websocket_unsupported_data = 1003,
     websocket_invalid_payload_data = 1007,
     websocket_policy_violation = 1008,

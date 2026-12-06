@@ -1470,9 +1470,9 @@ try {
     assert.equal((await echoService()).can_set_enabled, false);
     await mongo(`
         const doc = apps.findOne({_id: "echo"});
-        if ("database" in doc || "database_request" in doc || doc.approved ||
+        if ("database" in doc || doc.approved ||
             doc.pending?.request_id !== "${approvedRequest}")
-            throw Error("审批写回失败后应只保留待审申请且不写入 database_request");
+            throw Error("审批写回失败后应只保留待审申请且不写入正式记录");
     `);
     await compose("kill", "app-center");
     await mongo(`
@@ -1517,7 +1517,7 @@ try {
         const echo = doc.database;
         const saved = fixture.accounts.findOne({_id: "echo"});
         const user = users.getUser(echo.username);
-        if (doc.database_request || doc.pending || !doc.approved || "state" in echo ||
+        if (doc.pending || !doc.approved ||
             echo.name !== saved.name || !user.userId.equals(saved.userId))
             throw Error("恢复后的分配与首次审批不符");
         fixture.accounts.updateOne({_id: "echo"}, {$set: {password: echo.password}});
@@ -1584,6 +1584,20 @@ try {
                 request("EchoRepeatReq", body()),
                 /exceeds single-frame limit/,
             );
+            const probe = await connect();
+            probe.on("error", () => {});
+            try {
+                const closed = once(probe, "close");
+                probe.send(Buffer.alloc(size, 0x41));
+                await Promise.race([
+                    closed,
+                    delay(5000).then(() => {
+                        throw Error("网关未断开超过 256 KiB 的单帧连接");
+                    }),
+                ]);
+            } finally {
+                probe.terminate();
+            }
         } else {
             const result = await request("EchoRepeatReq", body());
             assert.deepEqual(result.body, body());
@@ -1859,7 +1873,7 @@ try {
     await mongo(`
         const doc = apps.findOne({_id: "echo"});
         const old = fixture.accounts.findOne({_id: "echo"});
-        if (doc.database || "archived_databases" in doc || users.getUser(old.username) ||
+        if (doc.database || users.getUser(old.username) ||
             db.getSiblingDB(old.name).isolation_probe.findOne({_id: "same-id"})?.owner !== "echo")
             throw Error("旧库保留或账号撤销失败");
         const auth = new Mongo("mongodb://127.0.0.1:27017").getDB("app_credentials");

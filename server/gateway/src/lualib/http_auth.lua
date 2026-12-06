@@ -24,10 +24,21 @@ function HttpAuth.is_route(path)
 end
 
 local function extract_cookie(cookie_header, name)
-    if type(cookie_header) ~= "string" then return nil end
-    for part in cookie_header:gmatch("[^;]+") do
-        local key, value = part:match("^%s*([^=%s]+)%s*=%s*(.-)%s*$")
-        if key == name then return value end
+    local headers
+    if type(cookie_header) == "string" then
+        headers = { cookie_header }
+    elseif type(cookie_header) == "table" then
+        headers = cookie_header
+    else
+        return nil
+    end
+    for _, line in ipairs(headers) do
+        if type(line) == "string" then
+            for part in line:gmatch("[^;]+") do
+                local key, value = part:match("^%s*([^=%s]+)%s*=%s*(.-)%s*$")
+                if key == name then return value end
+            end
+        end
     end
     return nil
 end
@@ -41,9 +52,22 @@ end
 
 local function is_secure_request(header)
     local proto = header and header["x-forwarded-proto"]
+    if type(proto) == "table" then
+        proto = proto[#proto]
+    end
     if type(proto) ~= "string" then return false end
-    local first = proto:match("^%s*([^,%s]+)")
-    return first ~= nil and first:lower() == "https"
+    local last = proto:match("([^,%s]+)%s*$")
+    return last ~= nil and last:lower() == "https"
+end
+
+local function origin_matches_host(origin, host)
+    if type(origin) ~= "string" or type(host) ~= "string" or host == "" then return false end
+    local scheme, origin_authority = origin:match("^(https?)://([^/]+)$")
+    if not scheme or not origin_authority then return false end
+    local default_port = scheme == "https" and ":443" or ":80"
+    local normalized_origin = origin_authority:lower():gsub(default_port .. "$", "")
+    local normalized_host = host:lower():gsub(default_port .. "$", "")
+    return normalized_origin == normalized_host
 end
 
 local function build_cookie(value, max_age, secure)
@@ -81,9 +105,26 @@ end
 ---@param header table<string, string>
 ---@param body string
 function HttpAuth.handle(fd, method, path, header, body)
+    header = type(header) == "table" and header or {}
     local action = AUTH_ROUTES[path]
     if method ~= "POST" then
         write_json(fd, 405, { ok = false, state = "rejected", message = "仅支持 POST 请求" })
+        return
+    end
+    local content_length = header["content-length"]
+    if content_length ~= nil then
+        if type(content_length) ~= "string" or not content_length:match("^%d+$") then
+            write_json(fd, 400, { ok = false, state = "rejected", message = "无效的 Content-Length 请求头" })
+            return
+        end
+        local declared = tonumber(content_length)
+        if not declared or declared > HttpAuth.max_body_bytes then
+            write_json(fd, 413, { ok = false, state = "rejected", message = "请求体超过上限" })
+            return
+        end
+    end
+    if type(body) == "string" and #body > HttpAuth.max_body_bytes then
+        write_json(fd, 413, { ok = false, state = "rejected", message = "请求体超过上限" })
         return
     end
     if header["x-skynet-auth"] ~= "1" then
@@ -91,14 +132,22 @@ function HttpAuth.handle(fd, method, path, header, body)
         return
     end
     local fetch_site = header["sec-fetch-site"]
-    if fetch_site and fetch_site ~= "same-origin" and fetch_site ~= "none" then
+    local fetch_dest = header["sec-fetch-dest"]
+    local origin = header["origin"]
+    if fetch_site ~= nil and (type(fetch_site) ~= "string" or (fetch_site ~= "same-origin" and fetch_site ~= "none")) then
         write_json(fd, 403, { ok = false, state = "rejected", message = "拒绝跨站认证请求" })
         return
     end
+    if origin ~= nil and not origin_matches_host(origin, header["host"]) then
+        write_json(fd, 403, { ok = false, state = "rejected", message = "拒绝跨站认证请求" })
+        return
+    end
+    -- 浏览器 POST 必带 Origin（安全上下文还带 Sec-Fetch-Site/Dest）；Node.js fetch 会单独带 Sec-Fetch-Mode，不能据此误拦非浏览器客户端。
+    local is_browser = fetch_site ~= nil or fetch_dest ~= nil or origin ~= nil
     local bearer_header = header["x-skynet-auth-mode"] == "bearer"
     local bearer_token = extract_bearer(header["authorization"])
     local is_bearer = bearer_header or bearer_token ~= nil
-    if is_bearer and fetch_site ~= nil then
+    if is_bearer and is_browser then
         write_json(fd, 403, { ok = false, state = "rejected", message = "浏览器请求必须使用 Cookie 认证" })
         return
     end

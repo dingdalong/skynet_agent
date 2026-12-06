@@ -48,6 +48,26 @@ function Store.save_model_provider(base, doc)
 end
 
 ---@param session agent.session.AgentSession
+---@param overrides table?
+---@return table
+local function session_meta_fields(session, overrides)
+    local fields = {
+        schema_version = 1,
+        title = session.title,
+        updated_at = session.updated_at,
+        cloud_project = session.cloud_project,
+        project_id = session.project_id,
+        model_id = session.model_id,
+    }
+    if overrides then
+        for key, value in pairs(overrides) do
+            fields[key] = value
+        end
+    end
+    return fields
+end
+
+---@param session agent.session.AgentSession
 ---@param fields table
 local function save_session_meta(session, fields)
     local user = session.owner.identity.user_id
@@ -84,18 +104,17 @@ function Store.append(session, kind, data)
         error(Run.error("db_write_unconfirmed", "数据库写入未确认"), 0)
     end
     if kind == "ask" then
-        save_session_meta(session, {
-            schema_version = 1,
+        save_session_meta(session, session_meta_fields(session, {
             title = data.title,
             updated_at = data.time,
             cloud_project = data.cloud_project,
             project_id = data.project_id,
             model_id = data.model_id,
-        })
+        }))
     elseif kind == "model" then
-        save_session_meta(session, { model_id = data.model_id })
+        save_session_meta(session, session_meta_fields(session, { model_id = data.model_id }))
     elseif kind == "finish" then
-        save_session_meta(session, { updated_at = data.time })
+        save_session_meta(session, session_meta_fields(session, { updated_at = data.time }))
     end
 end
 
@@ -139,7 +158,7 @@ local function close_question(s, state)
 end
 
 local tool_fields = {
-    "status", "permission_reason", "permission_mode", "permission_allowed",
+    "status", "permission_reason", "permission_allowed",
     "output", "exit_code", "truncated", "changed_files", "error",
     "process_id", "run_id", "working_directory", "patch_diffs", "patch_diff_omitted",
 }
@@ -266,6 +285,7 @@ local function apply(s, state, kind, d)
             assert(not next(calls) and has_question and has_output, "缺少模型上下文")
             msg.content = reply_text(replies, 1)
             state.has_response = true
+            state.had_response = true
         elseif kind == "result" then
             local tool = assert(state.seen[d.id])
             assert(tool.run_id == d.run and not state.resolved[d.id] and type(d.result) == "table"
@@ -277,11 +297,10 @@ local function apply(s, state, kind, d)
             if tool.status == "interrupted" then tool.status = d.result.ok == false and "failed" or "completed" end
             if tool.status == "running" then tool.status, tool.error = "interrupted", interrupted() end
             state.results[d.id], state.resolved[d.id] = true, true
-            local format_output = require("agent.tools").format_model_output
             table.insert(s.saved_context, {
                 type = "function_call_output",
                 call_id = d.id,
-                output = format_output and format_output(d.result) or json.encode(d.result),
+                output = require("agent.tools").format_model_output(d.result),
                 source = "tool",
             })
         elseif kind == "finish" then
@@ -378,6 +397,7 @@ local function restore_session(app, id, rows)
     end
     settle(s, state)
     close_question(s, state)
+    s.project_loaded = state.had_response == true
     if not state.message then warn(s, "当前版本无法完整读取", true) end
     if s.cloud_project then
         s.needs_workspace = not pcall(require("agent.projects").cloud, app, s.cloud_project, s.project_id)
@@ -467,6 +487,14 @@ function Store.reload(app, old)
     local restored = restore_session(app, old.id, valid)
     if damaged then warn(restored, "部分历史未能恢复", true) end
     restored.revision = math.max(restored.revision, old.revision + 1)
+    -- 幂等回补完整 sessions 元数据，修复 history 已落库但元数据曾部分失败的会话。
+    if restored.cloud_project then
+        local key = { _id = user .. "/" .. restored.id, user_id = user, session_id = restored.id }
+        local healed, err = pcall(database, "store_fields", "sessions", key, session_meta_fields(restored))
+        if not healed then
+            log.failure("agent.persistence", "heal_meta session=" .. restored.id, err)
+        end
+    end
     old:close()
     app.sessions[old.id] = restored
 end

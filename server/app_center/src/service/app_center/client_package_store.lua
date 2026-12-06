@@ -106,7 +106,7 @@ function M.prune_app(root, id, keep)
     local folder = root .. "/" .. id
     if lfs.symlinkattributes(folder, "mode") ~= "directory" then return end
     for item in lfs.dir(folder) do
-        if not keep[item] and (M.valid_digest(item) or item:match("^%.stage%-") or item:match("^%.archive%-")) then
+        if not keep[item] and M.valid_digest(item) then
             M.remove_tree(folder .. "/" .. item)
         end
     end

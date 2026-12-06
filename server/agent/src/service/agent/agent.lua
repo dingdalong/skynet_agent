@@ -1,7 +1,6 @@
 local class = require("class")
 local Base = require("agent.llm.base")
 local Run = require("agent.run")
-local cjson = require("cjson")
 local prompts = require("agent.prompts")
 local project = require("agent.prompts.project")
 
@@ -179,20 +178,18 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
                 local records = run.assistant.tool_calls or {}
                 local last_record = records[#records] and records[#records].id == call.call_id and records[#records] or
                     nil
-                local cap = require("agent.tools").cap_tool_display
                 run.stage = "save_tool_result"
                 run.owner:record("result", {
                     run = run.id,
                     id = call.call_id,
                     result = result,
-                    tool = last_record and (cap and cap(last_record) or last_record) or nil,
+                    tool = last_record and require("agent.tools").cap_tool_display(last_record) or nil,
                 })
             end
-            local format_output = require("agent.tools").format_model_output
             messages[#messages + 1] = {
                 type = "function_call_output",
                 call_id = call.call_id,
-                output = format_output and format_output(result) or cjson.encode(result),
+                output = require("agent.tools").format_model_output(result),
                 source = "tool",
             }
             run.context_count = #messages

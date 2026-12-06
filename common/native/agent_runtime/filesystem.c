@@ -3,11 +3,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+static atomic_ulong temp_sequence = 0;
 void ar_free(void *buffer) { free(buffer); }
 char *ar_realpath(const char *path) { return realpath(path, NULL); }
 /* Walk each parent through descriptors so a swapped symlink cannot redirect file access. */
@@ -36,9 +38,15 @@ static int parent_directory(const char *path, char **storage, char **name) {
         part = slash + 1;
     }
     *name = part;
-    if (fd < 0 || !*part || strcmp(part, ".") == 0 || strcmp(part, "..") == 0) {
-        if (fd >= 0)
-            close(fd);
+    if (fd < 0) {
+        int saved = errno;
+        free(*storage);
+        *storage = NULL;
+        errno = saved;
+        return -1;
+    }
+    if (!*part || strcmp(part, ".") == 0 || strcmp(part, "..") == 0) {
+        close(fd);
         free(*storage);
         *storage = NULL;
         errno = EINVAL;
@@ -101,12 +109,18 @@ int ar_atomic_write(const char *path, const char *content, size_t size, int crea
     if (directory < 0)
         return -1;
     int exists = fstatat(directory, name, &previous, AT_SYMLINK_NOFOLLOW) == 0;
-    if ((exists && (!S_ISREG(previous.st_mode) || create_only)) || (!exists && errno != ENOENT)) {
-        code = EEXIST;
+    if (exists) {
+        if (!S_ISREG(previous.st_mode) || create_only) {
+            code = create_only ? EEXIST : EINVAL;
+            goto finished;
+        }
+    } else if (errno != ENOENT) {
+        code = errno;
         goto finished;
     }
+    unsigned long seq = atomic_fetch_add_explicit(&temp_sequence, 1, memory_order_relaxed);
     for (int attempt = 0; attempt < 1000; ++attempt) {
-        snprintf(temporary, sizeof(temporary), ".agent-patch-%ld-%d", (long)getpid(), attempt);
+        snprintf(temporary, sizeof(temporary), ".agent-patch-%ld-%lu-%d", (long)getpid(), seq, attempt);
         fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
         if (fd >= 0 || errno != EEXIST)
             break;
@@ -139,8 +153,11 @@ int ar_atomic_write(const char *path, const char *content, size_t size, int crea
     if (create_only) {
         if (linkat(directory, temporary, directory, name, 0) < 0)
             code = errno;
-    } else if (renameat(directory, temporary, directory, name) < 0)
+    } else if (renameat(directory, temporary, directory, name) < 0) {
         code = errno;
+    } else {
+        temporary[0] = '\0';
+    }
 finished:
     if (fd >= 0)
         close(fd);
@@ -212,9 +229,11 @@ int ar_inside(const char *path, const char *root) {
 }
 char *ar_resolve(const char *path, const char *base) {
     char *joined = NULL;
-    if (*path == '/')
+    if (*path == '/') {
         joined = strdup(path);
-    else if (asprintf(&joined, "%s/%s", base, path) < 0)
+        if (!joined)
+            return NULL;
+    } else if (asprintf(&joined, "%s/%s", base, path) < 0)
         return NULL;
     char *normalized = calloc(strlen(joined) + 2, 1);
     if (!normalized) {

@@ -23,6 +23,7 @@ final class GatewaySession {
     private var nextId = 1
     private var connected = false
     private var pending: [Int: (String, HostCore.Reply)] = [:]
+    private var authTasks: [UUID: (isLogout: Bool, task: URLSessionDataTask)] = [:]
     private lazy var broker = ResourceBroker(queue: queue) { [weak self] _, message in
         self?.receive(message)
     }
@@ -78,8 +79,11 @@ final class GatewaySession {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        authSession.dataTask(with: request) { data, response, error in
+        let taskId = UUID()
+        let task = authSession.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { return }
             self.queue.async {
+                self.authTasks.removeValue(forKey: taskId)
                 if let error {
                     completion(.failure(failure("unavailable", error.localizedDescription)))
                     return
@@ -89,25 +93,34 @@ final class GatewaySession {
                     return
                 }
                 let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                guard http.statusCode == 200, let payload = parsed else {
-                    let message = parsed?["message"] as? String ?? "暂时无法连接认证服务"
-                    let code =
-                        http.statusCode >= 500 || parsed?["retryable"] as? Bool == true
-                        ? "unavailable" : "rejected"
-                    completion(.failure(failure(code, message)))
+                if http.statusCode == 200 {
+                    guard let payload = parsed else {
+                        completion(.failure(failure("unavailable", "认证服务响应格式无效")))
+                        return
+                    }
+                    guard payload["ok"] as? Bool == true else {
+                        let retryable =
+                            payload["retryable"] as? Bool == true
+                            || payload["state"] as? String == "unavailable"
+                        let message = payload["message"] as? String ?? "服务器拒绝请求"
+                        completion(.failure(failure(retryable ? "unavailable" : "rejected", message)))
+                        return
+                    }
+                    completion(.success(payload))
                     return
                 }
-                guard payload["ok"] as? Bool == true else {
-                    let retryable =
-                        payload["retryable"] as? Bool == true
-                        || payload["state"] as? String == "unavailable"
-                    let message = payload["message"] as? String ?? "服务器拒绝请求"
-                    completion(.failure(failure(retryable ? "unavailable" : "rejected", message)))
-                    return
-                }
-                completion(.success(payload))
+                let message = parsed?["message"] as? String ?? "暂时无法连接认证服务"
+                let definitiveClientReject =
+                    [400, 403, 405, 413].contains(http.statusCode)
+                    && parsed?["ok"] as? Bool == false
+                    && parsed?["state"] as? String == "rejected"
+                    && parsed?["retryable"] as? Bool != true
+                let code = definitiveClientReject ? "rejected" : "unavailable"
+                completion(.failure(failure(code, message)))
             }
-        }.resume()
+        }
+        authTasks[taskId] = (action == "logout", task)
+        task.resume()
     }
 
     private func open(url: String, completion: @escaping HostCore.Reply) throws {
@@ -121,10 +134,15 @@ final class GatewaySession {
             codec = context
         }
         nextId = 1
+        let expectedGeneration = generation
         try broker.request(
-            appId: "host", generation: generation, kind: "socket.open",
+            appId: "host", generation: expectedGeneration, kind: "socket.open",
             input: ["key": "gateway", "url": url], origins: [origin]
         ) { result in
+            guard self.generation == expectedGeneration else {
+                completion(.failure(failure("login", "登录已中断")))
+                return
+            }
             guard case .success = result else {
                 completion(result)
                 return
@@ -136,7 +154,7 @@ final class GatewaySession {
 
     private func authenticateSocket(
         url: String, username: String, ticket: String, token: String, expectedGeneration: Int,
-        completion: @escaping HostCore.Reply
+        preserveResumeOnFailure: Bool, completion: @escaping HostCore.Reply
     ) {
         guard self.generation == expectedGeneration else {
             completion(.failure(failure("login", "登录已中断")))
@@ -144,11 +162,19 @@ final class GatewaySession {
         }
         do {
             try open(url: url) { result in
+                guard self.generation == expectedGeneration else {
+                    completion(.failure(failure("login", "登录已中断")))
+                    return
+                }
                 guard case .success = result else {
                     completion(result)
                     return
                 }
                 self.request("LoginReq", input: ["ticket": ticket]) { response in
+                    guard self.generation == expectedGeneration else {
+                        completion(.failure(failure("login", "登录已中断")))
+                        return
+                    }
                     do {
                         let body = try response.get()
                         guard let identity = body["identity"] as? [String: Any],
@@ -161,13 +187,17 @@ final class GatewaySession {
                         self.user = ["username": username, "userId": id, "url": url]
                         completion(.success(self.user!))
                     } catch {
-                        self.close()
+                        if self.generation == expectedGeneration {
+                            self.close(preserveResume: preserveResumeOnFailure)
+                        }
                         completion(.failure(error))
                     }
                 }
             }
         } catch {
-            self.close()
+            if self.generation == expectedGeneration {
+                self.close(preserveResume: preserveResumeOnFailure)
+            }
             completion(.failure(error))
         }
     }
@@ -175,8 +205,11 @@ final class GatewaySession {
     func registrationStatus(url: String, completion: @escaping HostCore.Reply) throws {
         try authPost(url: url, action: "status") { result in
             completion(
-                result.map { payload in
-                    ["status": payload["status"] as? String ?? "closed"]
+                result.flatMap { payload in
+                    guard let status = payload["status"] as? String, !status.isEmpty else {
+                        return .failure(failure("unavailable", "认证服务返回了无效的注册状态"))
+                    }
+                    return .success(["status": status])
                 })
         }
     }
@@ -192,6 +225,10 @@ final class GatewaySession {
             body: ["username": username, "password": password, "remember_me": rememberMe],
             bearerMode: true
         ) { result in
+            guard self.generation == current else {
+                completion(.failure(failure("login", "登录已中断")))
+                return
+            }
             do {
                 let payload = try result.get()
                 guard let ticket = payload["ticket"] as? String, !ticket.isEmpty,
@@ -199,7 +236,7 @@ final class GatewaySession {
                 else { throw failure("login", "服务器没有返回有效会话") }
                 self.authenticateSocket(
                     url: url, username: username, ticket: ticket, token: token,
-                    expectedGeneration: current, completion: completion)
+                    expectedGeneration: current, preserveResumeOnFailure: false, completion: completion)
             } catch {
                 completion(.failure(error))
             }
@@ -221,6 +258,10 @@ final class GatewaySession {
             body["bootstrap_key"] = bootstrapKey
         }
         try authPost(url: url, action: "register", body: body, bearerMode: true) { result in
+            guard self.generation == current else {
+                completion(.failure(failure("login", "登录已中断")))
+                return
+            }
             do {
                 let payload = try result.get()
                 guard let ticket = payload["ticket"] as? String, !ticket.isEmpty,
@@ -228,7 +269,7 @@ final class GatewaySession {
                 else { throw failure("login", "服务器没有返回有效会话") }
                 self.authenticateSocket(
                     url: url, username: username, ticket: ticket, token: token,
-                    expectedGeneration: current, completion: completion)
+                    expectedGeneration: current, preserveResumeOnFailure: false, completion: completion)
             } catch {
                 completion(.failure(error))
             }
@@ -244,6 +285,10 @@ final class GatewaySession {
         }
         let current = generation
         try authPost(url: url, action: "resume", bearer: activeToken) { result in
+            guard self.generation == current else {
+                completion(.failure(failure("login", "登录已中断")))
+                return
+            }
             do {
                 let payload = try result.get()
                 guard let ticket = payload["ticket"] as? String, !ticket.isEmpty else {
@@ -251,7 +296,7 @@ final class GatewaySession {
                 }
                 self.authenticateSocket(
                     url: url, username: username, ticket: ticket, token: activeToken,
-                    expectedGeneration: current, completion: completion)
+                    expectedGeneration: current, preserveResumeOnFailure: true, completion: completion)
             } catch {
                 completion(.failure(error))
             }
@@ -312,7 +357,8 @@ final class GatewaySession {
                 throw error
             }
             guard !["AppCenterSetReq", "AppCenterRemoveReq"].contains(name) else { return }
-            queue.asyncAfter(deadline: .now() + 15) {
+            let timeout: TimeInterval = name == "AppCenterReviewReq" ? 120 : 15
+            queue.asyncAfter(deadline: .now() + timeout) {
                 guard self.generation == current else { return }
                 self.pending.removeValue(forKey: id)?.1(.failure(failure("timeout", "网关请求超时")))
             }
@@ -383,7 +429,14 @@ final class GatewaySession {
         guard expected == name, body["ret"] as? Int == 1 else {
             let err = dictionary(body["error"])
             let message = err["message"] as? String ?? "服务器拒绝请求"
-            let code = err["retryable"] as? Bool == true ? "unavailable" : "rejected"
+            let code: String
+            if name == "RoutingError" {
+                code = "unavailable"
+            } else if name != expected {
+                code = "protocol"
+            } else {
+                code = err["retryable"] as? Bool == true ? "unavailable" : "rejected"
+            }
             reply(.failure(failure(code, message)))
             return
         }
@@ -400,10 +453,23 @@ final class GatewaySession {
             resumeToken = nil
             authURL = nil
         }
+        for (taskId, entry) in authTasks where !entry.isLogout {
+            authTasks.removeValue(forKey: taskId)
+            entry.task.cancel()
+        }
         broker.close(appId: "host")
         let waiting = pending
         pending.removeAll()
         for (_, request) in waiting { request.1(.failure(failure("gateway", "网关连接已关闭"))) }
         if hadUser { event("logout") }
+    }
+
+    func shutdown() {
+        close()
+        let remaining = authTasks
+        authTasks.removeAll()
+        for (_, entry) in remaining { entry.task.cancel() }
+        authSession.invalidateAndCancel()
+        broker.shutdown()
     }
 }

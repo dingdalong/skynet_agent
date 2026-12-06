@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
     Button,
     Dialog,
@@ -14,7 +14,11 @@ import {
 } from "@astryxdesign/core";
 import { FolderIcon, PlusIcon } from "@heroicons/react/24/outline";
 import { app } from "@skynet/app-sdk";
-import { creatingProject, draftProject } from "@skynet/agent-client/selectors";
+import {
+    activeCloudProjects,
+    creatingProject,
+    draftProject,
+} from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
 import type { Send } from "./Composer";
 import { projectDisplayName, validateCloudProjectName } from "./format";
@@ -41,7 +45,11 @@ export function ProjectPicker({
     const id = draftProject(state);
     const creating = creatingProject(state);
     const submitting = Boolean(pendingCreate);
-    const options = state.cloudProjects
+    const cloudProjects = useMemo(
+        () => activeCloudProjects(state),
+        [state.projects],
+    );
+    const options = cloudProjects
         .slice()
         .sort((left, right) => left.localeCompare(right))
         .map((projectName) => ({
@@ -68,7 +76,7 @@ export function ProjectPicker({
             }
             return;
         }
-        if (state.cloudProjects.includes(pendingCreate.name)) {
+        if (cloudProjects.includes(pendingCreate.name)) {
             resetDialogState();
             setOpen(false);
             return;
@@ -99,7 +107,7 @@ export function ProjectPicker({
         open,
         pendingCreate,
         creating,
-        state.cloudProjects,
+        cloudProjects,
         state.error,
         state.connection.status,
         state.syncing,
@@ -110,7 +118,7 @@ export function ProjectPicker({
         event.preventDefault();
         event.stopPropagation();
         if (submitting) return;
-        const checked = validateCloudProjectName(name, state.cloudProjects);
+        const checked = validateCloudProjectName(name, cloudProjects);
         if (checked.error) {
             setError(checked.error);
             return;

@@ -33,6 +33,7 @@ public final class HostCore {
     private var catalogRevision = 0
     private var loggingIn = false
     private var loggingOut = false
+    private var restoreGeneration = 0
     private var rememberSession = false
     private var authState: [String: Any] = ["status": "idle"]
     private var systemRole = "user"
@@ -419,10 +420,16 @@ public final class HostCore {
                 completion?()
                 return
             }
+            self.restoreGeneration += 1
+            let currentRestore = self.restoreGeneration
             self.loggingIn = true
             self.authState = ["status": "restoring", "url": url, "username": saved.username]
             self.publish()
             let finish: Reply = { result in
+                guard self.restoreGeneration == currentRestore else {
+                    completion?()
+                    return
+                }
                 self.loggingIn = false
                 do {
                     let user = try result.get()
@@ -461,6 +468,10 @@ public final class HostCore {
             }
             let connect: Reply = { approval in
                 self.queue.async {
+                    guard self.restoreGeneration == currentRestore else {
+                        completion?()
+                        return
+                    }
                     do {
                         _ = try approval.get()
                         guard !self.stopped, !self.suspended else { throw failure("login", "登录已中断") }
@@ -493,6 +504,10 @@ public final class HostCore {
                         completion?(.success(self.snapshot()))
                         return
                     }
+                    self.restoreGeneration += 1
+                    self.loggingIn = false
+                    self.rememberSession = false
+                    self.gateway.close()
                     self.credentials.clear()
                     self.authState = ["status": "idle"]
                     self.publish()
@@ -516,6 +531,7 @@ public final class HostCore {
                         throw failure("login", "密码长度须为 6–256 字节")
                     }
                     let origin = try ServerOrigin.parse(url)
+                    self.restoreGeneration += 1
                     self.loggingIn = true
                     let connect: Reply = { approval in
                         self.queue.async {
@@ -574,17 +590,41 @@ public final class HostCore {
                 }
                 guard self.gateway.user != nil else { throw failure("login", "请先登录宿主应用") }
                 if command == "logout" {
+                    guard !self.loggingOut else { throw failure("logout", "正在退出登录") }
+                    let currentUser = self.gateway.user
+                    let logoutURL = currentUser?["url"] as? String
+                    let logoutUsername = currentUser?["username"] as? String
+                    let hadSavedCredentials = self.rememberSession || self.credentials.load() != nil
                     self.loggingOut = true
                     self.gateway.logout { result in
                         defer { self.loggingOut = false }
                         if case .failure(let error) = result {
+                            if self.gateway.user == nil && !self.stopped && !self.suspended {
+                                if hadSavedCredentials, let url = logoutURL, let username = logoutUsername {
+                                    self.authState = [
+                                        "status": "retry",
+                                        "url": url,
+                                        "username": username,
+                                        "message": String(describing: error),
+                                    ]
+                                } else {
+                                    self.authState = [
+                                        "status": "idle",
+                                        "message": String(describing: error),
+                                    ]
+                                }
+                                self.publish()
+                            }
                             completion?(.failure(error))
                             return
                         }
+                        for id in Array(self.apps.keys) { self.stopApp(id) }
                         self.rememberSession = false
                         self.credentials.clear()
                         self.authState = ["status": "idle"]
                         self.gateway.close()
+                        self.endAccount()
+                        self.publish()
                         completion?(.success(self.snapshot()))
                     }
                     return
@@ -1214,8 +1254,10 @@ public final class HostCore {
     public func shutdown(completion: (() -> Void)? = nil) {
         queue.async {
             self.stopped = true
-            self.gateway.close()
+            self.restoreGeneration += 1
+            self.gateway.shutdown()
             for id in Array(self.apps.keys) { self.stopApp(id) }
+            self.resources.shutdown()
             self.observers.removeAll()
             self.endAccount()
             completion?()
@@ -1310,7 +1352,11 @@ public final class HostCore {
                     self.publish()
                     completion?()
                 }
-                do { try self.gateway.resume(url: url, username: username, completion: restored) } catch {
+                let fallbackToken = self.rememberSession ? self.credentials.load()?.token : nil
+                do {
+                    try self.gateway.resume(
+                        url: url, username: username, token: fallbackToken, completion: restored)
+                } catch {
                     restored(.failure(error))
                 }
                 return

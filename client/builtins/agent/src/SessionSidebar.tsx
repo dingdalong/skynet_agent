@@ -120,20 +120,13 @@ function SessionGroups({
     const groups = useMemo(() => {
         const all = groupSessionsByProject(
             filteredSessions,
-            state.cloudProjects,
-            query,
             state.projects,
+            query,
         );
         return runningOnly
             ? all.filter((group) => group.sessions.length > 0)
             : all;
-    }, [
-        filteredSessions,
-        runningOnly,
-        state.cloudProjects,
-        state.projects,
-        query,
-    ]);
+    }, [filteredSessions, runningOnly, state.projects, query]);
     const searching = query.trim().length > 0 || runningOnly;
     const activeGroupKey = groups.find((group) =>
         group.sessions.some((chat) => chat.session.id === selectedId),
@@ -542,8 +535,7 @@ export function SessionSideNav({
     );
     const hasProjects =
         sessions.length > 0 ||
-        Boolean(state.projects?.some((project) => !project.removed)) ||
-        state.cloudProjects.length > 0;
+        Boolean(state.projects?.some((project) => !project.removed));
     const runningCount = useMemo(
         () =>
             sessions.filter((chat) => sessionStatusKind(chat) === "running")
@@ -658,8 +650,7 @@ export function SessionDrawer({
     const drawerRef = useRef<HTMLDialogElement>(null);
     const hasProjects =
         sessions.length > 0 ||
-        Boolean(state.projects?.some((project) => !project.removed)) ||
-        state.cloudProjects.length > 0;
+        Boolean(state.projects?.some((project) => !project.removed));
     const runningCount = useMemo(
         () =>
             sessions.filter((chat) => sessionStatusKind(chat) === "running")

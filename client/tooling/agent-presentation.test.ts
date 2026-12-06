@@ -83,7 +83,6 @@ function makeToolCall(overrides: Partial<ToolCall> = {}): ToolCall {
         arguments: "{}",
         status: "completed",
         permission_reason: "",
-        permission_mode: "default",
         output: "",
         truncated: false,
         changed_files: [],
@@ -285,12 +284,13 @@ describe("agent UI presentation helpers", () => {
             cloud_project: "other",
             session: { updated_at: 3 },
         });
+        const baseProjects = [
+            { id: "p-demo", cloud_project: "demo" },
+            { id: "p-other", cloud_project: "other" },
+            { id: "p-empty", cloud_project: "空项目" },
+        ];
         const groups = (query: string) =>
-            groupSessionsByProject(
-                [b, c, a],
-                ["demo", "other", "空项目"],
-                query,
-            );
+            groupSessionsByProject([b, c, a], baseProjects, query);
         expect(
             groups("").map((g) => g.sessions.map((s) => s.session.id)),
         ).toEqual([["a", "b"], ["c"], []]);
@@ -304,22 +304,16 @@ describe("agent UI presentation helpers", () => {
                 display_name: "重命名",
                 pinned: true,
             },
+            {
+                id: "cloud-other",
+                cloud_project: "other",
+            },
         ];
-        const renamed = groupSessionsByProject(
-            [a, b, c],
-            ["demo", "other"],
-            "重命名",
-            projects,
-        );
+        const renamed = groupSessionsByProject([a, b, c], projects, "重命名");
         expect(renamed.map((g) => [g.name, g.project])).toEqual([
             ["重命名", "demo"],
         ]);
-        const filtered = groupSessionsByProject(
-            [a, b, c],
-            ["demo", "other"],
-            "会话 b",
-            projects,
-        );
+        const filtered = groupSessionsByProject([a, b, c], projects, "会话 b");
         expect(filtered[0].sessionCount).toBe(2);
         expect(filtered[0].sessions).toEqual([b]);
         expect(sortSessions([b, c, a])).toEqual([a, c, b]);

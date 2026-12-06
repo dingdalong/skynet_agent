@@ -11,13 +11,13 @@ local luassert = assert
 describe("agent.llm.openai.client", function()
     local scope, Client, timers, now_ticks
 
-    local function load_client(httpc_mock)
+    local function load_client(transport_mock)
         if scope then scope:restore() end
         timers = {}
         now_ticks = 0
         scope = Scope.new({
             ["agent.llm.openai.client"] = false,
-            ["http.httpc"] = httpc_mock or {
+            ["agent.llm.openai.transport"] = transport_mock or {
                 request_stream = function()
                     error("测试未配置 Skynet HTTP 客户端")
                 end,
@@ -89,11 +89,6 @@ describe("agent.llm.openai.client", function()
             luassert.is_nil(parsed)
             luassert.matches("IPv6", assert(err))
         end)
-
-        it("按 RFC 3986 规则转义", function()
-            luassert.are.equal("a%20b%2F%E4%BD%A0", url.escape("a b/你"))
-            luassert.are.equal("AZaz09-_.~", url.escape("AZaz09-_.~"))
-        end)
     end)
 
     describe("SSE 解析器", function()
@@ -164,12 +159,24 @@ describe("agent.llm.openai.client", function()
             luassert.are.equal("llm_sse_invalid_json", err.code)
         end)
 
-        it("读取错误抛出结构化错误", function()
+        it("读取错误或超长 SSE 缓冲/事件抛出结构化错误", function()
             local parser = sse.Parser:new(function() end)
             local ok, err = pcall(parser.feed, parser, nil, "read failed")
             luassert.is_false(ok)
             luassert.is_true(Run.is_error(err))
             luassert.are.equal("llm_sse_read_failed", err.code)
+
+            local huge_line = sse.Parser:new(function() end)
+            local line_ok, line_err = pcall(huge_line.feed, huge_line, string.rep("x", 1024 * 1024 + 1))
+            luassert.is_false(line_ok)
+            luassert.are.equal("llm_sse_too_large", line_err.code)
+
+            local huge_event = sse.Parser:new(function() end)
+            local chunk = "data: " .. string.rep("a", 256 * 1024 - 1) .. "\n"
+            for _ = 1, 4 do huge_event:feed(chunk) end
+            local event_ok, event_err = pcall(huge_event.feed, huge_event, chunk)
+            luassert.is_false(event_ok)
+            luassert.are.equal("llm_sse_too_large", event_err.code)
         end)
     end)
 
@@ -184,7 +191,7 @@ describe("agent.llm.openai.client", function()
                     }) .. "\n\n",
                 },
             })
-            load_client(fake:as_httpc())
+            load_client(fake:as_transport())
             local client = Client:new({
                 api_key = "secret",
                 base_url = "https://api.example.com/v1/",
@@ -207,6 +214,7 @@ describe("agent.llm.openai.client", function()
             luassert.are.equal("https://api.example.com", req.target)
             luassert.are.equal("/v1/responses", req.path)
             luassert.are.equal("api.example.com", req.headers.Host)
+            luassert.are.equal("text/event-stream, application/json", req.headers.Accept)
             luassert.are.equal("Bearer secret", req.headers.Authorization)
             luassert.are.equal(6000, req.timeout)
             luassert.is_nil(req.headers["Content-Length"])
@@ -222,7 +230,7 @@ describe("agent.llm.openai.client", function()
                     "data: " .. cjson.encode({ type = "response.completed", response = {} }) .. "\n\n",
                 },
             })
-            load_client(fake:as_httpc())
+            load_client(fake:as_transport())
             local client = Client:new({
                 api_key = "secret",
                 base_url = "https://api.example.com",
@@ -239,8 +247,8 @@ describe("agent.llm.openai.client", function()
             luassert.is_not_nil(raw:find('"extra":null', 1, true))
         end)
 
-        it("L-049: 主模型与权限模型交错发起请求时各自独立设置 httpc.timeout 且互不干扰", function()
-            local captured_timeouts = {}
+        it("L-049: 主模型与权限模型交错发起请求时各自独立传递 deadline 且互不干扰", function()
+            local captured_deadlines = {}
             local streams = {}
             for i = 1, 2 do
                 streams[i] = setmetatable({
@@ -256,15 +264,15 @@ describe("agent.llm.openai.client", function()
                 })
             end
             local index = 0
-            local httpc_mock = {}
-            httpc_mock.request_stream = function()
-                index = index + 1
-                -- 模拟 Skynet connect() 在首次让出前按值捕获 httpc.timeout。
-                captured_timeouts[index] = httpc_mock.timeout
-                coroutine.yield("connecting-" .. index)
-                return streams[index]
-            end
-            load_client(httpc_mock)
+            local transport_mock = {
+                request_stream = function(_, _, _, _, _, deadline)
+                    index = index + 1
+                    captured_deadlines[index] = deadline
+                    coroutine.yield("connecting-" .. index)
+                    return streams[index]
+                end,
+            }
+            load_client(transport_mock)
             local main = Client:new({
                 api_key = "k",
                 base_url = "https://llm.example.com",
@@ -286,7 +294,7 @@ describe("agent.llm.openai.client", function()
             end)
             luassert.are.same({ true, "connecting-1" }, { coroutine.resume(co1) })
             luassert.are.same({ true, "connecting-2" }, { coroutine.resume(co2) })
-            luassert.are.same({ 12000, 3000 }, captured_timeouts)
+            luassert.are.same({ 12000, 3000 }, captured_deadlines)
             local ok1, s1 = coroutine.resume(co1)
             local ok2, s2 = coroutine.resume(co2)
             luassert.is_true(ok1)
@@ -326,20 +334,32 @@ describe("agent.llm.openai.client", function()
             luassert.are.equal(1, closes)
         end)
 
-        it("响应正常结束后的超时回调不再关闭流", function()
+        it("响应经 _onclose EOF 正常结束后，超时回调不再误判 llm_timeout", function()
             local closes = 0
             local stream = setmetatable({
                 status = 200,
-                close = function() closes = closes + 1 end,
+                _onclose = function() closes = closes + 1 end,
+                close = function(self)
+                    if self._onclose then
+                        self._onclose(self)
+                        self._onclose = nil
+                    end
+                end,
             }, {
                 __call = function(current)
-                    current:close()
+                    -- 模拟 Skynet http/internal.lua EOF 直接调用 _onclose。
+                    if current._onclose then
+                        current._onclose(current)
+                        current._onclose = nil
+                    end
                     return nil
                 end,
             })
             load_client({ request_stream = function() return stream end })
             local client = Client:new({ api_key = "k", base_url = "https://llm.example.com", model = "m" })
-            luassert.are.equal(200, client:create_response({}, { stream = true }, function() end))
+            local status, err = client:create_response({}, { stream = true }, function() end)
+            luassert.are.equal(200, status)
+            luassert.is_nil(err)
             timers[1]()
             luassert.are.equal(1, closes)
         end)
@@ -349,7 +369,7 @@ describe("agent.llm.openai.client", function()
                 status = 429,
                 chunks = { cjson.encode({ error = { code = "rate_limit_exceeded", message = "too many" } }) },
             })
-            load_client(fake_err:as_httpc())
+            load_client(fake_err:as_transport())
             local client = Client:new({ api_key = "k", base_url = "https://llm.example.com", model = "m" })
             local status, body = client:create_response({}, { stream = true }, function() end)
             luassert.are.equal(429, status)
@@ -357,7 +377,7 @@ describe("agent.llm.openai.client", function()
             luassert.is_true(fake_err.closed)
 
             local fake_read_err = FakeHttp.new({ read_error = "stream failed" })
-            load_client(fake_read_err:as_httpc())
+            load_client(fake_read_err:as_transport())
             client = Client:new({ api_key = "k", base_url = "https://llm.example.com", model = "m" })
             local s, err = client:create_response({}, { stream = true }, function() end)
             luassert.is_nil(s)
@@ -367,7 +387,7 @@ describe("agent.llm.openai.client", function()
 
         it("拒绝非 HTTP/HTTPS URL", function()
             local fake = FakeHttp.new({})
-            load_client(fake:as_httpc())
+            load_client(fake:as_transport())
             local client = Client:new({ api_key = "k", base_url = "ftp://example.com", model = "m" })
             local status, err = client:create_response({}, { stream = true }, function() end)
             luassert.is_nil(status)
@@ -441,6 +461,92 @@ describe("agent.llm.openai.client", function()
             luassert.is_nil(status)
             luassert.are.equal("llm_cancelled", err.code)
             luassert.are.equal(0, #timers)
+        end)
+
+        it("传输层在 TCP 建连与响应头等待期间支持立即取消，并共享单一截止时间预算", function()
+            local closed_fds, shutdown_fds, forked, slept_ticks = {}, {}, {}, {}
+            local now_t = 100
+            local sleeping_co
+            local transport_scope = Scope.new({
+                ["agent.llm.openai.transport"] = false,
+                ["skynet.socket"] = {
+                    open = function()
+                        coroutine.yield("opening")
+                        return 77
+                    end,
+                    close = function(fd) closed_fds[#closed_fds + 1] = fd end,
+                    shutdown = function(fd) shutdown_fds[#shutdown_fds + 1] = fd end,
+                },
+                ["http.sockethelper"] = {
+                    readfunc = function() return function() end end,
+                    writefunc = function() return function() end end,
+                    readall = function() return "" end,
+                },
+                ["http.internal"] = {
+                    request = function()
+                        coroutine.yield("headers")
+                        return 200, "", {}
+                    end,
+                    response_stream = function() return { status = 200 } end,
+                },
+                skynet = {
+                    now = function() return now_t end,
+                    fork = function(fn)
+                        local co = coroutine.create(fn)
+                        forked[#forked + 1] = co
+                        coroutine.resume(co)
+                    end,
+                    sleep = function(ticks)
+                        slept_ticks[#slept_ticks + 1] = ticks
+                        sleeping_co = coroutine.running()
+                        coroutine.yield("sleeping")
+                    end,
+                    wakeup = function(co)
+                        if co == sleeping_co then
+                            sleeping_co = nil
+                            coroutine.resume(co)
+                        end
+                    end,
+                    timeout = function(ticks, fn)
+                        slept_ticks[#slept_ticks + 1] = ticks
+                        timers[#timers + 1] = fn
+                    end,
+                },
+            })
+            local Transport = require("agent.llm.openai.transport")
+            local parsed = assert(url.parse("http://127.0.0.1:8080/responses"))
+
+            -- 1. TCP 建连期间立即取消，延迟返回的 fd 自动关闭。
+            local req1 = require("agent.llm.base").Request:new()
+            local res_ok, res_err
+            local runner1 = coroutine.create(function()
+                res_ok, res_err = pcall(Transport.request_stream, parsed, "POST", "/responses", {}, "{}", 500, req1)
+            end)
+            luassert.are.same({ true, "sleeping" }, { coroutine.resume(runner1) })
+            luassert.is_true(req1:cancel())
+            luassert.is_false(res_ok)
+            luassert.are.equal("cancelled", res_err)
+            -- 迟到的 socket.open 完成时自动关闭 fd=77。
+            luassert.is_true(coroutine.resume(forked[1]))
+            luassert.are.same({ 77 }, closed_fds)
+
+            -- 2. 响应头等待期间取消触发 socket.shutdown 并按剩余预算计时。
+            closed_fds, shutdown_fds, forked, slept_ticks, timers = {}, {}, {}, {}, {}
+            local req2 = require("agent.llm.base").Request:new()
+            local runner2 = coroutine.create(function()
+                res_ok, res_err = pcall(Transport.request_stream, parsed, "POST", "/responses", {}, "{}", 500, req2)
+            end)
+            luassert.are.same({ true, "sleeping" }, { coroutine.resume(runner2) })
+            now_t = 350 -- 建连耗时 250 ticks，剩余预算应为 150 ticks（非整段 400）。
+            luassert.is_true(coroutine.resume(forked[1]))
+            luassert.are.equal(150, slept_ticks[#slept_ticks])
+            luassert.is_true(req2:cancel())
+            luassert.are.same({ 77 }, shutdown_fds)
+            luassert.is_true(coroutine.resume(runner2))
+            luassert.is_false(res_ok)
+            luassert.are.same({ 77 }, closed_fds)
+
+            transport_scope:restore()
         end)
     end)
 end)

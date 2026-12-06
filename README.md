@@ -6,7 +6,7 @@ Agent 支持会话恢复、流式消息、模型选择、取消、失败重试�
 服务端保留多会话、流式对话、模型选择、工具执行与权限管理能力。
 
 项目尚未发布。服务端使用密码认证，按系统角色和应用管理权限控制访问。
-账号、应用目录以及 Agent 聊天记录和偏好保存在 MongoDB，登录会话保存在 Gateway 内存。
+账号、登录会话（仅存令牌摘要）、应用目录以及 Agent 聊天记录和偏好保存在 MongoDB。
 项目文件保存在服务端工作卷。
 客户端支持 macOS、iPhone/iPad 模拟器和 Linux Chromium Web，真机与发行签名另行验收。
 
@@ -47,7 +47,7 @@ make check
 
 - [开发指南](docs/DEVELOPMENT.md)：环境、运行、构建、测试与服务管理。
 - [验收手册](docs/ACCEPTANCE.md)：回归命令、日常与独立部署验收、测试资源回收和交付报告。
-- [配置说明](docs/CONFIGURATION.md)：渠道、模型、工具权限与偏好。
+- [配置说明](docs/CONFIGURATION.md)：部署配置、模型、工具权限与偏好。
 - [客户端运行时](docs/architecture/CLIENT_RUNTIME.md)：表现分离、Actor、生命周期与并发规则。
 - [网关架构](docs/architecture/AGENT_GATEWAY.md)：服务、会话、协议与工具执行。
 - [客户端设计规范](docs/design/CLIENT_DESIGN.md)：Astryx 主题、工作区分屏与多平台交互。

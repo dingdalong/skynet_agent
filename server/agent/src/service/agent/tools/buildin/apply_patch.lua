@@ -1,4 +1,3 @@
-local workspace = require("agent.workspace")
 local Patch = {}
 
 Patch.spec = {
@@ -18,17 +17,23 @@ Patch.spec = {
     }
 }
 
-local function has_delete_operation(text)
+local function has_destructive_operation(text)
     if type(text) ~= "string" then return false end
-    return ("\n" .. text):find("\n%*%*%* Delete File: ") ~= nil
+    local padded = "\n" .. text
+    return padded:find("\n%*%*%* Delete File: ") ~= nil
+        or padded:find("\n%*%*%* Move to: ") ~= nil
 end
 
-local function has_outside_path(paths, root)
-    if type(paths) ~= "table" or type(root) ~= "string" or root == "" then return false end
+local function touches_git_metadata(paths)
+    if type(paths) ~= "table" then return false end
     for _, path in ipairs(paths) do
-        if type(path) == "string" and path ~= "" then
-            local resolved = workspace.resolve(path, root)
-            if not workspace.inside(resolved, root) then return true end
+        if type(path) == "string" then
+            if path == ".git" or path:sub(1, 5) == ".git/"
+                or path:find("/.git/", 1, true) ~= nil
+                or path:sub(-5) == "/.git"
+            then
+                return true
+            end
         end
     end
     return false
@@ -36,7 +41,7 @@ end
 
 function Patch.prepare(action, runtime, run)
     action.paths = runtime:project_result({ kind = "prepare_patch", patch = action.args.patch }, run).changed_files
-    action.needs_permission = has_delete_operation(action.args.patch) or has_outside_path(action.paths, action.workspace)
+    action.needs_permission = has_destructive_operation(action.args.patch) or touches_git_metadata(action.paths)
 end
 
 function Patch.execute(action, runtime, run, record)

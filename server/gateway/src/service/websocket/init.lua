@@ -180,36 +180,24 @@ function Websocket:_handle_login(connection, message_id, app_id, body)
         self:_fail_login(connection, message_id, error_code.invalid_param, "无效登录请求")
         return
     end
-    local code, login = rpc.call(".user_manager", "login", args.ticket)
-    if self.connections[connection.id] ~= connection then return end
-    if code ~= error_code.succ or not login then
+    local opened, result = rpc.call(self.router, "open", args.ticket, connection.id)
+    if self.connections[connection.id] ~= connection then
+        rpc.send(self.router, "disconnect",
+            type(result) == "table" and result.identity and result.identity.username or nil, connection.id)
+        return
+    end
+    if opened ~= error_code.succ or type(result) ~= "table" then
+        rpc.send(self.router, "disconnect", nil, connection.id)
         self:_fail_login(connection, message_id, error_code.call_fail, "暂时无法确认用户身份")
         return
     end
-    if login.ret ~= error_code.succ then
-        self:_fail_login(connection, message_id, login.ret, login.error.message, nil, login.error.retryable)
+    if result.ret ~= error_code.succ or type(result.identity) ~= "table" then
+        local err = type(result.error) == "table" and result.error or {}
+        self:_fail_login(connection, message_id, result.ret or error_code.call_fail,
+            err.message or "客户端上下文初始化失败", nil, err.retryable)
         return
     end
-    local identity = login.identity
-    local opened, bound = rpc.call(self.router, "open", identity.username, connection.id, skynet.self(), identity, {
-        session = login.session,
-        permissions = login.permissions,
-        expires_at = login.expires_at,
-        absolute_expires_at = login.absolute_expires_at,
-        persistent = login.persistent,
-        agent = login.agent,
-    })
-    if self.connections[connection.id] ~= connection then
-        if opened == error_code.succ and bound then
-            rpc.send(self.router, "disconnect", identity.username, connection.id)
-        end
-        return
-    end
-    if opened ~= error_code.succ or not bound then
-        rpc.send(self.router, "disconnect", identity.username, connection.id)
-        self:_fail_login(connection, message_id, error_code.call_fail, "客户端上下文初始化失败")
-        return
-    end
+    local identity = result.identity
     connection.authenticated = true
     connection.username = identity.username
     connection.timer.done = true
@@ -233,11 +221,7 @@ function Websocket:_handle_message(connection, message, message_type)
         self:_close(connection, error_code.websocket_unsupported_data, "仅支持二进制帧")
         return
     end
-    if #message > Frame.max_bytes then
-        log.failure("websocket", "receive oversized connection=" .. connection.id, "bytes=" .. #message)
-        self:_close(connection, 1009, "业务消息超过单帧上限 " .. Frame.max_bytes .. " 字节")
-        return
-    end
+    -- 入站单帧 256 KiB 上限已由 Skynet http.websocket (MAX_FRAME_SIZE) 在解帧前强制拦截。
     local decoded, kind, id, app_id, body = pcall(Frame.unpack, message)
     if not decoded then
         log.failure("websocket", "decode connection=" .. connection.id, kind)
@@ -281,6 +265,10 @@ function Websocket:accept(_, fd, addr)
         log.failure("websocket", "start fd=" .. tostring(fd), start_err)
         return
     end
+    if self.closing then
+        socket.close(fd)
+        return
+    end
     -- 合并握手与登录为单条超时计时器，登录成功或连接关闭即失效。
     local timer = { fd = fd, connection = nil, done = false }
     self.handshakes[fd] = timer
@@ -300,8 +288,10 @@ function Websocket:accept(_, fd, addr)
     local code, url, method, header, body = httpd.read_request(sockethelper.readfunc(fd), HttpAuth.max_body_bytes)
     if timer.done or self.handshakes[fd] ~= timer or not code or self.closing then
         timer.done = true
-        if self.handshakes[fd] == timer then self.handshakes[fd] = nil end
-        socket.close(fd)
+        if self.handshakes[fd] == timer then
+            self.handshakes[fd] = nil
+            socket.close(fd)
+        end
         return
     end
     if code ~= 200 then
@@ -330,6 +320,13 @@ function Websocket:accept(_, fd, addr)
         socket.close(fd)
         return
     end
+    if type(body) == "string" and #body > 0 then
+        timer.done = true
+        self.handshakes[fd] = nil
+        pcall(httpd.write_response, sockethelper.writefunc(fd), 400)
+        socket.close(fd)
+        return
+    end
     local connection = {
         id = string.format("%s:%x:%d", self.boot_id, skynet.self(), skynet.genid()),
         fd = fd,
@@ -344,7 +341,7 @@ function Websocket:accept(_, fd, addr)
         if timer.done or self.closing or self.handshakes[fd] ~= timer then
             timer.done = true
             if self.handshakes[fd] == timer then self.handshakes[fd] = nil end
-            websocket.close(fd, 1001, "服务正在关闭")
+            websocket.close(fd, error_code.websocket_going_away, "服务正在关闭")
             return
         end
         -- 握手完成后才登记 connections，避免 websocket.accept 尚未就绪时的关闭竞态。
@@ -391,7 +388,7 @@ function Websocket:close()
         if not connection then
             return
         end
-        self:_close(connection, 1001, "服务正在关闭")
+        self:_close(connection, error_code.websocket_going_away, "服务正在关闭")
     end
 end
 

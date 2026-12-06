@@ -23,9 +23,27 @@ export function projectPreferenceKey(state: AgentState): string {
     ]);
 }
 
+export function activeCloudProjects(
+    state: Pick<AgentState, "projects">,
+): string[] {
+    const names: string[] = [];
+    for (const project of state.projects) {
+        if (
+            !project.removed &&
+            project.cloud_project &&
+            !names.includes(project.cloud_project)
+        ) {
+            names.push(project.cloud_project);
+        }
+    }
+    return names;
+}
+
 export function draftProject(state: AgentState): string {
     const selected = state.projectPreferences[projectPreferenceKey(state)];
-    return selected && state.cloudProjects.includes(selected) ? selected : "";
+    return selected && activeCloudProjects(state).includes(selected)
+        ? selected
+        : "";
 }
 
 export function creatingProject(state: AgentState): boolean {

@@ -48,6 +48,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field recovery_notice string?
 ---@field read_only boolean
 ---@field unloaded boolean
+---@field project_loaded boolean 会话是否已完成过首轮项目规则加载
 ---@field saved_context llm.Message[]
 ---@field storage_failed boolean
 local AgentSession = class()
@@ -80,24 +81,6 @@ local function encode_message_size(msg)
     return #protobuf.encode("skynet.agent.v1.ChatMessage", msg)
 end
 
-local function truncate_text(text, max_bytes)
-    if Tools.truncate_utf8 then
-        return Tools.truncate_utf8(text, max_bytes)
-    end
-    if type(text) ~= "string" then return "", false end
-    if #text <= max_bytes then return text, false end
-    local marker = "\n…（展示已截断）"
-    if max_bytes <= #marker then return "", true end
-    return text:sub(1, max_bytes - #marker) .. marker, true
-end
-
-local function cap_tool(tool)
-    if Tools.cap_tool_display then
-        return Tools.cap_tool_display(tool)
-    end
-    return table.deep_copy(tool)
-end
-
 ---为单条 ChatMessage 的展示副本执行硬字节预算（默认 ≤ 192 KiB），仅裁剪副本，不影响模型历史。
 ---@param original agent.session.Message
 ---@param budget integer?
@@ -107,7 +90,7 @@ function AgentSession.fit_message(original, budget)
     local msg = table.deep_copy(original)
     if type(msg.tool_calls) == "table" then
         for i, tool in ipairs(msg.tool_calls) do
-            msg.tool_calls[i] = cap_tool(tool)
+            msg.tool_calls[i] = Tools.cap_tool_display(tool)
         end
     end
     local size = encode_message_size(msg)
@@ -129,12 +112,12 @@ function AgentSession.fit_message(original, budget)
     for _, tool in ipairs(msg.tool_calls or {}) do
         local changed = false
         if type(tool.output) == "string" and #tool.output > 256 then
-            tool.output = truncate_text(tool.output, 256)
+            tool.output = Tools.truncate_utf8(tool.output, 256)
             tool.truncated = true
             changed = true
         end
         if type(tool.arguments) == "string" and #tool.arguments > 256 then
-            tool.arguments = truncate_text(tool.arguments, 256)
+            tool.arguments = Tools.truncate_utf8(tool.arguments, 256)
             tool.truncated = true
             changed = true
         end
@@ -147,7 +130,7 @@ function AgentSession.fit_message(original, budget)
     -- 3. 按顺序收缩较早思考块预览。
     for _, block in ipairs(msg.reasoning or {}) do
         if type(block.text) == "string" and #block.text > 256 then
-            block.text = truncate_text(block.text, 256)
+            block.text = Tools.truncate_utf8(block.text, 256)
             size = encode_message_size(msg)
             if size <= budget then return msg, size end
         end
@@ -160,7 +143,7 @@ function AgentSession.fit_message(original, budget)
             tool.truncated = true
         end
         if type(tool.arguments) == "string" and #tool.arguments > 64 then
-            tool.arguments = truncate_text(tool.arguments, 64)
+            tool.arguments = Tools.truncate_utf8(tool.arguments, 64)
             tool.truncated = true
         end
         if type(tool.changed_files) == "table" and #tool.changed_files > 4 then
@@ -168,15 +151,15 @@ function AgentSession.fit_message(original, budget)
             tool.truncated = true
         end
         if type(tool.permission_reason) == "string" and #tool.permission_reason > 128 then
-            tool.permission_reason = truncate_text(tool.permission_reason, 128)
+            tool.permission_reason = Tools.truncate_utf8(tool.permission_reason, 128)
         end
         if type(tool.error) == "string" and #tool.error > 128 then
-            tool.error = truncate_text(tool.error, 128)
+            tool.error = Tools.truncate_utf8(tool.error, 128)
         end
     end
     for _, block in ipairs(msg.reasoning or {}) do
         if type(block.text) == "string" and #block.text > 64 then
-            block.text = truncate_text(block.text, 64)
+            block.text = Tools.truncate_utf8(block.text, 64)
         end
     end
     size = encode_message_size(msg)
@@ -199,20 +182,20 @@ function AgentSession.fit_message(original, budget)
     if #raw_replies > 0 then
         local content_cap = math.floor(text_budget / 2)
         local replies_cap = text_budget - content_cap
-        msg.content = truncate_text(raw_content, content_cap)
+        msg.content = Tools.truncate_utf8(raw_content, content_cap)
         local kept = {}
         local remaining = replies_cap
         for i = #raw_replies, 1, -1 do
             local reply = raw_replies[i]
             local overhead = 16
             if remaining <= overhead then break end
-            local text = truncate_text(reply.text or "", remaining - overhead)
+            local text = Tools.truncate_utf8(reply.text or "", remaining - overhead)
             table.insert(kept, 1, { position = reply.position, text = text })
             remaining = remaining - (#text + overhead)
         end
         msg.replies = kept
     else
-        msg.content = truncate_text(raw_content, text_budget)
+        msg.content = Tools.truncate_utf8(raw_content, text_budget)
     end
     size = encode_message_size(msg)
     while size > budget and type(msg.replies) == "table" and #msg.replies > 0 do
@@ -221,7 +204,7 @@ function AgentSession.fit_message(original, budget)
     end
     if size > budget then
         local trim = size - budget + 16
-        msg.content = truncate_text(msg.content, math.max(0, #msg.content - trim))
+        msg.content = Tools.truncate_utf8(msg.content, math.max(0, #msg.content - trim))
         size = encode_message_size(msg)
     end
     return msg, size
@@ -242,6 +225,7 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project)
     self.recovery_notice = nil
     self.read_only = false
     self.unloaded = false
+    self.project_loaded = false
     self.saved_context = {}
     self.storage_failed = false
     self.title = "新的会话"
@@ -282,8 +266,8 @@ function AgentSession:open_agent()
         session_id = self.id,
     })
     self.provider_revision = owner.model_provider.revision
-    -- 已恢复且已有上下文的会话不再重新读取根目录 AGENTS.md，维持原会话前缀稳定。
-    if #self.saved_context > 0 then
+    -- 仅当历史中已落盘过完整响应时才跳过根目录 AGENTS.md，避免首轮 ask 崩溃恢复后永久漏读项目规则。
+    if self.project_loaded then
         self.agent.project_loaded = true
     end
     for _, context_item in ipairs(self.saved_context) do
@@ -324,31 +308,6 @@ end
 
 local DELTA_SLICE_MAX = 32768
 
----@param text string
----@param max_bytes integer
----@return string, string
-local function take_utf8_prefix(text, max_bytes)
-    if #text <= max_bytes then return text, "" end
-    local cut = max_bytes
-    while cut > 0 do
-        local byte = text:byte(cut)
-        if byte < 128 then
-            break
-        elseif byte >= 192 then
-            local char_len = byte < 224 and 2 or byte < 240 and 3 or 4
-            if cut + char_len - 1 <= max_bytes then
-                cut = cut + char_len - 1
-            else
-                cut = cut - 1
-            end
-            break
-        end
-        cut = cut - 1
-    end
-    if cut <= 0 then cut = max_bytes end
-    return text:sub(1, cut), text:sub(cut + 1)
-end
-
 ---@param run agent.Run
 ---@param position integer?
 ---@param delta string
@@ -358,7 +317,7 @@ function AgentSession:_queue_delta(run, position, delta, block)
         local rest = delta
         while #rest > DELTA_SLICE_MAX do
             local head
-            head, rest = take_utf8_prefix(rest, DELTA_SLICE_MAX)
+            head, rest = Tools.utf8_prefix(rest, DELTA_SLICE_MAX)
             local slice_block = block and table.copy(block) or nil
             if slice_block then slice_block.status = "streaming" end
             self:_queue_delta(run, position, head, slice_block)
@@ -576,7 +535,7 @@ end
 ---@param message_id string
 ---@param record table
 function AgentSession:_on_tool_update(message_id, record)
-    local display = cap_tool(record)
+    local display = Tools.cap_tool_display(record)
     self:_flush_delta()
     self.revision = self.revision + 1
     self.owner:publish("AgentToolUpdatedNtf", {

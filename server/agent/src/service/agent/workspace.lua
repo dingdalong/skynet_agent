@@ -108,11 +108,6 @@ end
 function Workspace.create(root, user_id, storage_key)
     local path = project_path(root, user_id, storage_key)
     Workspace.mkdir(path)
-    for _, suffix in ipairs({ "/.agent-tmp", "/.agent-home" }) do
-        local dir = path .. suffix
-        assert(not lfs.symlinkattributes(dir) or lfs.symlinkattributes(dir, "mode") == "directory", "项目运行目录不可用")
-        Workspace.mkdir(dir)
-    end
     return path
 end
 

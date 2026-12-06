@@ -50,13 +50,13 @@ function Database:provision(context, request_id)
             "roles", { { role = "readWrite", db = account.name } }, "writeConcern", { w = 1, j = true })
         assert(result.ok == 1 and not result.writeConcernError, "创建应用数据库账号失败")
         user = assert(user_info(users, account.username), "应用数据库账号未就绪")
+        check_role(user, account.name)
     else
         check_role(user, account.name)
         local result = users:runCommand("updateUser", account.username, "pwd", account.password,
             "writeConcern", { w = 1, j = true })
         assert(result.ok == 1 and not result.writeConcernError, "更新应用数据库账号失败")
     end
-    check_role(user, account.name)
     local connection = mongo.client({
         host = config.database.host,
         port = config.database.port,

@@ -174,4 +174,192 @@ final class AutoLoginTests: XCTestCase {
         let idleAuth = try XCTUnwrap(forgotten["auth"] as? [String: Any])
         XCTAssertEqual(idleAuth["status"] as? String, "idle")
     }
+
+    func testDoubleBackgroundingPreservesKeychainAndResumesCleanly() throws {
+        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let gatewayURL = "\(endpoint)/agent"
+        let store = InMemoryCredentialStore()
+
+        let host = try makeHost(credentials: store)
+        defer {
+            let done = expectation(description: "shutdown")
+            host.shutdown { done.fulfill() }
+            wait(for: [done], timeout: 5)
+        }
+        _ = try workspace(
+            host, "login",
+            [
+                "url": gatewayURL,
+                "username": "bg-user",
+                "password": "native-fixture-password",
+                "rememberMe": true,
+            ])
+        let initial = try XCTUnwrap(store.load())
+
+        let bg1 = expectation(description: "bg1")
+        host.setBackgrounded(true) { bg1.fulfill() }
+        wait(for: [bg1], timeout: 5)
+
+        // Rapid foreground immediately followed by a second background transition must not clear Keychain.
+        let fg1 = expectation(description: "fg1")
+        let bg2 = expectation(description: "bg2")
+        host.setBackgrounded(false) { fg1.fulfill() }
+        host.setBackgrounded(true) { bg2.fulfill() }
+        wait(for: [fg1, bg2], timeout: 5)
+        XCTAssertEqual(store.load()?.token, initial.token)
+
+        let fg2 = expectation(description: "fg2")
+        host.setBackgrounded(false) { fg2.fulfill() }
+        wait(for: [fg2], timeout: 5)
+        let snapshot = latestSnapshot(host)
+        let user = try XCTUnwrap(snapshot["user"] as? [String: Any])
+        XCTAssertEqual(user["username"] as? String, "bg-user")
+        XCTAssertEqual(store.load()?.token, initial.token)
+    }
+
+    func testCaptivePortalRedirectAndNonJsonResponsesPreserveCredentials() throws {
+        let cases: [(String, String)] = [
+            (
+                "302 redirect",
+                "HTTP/1.1 302 Found\r\nLocation: http://portal.local/\r\nContent-Length: 0\r\n\r\n"
+            ),
+            (
+                "non-json 200",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\n\r\n<html>login</html>"
+            ),
+            (
+                "429 rate limit",
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"ok\":false,\"message\":\"slow\"}"
+            ),
+        ]
+        for (label, rawResponse) in cases {
+            let server = try StubHTTPServer(response: rawResponse)
+            defer { server.stop() }
+            let gatewayURL = "ws://127.0.0.1:\(server.port)/agent"
+            let store = InMemoryCredentialStore(
+                saved: SavedLogin(
+                    url: gatewayURL, username: "portal-user", token: String(repeating: "c", count: 64)))
+            let host = try makeHost(credentials: store)
+            defer {
+                let done = expectation(description: "shutdown \(label)")
+                host.shutdown { done.fulfill() }
+                wait(for: [done], timeout: 5)
+            }
+            let restored = expectation(description: "restore \(label)")
+            host.restore { restored.fulfill() }
+            wait(for: [restored], timeout: 5)
+            XCTAssertNotNil(store.load(), "\(label) should preserve saved credentials")
+            let auth = try XCTUnwrap(latestSnapshot(host)["auth"] as? [String: Any])
+            XCTAssertEqual(auth["status"] as? String, "retry", "\(label) should enter retry state")
+        }
+
+        // Missing status field in /auth/status must fail as unavailable rather than silently returning "closed".
+        let badStatusServer = try StubHTTPServer(
+            response:
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+        )
+        defer { badStatusServer.stop() }
+        let host = try makeHost(credentials: InMemoryCredentialStore())
+        defer {
+            let done = expectation(description: "shutdown bad status")
+            host.shutdown { done.fulfill() }
+            wait(for: [done], timeout: 5)
+        }
+        let done = expectation(description: "registration status fails")
+        var failedCode: String?
+        host.workspace("registration.status", input: ["url": "ws://127.0.0.1:\(badStatusServer.port)/agent"])
+        {
+            result in
+            if case .failure(let error) = result {
+                failedCode = (error as? HostError)?.code
+            }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(failedCode, "unavailable")
+    }
+
+    func testAuthForgetCancelsInFlightRestoreWithoutRewritingCredentials() throws {
+        let server = try StubHTTPServer(
+            response:
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 75\r\n\r\n"
+                + "{\"ok\":true,\"username\":\"race-user\",\"user_id\":\"u1\",\"ticket\":\"late-ticket\"}",
+            delayMs: 300)
+        defer { server.stop() }
+        let gatewayURL = "ws://127.0.0.1:\(server.port)/agent"
+        let store = InMemoryCredentialStore(
+            saved: SavedLogin(
+                url: gatewayURL, username: "race-user", token: String(repeating: "d", count: 64)))
+        let host = try makeHost(credentials: store)
+        defer {
+            let done = expectation(description: "shutdown race")
+            host.shutdown { done.fulfill() }
+            wait(for: [done], timeout: 5)
+        }
+        let restoreDone = expectation(description: "restore done")
+        host.restore { restoreDone.fulfill() }
+        let forgotten = try workspace(host, "auth.forget")
+        XCTAssertNil(store.load())
+        let auth = try XCTUnwrap(forgotten["auth"] as? [String: Any])
+        XCTAssertEqual(auth["status"] as? String, "idle")
+        wait(for: [restoreDone], timeout: 5)
+        XCTAssertNil(store.load(), "in-flight restore must not rewrite forgotten credentials")
+        XCTAssertNil(latestSnapshot(host)["user"] as? [String: Any])
+    }
+}
+
+private final class StubHTTPServer {
+    let port: UInt16
+    private let listenFD: Int32
+    private var stopped = false
+
+    init(response: String, delayMs: UInt32 = 0) throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var assigned = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &length)
+            }
+        }
+        self.port = UInt16(bigEndian: assigned.sin_port)
+        self.listenFD = fd
+        let payload = Array(response.utf8)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while let self, !self.stopped {
+                let client = Darwin.accept(fd, nil, nil)
+                if client < 0 { break }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                _ = Darwin.recv(client, &buffer, buffer.count, 0)
+                if delayMs > 0 { usleep(delayMs * 1000) }
+                payload.withUnsafeBufferPointer { ptr in
+                    _ = Darwin.send(client, ptr.baseAddress, ptr.count, 0)
+                }
+                Darwin.close(client)
+            }
+        }
+    }
+
+    func stop() {
+        stopped = true
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
 }

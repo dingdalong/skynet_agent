@@ -67,7 +67,14 @@ function Projects.create_cloud(app, name)
     end
     workspace.create(config.tools.workspace_root, app.identity.user_id, item.storage_key)
     changed(app)
-    return true
+    local entry = {
+        id = item.id,
+        cloud_project = item.cloud_project,
+        display_name = item.display_name,
+        pinned = item.pinned,
+        removed = false,
+    }
+    return true, entry
 end
 
 function Projects.names(app)

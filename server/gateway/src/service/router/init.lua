@@ -14,6 +14,7 @@ local Protocol = require("network.protocol")
 local PERSISTENT_SLIDING_SECONDS = 7 * 24 * 60 * 60
 local TOUCH_FLUSH_TICKS = 3600 * 100
 local TOUCH_URGENT_WINDOW_SECONDS = 2 * 3600
+local REVOKED_BARRIER_TICKS = 60 * 100
 
 local PLATFORM_REQUESTS = {
     UserManagementSelfReq = true,
@@ -25,29 +26,39 @@ local PLATFORM_REQUESTS = {
     UserManagementSetRegistrationReq = true,
 }
 
+---@class router.SessionState
+---@field id string 会话 ID
+---@field persistent boolean 是否为持久化会话
+---@field last_used_at integer 本地记录的最近活跃时间戳（Unix 秒）
+---@field expires_at integer 当前滑动过期时间戳（Unix 秒）
+---@field last_reported_expires integer 上次确认上报给 user_manager 的滑动过期时间
+---@field absolute_expires_at integer 绝对过期上限时间戳（Unix 秒）
+---@field count integer 绑定到此会话的活跃连接数
+
 ---@class router.Connection
 ---@field id string 连接 ID
 ---@field username string 所属用户名
 ---@field websocket integer 承载该连接的 websocket 服务地址
 ---@field targets table<string, string> 已访问应用的代次绑定
 ---@field session string 会话 ID
----@field persistent boolean 是否为持久化会话
----@field last_used_at integer 本地记录的最近活跃时间戳（Unix 秒）
----@field expires_at integer 当前滑动过期时间戳（Unix 秒）
----@field last_reported_expires integer 上次上报给 user_manager 的滑动过期时间
----@field absolute_expires_at integer 绝对过期上限时间戳（Unix 秒）
 ---@field agent boolean 是否为 Agent 专用连接
 
 ---@class router.UserState
 ---@field identity { user_id: string, username: string }
 ---@field permissions { system_role: string, app_admin_ids: string[]? }?
+---@field perm_version integer 已应用的权限快照单调版本号
+---@field sessions table<string, router.SessionState> 按 session_id 聚合的活跃会话状态
 ---@field connections table<string, router.Connection>
 
 ---@class router.Service
 ---@field users table<string, router.UserState> 按 username 隔离的用户连接与本地权限状态
+---@field connection_users table<string, string> 按 connection_id 反查所属用户名（用于超时断连清理）
+---@field revoked_sessions table<string, integer> 近期已吊销的 session_id 到期屏障（ticks）
 ---@field apps table<string, table> 应用路由表
 ---@field proxies table<string, { endpoint: string, address: integer }> 按 (app_id, endpoint) 缓存的集群代理
----@field pending_touches table<string, integer> 待每小时批量异步刷盘的活跃会话 ID -> 最近活跃秒数
+---@field pending_touches table<string, { username: string, last_used_at: integer, expires_at: integer }> 待刷盘的活跃会话
+---@field flushing_touches boolean 是否正在执行一次活跃会话刷盘
+---@field user_manager integer? 本机 .user_manager 服务地址
 ---@field center integer? App Center 集群代理
 ---@field key string? 集群共享密钥
 ---@field boot string? 本次 Gateway 启动代次
@@ -81,9 +92,13 @@ end
 
 function Router:ctor()
     self.users = {}
+    self.connection_users = {}
+    self.revoked_sessions = {}
     self.apps = {}
     self.proxies = {}
     self.pending_touches = {}
+    self.flushing_touches = false
+    self.user_manager = nil
     self.center = nil
     self.key = nil
     self.boot = nil
@@ -162,18 +177,57 @@ function Router:_apply(snapshot)
     return self.apply_queue(self._install, self, snapshot)
 end
 
+function Router:_prune_revoked()
+    local now = skynet.now()
+    for session_id, expires in pairs(self.revoked_sessions) do
+        if expires <= now then self.revoked_sessions[session_id] = nil end
+    end
+end
+
 function Router:_flush_touches()
+    if self.flushing_touches then return end
+    local snapshot = self.pending_touches
     local batch = {}
-    for session_id, last_used_at in pairs(self.pending_touches) do
-        batch[#batch + 1] = { id = session_id, last_used_at = last_used_at }
+    for session_id, entry in pairs(snapshot) do
+        batch[#batch + 1] = { id = session_id, last_used_at = entry.last_used_at }
     end
     if #batch == 0 then return end
     self.pending_touches = {}
-    rpc.send(".user_manager", "touch_sessions", batch)
+    self.flushing_touches = true
+    local code, _, confirmed = rpc.call(".user_manager", "touch_sessions", batch)
+    self.flushing_touches = false
+    if code == error_code.succ and confirmed ~= false then
+        for session_id, entry in pairs(snapshot) do
+            local user = self.users[entry.username]
+            local session = user and user.sessions[session_id]
+            if session then
+                session.last_reported_expires = math.max(session.last_reported_expires, entry.expires_at)
+            end
+        end
+        return
+    end
+    log.failure("router", "flush_touches", "code=" .. tostring(code))
+    for session_id, entry in pairs(snapshot) do
+        local current = self.pending_touches[session_id]
+        if not current or entry.last_used_at > current.last_used_at then
+            self.pending_touches[session_id] = entry
+        end
+    end
+end
+
+function Router:_poll_directory()
+    self:_prune_revoked()
+    local epoch = self.epoch
+    local revision = self.refresh and 0 or self.version
+    local result, next_snapshot = rpc.call(self.center, "directory", self.key, self.boot, epoch, revision)
+    if result == error_code.succ and next_snapshot and epoch == self.epoch then
+        self:_apply(next_snapshot)
+    end
 end
 
 function Router:init()
     self.codec:init("user-management")
+    self.user_manager = skynet.localname(".user_manager")
     self.key, self.boot = nodes.key(), crypt.hexencode(crypt.randomkey())
     cluster.register("gateway")
     local deadline = skynet.now() + 1500
@@ -193,19 +247,16 @@ function Router:init()
         while not self.closed do
             skynet.sleep(100)
             if self.closed then break end
-            local epoch = self.epoch
-            local revision = self.refresh and 0 or self.version
-            local result, next_snapshot = rpc.call(self.center, "directory", self.key, self.boot, epoch, revision)
-            if result == error_code.succ and next_snapshot and epoch == self.epoch then
-                self:_apply(next_snapshot)
-            end
+            local ok, err = pcall(self._poll_directory, self)
+            if not ok then log.failure("router", "poll_directory", err) end
         end
     end)
     skynet.fork(function()
         while not self.closed do
             skynet.sleep(TOUCH_FLUSH_TICKS)
             if self.closed then break end
-            self:_flush_touches()
+            local ok, err = pcall(self._flush_touches, self)
+            if not ok then log.failure("router", "flush_touches", err) end
         end
     end)
     log.info("router", "init", "网关路由已就绪")
@@ -213,6 +264,10 @@ end
 
 function Router:close()
     self.closed = true
+    local wait_deadline = skynet.now() + 300
+    while self.flushing_touches and skynet.now() < wait_deadline do
+        skynet.sleep(1)
+    end
     self:_flush_touches()
     return true
 end
@@ -223,52 +278,116 @@ function Router:update(_, key, boot, snapshot)
     return self:_apply(snapshot)
 end
 
-function Router:open(_, username, id, websocket_address, identity, session_info)
-    if type(username) ~= "string" or usernames.normalize(username) ~= username
-        or type(identity) ~= "table" or identity.username ~= username
-        or type(identity.user_id) ~= "string"
-        or type(session_info) ~= "table" or type(session_info.session) ~= "string"
+function Router:_detach_connection(user, id, state)
+    user.connections[id] = nil
+    self.connection_users[id] = nil
+    local session = user.sessions[state.session]
+    if session then
+        session.count = session.count - 1
+        if session.count <= 0 then
+            user.sessions[state.session] = nil
+        end
+    end
+    if not next(user.connections) then
+        self.users[user.identity.username] = nil
+    end
+    for app_id, generation in pairs(state.targets) do
+        local app = self.apps[app_id]
+        if app_id ~= "app-center" and app and app.address and app.generation == generation then
+            rpc.send(app.address, "disconnect", app.key, generation, user.identity, id)
+        end
+    end
+end
+
+function Router:open(context, ticket, id)
+    local websocket_address = context and context.source
+    if type(ticket) ~= "string" or ticket == ""
+        or type(id) ~= "string" or id == ""
         or math.type(websocket_address) ~= "integer" or websocket_address <= 0
     then
-        return nil
+        return { ret = error_code.invalid_param, error = { message = "无效登录请求" } }
     end
+    local code, login = rpc.call(".user_manager", "login", ticket)
+    if code ~= error_code.succ or type(login) ~= "table" then
+        return { ret = error_code.call_fail, error = { message = "暂时无法确认用户身份", retryable = true } }
+    end
+    if login.ret ~= error_code.succ then
+        return login
+    end
+    local identity = login.identity
+    local username = identity and identity.username
+    if self.closed or type(username) ~= "string" or usernames.normalize(username) ~= username
+        or type(identity.user_id) ~= "string" or type(login.session) ~= "string"
+    then
+        return { ret = error_code.call_fail, error = { message = "客户端上下文初始化失败", retryable = true } }
+    end
+    local revoked_until = self.revoked_sessions[login.session]
+    if revoked_until and revoked_until > skynet.now() then
+        return { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
+    end
+    local perm_version = math.tointeger(login.perm_version) or 0
     local user = self.users[username]
     if not user then
         user = {
             identity = { username = identity.username, user_id = identity.user_id },
-            permissions = session_info.permissions,
+            permissions = login.permissions,
+            perm_version = perm_version,
+            sessions = {},
             connections = {},
         }
         self.users[username] = user
     else
         assert(user.identity.user_id == identity.user_id, "登录身份与当前连接不一致")
-        if session_info.permissions then user.permissions = session_info.permissions end
+        if login.permissions and perm_version >= user.perm_version then
+            user.permissions = login.permissions
+            user.perm_version = perm_version
+        end
     end
-    assert(not user.connections[id], "连接已经绑定路由")
+    assert(not user.connections[id] and not self.connection_users[id], "连接已经绑定路由")
     local now = os.time()
-    local expires_at = session_info.expires_at or (now + PERSISTENT_SLIDING_SECONDS)
-    local absolute_expires_at = session_info.absolute_expires_at or expires_at
+    local expires_at = login.expires_at or (now + PERSISTENT_SLIDING_SECONDS)
+    local absolute_expires_at = login.absolute_expires_at or expires_at
+    local session = user.sessions[login.session]
+    if not session then
+        session = {
+            id = login.session,
+            persistent = login.persistent == true,
+            last_used_at = now,
+            expires_at = expires_at,
+            last_reported_expires = expires_at,
+            absolute_expires_at = absolute_expires_at,
+            count = 0,
+        }
+        user.sessions[login.session] = session
+    else
+        session.last_used_at = math.max(session.last_used_at, now)
+        session.expires_at = math.max(session.expires_at, expires_at)
+        session.last_reported_expires = math.max(session.last_reported_expires, expires_at)
+        session.absolute_expires_at = math.max(session.absolute_expires_at, absolute_expires_at)
+    end
+    session.count = session.count + 1
     user.connections[id] = {
         id = id,
         username = username,
         websocket = websocket_address,
         targets = {},
-        session = session_info.session,
-        persistent = session_info.persistent == true,
-        last_used_at = now,
-        expires_at = expires_at,
-        last_reported_expires = expires_at,
-        absolute_expires_at = absolute_expires_at,
-        agent = session_info.agent == true,
+        session = login.session,
+        agent = login.agent == true,
     }
-    return user.identity
+    self.connection_users[id] = username
+    return { ret = error_code.succ, identity = user.identity }
 end
 
 function Router:_close_session(user, session_id, reason)
+    local doomed = {}
     for id, state in pairs(user.connections) do
         if state.session == session_id then
-            rpc.send(state.websocket, "close_connection", id, error_code.websocket_policy_violation, reason)
+            doomed[#doomed + 1] = state
         end
+    end
+    for _, state in ipairs(doomed) do
+        self:_detach_connection(user, state.id, state)
+        rpc.send(state.websocket, "close_connection", state.id, error_code.websocket_policy_violation, reason)
     end
 end
 
@@ -277,6 +396,7 @@ function Router:_platform(user, state, id, message_id, app_id, body)
     if not ok or not (app_id == "user-management" and PLATFORM_REQUESTS[name]
             or app_id == "login" and name == "LoginAgentTicketReq") then
         if app_id == "login" then
+            self:_detach_connection(user, id, state)
             rpc.send(state.websocket, "close_connection", id, error_code.websocket_policy_violation, "连接已登录")
         else
             rpc.send(state.websocket, "send_response", id, message_id, app_id, Frame.routing_error,
@@ -297,18 +417,29 @@ function Router:handle_request(context, username, id, message_id, app_id, body)
     local user = self.users[username]
     local state = user and user.connections[id]
     if not state or context.source ~= state.websocket then return end
+    local session = user.sessions[state.session]
     local now = os.time()
-    if now >= state.expires_at or now >= state.absolute_expires_at then
+    if not session or now >= session.expires_at or now >= session.absolute_expires_at then
+        self:_detach_connection(user, id, state)
         rpc.send(state.websocket, "close_connection", id, error_code.websocket_policy_violation, "登录会话已过期，请重新登录")
         return
     end
-    if state.persistent and now > state.last_used_at then
-        state.last_used_at = now
-        state.expires_at = math.min(now + PERSISTENT_SLIDING_SECONDS, state.absolute_expires_at)
-        self.pending_touches[state.session] = math.max(self.pending_touches[state.session] or 0, now)
-        if state.last_reported_expires - now < TOUCH_URGENT_WINDOW_SECONDS then
-            state.last_reported_expires = state.expires_at
-            self:_flush_touches()
+    if session.persistent and now > session.last_used_at then
+        session.last_used_at = now
+        session.expires_at = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
+        local pending = self.pending_touches[session.id]
+        if not pending or now > pending.last_used_at then
+            self.pending_touches[session.id] = {
+                username = username,
+                last_used_at = now,
+                expires_at = session.expires_at,
+            }
+        end
+        if session.last_reported_expires - now < TOUCH_URGENT_WINDOW_SECONDS and not self.flushing_touches then
+            skynet.fork(function()
+                local ok, err = pcall(self._flush_touches, self)
+                if not ok then log.failure("router", "urgent_flush_touches", err) end
+            end)
         end
     end
     local function failed(code, reason)
@@ -352,17 +483,28 @@ function Router:handle_request(context, username, id, message_id, app_id, body)
     rpc.send(state.websocket, "send_response", id, message_id, app_id, Frame.response, result)
 end
 
-function Router:user_permissions_changed(_, username, permissions)
+function Router:user_permissions_changed(context, username, permissions, version)
+    if self.user_manager and context.source ~= self.user_manager then return end
     local user = self.users[username]
     if not user then return end
-    if permissions then user.permissions = permissions end
+    local incoming = math.tointeger(version) or 0
+    if incoming > 0 and incoming < user.perm_version then return end
+    if permissions then
+        user.permissions = permissions
+        if incoming > user.perm_version then user.perm_version = incoming end
+    end
     local body = self.codec:encode_body("UserManagementChangedNtf", {})
     for id, state in pairs(user.connections) do
         rpc.send(state.websocket, "send_response", id, 0, "user-management", Frame.notification, body)
     end
 end
 
-function Router:session_expired(_, username, session_id)
+function Router:session_expired(context, username, session_id)
+    if self.user_manager and context.source ~= self.user_manager then return end
+    if type(session_id) == "string" and session_id ~= "" then
+        self.revoked_sessions[session_id] = skynet.now() + REVOKED_BARRIER_TICKS
+        self.pending_touches[session_id] = nil
+    end
     local user = self.users[username]
     if user then self:_close_session(user, session_id, "登录会话已过期，请重新登录") end
 end
@@ -384,19 +526,11 @@ function Router:publish(_, app_id, generation, key, username, body, connection_i
 end
 
 function Router:disconnect(context, username, id)
-    local user = self.users[username]
+    local name = username or self.connection_users[id]
+    local user = name and self.users[name]
     local state = user and user.connections[id]
     if not state or context.source ~= state.websocket then return end
-    user.connections[id] = nil
-    if not next(user.connections) then
-        self.users[username] = nil
-    end
-    for app_id, generation in pairs(state.targets) do
-        local app = self.apps[app_id]
-        if app_id ~= "app-center" and app and app.address and app.generation == generation then
-            rpc.send(app.address, "disconnect", app.key, generation, user.identity, id)
-        end
-    end
+    self:_detach_connection(user, id, state)
 end
 
 return Router

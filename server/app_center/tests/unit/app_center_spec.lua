@@ -212,6 +212,73 @@ describe("应用中心公开目录", function()
         assert.are.equal("节点正在关闭", response.error.message)
         assert.is_nil(lfs.attributes(stage))
     end)
+
+    it("关服等待在途 _reconcile 收敛并停止期间新建的应用容器", function()
+        local stopped, waiting = {}, {}
+        local locks = {}
+        local busy, wait_queue = false, {}
+        center.locks.echo = function(fn, ...)
+            if busy then
+                local co = coroutine.running()
+                wait_queue[#wait_queue + 1] = co
+                coroutine.yield("queued")
+            end
+            busy = true
+            local result = table.pack(pcall(fn, ...))
+            busy = false
+            local next_co = table.remove(wait_queue, 1)
+            if next_co then locks[#locks + 1] = next_co end
+            if not result[1] then error(result[2], 0) end
+            return table.unpack(result, 2, result.n)
+        end
+        package.loaded.skynet.wait = function(co)
+            waiting[co] = true
+            coroutine.yield("waiting")
+        end
+        package.loaded.skynet.wakeup = function(co)
+            if waiting[co] then
+                waiting[co] = nil
+                assert(coroutine.resume(co))
+            end
+        end
+        local forked = {}
+        package.loaded.skynet.fork = function(fn)
+            local co = coroutine.create(fn)
+            forked[#forked + 1] = co
+            local ok, tag = coroutine.resume(co)
+            assert.is_true(ok, tostring(tag))
+        end
+        package.loaded["app_center.deployment"].start = function(_, app)
+            app.enabled = true
+            coroutine.yield("starting")
+        end
+        package.loaded["app_center.deployment"].stop = function(_, app)
+            stopped[#stopped + 1] = app.app_id
+            app.enabled = false
+        end
+        center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
+
+        center:_reconcile_all()
+        assert.is_true(center.reconciling.echo)
+        assert.is_truthy(center.apps.echo)
+
+        local close_ok
+        local closer = coroutine.create(function() close_ok = center:close() end)
+        local ok, tag = coroutine.resume(closer)
+        assert.is_true(ok)
+        assert.are.equal("waiting", tag)
+        assert.is_false(center.closed)
+
+        -- 恢复在途 _reconcile，释放锁后关服协程依次停止应用并唤醒 close()。
+        assert.is_true(coroutine.resume(forked[1]))
+        while #locks > 0 do
+            local next_co = table.remove(locks, 1)
+            assert.is_true(coroutine.resume(next_co))
+        end
+        assert.is_true(close_ok)
+        assert.is_true(center.closed)
+        assert.same({ "echo" }, stopped)
+    end)
 end)
 
 describe("应用中心审批与写入边界", function()
@@ -383,8 +450,6 @@ describe("应用中心审批与写入边界", function()
         catalog.review(center, "echo", { request_id = request_id, approve = true }, "admin")
         assert.same({ request_id, request_id }, provisioned)
         assert.is_nil(persisted.pending)
-        assert.is_nil(persisted.database_request)
-        assert.is_nil(persisted.database.state)
         assert.are.equal("app_" .. request_id, persisted.database.name)
         assert.are.equal("pw-2", persisted.database.password)
         assert.are.equal(request_id, persisted.approved.request_id)

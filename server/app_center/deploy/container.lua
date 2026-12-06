@@ -51,10 +51,10 @@ local function operate()
     assert(project:match("^[a-z0-9][a-z0-9_-]*$") and (Frame.valid_app(app) or
         (action == "package-cleanup" and app == "")), "项目或应用 ID 无效")
     if action == "package" then
-        return require("deploy.client_package_extract").package(project, app, image, assert(req.root))
+        return require("deploy.client_package_extract").package(project, app, image, assert(req.root), req.extract_id)
     end
     if action == "package-cleanup" then
-        require("deploy.client_package_extract").cleanup(project, app ~= "" and app or nil)
+        require("deploy.client_package_extract").cleanup(project, app ~= "" and app or nil, req.root, req.extract_id)
         return {}
     end
 
@@ -99,13 +99,7 @@ local function operate()
 
     local record = inspect()
     if action == "inspect" then
-        if record and record.State.Running then
-            return {
-                running = true,
-                key = assert(environment(record).APP_REGISTRATION_KEY),
-            }
-        end
-        return { running = false }
+        return { running = record ~= nil and record.State.Running == true }
     end
 
     if action == "start" then
@@ -174,14 +168,18 @@ local function operate()
             end
             assert(not engine.inspect(record.Id).State.Running, "应用仍在运行")
         end
-        local values = compose_environment(image)
-        assert(compose.run(name, manifest, { "stop" }, nil, values), "停止应用组失败")
+        if manifest then
+            local values = compose_environment(image)
+            assert(compose.run(name, manifest, { "stop" }, nil, values), "停止应用组失败")
+        end
         return { exit_code = 0 }, warning
     end
 
     if action == "remove" then
-        local values = compose_environment(image)
-        assert(compose.run(name, manifest, { "down", "--volumes" }, nil, values), "清理应用组失败")
+        if manifest or record then
+            local values = compose_environment(image)
+            assert(compose.run(name, manifest, { "down", "--volumes" }, nil, values), "清理应用组失败")
+        end
         local remaining = inspect()
         if remaining then
             assert(not remaining.State.Running, "应用仍在运行")

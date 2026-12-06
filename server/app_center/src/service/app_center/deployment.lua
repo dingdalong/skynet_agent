@@ -1,5 +1,7 @@
 local skynet = require("skynet")
+local crypt = require("skynet.crypt")
 local json = require("cjson")
+local unistd = require("posix.unistd")
 local config = require("etc.cfg")
 local Frame = require("network.frame")
 local rpc = require("rpc")
@@ -42,6 +44,15 @@ local function run_container(payload, timeout)
     }
     local child = require("agent_process").spawn("../server_template/bin/process_launcher", ".",
         { "./deploy/container.lua", request.path, result.path }, env)
+    local child_guard <close> = setmetatable({ child = child }, {
+        __close = function(holder)
+            if holder.child then
+                if holder.child.terminate then pcall(holder.child.terminate, holder.child) end
+                pcall(holder.child.close, holder.child)
+                holder.child = nil
+            end
+        end,
+    })
     local readers = 0
     if child.fds then
         local socket = require("skynet.socket")
@@ -49,13 +60,17 @@ local function run_container(payload, timeout)
         local function drain(fd)
             if not fd or fd < 0 then return end
             local ok_bind, id = pcall(socket.bind, fd)
-            if not ok_bind then return end
+            if not ok_bind or not id then
+                pcall(unistd.close, fd)
+                return
+            end
             readers = readers + 1
             skynet.fork(function()
                 pcall(function()
                     while socket.read(id) do end
                 end)
                 pcall(socket.close, id)
+                pcall(unistd.close, fd)
                 readers = readers - 1
             end)
         end
@@ -67,11 +82,21 @@ local function run_container(payload, timeout)
         skynet.sleep(1)
         status = child:poll()
     end
-    if status == nil and child.terminate then child:terminate() end
+    local timed_out = status == nil
+    if timed_out and child.terminate then
+        child:terminate()
+        -- 异步等待 launcher 走完 200ms 宽限期并退出，避免 child:close() 阻塞工作线程。
+        local reap_deadline = skynet.now() + 50
+        while status == nil and skynet.now() < reap_deadline do
+            skynet.sleep(1)
+            status = child:poll()
+        end
+    end
+    child_guard.child = nil
     child:close()
     local drain_deadline = skynet.now() + 20
     while readers > 0 and skynet.now() < drain_deadline do skynet.sleep(1) end
-    assert(status == 0, status == nil and ("容器操作超时 " .. payload.action)
+    assert(not timed_out and status == 0, timed_out and ("容器操作超时 " .. payload.action)
         or ("容器进程异常退出 " .. payload.action .. " code=" .. tostring(status)))
     local raw = assert(fs.read_file(result.path, 65536))
     assert(#raw > 0, "容器操作无结果 " .. payload.action)
@@ -83,10 +108,11 @@ local function run_container(payload, timeout)
     return response.value
 end
 
-function Deployment.cleanup_packages(id)
+function Deployment.cleanup_packages(id, extract_id)
     local ok, err = pcall(run_container, {
         action = "package-cleanup",
         app_id = id or "",
+        extract_id = extract_id,
         root = config.app_center.client_package_root,
     }, ACTION_TIMEOUT_TICKS["package-cleanup"])
     if not ok then log.failure("app_center", "cleanup client package " .. (id or "all"), err) end
@@ -94,14 +120,16 @@ end
 
 function Deployment.package(app)
     validate_app(app)
+    local extract_id = crypt.hexencode(crypt.randomkey())
     local ok, result = pcall(run_container, {
         action = "package",
         app_id = app.app_id,
         image = app.image,
+        extract_id = extract_id,
         root = config.app_center.client_package_root,
     }, config.app_center.client_package_timeout_ticks)
     if not ok then
-        Deployment.cleanup_packages(app.app_id)
+        Deployment.cleanup_packages(app.app_id, extract_id)
         error(result, 0)
     end
     return result
@@ -137,7 +165,12 @@ function Deployment.start(center, app)
             authdb = config.app_center.user_authdb,
         },
     })
-    app.key = assert(started.key, "启动应用容器未返回注册凭据")
+    local key = assert(started.key, "启动应用容器未返回注册凭据")
+    if app.key ~= key then
+        app.address, app.endpoint, app.generation, app.last_seen = nil, nil, nil, nil
+        app.count = 0
+    end
+    app.key = key
     local deadline = skynet.now() + 1500
     while not app.address do
         assert(not center.freezing and skynet.now() < deadline, "等待应用注册超时")

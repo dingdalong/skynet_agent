@@ -106,7 +106,7 @@ local function has_target(args)
         or (type(args.selector) == "string" and args.selector:match("%S") ~= nil)
 end
 
-function Browser.prepare(action)
+function Browser.prepare(action, runtime)
     local args = action.args
     local op = args.action
     assert(valid_actions[op], "不支持的浏览器操作: " .. tostring(op))
@@ -124,6 +124,7 @@ function Browser.prepare(action)
     elseif op == "evaluate" then
         assert(type(args.script) == "string" and args.script:match("%S") and #args.script <= 16384,
             "evaluate 操作缺少脚本或脚本过长")
+        action.browser_url = runtime and runtime.browser_url or nil
     elseif op == "viewport" then
         assert(math.type(args.width) == "integer" and args.width >= 320 and args.width <= 2560
             and math.type(args.height) == "integer" and args.height >= 320 and args.height <= 2560,
@@ -189,7 +190,7 @@ local function format_record_output(result)
         lines[#lines + 1] = result.snapshot
     end
     local text = table.concat(lines, "\n")
-    if #text > 16384 then text = text:sub(1, 16384) .. "\n… 输出已截断" end
+    text = require("agent.tools").truncate_utf8(text, 16384, "\n… 输出已截断")
     return text
 end
 
@@ -224,6 +225,11 @@ function Browser.execute(action, processes, run, record)
         clear = args.clear,
     }
     local result = processes:browser(task, run, record)
+    if args.action == "close" then
+        processes.browser_url = nil
+    elseif type(result.url) == "string" and result.url ~= "" then
+        processes.browser_url = result.url
+    end
     if result.ok and args.action == "screenshot" and type(result.image_base64) == "string" then
         local image_base64 = result.image_base64
         local mime_type = result.mime_type == "image/png" and "image/png" or "image/jpeg"

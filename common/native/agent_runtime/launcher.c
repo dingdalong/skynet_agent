@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,8 +28,17 @@ int main(int argc, char **argv) {
         }
         closedir(descriptors);
     } else {
-        for (int fd = 4, limit = (int)sysconf(_SC_OPEN_MAX); fd < limit; ++fd)
-            close(fd);
+        int closed_range = 0;
+#if defined(__linux__) && defined(__NR_close_range)
+        if (syscall(__NR_close_range, 4, ~0U, 0) == 0)
+            closed_range = 1;
+#endif
+        if (!closed_range) {
+            long open_max = sysconf(_SC_OPEN_MAX);
+            int limit = (open_max > 0 && open_max <= 65536) ? (int)open_max : 65536;
+            for (int fd = 4; fd < limit; ++fd)
+                close(fd);
+        }
     }
     pid_t child = fork();
     if (child < 0) {
@@ -50,30 +62,40 @@ int main(int argc, char **argv) {
     close(0);
     close(1);
     close(2);
-    int status = 0, stopping = 0, grace = 0;
+    int status = 0, stopping = 0, killed = 0, grace = 0;
     for (;;) {
         pid_t waited = waitpid(child, &status, WNOHANG);
         if (waited == child)
             break;
-        if (waited < 0 && errno != EINTR)
+        if (waited < 0 && errno != EINTR) {
+            if (!stopping)
+                close(3);
             return 125;
-        struct pollfd control = {.fd = 3, .events = POLLIN | POLLHUP};
-        int ready = poll(&control, 1, 20);
-        if (!stopping && ready > 0) {
-            char command;
-            if ((control.revents & (POLLHUP | POLLERR)) || read(3, &command, 1) != 1 || command == 'T') {
-                stopping = 1;
-                kill(-child, SIGTERM);
-                kill(child, SIGTERM);
-            }
         }
-        if (stopping && ++grace >= 10) {
-            kill(-child, SIGKILL);
-            kill(child, SIGKILL);
+        if (!stopping) {
+            struct pollfd control = {.fd = 3, .events = POLLIN | POLLHUP};
+            int ready = poll(&control, 1, 20);
+            if (ready > 0) {
+                char command;
+                if ((control.revents & (POLLHUP | POLLERR)) || read(3, &command, 1) != 1 || command == 'T') {
+                    stopping = 1;
+                    close(3);
+                    kill(-child, SIGTERM);
+                    kill(child, SIGTERM);
+                }
+            }
+        } else {
+            poll(NULL, 0, 20);
+            if (!killed && ++grace >= 10) {
+                killed = 1;
+                kill(-child, SIGKILL);
+                kill(child, SIGKILL);
+            }
         }
     }
     /* A shell exiting must not leave untracked background children behind. */
     kill(-child, SIGKILL);
-    close(3);
+    if (!stopping)
+        close(3);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }

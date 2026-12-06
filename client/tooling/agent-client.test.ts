@@ -16,7 +16,10 @@ import type {
     AgentState,
     ChatSession,
 } from "../packages/agent-client/src/types";
-import { draftProject } from "../packages/agent-client/src/selectors";
+import {
+    activeCloudProjects,
+    draftProject,
+} from "../packages/agent-client/src/selectors";
 import type { Json, Transition } from "@skynet/contracts";
 
 const origin = "ws://127.0.0.1:18787";
@@ -382,15 +385,44 @@ describe("Agent client lifecycle and projects", () => {
         );
         expect(client.state.drafts[""]).toBe("first");
         client.command("project.create", { id: "项目 A" });
-        client.resource("AgentCloudProjectCreatedNtf", { name: "项目 A" });
+        const createdProject = {
+            id: "project/a",
+            cloud_project: "项目 A",
+            display_name: "项目 A",
+            removed: false,
+        };
+        client.resource("AgentCloudProjectCreatedNtf", {
+            name: "项目 A",
+            project: createdProject,
+        });
         client.resource(
             "AgentCloudProjectCreateRes",
-            { ret: 1, name: "项目 A" },
+            { ret: 1, name: "项目 A", project: createdProject },
             client.pending("AgentCloudProjectCreateReq"),
         );
-        expect(client.state.cloudProjects).toEqual(["演示", "项目 A"]);
+        expect(activeCloudProjects(client.state)).toEqual(["演示", "项目 A"]);
+        expect(
+            client.state.projects.find(
+                (item) => item.cloud_project === "项目 A",
+            )?.id,
+        ).toBe("project/a");
         expect(draftProject(client.state)).toBe("项目 A");
-        client.command("chat.send", { target: "", text: "first" });
+        const firstSend = client.command("chat.send", {
+            target: "",
+            text: "first",
+        });
+        const sendWire = firstSend.effects?.find(
+            (effect) => effect.kind === "socket.send",
+        );
+        expect((sendWire?.input as { data: string }).data).toBe(
+            encodePacket("AgentChatReq", client.pending("AgentChatReq"), {
+                session_id: "",
+                text: "first",
+                model_id: "model1",
+                cloud_project: "项目 A",
+                project_id: "project/a",
+            }),
+        );
         client.command("project.select", { id: "演示" });
         expect(draftProject(client.state)).toBe("项目 A");
         const chat = { ...session(1, 2), cloud_project: "项目 A" };
@@ -414,15 +446,35 @@ describe("Agent client lifecycle and projects", () => {
         client.login();
         client.command("project.create", { id: "  项目 B  " });
         const createId = client.pending("AgentCloudProjectCreateReq");
-        client.resource("AgentCloudProjectCreatedNtf", { name: "项目 B" });
+        client.resource("AgentCloudProjectCreatedNtf", {
+            name: "项目 B",
+            project: {
+                id: "project/b",
+                cloud_project: "项目 B",
+                removed: false,
+            },
+        });
         client.resource(
             "AgentCloudProjectCreateRes",
-            { ret: 1, name: "项目 B" },
+            {
+                ret: 1,
+                name: "项目 B",
+                project: {
+                    id: "project/b",
+                    cloud_project: "项目 B",
+                    removed: false,
+                },
+            },
             createId,
         );
-        expect(client.state.cloudProjects).toContain("项目 B");
+        expect(activeCloudProjects(client.state)).toContain("项目 B");
         expect(draftProject(client.state)).toBe("项目 B");
 
+        client.state.projects.push({
+            id: "project/lost",
+            cloud_project: "丢失项目",
+            removed: true,
+        });
         const missingCloud = {
             ...session(2, 2),
             cloud_project: "丢失项目",
@@ -435,16 +487,39 @@ describe("Agent client lifecycle and projects", () => {
         client.command("session.select", { id: "s1" });
         client.command("project.restore");
         const restoreId = client.pending("AgentCloudProjectCreateReq");
-        client.resource("AgentCloudProjectCreatedNtf", { name: "丢失项目" });
+        const restoredProject = {
+            id: "project/lost",
+            cloud_project: "丢失项目",
+            removed: false,
+        };
+        client.resource("AgentCloudProjectCreatedNtf", {
+            name: "丢失项目",
+            project: restoredProject,
+        });
         client.resource(
             "AgentCloudProjectCreateRes",
-            { ret: 1, name: "丢失项目" },
+            { ret: 1, name: "丢失项目", project: restoredProject },
             restoreId,
         );
+        expect(
+            client.state.projects.find((item) => item.id === "project/lost")
+                ?.removed,
+        ).toBe(false);
         expect(client.state.sessions.s1.needs_workspace).toBe(false);
         expect(client.state.sessions.s1.recovery_notice).toBeUndefined();
         client.command("project.restore");
         expect(client.state.error).toContain("无需恢复");
+    });
+    it("deduplicates burst AgentProjectsChangedNtf without overflowing pending requests", () => {
+        const client = new Client();
+        client.login();
+        for (let i = 0; i < 20; i++)
+            client.resource("AgentProjectsChangedNtf", {});
+        const pendingSnapshots = Object.values(
+            client.state.connection.pending,
+        ).filter((item) => item.name === "AgentSnapshotReq");
+        expect(pendingSnapshots).toHaveLength(1);
+        expect(client.state.connection.status).toBe("online");
     });
     it("binds the Agent transport to the identity confirmed by the host", () => {
         const client = new Client();
@@ -881,5 +956,44 @@ describe("Agent actor", () => {
         client.command("session.select", { id: "s1" });
         client.command("chat.retry");
         expect(client.state.error).toContain("重试");
+    });
+    it("auto-fetches preceding history page when a retryable failure sits alone after a page boundary", () => {
+        const client = new Client();
+        const failedOnly = session(2, 4);
+        failedOnly.session.message_start = 1;
+        failedOnly.session.messages = [
+            {
+                ...failedOnly.session.messages[0],
+                error: { message: "temporary", retryable: true },
+            },
+        ];
+        client.login([failedOnly]);
+        client.open(failedOnly);
+        const autoHistoryId = client.pending("AgentSessionHistoryReq");
+        expect(autoHistoryId).toBeGreaterThan(0);
+        expect(client.state.connection.pending[autoHistoryId].before).toBe(1);
+        const earlier = session(2, 2);
+        earlier.session.message_start = 0;
+        earlier.session.messages = [
+            {
+                id: "u0",
+                role: 1,
+                content: "跨页原提问",
+                created_at: 1,
+                status: 2,
+                run_id: "",
+                error: null,
+                ret: 0,
+                tool_calls: [],
+                reasoning: [],
+                replies: [],
+            },
+        ];
+        client.history(earlier);
+        expect(
+            client.state.sessions.s1.session.messages.map((m) => m.id),
+        ).toEqual(["u0", "m1"]);
+        client.command("chat.retry", { target: "s1", runId: "r1" });
+        expect(client.pending("AgentChatReq")).toBeGreaterThan(0);
     });
 });

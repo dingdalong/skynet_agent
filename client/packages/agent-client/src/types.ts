@@ -23,7 +23,6 @@ export interface ToolCall {
     arguments: string;
     status: string;
     permission_reason: string;
-    permission_mode: string;
     permission_allowed?: boolean;
     output: string;
     exit_code?: number;
@@ -163,7 +162,6 @@ export interface AgentState {
     syncing: boolean;
     error: string;
     notice: string;
-    cloudProjects: string[];
     projects: AgentProject[];
     projectPreferences: Record<string, string>;
     cloudStorage: CloudStorage;

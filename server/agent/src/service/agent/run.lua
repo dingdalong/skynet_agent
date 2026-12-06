@@ -59,17 +59,18 @@ end
 ---@return agent.Error
 function Run.error(code, message, provider_code)
     assert(type(code) == "string" and code:match("^[a-z0-9_]+$"), "结构化错误码无效")
+    local current = require("agent.run")
     return setmetatable({
         code = code,
         message = message or code,
-        provider_code = Run.provider_code(provider_code),
-    }, Run.Error)
+        provider_code = current.provider_code(provider_code),
+    }, current.Error)
 end
 
 ---@param value any
 ---@return boolean
 function Run.is_error(value)
-    return type(value) == "table" and getmetatable(value) == Run.Error
+    return type(value) == "table" and getmetatable(value) == require("agent.run").Error
 end
 
 ---@param err any

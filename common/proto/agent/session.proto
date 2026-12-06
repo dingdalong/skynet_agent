@@ -110,10 +110,12 @@ message AgentCloudProjectCreateRes {
   int32 ret = 1;
   ErrorInfo error = 2;
   string name = 3;
+  AgentProject project = 4;
 }
 
 message AgentCloudProjectCreatedNtf {
   string name = 1;
+  AgentProject project = 2;
 }
 
 message AgentProjectUpdateReq {

@@ -1,3 +1,4 @@
+local bson = require("bson")
 local class = require("class")
 local Base = require("database.base")
 
@@ -18,7 +19,7 @@ function Database:init()
     assert(sessions.ok == 1 and not sessions.writeConcernError, "无法创建会话元数据索引")
     self:ensure_collection(self.db, "history")
     local history = self.db:runCommand("createIndexes", "history", "indexes", {
-        { key = { session_id = 1 }, name = "session_id" },
+        { key = bson.encode_order("user_id", 1, "session_id", 1, "_id", 1), name = "user_session_id" },
     }, "writeConcern", { w = 1, j = true })
     assert(history.ok == 1 and not history.writeConcernError, "无法创建会话历史索引")
     self:ensure_collection(self.db, "settings")

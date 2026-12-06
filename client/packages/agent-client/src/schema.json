@@ -29,11 +29,15 @@
                   "fields": {
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "name": { "id": 3, "type": "string" },
+                    "project": { "id": 4, "type": "AgentProject" },
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
                 "AgentCloudProjectCreatedNtf": {
-                  "fields": { "name": { "id": 1, "type": "string" } }
+                  "fields": {
+                    "name": { "id": 1, "type": "string" },
+                    "project": { "id": 2, "type": "AgentProject" }
+                  }
                 },
                 "AgentMessageCancelReq": {
                   "fields": {
@@ -423,7 +427,6 @@
                       "options": { "proto3_optional": true },
                       "type": "bool"
                     },
-                    "permission_mode": { "id": 6, "type": "string" },
                     "permission_reason": { "id": 5, "type": "string" },
                     "position": { "id": 16, "type": "uint32" },
                     "process_id": { "id": 12, "type": "string" },
@@ -436,7 +439,7 @@
                     "_exit_code": { "oneof": ["exit_code"] },
                     "_permission_allowed": { "oneof": ["permission_allowed"] }
                   },
-                  "reserved": [[15, 15], "reasoning"]
+                  "reserved": [[6, 6], [15, 15], "permission_mode", "reasoning"]
                 }
               }
             }

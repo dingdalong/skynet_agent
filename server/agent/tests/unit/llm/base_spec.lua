@@ -10,16 +10,15 @@ local scope, llm
 
 local function setup_env()
     if scope then scope:restore() end
-    local httpc_proxy = {}
-    httpc_proxy.request_stream = function(...)
+    local transport_proxy = {}
+    transport_proxy.request_stream = function(...)
         assert(current_httpc, "测试未配置 Skynet HTTP 客户端")
-        current_httpc.timeout = httpc_proxy.timeout
         return current_httpc.request_stream(...)
     end
     scope = Scope.new({
         ["agent.llm.base"] = false,
         ["agent.llm.openai.client"] = false,
-        ["http.httpc"] = httpc_proxy,
+        ["agent.llm.openai.transport"] = transport_proxy,
         skynet = { now = function() return 0 end, timeout = function() end },
         log = { info = function() end, failure = function() end },
     })
@@ -60,7 +59,7 @@ end
 ---@param fake_http table
 ---@return llm.Base
 local function new_model(fake_http)
-    current_httpc = fake_http:as_httpc()
+    current_httpc = fake_http:as_transport()
     return llm:new({
         api_key = "secret",
         base_url = "https://api.deepseek.com/",
@@ -275,11 +274,11 @@ describe("agent.llm.base", function()
         }, "permission")
         stream(main, {}, function() end)
         fake = FakeHttp.new({ chunks = { event({ type = "response.output_text.delta", delta = "ok" }), completed_event() } })
-        current_httpc = fake:as_httpc()
+        current_httpc = fake:as_transport()
         stream(judge, {}, function() end)
         local t2 = fake.requests[1].timeout
         fake = FakeHttp.new({ chunks = { event({ type = "response.output_text.delta", delta = "ok" }), completed_event() } })
-        current_httpc = fake:as_httpc()
+        current_httpc = fake:as_transport()
         stream(main, {}, function() end)
         local t3 = fake.requests[1].timeout
         assert.are.same({ 10, 12000 }, { t2, t3 })
@@ -563,7 +562,7 @@ describe("agent.llm.base", function()
         })
         local model = llm:new({ api_key = "secret", base_url = "https://llm.example.com", model = "judge" },
             "permission")
-        current_httpc = fake:as_httpc()
+        current_httpc = fake:as_transport()
         local run = require("agent.run"):new()
         run.id = "permission-run"
         local reasoning_seen = 0

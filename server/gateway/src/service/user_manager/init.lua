@@ -16,6 +16,8 @@ local PERSISTENT_SLIDING_SECONDS = 7 * 24 * 60 * 60
 local PERSISTENT_MAX_SECONDS = 30 * 24 * 60 * 60
 local MAX_PERSISTENT_SESSIONS = 32
 local MAX_EPHEMERAL_SESSIONS = 32
+local MAX_SESSION_TICKETS = 8
+local MAX_AUTH_QUEUE_DEPTH = 64
 local TICKET_TICKS = 60 * 100
 local FAILURE_TICKS = 60 * 100
 local ROLES = { user = true, admin = true, super_admin = true }
@@ -37,8 +39,12 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@field initialized boolean 平台是否已完成首次超管初始化（内存缓存）
 ---@field registration_open boolean 公开注册是否开放（内存缓存）
 ---@field sessions table<string, user_manager.Session> 按 session_id 索引的活跃登录会话缓存
+---@field user_sessions table<string, table<string, boolean>> 按 user_id 索引的活跃会话集合
 ---@field tickets table<string, { session: string, kind: string, expires: integer }> 一次性连接票据
+---@field session_tickets table<string, table<string, boolean>> 按 session_id 索引的在途票据反向索引
 ---@field permissions table<string, { system_role: string, app_admin_ids: string[]? }> 已登录账号的授权
+---@field perm_version integer 权限快照单调递增版本号
+---@field queue_depth integer 当前排队等待认证串行队列的请求数
 ---@field attempts table<string, table> 用户名对应的失败次数和到期时间
 ---@field rate_after integer
 ---@field rate_remaining integer
@@ -48,11 +54,13 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@field closed boolean
 local Manager = class()
 Manager.commands = {
-    registration_status = true,
     login = true,
     http_auth = true,
     touch_sessions = true,
     platform_request = true,
+}
+Manager.closing_commands = {
+    touch_sessions = true,
 }
 
 local function db(command, ...)
@@ -140,13 +148,30 @@ function Manager:ctor()
     self.initialized = false
     self.registration_open = false
     self.sessions = {}
+    self.user_sessions = {}
     self.tickets = {}
+    self.session_tickets = {}
     self.permissions = {}
+    self.perm_version = 0
+    self.queue_depth = 0
     self.attempts = {}
     self.rate_after, self.rate_remaining = 0, 0
     self.resume_rate_after, self.resume_rate_remaining = 0, 0
     self.dummy_salt = ""
     self.closed = false
+end
+
+function Manager:_delete_ticket(ticket)
+    local entry = self.tickets[ticket]
+    if not entry then return end
+    self.tickets[ticket] = nil
+    local index = self.session_tickets[entry.session]
+    if index then
+        index[ticket] = nil
+        if not next(index) then
+            self.session_tickets[entry.session] = nil
+        end
+    end
 end
 
 function Manager:_sweep()
@@ -158,10 +183,11 @@ function Manager:_sweep()
             rpc.send(".router", "session_expired", session.identity.username, id)
         end
     end
-    for _, entries in ipairs({ self.tickets, self.attempts }) do
-        for token, entry in pairs(entries) do
-            if entry.expires <= now_ticks then entries[token] = nil end
-        end
+    for ticket, entry in pairs(self.tickets) do
+        if entry.expires <= now_ticks then self:_delete_ticket(ticket) end
+    end
+    for name, entry in pairs(self.attempts) do
+        if entry.expires <= now_ticks then self.attempts[name] = nil end
     end
 end
 
@@ -178,7 +204,10 @@ function Manager:init()
         while not self.closed do
             skynet.sleep(6000)
             if self.closed then break end
-            self.write_queue(self._sweep, self)
+            local ok, err = pcall(self.write_queue, function()
+                self:_sweep()
+            end)
+            if not ok then log.failure("user_manager", "sweep", err) end
         end
     end)
 end
@@ -186,19 +215,23 @@ end
 function Manager:close()
     self.closed = true
     self.bootstrap_key = nil
-    self.sessions, self.tickets, self.attempts, self.permissions = {}, {}, {}, {}
 end
 
-function Manager:registration_status()
+function Manager:_registration_status()
     if not self.initialized then return { ret = error_code.succ, status = "setup_required" } end
     return { ret = error_code.succ, status = self.registration_open and "open" or "closed" }
 end
 
----密码校验在这一 VM 中同步执行，最多一个 scrypt 同时运行。
-function Manager:_admit_password(username)
+function Manager:_can_attempt_password(username)
     local now = skynet.now()
     local entry = self.attempts[username]
-    if entry and entry.expires > now and entry.failures >= 8 then return false end
+    return not (entry and entry.expires > now and entry.failures >= 8)
+end
+
+---密码校验在这一 VM 中同步执行，最多一个 scrypt 同时运行。
+function Manager:_admit_password(username)
+    if not self:_can_attempt_password(username) then return false end
+    local now = skynet.now()
     if now >= self.rate_after then
         self.rate_after, self.rate_remaining = now + 1000, 48
     end
@@ -231,10 +264,37 @@ local function valid_password(password)
     return type(password) == "string" and #password >= 6 and #password <= 256
 end
 
+function Manager:_cache_session(session)
+    self.sessions[session.id] = session
+    local user_id = session.identity.user_id
+    local set = self.user_sessions[user_id]
+    if not set then
+        set = {}
+        self.user_sessions[user_id] = set
+    end
+    set[session.id] = true
+end
+
 function Manager:_drop_session(session_id)
+    local session = self.sessions[session_id]
     self.sessions[session_id] = nil
-    for ticket, entry in pairs(self.tickets) do
-        if entry.session == session_id then self.tickets[ticket] = nil end
+    local index = self.session_tickets[session_id]
+    if index then
+        for ticket in pairs(index) do
+            self.tickets[ticket] = nil
+        end
+        self.session_tickets[session_id] = nil
+    end
+    if session then
+        local user_id = session.identity.user_id
+        local set = self.user_sessions[user_id]
+        if set then
+            set[session_id] = nil
+            if not next(set) then
+                self.user_sessions[user_id] = nil
+                self.permissions[user_id] = nil
+            end
+        end
     end
 end
 
@@ -253,23 +313,54 @@ function Manager:_evict_excess_sessions(user_id, persistent, created_id)
         persistent = persistent == true,
         _id = { ["$ne"] = created_id },
     })
-    if #rows < limit then return end
-    table.sort(rows, function(left, right)
+    local now = os.time()
+    local active = {}
+    for _, row in ipairs(rows) do
+        if (row.expires_at or 0) <= now or (row.absolute_expires_at or 0) <= now then
+            self:_revoke_session(row._id, row.username, true)
+        else
+            active[#active + 1] = row
+        end
+    end
+    if #active < limit then return end
+    table.sort(active, function(left, right)
         local left_time = left.last_used_at or left.created_at or 0
         local right_time = right.last_used_at or right.created_at or 0
         if left_time ~= right_time then return left_time < right_time end
         return tostring(left._id) < tostring(right._id)
     end)
-    local remove_count = #rows - limit + 1
+    local remove_count = #active - limit + 1
     for index = 1, remove_count do
-        local row = rows[index]
+        local row = active[index]
         self:_revoke_session(row._id, row.username, true)
     end
 end
 
 function Manager:_issue_ticket(session_id, kind)
+    local now = skynet.now()
+    local index = self.session_tickets[session_id]
+    local active = 0
+    if index then
+        for existing in pairs(index) do
+            local entry = self.tickets[existing]
+            if not entry or entry.expires <= now then
+                self:_delete_ticket(existing)
+            else
+                active = active + 1
+            end
+        end
+    end
+    if active >= MAX_SESSION_TICKETS then
+        return nil, failure("连接票据请求过于频繁，请稍后重试", error_code.server_busy, true)
+    end
     local ticket = random(32)
-    self.tickets[ticket] = { session = session_id, kind = kind, expires = skynet.now() + TICKET_TICKS }
+    self.tickets[ticket] = { session = session_id, kind = kind, expires = now + TICKET_TICKS }
+    index = self.session_tickets[session_id]
+    if not index then
+        index = {}
+        self.session_tickets[session_id] = index
+    end
+    index[ticket] = true
     return ticket
 end
 
@@ -335,7 +426,9 @@ function Manager:_session(session_id)
 end
 
 function Manager:_remember_permissions(doc)
+    self.perm_version = self.perm_version + 1
     self.permissions[doc.user_id] = permission_snapshot(doc)
+    return self.perm_version
 end
 
 local function token_session_id(hash)
@@ -351,11 +444,11 @@ function Manager:_find_session_by_hash(hash)
 end
 
 function Manager:_resume_token(raw_token)
-    if not self:_admit_resume() then
-        return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
-    end
     if not valid_token(raw_token) then
         return failure("登录会话已过期，请重新登录")
+    end
+    if not self:_admit_resume() then
+        return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
     end
     local hash = sha256_hex(raw_token)
     local session = self:_find_session_by_hash(hash)
@@ -379,12 +472,14 @@ function Manager:_resume_token(raw_token)
         session.last_used_at = now
         session.expires_at = math.max(session.expires_at, next_expires)
     end
-    self.sessions[session.id] = session
+    self:_cache_session(session)
+    local ticket, ticket_err = self:_issue_ticket(session.id, "host")
+    if not ticket then return ticket_err end
     return {
         ret = error_code.succ,
         identity = session.identity,
         session = session.id,
-        ticket = self:_issue_ticket(session.id, "host"),
+        ticket = ticket,
         persistent = session.persistent,
     }
 end
@@ -420,16 +515,21 @@ function Manager:_password_login(name, args)
     assert(db("insert_user_session", session_document(session)) == 1, "登录会话写入未确认")
     local ok, evict_err = pcall(self._evict_excess_sessions, self, bound.user_id, persistent, session_id)
     if not ok then
-        db("delete_user_session", { _id = session_id })
+        local del_ok, del_err = pcall(db, "delete_user_session", { _id = session_id })
+        if not del_ok then
+            log.failure("user_manager", "rollback session=" .. session_id, del_err)
+        end
         error(evict_err)
     end
     self:_remember_permissions(doc)
-    self.sessions[session_id] = session
+    self:_cache_session(session)
+    local ticket, ticket_err = self:_issue_ticket(session_id, "host")
+    if not ticket then return ticket_err end
     return {
         ret = error_code.succ,
         identity = bound,
         session = session_id,
-        ticket = self:_issue_ticket(session_id, "host"),
+        ticket = ticket,
         token = raw_token,
         persistent = persistent,
         max_age = persistent and (absolute_expires_at - now) or nil,
@@ -447,13 +547,24 @@ function Manager:_logout_token(raw_token)
     return { ret = error_code.succ }
 end
 
+function Manager:_enqueue_auth(fn, ...)
+    if self.queue_depth >= MAX_AUTH_QUEUE_DEPTH then
+        return failure("认证服务繁忙，请稍后重试", error_code.server_busy, true)
+    end
+    self.queue_depth = self.queue_depth + 1
+    local ok, result = pcall(self.write_queue, fn, self, ...)
+    self.queue_depth = self.queue_depth - 1
+    if not ok then error(result, 0) end
+    return result
+end
+
 ---WebSocket 仅接受由 HTTP /auth/* 或 LoginAgentTicketReq 签发的一次性票据。
 function Manager:login(_, ticket)
     if not valid_token(ticket) then
         return failure("登录会话已过期，请重新登录")
     end
     local entry = self.tickets[ticket]
-    self.tickets[ticket] = nil
+    self:_delete_ticket(ticket)
     if not entry or entry.expires <= skynet.now() then
         return failure("登录会话已过期，请重新登录")
     end
@@ -466,6 +577,7 @@ function Manager:login(_, ticket)
         identity = session.identity,
         session = session.id,
         permissions = permission_snapshot(self.permissions[session.identity.user_id]),
+        perm_version = self.perm_version,
         expires_at = session.expires_at,
         absolute_expires_at = session.absolute_expires_at,
         persistent = session.persistent,
@@ -476,13 +588,19 @@ end
 function Manager:http_auth(_, action, args)
     args = type(args) == "table" and args or {}
     if action == "status" then
-        return self:registration_status()
+        return self:_registration_status()
     end
     if action == "resume" then
-        return self.write_queue(self._resume_token, self, args.token)
+        if not valid_token(args.token) then
+            return failure("登录会话已过期，请重新登录")
+        end
+        return self:_enqueue_auth(self._resume_token, args.token)
     end
     if action == "logout" then
-        return self.write_queue(self._logout_token, self, args.token)
+        if not valid_token(args.token) then
+            return { ret = error_code.succ }
+        end
+        return self:_enqueue_auth(self._logout_token, args.token)
     end
     if action ~= "login" and action ~= "register" then
         return failure("不支持的认证操作", error_code.invalid_param)
@@ -490,6 +608,15 @@ function Manager:http_auth(_, action, args)
     local name = usernames.normalize(args.username)
     if not name then
         return failure("用户名须为 1–32 个字符", error_code.invalid_param)
+    end
+    if not valid_password(args.password) then
+        if action == "register" then
+            return failure("密码长度须为 6–256 字节", error_code.invalid_param)
+        end
+        return failure("用户名或密码不正确")
+    end
+    if not self:_can_attempt_password(name) then
+        return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
     end
     local payload = { remember_me = args.remember_me == true }
     if action == "register" then
@@ -500,7 +627,7 @@ function Manager:http_auth(_, action, args)
     else
         payload.password = args.password
     end
-    return self.write_queue(self._password_login, self, name, payload)
+    return self:_enqueue_auth(self._password_login, name, payload)
 end
 
 function Manager:_touch_sessions(touches)
@@ -516,11 +643,11 @@ function Manager:_touch_sessions(touches)
             updates[#updates + 1] = { id = session.id, last_used_at = now, expires_at = expires }
         end
     end
-    if #updates == 0 then return 0 end
+    if #updates == 0 then return 0, true end
     local ok, count = pcall(db, "touch_user_sessions", updates)
     if not ok then
         log.failure("user_manager", "touch_sessions", count)
-        return 0
+        return 0, false
     end
     for _, item in ipairs(updates) do
         local session = self.sessions[item.id]
@@ -529,16 +656,17 @@ function Manager:_touch_sessions(touches)
             session.expires_at = math.max(session.expires_at, item.expires_at)
         end
     end
-    return count
+    return count, true
 end
 
 function Manager:touch_sessions(_, touches)
-    if type(touches) ~= "table" or #touches == 0 then return 0 end
+    if type(touches) ~= "table" or #touches == 0 then return 0, true end
     return self.write_queue(self._touch_sessions, self, touches)
 end
 
-function Manager:_notify(target)
-    rpc.send(".router", "user_permissions_changed", target._id, permission_snapshot(target))
+function Manager:_notify(target, version)
+    rpc.send(".router", "user_permissions_changed", target._id, permission_snapshot(target), version or self
+        .perm_version)
 end
 
 local function apply_role(target, role)
@@ -600,13 +728,13 @@ function Manager:_manage(actor, name, args)
         -- 写入结果不确定时尝试重读库内真实权限并同步，不清空缓存导致永久失权。
         local read_ok, fresh = pcall(db, "find_one", ACCOUNT, { _id = target._id })
         if read_ok and fresh then
-            self:_remember_permissions(fresh)
-            self:_notify(fresh)
+            local version = self:_remember_permissions(fresh)
+            self:_notify(fresh, version)
         end
         error("权限写入未确认")
     end
-    self:_remember_permissions(target)
-    self:_notify(target)
+    local version = self:_remember_permissions(target)
+    self:_notify(target, version)
     log.info("user_manager", "permission", "actor=%s user_id=%s request=%s", actor.user_id, target.user_id, name)
     return { ret = error_code.succ }
 end
@@ -638,7 +766,9 @@ end
 function Manager:platform_request(_, session_id, name, args)
     if not self:_session(session_id) then return failure("登录会话已过期，请重新登录") end
     if name == "LoginAgentTicketReq" then
-        return { ret = error_code.succ, ticket = self:_issue_ticket(session_id, "agent") }
+        local ticket, ticket_err = self:_issue_ticket(session_id, "agent")
+        if not ticket then return ticket_err end
+        return { ret = error_code.succ, ticket = ticket }
     end
     return self.write_queue(self._platform, self, session_id, name, args)
 end

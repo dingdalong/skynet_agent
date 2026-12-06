@@ -14,6 +14,8 @@ private final class SocketPolicy: NSObject, URLSessionTaskDelegate {
 }
 
 final class ResourceBroker {
+    private static let maxBase64Bytes = ((GatewaySession.maxMessageBytes + 2) / 3) * 4
+
     private struct Connection {
         let token: UUID
         let task: URLSessionWebSocketTask
@@ -96,10 +98,13 @@ final class ResourceBroker {
                 throw failure("resource", "Missing or stale socket")
             }
             let message: URLSessionWebSocketTask.Message
-            if let text = input["text"] as? String, input["data"] == nil, text.utf8.count <= 262_144 {
+            if let text = input["text"] as? String, input["data"] == nil,
+                text.utf8.count <= GatewaySession.maxMessageBytes
+            {
                 message = .string(text)
             } else if let raw = input["data"] as? String, input["text"] == nil,
-                raw.utf8.count <= 349_528, let data = Data(base64Encoded: raw), data.count <= 262_144
+                raw.utf8.count <= Self.maxBase64Bytes, let data = Data(base64Encoded: raw),
+                data.count <= GatewaySession.maxMessageBytes
             {
                 message = .data(data)
             } else {
@@ -156,5 +161,19 @@ final class ResourceBroker {
         for timer in (timers.removeValue(forKey: appId) ?? [:]).values { timer.work.cancel() }
         let sockets = connections.removeValue(forKey: appId) ?? [:]
         for connection in sockets.values { connection.task.cancel(with: .goingAway, reason: nil) }
+    }
+
+    func shutdown() {
+        for appTimers in timers.values {
+            for timer in appTimers.values { timer.work.cancel() }
+        }
+        timers.removeAll()
+        for appConnections in connections.values {
+            for connection in appConnections.values {
+                connection.task.cancel(with: .goingAway, reason: nil)
+            }
+        }
+        connections.removeAll()
+        session.invalidateAndCancel()
     }
 }

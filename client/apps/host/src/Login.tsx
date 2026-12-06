@@ -43,8 +43,7 @@ function discoveryMode(
         if (address.protocol === "wss:") return "remote";
         if (
             address.protocol === "ws:" &&
-            (["127.0.0.1", "localhost", "[::1]"].includes(address.hostname) ||
-                address.hostname.endsWith(".localhost"))
+            ["127.0.0.1", "localhost", "[::1]"].includes(address.hostname)
         )
             return "local";
     } catch {

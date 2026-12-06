@@ -211,12 +211,10 @@ export function validateCloudProjectName(
 
 export function groupSessionsByProject(
     sessions: ChatSession[],
-    cloudProjects: string[],
+    projects: AgentProject[],
     query: string,
-    projects: AgentProject[] = [],
 ): ProjectGroup[] {
     const groups = new Map<string, ProjectGroup>();
-    const cloudSet = new Set(cloudProjects);
     const metadata = new Map(
         projects.map((item) => [projectGroupKey(item.cloud_project), item]),
     );
@@ -226,7 +224,7 @@ export function groupSessionsByProject(
         if (!item) {
             const project = metadata.get(key);
             const displayName = project?.display_name || cloud;
-            const selectable = cloudSet.has(cloud);
+            const selectable = Boolean(project && !project.removed);
             item = {
                 key,
                 metadata: project,
@@ -246,7 +244,6 @@ export function groupSessionsByProject(
         if (!project.removed && project.cloud_project)
             group(project.cloud_project);
     }
-    for (const name of cloudProjects) group(name);
     for (const chat of sortSessions(sessions)) {
         if (!chat.cloud_project) continue;
         group(chat.cloud_project).sessions.push(chat);

@@ -141,8 +141,10 @@ local function start_workspace(ctx, image_id, key, header)
             ReadonlyRootfs = true,
             CapDrop = { "ALL" },
             SecurityOpt = { "no-new-privileges:true" },
+            Memory = 2 * 1024 * 1024 * 1024,
+            PidsLimit = 512,
             NetworkMode = ctx.network,
-            Tmpfs = { ["/tmp"] = "rw,nosuid,nodev,mode=1777" },
+            Tmpfs = { ["/tmp"] = "rw,nosuid,nodev,mode=1777,size=512m" },
             Mounts = {
                 {
                     Type = "volume",
@@ -342,7 +344,7 @@ local function execute_workspace(client, cid, task)
                 stream.close(remote)
                 for _ = 1, 50 do
                     local status = engine.request("GET", "/exec/" .. eid .. "/json")
-                    if not status.Running then return status.ExitCode end
+                    if not status.Running then return math.tointeger(status.ExitCode) or 125 end
                     stream.poll({}, 20)
                 end
                 error("项目进程退出状态未确认")
@@ -350,8 +352,12 @@ local function execute_workspace(client, cid, task)
                 socket.shutdown(remote, socket.SHUT_WR)
                 fds[2] = nil
             elseif data then
-                -- Docker 自带八字节帧头，原样转发 stdout/stderr。
-                stream.write(fd == remote and client or remote, data)
+                -- Docker 自带八字节帧头，原样转发 stdout/stderr；客户端已断开时丢弃剩余输出。
+                if fd == remote then
+                    if fds[2] then stream.write(client, data) end
+                else
+                    stream.write(remote, data)
+                end
             end
         end
     end
@@ -457,7 +463,12 @@ local function dispatch(listener, fd, header)
         else
             ok, code = pcall(execute_workspace, fd, cid, task)
         end
-        if ok then pcall(wire.frame, fd, 3, string.char(code & 255)) else fail(fd, code) end
+        if ok then
+            local exit_code = math.tointeger(code) or 125
+            pcall(wire.frame, fd, 3, string.char(exit_code & 255))
+        else
+            fail(fd, code)
+        end
         os.exit(0, false)
     end
     local lease = leases[key]

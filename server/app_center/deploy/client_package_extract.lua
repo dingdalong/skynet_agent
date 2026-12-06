@@ -289,23 +289,46 @@ local function extract(archive, stage, id)
     return validate(stage, id, files, total)
 end
 
-local function labels(project, id)
+local function valid_extract_id(extract_id)
+    return type(extract_id) == "string" and extract_id ~= "" and #extract_id <= 64 and
+        extract_id:match("^[0-9a-f]+$") ~= nil
+end
+
+local function labels(project, id, extract_id)
     local result = { ["io.skynet.project"] = project, ["io.skynet.extract-client"] = "true" }
     result["io.skynet.app"] = id
+    if extract_id ~= nil then
+        assert(valid_extract_id(extract_id), "提取标识无效")
+        result["io.skynet.extract-id"] = extract_id
+    end
     return result
 end
 
-function M.cleanup(project, id)
-    for _, record in ipairs(engine.list(labels(project, id))) do
+function M.cleanup(project, id, root, extract_id)
+    for _, record in ipairs(engine.list(labels(project, id, extract_id))) do
         engine.remove(record.Id, true, true, true)
+    end
+    if type(root) == "string" and root ~= "" and extract_id ~= nil then
+        assert(valid_extract_id(extract_id), "提取标识无效")
+        local tmp = store.temp_root(root)
+        store.remove_tree(tmp .. "/.stage-" .. extract_id)
+        os.remove(tmp .. "/.archive-" .. extract_id)
     end
 end
 
-function M.package(project, id, image, root)
+function M.package(project, id, image, root, extract_id)
     local image_id = engine.image_id(image)
     local tmp = store.temp_root(root)
     store.ensure_directory(tmp)
-    local stage = assert(mkdtemp(tmp .. "/.stage-XXXXXX"))
+    local stage
+    if extract_id ~= nil then
+        assert(valid_extract_id(extract_id), "提取标识无效")
+        stage = tmp .. "/.stage-" .. extract_id
+        store.remove_tree(stage)
+        assert(lfs.mkdir(stage))
+    else
+        stage = assert(mkdtemp(tmp .. "/.stage-XXXXXX"))
+    end
     local archive = stage:gsub("/%.stage%-", "/.archive-", 1)
     local keep_stage = false
     local container <close> = setmetatable({}, {
@@ -320,7 +343,7 @@ function M.package(project, id, image, root)
         end
     })
     local created = engine.request("POST", "/containers/create", {
-        Image = image_id, Labels = labels(project, id), HostConfig = { NetworkMode = "none" },
+        Image = image_id, Labels = labels(project, id, extract_id), HostConfig = { NetworkMode = "none" },
     })
     container.id = assert(created.Id)
     if not engine.archive(container.id, "/opt/skynet/client", archive, store.max_package + 4 * 1024 * 1024) then

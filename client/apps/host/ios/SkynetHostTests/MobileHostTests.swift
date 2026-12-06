@@ -553,7 +553,7 @@ final class MobileHostTests: XCTestCase {
         XCTFail("Parallel document did not load")
     }
 
-    func testKeychainAutoLoginPersistsAndRotatesOnSimulator() async throws {
+    func testKeychainAutoLoginPersistsWithOpaqueTokenOnSimulator() async throws {
         let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
         let builtins = Bundle.main.resourceURL!.appendingPathComponent("builtins")
         let store = KeychainCredentialStore(service: "app.skynet.agent.tests.\(UUID().uuidString)")
@@ -589,9 +589,9 @@ final class MobileHostTests: XCTestCase {
         try await eventually("iOS 模拟器未能从 Keychain 自动登录") {
             restoredUser == "ios-auto"
         }
-        let rotated = try XCTUnwrap(try store.load())
-        XCTAssertEqual(rotated.username, "ios-auto")
-        XCTAssertNotEqual(rotated.token, initial.token)
+        let restored = try XCTUnwrap(try store.load())
+        XCTAssertEqual(restored.username, "ios-auto")
+        XCTAssertEqual(restored.token, initial.token)
 
         _ = try await workspace(second, "logout")
         XCTAssertNil(try store.load())

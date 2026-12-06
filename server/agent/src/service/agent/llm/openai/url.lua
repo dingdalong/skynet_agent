@@ -104,12 +104,4 @@ function url.parse(value)
     }
 end
 
----@param value any
----@return string
-function url.escape(value)
-    return (tostring(value):gsub("([^A-Za-z0-9_%.%-~])", function(character)
-        return string.format("%%%02X", string.byte(character))
-    end))
-end
-
 return url

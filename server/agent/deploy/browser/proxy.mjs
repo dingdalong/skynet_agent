@@ -5,6 +5,7 @@ import { connect, isIP } from "node:net";
 
 const BLOCKED_LOOPBACK_PORTS = new Set([18000, 18081, 18082, 18083]);
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
+const UPSTREAM_TIMEOUT_MS = 30_000;
 
 function ipv4ToInt(ip) {
     const parts = ip.split(".");
@@ -166,7 +167,8 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
         if (BLOCKED_LOOPBACK_PORTS.has(port)) {
             throw new Error(`禁止访问内部服务端口: ${port}`);
         }
-        return { mode: "tcp", host: "127.0.0.1", port, label: "workspace-loopback" };
+        const loopbackHost = cleanHost === "::1" ? "::1" : "127.0.0.1";
+        return { mode: "tcp", host: loopbackHost, port, label: "workspace-loopback" };
     }
     const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS);
     if (!allowedPorts.has(port)) {
@@ -279,9 +281,23 @@ export async function startBrowserProxy(options = {}) {
                         method: req.method,
                         path: `${parsed.pathname}${parsed.search}`,
                         headers: buildForwardHeadersMap(req.headers, parsed.host),
+                        timeout: options.upstreamTimeoutMs ?? UPSTREAM_TIMEOUT_MS,
                         createConnection: () => openTargetSocket(target),
                     },
                     (upstreamRes) => {
+                        upstreamRes.on("error", () => {
+                            if (!res.destroyed) res.destroy();
+                        });
+                        upstreamRes.on("aborted", () => {
+                            if (!res.destroyed) res.destroy();
+                        });
+                        upstreamRes.on("close", () => {
+                            if (!upstreamRes.complete && !res.destroyed) res.destroy();
+                        });
+                        res.on("error", () => {
+                            if (!upstreamRes.destroyed) upstreamRes.destroy();
+                            upstreamReq.destroy();
+                        });
                         res.writeHead(
                             upstreamRes.statusCode ?? 502,
                             upstreamRes.statusMessage,
@@ -290,6 +306,9 @@ export async function startBrowserProxy(options = {}) {
                         upstreamRes.pipe(res);
                     },
                 );
+                upstreamReq.on("timeout", () => {
+                    upstreamReq.destroy(new Error("上游响应超时"));
+                });
                 upstreamReq.on("error", (error) => {
                     if (!res.headersSent) {
                         res.writeHead(502, {
@@ -297,11 +316,12 @@ export async function startBrowserProxy(options = {}) {
                             "X-Skynet-Proxy-Error": "connect_failed",
                         });
                         res.end(`无法连接目标服务: ${error.message}`);
-                    } else {
+                    } else if (!res.destroyed) {
                         res.destroy();
                     }
                 });
                 req.on("error", () => upstreamReq.destroy());
+                res.on("error", () => upstreamReq.destroy());
                 res.on("close", () => {
                     if (!res.writableEnded) upstreamReq.destroy();
                 });
@@ -337,7 +357,11 @@ export async function startBrowserProxy(options = {}) {
         })
             .then((target) => {
                 const upstream = openTargetSocket(target);
+                const tunnelTimeoutMs = options.upstreamTimeoutMs ?? UPSTREAM_TIMEOUT_MS;
                 let established = false;
+                upstream.setTimeout(tunnelTimeoutMs, () => {
+                    upstream.destroy(new Error("上游连接超时"));
+                });
                 upstream.on("connect", () => {
                     established = true;
                     clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -350,6 +374,9 @@ export async function startBrowserProxy(options = {}) {
                         clientSocket.write(`HTTP/1.1 502 Bad Gateway\r\n\r\n${error.message}`);
                     }
                     clientSocket.destroy();
+                });
+                upstream.on("close", () => {
+                    if (!clientSocket.destroyed) clientSocket.destroy();
                 });
                 clientSocket.on("error", () => upstream.destroy());
                 clientSocket.on("close", () => upstream.destroy());
@@ -377,6 +404,10 @@ export async function startBrowserProxy(options = {}) {
         password,
         serverUrl: `http://127.0.0.1:${proxyPort}`,
         allowedPorts,
-        close: () => new Promise((resolve) => server.close(() => resolve())),
+        close: () =>
+            new Promise((resolve) => {
+                server.close(() => resolve());
+                server.closeIdleConnections?.();
+            }),
     };
 }

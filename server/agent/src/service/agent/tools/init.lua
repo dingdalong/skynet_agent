@@ -36,7 +36,6 @@ local builtin_modules = {
 ---@field run_id string
 ---@field position integer?
 ---@field permission_reason string?
----@field permission_mode string?
 ---@field permission_allowed boolean? 权限最终判定是否允许；未判定时为 nil
 ---@field working_directory string?
 ---@field process_id string?
@@ -82,6 +81,33 @@ function Tools:set_llm(llm_config)
     self.judge:set_llm(llm_config)
 end
 
+---按 UTF-8 字符边界切取不超过 max_bytes 的前缀并返回剩余部分。
+---@param text string
+---@param max_bytes integer
+---@return string, string
+function Tools.utf8_prefix(text, max_bytes)
+    if type(text) ~= "string" then return "", "" end
+    if #text <= max_bytes then return text, "" end
+    if max_bytes <= 0 then return "", text end
+    local cut = max_bytes
+    while cut > 0 do
+        local byte = text:byte(cut)
+        if byte < 128 then
+            break
+        elseif byte >= 192 then
+            local char_len = byte < 224 and 2 or byte < 240 and 3 or 4
+            if cut + char_len - 1 <= max_bytes then
+                cut = cut + char_len - 1
+            else
+                cut = cut - 1
+            end
+            break
+        end
+        cut = cut - 1
+    end
+    return text:sub(1, cut), text:sub(cut + 1)
+end
+
 ---按 UTF-8 字符边界安全截断文本，确保总字节数不超过 max_bytes。
 ---@param text string?
 ---@param max_bytes integer
@@ -92,24 +118,8 @@ function Tools.truncate_utf8(text, max_bytes, marker)
     if #text <= max_bytes then return text, false end
     marker = marker or TRUNCATED_MARKER
     if max_bytes <= #marker then return "", true end
-    local keep = max_bytes - #marker
-    local cut = keep
-    while cut > 0 do
-        local byte = text:byte(cut)
-        if byte < 128 then
-            break
-        elseif byte >= 192 then
-            local char_len = byte < 224 and 2 or byte < 240 and 3 or 4
-            if cut + char_len - 1 <= keep then
-                cut = cut + char_len - 1
-            else
-                cut = cut - 1
-            end
-            break
-        end
-        cut = cut - 1
-    end
-    return text:sub(1, cut) .. marker, true
+    local head = Tools.utf8_prefix(text, max_bytes - #marker)
+    return head .. marker, true
 end
 
 ---@param diffs agent.PatchFileDiff[]?
@@ -152,7 +162,7 @@ function Tools.cap_tool_display(record, budget)
         copy.changed_files = kept
     end
     local fixed = #(copy.id or "") + #(copy.name or "") + #(copy.status or "")
-        + #(copy.permission_reason or "") + #(copy.permission_mode or "")
+        + #(copy.permission_reason or "")
         + #(copy.error or "") + #(copy.process_id or "") + #(copy.run_id or "")
         + #(copy.working_directory or "") + changed_bytes + 256
     local remaining = math.max(512, limit - fixed)

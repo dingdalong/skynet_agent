@@ -54,28 +54,7 @@ function Judge:set_llm(config)
 end
 
 local function truncate_utf8(text, max_bytes)
-    if type(text) ~= "string" then return "" end
-    if #text <= max_bytes then return text end
-    local marker = "…"
-    if max_bytes <= #marker then return "" end
-    local keep = max_bytes - #marker
-    local cut = keep
-    while cut > 0 do
-        local byte = text:byte(cut)
-        if byte < 128 then
-            break
-        elseif byte >= 192 then
-            local char_len = byte < 224 and 2 or byte < 240 and 3 or 4
-            if cut + char_len - 1 <= keep then
-                cut = cut + char_len - 1
-            else
-                cut = cut - 1
-            end
-            break
-        end
-        cut = cut - 1
-    end
-    return text:sub(1, cut) .. marker
+    return (require("agent.tools").truncate_utf8(text, max_bytes, "…"))
 end
 
 local function append_field(parts, name, value)
@@ -188,7 +167,9 @@ function Judge:decide(action, context, run)
     if not decoded_ok or type(decision) ~= "table"
         or type(decision.allowed) ~= "boolean"
         or type(decision.reason) ~= "string"
-        or decision.reason == "" or #decision.reason > 4096 then
+        or not decision.reason:match("%S")
+        or not utf8.len(decision.reason)
+        or #decision.reason > 4096 then
         log.failure("agent.permission", "decide", "权限模型响应格式无效")
         return false, "权限模型响应无效，已阻止执行"
     end

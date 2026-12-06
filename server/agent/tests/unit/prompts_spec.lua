@@ -86,7 +86,7 @@ describe("Agent 提示词装配", function()
         end)
     end)
 
-    it("模板首次加载后缓存，后续调用不重复读盘", function()
+    it("每次加载都直接读取最新模板，不保留模块级可变缓存", function()
         local opens = 0
         local original = io.open
         with_open(function(path, mode)
@@ -98,8 +98,9 @@ describe("Agent 提示词装配", function()
             local first = loaded.load_templates()
             local second = loaded.load_templates()
             scope:restore()
-            assert.are.equal(first, second)
-            assert.are.equal(4, opens)
+            assert.are.same(first, second)
+            assert.are_not.equal(first, second)
+            assert.are.equal(8, opens)
         end)
     end)
 

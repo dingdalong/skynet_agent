@@ -159,4 +159,4 @@ Chromium Web 随 `server/start.sh` 启动，也可用 `make dev PLATFORM=web` �
 
 Gateway 使用密码认证，限制密码尝试，并在服务端校验系统角色和应用管理权限。
 密码尝试限流不是公网连接配额。面向公网发布前仍需补充连接配额、防滥用措施和安全审计。
-登录会话保存在 Gateway 内存，账号保存在平台库，Agent 聊天记录和偏好按用户 ID 保存在 Agent 专属 MongoDB 库。项目文件与聊天记录独立保存。
+账号与登录会话保存在平台库（`user_sessions` 仅存令牌 SHA-256 摘要），Agent 聊天记录和偏好按用户 ID 保存在 Agent 专属 MongoDB 库。项目文件与聊天记录独立保存。

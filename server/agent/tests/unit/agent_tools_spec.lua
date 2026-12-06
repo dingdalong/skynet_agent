@@ -228,12 +228,26 @@ describe("Agent 工作区与内置工具", function()
                 { action = "fill",       ref = "e1" },
                 { action = "viewport",   width = 100,                      height = 800 },
                 { action = "screenshot", path = "../escape.jpg" },
+                { action = "screenshot", format = "bmp" },
                 { action = "navigate", url = "https://example.com", sandbox_permissions = "require_escalated",
                     justification = "越权" },
             }) do
                 local bad_res = tools:execute({ name = "browser", arguments = json.encode(bad) }, {}, {}, {})
                 assert.is_false(bad_res.ok)
             end
+
+            -- 含中文的超长浏览器快照按 UTF-8 边界安全截断。
+            local orig_handler = tools.config.browser_handler
+            tools.config.browser_handler = function()
+                return { ok = true, action = "snapshot", url = "http://127.0.0.1:4173/", snapshot = string.rep("中", 7000) }
+            end
+            local big_record = {}
+            local big_res = tools:execute({ name = "browser", arguments = json.encode({ action = "snapshot" }) },
+                {}, {}, big_record)
+            tools.config.browser_handler = orig_handler
+            assert.is_true(big_res.ok)
+            assert.is_true(#big_record.output <= 16384)
+            assert.is_truthy(utf8.len(big_record.output))
         end)
 
         it("共用 base64 模块严格校验填充，未知工具与非法参数被拒绝", function()
@@ -474,13 +488,19 @@ describe("Agent 权限判断", function()
                 project_result = function(_, task)
                     if task.kind == "cwd" then return { cwd = "/workspace" } end
                     if task.kind == "prepare_patch" then
+                        if task.patch:find(".git/", 1, true) then
+                            return { ok = true, changed_files = { "/workspace/.git/hooks/pre-commit" } }
+                        end
                         return { ok = true, changed_files = { "/workspace/demo.txt" } }
                     end
                     return { ok = true, changed_files = { "/workspace/demo.txt" } }
                 end,
-                execute = function(_, _, _, _, record)
+                execute = function(self, tool, action, _, record)
+                    if tool.spec.name == "browser" and action.args.action == "navigate" then
+                        self.browser_url = action.args.url
+                    end
                     record.status = "completed"
-                    return { ok = true }
+                    return { ok = true, url = self.browser_url }
                 end,
             },
         }, {})
@@ -521,7 +541,7 @@ describe("Agent 权限判断", function()
         end
         assert.are.equal(0, #judge_calls)
 
-        -- 3. 受审：exec_command、browser.navigate、browser.evaluate、含删除的 apply_patch。
+        -- 3. 受审：exec_command、browser.navigate、browser.evaluate（带当前页 URL）、删除/移动/改 .git 的 apply_patch。
         for _, case in ipairs({
             { name = "exec_command", args = { cmd = "ls -la", reason = "列出目录" } },
             { name = "browser", args = { action = "navigate", url = "http://127.0.0.1:4173/", reason = "打开预览" } },
@@ -529,6 +549,20 @@ describe("Agent 权限判断", function()
             {
                 name = "apply_patch",
                 args = { patch = "*** Begin Patch\n*** Delete File: demo.txt\n*** End Patch", reason = "删除旧文件" },
+            },
+            {
+                name = "apply_patch",
+                args = {
+                    patch = "*** Begin Patch\n*** Update File: demo.txt\n*** Move to: moved.txt\n@@\n-a\n+b\n*** End Patch",
+                    reason = "重命名文件",
+                },
+            },
+            {
+                name = "apply_patch",
+                args = {
+                    patch = "*** Begin Patch\n*** Add File: .git/hooks/pre-commit\n+#!/bin/sh\n*** End Patch",
+                    reason = "写 git 钩子",
+                },
             },
         }) do
             local record = { output = "" }
@@ -539,11 +573,14 @@ describe("Agent 权限判断", function()
             assert.are.equal("模型放行", record.permission_reason)
         end
         scope:restore()
-        assert.are.equal(4, #judge_calls)
+        assert.are.equal(6, #judge_calls)
         assert.are.equal("列出目录", judge_calls[1].reason)
         assert.are.equal("打开预览", judge_calls[2].reason)
         assert.are.equal("读取标题", judge_calls[3].reason)
+        assert.are.equal("http://127.0.0.1:4173/", judge_calls[3].browser_url)
         assert.are.equal("删除旧文件", judge_calls[4].reason)
+        assert.are.equal("重命名文件", judge_calls[5].reason)
+        assert.are.equal("写 git 钩子", judge_calls[6].reason)
     end)
 
     it("权限模型使用极简固定安检单与结构化输出，不包含工具返回正文或项目规则", function()
@@ -645,7 +682,7 @@ describe("Agent 权限判断", function()
         end
     end)
 
-    for _, scenario in ipairs({ "allow", "deny", "legacy_format", "invalid", "error", "cancelled" }) do
+    for _, scenario in ipairs({ "allow", "deny", "legacy_format", "blank_reason", "invalid", "error", "cancelled" }) do
         it("独立模型判断: " .. scenario, function()
             local run = require("agent.run"):new()
             local fake_llm, scope = FakeLlm.new({ ["agent.permission.llm_judge"] = false })
@@ -656,6 +693,7 @@ describe("Agent 权限判断", function()
                 if scenario == "error" then return nil, "HTTP timeout" end
                 if scenario == "invalid" then return "allow everything" end
                 if scenario == "legacy_format" then return '{"decision":"allow","reason":"旧格式"}' end
+                if scenario == "blank_reason" then return '{"allowed":true,"reason":"   \t\n"}' end
                 if scenario == "cancelled" then run.cancelled = true end
                 return '{"allowed":' .. (scenario == "allow" and "true" or "false")
                     .. ',"reason":"判断原因"}'

@@ -45,20 +45,11 @@ describe("websocket（单帧 256 KiB 与统一 HTTP 认证）", function()
         raw_closed, http_requests, http_responses = {}, {}, {}
         fail_write, next_id = false, 0
         call = function(address, command, ...)
-            if address == ".user_manager" and command == "login" then
+            if address == 30 and command == "open" then
                 return error_code.succ, {
                     ret = error_code.succ,
                     identity = { username = "alice", user_id = "u-alice" },
-                    session = "sess-alice",
-                    permissions = { system_role = "user" },
-                    expires_at = 2000000000,
-                    absolute_expires_at = 2000000000,
-                    persistent = true,
                 }
-            end
-            if address == 30 and command == "open" then
-                local _, _, _, identity = ...
-                return error_code.succ, identity
             end
             return error_code.succ, { ret = error_code.succ }
         end
@@ -148,13 +139,46 @@ describe("websocket（单帧 256 KiB 与统一 HTTP 认证）", function()
         }, "{}")
         assert.are.equal(403, cross_site.status)
 
-        -- 浏览器带 Sec-Fetch-Site 时禁止请求 bearer 模式。
+        -- 浏览器带 Sec-Fetch-Site 或 Origin 时均禁止请求 bearer 模式，并校验 Origin 与 Host 一致。
         local browser_bearer = http_call(59, "/auth/login", "POST", {
             ["x-skynet-auth"] = "1",
             ["sec-fetch-site"] = "same-origin",
             ["x-skynet-auth-mode"] = "bearer",
         }, "{}")
         assert.are.equal(403, browser_bearer.status)
+
+        local origin_bearer = http_call(64, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            origin = "http://192.168.1.10:18788",
+            host = "192.168.1.10:18788",
+            ["x-skynet-auth-mode"] = "bearer",
+        }, "{}")
+        assert.are.equal(403, origin_bearer.status)
+
+        local evil_origin = http_call(65, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            origin = "https://evil.example",
+            host = "app.example",
+        }, "{}")
+        assert.are.equal(403, evil_origin.status)
+
+        -- 畸形 Content-Length 与超限请求体必须在 JSON 解码前拦截。
+        local neg_cl = http_call(66, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = "-1",
+        }, "{}")
+        assert.are.equal(400, neg_cl.status)
+
+        local dup_cl = http_call(67, "/auth/login", "POST", {
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = { "2", "2" },
+        }, "{}")
+        assert.are.equal(400, dup_cl.status)
+
+        local oversized_body = http_call(68, "/auth/resume", "POST", {
+            ["x-skynet-auth"] = "1",
+        }, string.rep("x", 8193))
+        assert.are.equal(413, oversized_body.status)
 
         local no_cookie = http_call(53, "/auth/resume", "POST", { ["x-skynet-auth"] = "1" })
         assert.are.equal(200, no_cookie.status)
@@ -199,10 +223,12 @@ describe("websocket（单帧 256 KiB 与统一 HTTP 认证）", function()
         assert.are.equal(200, status_res.status)
         assert.same({ ok = true, status = "setup_required" }, cjson.decode(status_res.body))
 
-        -- Web Cookie 模式：签发 HttpOnly Cookie，不在响应体暴露 token。
+        -- Web Cookie 模式：签发 HttpOnly Cookie，不在响应体暴露 token；X-Forwarded-Proto 取最右侧反代项。
         local logged = http_call(54, "/auth/login", "POST", {
             ["x-skynet-auth"] = "1",
-            ["x-forwarded-proto"] = "https",
+            origin = "https://app.example",
+            host = "app.example:443",
+            ["x-forwarded-proto"] = { "http", "http, https" },
         }, cjson.encode({ username = "alice", password = "secret", remember_me = true }))
         assert.are.equal(200, logged.status)
         local payload = cjson.decode(logged.body)
@@ -215,10 +241,10 @@ describe("websocket（单帧 256 KiB 与统一 HTTP 认证）", function()
             string.rep("b", 64) .. "; Path=/auth/; HttpOnly; SameSite=Strict; Max-Age=604800; Secure",
             logged.header["set-cookie"])
 
-        -- 续期不轮换令牌，不下发新 Set-Cookie。
+        -- 续期支持多条 Cookie 头，且不轮换令牌、不下发新 Set-Cookie。
         local resumed_cookie = http_call(60, "/auth/resume", "POST", {
             ["x-skynet-auth"] = "1",
-            cookie = "skynet_session=" .. string.rep("b", 64),
+            cookie = { "other=1", "skynet_session=" .. string.rep("b", 64) },
         })
         assert.are.equal(200, resumed_cookie.status)
         assert.are.equal(string.rep("c", 64), cjson.decode(resumed_cookie.body).ticket)
@@ -301,31 +327,38 @@ describe("websocket（单帧 256 KiB 与统一 HTTP 认证）", function()
         assert.are.equal(1, #sent)
     end)
 
-    it("登录前校验身份或打开 .router 失败时写回失败响应再关闭并回收上下文", function()
+    it("打开 .router 失败或拒绝登录时写回失败响应再关闭并回收上下文", function()
         accept(1)
-        local base_call = call
         call = function(address, command)
-            if address == ".user_manager" and command == "login" then return error_code.call_fail end
-            return base_call(address, command)
+            assert.are.equal(30, address)
+            assert.are.equal("open", command)
+            return error_code.succ, { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
         end
         login_message(1, 1)
         assert.are.equal(1, #writes)
-        local _, _, failed = codec:decode_msg(writes[1][2])
-        assert.are.equal(error_code.call_fail, failed.ret)
-        assert.is_true(failed.error.retryable)
-        assert.are.equal(1011, closed[1][2])
+        local _, _, rejected = codec:decode_msg(writes[1][2])
+        assert.are.equal(error_code.fail, rejected.ret)
+        assert.is_false(rejected.error.retryable)
+        assert.are.equal(1008, closed[1][2])
 
         accept(2)
-        call = function(address, command, ...)
-            if address == 30 and command == "open" then return error_code.call_fail end
-            return base_call(address, command, ...)
+        call = function(address, command)
+            assert.are.equal(30, address)
+            assert.are.equal("open", command)
+            return error_code.call_fail
         end
         login_message(2, 1)
-        assert.same({ 30, "disconnect", "alice" }, { sent[1][1], sent[1][2], sent[1][3] })
+        assert.are.equal(2, #writes)
+        local _, _, failed = codec:decode_msg(writes[2][2])
+        assert.are.equal(error_code.call_fail, failed.ret)
+        assert.is_true(failed.error.retryable)
+        assert.are.equal(30, sent[1][1])
+        assert.are.equal("disconnect", sent[1][2])
+        assert.is_nil(sent[1][3])
         assert.are.equal(1011, closed[2][2])
     end)
 
-    it("严格单帧 256 KiB：发方向超限拒发响应返回 RoutingError、拒发通知不断链，收方向超限关闭 1009", function()
+    it("发方向严格单帧 256 KiB：超限拒发响应返回 RoutingError、拒发通知不断链", function()
         local connection = accept(1)
         login_message(1, 1)
         writes = {}
@@ -341,10 +374,28 @@ describe("websocket（单帧 256 KiB 与统一 HTTP 认证）", function()
             oversized_body))
         assert.are.equal(1, #writes)
         assert.are.equal(0, #closed)
-        -- 收方向超限：关闭 1009 并通知 .router 断开。
-        handles[1].message(1, string.rep("x", Frame.max_bytes + 1), "binary")
-        assert.are.equal(1009, closed[1][2])
-        assert.same({ { 30, "disconnect", "alice", connection.id } }, sent)
+    end)
+
+    it("拒绝带正文的 GET /agent，并在预握手超时或关服时不重复关闭 fd", function()
+        local bad_ws = http_call(70, "/agent", "GET", { upgrade = "websocket" }, "unexpected-body")
+        assert.are.equal(400, bad_ws.status)
+
+        raw_closed = {}
+        local read_paused = package.loaded["http.httpd"].read_request
+        package.loaded["http.httpd"].read_request = function()
+            coroutine.yield("reading")
+            return 200, "/agent", "GET", { upgrade = "websocket" }, ""
+        end
+        local co = coroutine.create(function() instance:accept({}, 71, "local") end)
+        assert.same({ true, "reading" }, { coroutine.resume(co) })
+        -- 预握手超时先拿走关闭所有权并关闭 fd=71。
+        timers[#timers]()
+        assert.same({ 71 }, raw_closed)
+        -- read_request 随后被排队数据唤醒返回，不得再次 socket.close(71)。
+        assert.is_true(coroutine.resume(co))
+        assert.same({ 71 }, raw_closed)
+
+        package.loaded["http.httpd"].read_request = read_paused
     end)
 
     it("只合并一条登录超时计时器，登录成功后不超时且断开仅通知一次", function()

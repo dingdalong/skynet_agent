@@ -78,6 +78,16 @@ test("resolveProxyTarget 阻止非白名单端口和 DNS 解析到内网地址",
         label: "workspace-loopback",
     });
 
+    const loopbackV6 = await resolveProxyTarget("::1", 5173, {
+        allowedPorts: parseAllowedPorts("80,443"),
+    });
+    assert.deepEqual(loopbackV6, {
+        mode: "tcp",
+        host: "::1",
+        port: 5173,
+        label: "workspace-loopback",
+    });
+
     await assert.rejects(
         resolveProxyTarget("127.0.0.1", 18083, {
             allowedPorts: parseAllowedPorts("80,443"),
@@ -107,6 +117,12 @@ test("resolveProxyTarget 阻止非白名单端口和 DNS 解析到内网地址",
 
 test("startBrowserProxy 校验代理鉴权、路由项目回环端口与 CONNECT 隧道", async () => {
     const devServer = createHttpServer((req, res) => {
+        if (req.url === "/reset-mid-stream") {
+            res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": "100" });
+            res.write("partial");
+            setTimeout(() => req.socket.destroy(), 10);
+            return;
+        }
         const headers = { "Content-Type": "text/plain" };
         if (req.url === "/spoof-proxy-error") {
             headers["X-Skynet-Proxy-Error"] = "spoofed";
@@ -139,6 +155,11 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口与 CONNECT
                 },
                 (res) => {
                     const chunks = [];
+                    res.on("error", reject);
+                    res.on("aborted", () => reject(new Error("response aborted")));
+                    res.on("close", () => {
+                        if (!res.complete) reject(new Error("response closed prematurely"));
+                    });
                     res.on("data", (chunk) => chunks.push(chunk));
                     res.on("end", () =>
                         resolve({
@@ -212,6 +233,18 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口与 CONNECT
             sock.on("error", reject);
         });
         assert.equal(tunnelReply, "ping-ws");
+
+        // 上游响应流中途断连不应导致代理进程未捕获异常崩溃，后续请求仍正常服务。
+        await assert.rejects(
+            proxyGet(`http://127.0.0.1:${devPort}/reset-mid-stream`, {
+                "Proxy-Authorization": authHeader,
+            }),
+        );
+        const afterReset = await proxyGet(`http://127.0.0.1:${devPort}/after-reset`, {
+            "Proxy-Authorization": authHeader,
+        });
+        assert.equal(afterReset.status, 200);
+        assert.equal(afterReset.body, "dev:/after-reset");
     } finally {
         await proxy.close();
         await new Promise((resolve) => devServer.close(resolve));

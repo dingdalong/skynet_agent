@@ -200,6 +200,9 @@ class BrowserDaemon {
                 page,
                 refs: new Map(),
                 nextRefId: 1,
+                allowedOrigins: new Set(),
+                navigating: false,
+                blockedNavigation: null,
                 console: [],
                 pageErrors: [],
                 failedRequests: [],
@@ -207,6 +210,33 @@ class BrowserDaemon {
                 busy: false,
                 queue: Promise.resolve(),
             };
+            // 非 navigate 动作（click/fill/press 等）只允许同源跳转，跨源必须显式经 browser.navigate 审批。
+            await page.route("**/*", async (route) => {
+                const req = route.request();
+                if (req.isNavigationRequest() && req.frame() === page.mainFrame() && !session.navigating) {
+                    const targetUrl = req.url();
+                    if (targetUrl !== "about:blank") {
+                        let allowed = false;
+                        try {
+                            const parsed = new URL(targetUrl);
+                            allowed =
+                                (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+                                session.allowedOrigins.has(parsed.origin);
+                        } catch {
+                            allowed = false;
+                        }
+                        if (!allowed) {
+                            session.blockedNavigation = targetUrl;
+                            await route.abort("blockedbyclient");
+                            return;
+                        }
+                    }
+                }
+                await route.continue();
+            });
+            context.on("page", (popup) => {
+                if (popup !== page) popup.close().catch(() => {});
+            });
             page.on("console", (msg) => {
                 pushBounded(
                     session.console,
@@ -335,7 +365,15 @@ class BrowserDaemon {
             const waitUntil = ["load", "domcontentloaded", "networkidle"].includes(task.wait_until)
                 ? task.wait_until
                 : "load";
-            const response = await page.goto(url, { waitUntil, timeout });
+            session.allowedOrigins.add(new URL(url).origin);
+            session.blockedNavigation = null;
+            session.navigating = true;
+            let response;
+            try {
+                response = await page.goto(url, { waitUntil, timeout });
+            } finally {
+                session.navigating = false;
+            }
             const proxyError = response?.headers()?.["x-skynet-proxy-error"];
             if (proxyError) {
                 const body = await response.body().catch(() => null);
@@ -343,6 +381,14 @@ class BrowserDaemon {
                     (body ? body.subarray(0, 2048).toString("utf8").trim() : "") ||
                     `代理拒绝访问 (${proxyError})`;
                 throw new Error(reason);
+            }
+            try {
+                const finalParsed = new URL(page.url());
+                if (finalParsed.protocol === "http:" || finalParsed.protocol === "https:") {
+                    session.allowedOrigins.add(finalParsed.origin);
+                }
+            } catch {
+                // Ignore non-HTTP URLs such as about:blank.
             }
             const snap = await this.runSnapshot(session, task);
             return {
@@ -369,12 +415,18 @@ class BrowserDaemon {
         if (action === "click") {
             const { locator } = await this.locateTarget(session, task);
             const button = task.button === "right" || task.button === "middle" ? task.button : "left";
+            session.blockedNavigation = null;
             if (task.double_click) {
                 await locator.dblclick({ button, timeout });
             } else {
                 await locator.click({ button, timeout });
             }
             await page.waitForTimeout(150);
+            if (session.blockedNavigation) {
+                const blocked = session.blockedNavigation;
+                session.blockedNavigation = null;
+                throw new Error(`操作触发了跨源跳转到未授权地址 (${blocked})，请使用 browser.navigate 显式导航`);
+            }
             const snap = await this.runSnapshot(session, task);
             return {
                 ok: true,
@@ -388,11 +440,17 @@ class BrowserDaemon {
         if (action === "fill") {
             if (typeof task.value !== "string") throw new Error("fill 操作缺少字符串参数 value");
             const { locator } = await this.locateTarget(session, task);
+            session.blockedNavigation = null;
             await locator.fill(task.value, { timeout });
             if (task.submit) {
                 await locator.press("Enter", { timeout });
             }
             await page.waitForTimeout(120);
+            if (session.blockedNavigation) {
+                const blocked = session.blockedNavigation;
+                session.blockedNavigation = null;
+                throw new Error(`操作触发了跨源跳转到未授权地址 (${blocked})，请使用 browser.navigate 显式导航`);
+            }
             const snap = await this.runSnapshot(session, task);
             return {
                 ok: true,
@@ -407,6 +465,7 @@ class BrowserDaemon {
             if (typeof task.key !== "string" || !task.key.trim()) {
                 throw new Error("press 操作缺少按键参数 key");
             }
+            session.blockedNavigation = null;
             if (task.ref || task.selector) {
                 const { locator } = await this.locateTarget(session, task);
                 await locator.press(task.key.trim(), { timeout });
@@ -414,6 +473,11 @@ class BrowserDaemon {
                 await page.keyboard.press(task.key.trim());
             }
             await page.waitForTimeout(120);
+            if (session.blockedNavigation) {
+                const blocked = session.blockedNavigation;
+                session.blockedNavigation = null;
+                throw new Error(`操作触发了跨源跳转到未授权地址 (${blocked})，请使用 browser.navigate 显式导航`);
+            }
             const snap = await this.runSnapshot(session, task);
             return {
                 ok: true,

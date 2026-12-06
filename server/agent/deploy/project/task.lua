@@ -37,9 +37,11 @@ local function run_shell(task)
     local dir = assert(fs.realpath(cwd:sub(1, 1) == "/" and cwd or root .. "/" .. cwd))
     assert(dir == root or dir:sub(1, #root + 1) == root .. "/", "工作目录超出当前项目")
     local argv = { sandbox, "--tcp=" .. (task.ports or "53,80,443"), "--", table.unpack(task.argv) }
+    local home = "/tmp/agent-home"
+    if lfs.attributes(home, "mode") ~= "directory" then lfs.mkdir(home) end
     local env = {
         "PATH=/usr/local/bin:/usr/bin:/bin",
-        "HOME=" .. root .. "/.agent-home",
+        "HOME=" .. home,
         "TMPDIR=/tmp",
         "TERM=xterm-256color",
         "LANG=C.UTF-8",

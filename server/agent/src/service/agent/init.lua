@@ -68,11 +68,23 @@ function AgentService:_handle(context, identity, id, name, args, draining)
         end
         self.users[identity.username] = app
     end
-    if app.project_catalog.pending then require("agent.projects").finish(app) end
-    local session = app.sessions[args.session_id]
+    if app.project_catalog.pending then
+        local finish_ok, finish_err = pcall(require("agent.projects").finish, app)
+        if not finish_ok then
+            log.failure("agent", "projects.finish user=" .. tostring(identity.user_id), finish_err)
+            return { ret = error_code.call_fail, error = { message = "项目清理未确认，请重试", retryable = true } }
+        end
+        if not self.available then
+            return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
+        end
+    end
+    local session = name ~= "AgentSessionDeleteReq" and app.sessions[args.session_id] or nil
     if session and (session.unloaded or session.storage_failed and not session.run) then
         if not pcall(Store.reload, app, session) then
             return { ret = error_code.call_fail, error = { message = "会话读取失败，请重试", retryable = true } }
+        end
+        if not self.available then
+            return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
         end
     end
     local ok, result = pcall(app.handle_request, app, id, name, args, identity.administrator)
@@ -92,6 +104,7 @@ function AgentService:close()
     self.available = false
     local runs = {}
     for _, app in pairs(self.users) do
+        app.closed = true
         for run in pairs(app.pending_runs) do runs[#runs + 1] = run end
     end
     local succeeded = true

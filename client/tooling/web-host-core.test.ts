@@ -459,6 +459,32 @@ describe("browser host restore", () => {
         });
     });
 
+    it("enters retry state when logout fails after WebSocket disconnect", async () => {
+        const started = deferred<void>();
+        const blocker = deferred<void>();
+        const auth: AuthClient = {
+            ...defaultAuth(),
+            logout: async () => {
+                started.resolve();
+                await blocker.promise;
+                throw new Error("服务端登出失败");
+            },
+        };
+        const fixture = await harness(tasks(), { auth });
+        await fixture.open();
+        const pendingLogout = fixture.host.command("logout", {});
+        await started.promise;
+        fixture.sockets[0].onclose?.({ code: 1006 });
+        blocker.resolve();
+        await expect(pendingLogout).rejects.toThrow("服务端登出失败");
+        expect(fixture.host.snapshot().user).toBeNull();
+        expect(fixture.host.snapshot().auth).toMatchObject({
+            status: "retry",
+            username: "fixture",
+            message: "服务端登出失败",
+        });
+    });
+
     it("cookie auth client sends X-Skynet-Auth header and preserves transient errors", async () => {
         const requests: Array<{ url: string; init?: RequestInit }> = [];
         const client = createCookieAuthClient(url, (async (
@@ -468,7 +494,7 @@ describe("browser host restore", () => {
             requests.push({ url: String(input), init });
             if (String(input).endsWith("/auth/status")) {
                 return new Response(
-                    JSON.stringify({ ok: true, status: "bootstrap" }),
+                    JSON.stringify({ ok: true, status: "setup_required" }),
                     { status: 200 },
                 );
             }
@@ -488,7 +514,7 @@ describe("browser host restore", () => {
                 { status: 200 },
             );
         }) as typeof fetch);
-        expect(await client.status()).toEqual({ status: "bootstrap" });
+        expect(await client.status()).toEqual({ status: "setup_required" });
         expect(await client.resume()).toEqual({ ok: false, state: "none" });
         expect(await client.login("alice", "secret123", true)).toEqual({
             ok: true,
@@ -499,6 +525,8 @@ describe("browser host restore", () => {
         expect(requests[0].url).toBe("http://127.0.0.1:18788/auth/status");
         expect(requests[2].url).toBe("http://127.0.0.1:18788/auth/login");
         expect(requests[2].init?.credentials).toBe("same-origin");
+        expect(requests[2].init?.redirect).toBe("error");
+        expect(requests[2].init?.signal).toBeInstanceOf(AbortSignal);
         expect(
             (requests[2].init?.headers as Record<string, string>)[
                 "X-Skynet-Auth"
@@ -509,6 +537,33 @@ describe("browser host restore", () => {
             password: "secret123",
             remember_me: true,
         });
+
+        for (const [label, response] of [
+            [
+                "non-json 200",
+                new Response("<html>portal</html>", { status: 200 }),
+            ],
+            ["302 redirect", new Response(null, { status: 302 })],
+            [
+                "408 timeout",
+                new Response(JSON.stringify({ ok: false }), { status: 408 }),
+            ],
+            [
+                "429 rate limited",
+                new Response(JSON.stringify({ ok: false }), { status: 429 }),
+            ],
+            ["non-json 403", new Response("Forbidden", { status: 403 })],
+        ] as const) {
+            const transientClient = createCookieAuthClient(
+                url,
+                (async () => response) as typeof fetch,
+            );
+            const resumed = await transientClient.resume();
+            expect(resumed, label).toMatchObject({
+                ok: false,
+                state: "unavailable",
+            });
+        }
     });
 });
 

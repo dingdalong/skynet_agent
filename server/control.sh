@@ -89,16 +89,17 @@ send_hotfix_request() {
     token="$(date +%s)-$$-$sequence"
     if ! result=$(printf '%s%s\n' "$token" "$request" | docker exec -i "$id" sh -eu -c '
         token=$1
-        rm -f /tmp/skynet-hotfix-result
-        cat >/tmp/skynet-hotfix.tmp
-        mv /tmp/skynet-hotfix.tmp /tmp/skynet-hotfix
+        dir=${NODE_CONTROL_DIR:-/tmp}
+        rm -f "$dir/skynet-hotfix-result"
+        cat >"$dir/skynet-hotfix.tmp"
+        mv "$dir/skynet-hotfix.tmp" "$dir/skynet-hotfix"
         attempt=0
         while :; do
-            if [ -f /tmp/skynet-hotfix-result ]; then
-                body=$(cat /tmp/skynet-hotfix-result 2>/dev/null || :)
+            if [ -f "$dir/skynet-hotfix-result" ]; then
+                body=$(cat "$dir/skynet-hotfix-result" 2>/dev/null || :)
                 if [ "$(printf "%s\n" "$body" | sed -n 1p)" = "$token" ]; then
                     printf "%s\n" "$body"
-                    rm -f /tmp/skynet-hotfix-result
+                    rm -f "$dir/skynet-hotfix-result"
                     exit 0
                 fi
             fi
@@ -119,7 +120,7 @@ case "${1:-status}" in
         for node in app-center gateway; do
             id=$(compose ps -q "$node")
             [ -n "$id" ] || continue
-            compose exec -T "$node" touch /tmp/skynet-stop
+            compose exec -T "$node" sh -c 'touch "${NODE_CONTROL_DIR:-/tmp}/skynet-stop"'
             result=$(docker wait "$id")
             [ "$result" = 0 ] || { echo "$node 清理失败，退出码 $result" >&2; exit 1; }
         done

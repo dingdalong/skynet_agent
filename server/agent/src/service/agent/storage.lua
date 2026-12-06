@@ -48,6 +48,15 @@ local function measure(projects, first, last, deadline)
     end
     local child = require("agent_process").spawn("../server_template/bin/process_launcher",
         "/", argv, { "LC_ALL=C" })
+    local child_guard <close> = setmetatable({ child = child }, {
+        __close = function(holder)
+            if holder.child then
+                if holder.child.terminate then pcall(holder.child.terminate, holder.child) end
+                pcall(holder.child.close, holder.child)
+                holder.child = nil
+            end
+        end,
+    })
     local out_fd, err_fd = child:fds()
     local chunks, bytes, readers, ids = {}, 0, 0, {}
     local function attach(fd, collect)
@@ -82,17 +91,25 @@ local function measure(projects, first, last, deadline)
         skynet.sleep(1)
         code = child:poll()
     end
-    if code == nil then
+    local timed_out = code == nil
+    if timed_out then
         child:terminate()
         for _, id in ipairs(ids) do
             if not socket.invalid(id) then pcall(socket.shutdown, id) end
+        end
+        -- 异步等待 launcher 退出，避免 child:close() 在工作线程同步阻塞 waitpid。
+        local reap_deadline = skynet.now() + 50
+        while code == nil and skynet.now() < reap_deadline do
+            skynet.sleep(1)
+            code = child:poll()
         end
     end
     local drain_deadline = skynet.now() + 20
     while readers > 0 and skynet.now() < drain_deadline do skynet.sleep(1) end
     -- 等全部 socket.close 完成后再关闭子进程底层 fd。
+    child_guard.child = nil
     child:close()
-    assert(code == 0, "云端项目用量统计未完成，请重试")
+    assert(not timed_out and code == 0, "云端项目用量统计未完成，请重试")
     local output = table.concat(chunks)
     local total = 0
     for line in output:gmatch("[^\n]+") do

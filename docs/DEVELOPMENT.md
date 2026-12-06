@@ -118,9 +118,9 @@ Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PRO
 
 `hotfix` 的用法见[不停服热修](#不停服热修)。
 
-`./server/start.sh` 构建 Agent 镜像，启动 MongoDB、App Center、Gateway 和回环 Web 服务。Web 在 Gateway 就绪后单独启动；Web 启动失败时脚本报错退出，Gateway 保持运行，原生客户端不受影响。每个 Skynet 节点启动本机的 `.database`。Gateway 的用户管理服务在 `skynet_agent.user_accounts` 中保存账号和权限，在内存中管理登录会话。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。
+`./server/start.sh` 构建 Agent 镜像，启动 MongoDB、App Center、Gateway 和回环 Web 服务。Web 在 Gateway 就绪后单独启动；Web 启动失败时脚本报错退出，Gateway 保持运行，原生客户端不受影响。每个 Skynet 节点启动本机的 `.database`。Gateway 的用户管理服务在平台库 `skynet_agent.user_accounts` 中保存账号和权限，在 `skynet_agent.user_sessions` 中持久化所有登录会话（仅存令牌 SHA-256 摘要，用 `persistent` 区分持久化与临时会话）。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。
 
-单独重启 Gateway 会清除登录会话，用户需要重新登录，运行中的 Agent 不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
+单独重启 Gateway 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连，运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 
 `stop` 让 App Center 在 Gateway 在线期间排空应用，随后关闭 Gateway 并回收基础容器。应用数据和管理员设置保存在命名卷中。
 `force-stop` 强制结束本项目容器。使用自定义 `COMPOSE_PROJECT_NAME` 时，管理命令使用相同的项目名。
@@ -163,7 +163,7 @@ Agent 的项目执行服务和临时容器如何协作，见[工具执行与权�
 沿用基础镜像的工作目录 `/opt/skynet/server/app`，其中已带默认启动配置。将 `.proto` 放在 `../../common/proto/`，将应用入口放在 `src/service/<模块>/init.lua`，发布号写在 `VERSION`。模块名取 `app_id` 并将连字符换成下划线。构建时运行 `../server_template/bin/lua ../server_template/deploy/check_protocol.lua <app_id> <协议入口>` 与 `../server_template/bin/lua ../server_template/deploy/check_modules.lua`。
 Actor 提供 `handle_request`、`disconnect`、`drain`，通知通过本节点的 `app_endpoint.publish` 发送。客户端应用用自己的描述建立编解码器。完整示例在 `server/server_template/tests/fixtures/echo/`。
 
-在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，可选 `APP_INSTANCES` 指定 Actor 数量。若应用需要多容器编排，由部署方将受信任的 `compose.yaml` 只读挂载到 App Center 的 `<APP_MANIFEST_ROOT>/<app_id>/compose.yaml`，并在 `APP_ENVIRONMENT` 中按 `app_id` 提供附加环境变量；未挂载清单的应用默认通过 Docker Engine API 启停。清单中与 `app_id` 同名的服务是主服务，其容器名、平台标签和主机网络由 App Center 统一设置，权限限制在清单中声明。在运行 App Center 的部署机执行：
+在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，可选 `APP_INSTANCES` 指定 Actor 数量。若应用需要多容器编排，由部署方将受信任的 `compose.yaml` 只读挂载到 App Center 的 `<APP_MANIFEST_ROOT>/<app_id>/compose.yaml`，并在 `APP_ENVIRONMENT` 中按 `app_id` 提供附加环境变量；未挂载清单的应用默认通过 Docker Engine API 直接拉起容器。清单中与 `app_id` 同名的服务是主服务，其容器名、平台标签和主机网络由 App Center 统一设置，权限限制在清单中声明。在运行 App Center 的部署机执行：
 
 ```sh
 make -C server/server_template images
@@ -176,7 +176,7 @@ docker build -f server/server_template/Dockerfile --target echo-fixture -t skyne
 如需同时分发客户端，在构建应用镜像时把 `.skapp` 目录内容复制到 `/opt/skynet/client/`，确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载，前 12 位是界面显示的构建短码。
 提交时按 macOS 宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。
 
-分发链路的回归由 `make check-full` 覆盖：Docker 验收在独立项目中把 Gateway 消息上限设为 64 KiB，校验各类无效包被拒绝且不留暂存目录、临时容器和匿名卷，并覆盖目录分页、重启后的包保留和按偏移下载完整文件。Mac 上的原生集成另外覆盖获取、更新、卸载重装、超时与中途退出不提交，以及跨分发来源被拒。界面验收用 `make macos-test-app` 连接日常 Gateway，在「应用中心」获取、更新和卸载测试应用，在「服务管理」核对审批记录，「设置 → 应用」只读查看。Web 与 iOS 只验证浏览和无法动态安装的说明。
+分发链路的回归由 `make check-full` 覆盖：Docker 验收在独立项目中校验各类无效包被拒绝且不留暂存目录、临时容器和匿名卷，并覆盖目录分页、重启后的包保留、固定 192 KiB 分块下载完整文件与 256 KiB 单帧边界（含超过上限直接断开真实 Gateway 连接）。Mac 上的原生集成另外覆盖获取、更新、卸载重装、超时与中途退出不提交，以及跨分发来源被拒。界面验收用 `make macos-test-app` 连接日常 Gateway，在「应用中心」获取、更新和卸载测试应用，在「服务管理」核对审批记录，「设置 → 应用」只读查看。Web 与 iOS 只验证浏览和无法动态安装的说明。
 
 停用、下架与数据保留规则见[停用与下架](#停用与下架)。
 
@@ -194,7 +194,7 @@ App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册�
 Compose 部署和 App Center 启动的应用都把源码打在镜像里。运行中的节点可用 `control.sh hotfix` 热修，不需要挂载源码目录：
 
 ```bash
-./server/control.sh hotfix gateway server/gateway/src/service/client/user.lua
+./server/control.sh hotfix gateway server/gateway/src/service/router/init.lua
 ./server/control.sh hotfix agent server/agent/src/service/agent/handler.lua server/server_template/src/lualib/base/rpc.lua
 ```
 
@@ -214,7 +214,7 @@ dbgcmd .router HOTFIX router
 服务主体使用服务名，服务私有模块带服务名前缀，例如 `agent.handler`。手动命令只作用于指定 VM；
 `skipped` 表示该 VM 未加载对应模块，不能据此判断其他实例已更新。
 
-热修日志由节点汇总，包含实际更新文件、失败实例或部分更新结果。批次预检查、重试和稳定方法表机制见
+热修日志由节点汇总，包含实际更新文件、失败实例或部分更新结果。批次预检查、回滚和稳定方法表机制见
 [网关架构](architecture/AGENT_GATEWAY.md#服务生命周期)。
 
 ## 测试与验收
