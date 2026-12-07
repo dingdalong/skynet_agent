@@ -126,7 +126,8 @@ export function connectionStatusMeta(
                 dotVariant: "warning",
                 badgeVariant: "warning",
                 pulsing: false,
-                description: "Agent 服务当前不可用，上线后会自动恢复。",
+                description:
+                    "Agent 服务当前不可用，可手动重新连接，上线后也会自动恢复。",
             };
         case "error":
             return {

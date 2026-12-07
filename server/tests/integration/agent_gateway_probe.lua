@@ -167,7 +167,7 @@ local function persistent_auth_flow(connect, gateway_url)
         remember_me = true,
     }, { bearer_mode = true })
     support.equal(reg_status, 200)
-    assert(reg_body.ok == true and reg_body.ticket == nil)
+    assert(reg_body.ok == true)
     assert(type(reg_body.gateway_version) == "string" and #reg_body.gateway_version > 0)
     assert(type(reg_body.token) == "string" and #reg_body.token == 64)
     assert(reg_cookie == nil, "Bearer 模式不应设置 Cookie")
@@ -196,14 +196,14 @@ local function persistent_auth_flow(connect, gateway_url)
     support.equal(dead_b.state, "rejected")
     assert(not pcall(connect, { Authorization = "Bearer " .. reg_body.token }))
 
-    -- 2. Web HttpOnly Cookie 路径：POST /auth/login (Path=/) -> WS Upgrade 带同源 Cookie -> 统一 32 条配额池淘汰最老会话。
+    -- 2. Web HttpOnly Cookie 路径：POST /auth/login (Path=/) -> WS Upgrade 带同源 Cookie -> 统一 32 条配额池优先淘汰离线会话。
     local login_status, login_body, login_cookie = gateway.auth_post(gateway_url, "login", {
         username = username,
         password = gateway.fixture_password,
         remember_me = true,
     })
     support.equal(login_status, 200)
-    assert(login_body.ok == true and login_body.ticket == nil)
+    assert(login_body.ok == true)
     assert(login_body.token == nil, "Web Cookie 模式不得在响应体返回持久令牌")
     assert(type(login_cookie) == "string" and login_cookie:find("Path=/;", 1, true))
     assert(login_cookie:find("HttpOnly", 1, true))
@@ -221,9 +221,9 @@ local function persistent_auth_flow(connect, gateway_url)
     assert(resume_body.ok == true and resume_body.username == username)
     assert(resume_cookie == nil, "不透明令牌不轮换，/auth/resume 不应覆写 Cookie")
 
-    -- 连续再登录 32 次后，统一 32 条配额池淘汰最老会话并同步踢出在线连接。
-    local latest_token
-    for _ = 1, 32 do
+    -- 连续再登录 32 次（均为离线会话），应优先淘汰最老离线会话，保持当前在线 web_socket 不被误踢。
+    local offline_tokens = {}
+    for index = 1, 32 do
         local st, body = gateway.auth_post(gateway_url, "login", {
             username = username,
             password = gateway.fixture_password,
@@ -231,17 +231,37 @@ local function persistent_auth_flow(connect, gateway_url)
         }, { bearer_mode = true })
         support.equal(st, 200)
         assert(body.ok == true)
-        latest_token = body.token
+        offline_tokens[index] = body.token
     end
+    support.equal(web_socket:request("UserManagementSelfReq").ret, 1)
+    local evicted_off_st, evicted_off_body = gateway.auth_post(gateway_url, "resume", nil,
+        { bearer = offline_tokens[1] })
+    support.equal(evicted_off_st, 200)
+    support.equal(evicted_off_body.state, "rejected")
+
+    -- 将剩余 31 条会话全部上线，再新增 1 次登录触发全在线淘汰，最老的 web_socket 同步被踢出。
+    local extra_sockets = {}
+    for index = 2, 32 do
+        extra_sockets[#extra_sockets + 1] = connect({ Authorization = "Bearer " .. offline_tokens[index] })
+    end
+    local overflow_st, overflow_body = gateway.auth_post(gateway_url, "login", {
+        username = username,
+        password = gateway.fixture_password,
+        remember_me = false,
+    }, { bearer_mode = true })
+    support.equal(overflow_st, 200)
+    assert(overflow_body.ok == true)
     web_socket:wait_for_close()
     local evicted_st, evicted_body, evicted_cookie = gateway.auth_post(gateway_url, "resume", nil,
         { cookie = first_cookie })
     support.equal(evicted_st, 200)
     support.equal(evicted_body.state, "rejected")
     assert(type(evicted_cookie) == "string" and evicted_cookie:find("Max-Age=0", 1, true))
+    for _, sock in ipairs(extra_sockets) do sock:close() end
 
     -- 退出最新会话成功。
-    local logout_status, logout_body = gateway.auth_post(gateway_url, "logout", nil, { bearer = latest_token })
+    local logout_status, logout_body = gateway.auth_post(gateway_url, "logout", nil,
+        { bearer = overflow_body.token })
     support.equal(logout_status, 200)
     assert(logout_body.ok == true)
 end

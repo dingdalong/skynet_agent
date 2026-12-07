@@ -107,15 +107,19 @@ function AppRouter:_install(snapshot)
         end
     end
     self.apps, self.epoch, self.version, self.refresh = apps, snapshot.epoch, snapshot.revision, refresh
+    local targets = {}
     for _, user in pairs(self.gateway.users) do
         for _, connection in pairs(user.connections) do
             for app_id, generation in pairs(connection.targets) do
                 local current = apps[app_id] and apps[app_id].generation
                 if current and current ~= generation then connection.targets[app_id] = nil end
             end
-            for _, notification in ipairs(changes) do
-                self.gateway:write_frame(connection, 0, "app-center", Frame.notification, notification)
-            end
+            targets[#targets + 1] = connection
+        end
+    end
+    for _, connection in ipairs(targets) do
+        for _, notification in ipairs(changes) do
+            self.gateway:write_frame(connection, 0, "app-center", Frame.notification, notification)
         end
     end
     return true
@@ -208,6 +212,13 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
     if not app.address or not app.enabled then
         return failed(error_code.server_busy, "应用服务已下线")
     end
+    local auth_store = self.gateway.auth_store
+    if auth_store and auth_store.has_dirty_permissions
+        and auth_store:has_dirty_permissions(user.identity.username) then
+        if not auth_store:reconcile_permissions(user.identity.username) then
+            return failed(error_code.call_fail, "用户权限尚未同步，请稍后重试")
+        end
+    end
     local request_identity = {
         username = user.identity.username,
         user_id = user.identity.user_id,
@@ -247,10 +258,14 @@ function AppRouter:publish_batch(app_id, generation, key, items)
         if type(item) == "table" and type(item.username) == "string" and type(item.body) == "string" then
             local user = self.gateway.users[item.username]
             if user then
+                local targets = {}
                 for _, connection in pairs(user.connections) do
                     if connection.targets[app_id] == generation then
-                        self.gateway:write_frame(connection, 0, app_id, Frame.notification, item.body)
+                        targets[#targets + 1] = connection
                     end
+                end
+                for _, connection in ipairs(targets) do
+                    self.gateway:write_frame(connection, 0, app_id, Frame.notification, item.body)
                 end
             end
         end

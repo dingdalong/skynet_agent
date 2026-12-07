@@ -68,7 +68,7 @@ App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_i
 提交镜像时，应用中心在应用锁外从不启动的临时容器提取可选的客户端包到 `<root>/.tmp/`，不阻塞目录查询与关服。归档总量、逐项大小、条目数和提取时间均受限，归档库只读取条目，不负责解包写盘；校验完成后合并单次批量 `sha256sum` 核对摘要，进入应用锁原子落盘至 `<root>/<app_id>/<digest>`，并通过同一份申请记录审批镜像和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
 
 落盘、提交和运行期清理按应用加锁；启动时清理残留的 `<root>/.tmp/` 与临时提取容器。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
-正常关服时，`Node:close` 按逆序对各业务服务调用单阶段 `close`。关服期间拒绝新业务，但允许各服务在 `closing_commands` 中声明仍需受理的收尾与协调命令（例如 App Center 的 `directory` 心跳与 `register`，Gateway 的断线清理与延迟接入回收）。App Center 在 `close` 中冻结运维变更、排空应用并将最后通知送达在线的 Gateway，随后逆序关闭 `.database`。
+正常关服时，`Node:close` 按逆序对各业务服务调用单阶段 `close`。关服期间拒绝新业务，但允许各服务在 `closing_commands` 中声明仍需受理的收尾与协调命令（例如 App Center 的 `directory` 心跳与 `register`）。App Center 在 `close` 中冻结运维变更、排空应用并将最后通知送达在线的 Gateway，随后逆序关闭 `.database`。
 应用注册和网关获取目录有就绪期限，失败的应用按退避间隔重试。正常关闭保留服务 VM 至进程结束。清理成功退出 0，清理失败退出 1；
 卡住时的强制停止统一由外部容器管理器执行（`control.sh force-stop` 的 `docker kill`）。进程重启由外部管理器负责。
 
@@ -110,7 +110,7 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 
 初始化只能执行一次。服务就绪前拒绝业务命令。关闭由初始化所有者发起并保持幂等，等待在途命令和并发关闭调用通过 `skynet.wait`/`wakeup` 唤醒。
 `close` 成功表示清理完成，重复调用返回同一次结果。关闭期间拒绝新业务，仅允许
-`closing_commands` 显式登记的收尾与协调命令，例如回收迟到的接入 fd、断线清理和 App Center 关服排空期间的 `directory` 心跳。
+`closing_commands` 显式登记的收尾与协调命令，例如 App Center 关服排空期间的 `directory` 心跳与 `register`。
 在途命令异常也会释放计数。每个 Agent 服务继续跟踪分配到本实例的所有用户的离线生成任务。
 
 关服与用户取消都会主动关闭模型和权限判断响应流，并终止当前轮涉及的命令，等待生成协程收尾。
@@ -173,11 +173,11 @@ sequenceDiagram
     G-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
 ```
 
-`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头。WS 建连在 HTTP Upgrade 阶段直接校验 Cookie（`Origin == Host` + `Sec-Fetch-Site`）或 Bearer 令牌（浏览器禁止 Bearer），验签并绑定在线用户和会话后返回 `101 Switching Protocols`，不再经过 `LoginReq` 或一次性 `ticket`。
+`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头。WS 建连在 HTTP Upgrade 阶段直接校验 Cookie（`Origin == Host` + `Sec-Fetch-Site`）或 Bearer 令牌（浏览器禁止 Bearer），验签并绑定在线用户和会话后返回 `101 Switching Protocols`；未命中在线内存会话的冷连接会先经过 `resume` 限流保护认证队列。
 
-普通登录不会自动创建账号。`.gateway` 内部不设后台定时协程：上线（WS Upgrade 或 `/auth/resume`）时若持久化会话距上次写库超 1 小时则顺延 `expires_at`；在线热路径仅在内存检查 `absolute_expires_at` 与权限，0 数据库读写；该会话最后一条连接断开或正常关服时回写一次最新 `expires_at` 并立刻从内存移除该会话（离线 0 残留）。登出、淘汰、改权限在写库后于同一 VM 内同步踢出连接或更新 `user.permissions` 并推送 `UserManagementChangedNtf`。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
+普通登录不会自动创建账号。`.gateway` 内部不设后台定时协程：WS Upgrade 上线时若持久化会话距上次写库超 1 小时则顺延 `expires_at`（`POST /auth/resume` 仅只读校验，不写库）；在线热路径仅读内存会话与权限，不对已在线活跃连接强行踢出 30 天上限（超过 30 天上限仅在重新建连或续期时要求重新认证）；该会话最后一条连接断开或正常关服时回写一次最新 `expires_at` 并立刻从内存移除该会话（离线 0 残留）。登出、淘汰、改权限在写库后于同一 VM 内同步踢出连接或更新 `user.permissions` 并推送 `UserManagementChangedNtf`；若首次超管、公开注册开关或权限写入遇数据库超时结果未知，则记录脏标记并在数据库恢复后的下一次访问自动回读对账。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
 
-每次接入生成独立 `connection_id`，所有状态回调均检查当前连接对象身份，连接清理至多发生一次。单实例 `.gateway` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，并通过 `skynet.fork` 异步派发每条业务请求（单连接在途上限 64）避免阻塞读帧循环。
+每次接入生成独立 `connection_id`，所有状态回调均检查当前连接对象身份，连接清理至多发生一次。单实例 `.gateway` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，并通过 `skynet.fork` 异步派发每条业务请求（单连接在途上限 64，超限返回独立限流错误码 `too_many_requests`）避免阻塞读帧循环；同时为每条连接挂接 `socket.warning` 保护，待发缓冲达到 16 MiB 时主动断开慢客户端。
 
 单实例 `.gateway` 容量基线（压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-gateway` 离线复现；Linux `aarch64` 容器，Skynet `thread=8`，100 条真实 WebSocket 连接，经真实本机 `clusterd`/`clusterproxy` 往返，通过 `debug STAT` 采样 `cpu` 与 `mqlen`）：
 
@@ -252,7 +252,7 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 
 登录、注册、续期、退出和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，校验 `Sec-Fetch-Site` 及 `Origin` 与 `Host` 一致，并限制正文 ≤ 8 KiB）：
 Web 端通过 `Path=/; HttpOnly; SameSite=Strict`（HTTPS 下附带 `Secure`）Cookie 持有会话，响应体返回 `gateway_version` 而不返回原始令牌；原生端通过 `X-Skynet-Auth-Mode: bearer`（登录/注册）与 `Authorization: Bearer <token>`（续期/退出/WS Upgrade）收发令牌，浏览器请求（含 `Origin` 或 `Sec-Fetch-*` 头）禁止使用 Bearer 模式。
-所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天绝对过期，临时会话最长 24 小时过期；单账号统一保留最多 32 条会话，按创建时间淘汰最老，Gateway 重启后均保持有效直至自然过期或显式退出。
+所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天重新认证上限，临时会话最长 24 小时过期；单账号统一保留最多 32 条会话，优先淘汰离线会话、再按最近活跃时间最老淘汰，Gateway 重启后均保持有效直至自然过期或显式退出。
 WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身份，用户管理请求直接由已认证的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
 `AgentSnapshot` 按 192 KiB 真实 protobuf 编码字节预算分页返回 `projects` 与 `chat_sessions`：首页附带 `models`、`default_model_id` 与 `permission_model_id`，未返回完时通过 `next_cursor` 指向下一页，客户端透明续拉并合并期间缓冲的推送。`chat_sessions` 是 `ChatSession` 列表，允许为空；每项的 `session` 为 `SessionState`，

@@ -27,10 +27,12 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@field persistent boolean 是否为持久化免登录会话
 ---@field token_hash string 有效不透明令牌的 SHA-256 十六进制摘要
 ---@field created_at integer 创建时间戳（Unix 秒）
+---@field created_seq integer? 同秒创建单调序号
 ---@field last_used_at integer 最近活跃时间戳（Unix 秒）
 ---@field last_persisted_at integer 上次确认写库的时间戳（Unix 秒）
 ---@field expires_at integer 当前过期时间戳（Unix 秒）
 ---@field absolute_expires_at integer 绝对过期上限时间戳（Unix 秒）
+---@field permissions { system_role: string, app_admin_ids: string[]? }? 缓存的用户权限快照
 ---@field count integer 绑定到此会话的活跃连接数
 
 ---@class gateway.AuthStore
@@ -40,7 +42,11 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@field bootstrap_key string? 未完成初始化时，本次启动生成的注册凭据
 ---@field initialized boolean 平台是否已完成首次超管初始化
 ---@field registration_open boolean 公开注册是否开放
+---@field uncertain_bootstrap boolean 首次超管写入超时后待对账标记
+---@field uncertain_registration boolean 公开注册开关写入超时后待对账标记
+---@field dirty_permissions table<string, boolean> 权限写入超时后待回读对账的用户名集合
 ---@field sessions table<string, gateway.OnlineSession> 仅保存在线活跃会话，最后一条连接下线即移除
+---@field session_seq integer 同秒创建会话的单调递增序号
 ---@field queue_depth integer 当前排队等待认证处理的请求数
 ---@field attempts table<string, { expires: integer, failures: integer }> 用户名对应的失败次数和到期时间（惰性清理）
 ---@field rate_after integer
@@ -153,6 +159,9 @@ function AuthStore:ctor(gateway)
     self.bootstrap_key = nil
     self.initialized = false
     self.registration_open = false
+    self.uncertain_bootstrap = false
+    self.uncertain_registration = false
+    self.dirty_permissions = {}
     self.sessions = {}
     self.session_seq = 0
     self.queue_depth = 0
@@ -194,7 +203,54 @@ function AuthStore:take_active_sessions()
     return snapshot
 end
 
+function AuthStore:_reconcile_bootstrap()
+    if not self.uncertain_bootstrap then return end
+    if load_initialized() then
+        self.initialized = true
+        self.bootstrap_key = nil
+    end
+    self.uncertain_bootstrap = false
+end
+
+function AuthStore:_reconcile_registration()
+    if not self.uncertain_registration then return end
+    self.registration_open = load_registration_open()
+    self.uncertain_registration = false
+end
+
+function AuthStore:_reconcile_permissions_locked(username)
+    if not self.dirty_permissions[username] then return true end
+    local fresh = db("find_one", ACCOUNT, { _id = username })
+    if fresh then
+        self:_sync_permissions(fresh)
+    end
+    self.dirty_permissions[username] = nil
+    return true
+end
+
+---@param username string
+---@return boolean
+function AuthStore:has_dirty_permissions(username)
+    return self.dirty_permissions[username] == true
+end
+
+---@param username string
+---@return boolean
+function AuthStore:reconcile_permissions(username)
+    if not self.dirty_permissions[username] then return true end
+    local ok, err = pcall(self.write_queue, function()
+        return self:_reconcile_permissions_locked(username)
+    end)
+    if not ok then
+        log.failure("gateway.auth", "reconcile_permissions user=" .. tostring(username), err)
+        return false
+    end
+    return true
+end
+
 function AuthStore:_registration_status()
+    self:_reconcile_bootstrap()
+    self:_reconcile_registration()
     if not self.initialized then return { ret = error_code.succ, status = "setup_required" } end
     return { ret = error_code.succ, status = self.registration_open and "open" or "closed" }
 end
@@ -265,7 +321,7 @@ function AuthStore:_revoke_session(session_id, username)
     end
 end
 
----单账号统一一个 32 条会话配额池，先清已过期项，再按创建时间淘汰最老会话。
+---单账号统一一个 32 条会话配额池，先清已过期项，再优先淘汰离线会话、按最近活跃时间最老淘汰。
 function AuthStore:_evict_excess_sessions(user_id, created_id)
     local rows = db("find", SESSIONS, {
         user_id = user_id,
@@ -275,8 +331,7 @@ function AuthStore:_evict_excess_sessions(user_id, created_id)
     local active = {}
     for _, row in ipairs(rows) do
         local online = self.sessions[row._id]
-        local expired = online and ((row.absolute_expires_at or 0) <= now)
-            or (not online and ((row.expires_at or 0) <= now or (row.absolute_expires_at or 0) <= now))
+        local expired = not online and ((row.expires_at or 0) <= now or (row.absolute_expires_at or 0) <= now)
         if expired then
             self:_revoke_session(row._id, row.username)
         else
@@ -285,6 +340,12 @@ function AuthStore:_evict_excess_sessions(user_id, created_id)
     end
     if #active < MAX_SESSIONS_PER_USER then return end
     table.sort(active, function(left, right)
+        local left_online = self.sessions[left._id] ~= nil
+        local right_online = self.sessions[right._id] ~= nil
+        if left_online ~= right_online then return not left_online end
+        local left_used = left.last_used_at or left.created_at or 0
+        local right_used = right.last_used_at or right.created_at or 0
+        if left_used ~= right_used then return left_used < right_used end
         local left_time = left.created_at or 0
         local right_time = right.created_at or 0
         if left_time ~= right_time then return left_time < right_time end
@@ -316,13 +377,27 @@ function AuthStore:_create_account(name, password, first)
         password_hash = crypt.hexencode(derived),
     }
     if first then doc.bootstrap = true end
-    if not db("insert_user_account", doc) then
+    local ok, inserted = pcall(db, "insert_user_account", doc)
+    if not ok then
+        if first then
+            self.uncertain_bootstrap = true
+        end
+        log.failure("gateway.auth", "create_account user=" .. name, inserted)
+        return nil, failure("账号创建结果未确认，请刷新状态或稍后尝试登录", error_code.call_fail, true)
+    end
+    if not inserted then
+        if first then
+            self.uncertain_bootstrap = true
+            pcall(self._reconcile_bootstrap, self)
+        end
         return nil, failure("账号已存在或首次注册已完成，请刷新注册状态")
     end
     return doc
 end
 
 function AuthStore:_register(name, args)
+    self:_reconcile_bootstrap()
+    self:_reconcile_registration()
     local first = not self.initialized
     local key = args.bootstrap_key
     if first then
@@ -473,11 +548,29 @@ function AuthStore:_enqueue_auth(fn, ...)
 end
 
 ---WebSocket Upgrade 阶段按令牌鉴权并登记在线会话；上线时若距上次续期超过 1 小时顺手刷新库内过期时间。
+---未命中在线内存会话的冷连接和伪造令牌先经过 _admit_resume 限流，防止占满认证队列。
 ---@param raw_token string
 ---@return table
 function AuthStore:open_connection(raw_token)
     if not valid_token(raw_token) then
         return failure("登录会话已过期，请重新登录")
+    end
+    local hash = sha256_hex(raw_token)
+    local session_id = token_session_id(hash)
+    local online = self.sessions[session_id]
+    if online and credentials.equals(online.token_hash, hash)
+        and os.time() < online.absolute_expires_at
+        and not self.dirty_permissions[online.identity.username] then
+        online.count = online.count + 1
+        return {
+            ret = error_code.succ,
+            session = online,
+            identity = online.identity,
+            permissions = self.gateway:user_permissions(online.identity.username) or online.permissions,
+        }
+    end
+    if not self:_admit_resume() then
+        return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
     end
     local ok, result = pcall(self._enqueue_auth, self, self._open_connection, raw_token)
     if not ok then
@@ -497,9 +590,9 @@ function AuthStore:_open_connection(raw_token)
             return failure("登录会话已过期，请重新登录")
         end
         if now >= online.absolute_expires_at then
-            self:_revoke_session(session_id, online.identity.username)
             return failure("登录会话已过期，请重新登录")
         end
+        self:_reconcile_permissions_locked(online.identity.username)
         online.count = online.count + 1
         return {
             ret = error_code.succ,
@@ -522,6 +615,7 @@ function AuthStore:_open_connection(raw_token)
         self:_revoke_session(session.id, session.identity.username)
         return failure("账号不存在或状态无效")
     end
+    self.dirty_permissions[session.identity.username] = nil
     if session.persistent and now - session.last_persisted_at >= TOUCH_MIN_INTERVAL_SECONDS then
         local next_expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
         db("touch_user_session", session.id, now, next_expires)
@@ -567,6 +661,9 @@ end
 function AuthStore:http_auth(action, args)
     args = type(args) == "table" and args or {}
     if action == "status" then
+        if self.uncertain_bootstrap or self.uncertain_registration then
+            return self:_enqueue_auth(self._registration_status)
+        end
         return self:_registration_status()
     end
     if action == "resume" then
@@ -654,9 +751,15 @@ function AuthStore:_manage(actor, name, args)
         if type(args.enabled) ~= "boolean" then
             return failure("请选择是否开放注册", error_code.invalid_param)
         end
-        assert(db("store_fields", "platform_settings", REGISTRATION, { enabled = args.enabled == true }) == 1,
-            "注册设置写入未确认")
+        local ok, written = pcall(db, "store_fields", "platform_settings", REGISTRATION,
+            { enabled = args.enabled == true })
+        if not ok or written ~= 1 then
+            self.uncertain_registration = true
+            pcall(self._reconcile_registration, self)
+            return failure("注册设置结果未确认，请刷新后重试", error_code.call_fail, true)
+        end
         self.registration_open = args.enabled == true
+        self.uncertain_registration = false
         log.info("gateway.auth", "registration", "actor=%s enabled=%s", actor.user_id, tostring(args.enabled == true))
         return { ret = error_code.succ }
     end
@@ -675,12 +778,15 @@ function AuthStore:_manage(actor, name, args)
     if err then return err end
     local ok, written = pcall(db, "replace_one", ACCOUNT, { _id = target._id }, target)
     if not ok or written ~= 1 then
+        self.dirty_permissions[target._id] = true
         local read_ok, fresh = pcall(db, "find_one", ACCOUNT, { _id = target._id })
         if read_ok and fresh then
             self:_sync_permissions(fresh)
+            self.dirty_permissions[target._id] = nil
         end
-        error("权限写入未确认")
+        return failure("权限修改结果未确认，请刷新后重试", error_code.call_fail, true)
     end
+    self.dirty_permissions[target._id] = nil
     self:_sync_permissions(target)
     log.info("gateway.auth", "permission", "actor=%s user_id=%s request=%s", actor.user_id, target.user_id, name)
     return { ret = error_code.succ }
@@ -688,11 +794,15 @@ end
 
 function AuthStore:_platform(session_id, name, args)
     local session = self.sessions[session_id]
-    if not session or os.time() >= session.absolute_expires_at then
+    if not session then
         return failure("登录会话已过期，请重新登录")
     end
     local actor = db("find_one", ACCOUNT, { user_id = session.identity.user_id })
     if not actor or not ROLES[actor.system_role] then return failure("账号不存在或状态无效") end
+    if self.dirty_permissions[actor._id] then
+        self:_sync_permissions(actor)
+        self.dirty_permissions[actor._id] = nil
+    end
     if name == "UserManagementSelfReq" then return { ret = error_code.succ, system_role = actor.system_role } end
     if actor.system_role == "user" then return failure("需要系统管理员权限") end
     if name == "UserManagementListReq" then
@@ -707,6 +817,7 @@ function AuthStore:_platform(session_id, name, args)
         return { ret = error_code.succ, accounts = accounts, after = page.after }
     end
     if name == "UserManagementRegistrationReq" and actor.system_role == "super_admin" then
+        self:_reconcile_registration()
         return { ret = error_code.succ, enabled = self.registration_open }
     end
     return self:_manage(actor, name, args)
@@ -718,7 +829,7 @@ end
 ---@return table
 function AuthStore:platform_request(session_id, name, args)
     local session = self.sessions[session_id]
-    if not session or os.time() >= session.absolute_expires_at then
+    if not session then
         return failure("登录会话已过期，请重新登录")
     end
     local ok, result = pcall(self.write_queue, function()

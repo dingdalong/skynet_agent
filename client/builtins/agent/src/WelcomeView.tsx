@@ -45,7 +45,8 @@ export function WelcomeView({
 }) {
     const status = state.connection.status;
     const online = status === "online";
-    const canReconnect = status === "offline" || status === "error";
+    const canReconnect =
+        status === "offline" || status === "error" || status === "unavailable";
     const connection = connectionStatusMeta(status, state.syncing);
 
     if (!online) {

@@ -6,6 +6,7 @@ import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
 import type { AppEntry } from "../packages/web-host/src/app-catalog";
 import {
     createCookieAuthClient,
+    GatewaySession,
     type AuthClient,
 } from "../packages/web-host/src/gateway-session";
 import { GatewaySocket } from "../packages/web-host/src/gateway-transport";
@@ -795,5 +796,69 @@ describe("browser Gateway transport rules", () => {
         deliver(sockets[1], new Uint8Array([2, 0, 0, 0, 1, 1, 97]));
         expect(closed2[0]).toContain("分片传输未完成");
         connection2.close();
+    });
+
+    it("backs off exponentially when WS fails repeatedly even if /auth/resume succeeds", async () => {
+        vi.useFakeTimers();
+        let wsAttempts = 0;
+        let firstSocket: FakeSocket | undefined;
+        const factory = () => {
+            wsAttempts++;
+            const attempt = wsAttempts;
+            const socket: FakeSocket = {
+                readyState: WebSocket.OPEN,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null,
+                onmessage: null,
+                onclose: null,
+                onerror: null,
+                send() {},
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            if (attempt === 1) {
+                firstSocket = socket;
+                queueMicrotask(() => socket.onopen?.());
+            } else {
+                queueMicrotask(() => socket.onclose?.({ code: 1006 }));
+            }
+            return socket as unknown as WebSocket;
+        };
+        const resume = vi.fn(async () => ({
+            ok: true as const,
+            username: "alice",
+            userId: "u1",
+            gatewayVersion: "1.5.1",
+        }));
+        const auth: AuthClient = { ...defaultAuth(), resume };
+        const session = new GatewaySession(url, factory, auth, () => {});
+        try {
+            await session.connect("alice", "u1", "1.5.1");
+            expect(wsAttempts).toBe(1);
+
+            // 断开初始连接，触发重连（初始 500ms 延迟）。
+            firstSocket!.onclose?.({ code: 1006 });
+            await vi.advanceTimersByTimeAsync(500);
+            expect(wsAttempts).toBe(2);
+            expect(resume).toHaveBeenCalledTimes(1);
+
+            // 随后即使 /auth/resume 成功，也必须按指数退避（第 2 次为 2000ms），不得按 200ms 频繁刷接口。
+            await vi.advanceTimersByTimeAsync(1_500);
+            expect(wsAttempts).toBe(2);
+            await vi.advanceTimersByTimeAsync(500);
+            expect(wsAttempts).toBe(3);
+            expect(resume).toHaveBeenCalledTimes(2);
+
+            // 下一次退避应拉长到 4000ms。
+            await vi.advanceTimersByTimeAsync(3_500);
+            expect(wsAttempts).toBe(3);
+            await vi.advanceTimersByTimeAsync(500);
+            expect(wsAttempts).toBe(4);
+        } finally {
+            session.close();
+            vi.useRealTimers();
+        }
     });
 });

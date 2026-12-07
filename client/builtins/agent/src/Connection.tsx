@@ -31,9 +31,12 @@ export function Connection({
         state.connection.status,
         state.syncing,
     );
-    const canReconnect = ["offline", "error", "retrying"].includes(
-        state.connection.status,
-    );
+    const canReconnect = [
+        "offline",
+        "error",
+        "retrying",
+        "unavailable",
+    ].includes(state.connection.status);
     const canDisconnect = [
         "online",
         "connecting",

@@ -167,7 +167,6 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
         local reg = register_first("admin", true)
         assert.are.equal(error_code.succ, reg.ret)
         assert.are.equal(64, #reg.token)
-        assert.is_nil(reg.ticket)
         assert.is_nil(store.bootstrap_key)
         assert.same({ ret = error_code.succ, status = "closed" }, store:http_auth("status"))
         -- 尚未建立 WS 连接，在线会话表为空。
@@ -223,9 +222,11 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
         assert.is_nil(sessions[reg.session])
     end)
 
-    it("统一 32 条会话配额池按创建时间淘汰最老会话，并同步踢出在线连接", function()
-        local first = register_first("alice", true)
-        assert.are.equal(error_code.succ, store:open_connection(first.token).ret)
+    it("统一 32 条会话配额池优先淘汰离线会话，再按最近活跃时间最老淘汰", function()
+        -- 1. 第 1 条保持在线；随后新增 32 条离线会话，应优先淘汰最老的离线会话而非踢掉在线设备。
+        local online_first = register_first("alice", true)
+        assert.are.equal(error_code.succ, store:open_connection(online_first.token).ret)
+        local offline_tokens = {}
         for index = 1, 32 do
             now_sec = now_sec + 10
             local res = store:http_auth("login", {
@@ -234,14 +235,157 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
                 remember_me = (index % 2 == 0),
             })
             assert.are.equal(error_code.succ, res.ret)
+            offline_tokens[index] = res
         end
         local total = 0
         for _ in pairs(sessions) do total = total + 1 end
         assert.are.equal(32, total)
-        assert.is_nil(sessions[first.session])
-        assert.is_nil(store.sessions[first.session])
+        assert.is_not_nil(sessions[online_first.session])
+        assert.is_not_nil(store.sessions[online_first.session])
+        assert.is_nil(sessions[offline_tokens[1].session])
         assert.are.equal(1, #kicks)
-        assert.are.equal(first.session, kicks[1].session_id)
+        assert.are.equal(offline_tokens[1].session, kicks[1].session_id)
+
+        -- 2. 把剩余 31 条离线会话全部上线后再登录 1 条，全部在线时淘汰最近活跃最老的 online_first。
+        for index = 2, 32 do
+            assert.are.equal(error_code.succ, store:open_connection(offline_tokens[index].token).ret)
+        end
+        now_sec = now_sec + 10
+        local overflow = store:http_auth("login", {
+            username = "alice",
+            password = "secret-password",
+            remember_me = false,
+        })
+        assert.are.equal(error_code.succ, overflow.ret)
+        assert.is_nil(sessions[online_first.session])
+        assert.is_nil(store.sessions[online_first.session])
+        assert.are.equal(2, #kicks)
+        assert.are.equal(online_first.session, kicks[2].session_id)
+    end)
+
+    it("伪造令牌 WS Upgrade 受 resume 限流保护，在线会话复用不消耗查库额度", function()
+        local reg = register_first("alice", true)
+        assert.are.equal(error_code.succ, store:open_connection(reg.token).ret)
+        -- 首次冷建连已消耗 1 次额度；再连续 119 次伪造令牌耗尽 10 秒窗口内 120 次额度后，第 121 次直接返回 server_busy（可重试）。
+        for index = 1, 119 do
+            local fake = string.format("%064x", index)
+            local res = store:open_connection(fake)
+            assert.are.equal(error_code.fail, res.ret)
+        end
+        local throttled = store:open_connection(string.format("%064x", 999))
+        assert.are.equal(error_code.server_busy, throttled.ret)
+        assert.is_true(throttled.error.retryable)
+
+        -- 已在线的合法会话开第二条连接直接命中内存，不受假令牌限流影响。
+        local multi_tab = store:open_connection(reg.token)
+        assert.are.equal(error_code.succ, multi_tab.ret)
+        assert.are.equal(2, store.sessions[reg.session].count)
+    end)
+
+    it("超过 30 天上限不踢已在线连接，仅在重新建连或续期时要求重新认证", function()
+        local reg = register_first("alice", true)
+        assert.are.equal(error_code.succ, store:open_connection(reg.token).ret)
+        now_sec = now_sec + 31 * 86400
+        -- 活跃连接继续发起用户管理请求仍成功，不强行中断。
+        local self_res = store:platform_request(reg.session, "UserManagementSelfReq", {})
+        assert.are.equal(error_code.succ, self_res.ret)
+        -- 再次建连时被拒绝要求重新认证，且不踢掉已有活跃连接。
+        local reconnect = store:open_connection(reg.token)
+        assert.are.equal(error_code.fail, reconnect.ret)
+        assert.is_not_nil(store.sessions[reg.session])
+        assert.are.equal(0, #kicks)
+    end)
+
+    it("写库超时结果未知时，通过脏标记在数据库恢复后自动回读对账", function()
+        -- 1. 首次超管注册写库超时（假设底层其实落盘），恢复后查 status 自动对账关闭引导。
+        local boot_key = store.bootstrap_key
+        local orig_call = package.loaded.rpc.call
+        package.loaded.rpc.call = function(address, command, ...)
+            if command == "insert_user_account" then
+                -- 模拟 MongoDB 实际已写入，但回执超时。
+                orig_call(address, command, ...)
+                return error_code.timeout
+            end
+            return orig_call(address, command, ...)
+        end
+        local uncertain = store:http_auth("register", {
+            username = "admin",
+            password = "secret-password",
+            bootstrap_key = boot_key,
+            remember_me = true,
+        })
+        assert.are.equal(error_code.call_fail, uncertain.ret)
+        assert.is_true(uncertain.error.retryable)
+        assert.is_true(store.uncertain_bootstrap)
+        package.loaded.rpc.call = orig_call
+        local status = store:http_auth("status")
+        assert.same({ ret = error_code.succ, status = "closed" }, status)
+        assert.is_true(store.initialized)
+        assert.is_nil(store.bootstrap_key)
+        assert.is_false(store.uncertain_bootstrap)
+
+        -- 2. 登录超管后测试公开注册开关与权限修改写库超时对账。
+        local admin = store:http_auth("login", {
+            username = "admin",
+            password = "secret-password",
+            remember_me = true,
+        })
+        assert.are.equal(error_code.succ, store:open_connection(admin.token).ret)
+        local bob = store:platform_request(admin.session, "UserManagementCreateReq", {
+            username = "bob",
+            password = "bob-password",
+        })
+        assert.are.equal(error_code.succ, bob.ret)
+        local bob_login = store:http_auth("login", {
+            username = "bob",
+            password = "bob-password",
+            remember_me = false,
+        })
+        assert.are.equal(error_code.succ, store:open_connection(bob_login.token).ret)
+
+        -- 注册开关写库 + 立即回读都超时（模拟暂停），但实际写入生效；恢复后自动对账。
+        package.loaded.rpc.call = function(address, command, ...)
+            if command == "store_fields" then
+                orig_call(address, command, ...)
+                return error_code.timeout
+            end
+            if command == "find_one" and select(1, ...) == "platform_settings" then
+                return error_code.timeout
+            end
+            return orig_call(address, command, ...)
+        end
+        local reg_set = store:platform_request(admin.session, "UserManagementSetRegistrationReq", { enabled = true })
+        assert.are.equal(error_code.call_fail, reg_set.ret)
+        assert.is_true(reg_set.error.retryable)
+        assert.is_true(store.uncertain_registration)
+        package.loaded.rpc.call = orig_call
+        assert.same({ ret = error_code.succ, status = "open" }, store:http_auth("status"))
+        assert.is_true(store.registration_open)
+        assert.is_false(store.uncertain_registration)
+
+        -- 权限写入 + 立即回读都超时（模拟暂停），恢复后 reconcile_permissions 自动同步最新权限。
+        package.loaded.rpc.call = function(address, command, ...)
+            if command == "replace_one" then
+                orig_call(address, command, ...)
+                return error_code.timeout
+            end
+            if command == "find_one" and select(1, ...) == "user_accounts" and select(2, ...)._id == "bob" then
+                return error_code.timeout
+            end
+            return orig_call(address, command, ...)
+        end
+        local perm_set = store:platform_request(admin.session, "UserManagementSetAppAdminReq", {
+            user_id = bob.account.user_id,
+            app_id = "agent",
+            enabled = true,
+        })
+        assert.are.equal(error_code.call_fail, perm_set.ret)
+        assert.is_true(perm_set.error.retryable)
+        assert.is_true(store:has_dirty_permissions("bob"))
+        package.loaded.rpc.call = orig_call
+        assert.is_true(store:reconcile_permissions("bob"))
+        assert.is_false(store:has_dirty_permissions("bob"))
+        assert.same({ "agent" }, store.sessions[bob_login.session].permissions.app_admin_ids)
     end)
 
     it("登出与修改权限在同一 VM 内同步生效，无跨服务竞态", function()

@@ -30,13 +30,20 @@ const pending = new Map<
         timer?: ReturnType<typeof setTimeout>;
     }
 >();
+// 宿主负责完整事务生命周期与断线兜底的长耗时操作，页面桥接不设 15s 短超时。
 const hostTransaction = new Set([
     "apps.install",
     "apps.installLocal",
     "apps.remove",
+    "app-center.set",
+    "app-center.remove",
 ]);
-// 应用目录由宿主分页并限制总时长，页面等待略长于宿主，避免先报失败后完成。
-const longRequests = new Map([["app-center.list", 60_000]]);
+// 页面等待略长于宿主上限（目录 45s、审批 120s），避免宿主尚未返回前页面抢先报超时。
+const longRequests = new Map([
+    ["app-center.list", 60_000],
+    ["settings.onlineVersions", 60_000],
+    ["app-center.review", 135_000],
+]);
 
 window.addEventListener("skynet:message", (event) => {
     const message = (event as CustomEvent).detail;

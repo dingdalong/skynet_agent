@@ -234,9 +234,12 @@ function Agent() {
     const reduceMotion = snapshot?.preferences.reduceMotion ?? false;
     const showOfflineBanner =
         !!session && !online && !error && !state.notice && !!connection;
-    const canReconnectBanner = ["offline", "error", "retrying"].includes(
-        state.connection.status,
-    );
+    const canReconnectBanner = [
+        "offline",
+        "error",
+        "retrying",
+        "unavailable",
+    ].includes(state.connection.status);
     return (
         <Fragment>
             <AppShell

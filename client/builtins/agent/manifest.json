@@ -5,7 +5,7 @@
   "sessionDefaults": { "selectedId": "" },
   "id": "agent",
   "name": "Agent",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "连接 Gateway，与 Agent 对话并协作处理任务。",
   "permissions": ["gateway", "user.identity"],
   "networkOrigins": [],

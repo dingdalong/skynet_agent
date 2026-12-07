@@ -1189,4 +1189,30 @@ describe("Agent actor", () => {
         expect(client.state.selectedId).toBe("s1");
         expect(client.state.drafts.s1).toBe("未发送草稿");
     });
+
+    it("separates rate-limit routing error (ret=5) from unavailable and allows manual reconnect without notification", () => {
+        const client = new Client();
+        client.connect();
+        // 1. 在途请求超限 (ret=5) 不得误判为应用已下线。
+        const firstId = client.pending("AgentSnapshotReq")!;
+        client.routingError(firstId, 5, "在途请求过多");
+        expect(client.state.connection.status).toBe("error");
+        expect(client.state.error).toContain("在途请求过多");
+
+        // 2. 应用真正下线进入 unavailable 后，无需等待 AppCenterChangedNtf，手动 connection.reconnect 可直接恢复。
+        client.command("connection.reconnect");
+        const secondId = client.pending("AgentSnapshotReq")!;
+        client.routingError(secondId, 4, "应用服务已下线");
+        expect(client.state.connection.status).toBe("unavailable");
+
+        client.command("connection.reconnect");
+        expect(client.state.connection.status).toBe("restoring");
+        const thirdId = client.pending("AgentSnapshotReq")!;
+        client.resource(
+            "AgentSnapshotRes",
+            { ret: 1, snapshot: client.snapshot() },
+            thirdId,
+        );
+        expect(client.state.connection.status).toBe("online");
+    });
 });

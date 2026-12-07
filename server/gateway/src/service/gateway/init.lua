@@ -14,6 +14,7 @@ local error_code = require("error_code")
 local config = require("etc.cfg").agent_gateway
 
 local MAX_IN_FLIGHT_PER_CONNECTION = 64
+local MAX_WRITE_BUFFER_KB = 16 * 1024
 
 ---@class gateway.Connection
 ---@field id string 连接 ID
@@ -62,6 +63,7 @@ function Gateway:ctor()
 end
 
 function Gateway:init()
+    Frame.limits()
     self.version = require("helper.node_version").read()
     self.auth_store:init()
     self.app_router:init()
@@ -95,7 +97,11 @@ function Gateway:apply_permissions(username, permissions)
         user.permissions = permissions
     end
     local body = self.app_router:encode_permissions_changed()
+    local targets = {}
     for _, connection in pairs(user.connections) do
+        targets[#targets + 1] = connection
+    end
+    for _, connection in ipairs(targets) do
         self:write_frame(connection, 0, "user-management", Frame.notification, body)
     end
 end
@@ -164,15 +170,16 @@ function Gateway:write_frame(connection, message_id, app_id, kind, body)
     if self.connections[connection.id] ~= connection then
         return false
     end
+    local limits = Frame.limits()
     local total = #body + #app_id + 6
-    if total > Frame.max_message_bytes then
+    if total > limits.max_message_bytes then
         log.failure("gateway", "oversized connection=" .. connection.id .. " app=" .. app_id,
-            string.format("kind=%d bytes=%d limit=%d", kind, total, Frame.max_message_bytes))
+            string.format("kind=%d bytes=%d limit=%d", kind, total, limits.max_message_bytes))
         if kind ~= Frame.response then
             return false
         end
         kind, body = Frame.routing_error, string.char(error_code.invalid_param)
-            .. "业务消息超过整包上限 " .. Frame.max_message_bytes .. " 字节"
+            .. "业务消息超过整包上限 " .. limits.max_message_bytes .. " 字节"
     end
     local encoded, payload = pcall(Frame.pack, kind, message_id, app_id, body)
     if not encoded then
@@ -193,10 +200,21 @@ function Gateway:write_frame(connection, message_id, app_id, kind, body)
 end
 
 ---@param connection gateway.Connection
+---@param size_kb integer
+function Gateway:_handle_write_warning(connection, size_kb)
+    if self.closing or self.connections[connection.id] ~= connection or size_kb < MAX_WRITE_BUFFER_KB then
+        return
+    end
+    log.failure("gateway", "slow_client connection=" .. connection.id,
+        string.format("pending_kb=%d limit_kb=%d", size_kb, MAX_WRITE_BUFFER_KB))
+    self:_close(connection, error_code.websocket_policy_violation, "发送缓冲超限，请重连")
+end
+
+---@param connection gateway.Connection
 ---@param message string
 ---@param message_type string
 function Gateway:_handle_message(connection, message, message_type)
-    if self.connections[connection.id] ~= connection then
+    if self.closing or self.connections[connection.id] ~= connection then
         return
     end
     if message_type ~= "binary" then
@@ -234,13 +252,13 @@ function Gateway:_handle_message(connection, message, message_type)
     connection.last_message_id = id
     local session = self.auth_store:get_online_session(connection.session_id)
     local user = self.users[connection.username]
-    if not session or not user or os.time() >= session.absolute_expires_at then
+    if not session or not user then
         self:_close(connection, error_code.websocket_policy_violation, "登录会话已过期，请重新登录")
         return
     end
     if connection.in_flight >= MAX_IN_FLIGHT_PER_CONNECTION then
         self:write_frame(connection, id, app_id, Frame.routing_error,
-            string.char(error_code.server_busy) .. "在途请求过多，请稍后重试")
+            string.char(error_code.too_many_requests) .. "在途请求过多，请稍后重试")
         return
     end
     connection.in_flight = connection.in_flight + 1
@@ -394,6 +412,11 @@ function Gateway:_serve(fd, addr)
         end
         user.connections[connection.id] = connection
         self.connections[connection.id] = connection
+        if socket.warning then
+            socket.warning(fd, function(_, size_kb)
+                self:_handle_write_warning(connection, size_kb)
+            end)
+        end
         log.info("gateway", "handshake", "connection=%s user=%s addr=%s", connection.id, connection.username, addr)
     end
 

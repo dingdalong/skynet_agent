@@ -5,11 +5,11 @@ local error_code = require("error_code")
 local cjson = require("cjson")
 
 describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade 鉴权与转发）", function()
-    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed
+    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed, warnings
     local listen_cb, http_request, ws_accept_fn, auth_store_mock, router_mock
 
     before_each(function()
-        http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed = {}, {}, {}, {}, {}, {}
+        http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed, warnings = {}, {}, {}, {}, {}, {}, {}
         listen_cb, http_request, ws_accept_fn = nil, nil, nil
 
         auth_store_mock = {
@@ -92,7 +92,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             ["gateway.http_auth"] = false,
             ["gateway.auth_store"] = { new = function() return auth_store_mock end },
             ["gateway.app_router"] = { new = function() return router_mock end },
-            ["helper.node_version"] = { read = function() return "1.5.0" end },
+            ["helper.node_version"] = { read = function() return "1.5.1" end },
             ["etc.cfg"] = {
                 agent_gateway = {
                     socket = { host = "127.0.0.1", port = 18787, path = "/agent" },
@@ -119,6 +119,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
                 end,
                 close = function(fd) socket_closes[#socket_closes + 1] = fd end,
                 close_fd = function(fd) socket_closes[#socket_closes + 1] = fd end,
+                warning = function(fd, cb) warnings[fd] = cb end,
             },
             ["http.sockethelper"] = {
                 readfunc = function(fd) return fd end,
@@ -162,7 +163,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         scope:restore()
     end)
 
-    it("HTTP /auth/login 为 Web 签发 Path=/ HttpOnly Cookie 并返回 gateway_version（无 ticket）", function()
+    it("HTTP /auth/login 为 Web 签发 Path=/ HttpOnly Cookie 并返回 gateway_version", function()
         http_request = {
             code = 200,
             url = "/auth/login",
@@ -177,8 +178,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         listen_cb(10, "127.0.0.1:50001")
         assert.are.equal(1, #http_responses)
         assert.are.equal(200, http_responses[1].status)
-        assert.are.equal("1.5.0", http_responses[1].body.gateway_version)
-        assert.is_nil(http_responses[1].body.ticket)
+        assert.are.equal("1.5.1", http_responses[1].body.gateway_version)
         assert.is_nil(http_responses[1].body.token)
         local cookie = http_responses[1].headers["set-cookie"]
         assert.is_truthy(cookie:find("Path=/;", 1, true))
@@ -286,8 +286,9 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             assert.are.equal(2, #ws_writes)
             local rx_state = {}
             local assembled
+            local limits = Frame.limits()
             for _, item in ipairs(ws_writes) do
-                assert.is_true(#item.payload <= Frame.max_frame_bytes)
+                assert.is_true(#item.payload <= limits.max_frame_bytes)
                 local packet, err_kind = Fragments.receive(rx_state, item.payload)
                 assert.is_nil(err_kind)
                 if packet then assembled = packet end
@@ -301,15 +302,15 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             -- 3. 超 4 MiB 响应转为 RoutingError
             local before_writes = #ws_writes
             assert.is_true(service:write_frame(conn, 2, "agent", Frame.response,
-                string.rep("x", Frame.max_message_bytes)))
+                string.rep("x", limits.max_message_bytes)))
             assert.are.equal(before_writes + 1, #ws_writes)
             local err_kind_frame, err_id = Frame.unpack(ws_writes[#ws_writes].payload)
             assert.are.equal(Frame.routing_error, err_kind_frame)
             assert.are.equal(2, err_id)
 
             -- 4. 声明总长 > 4 MiB 的入站分片按 1009 关闭连接
-            local bad = string.pack(">BI4I4", Frame.fragment, Frame.max_message_bytes + 1, 0)
-                .. string.rep("a", Frame.fragment_chunk_bytes)
+            local bad = string.pack(">BI4I4", Frame.fragment, limits.max_message_bytes + 1, 0)
+                .. string.rep("a", limits.fragment_chunk_bytes)
             handle.message(40, bad, "binary")
             return true
         end
@@ -317,7 +318,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         assert.are.equal(error_code.websocket_message_too_big, ws_closes[1].code)
     end)
 
-    it("close() 先向在线连接发 1001 并刷回活跃持久化会话", function()
+    it("在途超限返回 too_many_requests(5)，慢客户端超缓冲阈值自动断开", function()
         local valid_token = string.rep("a", 64)
         http_request = {
             code = 200,
@@ -328,11 +329,47 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         }
         ws_accept_fn = function(_, handle)
             handle.handshake()
-            -- 模拟连接保持在线直至外部 close()
+            local _, conn = next(service.connections)
+            conn.in_flight = 64
+            handle.message(50, Frame.pack(Frame.request, 1, "agent", "busy"), "binary")
+            assert.are.equal(1, #ws_writes)
+            local kind, id, app_id, body = Frame.unpack(ws_writes[1].payload)
+            assert.are.equal(Frame.routing_error, kind)
+            assert.are.equal(1, id)
+            assert.are.equal("agent", app_id)
+            assert.are.equal(error_code.too_many_requests, body:byte(1))
+
+            -- 低于 16 MiB 不关闭，达到 16 MiB 关闭慢连接。
+            warnings[50](50, 8 * 1024)
+            assert.are.equal(0, #ws_closes)
+            warnings[50](50, 16 * 1024)
+            return true
+        end
+        listen_cb(50, "127.0.0.1:50008")
+        assert.are.equal(1, #ws_closes)
+        assert.are.equal(error_code.websocket_policy_violation, ws_closes[1].code)
+    end)
+
+    it("close() 先向在线连接发 1001 并刷回活跃持久化会话，关服中忽略迟到入站帧不误发 1008", function()
+        local valid_token = string.rep("a", 64)
+        http_request = {
+            code = 200,
+            url = "/agent",
+            method = "GET",
+            header = { host = "127.0.0.1:18787", authorization = "Bearer " .. valid_token },
+            body = "",
+        }
+        ws_accept_fn = function(_, handle)
+            handle.handshake()
+            -- 模拟关服中收到迟到入站帧时直接忽略，不会触发 1008。
+            service.closing = true
+            handle.message(30, Frame.pack(Frame.request, 1, "agent", "late"), "binary")
+            assert.are.equal(0, #ws_closes)
             assert.is_true(service:close())
             return true
         end
         listen_cb(30, "127.0.0.1:50006")
+        assert.are.equal(1, #ws_closes)
         assert.are.equal(error_code.websocket_going_away, ws_closes[1].code)
         assert.is_not_nil(auth_store_mock.flushed["sess-alice"])
     end)

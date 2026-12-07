@@ -438,7 +438,7 @@ export class GatewaySession {
             }
             if (probe.ok) {
                 if (probe.gatewayVersion) this.version = probe.gatewayVersion;
-                this.scheduleReconnect(200);
+                this.scheduleReconnect();
                 return;
             }
             this.scheduleReconnect();
