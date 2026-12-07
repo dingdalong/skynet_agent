@@ -101,7 +101,6 @@ function AccountFooter({
                                 {formatServerHost(snapshot.user.url) && (
                                     <Text
                                         type="supporting"
-                                        size="xsm"
                                         color="secondary"
                                         maxLines={1}
                                     >
@@ -135,7 +134,7 @@ function AccountFooter({
             >
                 <HStack gap={2} vAlign="center" width="100%">
                     <Icon icon={PlatformIcon} size="sm" color="secondary" />
-                    <Text type="supporting" size="xsm" maxLines={1}>
+                    <Text type="supporting" maxLines={1}>
                         {platform} · {clientVersion}
                     </Text>
                 </HStack>
@@ -187,11 +186,7 @@ function SettingsNavSections({
                             selectedIcon={icons.solid}
                             isSelected={section === entry.section}
                             endContent={
-                                <Text
-                                    type="supporting"
-                                    size="xsm"
-                                    color="secondary"
-                                >
+                                <Text type="supporting" color="secondary">
                                     {entry.sectionLabel}
                                 </Text>
                             }

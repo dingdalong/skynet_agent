@@ -243,8 +243,7 @@ export function AppPage({
                                     label={permissionLabel(permission)}
                                     description={
                                         <Text
-                                            type="code"
-                                            size="sm"
+                                            type="supporting"
                                             color="secondary"
                                             data-selectable="true"
                                             style={{ overflowWrap: "anywhere" }}
@@ -272,7 +271,6 @@ export function AppPage({
                                     label={
                                         <Text
                                             type="code"
-                                            size="sm"
                                             data-selectable="true"
                                             style={{ overflowWrap: "anywhere" }}
                                         >

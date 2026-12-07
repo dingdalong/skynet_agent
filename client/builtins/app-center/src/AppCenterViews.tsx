@@ -153,7 +153,6 @@ export function AppGallery({
                                     <Text
                                         type="supporting"
                                         color="secondary"
-                                        size="xsm"
                                         maxLines={1}
                                         hasTabularNumbers
                                     >
@@ -230,11 +229,7 @@ export function ServiceSummaryStrip({ summary }: { summary: ServiceSummary }) {
                                 variant={metric.dot}
                                 label={metric.label}
                             />
-                            <Text
-                                type="supporting"
-                                size="xsm"
-                                color="secondary"
-                            >
+                            <Text type="supporting" color="secondary">
                                 {metric.label}
                             </Text>
                         </HStack>
@@ -483,7 +478,7 @@ export function ServiceCard({
                     {service.pending && (
                         <Section variant="muted" padding={3}>
                             <VStack gap={1}>
-                                <Text type="label" size="sm" weight="semibold">
+                                <Text type="label" weight="semibold">
                                     {service.approved
                                         ? "待审更新版本"
                                         : "首次上架申请"}
@@ -519,7 +514,6 @@ export function ServiceCard({
                     {service.last && (
                         <Text
                             type="supporting"
-                            size="xsm"
                             color="secondary"
                             maxLines={1}
                             hasTruncateTooltip

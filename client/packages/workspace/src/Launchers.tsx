@@ -802,7 +802,7 @@ export function Launchers({
                                                 snapshot.user.url,
                                             ) && (
                                                 <Text
-                                                    size="xsm"
+                                                    type="supporting"
                                                     color="secondary"
                                                     maxLines={1}
                                                 >

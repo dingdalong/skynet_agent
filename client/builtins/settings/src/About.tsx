@@ -172,7 +172,6 @@ export function About({
                         </Text>
                         <Text
                             type="supporting"
-                            size="xsm"
                             color="secondary"
                             maxLines={1}
                             data-selectable="true"
@@ -186,12 +185,7 @@ export function About({
                 key: "localVersion",
                 header: "客户端",
                 renderCell: (row: AboutAppRow) => (
-                    <Text
-                        size="sm"
-                        maxLines={1}
-                        hasTabularNumbers
-                        data-selectable="true"
-                    >
+                    <Text maxLines={1} hasTabularNumbers data-selectable="true">
                         {row.localVersion}
                     </Text>
                 ),
@@ -200,12 +194,7 @@ export function About({
                 key: "serverVersion",
                 header: "服务端",
                 renderCell: (row: AboutAppRow) => (
-                    <Text
-                        size="sm"
-                        maxLines={1}
-                        hasTabularNumbers
-                        data-selectable="true"
-                    >
+                    <Text maxLines={1} hasTabularNumbers data-selectable="true">
                         {row.serverVersion}
                     </Text>
                 ),
@@ -253,11 +242,7 @@ export function About({
                                         label={clientVersion}
                                     />
                                 </HStack>
-                                <Text
-                                    type="supporting"
-                                    size="xsm"
-                                    color="secondary"
-                                >
+                                <Text type="supporting" color="secondary">
                                     {platformLabel(capabilities?.platform)} ·{" "}
                                     {isolationLabel(
                                         capabilities?.runtimeIsolation,
@@ -324,7 +309,7 @@ export function About({
                                     }
                                     label={gatewayVersion}
                                 />
-                                <Text type="body" size="sm" hasTabularNumbers>
+                                <Text type="body" hasTabularNumbers>
                                     {gatewayVersion}
                                 </Text>
                             </HStack>
@@ -466,7 +451,6 @@ export function About({
                                         <VStack gap={0.5}>
                                             <Text
                                                 type="supporting"
-                                                size="xsm"
                                                 color="secondary"
                                                 style={{
                                                     overflowWrap: "anywhere",
@@ -476,7 +460,6 @@ export function About({
                                             </Text>
                                             <Text
                                                 type="supporting"
-                                                size="xsm"
                                                 color="secondary"
                                                 hasTabularNumbers
                                                 style={{

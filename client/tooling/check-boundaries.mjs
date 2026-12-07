@@ -5,6 +5,84 @@ import { transform } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const failures = [];
+const SUB_12PX_TEXT_SIZES = new Set(["xsm", "2xs", "3xs", "4xs"]);
+
+/**
+ * Extract the second argument (props expression) from esbuild-transformed
+ * `auditElement(Text, <props>, ...)` calls, handling both object literals
+ * and spread helpers while ignoring stripped comments.
+ */
+function findTextPropsExpressions(code) {
+    const expressions = [];
+    const pattern = /\bauditElement\(\s*Text\s*,\s*/g;
+    for (const match of code.matchAll(pattern)) {
+        let index = match.index + match[0].length;
+        const start = index;
+        let depth = 0;
+        let quote = null;
+        let escaped = false;
+        for (; index < code.length; index += 1) {
+            const ch = code[index];
+            if (quote) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch === "\\") {
+                    escaped = true;
+                } else if (ch === quote) {
+                    quote = null;
+                }
+                continue;
+            }
+            if (ch === '"' || ch === "'" || ch === "`") {
+                quote = ch;
+            } else if (ch === "{" || ch === "(" || ch === "[") {
+                depth += 1;
+            } else if (ch === "}" || ch === ")" || ch === "]") {
+                if (depth === 0) {
+                    expressions.push(code.slice(start, index));
+                    break;
+                }
+                depth -= 1;
+            } else if (ch === "," && depth === 0) {
+                expressions.push(code.slice(start, index));
+                break;
+            }
+        }
+    }
+    return expressions;
+}
+
+export function auditCssTypography(css, relative) {
+    const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    const tinyTokens = [
+        ...stripped.matchAll(/--font-size-(?:xs|2xs|3xs|4xs)\b/g),
+    ].map((match) => match[0]);
+    return tinyTokens.length
+        ? [
+              `${relative}: 禁止使用低于 12px 的字号令牌 ${[...new Set(tinyTokens)].join(", ")}；请使用 --font-size-sm（12px）及以上`,
+          ]
+        : [];
+}
+
+export function auditJsxTypography(transformedCode, relative) {
+    const issues = [];
+    for (const props of findTextPropsExpressions(transformedCode)) {
+        const sizeMatch = props.match(/\bsize\s*:\s*["']([^"']+)["']/);
+        const typeMatch = props.match(/\btype\s*:\s*["']([^"']+)["']/);
+        if (sizeMatch && SUB_12PX_TEXT_SIZES.has(sizeMatch[1])) {
+            issues.push(
+                `${relative}: 禁止使用低于 12px 的 Text size="${sizeMatch[1]}"；中文辅助文案请使用 type="supporting"（12px）`,
+            );
+        }
+        if (typeMatch?.[1] === "code" && sizeMatch?.[1] === "sm") {
+            issues.push(
+                `${relative}: 禁止将等宽 Text type="code" 压缩至 size="sm"（12px）；请使用默认 14px code 或改用 type="supporting"`,
+            );
+        }
+    }
+    return issues;
+}
+
 async function inspect(folder) {
     for (const entry of await readdir(folder, { withFileTypes: true })) {
         if (
@@ -18,8 +96,14 @@ async function inspect(folder) {
             await inspect(file);
             continue;
         }
-        if (!/\.(tsx?|jsx?)$/.test(entry.name)) continue;
         const relative = path.relative(root, file);
+        if (entry.name.endsWith(".css")) {
+            failures.push(
+                ...auditCssTypography(await readFile(file, "utf8"), relative),
+            );
+            continue;
+        }
+        if (!/\.(tsx?|jsx?)$/.test(entry.name)) continue;
         const source = await readFile(file, "utf8");
         const isBuiltin = relative.startsWith("builtins/");
         const isRuntime = isBuiltin && /runtime\.ts$/.test(relative);
@@ -41,6 +125,7 @@ async function inspect(folder) {
                 failures.push(
                     `${relative}: 使用 Astryx 官方组件替代直接绘制的 ${[...new Set(nativeTags)].join(", ")}`,
                 );
+            failures.push(...auditJsxTypography(code, relative));
         }
         const imports = [
             ...source.matchAll(
@@ -149,7 +234,17 @@ async function inspect(folder) {
             );
     }
 }
-for (const folder of ["apps/host/src", "apps/host/web", "builtins", "packages"])
-    await inspect(`${root}${folder}`);
-if (failures.length) throw new Error(failures.join("\n"));
-console.log("Client import and resource boundaries passed");
+if (
+    process.argv[1] &&
+    path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+    for (const folder of [
+        "apps/host/src",
+        "apps/host/web",
+        "builtins",
+        "packages",
+    ])
+        await inspect(`${root}${folder}`);
+    if (failures.length) throw new Error(failures.join("\n"));
+    console.log("Client import and resource boundaries passed");
+}

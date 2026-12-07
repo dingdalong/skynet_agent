@@ -421,4 +421,71 @@ describe("native interaction guard", () => {
             /:root\[data-reduce-motion="true"\] \.skynet-spin\s*\{\s*animation-duration:\s*2\.4s;\s*\}/,
         );
     });
+
+    it("blocks sub-12px typography sizes and 12px monospace code in check-boundaries", async () => {
+        const { transform } = await import("esbuild");
+        const boundariesModuleUrl = new URL(
+            "./check-boundaries.mjs",
+            import.meta.url,
+        ).href;
+        const { auditCssTypography, auditJsxTypography } = (await import(
+            boundariesModuleUrl
+        )) as {
+            auditCssTypography: (css: string, relative: string) => string[];
+            auditJsxTypography: (code: string, relative: string) => string[];
+        };
+        const compile = async (tsx: string) =>
+            (
+                await transform(tsx, {
+                    loader: "tsx",
+                    jsx: "transform",
+                    jsxFactory: "auditElement",
+                })
+            ).code;
+
+        expect(
+            auditJsxTypography(
+                await compile(`<Text size="xsm">细字</Text>`),
+                "a.tsx",
+            ),
+        ).toHaveLength(1);
+        expect(
+            auditJsxTypography(
+                await compile(`<Text {...rest} size="2xs">极小</Text>`),
+                "a.tsx",
+            ),
+        ).toHaveLength(1);
+        expect(
+            auditJsxTypography(
+                await compile(`<Text type="code" size="sm">id</Text>`),
+                "a.tsx",
+            ),
+        ).toHaveLength(1);
+        expect(
+            auditJsxTypography(
+                await compile(`
+                    // size="xsm" in comment must be ignored
+                    <>
+                        <Text type="supporting">正常辅助文案</Text>
+                        <Text type="code">14px-code</Text>
+                        <Text size="sm" color="secondary">12px-status</Text>
+                    </>
+                `),
+                "a.tsx",
+            ),
+        ).toEqual([]);
+
+        expect(
+            auditCssTypography(
+                "p { font-size: var(--font-size-xs); }",
+                "a.css",
+            ),
+        ).toHaveLength(1);
+        expect(
+            auditCssTypography(
+                "/* --font-size-xs */ p { font-size: var(--font-size-sm); }",
+                "a.css",
+            ),
+        ).toEqual([]);
+    });
 });

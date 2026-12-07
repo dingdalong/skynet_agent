@@ -143,7 +143,7 @@ export function CommandPaletteModal({
                                 <Text maxLines={1}>{item.label}</Text>
                                 {meta?.description && (
                                     <Text
-                                        size="xsm"
+                                        type="supporting"
                                         color="secondary"
                                         maxLines={1}
                                     >

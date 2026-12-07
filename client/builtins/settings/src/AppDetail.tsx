@@ -60,7 +60,6 @@ export function AppDetail({
                                     description={
                                         <Text
                                             type="supporting"
-                                            size="xsm"
                                             color="secondary"
                                             data-selectable="true"
                                             style={{ overflowWrap: "anywhere" }}
@@ -92,7 +91,6 @@ export function AppDetail({
                                     label={
                                         <Text
                                             type="code"
-                                            size="sm"
                                             data-selectable="true"
                                             style={{ overflowWrap: "anywhere" }}
                                         >
@@ -119,7 +117,6 @@ export function AppDetail({
                                     description={
                                         <Text
                                             type="supporting"
-                                            size="xsm"
                                             color="secondary"
                                             data-selectable="true"
                                             style={{ overflowWrap: "anywhere" }}
@@ -138,9 +135,7 @@ export function AppDetail({
             <MetadataList title="信息" data-selectable="true">
                 <MetadataListItem label="应用标识">{entry.id}</MetadataListItem>
                 <MetadataListItem label="版本">
-                    <Text size="sm" hasTabularNumbers>
-                        {entry.version}
-                    </Text>
+                    <Text hasTabularNumbers>{entry.version}</Text>
                 </MetadataListItem>
                 <MetadataListItem label="构建">
                     {entry.build || "—"}
@@ -154,7 +149,7 @@ export function AppDetail({
                     </MetadataListItem>
                 )}
                 <MetadataListItem label="应用包大小">
-                    <Text size="sm" hasTabularNumbers>
+                    <Text hasTabularNumbers>
                         {formatPackageSize(entry.size)}
                     </Text>
                 </MetadataListItem>
@@ -163,9 +158,7 @@ export function AppDetail({
                 </MetadataListItem>
                 {entry.pid > 0 && (
                     <MetadataListItem label="进程编号">
-                        <Text size="sm" hasTabularNumbers>
-                            {entry.pid}
-                        </Text>
+                        <Text hasTabularNumbers>{entry.pid}</Text>
                     </MetadataListItem>
                 )}
             </MetadataList>

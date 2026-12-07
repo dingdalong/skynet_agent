@@ -459,7 +459,7 @@ function OverviewCard({
                                                     size={60}
                                                 />
                                                 <Text
-                                                    size="xsm"
+                                                    type="supporting"
                                                     color="secondary"
                                                     maxLines={1}
                                                 >
