@@ -98,14 +98,16 @@ function AccountFooter({
                                 >
                                     {snapshot.user.username}
                                 </Text>
-                                <Text
-                                    type="supporting"
-                                    size="xsm"
-                                    color="secondary"
-                                    maxLines={1}
-                                >
-                                    {formatServerHost(snapshot.user.url)}
-                                </Text>
+                                {formatServerHost(snapshot.user.url) && (
+                                    <Text
+                                        type="supporting"
+                                        size="xsm"
+                                        color="secondary"
+                                        maxLines={1}
+                                    >
+                                        {formatServerHost(snapshot.user.url)}
+                                    </Text>
+                                )}
                             </VStack>
                         </HStack>
                         <IconButton
@@ -172,7 +174,9 @@ function SettingsNavSections({
 
     if (trimmedQuery && !isCollapsed) {
         return matches.length > 0 ? (
-            <SideNavSection title={`搜索结果 (${matches.length})`}>
+            <SideNavSection
+                title={`搜索结果 (${matches.length.toLocaleString("zh-CN")})`}
+            >
                 {matches.map((entry) => {
                     const icons = SECTION_ICONS[entry.section];
                     return (
@@ -298,6 +302,7 @@ export function SettingsSideNav({
                 !isCollapsed ? (
                     <TextInput
                         type="search"
+                        enterKeyHint="search"
                         label="搜索设置"
                         isLabelHidden
                         size="sm"
@@ -415,6 +420,7 @@ export function SettingsDrawer({
                         <VStack gap={3}>
                             <TextInput
                                 type="search"
+                                enterKeyHint="search"
                                 label="搜索设置"
                                 isLabelHidden
                                 size="sm"

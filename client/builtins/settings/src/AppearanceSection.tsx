@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
     AspectRatio,
     Badge,
@@ -49,6 +50,9 @@ export function AppearanceSection({
     onChangeWallpaper: (wallpaper: Wallpaper) => void;
     onChangeReduceMotion: (reduceMotion: boolean) => void;
 }) {
+    const [pickedWallpaper, setPickedWallpaper] = useState<Wallpaper | null>(
+        null,
+    );
     const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
     const systemReduced = useMediaQuery("(prefers-reduced-motion: reduce)");
     const activeWallpaper = wallpaperMeta(preferences.wallpaper);
@@ -147,9 +151,10 @@ export function AppearanceSection({
                                     isDisabled={busy}
                                     padding={0}
                                     elevation={selected ? "low" : "none"}
-                                    onChange={() =>
-                                        onChangeWallpaper(option.value)
-                                    }
+                                    onChange={() => {
+                                        setPickedWallpaper(option.value);
+                                        onChangeWallpaper(option.value);
+                                    }}
                                 >
                                     <VStack gap={0} width="100%">
                                         <AspectRatio
@@ -182,7 +187,12 @@ export function AppearanceSection({
                                                     icon={CheckIcon}
                                                     size="sm"
                                                     color="accent"
-                                                    className="skynet-pop"
+                                                    className={
+                                                        pickedWallpaper ===
+                                                        option.value
+                                                            ? "skynet-pop"
+                                                            : undefined
+                                                    }
                                                 />
                                             )}
                                         </HStack>

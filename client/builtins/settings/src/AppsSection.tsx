@@ -72,13 +72,14 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
                 <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
                     <TextInput
                         type="search"
+                        enterKeyHint="search"
                         label="搜索应用"
                         isLabelHidden
                         size="sm"
                         placeholder="搜索应用名称或版本…"
                         startIcon="search"
                         hasClear
-                        width={240}
+                        width="min(240px, 100%)"
                         value={query}
                         onChange={setQuery}
                     />
@@ -89,7 +90,11 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
                             setFilter((value ?? "all") as SettingsAppFilter)
                         }
                     >
-                        <HStack gap={1} wrap="wrap">
+                        <HStack
+                            gap={1}
+                            wrap="wrap"
+                            style={{ fontVariantNumeric: "tabular-nums" }}
+                        >
                             <ToggleButton value="all" size="sm" label="全部" />
                             <ToggleButton
                                 value="builtin"
@@ -105,7 +110,7 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
                                 <ToggleButton
                                     value="failed"
                                     size="sm"
-                                    label={`异常 (${failedCount})`}
+                                    label={`异常 (${failedCount.toLocaleString("zh-CN")})`}
                                 />
                             )}
                         </HStack>

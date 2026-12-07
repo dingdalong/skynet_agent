@@ -4,7 +4,9 @@ import {
     Banner,
     Button,
     Card,
+    Center,
     Divider,
+    EmptyState,
     Heading,
     HStack,
     Icon,
@@ -42,6 +44,8 @@ import {
     type OnlineNode,
 } from "./presentation";
 
+const ABOUT_PAGE_SIZE = 24;
+
 export function About({
     snapshot,
     refreshToken = 0,
@@ -59,6 +63,7 @@ export function About({
     });
     const [localRefresh, setLocalRefresh] = useState(0);
     const [query, setQuery] = useState("");
+    const [visibleLimit, setVisibleLimit] = useState(ABOUT_PAGE_SIZE);
     const [online, setOnline] = useState<OnlineNode[]>();
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
@@ -123,6 +128,15 @@ export function About({
         () => filterAboutRows(rows, query),
         [rows, query],
     );
+    const displayedRows = useMemo(
+        () => visibleRows.slice(0, visibleLimit),
+        [visibleRows, visibleLimit],
+    );
+    const hasMoreRows = visibleRows.length > displayedRows.length;
+
+    useEffect(() => {
+        setVisibleLimit(ABOUT_PAGE_SIZE);
+    }, [query]);
 
     const handleCopyDiagnostics = async () => {
         const summary = formatDiagnosticSummary({ about, capabilities, rows });
@@ -152,7 +166,7 @@ export function About({
                 key: "name",
                 header: "应用",
                 renderCell: (row: AboutAppRow) => (
-                    <VStack gap={0}>
+                    <VStack gap={0} style={{ minWidth: 0 }}>
                         <Text type="label" weight="semibold" maxLines={1}>
                             {row.name}
                         </Text>
@@ -160,6 +174,7 @@ export function About({
                             type="supporting"
                             size="xsm"
                             color="secondary"
+                            maxLines={1}
                             data-selectable="true"
                         >
                             {row.id}
@@ -171,7 +186,12 @@ export function About({
                 key: "localVersion",
                 header: "客户端",
                 renderCell: (row: AboutAppRow) => (
-                    <Text size="sm" hasTabularNumbers data-selectable="true">
+                    <Text
+                        size="sm"
+                        maxLines={1}
+                        hasTabularNumbers
+                        data-selectable="true"
+                    >
                         {row.localVersion}
                     </Text>
                 ),
@@ -180,7 +200,12 @@ export function About({
                 key: "serverVersion",
                 header: "服务端",
                 renderCell: (row: AboutAppRow) => (
-                    <Text size="sm" hasTabularNumbers data-selectable="true">
+                    <Text
+                        size="sm"
+                        maxLines={1}
+                        hasTabularNumbers
+                        data-selectable="true"
+                    >
                         {row.serverVersion}
                     </Text>
                 ),
@@ -193,6 +218,7 @@ export function About({
                     <Badge
                         variant={row.statusVariant}
                         label={row.statusLabel}
+                        style={{ flexShrink: 0 }}
                     />
                 ),
             },
@@ -215,6 +241,7 @@ export function About({
                                 variant="muted"
                                 padding={2}
                                 aria-hidden="true"
+                                style={{ flexShrink: 0 }}
                             >
                                 <Icon icon={SparklesIcon} size="md" />
                             </Card>
@@ -312,18 +339,30 @@ export function About({
             <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                 <HStack gap={2} vAlign="center">
                     <Heading level={2}>子应用版本</Heading>
-                    <Badge variant="neutral" label={`${rows.length}`} />
+                    <Badge
+                        variant="neutral"
+                        label={
+                            query.trim()
+                                ? `${visibleRows.length.toLocaleString("zh-CN")} / ${rows.length.toLocaleString("zh-CN")}`
+                                : rows.length.toLocaleString("zh-CN")
+                        }
+                        style={{
+                            flexShrink: 0,
+                            fontVariantNumeric: "tabular-nums",
+                        }}
+                    />
                 </HStack>
-                {rows.length > 8 && (
+                {(rows.length > 8 || Boolean(query)) && (
                     <TextInput
                         type="search"
+                        enterKeyHint="search"
                         label="搜索子应用版本"
                         isLabelHidden
                         size="sm"
                         placeholder="搜索应用名或版本…"
                         startIcon="search"
                         hasClear
-                        width={220}
+                        width="min(220px, 100%)"
                         value={query}
                         onChange={setQuery}
                     />
@@ -363,41 +402,116 @@ export function About({
                         ))}
                     </VStack>
                 </Card>
-            ) : wideTable ? (
-                <Card padding={0} width="100%">
-                    <Table
-                        data={visibleRows}
-                        idKey="id"
-                        columns={columns}
-                        density="compact"
-                        textOverflow="truncate"
-                        hasHover
+            ) : visibleRows.length === 0 ? (
+                <Card padding={4} width="100%">
+                    <EmptyState
+                        isCompact
+                        title={
+                            query.trim()
+                                ? "没有匹配的子应用"
+                                : "暂无子应用版本信息"
+                        }
+                        actions={
+                            query.trim() ? (
+                                <Button
+                                    label="清除搜索"
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => setQuery("")}
+                                />
+                            ) : undefined
+                        }
                     />
                 </Card>
-            ) : (
-                <Card padding={2} width="100%">
-                    <List
-                        aria-label="子应用版本"
-                        density="compact"
-                        hasDividers
-                        edge="flush"
-                        data-selectable="true"
-                    >
-                        {visibleRows.map((row) => (
-                            <ListItem
-                                key={row.id}
-                                label={row.name}
-                                description={`客户端 ${row.localVersion} · 服务端 ${row.serverVersion}`}
-                                endContent={
-                                    <Badge
-                                        variant={row.statusVariant}
-                                        label={row.statusLabel}
-                                    />
+            ) : wideTable ? (
+                <VStack gap={3} width="100%">
+                    <Card padding={0} width="100%">
+                        <Table
+                            data={displayedRows}
+                            idKey="id"
+                            columns={columns}
+                            density="compact"
+                            textOverflow="truncate"
+                            hasHover
+                        />
+                    </Card>
+                    {hasMoreRows && (
+                        <Center>
+                            <Button
+                                size="sm"
+                                variant="secondary"
+                                label={`显示更多（剩余 ${(visibleRows.length - displayedRows.length).toLocaleString("zh-CN")} 项）`}
+                                onClick={() =>
+                                    setVisibleLimit((n) => n + ABOUT_PAGE_SIZE)
                                 }
                             />
-                        ))}
-                    </List>
-                </Card>
+                        </Center>
+                    )}
+                </VStack>
+            ) : (
+                <VStack gap={3} width="100%">
+                    <Card padding={2} width="100%">
+                        <List
+                            aria-label="子应用版本"
+                            density="compact"
+                            hasDividers
+                            edge="flush"
+                            data-selectable="true"
+                        >
+                            {displayedRows.map((row) => (
+                                <ListItem
+                                    key={row.id}
+                                    label={row.name}
+                                    description={
+                                        <VStack gap={0.5}>
+                                            <Text
+                                                type="supporting"
+                                                size="xsm"
+                                                color="secondary"
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
+                                                {row.id}
+                                            </Text>
+                                            <Text
+                                                type="supporting"
+                                                size="xsm"
+                                                color="secondary"
+                                                hasTabularNumbers
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
+                                                客户端 {row.localVersion} ·
+                                                服务端 {row.serverVersion}
+                                            </Text>
+                                        </VStack>
+                                    }
+                                    endContent={
+                                        <Badge
+                                            variant={row.statusVariant}
+                                            label={row.statusLabel}
+                                            style={{ flexShrink: 0 }}
+                                        />
+                                    }
+                                />
+                            ))}
+                        </List>
+                    </Card>
+                    {hasMoreRows && (
+                        <Center>
+                            <Button
+                                size="sm"
+                                variant="secondary"
+                                label={`显示更多（剩余 ${(visibleRows.length - displayedRows.length).toLocaleString("zh-CN")} 项）`}
+                                onClick={() =>
+                                    setVisibleLimit((n) => n + ABOUT_PAGE_SIZE)
+                                }
+                            />
+                        </Center>
+                    )}
+                </VStack>
             )}
         </VStack>
     );

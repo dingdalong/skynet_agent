@@ -11,8 +11,10 @@ import {
     formatVersion,
     isolationLabel,
     platformLabel,
+    roleLabel,
     searchSettings,
     sectionMeta,
+    validateUsername,
     groupApps,
 } from "../builtins/settings/src/presentation";
 
@@ -270,5 +272,21 @@ describe("settings presentation helpers", () => {
         expect(filterAboutRows(loadedRows, "1.1.0").map((r) => r.id)).toEqual([
             "agent",
         ]);
+    });
+
+    it("validates created usernames and falls back safely for unknown system roles", () => {
+        expect(validateUsername("   ")).toBe("请输入用户名");
+        expect(validateUsername("a".repeat(32))).toBeUndefined();
+        expect(validateUsername("🦊".repeat(32))).toBeUndefined();
+        expect(validateUsername("a".repeat(33))).toBe(
+            "用户名长度不能超过 32 个字符",
+        );
+        expect(validateUsername("bad\u0000name")).toBe(
+            "用户名不能包含控制字符",
+        );
+        expect(roleLabel("user")).toBe("普通用户");
+        expect(roleLabel("admin")).toBe("系统管理员");
+        expect(roleLabel("super_admin")).toBe("超级管理员");
+        expect(roleLabel("auditor")).toBe("auditor");
     });
 });

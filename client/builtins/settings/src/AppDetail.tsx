@@ -9,7 +9,6 @@ import {
     MetadataListItem,
     Section,
     Text,
-    Token,
     VStack,
 } from "@astryxdesign/core";
 import {
@@ -32,7 +31,12 @@ export function AppDetail({
         <VStack gap={4} width="100%">
             <HStack gap={3} vAlign="center" wrap="wrap">
                 <Button label="返回应用" variant="ghost" onClick={onBack} />
-                <Heading level={2}>{entry.name}</Heading>
+                <Heading
+                    level={2}
+                    style={{ minWidth: 0, overflowWrap: "anywhere" }}
+                >
+                    {entry.name}
+                </Heading>
             </HStack>
             {entry.status === "failed" && (
                 <Banner
@@ -53,7 +57,17 @@ export function AppDetail({
                                 <ListItem
                                     key={permission}
                                     label={permissionLabel(permission)}
-                                    description={permission}
+                                    description={
+                                        <Text
+                                            type="supporting"
+                                            size="xsm"
+                                            color="secondary"
+                                            data-selectable="true"
+                                            style={{ overflowWrap: "anywhere" }}
+                                        >
+                                            {permission}
+                                        </Text>
+                                    }
                                 />
                             ))}
                         </List>
@@ -66,11 +80,28 @@ export function AppDetail({
                 <VStack gap={3}>
                     <Heading level={3}>网络访问</Heading>
                     {entry.networkOrigins.length > 0 ? (
-                        <HStack gap={1.5} wrap="wrap">
+                        <List
+                            aria-label="网络访问"
+                            density="compact"
+                            hasDividers
+                            edge="flush"
+                        >
                             {entry.networkOrigins.map((origin) => (
-                                <Token key={origin} label={origin} />
+                                <ListItem
+                                    key={origin}
+                                    label={
+                                        <Text
+                                            type="code"
+                                            size="sm"
+                                            data-selectable="true"
+                                            style={{ overflowWrap: "anywhere" }}
+                                        >
+                                            {origin}
+                                        </Text>
+                                    }
+                                />
                             ))}
-                        </HStack>
+                        </List>
                     ) : (
                         <Text color="secondary">没有声明网络来源</Text>
                     )}
@@ -85,7 +116,17 @@ export function AppDetail({
                                 <ListItem
                                     key={name}
                                     label={action.title}
-                                    description={name}
+                                    description={
+                                        <Text
+                                            type="supporting"
+                                            size="xsm"
+                                            color="secondary"
+                                            data-selectable="true"
+                                            style={{ overflowWrap: "anywhere" }}
+                                        >
+                                            {name}
+                                        </Text>
+                                    }
                                 />
                             ))}
                         </List>
@@ -97,7 +138,9 @@ export function AppDetail({
             <MetadataList title="信息" data-selectable="true">
                 <MetadataListItem label="应用标识">{entry.id}</MetadataListItem>
                 <MetadataListItem label="版本">
-                    {entry.version}
+                    <Text size="sm" hasTabularNumbers>
+                        {entry.version}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="构建">
                     {entry.build || "—"}
@@ -111,14 +154,18 @@ export function AppDetail({
                     </MetadataListItem>
                 )}
                 <MetadataListItem label="应用包大小">
-                    {formatPackageSize(entry.size)}
+                    <Text size="sm" hasTabularNumbers>
+                        {formatPackageSize(entry.size)}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="运行状态">
                     {appStatusMeta(entry.status).label}
                 </MetadataListItem>
                 {entry.pid > 0 && (
                     <MetadataListItem label="进程编号">
-                        {entry.pid}
+                        <Text size="sm" hasTabularNumbers>
+                            {entry.pid}
+                        </Text>
                     </MetadataListItem>
                 )}
             </MetadataList>

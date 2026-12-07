@@ -34,6 +34,11 @@ import {
 } from "@heroicons/react/24/outline";
 import { request } from "@skynet/app-sdk";
 import type { Json, SystemRole } from "@skynet/contracts";
+import {
+    roleLabel,
+    SYSTEM_ROLE_OPTIONS,
+    validateUsername,
+} from "./presentation";
 
 type Account = {
     user_id: string;
@@ -42,11 +47,6 @@ type Account = {
     app_admin_ids?: string[];
 };
 
-const labels: Record<SystemRole, string> = {
-    user: "普通用户",
-    admin: "系统管理员",
-    super_admin: "超级管理员",
-};
 const applications = [
     { id: "app-center", name: "应用中心" },
     { id: "agent", name: "Agent" },
@@ -67,6 +67,11 @@ export function UserManagementSection({
     const [creating, setCreating] = useState(false);
     const [username, setUsername] = useState("");
     const [password, setPassword] = useState("");
+    const [createError, setCreateError] = useState("");
+    const [createFieldErrors, setCreateFieldErrors] = useState<{
+        username?: string;
+        password?: string;
+    }>({});
     const [query, setQuery] = useState("");
     const [registrationOpen, setRegistrationOpen] = useState(false);
     const [refresh, setRefresh] = useState(0);
@@ -114,7 +119,7 @@ export function UserManagementSection({
         return page.filter(
             (row) =>
                 row.username.toLowerCase().includes(trimmed) ||
-                labels[row.system_role].toLowerCase().includes(trimmed),
+                roleLabel(row.system_role).toLowerCase().includes(trimmed),
         );
     }, [page, query]);
 
@@ -123,10 +128,12 @@ export function UserManagementSection({
         input: Record<string, Json>,
         message: string,
         done?: () => void,
+        onError?: (message: string) => void,
     ) {
         if (busy || loading) return;
         setBusy(true);
-        setError("");
+        if (onError) onError("");
+        else setError("");
         setFeedback("");
         try {
             await request(`user-management.${operation}`, input);
@@ -134,7 +141,10 @@ export function UserManagementSection({
             setFeedback(message);
             setRefresh((value) => value + 1);
         } catch (reason) {
-            setError(reason instanceof Error ? reason.message : String(reason));
+            const detail =
+                reason instanceof Error ? reason.message : String(reason);
+            if (onError) onError(detail);
+            else setError(detail);
         } finally {
             setBusy(false);
         }
@@ -144,6 +154,8 @@ export function UserManagementSection({
         setCreating(false);
         setUsername("");
         setPassword("");
+        setCreateError("");
+        setCreateFieldErrors({});
     }
 
     return (
@@ -210,9 +222,10 @@ export function UserManagementSection({
                         </HStack>
                     </HStack>
 
-                    {page.length > 6 && (
+                    {(page.length > 6 || Boolean(query)) && (
                         <TextInput
                             type="search"
+                            enterKeyHint="search"
                             label="筛选当前页账号"
                             isLabelHidden
                             size="sm"
@@ -227,6 +240,7 @@ export function UserManagementSection({
 
                     {error && (
                         <Banner
+                            data-selectable="true"
                             status="error"
                             title="用户管理操作未完成"
                             description={error}
@@ -247,6 +261,16 @@ export function UserManagementSection({
                             isCompact
                             title={
                                 query ? "没有匹配的账号" : "没有可管理的账号"
+                            }
+                            actions={
+                                query ? (
+                                    <Button
+                                        label="清除搜索"
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={() => setQuery("")}
+                                    />
+                                ) : undefined
                             }
                         />
                     )}
@@ -280,7 +304,10 @@ export function UserManagementSection({
                                         <HStack gap={1.5} vAlign="center">
                                             <Badge
                                                 variant="neutral"
-                                                label={labels[row.system_role]}
+                                                label={roleLabel(
+                                                    row.system_role,
+                                                )}
+                                                style={{ flexShrink: 0 }}
                                             />
                                             <IconButton
                                                 variant="ghost"
@@ -316,6 +343,7 @@ export function UserManagementSection({
                                 isDisabled={!cursor || loading || busy}
                                 onClick={() => {
                                     select("");
+                                    setQuery("");
                                     setCursors(cursors.slice(0, -1));
                                 }}
                             />
@@ -326,6 +354,7 @@ export function UserManagementSection({
                                 isDisabled={!next || loading || busy}
                                 onClick={() => {
                                     select("");
+                                    setQuery("");
                                     setCursors([...cursors, next]);
                                 }}
                             />
@@ -360,42 +389,120 @@ export function UserManagementSection({
                                 gap={3}
                                 onSubmit={(event) => {
                                     event.preventDefault();
+                                    const usernameError =
+                                        validateUsername(username);
                                     const bytes = new TextEncoder().encode(
                                         password,
                                     ).length;
-                                    if (bytes < 6 || bytes > 256) {
-                                        setError("密码长度须为 6–256 字节");
+                                    const passwordError =
+                                        bytes < 6 || bytes > 256
+                                            ? "密码长度须为 6–256 字节"
+                                            : undefined;
+                                    if (usernameError || passwordError) {
+                                        setCreateFieldErrors({
+                                            username: usernameError,
+                                            password: passwordError,
+                                        });
+                                        setCreateError(
+                                            usernameError ??
+                                                passwordError ??
+                                                "",
+                                        );
                                         return;
                                     }
+                                    setCreateFieldErrors({});
                                     void change(
                                         "create",
-                                        { username, password },
+                                        {
+                                            username: username.trim(),
+                                            password,
+                                        },
                                         "普通账号已创建",
                                         dismissCreate,
+                                        setCreateError,
                                     );
                                 }}
                             >
+                                {createError && (
+                                    <Banner
+                                        data-selectable="true"
+                                        status="error"
+                                        title="无法创建账号"
+                                        description={createError}
+                                    />
+                                )}
                                 <FormLayout defaultOptionality="required">
                                     <TextInput
                                         label="用户名"
                                         value={username}
-                                        onChange={setUsername}
+                                        onChange={(next) => {
+                                            setUsername(next);
+                                            if (
+                                                createFieldErrors.username ||
+                                                createError
+                                            ) {
+                                                setCreateFieldErrors(
+                                                    (prev) => ({
+                                                        ...prev,
+                                                        username: undefined,
+                                                    }),
+                                                );
+                                                setCreateError("");
+                                            }
+                                        }}
                                         htmlName="username"
+                                        enterKeyHint="next"
                                         autoComplete="off"
                                         autoCapitalize="none"
                                         hasAutoCorrect={false}
                                         hasSpellCheck={false}
                                         isRequired
+                                        status={
+                                            createFieldErrors.username
+                                                ? {
+                                                      type: "error",
+                                                      message:
+                                                          createFieldErrors.username,
+                                                  }
+                                                : undefined
+                                        }
                                     />
                                     <TextInput
                                         label="初始密码"
                                         type="password"
                                         value={password}
-                                        onChange={setPassword}
+                                        onChange={(next) => {
+                                            setPassword(next);
+                                            if (
+                                                createFieldErrors.password ||
+                                                createError
+                                            ) {
+                                                setCreateFieldErrors(
+                                                    (prev) => ({
+                                                        ...prev,
+                                                        password: undefined,
+                                                    }),
+                                                );
+                                                setCreateError("");
+                                            }
+                                        }}
                                         htmlName="new-password"
+                                        enterKeyHint="done"
                                         autoComplete="new-password"
+                                        autoCapitalize="none"
+                                        hasAutoCorrect={false}
+                                        hasSpellCheck={false}
                                         isRequired
                                         description="6–256 字节"
+                                        status={
+                                            createFieldErrors.password
+                                                ? {
+                                                      type: "error",
+                                                      message:
+                                                          createFieldErrors.password,
+                                                  }
+                                                : undefined
+                                        }
                                     />
                                 </FormLayout>
                             </VStack>
@@ -471,11 +578,11 @@ export function UserManagementSection({
                                                     )
                                                 }
                                             >
-                                                {Object.entries(labels).map(
-                                                    ([id, label]) => (
+                                                {SYSTEM_ROLE_OPTIONS.map(
+                                                    ({ value, label }) => (
                                                         <RadioListItem
-                                                            key={id}
-                                                            value={id}
+                                                            key={value}
+                                                            value={value}
                                                             label={label}
                                                         />
                                                     ),

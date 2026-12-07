@@ -169,7 +169,11 @@ function Settings() {
                         </LayoutHeader>
                     }
                     content={
-                        <LayoutContent isScrollable padding={wide ? 5 : 4}>
+                        <LayoutContent
+                            isScrollable
+                            padding={wide ? 5 : 4}
+                            style={{ overscrollBehavior: "contain" }}
+                        >
                             <VStack
                                 as="section"
                                 data-settings-content
@@ -178,6 +182,7 @@ function Settings() {
                             >
                                 {error && (
                                     <Banner
+                                        data-selectable="true"
                                         status="error"
                                         title="操作未完成"
                                         description={error}
@@ -186,6 +191,7 @@ function Settings() {
                                 )}
                                 {snapshot?.error && (
                                     <Banner
+                                        data-selectable="true"
                                         status="error"
                                         title="应用运行时已停止"
                                         description={snapshot.error}

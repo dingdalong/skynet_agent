@@ -226,6 +226,41 @@ export function appearanceMeta(appearance: Appearance) {
     );
 }
 
+export const SYSTEM_ROLE_OPTIONS: ReadonlyArray<{
+    value: "user" | "admin" | "super_admin";
+    label: string;
+}> = [
+    { value: "user", label: "普通用户" },
+    { value: "admin", label: "系统管理员" },
+    { value: "super_admin", label: "超级管理员" },
+];
+
+const SYSTEM_ROLE_LABELS: Record<string, string> = Object.fromEntries(
+    SYSTEM_ROLE_OPTIONS.map((option) => [option.value, option.label]),
+);
+
+export function roleLabel(role: string): string {
+    return SYSTEM_ROLE_LABELS[role] ?? role;
+}
+
+export function validateUsername(rawUsername: string): string | undefined {
+    const username = rawUsername.trim();
+    if (!username) {
+        return "请输入用户名";
+    }
+    const chars = Array.from(username);
+    if (chars.length > 32) {
+        return "用户名长度不能超过 32 个字符";
+    }
+    for (const ch of chars) {
+        const code = ch.codePointAt(0) ?? 0;
+        if (code <= 0x1f || code === 0x7f) {
+            return "用户名不能包含控制字符";
+        }
+    }
+    return undefined;
+}
+
 export function formatServerHost(rawUrl?: string): string {
     const trimmed = rawUrl?.trim() ?? "";
     if (!trimmed) return "";
