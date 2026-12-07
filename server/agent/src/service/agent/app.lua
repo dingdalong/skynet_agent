@@ -5,6 +5,7 @@ local log = require("log")
 local error_code = require("error_code")
 local handler = require("agent.handler")
 local Provider = require("agent.model_provider")
+local config = require("etc.cfg").agent
 
 local SNAPSHOT_FRAME_BUDGET = 192 * 1024
 local SNAPSHOT_ENTRY_OVERHEAD = 8
@@ -91,6 +92,7 @@ function App:snapshot(cursor)
         permission_model_id = is_first_page
             and (self.model_provider and self.model_provider.permission_model_id or "") or "",
         next_cursor = "",
+        max_message_length = is_first_page and config.max_message_length or 0,
     }
     local used = encoded_size("skynet.agent.v1.AgentSnapshot", result)
     local count = 0

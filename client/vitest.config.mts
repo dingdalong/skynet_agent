@@ -14,6 +14,12 @@ export default defineConfig({
             "@skynet/app-sdk/protocol": local(
                 "./packages/app-sdk/src/protocol.ts",
             ),
+            "@skynet/agent-client/selectors": local(
+                "./packages/agent-client/src/selectors.ts",
+            ),
+            "@skynet/agent-client/types": local(
+                "./packages/agent-client/src/types.ts",
+            ),
             "@skynet/agent-client": local(
                 "./packages/agent-client/src/index.ts",
             ),

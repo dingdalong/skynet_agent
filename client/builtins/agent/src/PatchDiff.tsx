@@ -1,4 +1,5 @@
 import {
+    Badge,
     Card,
     HStack,
     Icon,
@@ -13,7 +14,7 @@ import {
     useToast,
 } from "@astryxdesign/core";
 import { tokenize, type TokenLine } from "@astryxdesign/core/CodeBlock";
-import { Fragment, type CSSProperties } from "react";
+import { Fragment, type CSSProperties, type ReactNode } from "react";
 import { truncatePathMiddle } from "./format";
 import type { AppliedPatchFile } from "./patch";
 
@@ -49,6 +50,119 @@ export function PatchCopyButton({
     );
 }
 
+export function PatchFileHeader({
+    title,
+    additions = 0,
+    deletions = 0,
+    copyText,
+    statusText,
+    leading,
+    badgeCounts = false,
+}: {
+    title: string;
+    additions?: number;
+    deletions?: number;
+    copyText?: string;
+    statusText?: string;
+    leading?: ReactNode;
+    badgeCounts?: boolean;
+}) {
+    const displayTitle = truncatePathMiddle(title);
+    return (
+        <HStack
+            hAlign="between"
+            vAlign="center"
+            paddingInline={2}
+            paddingBlock={1}
+            gap={2}
+            className="agent-diff-header"
+        >
+            <HStack
+                vAlign="center"
+                gap={1.5}
+                className="agent-diff-title"
+                style={{ flex: 1, minWidth: 0 }}
+            >
+                {leading}
+                <StackItem size="fill" style={{ minWidth: 0 }}>
+                    <Tooltip
+                        content={title}
+                        isEnabled={displayTitle !== title}
+                        hasHoverIndication={false}
+                    >
+                        <Text
+                            type={badgeCounts ? "code" : "supporting"}
+                            maxLines={1}
+                            hasTruncateTooltip={displayTitle === title}
+                            wordBreak={badgeCounts ? undefined : "break-all"}
+                        >
+                            {displayTitle}
+                        </Text>
+                    </Tooltip>
+                </StackItem>
+                {!badgeCounts && !statusText && (
+                    <>
+                        <Text
+                            type="supporting"
+                            hasTabularNumbers
+                            style={{
+                                color: "var(--color-text-success)",
+                                flexShrink: 0,
+                                whiteSpace: "nowrap",
+                            }}
+                        >
+                            +{additions.toLocaleString("zh-CN")}
+                        </Text>
+                        <Text
+                            type="supporting"
+                            hasTabularNumbers
+                            style={{
+                                color: "var(--color-text-error)",
+                                flexShrink: 0,
+                                whiteSpace: "nowrap",
+                            }}
+                        >
+                            -{deletions.toLocaleString("zh-CN")}
+                        </Text>
+                    </>
+                )}
+            </HStack>
+            <HStack vAlign="center" gap={1.5} style={{ flexShrink: 0 }}>
+                {statusText && (
+                    <Text
+                        type="supporting"
+                        color="secondary"
+                        style={{ whiteSpace: "nowrap" }}
+                    >
+                        {statusText}
+                    </Text>
+                )}
+                {badgeCounts && additions > 0 && (
+                    <Badge
+                        variant="success"
+                        label={`+${additions.toLocaleString("zh-CN")}`}
+                        style={{
+                            flexShrink: 0,
+                            fontVariantNumeric: "tabular-nums",
+                        }}
+                    />
+                )}
+                {badgeCounts && deletions > 0 && (
+                    <Badge
+                        variant="error"
+                        label={`−${deletions.toLocaleString("zh-CN")}`}
+                        style={{
+                            flexShrink: 0,
+                            fontVariantNumeric: "tabular-nums",
+                        }}
+                    />
+                )}
+                {copyText && <PatchCopyButton title={title} text={copyText} />}
+            </HStack>
+        </HStack>
+    );
+}
+
 function highlighted(text: string, tokens: TokenLine | undefined) {
     if (!tokens?.length) return text;
     let offset = 0;
@@ -79,7 +193,6 @@ function highlighted(text: string, tokens: TokenLine | undefined) {
 
 export function AppliedPatchDiff({ file }: { file: AppliedPatchFile }) {
     const title = file.move_to ? `${file.path} → ${file.move_to}` : file.path;
-    const displayTitle = truncatePathMiddle(title);
     const language =
         /\.([a-z\d]+)$/i.exec(file.move_to || file.path)?.[1]?.toLowerCase() ??
         "plaintext";
@@ -102,62 +215,12 @@ export function AppliedPatchDiff({ file }: { file: AppliedPatchFile }) {
 
     return (
         <Card padding={0} width="100%" className="agent-applied-diff">
-            <HStack
-                hAlign="between"
-                vAlign="center"
-                paddingInline={2}
-                gap={2}
-                className="agent-diff-header"
-            >
-                <HStack
-                    vAlign="center"
-                    gap={1.5}
-                    className="agent-diff-title"
-                    style={{ flex: 1, minWidth: 0 }}
-                >
-                    <StackItem size="fill" style={{ minWidth: 0 }}>
-                        <Tooltip
-                            content={title}
-                            isEnabled={displayTitle !== title}
-                            hasHoverIndication={false}
-                        >
-                            <Text
-                                type="supporting"
-                                maxLines={1}
-                                hasTruncateTooltip={displayTitle === title}
-                                wordBreak="break-all"
-                            >
-                                {displayTitle}
-                            </Text>
-                        </Tooltip>
-                    </StackItem>
-                    <Text
-                        type="supporting"
-                        hasTabularNumbers
-                        style={{
-                            color: "var(--color-text-success)",
-                            flexShrink: 0,
-                            whiteSpace: "nowrap",
-                        }}
-                    >
-                        +{file.additions.toLocaleString("zh-CN")}
-                    </Text>
-                    <Text
-                        type="supporting"
-                        hasTabularNumbers
-                        style={{
-                            color: "var(--color-text-error)",
-                            flexShrink: 0,
-                            whiteSpace: "nowrap",
-                        }}
-                    >
-                        -{file.deletions.toLocaleString("zh-CN")}
-                    </Text>
-                </HStack>
-                {file.copyText && (
-                    <PatchCopyButton title={title} text={file.copyText} />
-                )}
-            </HStack>
+            <PatchFileHeader
+                title={title}
+                additions={file.additions}
+                deletions={file.deletions}
+                copyText={file.copyText}
+            />
             {file.hunks.length ? (
                 <ScrollableArea
                     axis="both"

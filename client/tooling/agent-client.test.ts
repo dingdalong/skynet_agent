@@ -19,10 +19,12 @@ import type {
     ChatSession,
 } from "../packages/agent-client/src/types";
 import {
-    MAX_MESSAGE_BYTES,
+    DEFAULT_MAX_MESSAGE_BYTES,
     activeCloudProjects,
     clampUtf8Bytes,
     draftProject,
+    messageBytesWarningThreshold,
+    resolveMaxMessageBytes,
     utf8ByteLength,
 } from "../packages/agent-client/src/selectors";
 import type { Json, Transition } from "@skynet/contracts";
@@ -1244,21 +1246,72 @@ describe("Agent actor", () => {
         const family = "👨‍👩‍👧‍👦";
         const clampedChinese = clampUtf8Bytes(
             overLimitChinese,
-            MAX_MESSAGE_BYTES,
+            DEFAULT_MAX_MESSAGE_BYTES,
         );
         expect(utf8ByteLength(clampedChinese)).toBeLessThanOrEqual(
-            MAX_MESSAGE_BYTES,
+            DEFAULT_MAX_MESSAGE_BYTES,
         );
         expect(clampedChinese.length).toBe(6_666);
 
         const clampedEmoji = clampUtf8Bytes(
             `${"a".repeat(19_990)}${family}`,
-            MAX_MESSAGE_BYTES,
+            DEFAULT_MAX_MESSAGE_BYTES,
         );
         expect(utf8ByteLength(clampedEmoji)).toBe(19_990);
         expect(clampedEmoji.endsWith("a")).toBe(true);
 
         client.command("draft.set", { target: "", text: clampedChinese });
         expect(client.state.drafts[""]).toBe(clampedChinese);
+    });
+
+    it("adopts server-provided max_message_length from single and paginated snapshots", () => {
+        const client = new Client();
+        client.connect();
+        const page1Id = client.pending("AgentSnapshotReq")!;
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    ...client.snapshot(),
+                    max_message_length: 120,
+                    next_cursor: "s:p2",
+                },
+            },
+            page1Id,
+        );
+        const page2Id = client.pending("AgentSnapshotReq")!;
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    user_id: "u1",
+                    username: "alice",
+                    projects: [],
+                    chat_sessions: [],
+                    models: [],
+                    default_model_id: "",
+                    permission_model_id: "",
+                    max_message_length: 0,
+                    next_cursor: "",
+                },
+            },
+            page2Id,
+        );
+        expect(resolveMaxMessageBytes(client.state)).toBe(120);
+        expect(messageBytesWarningThreshold(120)).toBe(111);
+
+        client.command("project.select", { id: "演示", draftVersion: 0 });
+        client.command("draft.set", { target: "", text: "汉".repeat(41) });
+        expect(client.state.error).toContain("120 字节");
+        client.command("error.dismiss");
+
+        const valid = "汉".repeat(40);
+        client.command("draft.set", { target: "", text: valid });
+        expect(client.state.drafts[""]).toBe(valid);
+        client.command("chat.send", { target: "", text: "汉".repeat(41) });
+        expect(client.state.error).toContain("120 字节");
+        expect(client.pending("AgentChatReq")).toBeUndefined();
     });
 });

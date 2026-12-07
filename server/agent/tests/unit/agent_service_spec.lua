@@ -235,6 +235,7 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.same({}, snapshot.chat_sessions)
         assert.are.equal("test", snapshot.default_model_id)
         assert.are.equal("", snapshot.permission_model_id)
+        assert.are.equal(100, snapshot.max_message_length)
         assert.are.equal(2, #snapshot.models)
         assert.same(snapshot, require("agent.handler").REQUEST.AgentSnapshotReq(apps.alice).snapshot)
         assert.are.equal(0, #tasks)
@@ -900,8 +901,10 @@ describe("Agent 应用服务、会话与持久化", function()
             assert.is_true(#encoded <= 200 * 1024, "分页响应字节过大: " .. tostring(#encoded))
             if pages == 1 then
                 assert.is_true(#res.snapshot.models > 0)
+                assert.are.equal(100, res.snapshot.max_message_length)
             else
                 assert.are.equal(0, #(res.snapshot.models or {}))
+                assert.are.equal(0, res.snapshot.max_message_length or 0)
             end
             for _, p in ipairs(res.snapshot.projects or {}) do
                 assert.is_nil(seen_projects[p.id])

@@ -21,12 +21,12 @@ import { useMediaQuery } from "@astryxdesign/core/hooks";
 import { ArrowPathIcon, CpuChipIcon } from "@heroicons/react/24/outline";
 import { ProjectPicker } from "./ProjectPicker";
 import {
-    MAX_MESSAGE_BYTES,
-    MESSAGE_BYTES_WARNING_THRESHOLD,
     clampUtf8Bytes,
     creatingProject,
     draftProject,
     isSending,
+    messageBytesWarningThreshold,
+    resolveMaxMessageBytes,
     utf8ByteLength,
 } from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
@@ -52,6 +52,7 @@ export function Composer({
     const [draft, setDraft] = useState(saved);
     const [stoppingRun, setStoppingRun] = useState("");
     const [projectHint, setProjectHint] = useState(false);
+    const [clippedNotice, setClippedNotice] = useState(false);
     useLayoutEffect(() => {
         const lastSaved = previous.current;
         previous.current = saved;
@@ -59,6 +60,7 @@ export function Composer({
     }, [saved]);
     useLayoutEffect(() => {
         setProjectHint(false);
+        setClippedNotice(false);
     }, [state.selectedId]);
     const session = state.sessions[state.selectedId];
     const project = draftProject(state);
@@ -81,6 +83,8 @@ export function Composer({
     );
     const online = state.connection.status === "online";
     const coarsePointer = useMediaQuery("(pointer: coarse)");
+    const maxMessageBytes = resolveMaxMessageBytes(state);
+    const warningBytesThreshold = messageBytesWarningThreshold(maxMessageBytes);
     const draftBytes = utf8ByteLength(draft);
     const modelAvailable = state.models.some(
         (model) => model.id === (session?.model_id || state.defaultModelId),
@@ -95,7 +99,7 @@ export function Composer({
         (!!session || (!!project && !creating)) &&
         !active &&
         !!draft.trim() &&
-        draftBytes <= MAX_MESSAGE_BYTES;
+        draftBytes <= maxMessageBytes;
     const composerStatus =
         online && !state.models.length
             ? {
@@ -120,17 +124,22 @@ export function Composer({
                             ? "正在创建云端项目，请稍候…"
                             : "请先在上方选择或新建云端项目，再发送消息。",
                     }
-                  : draftBytes > MAX_MESSAGE_BYTES
+                  : draftBytes > maxMessageBytes
                     ? {
                           type: "error" as const,
-                          message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${MAX_MESSAGE_BYTES.toLocaleString("zh-CN")} 字节）`,
+                          message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                       }
-                    : draftBytes >= MESSAGE_BYTES_WARNING_THRESHOLD
+                    : clippedNotice
                       ? {
                             type: "warning" as const,
-                            message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${MAX_MESSAGE_BYTES.toLocaleString("zh-CN")} 字节）`,
+                            message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
                         }
-                      : undefined;
+                      : draftBytes >= warningBytesThreshold
+                        ? {
+                              type: "warning" as const,
+                              message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                          }
+                        : undefined;
     const currentModelId =
         changingModel?.text || session?.model_id || state.defaultModelId;
     const currentModel = state.models.find(
@@ -160,8 +169,10 @@ export function Composer({
         }
     }
     function changeDraft(value: string) {
-        const text = clampUtf8Bytes(value, MAX_MESSAGE_BYTES);
-        if (text !== value) {
+        const text = clampUtf8Bytes(value, maxMessageBytes);
+        const clipped = text !== value;
+        setClippedNotice(clipped);
+        if (clipped) {
             const editable =
                 editorRoot.current?.querySelector("[contenteditable]");
             if (editable) {
@@ -181,7 +192,8 @@ export function Composer({
                 inputHandle.current?.focus();
             },
             applyDraft: (text: string) => {
-                const clipped = clampUtf8Bytes(text, MAX_MESSAGE_BYTES);
+                const clipped = clampUtf8Bytes(text, maxMessageBytes);
+                setClippedNotice(clipped !== text);
                 setDraft(clipped);
                 void send("draft.set", {
                     target: state.selectedId,
@@ -199,7 +211,7 @@ export function Composer({
                 });
             },
         }),
-        [send, state.selectedId],
+        [maxMessageBytes, send, state.selectedId],
     );
     return (
         <ChatComposer

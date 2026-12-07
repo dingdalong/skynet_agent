@@ -1,21 +1,40 @@
 import type { AgentState, ChatMessage, ChatSession } from "./types";
 
-export const MAX_MESSAGE_BYTES = 20_000;
-export const MESSAGE_BYTES_WARNING_THRESHOLD = 18_500;
+export const DEFAULT_MAX_MESSAGE_BYTES = 20_000;
 
-let cachedSegmenter: Intl.Segmenter | null | undefined;
+export function resolveMaxMessageBytes(
+    state: Pick<AgentState, "maxMessageLength"> | undefined,
+): number {
+    const raw = state?.maxMessageLength;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+        ? Math.floor(raw)
+        : DEFAULT_MAX_MESSAGE_BYTES;
+}
 
-function getGraphemeSegmenter(): Intl.Segmenter | null {
-    if (cachedSegmenter !== undefined) return cachedSegmenter;
+export function messageBytesWarningThreshold(maxBytes: number): number {
+    const limit =
+        Number.isFinite(maxBytes) && maxBytes > 0
+            ? Math.floor(maxBytes)
+            : DEFAULT_MAX_MESSAGE_BYTES;
+    return Math.max(1, Math.floor(limit * 0.925));
+}
+
+export function splitGraphemes(text: string): string[] {
+    if (!text) return [];
     try {
-        cachedSegmenter =
-            typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-                ? new Intl.Segmenter("zh-CN", { granularity: "grapheme" })
-                : null;
+        if (
+            typeof Intl !== "undefined" &&
+            typeof Intl.Segmenter === "function"
+        ) {
+            const segmenter = new Intl.Segmenter("zh-CN", {
+                granularity: "grapheme",
+            });
+            return Array.from(segmenter.segment(text), (item) => item.segment);
+        }
     } catch {
-        cachedSegmenter = null;
+        // Sandboxed JavaScriptCore environments may fail to initialize ICU Segmenter.
     }
-    return cachedSegmenter;
+    return Array.from(text);
 }
 
 export function utf8ByteLength(text: string): number {
@@ -44,14 +63,11 @@ export function utf8ByteLength(text: string): number {
 
 export function clampUtf8Bytes(
     text: string,
-    maxBytes = MAX_MESSAGE_BYTES,
+    maxBytes = DEFAULT_MAX_MESSAGE_BYTES,
 ): string {
     if (maxBytes <= 0 || !text) return "";
     if (utf8ByteLength(text) <= maxBytes) return text;
-    const segmenter = getGraphemeSegmenter();
-    const segments = segmenter
-        ? Array.from(segmenter.segment(text), (item) => item.segment)
-        : Array.from(text);
+    const segments = splitGraphemes(text);
     let result = "";
     let total = 0;
     for (const segment of segments) {

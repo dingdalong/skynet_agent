@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MessageRow } from "../builtins/agent/src/Messages";
+import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
 import {
     initialModelRows,
     ModelProviderSettings,
@@ -23,6 +23,8 @@ import {
     messageDateLabel,
     presentToolCall,
     projectGroupStatusKind,
+    selectVisibleGroupSessions,
+    selectVisibleProjectGroups,
     sessionStatusKind,
     shouldShowDateDivider,
     sortSessions,
@@ -993,5 +995,72 @@ describe("agent UI presentation helpers", () => {
         expect(isValidTimestampMs(123)).toBe(false);
         expect(isValidTimestampMs(Number.NaN)).toBe(false);
         expect(isValidTimestampMs(now)).toBe(true);
+    });
+
+    it("keeps active project and active session visible when collapsed sidebar slices lists", () => {
+        const groups = Array.from({ length: 25 }, (_, index) => ({
+            key: `project-${index}`,
+        }));
+        const collapsedGroups = selectVisibleProjectGroups(groups, {
+            isCollapsed: true,
+            searching: false,
+            showAllProjects: true,
+            activeGroupKey: "project-24",
+            limit: 20,
+        });
+        expect(collapsedGroups).toHaveLength(21);
+        expect(collapsedGroups.some((item) => item.key === "project-24")).toBe(
+            true,
+        );
+
+        const sessions: ChatSession[] = Array.from(
+            { length: 16 },
+            (_, index) => ({
+                cloud_project: "p",
+                model_id: "m",
+                permission_model_id: "",
+                session: {
+                    id: `session-${index}`,
+                    title: `会话 ${index}`,
+                    updated_at: now - index * 1000,
+                    revision: 1,
+                    messages: [],
+                    run_id: "",
+                    cancelling: false,
+                },
+            }),
+        );
+        const collapsedSessions = selectVisibleGroupSessions(sessions, {
+            isCollapsed: true,
+            searching: false,
+            expandedList: true,
+            selectedId: "session-15",
+            visibleLimit: 5,
+            collapsedLimit: 12,
+        });
+        expect(collapsedSessions).toHaveLength(13);
+        expect(
+            collapsedSessions.some((item) => item.session.id === "session-15"),
+        ).toBe(true);
+    });
+
+    it("renders a real collapsible toggle for raw patch blocks reaching 20 lines", () => {
+        const patchLines = Array.from(
+            { length: 22 },
+            (_, index) => `+const line${index} = ${index};`,
+        ).join("\n");
+        const patch = [
+            "*** Begin Patch",
+            "*** Add File: src/deep/nested/LongPatchExample.ts",
+            patchLines,
+            "*** End Patch",
+        ].join("\n");
+        const [parsedFile] = parseApplyPatch(patch)!;
+        const html = renderToStaticMarkup(
+            createElement(PatchFileDiff, { file: parsedFile }),
+        );
+        expect(html).toContain("折叠补丁内容");
+        expect(html).toContain('aria-expanded="true"');
+        expect(html).toContain("LongPatchExample.ts");
     });
 });

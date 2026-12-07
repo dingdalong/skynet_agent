@@ -215,6 +215,7 @@
                       "type": "ChatSession"
                     },
                     "default_model_id": { "id": 5, "type": "string" },
+                    "max_message_length": { "id": 11, "type": "uint32" },
                     "models": {
                       "id": 4,
                       "rule": "repeated",

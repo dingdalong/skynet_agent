@@ -1,3 +1,4 @@
+import { splitGraphemes, utf8ByteLength } from "@skynet/agent-client/selectors";
 import type {
     AgentProject,
     AgentState,
@@ -14,52 +15,6 @@ import {
 
 const VALID_TIMESTAMP_FLOOR_MS = 946_684_800_000;
 const DAY_MS = 86_400_000;
-let cachedGraphemeSegmenter: Intl.Segmenter | null | undefined;
-
-function getGraphemeSegmenter(): Intl.Segmenter | null {
-    if (cachedGraphemeSegmenter !== undefined) return cachedGraphemeSegmenter;
-    try {
-        cachedGraphemeSegmenter =
-            typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-                ? new Intl.Segmenter("zh-CN", { granularity: "grapheme" })
-                : null;
-    } catch {
-        cachedGraphemeSegmenter = null;
-    }
-    return cachedGraphemeSegmenter;
-}
-
-function utf8ByteLength(text: string): number {
-    let bytes = 0;
-    for (let index = 0; index < text.length; index++) {
-        const code = text.charCodeAt(index);
-        if (code < 0x80) {
-            bytes += 1;
-        } else if (code < 0x800) {
-            bytes += 2;
-        } else if (
-            code >= 0xd800 &&
-            code <= 0xdbff &&
-            index + 1 < text.length &&
-            text.charCodeAt(index + 1) >= 0xdc00 &&
-            text.charCodeAt(index + 1) <= 0xdfff
-        ) {
-            bytes += 4;
-            index++;
-        } else {
-            bytes += 3;
-        }
-    }
-    return bytes;
-}
-
-function splitGraphemes(text: string): string[] {
-    const segmenter = getGraphemeSegmenter();
-    if (segmenter) {
-        return Array.from(segmenter.segment(text), (item) => item.segment);
-    }
-    return Array.from(text);
-}
 
 export function isValidTimestampMs(timestampMs: number): boolean {
     return (
@@ -344,6 +299,67 @@ export function groupSessionsByProject(
             );
             return matches.length ? [{ ...result, sessions: matches }] : [];
         });
+}
+
+/** 限制可见项目列表时始终保底包含当前活跃项目（含侧栏收起态）。 */
+export function selectVisibleProjectGroups<T extends { key: string }>(
+    groups: T[],
+    options: {
+        isCollapsed: boolean;
+        searching: boolean;
+        showAllProjects: boolean;
+        activeGroupKey?: string;
+        limit: number;
+    },
+): T[] {
+    const shouldLimit =
+        groups.length > options.limit &&
+        (options.isCollapsed ||
+            (!options.searching && !options.showAllProjects));
+    if (!shouldLimit) return groups;
+    const sliced = groups.slice(0, options.limit);
+    if (
+        options.activeGroupKey &&
+        !sliced.some((group) => group.key === options.activeGroupKey)
+    ) {
+        const active = groups.find(
+            (group) => group.key === options.activeGroupKey,
+        );
+        if (active) return [...sliced, active];
+    }
+    return sliced;
+}
+
+/** 限制单项目下可见会话列表时始终保底包含当前选中会话（含侧栏收起态）。 */
+export function selectVisibleGroupSessions(
+    sessions: ChatSession[],
+    options: {
+        isCollapsed: boolean;
+        searching: boolean;
+        expandedList: boolean;
+        selectedId?: string;
+        visibleLimit: number;
+        collapsedLimit: number;
+    },
+): ChatSession[] {
+    if (!options.isCollapsed && (options.searching || options.expandedList)) {
+        return sessions;
+    }
+    const limit = options.isCollapsed
+        ? options.collapsedLimit
+        : options.visibleLimit;
+    if (sessions.length <= limit) return sessions;
+    const sliced = sessions.slice(0, limit);
+    if (
+        options.selectedId &&
+        !sliced.some((chat) => chat.session.id === options.selectedId)
+    ) {
+        const active = sessions.find(
+            (chat) => chat.session.id === options.selectedId,
+        );
+        if (active) return [...sliced, active];
+    }
+    return sliced;
 }
 
 export function messageDateLabel(

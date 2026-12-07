@@ -20,12 +20,13 @@ import type {
 } from "./types";
 export type * from "./types";
 import {
-    MAX_MESSAGE_BYTES,
+    DEFAULT_MAX_MESSAGE_BYTES,
     activeCloudProjects,
     creatingProject,
     draftProject,
     isSending,
     projectPreferenceKey,
+    resolveMaxMessageBytes,
     utf8ByteLength,
 } from "./selectors";
 
@@ -62,6 +63,7 @@ export function initialAgentState(): AgentState {
         sessions: {},
         models: [],
         defaultModelId: "",
+        maxMessageLength: DEFAULT_MAX_MESSAGE_BYTES,
         selectedId: "",
         drafts: { "": "" },
         draftVersion: 0,
@@ -318,6 +320,15 @@ class Turn {
         }
         this.state.models = snapshot.models;
         this.state.defaultModelId = snapshot.default_model_id;
+        if (
+            typeof snapshot.max_message_length === "number" &&
+            Number.isFinite(snapshot.max_message_length) &&
+            snapshot.max_message_length > 0
+        ) {
+            this.state.maxMessageLength = Math.floor(
+                snapshot.max_message_length,
+            );
+        }
         if (
             this.state.selectedId &&
             !this.state.sessions[this.state.selectedId]
@@ -671,6 +682,7 @@ class Turn {
                           models: page.models ?? [],
                           default_model_id: page.default_model_id ?? "",
                           permission_model_id: page.permission_model_id ?? "",
+                          max_message_length: page.max_message_length,
                           login: isLogin,
                       };
                 buffer.projects.push(...(page.projects ?? []));
@@ -703,6 +715,7 @@ class Turn {
                         models: buffer.models,
                         default_model_id: buffer.default_model_id,
                         permission_model_id: buffer.permission_model_id,
+                        max_message_length: buffer.max_message_length,
                     },
                     buffer.login,
                 );
@@ -1121,16 +1134,18 @@ export function reduceAgent(
                 }
                 break;
             }
-            case "draft.set":
+            case "draft.set": {
+                const limit = resolveMaxMessageBytes(state);
                 if (
                     typeof body.text !== "string" ||
-                    utf8ByteLength(body.text) > MAX_MESSAGE_BYTES
+                    utf8ByteLength(body.text) > limit
                 )
-                    throw Error(`输入不能超过 ${MAX_MESSAGE_BYTES} 字节`);
+                    throw Error(`输入不能超过 ${limit} 字节`);
                 if (body.target !== "" && !state.sessions[String(body.target)])
                     throw Error("草稿会话不存在");
                 state.drafts[String(body.target)] = body.text;
                 break;
+            }
             case "model.select": {
                 const modelId = String(body.id);
                 if (!state.models.some((model) => model.id === modelId))
@@ -1194,8 +1209,9 @@ export function reduceAgent(
                     typeof body.text === "string"
                         ? body.text
                         : (state.drafts[state.selectedId] ?? "");
-                if (utf8ByteLength(text) > MAX_MESSAGE_BYTES)
-                    throw Error(`输入不能超过 ${MAX_MESSAGE_BYTES} 字节`);
+                const limit = resolveMaxMessageBytes(state);
+                if (utf8ByteLength(text) > limit)
+                    throw Error(`输入不能超过 ${limit} 字节`);
                 if (!state.models.length)
                     throw Error("Agent 管理员尚未配置模型服务");
                 const modelId = session?.model_id || state.defaultModelId;

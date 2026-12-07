@@ -99,6 +99,7 @@ export interface AgentSnapshot {
     default_model_id: string;
     permission_model_id: string;
     next_cursor?: string;
+    max_message_length?: number;
 }
 export interface SnapshotBuffer {
     chain: number;
@@ -109,6 +110,7 @@ export interface SnapshotBuffer {
     models: ModelOption[];
     default_model_id: string;
     permission_model_id: string;
+    max_message_length?: number;
     login: boolean;
 }
 export interface PendingRequest {
@@ -163,6 +165,7 @@ export interface AgentState {
     sessions: Record<string, ChatSession>;
     models: ModelOption[];
     defaultModelId: string;
+    maxMessageLength: number;
     selectedId: string;
     drafts: Record<string, string>;
     draftVersion: number;

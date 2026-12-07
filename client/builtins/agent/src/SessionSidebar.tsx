@@ -43,6 +43,8 @@ import {
     groupSessionsByProject,
     projectGroupKey,
     projectGroupStatusKind,
+    selectVisibleGroupSessions,
+    selectVisibleProjectGroups,
     sessionStatusKind,
 } from "./format";
 
@@ -272,12 +274,13 @@ function SessionGroups({
         );
     }
 
-    const limitProjects =
-        groups.length > VISIBLE_PROJECTS_LIMIT &&
-        (isCollapsed || (!searching && !showAllProjects));
-    const visibleGroups = limitProjects
-        ? groups.slice(0, VISIBLE_PROJECTS_LIMIT)
-        : groups;
+    const visibleGroups = selectVisibleProjectGroups(groups, {
+        isCollapsed,
+        searching,
+        showAllProjects,
+        activeGroupKey: (activeGroupKey || activeDraftKey) ?? undefined,
+        limit: VISIBLE_PROJECTS_LIMIT,
+    });
     const hiddenProjectCount = groups.length - visibleGroups.length;
 
     return (
@@ -287,11 +290,17 @@ function SessionGroups({
                 const isGroupExpanded = searching
                     ? !searchCollapsed[group.key]
                     : !!expanded[group.key];
-                const visibleSessions = isCollapsed
-                    ? group.sessions.slice(0, COLLAPSED_SESSIONS_LIMIT)
-                    : searching || !!expandedLists[group.key]
-                      ? group.sessions
-                      : group.sessions.slice(0, VISIBLE_SESSIONS_LIMIT);
+                const visibleSessions = selectVisibleGroupSessions(
+                    group.sessions,
+                    {
+                        isCollapsed,
+                        searching,
+                        expandedList: !!expandedLists[group.key],
+                        selectedId,
+                        visibleLimit: VISIBLE_SESSIONS_LIMIT,
+                        collapsedLimit: COLLAPSED_SESSIONS_LIMIT,
+                    },
+                );
                 const hiddenCount =
                     group.sessions.length - visibleSessions.length;
                 const canToggleLimit =

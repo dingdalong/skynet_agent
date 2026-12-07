@@ -97,7 +97,7 @@ flowchart LR
 | -------------------------------------- | --------------------------------------------------------------- |
 | `agent.storage_limit_mib`              | 1–4294967295 的整数；所有账号统一适用的默认云端存储上限（MiB），由 `AGENT_STORAGE_LIMIT_MIB` 提供，管理员覆盖值保存在 Agent 专属库 `app_settings` |
 | `agent.llm.request_timeout_ticks`      | 正整数；覆盖发送到流结束的请求总时长                            |
-| `agent.max_message_length`             | 正整数；客户端输入文本长度上限                                  |
+| `agent.max_message_length`             | 正整数；客户端单条消息输入上限（UTF-8 字节），由服务端通过快照下发给客户端 |
 | `agent.session_title_length`           | 正整数；会话标题长度上限                                        |
 | `agent.project_instructions_max_bytes` | 非负整数；根项目规则的字节上限，`0` 关闭自动加载                |
 

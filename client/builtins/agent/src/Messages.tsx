@@ -1,7 +1,6 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
     Avatar,
-    Badge,
     Banner,
     Button,
     Card,
@@ -19,10 +18,8 @@ import {
     MetadataList,
     MetadataListItem,
     Spinner,
-    StackItem,
     Text,
     Timestamp,
-    Tooltip,
     VStack,
     useClipboard,
     useToast,
@@ -43,12 +40,11 @@ import {
     assistantSteps,
     isValidTimestampMs,
     presentToolCall,
-    truncatePathMiddle,
     type AssistantPart,
     type ToolCallPresentation,
 } from "./format";
 import type { PatchFile } from "./patch";
-import { AppliedPatchDiff, PatchCopyButton } from "./PatchDiff";
+import { AppliedPatchDiff, PatchFileHeader } from "./PatchDiff";
 
 const CHANGED_FILES_PAGE_SIZE = 24;
 
@@ -100,112 +96,91 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
     );
 }
 
-function PatchFileDiff({ file }: { file: PatchFile }) {
+const PATCH_COLLAPSE_THRESHOLD = 20;
+
+export function PatchFileDiff({ file }: { file: PatchFile }) {
+    const [collapsed, setCollapsed] = useState(false);
+    const codeRegionId = useId();
     const title = file.moveTo ? `${file.path} → ${file.moveTo}` : file.path;
-    const displayTitle = truncatePathMiddle(title);
-    const copyButton = <PatchCopyButton title={title} text={file.patch} />;
     if (!file.code) {
+        const statusText =
+            file.operation === "Delete"
+                ? "删除文件"
+                : file.moveTo
+                  ? "移动文件"
+                  : "新建空文件";
         return (
-            <Card variant="muted" padding={2} width="100%">
-                <HStack vAlign="center" gap={2} width="100%">
-                    <StackItem size="fill" style={{ minWidth: 0 }}>
-                        <Tooltip
-                            content={title}
-                            isEnabled={displayTitle !== title}
-                            hasHoverIndication={false}
-                        >
-                            <Text
-                                type="code"
-                                maxLines={1}
-                                hasTruncateTooltip={displayTitle === title}
-                            >
-                                {displayTitle}
-                            </Text>
-                        </Tooltip>
-                    </StackItem>
-                    <HStack gap={1.5} vAlign="center" style={{ flexShrink: 0 }}>
-                        <Text
-                            type="supporting"
-                            color="secondary"
-                            style={{ whiteSpace: "nowrap" }}
-                        >
-                            {file.operation === "Delete"
-                                ? "删除文件"
-                                : file.moveTo
-                                  ? "移动文件"
-                                  : "新建空文件"}
-                        </Text>
-                        {copyButton}
-                    </HStack>
-                </HStack>
+            <Card variant="muted" padding={0} width="100%">
+                <PatchFileHeader
+                    title={title}
+                    statusText={statusText}
+                    copyText={file.patch}
+                    badgeCounts
+                />
             </Card>
         );
     }
     const language = /\.([a-z\d]+)$/i.exec(file.moveTo ?? file.path)?.[1];
+    const lineCount = file.code.split("\n").length;
+    const canCollapse = lineCount >= PATCH_COLLAPSE_THRESHOLD;
     return (
         <Card padding={0} width="100%" className="agent-applied-diff">
-            <HStack
-                hAlign="between"
-                vAlign="center"
-                paddingInline={2}
-                paddingBlock={1}
-                gap={2}
-                className="agent-diff-header"
-            >
-                <StackItem size="fill" style={{ minWidth: 0 }}>
-                    <Tooltip
-                        content={title}
-                        isEnabled={displayTitle !== title}
-                        hasHoverIndication={false}
-                    >
-                        <Text
-                            type="code"
-                            maxLines={1}
-                            hasTruncateTooltip={displayTitle === title}
-                        >
-                            {displayTitle}
-                        </Text>
-                    </Tooltip>
-                </StackItem>
-                <HStack vAlign="center" gap={2} style={{ flexShrink: 0 }}>
-                    {file.additions > 0 && (
-                        <Badge
-                            variant="success"
-                            label={`+${file.additions.toLocaleString("zh-CN")}`}
-                            style={{
-                                flexShrink: 0,
-                                fontVariantNumeric: "tabular-nums",
-                            }}
+            <PatchFileHeader
+                title={title}
+                additions={file.additions}
+                deletions={file.deletions}
+                copyText={file.patch}
+                badgeCounts
+                leading={
+                    canCollapse ? (
+                        <IconButton
+                            label={collapsed ? "展开补丁内容" : "折叠补丁内容"}
+                            tooltip={collapsed ? "展开补丁" : "折叠补丁"}
+                            variant="ghost"
+                            size="sm"
+                            aria-expanded={!collapsed}
+                            aria-controls={codeRegionId}
+                            icon={
+                                <Icon
+                                    icon={
+                                        collapsed
+                                            ? "chevronRight"
+                                            : "chevronDown"
+                                    }
+                                    size="sm"
+                                />
+                            }
+                            onClick={() => setCollapsed((current) => !current)}
                         />
-                    )}
-                    {file.deletions > 0 && (
-                        <Badge
-                            variant="error"
-                            label={`−${file.deletions.toLocaleString("zh-CN")}`}
-                            style={{
-                                flexShrink: 0,
-                                fontVariantNumeric: "tabular-nums",
-                            }}
-                        />
-                    )}
-                    {copyButton}
-                </HStack>
-            </HStack>
-            <CodeBlock
-                container="section"
-                language={language?.toLowerCase()}
-                hasLanguageLabel={false}
-                hasLineNumbers={file.operation === "Add"}
-                isDiff
-                hasCopyButton={false}
-                code={file.code}
-                width="100%"
-                size="sm"
-                maxHeight={360}
-                isCollapsible
-                collapsibleThreshold={20}
-                isWrapped
+                    ) : undefined
+                }
             />
+            {!collapsed ? (
+                <VStack id={codeRegionId} width="100%" gap={0}>
+                    <CodeBlock
+                        container="section"
+                        language={language?.toLowerCase()}
+                        hasLanguageLabel={false}
+                        hasLineNumbers={file.operation === "Add"}
+                        isDiff
+                        hasCopyButton={false}
+                        code={file.code}
+                        width="100%"
+                        size="sm"
+                        maxHeight={360}
+                        isWrapped
+                    />
+                </VStack>
+            ) : (
+                <HStack paddingInline={2} paddingBlock={1} vAlign="center">
+                    <Button
+                        size="sm"
+                        variant="ghost"
+                        label={`展开补丁（共 ${lineCount.toLocaleString("zh-CN")} 行）`}
+                        onClick={() => setCollapsed(false)}
+                    />
+                </HStack>
+            )}
         </Card>
     );
 }
