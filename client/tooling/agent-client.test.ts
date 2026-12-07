@@ -1313,5 +1313,13 @@ describe("Agent actor", () => {
         client.command("chat.send", { target: "", text: "汉".repeat(41) });
         expect(client.state.error).toContain("120 字节");
         expect(client.pending("AgentChatReq")).toBeUndefined();
+
+        // Switching accounts/gateways resets maxMessageLength back to default before next snapshot.
+        client.command("$user", {
+            url: "http://127.0.0.1:28787",
+            username: "bob",
+            userId: "u2",
+        });
+        expect(resolveMaxMessageBytes(client.state)).toBe(20_000);
     });
 });

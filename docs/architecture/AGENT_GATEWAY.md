@@ -255,7 +255,7 @@ Web 端通过 `Path=/; HttpOnly; SameSite=Strict`（HTTPS 下附带 `Secure`）C
 所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天重新认证上限，临时会话 24 小时重新认证上限（均只在重连或续期时校验，不中断已在线活跃连接）；单账号统一保留最多 32 条会话，优先淘汰离线会话、再按最近活跃时间最老淘汰，Gateway 重启后均保持有效直至自然过期或显式退出。
 WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身份，用户管理请求直接由已认证的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
 
-`AgentSnapshot` 按 192 KiB 真实 protobuf 编码字节预算分页返回 `projects` 与 `chat_sessions`：首页附带 `models`、`default_model_id` 与 `permission_model_id`，未返回完时通过 `next_cursor` 指向下一页，客户端透明续拉并合并期间缓冲的推送。`chat_sessions` 是 `ChatSession` 列表，允许为空；每项的 `session` 为 `SessionState`，
+`AgentSnapshot` 按 192 KiB 真实 protobuf 编码字节预算分页返回 `projects` 与 `chat_sessions`：首页附带 `models`、`default_model_id`、`permission_model_id` 与 `max_message_length`（UTF-8 字节上限），未返回完时通过 `next_cursor` 指向下一页，客户端透明续拉并合并期间缓冲的推送。`chat_sessions` 是 `ChatSession` 列表，允许为空；每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。
 快照的 `models` 提供公开模型清单，`default_model_id` 用于新草稿；快照中的 `permission_model_id`
 为空时表示权限模型跟随会话选择，否则使用指定模型。

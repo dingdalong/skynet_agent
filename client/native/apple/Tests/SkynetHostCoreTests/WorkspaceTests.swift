@@ -84,6 +84,17 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(clamped.layouts.wide.desktop, ["a9"])
         XCTAssertEqual(clamped.layouts.narrow.dock, ["a1", "a2", "a3", "a4"])
         XCTAssertEqual(clamped.layouts.narrow.desktop, ["a5", "a6", "a7", "a8", "a9"])
+
+        // Uninstalled apps in wide.dock must be stripped BEFORE deriving missing narrow.dock (matches Web).
+        let staleWideOnlyJSON = Data(
+            """
+            {"layouts":{"wide":{"dock":["removed","a1","a2","a3","a4","a5"]}}}
+            """.utf8)
+        var reconciled = try JSONDecoder().decode(Workspace.self, from: staleWideOnlyJSON)
+        reconciled.reconcileLaunchers(knownApps: Set(["a1", "a2", "a3", "a4", "a5"]))
+        XCTAssertEqual(reconciled.layouts.wide.dock, ["a1", "a2", "a3", "a4", "a5"])
+        XCTAssertEqual(reconciled.layouts.narrow.dock, ["a1", "a2", "a3", "a4"])
+        XCTAssertEqual(reconciled.layouts.narrow.desktop, ["a5"])
     }
 
     func testColdLaunchLoadsOnlyLauncherOrderAndVerifiedAgentData() throws {

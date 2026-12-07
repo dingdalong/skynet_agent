@@ -251,12 +251,20 @@ export function Launchers({
             if (gesture.current?.holdTimer) {
                 window.clearTimeout(gesture.current.holdTimer);
             }
+            if (
+                gesture.current &&
+                root.current?.hasPointerCapture(gesture.current.pointer)
+            ) {
+                root.current.releasePointerCapture(gesture.current.pointer);
+            }
             gesture.current = null;
             placementRef.current = null;
             setPlacementState(null);
             setLiftedApp(null);
             setDockFullHover(false);
-            setDockSlots(layout.dock.map((id) => ({ id, phase: "present" })));
+            setDockSlots(
+                tierLayout.dock.map((id) => ({ id, phase: "present" })),
+            );
             return;
         }
         setDockSlots((previous) =>
@@ -373,7 +381,7 @@ export function Launchers({
                 setPreviewPlacement(null);
             } else if (outcome === "dock-full") {
                 setPreviewPlacement(null);
-                const message = `快捷栏最多放置 ${dockLimit} 个应用`;
+                const message = `Dock 最多放置 ${dockLimit} 个应用`;
                 setNotice(message);
                 showToast({
                     type: "info",

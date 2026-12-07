@@ -56,7 +56,13 @@ export function Composer({
     useLayoutEffect(() => {
         const lastSaved = previous.current;
         previous.current = saved;
-        setDraft((current) => (current === lastSaved ? saved : current));
+        setDraft((current) => {
+            if (current === lastSaved) {
+                if (saved !== current) setClippedNotice(false);
+                return saved;
+            }
+            return current;
+        });
     }, [saved]);
     useLayoutEffect(() => {
         setProjectHint(false);
@@ -155,6 +161,7 @@ export function Composer({
     function submit() {
         if (canSend) {
             setProjectHint(false);
+            setClippedNotice(false);
             void send("chat.send", { target: state.selectedId, text: draft });
             return;
         }

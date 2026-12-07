@@ -6,15 +6,24 @@ public struct LauncherLayout: Codable, Equatable {
     public var dock: [String]
     public var desktop: [String]
 
+    private enum CodingKeys: String, CodingKey { case dock, desktop }
+
     public init(dock: [String] = ["agent"], desktop: [String] = []) {
         self.dock = dock
         self.desktop = desktop
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        dock = try container.decodeIfPresent([String].self, forKey: .dock) ?? ["agent"]
+        desktop = try container.decodeIfPresent([String].self, forKey: .desktop) ?? []
     }
 }
 
 public struct WorkspaceLayouts: Codable, Equatable {
     public var wide: LauncherLayout
     public var narrow: LauncherLayout
+    fileprivate var needsNarrowDerivation: Bool
 
     public init(
         wide: LauncherLayout = LauncherLayout(),
@@ -22,6 +31,11 @@ public struct WorkspaceLayouts: Codable, Equatable {
     ) {
         self.wide = wide
         self.narrow = narrow ?? Self.deriveNarrow(from: wide)
+        self.needsNarrowDerivation = narrow == nil
+    }
+
+    public static func == (lhs: WorkspaceLayouts, rhs: WorkspaceLayouts) -> Bool {
+        lhs.wide == rhs.wide && lhs.narrow == rhs.narrow
     }
 
     public static func deriveNarrow(from wide: LauncherLayout) -> LauncherLayout {
@@ -39,6 +53,13 @@ public struct WorkspaceLayouts: Codable, Equatable {
         let decodedNarrow = try container.decodeIfPresent(LauncherLayout.self, forKey: .narrow)
         self.wide = decodedWide
         self.narrow = decodedNarrow ?? Self.deriveNarrow(from: decodedWide)
+        self.needsNarrowDerivation = decodedNarrow == nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(wide, forKey: .wide)
+        try container.encode(narrow, forKey: .narrow)
     }
 }
 
@@ -74,6 +95,10 @@ public struct Workspace: Codable {
 
     mutating func reconcileLaunchers(knownApps: Set<String>) {
         layouts.wide = Self.reconcile(layouts.wide, knownApps: knownApps, dockLimit: Self.wideDockLimit)
+        if layouts.needsNarrowDerivation {
+            layouts.narrow = WorkspaceLayouts.deriveNarrow(from: layouts.wide)
+            layouts.needsNarrowDerivation = false
+        }
         layouts.narrow = Self.reconcile(layouts.narrow, knownApps: knownApps, dockLimit: Self.narrowDockLimit)
     }
 

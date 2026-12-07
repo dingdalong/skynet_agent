@@ -86,8 +86,8 @@ export function UserManagementSection({
     const target = page.find(({ user_id }) => selected === user_id);
     const creatingRef = useRef(creating);
     creatingRef.current = creating;
-    const targetUserIdRef = useRef(target?.user_id ?? "");
-    targetUserIdRef.current = target?.user_id ?? "";
+    const targetUserIdRef = useRef(target && !loading ? target.user_id : "");
+    targetUserIdRef.current = target && !loading ? target.user_id : "";
 
     useEffect(() => {
         setDrawerError("");

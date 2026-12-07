@@ -318,12 +318,18 @@ code,
     --_astryx-pre-tempo-duration-medium-min: 0s;
     --_astryx-pre-tempo-duration-medium: 0s;
     --_astryx-pre-tempo-duration-medium-max: 0s;
+    /* Slow Astryx Spinner to 3s/rev under in-app reduce-motion, matching system prefers-reduced-motion. */
+    --_astryx-pre-tempo-duration-slow-min: 3s;
     scroll-behavior: auto;
 }
 
 /* Astryx ToastRow waits for grid-template-rows transitionend before unmounting. */
 :root[data-reduce-motion="true"] [data-toast-id] {
     transition-duration: 0.01ms !important;
+}
+
+:root[data-reduce-motion="true"] *::-webkit-scrollbar-thumb {
+    transition-duration: 0s;
 }
 
 :root[data-reduce-motion="true"] .skynet-spin {

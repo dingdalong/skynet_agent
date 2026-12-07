@@ -408,9 +408,11 @@ describe("native interaction guard", () => {
         expect(css).toMatch(
             /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.skynet-overview-scrim\.skynet-pane-enter[\s\S]*?animation-duration:\s*0s;/,
         );
-        expect(css).not.toMatch(/:root\[data-reduce-motion="true"\]\s*\*/);
+        expect(css).not.toMatch(
+            /:root\[data-reduce-motion="true"\]\s*\*\s*[,{]/,
+        );
         expect(css).toMatch(
-            /:root\[data-reduce-motion="true"\],\s*:root\[data-reduce-motion="true"\]\s*\[data-astryx-theme\][\s\S]*?--duration-medium:\s*0s;/,
+            /:root\[data-reduce-motion="true"\],\s*:root\[data-reduce-motion="true"\]\s*\[data-astryx-theme\][\s\S]*?--duration-medium:\s*0s;[\s\S]*?--_astryx-pre-tempo-duration-slow-min:\s*3s;/,
         );
         expect(css).toMatch(
             /:root\[data-reduce-motion="true"\]\s*\[data-toast-id\]\s*\{\s*transition-duration:\s*0\.01ms !important;\s*\}/,

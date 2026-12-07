@@ -179,17 +179,18 @@ dialog[data-command-palette]::backdrop {
     flex-wrap: nowrap !important;
 }
 
-[role="toolbar"][data-single-row-toolbar] > div:not([popover]) {
+[role="toolbar"][data-single-row-toolbar] > div:where(:not([popover])) {
     min-width: 0 !important;
     flex-wrap: nowrap !important;
 }
 
-[role="toolbar"][data-single-row-toolbar] > div:first-child:not([popover]) {
+[role="toolbar"][data-single-row-toolbar]
+    > div:where(:first-child:not([popover])) {
     flex: 0 1 auto;
 }
 
 [role="toolbar"][data-single-row-toolbar]
-    > div:not([popover]):not(:first-child) {
+    > div:where(:not([popover]):not(:first-child)) {
     flex: 1 1 auto;
 }
 

@@ -965,6 +965,7 @@ export function reduceAgent(
                     state.selectedId = "";
                     state.drafts = { "": "" };
                     state.projects = [];
+                    state.maxMessageLength = DEFAULT_MAX_MESSAGE_BYTES;
                     state.draftVersion++;
                     state.notice = "";
                 }
