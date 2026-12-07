@@ -28,6 +28,10 @@ map $uri $web_allow_origin {
     default "";
 }
 
+# 按客户端 IP 限制认证与 WebSocket 建连频率，避免单个来源耗尽 Gateway 全局兜底额度。
+limit_req_zone $binary_remote_addr zone=skynet_auth:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=skynet_ws:10m rate=10r/s;
+
 server {
     listen 127.0.0.1:${WEB_CLIENT_PORT};
     server_name _;
@@ -53,6 +57,8 @@ server {
         if ($host != "skynet-${web_entry_port}.localhost") { return 403; }
         if ($request_method != POST) { return 405; }
         if ($http_origin != "$scheme://$http_host") { return 403; }
+        limit_req zone=skynet_auth burst=30 nodelay;
+        limit_req_status 429;
         proxy_pass http://127.0.0.1:${GATEWAY_PORT};
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -63,6 +69,8 @@ server {
 
     location = /agent {
         if ($http_origin != "$scheme://$http_host") { return 403; }
+        limit_req zone=skynet_ws burst=30 nodelay;
+        limit_req_status 429;
         proxy_pass http://127.0.0.1:${GATEWAY_PORT};
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;

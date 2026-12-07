@@ -5,11 +5,11 @@ local error_code = require("error_code")
 local cjson = require("cjson")
 
 describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade 鉴权与转发）", function()
-    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed, warnings
+    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed
     local listen_cb, http_request, ws_accept_fn, auth_store_mock, router_mock
 
     before_each(function()
-        http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed, warnings = {}, {}, {}, {}, {}, {}, {}
+        http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed = {}, {}, {}, {}, {}, {}
         listen_cb, http_request, ws_accept_fn = nil, nil, nil
 
         auth_store_mock = {
@@ -92,7 +92,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             ["gateway.http_auth"] = false,
             ["gateway.auth_store"] = { new = function() return auth_store_mock end },
             ["gateway.app_router"] = { new = function() return router_mock end },
-            ["helper.node_version"] = { read = function() return "1.5.1" end },
+            ["helper.node_version"] = { read = function() return "1.5.2" end },
             ["etc.cfg"] = {
                 agent_gateway = {
                     socket = { host = "127.0.0.1", port = 18787, path = "/agent" },
@@ -119,7 +119,6 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
                 end,
                 close = function(fd) socket_closes[#socket_closes + 1] = fd end,
                 close_fd = function(fd) socket_closes[#socket_closes + 1] = fd end,
-                warning = function(fd, cb) warnings[fd] = cb end,
             },
             ["http.sockethelper"] = {
                 readfunc = function(fd) return fd end,
@@ -178,9 +177,10 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         listen_cb(10, "127.0.0.1:50001")
         assert.are.equal(1, #http_responses)
         assert.are.equal(200, http_responses[1].status)
-        assert.are.equal("1.5.1", http_responses[1].body.gateway_version)
+        assert.are.equal("1.5.2", http_responses[1].body.gateway_version)
         assert.is_nil(http_responses[1].body.token)
         local cookie = http_responses[1].headers["set-cookie"]
+        assert.is_truthy(cookie:find("skynet_session_v1=", 1, true))
         assert.is_truthy(cookie:find("Path=/;", 1, true))
         assert.is_truthy(cookie:find("HttpOnly", 1, true))
         assert.is_truthy(cookie:find("SameSite=Strict", 1, true))
@@ -200,7 +200,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             header = {
                 host = "127.0.0.1:18788",
                 origin = "https://evil.example",
-                cookie = "skynet_session=" .. string.rep("a", 64),
+                cookie = "skynet_session_v1=" .. string.rep("a", 64),
             },
             body = "",
         }
@@ -339,10 +339,10 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             assert.are.equal("agent", app_id)
             assert.are.equal(error_code.too_many_requests, body:byte(1))
 
-            -- 低于 16 MiB 不关闭，达到 16 MiB 关闭慢连接。
-            warnings[50](50, 8 * 1024)
+            -- 低于 16 MiB 不关闭，达到 16 MiB 通过 websocket handle.warning 回调关闭慢连接。
+            handle.warning(50, 8 * 1024)
             assert.are.equal(0, #ws_closes)
-            warnings[50](50, 16 * 1024)
+            handle.warning(50, 16 * 1024)
             return true
         end
         listen_cb(50, "127.0.0.1:50008")

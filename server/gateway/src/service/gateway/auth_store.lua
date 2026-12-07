@@ -17,6 +17,7 @@ local PERSISTENT_MAX_SECONDS = 30 * 24 * 60 * 60
 local TOUCH_MIN_INTERVAL_SECONDS = 60 * 60
 local MAX_SESSIONS_PER_USER = 32
 local MAX_AUTH_QUEUE_DEPTH = 64
+local RESUME_RATE_LIMIT = 1200
 local FAILURE_TICKS = 60 * 100
 local ROLES = { user = true, admin = true, super_admin = true }
 local APPS = { ["app-center"] = true, agent = true }
@@ -276,10 +277,11 @@ function AuthStore:_admit_password(username)
     return true
 end
 
+-- 按来源 IP 的细粒度限流由前置反代（Nginx）承担；此处保留宽松全局兜底，防止海量冷连接/假令牌打满认证队列。
 function AuthStore:_admit_resume()
     local now = skynet.now()
     if now >= self.resume_rate_after then
-        self.resume_rate_after, self.resume_rate_remaining = now + 1000, 120
+        self.resume_rate_after, self.resume_rate_remaining = now + 1000, RESUME_RATE_LIMIT
     end
     if self.resume_rate_remaining == 0 then return false end
     self.resume_rate_remaining = self.resume_rate_remaining - 1

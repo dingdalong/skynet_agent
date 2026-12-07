@@ -3,7 +3,8 @@ local sockethelper = require("http.sockethelper")
 local cjson = require("cjson")
 local error_code = require("error_code")
 
-local COOKIE_NAME = "skynet_session"
+-- Cookie 名称带版本后缀；后续如变更 Path/Domain 等作用域须递增版本号，避免与浏览器残留旧路径 Cookie 冲突。
+local COOKIE_NAME = "skynet_session_v1"
 local AUTH_ROUTES = {
     ["/auth/status"] = "status",
     ["/auth/login"] = "login",

@@ -145,7 +145,7 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     });
     const sessionCookie = (
         await page.context().cookies(new URL("/auth/resume", page.url()).href)
-    ).find((item) => item.name === "skynet_session");
+    ).find((item) => item.name === "skynet_session_v1");
     assert.equal(sessionCookie?.httpOnly, true);
     assert.equal(sessionCookie?.sameSite, "Strict");
     await page.screenshot({ path: artifacts + "/live-resume.png" });
@@ -180,7 +180,7 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
             await page
                 .context()
                 .cookies(new URL("/auth/resume", page.url()).href)
-        ).find((item) => item.name === "skynet_session"),
+        ).find((item) => item.name === "skynet_session_v1"),
         undefined,
     );
     console.log(

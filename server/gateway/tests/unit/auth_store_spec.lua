@@ -266,8 +266,8 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
     it("伪造令牌 WS Upgrade 受 resume 限流保护，在线会话复用不消耗查库额度", function()
         local reg = register_first("alice", true)
         assert.are.equal(error_code.succ, store:open_connection(reg.token).ret)
-        -- 首次冷建连已消耗 1 次额度；再连续 119 次伪造令牌耗尽 10 秒窗口内 120 次额度后，第 121 次直接返回 server_busy（可重试）。
-        for index = 1, 119 do
+        -- 首次冷建连已消耗 1 次额度；再连续 1199 次伪造令牌耗尽 10 秒窗口内 1200 次全局兜底额度后，第 1201 次直接返回 server_busy（可重试）。
+        for index = 1, 1199 do
             local fake = string.format("%064x", index)
             local res = store:open_connection(fake)
             assert.are.equal(error_code.fail, res.ret)

@@ -82,7 +82,7 @@ try {
             const initialCookies = await context.cookies(authUrl);
             assert(
                 (await context.cookies(origin + "/agent")).some(
-                    (item) => item.name === "skynet_session",
+                    (item) => item.name === "skynet_session_v1",
                 ),
             );
             for (const unrelated of [
@@ -91,12 +91,12 @@ try {
             ]) {
                 assert(
                     !(await context.cookies(unrelated)).some(
-                        (item) => item.name === "skynet_session",
+                        (item) => item.name === "skynet_session_v1",
                     ),
                 );
             }
             const sessionCookie = initialCookies.find(
-                (item) => item.name === "skynet_session",
+                (item) => item.name === "skynet_session_v1",
             );
             assert(sessionCookie);
             assert.equal(sessionCookie.httpOnly, true);
@@ -179,7 +179,7 @@ try {
             // 关闭旧标签页后，新标签页通过同源 HttpOnly Cookie 自动免登录，且不透明令牌保持不变。
             await launcher(other).waitFor();
             const resumedCookie = (await context.cookies(authUrl)).find(
-                (item) => item.name === "skynet_session",
+                (item) => item.name === "skynet_session_v1",
             );
             assert(
                 resumedCookie && resumedCookie.value === sessionCookie.value,
@@ -192,7 +192,7 @@ try {
                 .waitFor();
             assert.equal(
                 (await context.cookies(authUrl)).find(
-                    (item) => item.name === "skynet_session",
+                    (item) => item.name === "skynet_session_v1",
                 ),
                 undefined,
             );
@@ -201,7 +201,7 @@ try {
             await logout(other, username);
             assert.equal(
                 (await context.cookies(authUrl)).find(
-                    (item) => item.name === "skynet_session",
+                    (item) => item.name === "skynet_session_v1",
                 ),
                 undefined,
             );

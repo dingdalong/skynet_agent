@@ -130,7 +130,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     };
     const buildCookie = (value, maxAge) => {
         const parts = [
-            `skynet_session=${value}`,
+            `skynet_session_v1=${value}`,
             "Path=/",
             "HttpOnly",
             "SameSite=Strict",
@@ -199,7 +199,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         }
         const tokenValue = isBearer
             ? bearerToken
-            : parseCookie(req.headers.cookie, "skynet_session");
+            : parseCookie(req.headers.cookie, "skynet_session_v1");
         if (path === "/auth/logout") {
             if (tokenValue) {
                 sessions.delete(tokenValue);
@@ -301,7 +301,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     : null;
             const tokenValue =
                 bearerMatch?.[1] ??
-                parseCookie(request.headers.cookie, "skynet_session");
+                parseCookie(request.headers.cookie, "skynet_session_v1");
             const session = tokenValue ? sessions.get(tokenValue) : undefined;
             if (!session) {
                 socket.write(

@@ -208,7 +208,7 @@ local function persistent_auth_flow(connect, gateway_url)
     assert(type(login_cookie) == "string" and login_cookie:find("Path=/;", 1, true))
     assert(login_cookie:find("HttpOnly", 1, true))
     assert(login_cookie:find("SameSite=Strict", 1, true))
-    local first_cookie = assert(login_cookie:match("(skynet_session=%x+)"))
+    local first_cookie = assert(login_cookie:match("(skynet_session_v1=%x+)"))
 
     -- 跨站 Origin 携带 Cookie 被 403 拦截，同源 Origin 放行。
     assert(not pcall(connect, { Origin = "http://evil.example", Cookie = first_cookie }))

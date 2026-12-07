@@ -412,12 +412,11 @@ function Gateway:_serve(fd, addr)
         end
         user.connections[connection.id] = connection
         self.connections[connection.id] = connection
-        if socket.warning then
-            socket.warning(fd, function(_, size_kb)
-                self:_handle_write_warning(connection, size_kb)
-            end)
-        end
         log.info("gateway", "handshake", "connection=%s user=%s addr=%s", connection.id, connection.username, addr)
+    end
+
+    function handle.warning(_, size_kb)
+        self:_handle_write_warning(connection, size_kb)
     end
 
     function handle.message(_, message, kind)

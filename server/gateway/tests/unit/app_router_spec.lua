@@ -14,6 +14,8 @@ describe("gateway.app_router 应用目录与路由转发", function()
             connections = {},
             users = {},
             auth_store = {
+                has_dirty_permissions = function() return false end,
+                reconcile_permissions = function() return true end,
                 platform_request = function(_, session_id, name, args)
                     return { ret = error_code.succ, session_id = session_id, name = name, args = args }
                 end,
@@ -118,6 +120,9 @@ describe("gateway.app_router 应用目录与路由转发", function()
                         identity = identity,
                         body = body,
                     }
+                    if body == "draining" then
+                        return error_code.succ, nil, error_code.server_busy
+                    end
                     return error_code.succ, "reply:" .. body
                 end,
             },
@@ -150,6 +155,14 @@ describe("gateway.app_router 应用目录与路由转发", function()
         assert.are.equal(1, #app_requests)
         assert.are.equal("reply:hello", writes[1].body)
 
+        -- 路由表尚未撤回时，若远端 app_endpoint 已开始排空，应将 server_busy 透传为可重试的“应用服务已下线”。
+        writes = {}
+        router:handle_request(conn, user, 2, "echo", "draining")
+        assert.are.equal(2, #app_requests)
+        assert.are.equal(Frame.routing_error, writes[1].kind)
+        assert.are.equal(error_code.server_busy, writes[1].body.ret)
+        assert.are.equal("应用服务已下线", writes[1].body.message)
+
         assert.is_true(router:update("cluster-key", {
             epoch = "e1",
             revision = 2,
@@ -168,8 +181,8 @@ describe("gateway.app_router 应用目录与路由转发", function()
         }))
         assert.are.equal(1, #proxy_calls)
         writes = {}
-        router:handle_request(conn, user, 2, "echo", "blocked")
-        assert.are.equal(1, #app_requests)
+        router:handle_request(conn, user, 3, "echo", "blocked")
+        assert.are.equal(2, #app_requests)
         assert.are.equal(Frame.routing_error, writes[1].kind)
         assert.are.equal(error_code.server_busy, writes[1].body.ret)
 

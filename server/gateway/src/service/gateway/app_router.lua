@@ -213,8 +213,7 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
         return failed(error_code.server_busy, "应用服务已下线")
     end
     local auth_store = self.gateway.auth_store
-    if auth_store and auth_store.has_dirty_permissions
-        and auth_store:has_dirty_permissions(user.identity.username) then
+    if auth_store:has_dirty_permissions(user.identity.username) then
         if not auth_store:reconcile_permissions(user.identity.username) then
             return failed(error_code.call_fail, "用户权限尚未同步，请稍后重试")
         end
@@ -225,16 +224,20 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
         administrator = is_app_admin(user.permissions, app_id),
     }
     connection.targets[app_id] = app.generation
-    local code, result
+    local code, result, app_err
     if app.no_timeout then
-        code, result = rpc.call_no_timeout(app.address, "request", app.key, app.generation, request_identity, body)
+        code, result, app_err = rpc.call_no_timeout(app.address, "request", app.key, app.generation, request_identity,
+            body)
     else
-        code, result = rpc.call_timeout(APP_REQUEST_TIMEOUT_TICKS, app.address, "request",
+        code, result, app_err = rpc.call_timeout(APP_REQUEST_TIMEOUT_TICKS, app.address, "request",
             app.key, app.generation, request_identity, body)
     end
     if self.gateway.connections[connection.id] ~= connection then return end
     local current = self.apps[app_id]
     if connection.targets[app_id] ~= app.generation or not current or current.generation ~= app.generation then
+        return failed(error_code.server_busy, "应用服务已下线")
+    end
+    if code == error_code.succ and result == nil and app_err == error_code.server_busy then
         return failed(error_code.server_busy, "应用服务已下线")
     end
     if code ~= error_code.succ or type(result) ~= "string" then
