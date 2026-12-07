@@ -173,7 +173,7 @@ sequenceDiagram
     G-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
 ```
 
-`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头。WS 建连在 HTTP Upgrade 阶段直接校验 Cookie（`skynet_session_v1`，`Origin == Host` + `Sec-Fetch-Site`）或 Bearer 令牌（浏览器禁止 Bearer），验签并绑定在线用户和会话后返回 `101 Switching Protocols`；前置 Nginx 对 `/auth/` 与 `/agent` 按客户端 IP 做 `limit_req`（超限返 `429`），`.gateway` 内保留宽松全局 `resume` 兜底限流保护认证队列。
+`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头。WS 建连在 HTTP Upgrade 阶段直接校验 Cookie（`skynet_session_v1`，`Origin == Host` + `Sec-Fetch-Site`）或 Bearer 令牌（浏览器禁止 Bearer），验签并绑定在线用户和会话后返回 `101 Switching Protocols`；回环 `web-client` Nginx 对 `/auth/` 与 `/agent` 提供本机 Web 入口频率保护（超限返 `429`），`.gateway` 内保留宽松全局 `resume` 兜底限流保护认证队列，对外按客户端 IP 的细粒度限流由外部反向代理承担。
 
 普通登录不会自动创建账号。`.gateway` 内部不设后台定时协程：WS Upgrade 上线时若持久化会话距上次写库超 1 小时则顺延 `expires_at`（`POST /auth/resume` 仅只读校验，不写库）；在线热路径仅读内存会话与权限，不对已在线活跃连接强行踢出 30 天上限（超过上限仅在重新建连或续期时要求重新认证）；该会话最后一条连接断开或正常关服时回写一次最新 `expires_at` 并立刻从内存移除该会话（离线 0 残留）。登出、淘汰、改权限在写库后于同一 VM 内同步踢出连接或更新 `user.permissions` 并推送 `UserManagementChangedNtf`；若首次超管、公开注册开关或权限写入遇数据库超时结果未知，则记录脏标记并在数据库恢复后的下一次访问自动回读对账。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
 

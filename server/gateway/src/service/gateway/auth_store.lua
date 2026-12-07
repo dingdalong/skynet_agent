@@ -277,7 +277,7 @@ function AuthStore:_admit_password(username)
     return true
 end
 
--- 按来源 IP 的细粒度限流由前置反代（Nginx）承担；此处保留宽松全局兜底，防止海量冷连接/假令牌打满认证队列。
+-- 按来源 IP 的细粒度限流由部署前方的外部反向代理承担；此处保留宽松全局兜底，防止海量冷连接/假令牌打满认证队列。
 function AuthStore:_admit_resume()
     local now = skynet.now()
     if now >= self.resume_rate_after then

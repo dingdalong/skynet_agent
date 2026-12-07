@@ -28,7 +28,7 @@ map $uri $web_allow_origin {
     default "";
 }
 
-# 按客户端 IP 限制认证与 WebSocket 建连频率，避免单个来源耗尽 Gateway 全局兜底额度。
+# 回环 Web 入口的频率保护（仅监听 127.0.0.1，本机或 SSH 隧道流量共享此限额；对外按客户端 IP 限流由外部反向代理承担）。
 limit_req_zone $binary_remote_addr zone=skynet_auth:10m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=skynet_ws:10m rate=10r/s;
 
