@@ -362,8 +362,9 @@ export function Launchers({
     const landing = useLauncherMotion(
         root,
         reduceMotion,
-        JSON.stringify([layoutTier, desktop, dockPhaseKey, liftedApp?.id]),
+        JSON.stringify([desktop, dockPhaseKey, liftedApp?.id]),
         dockAnimatingGap,
+        layoutTier,
     );
     const byId = new Map(apps.map((app) => [app.id, app]));
     const move = (id: string, destination: Destination) => {

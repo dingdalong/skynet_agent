@@ -21,13 +21,20 @@ export function useLauncherMotion(
     reduceMotion: boolean,
     layoutKey: string,
     skipDockFlip = false,
+    resetKey = "",
 ) {
     const positions = useRef(new Map<string, Position>());
     const landing = useRef<LandingOrigin | null>(null);
     const wasSkippingDock = useRef(false);
+    const previousResetKey = useRef(resetKey);
     useLayoutEffect(() => {
         const screen = root.current;
         if (!screen) return;
+        const resetChanged = previousResetKey.current !== resetKey;
+        previousResetKey.current = resetKey;
+        if (resetChanged) {
+            landing.current = null;
+        }
         let justFinishedDockGap = wasSkippingDock.current && !skipDockFlip;
         wasSkippingDock.current = skipDockFlip;
         const measure = (animateChanges: boolean) => {
@@ -127,6 +134,7 @@ export function useLauncherMotion(
                             : undefined,
                     );
                 } else {
+                    animator.stop();
                     animator.set({ x: 0, y: 0 });
                 }
             }
@@ -136,13 +144,13 @@ export function useLauncherMotion(
                 positions.current.delete(id);
             }
         };
-        measure(true);
+        measure(!resetChanged);
         justFinishedDockGap = false;
         // On window resize, update stored coordinates without springing icons behind the edge.
         const observer = new ResizeObserver(() => measure(false));
         observer.observe(screen);
         return () => observer.disconnect();
-    }, [root, layoutKey, reduceMotion, skipDockFlip]);
+    }, [root, layoutKey, reduceMotion, skipDockFlip, resetKey]);
     useLayoutEffect(
         () => () => {
             for (const position of positions.current.values())
