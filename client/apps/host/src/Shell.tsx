@@ -70,9 +70,26 @@ function createWorkspaceStore(post: HostPost) {
     });
 }
 function report(error: unknown) {
-    window.dispatchEvent(
-        new CustomEvent("workspace:error", { detail: String(error) }),
+    const detail =
+        error instanceof Error && error.message ? error.message : String(error);
+    window.dispatchEvent(new CustomEvent("workspace:error", { detail }));
+}
+
+function syncThemeColorMeta(color: string) {
+    const metas = Array.from(
+        document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'),
     );
+    if (metas.length === 0) {
+        const meta = document.createElement("meta");
+        meta.name = "theme-color";
+        meta.content = color;
+        document.head.append(meta);
+        return;
+    }
+    const [primary, ...rest] = metas;
+    primary.removeAttribute("media");
+    primary.content = color;
+    for (const extra of rest) extra.remove();
 }
 function ShellErrorToast() {
     const showToast = useToast();
@@ -184,6 +201,10 @@ export function WorkspaceShell({
         document.documentElement.dataset.reduceMotion = String(
             preferences.reduceMotion,
         );
+        document.documentElement.toggleAttribute(
+            "data-astryx-reduced-motion",
+            preferences.reduceMotion,
+        );
         if (snapshot.capabilities?.platform) {
             document.documentElement.dataset.platform =
                 snapshot.capabilities.platform;
@@ -203,6 +224,10 @@ export function WorkspaceShell({
             const mode = dark ? "dark" : "light";
             const desktop = snapshot.workspace.mode !== "apps";
             const background = hostTheme[mode].background;
+            const chrome = desktop
+                ? tokens.wallpapers[preferences.wallpaper][mode]
+                : [background];
+            syncThemeColorMeta(chrome[0]);
             const rects = (selector: string) =>
                 Array.from(document.querySelectorAll(selector), (element) =>
                     element.getBoundingClientRect(),
@@ -215,9 +240,7 @@ export function WorkspaceShell({
                 frames,
                 revision: snapshot.revision,
                 background,
-                chrome: desktop
-                    ? tokens.wallpapers[preferences.wallpaper][mode]
-                    : [background],
+                chrome,
                 lightStatus: dark,
                 overlays,
                 modal,

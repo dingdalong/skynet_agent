@@ -24,6 +24,7 @@ public enum AppPresentation {
                     root.dataset.astryxTheme = "neutral";
                     if (preferences.appearance !== "system") root.dataset.theme = preferences.appearance;
                     root.dataset.reduceMotion = String(preferences.reduceMotion);
+                    root.toggleAttribute("data-astryx-reduced-motion", Boolean(preferences.reduceMotion));
                 })();
                 """,
             injectionTime: .atDocumentStart, forMainFrameOnly: true)

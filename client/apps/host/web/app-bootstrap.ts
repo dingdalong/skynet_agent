@@ -28,6 +28,10 @@
                     : "light"
                 : appearance;
         root.dataset.reduceMotion = String(reduceMotion);
+        root.toggleAttribute(
+            "data-astryx-reduced-motion",
+            Boolean(reduceMotion),
+        );
     };
     applyTheme();
     media.addEventListener("change", applyTheme);

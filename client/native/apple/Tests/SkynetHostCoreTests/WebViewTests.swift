@@ -334,6 +334,9 @@ final class WebViewTests: XCTestCase {
 
         // 1. First-run registration and the initialized Gateway login.
         try await until(
+            "document.documentElement.dataset.reduceMotion === 'true' && document.documentElement.hasAttribute('data-astryx-reduced-motion') && document.querySelectorAll('meta[name=\"theme-color\"]').length === 1",
+            message: "Reduced motion Astryx mark and dynamic theme-color synced on mount")
+        try await until(
             """
             (() => {
                 const key = document.querySelector('#gateway-bootstrap-key');

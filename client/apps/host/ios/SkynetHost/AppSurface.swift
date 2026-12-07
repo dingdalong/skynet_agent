@@ -34,7 +34,7 @@ final class AppSurface: UIView, WKNavigationDelegate {
     let toolbar = SurfaceToolbar()
     private(set) var web: WKWebView?
     private var cover: UIView?
-    private var blurOverlay: UIVisualEffectView?
+    private var blurOverlay: UIView?
     var onFailure: ((String) -> Void)?
     var onPreview: ((String) -> Void)?
     var onRequestLogout: (() -> Void)?
@@ -301,31 +301,42 @@ final class AppSurface: UIView, WKNavigationDelegate {
         else { return }
         let duration = min(revealDurationMs, 400) / 1000
         blurOverlay?.removeFromSuperview()
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
-        blur.frame = bounds
-        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        blur.isUserInteractionEnabled = false
-        blur.alpha = 1
-        let gradient = CAGradientLayer()
-        gradient.frame = blur.bounds
-        gradient.colors = [
-            UIColor.black.withAlphaComponent(0.14).cgColor,
-            UIColor.black.withAlphaComponent(0.04).cgColor,
-            UIColor.black.withAlphaComponent(0.11).cgColor,
-        ]
-        gradient.locations = [0, 0.45, 1]
-        blur.contentView.layer.addSublayer(gradient)
-        addSubview(blur)
-        blurOverlay = blur
+        let veil: UIView
+        if UIAccessibility.isReduceTransparencyEnabled {
+            let solid = UIView(frame: bounds)
+            solid.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            solid.isUserInteractionEnabled = false
+            solid.backgroundColor = backgroundColor
+            solid.alpha = 1
+            veil = solid
+        } else {
+            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+            blur.frame = bounds
+            blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            blur.isUserInteractionEnabled = false
+            blur.alpha = 1
+            let gradient = CAGradientLayer()
+            gradient.frame = blur.bounds
+            gradient.colors = [
+                UIColor.black.withAlphaComponent(0.14).cgColor,
+                UIColor.black.withAlphaComponent(0.04).cgColor,
+                UIColor.black.withAlphaComponent(0.11).cgColor,
+            ]
+            gradient.locations = [0, 0.45, 1]
+            blur.contentView.layer.addSublayer(gradient)
+            veil = blur
+        }
+        addSubview(veil)
+        blurOverlay = veil
         alpha = 0.55
         UIView.animate(
             withDuration: duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction]
         ) {
             self.alpha = 1
-            blur.alpha = 0
-        } completion: { [weak self, weak blur] _ in
-            blur?.removeFromSuperview()
-            if self?.blurOverlay === blur { self?.blurOverlay = nil }
+            veil.alpha = 0
+        } completion: { [weak self, weak veil] _ in
+            veil?.removeFromSuperview()
+            if self?.blurOverlay === veil { self?.blurOverlay = nil }
         }
     }
 

@@ -31,22 +31,51 @@ export function HostUnavailable({
     const label = labels[state];
     return (
         <Theme theme={neutralTheme} mode="system">
-            <Center height="100dvh">
-                <Card>
-                    <VStack gap={4}>
-                        <Heading level={1}>{label.title}</Heading>
-                        <Text>{label.body}</Text>
-                        {state !== "unsupported" && (
-                            <Button
-                                label={
-                                    state === "occupied" ? "重试" : "重新载入"
-                                }
-                                onClick={retry}
-                            />
-                        )}
-                    </VStack>
-                </Card>
-            </Center>
+            <VStack
+                as="main"
+                height="100dvh"
+                width="100%"
+                isScrollable
+                style={{
+                    minHeight: 0,
+                    overscrollBehavior: "contain",
+                    backgroundColor: "var(--color-background-body)",
+                }}
+            >
+                <Center
+                    axis="both"
+                    width="100%"
+                    padding={4}
+                    style={{
+                        flex: "1 0 auto",
+                        paddingTop:
+                            "max(var(--spacing-4), env(safe-area-inset-top, 0px))",
+                        paddingBottom:
+                            "max(var(--spacing-4), env(safe-area-inset-bottom, 0px))",
+                        paddingInlineStart:
+                            "max(var(--spacing-4), env(safe-area-inset-left, 0px))",
+                        paddingInlineEnd:
+                            "max(var(--spacing-4), env(safe-area-inset-right, 0px))",
+                    }}
+                >
+                    <Card padding={5} width="100%" style={{ maxWidth: 420 }}>
+                        <VStack gap={4}>
+                            <Heading level={1}>{label.title}</Heading>
+                            <Text>{label.body}</Text>
+                            {state !== "unsupported" && (
+                                <Button
+                                    label={
+                                        state === "occupied"
+                                            ? "重试"
+                                            : "重新载入"
+                                    }
+                                    onClick={retry}
+                                />
+                            )}
+                        </VStack>
+                    </Card>
+                </Center>
+            </VStack>
         </Theme>
     );
 }

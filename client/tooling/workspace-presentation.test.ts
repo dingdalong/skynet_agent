@@ -19,6 +19,7 @@ import {
     parseServerAddress,
     splitRatioPercentages,
     validateLoginInput,
+    validateUsername,
 } from "../packages/workspace/src/presentation";
 import { collectShellOverlays } from "../packages/workspace/src/overlays";
 
@@ -602,5 +603,27 @@ describe("workspace presentation", () => {
             height: 240,
             capture: true,
         });
+    });
+
+    it("validates usernames against server 1-32 code-point and control-char rules", () => {
+        expect(validateUsername("   ")).toBe("请输入用户名");
+        expect(validateUsername("a".repeat(32))).toBeUndefined();
+        expect(validateUsername("测".repeat(32))).toBeUndefined();
+        expect(validateUsername("🦊".repeat(32))).toBeUndefined();
+        expect(validateUsername("a".repeat(33))).toBe(
+            "用户名长度不能超过 32 个字符",
+        );
+        expect(validateUsername("bad\u0007name")).toBe(
+            "用户名不能包含控制字符",
+        );
+        expect(validateUsername("bad\u007fname")).toBe(
+            "用户名不能包含控制字符",
+        );
+        const loginCheck = validateLoginInput(
+            "127.0.0.1:18787",
+            "a".repeat(33),
+        );
+        expect(loginCheck.valid).toBe(false);
+        expect(loginCheck.errors.username).toBe("用户名长度不能超过 32 个字符");
     });
 });

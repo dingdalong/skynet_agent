@@ -61,7 +61,6 @@ export class AppSurface {
             border: "0",
             display: "block",
             colorScheme: "normal",
-            transformOrigin: "center center",
         });
         this.renderVisibility();
         layer.append(this.frame);
@@ -195,11 +194,11 @@ export class AppSurface {
         this.frame.animate(
             [
                 {
-                    filter: "blur(14px) brightness(0.93) drop-shadow(0 12px 28px rgba(0, 0, 0, 0.18))",
-                    opacity: 0.55,
+                    filter: "blur(4px) brightness(0.97)",
+                    opacity: 0.6,
                 },
                 {
-                    filter: "blur(0px) brightness(1) drop-shadow(0 0 0 rgba(0, 0, 0, 0))",
+                    filter: "blur(0px) brightness(1)",
                     opacity: 1,
                 },
             ],
@@ -213,11 +212,6 @@ export class AppSurface {
     private renderVisibility() {
         const shown = this.#active && this.#ready;
         this.frame.style.visibility = this.#active ? "visible" : "hidden";
-        this.frame.style.transition =
-            this.#snapshot?.preferences.reduceMotion ||
-            matchMedia("(prefers-reduced-motion: reduce)").matches
-                ? "none"
-                : "opacity 140ms ease";
         this.frame.style.opacity = shown ? "1" : "0";
         this.frame.style.pointerEvents =
             shown && !this.#blocked ? "auto" : "none";

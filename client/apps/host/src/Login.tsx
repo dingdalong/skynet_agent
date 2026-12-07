@@ -187,6 +187,7 @@ export function Login({
             style={{
                 backgroundColor: "var(--color-background-body)",
                 minHeight: 0,
+                overscrollBehavior: "contain",
             }}
         >
             <Center
@@ -196,7 +197,13 @@ export function Login({
                 style={{
                     flex: "1 0 auto",
                     paddingTop:
-                        "max(var(--spacing-6), var(--window-controls-height, 0px))",
+                        "max(var(--spacing-6), var(--window-controls-height, 0px), var(--safe-area-top, env(safe-area-inset-top, 0px)))",
+                    paddingBottom:
+                        "max(var(--spacing-6), var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
+                    paddingInlineStart:
+                        "max(var(--spacing-6), var(--safe-area-left, env(safe-area-inset-left, 0px)))",
+                    paddingInlineEnd:
+                        "max(var(--spacing-6), var(--safe-area-right, env(safe-area-inset-right, 0px)))",
                 }}
             >
                 <VStack
@@ -239,6 +246,10 @@ export function Login({
                                         color="secondary"
                                         size="sm"
                                         justify="center"
+                                        style={{
+                                            maxWidth: "100%",
+                                            overflowWrap: "anywhere",
+                                        }}
                                     >
                                         {auth?.username
                                             ? `已保留 ${auth.username} 的本地登录状态`
@@ -254,12 +265,18 @@ export function Login({
                                         "请检查网络或服务器状态后重试。"
                                     }
                                     container="card"
+                                    data-selectable="true"
                                 />
                                 {auth?.url && !gateway.isFixed && (
                                     <Text
                                         color="secondary"
                                         size="sm"
                                         justify="center"
+                                        data-selectable="true"
+                                        style={{
+                                            maxWidth: "100%",
+                                            overflowWrap: "anywhere",
+                                        }}
                                     >
                                         服务器地址 {auth.url}
                                     </Text>
@@ -430,6 +447,7 @@ export function Login({
                                         title="账号操作未完成"
                                         description={error}
                                         container="card"
+                                        data-selectable="true"
                                     />
                                 ) : auth?.message ? (
                                     <Banner
@@ -437,11 +455,20 @@ export function Login({
                                         title="请重新登录"
                                         description={auth.message}
                                         container="card"
+                                        data-selectable="true"
                                     />
                                 ) : null}
                                 <FormLayout defaultOptionality="required">
                                     {gateway.isFixed ? (
-                                        <Text>服务器地址 {gateway.url}</Text>
+                                        <Text
+                                            data-selectable="true"
+                                            style={{
+                                                maxWidth: "100%",
+                                                overflowWrap: "anywhere",
+                                            }}
+                                        >
+                                            服务器地址 {gateway.url}
+                                        </Text>
                                     ) : (
                                         <TextInput
                                             ref={urlRef}
@@ -450,6 +477,9 @@ export function Login({
                                             htmlName="url"
                                             type="text"
                                             inputMode="url"
+                                            enterKeyHint={
+                                                connecting ? "go" : "next"
+                                            }
                                             size="lg"
                                             isRequired
                                             isDisabled={busy}
@@ -515,6 +545,7 @@ export function Login({
                                                 isDisabled={busy}
                                                 id="gateway-username"
                                                 htmlName="username"
+                                                enterKeyHint="next"
                                                 size="lg"
                                                 value={username}
                                                 placeholder="输入用户名"
@@ -610,6 +641,11 @@ export function Login({
                                                                 ? "new-password"
                                                                 : "current-password"
                                                         }
+                                                        enterKeyHint={
+                                                            needsAdmin
+                                                                ? "next"
+                                                                : "go"
+                                                        }
                                                         autoCapitalize="none"
                                                         hasAutoCorrect={false}
                                                         hasSpellCheck={false}
@@ -682,6 +718,7 @@ export function Login({
                                                             );
                                                         }}
                                                         autoComplete="one-time-code"
+                                                        enterKeyHint="go"
                                                         hasAutoCorrect={false}
                                                         autoCapitalize="none"
                                                         status={

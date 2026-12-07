@@ -98,14 +98,21 @@ export function AppBoundary({ children }: { children: ReactNode }) {
     useEffect(() => installAutoHideScrollbars(), []);
     useEffect(() => installNativeInteraction(), []);
     useLayoutEffect(() => {
-        document.documentElement.dataset.reduceMotion = String(
-            snapshot?.preferences.reduceMotion ?? false,
+        const reduceMotion = snapshot?.preferences.reduceMotion ?? false;
+        document.documentElement.dataset.reduceMotion = String(reduceMotion);
+        document.documentElement.toggleAttribute(
+            "data-astryx-reduced-motion",
+            reduceMotion,
         );
         if (snapshot?.capabilities?.platform) {
             document.documentElement.dataset.platform =
                 snapshot.capabilities.platform;
         }
-    }, [snapshot?.preferences.reduceMotion, snapshot?.capabilities?.platform]);
+    }, [
+        snapshot?.preferences.reduceMotion,
+        snapshot?.preferences.appearance,
+        snapshot?.capabilities?.platform,
+    ]);
     return (
         <Theme
             theme={neutralTheme}

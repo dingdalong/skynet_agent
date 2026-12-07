@@ -6,6 +6,10 @@ private final class LaunchVeilView: NSVisualEffectView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+private final class SolidLaunchVeilView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class WeakHandler: NSObject, WKScriptMessageHandler {
     weak var target: AppSurface?
     init(_ target: AppSurface) { self.target = target }
@@ -57,7 +61,7 @@ final class AppSurface: NSView, WKNavigationDelegate {
     let toolbar = SurfaceToolbar()
     private(set) var web: WKWebView?
     private var cover: NSView?
-    private var blurOverlay: NSVisualEffectView?
+    private var blurOverlay: NSView?
     private var readinessTimeout: DispatchWorkItem?
     private var lease: UUID?
     private var session = UUID()
@@ -405,37 +409,48 @@ final class AppSurface: NSView, WKNavigationDelegate {
             targetLayer.add(fade, forKey: "surface.open")
         }
         blurOverlay?.removeFromSuperview()
-        let blur = LaunchVeilView(frame: bounds)
-        blur.autoresizingMask = [.width, .height]
-        blur.material = .hudWindow
-        blur.blendingMode = .withinWindow
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.alphaValue = 1
+        let veil: NSView
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            let solid = SolidLaunchVeilView(frame: bounds)
+            solid.autoresizingMask = [.width, .height]
+            solid.wantsLayer = true
+            solid.layer?.backgroundColor = NSColor(hex: backgroundHex).cgColor
+            solid.alphaValue = 1
+            veil = solid
+        } else {
+            let blur = LaunchVeilView(frame: bounds)
+            blur.autoresizingMask = [.width, .height]
+            blur.material = .hudWindow
+            blur.blendingMode = .withinWindow
+            blur.state = .active
+            blur.wantsLayer = true
+            blur.alphaValue = 1
 
-        let shade = NSView(frame: blur.bounds)
-        shade.autoresizingMask = [.width, .height]
-        let gradient = CAGradientLayer()
-        gradient.frame = blur.bounds
-        gradient.colors = [
-            NSColor.black.withAlphaComponent(0.14).cgColor,
-            NSColor.black.withAlphaComponent(0.04).cgColor,
-            NSColor.black.withAlphaComponent(0.11).cgColor,
-        ]
-        gradient.locations = [0, 0.45, 1]
-        shade.layer = gradient
-        shade.wantsLayer = true
-        blur.addSubview(shade)
+            let shade = NSView(frame: blur.bounds)
+            shade.autoresizingMask = [.width, .height]
+            let gradient = CAGradientLayer()
+            gradient.frame = blur.bounds
+            gradient.colors = [
+                NSColor.black.withAlphaComponent(0.14).cgColor,
+                NSColor.black.withAlphaComponent(0.04).cgColor,
+                NSColor.black.withAlphaComponent(0.11).cgColor,
+            ]
+            gradient.locations = [0, 0.45, 1]
+            shade.layer = gradient
+            shade.wantsLayer = true
+            blur.addSubview(shade)
+            veil = blur
+        }
 
-        addSubview(blur)
-        blurOverlay = blur
+        addSubview(veil)
+        blurOverlay = veil
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration
             context.timingFunction = timing
-            blur.animator().alphaValue = 0
-        } completionHandler: { [weak self, weak blur] in
-            blur?.removeFromSuperview()
-            if self?.blurOverlay === blur { self?.blurOverlay = nil }
+            veil.animator().alphaValue = 0
+        } completionHandler: { [weak self, weak veil] in
+            veil?.removeFromSuperview()
+            if self?.blurOverlay === veil { self?.blurOverlay = nil }
         }
     }
 

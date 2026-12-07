@@ -169,6 +169,24 @@ export type LoginValidation = {
     };
 };
 
+export function validateUsername(rawUsername: string): string | undefined {
+    const username = rawUsername.trim();
+    if (!username) {
+        return "请输入用户名";
+    }
+    const chars = Array.from(username);
+    if (chars.length > 32) {
+        return "用户名长度不能超过 32 个字符";
+    }
+    for (const ch of chars) {
+        const code = ch.codePointAt(0) ?? 0;
+        if (code <= 0x1f || code === 0x7f) {
+            return "用户名不能包含控制字符";
+        }
+    }
+    return undefined;
+}
+
 export function validateLoginInput(
     rawUrl: string,
     rawUsername: string,
@@ -181,8 +199,9 @@ export function validateLoginInput(
     if (!parsed.ok) {
         errors.url = parsed.error;
     }
-    if (!username) {
-        errors.username = "请输入用户名";
+    const usernameError = validateUsername(rawUsername);
+    if (usernameError) {
+        errors.username = usernameError;
     }
     return {
         valid: !errors.url && !errors.username,
