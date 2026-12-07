@@ -19,6 +19,7 @@ import {
     Toolbar,
     VStack,
 } from "@astryxdesign/core";
+import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
     ArrowRightStartOnRectangleIcon,
     Cog6ToothIcon,
@@ -41,12 +42,12 @@ import {
     type Destination,
     type LauncherArea,
 } from "./launcherLayout";
-import { formatServerHost } from "./presentation";
+import { dockMetrics, formatServerHost } from "./presentation";
 import { useLauncherMotion } from "./useLauncherMotion";
 import "./launcher.css";
 
 const launcherIconSize = 60;
-const dockSlotHalfGap = 6;
+const touchHoldDelayMs = 220;
 
 export function AppArtwork({
     app,
@@ -79,14 +80,43 @@ export function AppArtwork({
 }
 
 type Placement = Destination & { id: string };
+type PointerSample = { x: number; y: number; t: number };
 type Gesture = {
     app: AppSummary;
     pointer: number;
+    pointerType: string;
+    docked: boolean;
+    startX: number;
+    startY: number;
     x: number;
     y: number;
     centerAt: ReturnType<typeof launcherDragCenter>;
     active: boolean;
+    armed: boolean;
+    holdTimer?: number;
+    samples: PointerSample[];
 };
+
+function computeReleaseVelocity(samples: PointerSample[]): {
+    vx: number;
+    vy: number;
+} {
+    if (samples.length < 2) return { vx: 0, vy: 0 };
+    const last = samples[samples.length - 1];
+    let first = samples[0];
+    for (let i = samples.length - 2; i >= 0; i -= 1) {
+        first = samples[i];
+        if (last.t - first.t >= 60) break;
+    }
+    const dt = (last.t - first.t) / 1000;
+    if (dt < 0.008 || last.t - samples[samples.length - 2].t > 100) {
+        return { vx: 0, vy: 0 };
+    }
+    return {
+        vx: Math.max(-2400, Math.min(2400, (last.x - first.x) / dt)),
+        vy: Math.max(-2400, Math.min(2400, (last.y - first.y) / dt)),
+    };
+}
 type DockSlotPhase =
     "entering" | "opening" | "present" | "leaving-hold" | "leaving";
 type DockSlot = { id: string; phase: DockSlotPhase };
@@ -156,16 +186,55 @@ export function Launchers({
     const hasSettings = apps.some((entry) => entry.id === "settings");
     const root = useRef<HTMLElement>(null);
     const dockRowRef = useRef<HTMLElement>(null);
+    const previewRef = useRef<HTMLDivElement>(null);
+    const liftedPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+    const placementRef = useRef<Placement | null>(null);
     const gesture = useRef<Gesture | null>(null);
     const suppressClick = useRef(false);
-    const [placement, setPlacement] = useState<Placement | null>(null);
-    const [lifted, setLifted] = useState<{
-        app: AppSummary;
-        x: number;
-        y: number;
-    } | null>(null);
+    const [placement, setPlacementState] = useState<Placement | null>(null);
+    const [liftedApp, setLiftedApp] = useState<AppSummary | null>(null);
     const [notice, setNotice] = useState("");
     const [dockRowWidth, setDockRowWidth] = useState(0);
+
+    const setPlacement = (
+        next:
+            | Placement
+            | null
+            | ((previous: Placement | null) => Placement | null),
+    ) => {
+        if (typeof next === "function") {
+            setPlacementState((previous) => {
+                const resolved = next(previous);
+                placementRef.current = resolved;
+                return resolved;
+            });
+            return;
+        }
+        const prev = placementRef.current;
+        if (
+            prev?.id === next?.id &&
+            prev?.area === next?.area &&
+            prev?.before === next?.before
+        ) {
+            return;
+        }
+        placementRef.current = next;
+        setPlacementState(next);
+    };
+
+    const syncPreviewTransform = (x: number, y: number) => {
+        liftedPosRef.current = { x, y };
+        if (previewRef.current) {
+            previewRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+        }
+    };
+
+    useLayoutEffect(() => {
+        if (liftedApp && previewRef.current) {
+            const { x, y } = liftedPosRef.current;
+            previewRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+        }
+    }, [liftedApp]);
 
     const layout = placement
         ? previewPlacement(workspace, placement.id, placement)
@@ -174,9 +243,9 @@ export function Launchers({
         ? [...workspace.desktop, ...workspace.dock]
         : layout.desktop;
 
-    const systemReduceMotion =
-        typeof matchMedia === "function" &&
-        matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const systemReduceMotion = useMediaQuery(
+        "(prefers-reduced-motion: reduce)",
+    );
     const reduceMotion = preferences.reduceMotion || systemReduceMotion;
 
     const [dockSlots, setDockSlots] = useState<DockSlot[]>(() =>
@@ -227,7 +296,7 @@ export function Launchers({
             (slot) => slot.phase === "opening" || slot.phase === "leaving",
         );
         if (!hasTransitioning) return;
-        const timer = window.setTimeout(() => {
+        const settle = () => {
             setDockSlots((previous) =>
                 previous
                     .filter((slot) => slot.phase !== "leaving")
@@ -237,10 +306,44 @@ export function Launchers({
                             : slot,
                     ),
             );
-        }, 260);
-        return () => window.clearTimeout(timer);
+        };
+        if (reduceMotion) {
+            settle();
+            return;
+        }
+        const dockEl = dockRowRef.current;
+        let settled = false;
+        const finishSettle = () => {
+            if (settled) return;
+            settled = true;
+            settle();
+        };
+        const onTransitionEnd = (event: TransitionEvent) => {
+            if (
+                event.propertyName === "width" &&
+                event.target instanceof Element &&
+                event.target.hasAttribute("data-dock-slot")
+            ) {
+                finishSettle();
+            }
+        };
+        dockEl?.addEventListener("transitionend", onTransitionEnd);
+        const timer = window.setTimeout(finishSettle, 320);
+        return () => {
+            dockEl?.removeEventListener("transitionend", onTransitionEnd);
+            window.clearTimeout(timer);
+        };
         // eslint-disable-next-line react-hooks/exhaustive-deps -- dockPhaseKey captures every slot phase transition
-    }, [dockPhaseKey]);
+    }, [dockPhaseKey, reduceMotion]);
+
+    useEffect(
+        () => () => {
+            if (gesture.current?.holdTimer) {
+                window.clearTimeout(gesture.current.holdTimer);
+            }
+        },
+        [],
+    );
 
     useLayoutEffect(() => {
         const row = dockRowRef.current;
@@ -257,26 +360,15 @@ export function Launchers({
         dockSlots.filter((slot) => slot.phase !== "leaving").length,
     );
     // Shrink Dock tiles automatically when many apps are pinned, just like macOS Dock,
-    // so the Dock never overflows or shows scrollbars.
-    const dockIconSize =
-        dockRowWidth > 0
-            ? Math.max(
-                  36,
-                  Math.min(
-                      launcherIconSize,
-                      Math.floor(
-                          (dockRowWidth - 20 - visibleDockCount * 12) /
-                              visibleDockCount,
-                      ),
-                  ),
-              )
-            : launcherIconSize;
+    // so the Dock never overflows or shows scrollbars even at 320px.
+    const { iconSize: dockIconSize, slotHalfGap: dockSlotHalfGap } =
+        dockMetrics(dockRowWidth, visibleDockCount, launcherIconSize);
 
     const dockAnimatingGap = dockSlots.some((slot) => slot.phase !== "present");
     const landing = useLauncherMotion(
         root,
-        preferences.reduceMotion,
-        JSON.stringify([desktop, dockPhaseKey, lifted?.app.id]),
+        reduceMotion,
+        JSON.stringify([desktop, dockPhaseKey, liftedApp?.id]),
         dockAnimatingGap,
     );
     const byId = new Map(apps.map((app) => [app.id, app]));
@@ -323,38 +415,82 @@ export function Launchers({
         );
         return { area, before: insertionBefore(slots, id, x, y) };
     };
+    const activateGesture = (source: Gesture) => {
+        if (source.active) return;
+        if (source.holdTimer) {
+            window.clearTimeout(source.holdTimer);
+            source.holdTimer = undefined;
+        }
+        try {
+            root.current?.setPointerCapture(source.pointer);
+        } catch {
+            // Synthetic test events may not have an active pointer id.
+        }
+        suppressClick.current = true;
+        source.active = true;
+        const center = source.centerAt(source.x, source.y);
+        syncPreviewTransform(center.x, center.y);
+        setLiftedApp(source.app);
+    };
     const follow = (event: PointerEvent<HTMLElement>) => {
         const source = gesture.current;
         if (!source || source.pointer !== event.pointerId) return;
         if (!source.active) {
-            if (
-                Math.hypot(event.clientX - source.x, event.clientY - source.y) <
-                8
-            )
+            const moved = Math.hypot(
+                event.clientX - source.startX,
+                event.clientY - source.startY,
+            );
+            if (!source.armed) {
+                // Touch gesture moved before hold armed: cancel drag so vertical scrolling wins.
+                if (moved >= 8) {
+                    if (source.holdTimer) {
+                        window.clearTimeout(source.holdTimer);
+                    }
+                    gesture.current = null;
+                }
                 return;
-            root.current!.setPointerCapture(source.pointer);
-            suppressClick.current = true;
-            source.active = true;
+            }
+            if (moved < 8) return;
+            source.x = event.clientX;
+            source.y = event.clientY;
+            activateGesture(source);
         }
         source.x = event.clientX;
         source.y = event.clientY;
-        setLifted({ app: source.app, ...source.centerAt(source.x, source.y) });
+        const center = source.centerAt(source.x, source.y);
+        source.samples.push({
+            x: center.x,
+            y: center.y,
+            t: event.timeStamp || performance.now(),
+        });
+        if (source.samples.length > 6) source.samples.shift();
+        syncPreviewTransform(center.x, center.y);
         const target = destinationAt(source.app.id, source.x, source.y);
         setPlacement(target ? { id: source.app.id, ...target } : null);
     };
     const finish = (commit: boolean, x?: number, y?: number) => {
         const source = gesture.current;
         if (!source) return;
+        if (source.holdTimer) {
+            window.clearTimeout(source.holdTimer);
+            source.holdTimer = undefined;
+        }
         gesture.current = null;
         if (!source.active) return;
         const pointerX = x ?? source.x;
         const pointerY = y ?? source.y;
         const id = source.app.id;
-        landing.current = { id, ...source.centerAt(pointerX, pointerY) };
+        const { vx, vy } = computeReleaseVelocity(source.samples);
+        landing.current = {
+            id,
+            ...source.centerAt(pointerX, pointerY),
+            vx,
+            vy,
+        };
         const target = commit && destinationAt(id, pointerX, pointerY);
         if (target) move(id, target);
         else setPlacement(null);
-        setLifted(null);
+        setLiftedApp(null);
         if (root.current?.hasPointerCapture(source.pointer))
             root.current.releasePointerCapture(source.pointer);
     };
@@ -392,10 +528,12 @@ export function Launchers({
                 <VStack
                     as={docked ? "div" : "label"}
                     align="center"
+                    width={docked ? undefined : "100%"}
                     gap={docked ? 1 : 2}
                     style={{
+                        minWidth: 0,
                         visibility:
-                            lifted?.app.id === id ||
+                            liftedApp?.id === id ||
                             isLeaving ||
                             slotPhase === "entering"
                                 ? "hidden"
@@ -414,7 +552,11 @@ export function Launchers({
                         style={{
                             height: size,
                             padding: 0,
-                            touchAction: embedded ? undefined : "none",
+                            touchAction: embedded
+                                ? undefined
+                                : docked
+                                  ? "none"
+                                  : "pan-y",
                         }}
                         onPointerDownCapture={(event) => {
                             if (
@@ -425,9 +567,15 @@ export function Launchers({
                             )
                                 return;
                             suppressClick.current = false;
-                            gesture.current = {
+                            const needsHold =
+                                !docked && event.pointerType === "touch";
+                            const nextGesture: Gesture = {
                                 app,
                                 pointer: event.pointerId,
+                                pointerType: event.pointerType,
+                                docked,
+                                startX: event.clientX,
+                                startY: event.clientY,
                                 x: event.clientX,
                                 y: event.clientY,
                                 centerAt: launcherDragCenter(
@@ -437,10 +585,29 @@ export function Launchers({
                                     size,
                                 ),
                                 active: false,
+                                armed: !needsHold,
+                                samples: [],
                             };
-                            event.currentTarget.setPointerCapture(
-                                event.pointerId,
-                            );
+                            gesture.current = nextGesture;
+                            if (needsHold) {
+                                nextGesture.holdTimer = window.setTimeout(
+                                    () => {
+                                        if (gesture.current !== nextGesture)
+                                            return;
+                                        nextGesture.armed = true;
+                                        activateGesture(nextGesture);
+                                    },
+                                    touchHoldDelayMs,
+                                );
+                            } else {
+                                try {
+                                    event.currentTarget.setPointerCapture(
+                                        event.pointerId,
+                                    );
+                                } catch {
+                                    // Synthetic pointer events in tests may not have an active pointer id.
+                                }
+                            }
                         }}
                         onClick={(event) => {
                             if (event.detail === 0 || !suppressClick.current)
@@ -462,7 +629,13 @@ export function Launchers({
                             }}
                         />
                     ) : (
-                        <Text maxLines={1}>{app.name}</Text>
+                        <Text
+                            maxLines={1}
+                            style={{ maxWidth: "100%" }}
+                            justify="center"
+                        >
+                            {app.name}
+                        </Text>
                     )}
                 </VStack>
             </VStack>
@@ -503,6 +676,7 @@ export function Launchers({
             {!embedded && (
                 <Toolbar
                     label="桌面"
+                    data-single-row-toolbar=""
                     style={{
                         paddingBlockStart:
                             "var(--safe-area-top, env(safe-area-inset-top, 0px))",
@@ -546,13 +720,17 @@ export function Launchers({
                         </HStack>
                     }
                     endContent={
-                        <HStack align="center" gap={1.5}>
+                        <HStack
+                            align="center"
+                            gap={1.5}
+                            style={{ minWidth: 0, maxWidth: "100%" }}
+                        >
                             <IconButton
                                 icon={<Icon icon={RectangleStackIcon} />}
                                 label="后台应用"
                                 tooltip={
                                     workspace.recent.length
-                                        ? `后台应用（${workspace.recent.length} 个运行中）`
+                                        ? `后台应用（${workspace.recent.length.toLocaleString("zh-CN")} 个运行中）`
                                         : "后台应用"
                                 }
                                 variant="ghost"
@@ -566,6 +744,12 @@ export function Launchers({
                                         label: snapshot.user.username,
                                         variant: "ghost",
                                         size: "sm",
+                                        style: {
+                                            maxWidth: compact
+                                                ? "min(160px, 46vw)"
+                                                : "220px",
+                                            minWidth: 0,
+                                        },
                                         icon: (
                                             <Avatar
                                                 name={snapshot.user.username}
@@ -586,15 +770,19 @@ export function Launchers({
                                             >
                                                 {snapshot.user.username}
                                             </Text>
-                                            <Text
-                                                size="xsm"
-                                                color="secondary"
-                                                maxLines={1}
-                                            >
-                                                {formatServerHost(
-                                                    snapshot.user.url,
-                                                )}
-                                            </Text>
+                                            {formatServerHost(
+                                                snapshot.user.url,
+                                            ) && (
+                                                <Text
+                                                    size="xsm"
+                                                    color="secondary"
+                                                    maxLines={1}
+                                                >
+                                                    {formatServerHost(
+                                                        snapshot.user.url,
+                                                    )}
+                                                </Text>
+                                            )}
                                         </VStack>
                                     }
                                     items={[
@@ -685,7 +873,11 @@ export function Launchers({
                     align="center"
                     paddingBlock={4}
                     isScrollable
-                    style={{ flex: 1, minHeight: 0 }}
+                    style={{
+                        flex: 1,
+                        minHeight: 0,
+                        overscrollBehavior: "contain",
+                    }}
                     data-drop-area="desktop"
                 >
                     <Grid
@@ -740,19 +932,20 @@ export function Launchers({
                     </HStack>
                 )}
             </VStack>
-            {lifted && (
+            {liftedApp && (
                 <HStack
+                    ref={previewRef}
                     aria-hidden="true"
+                    data-drag-preview=""
                     style={{
                         position: "fixed",
-                        left: lifted.x,
-                        top: lifted.y,
-                        transform: "translate(-50%, -50%)",
+                        left: 0,
+                        top: 0,
                         pointerEvents: "none",
                         zIndex: 1,
                     }}
                 >
-                    <AppArtwork app={lifted.app} />
+                    <AppArtwork app={liftedApp} />
                 </HStack>
             )}
             <HStack

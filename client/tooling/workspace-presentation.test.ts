@@ -10,8 +10,10 @@ import {
     activePaneId,
     buildWorkspaceCommands,
     defaultOverviewViewMode,
+    dockMetrics,
     filterAndSortOverviewApps,
     filterWorkspaceCommands,
+    formatAccountSummary,
     formatServerHost,
     isOverviewSplitApp,
     overviewFilterCounts,
@@ -625,5 +627,24 @@ describe("workspace presentation", () => {
         );
         expect(loginCheck.valid).toBe(false);
         expect(loginCheck.errors.username).toBe("用户名长度不能超过 32 个字符");
+    });
+
+    it("scales Dock icons proportionally at 320px with 7-10 pinned apps without overflow", () => {
+        for (const count of [7, 8, 9, 10]) {
+            const { iconSize, slotHalfGap } = dockMetrics(320, count);
+            expect(iconSize).toBeGreaterThanOrEqual(24);
+            expect(slotHalfGap).toBe(3);
+            expect(
+                count * (iconSize + slotHalfGap * 2) + 20,
+            ).toBeLessThanOrEqual(320);
+        }
+        expect(dockMetrics(1024, 4)).toEqual({ iconSize: 60, slotHalfGap: 6 });
+    });
+
+    it("omits orphan separators when account url is empty", () => {
+        expect(formatAccountSummary("alice", "")).toBe("alice");
+        expect(formatAccountSummary("alice", "http://127.0.0.1:18787")).toBe(
+            "alice · 127.0.0.1:18787",
+        );
     });
 });

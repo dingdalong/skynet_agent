@@ -5,6 +5,10 @@ export type DividerAdjustment = { ratio: number; collapse?: Placement };
 export type DividerPreview = DividerAdjustment & {
     latched?: number;
     barrier?: { edge: Placement; x: number };
+    /** 0..1 progress while pushing through the 1/3 or 2/3 stop before collapse commits. */
+    barrierProgress?: number;
+    /** Rubber-banded pixel hint toward the collapsing edge (negative = left, positive = right). */
+    barrierOffset?: number;
 };
 export type DividerDrag = {
     width: number;
@@ -136,11 +140,25 @@ function dividerPosition(
                 ? tokens.shell.snapRelease
                 : tokens.shell.collapseDistance;
         const ratio = edge === "left" ? 1 / 3 : 2 / 3;
+        const collapsing = distance >= threshold;
+        const push = Math.max(0, distance);
+        const barrierProgress = collapsing
+            ? 1
+            : Math.min(1, push / Math.max(1, tokens.shell.collapseDistance));
+        const maxYield = 18;
+        const yieldPx =
+            push > 0 && !collapsing
+                ? (push * maxYield * 0.55) / (maxYield + 0.55 * push)
+                : 0;
+        const barrierOffset =
+            yieldPx > 0 ? (edge === "left" ? -yieldPx : yieldPx) : 0;
         return {
             ratio,
             latched: ratio,
             barrier,
-            ...(distance >= threshold ? { collapse: edge } : {}),
+            ...(barrierProgress > 0 ? { barrierProgress } : {}),
+            ...(barrierOffset !== 0 ? { barrierOffset } : {}),
+            ...(collapsing ? { collapse: edge } : {}),
         };
     }
     const latched = previous?.latched;

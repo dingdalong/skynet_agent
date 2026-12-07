@@ -250,7 +250,36 @@ export function WorkspaceShell({
                 ),
             }).catch(report);
         };
-        const observer = new ResizeObserver(sync);
+        const RELEVANT_TARGET_SELECTOR = `${OVERLAY_SELECTOR}, [data-app-slot], [data-toast-id], [role="toolbar"]`;
+        const IGNORED_SUBTREE_SELECTOR =
+            "[data-web-surfaces], [data-launcher], [data-overview-card], [data-drag-preview]";
+        let syncFrame = 0;
+        let pendingObserve = false;
+        const flush = () => {
+            syncFrame = 0;
+            if (pendingObserve) {
+                pendingObserve = false;
+                observe();
+                return;
+            }
+            sync();
+        };
+        const scheduleSync = (reobserve = false) => {
+            if (reobserve) pendingObserve = true;
+            // L-071: hidden/occluded WebViews suspend animation frames; sync immediately.
+            if (document.hidden) {
+                if (syncFrame) {
+                    cancelAnimationFrame(syncFrame);
+                    syncFrame = 0;
+                }
+                flush();
+                return;
+            }
+            if (!syncFrame) {
+                syncFrame = requestAnimationFrame(flush);
+            }
+        };
+        const observer = new ResizeObserver(() => scheduleSync(false));
         const root = document.querySelector("#root")!;
         const observe = () => {
             observer.disconnect();
@@ -268,19 +297,62 @@ export function WorkspaceShell({
         };
         const onToggle = () => {
             observe();
-            requestAnimationFrame(sync);
+            scheduleSync(false);
+        };
+        const hasRelevantNode = (nodes: NodeList) =>
+            Array.from(nodes).some(
+                (node) =>
+                    node instanceof Element &&
+                    (node.matches(RELEVANT_TARGET_SELECTOR) ||
+                        node.querySelector(RELEVANT_TARGET_SELECTOR) !== null),
+            );
+        const isRelevantRecord = (record: MutationRecord) => {
+            const target = record.target;
+            if (
+                target instanceof Element &&
+                target.closest("[data-web-surfaces]")
+            ) {
+                return false;
+            }
+            if (record.type === "childList") {
+                if (
+                    target instanceof Element &&
+                    target.closest(IGNORED_SUBTREE_SELECTOR) &&
+                    !hasRelevantNode(record.addedNodes) &&
+                    !hasRelevantNode(record.removedNodes)
+                ) {
+                    return false;
+                }
+                return true;
+            }
+            if (
+                record.attributeName === "style" ||
+                record.attributeName === "class"
+            ) {
+                if (!(target instanceof Element)) return false;
+                if (
+                    target.closest(IGNORED_SUBTREE_SELECTOR) &&
+                    !target.matches(RELEVANT_TARGET_SELECTOR)
+                ) {
+                    return false;
+                }
+                return Boolean(target.closest(RELEVANT_TARGET_SELECTOR));
+            }
+            return true;
         };
         const mutation = new MutationObserver((records) => {
-            if (
-                records.every(
-                    ({ target }) =>
-                        target instanceof Element &&
-                        target.closest("[data-web-surfaces]"),
-                )
-            )
-                return;
-            observe();
+            if (!records.some(isRelevantRecord)) return;
+            scheduleSync(true);
         });
+        const onMotionEnd = (event: Event) => {
+            const target = event.target;
+            if (
+                target instanceof Element &&
+                target.closest(RELEVANT_TARGET_SELECTOR)
+            ) {
+                scheduleSync(false);
+            }
+        };
         mutation.observe(document.body, {
             childList: true,
             subtree: true,
@@ -300,15 +372,16 @@ export function WorkspaceShell({
         observe();
         media.addEventListener("change", sync);
         document.addEventListener("toggle", onToggle, true);
-        document.addEventListener("transitionend", sync, true);
-        document.addEventListener("animationend", sync, true);
+        document.addEventListener("transitionend", onMotionEnd, true);
+        document.addEventListener("animationend", onMotionEnd, true);
         return () => {
+            if (syncFrame) cancelAnimationFrame(syncFrame);
             observer.disconnect();
             mutation.disconnect();
             media.removeEventListener("change", sync);
             document.removeEventListener("toggle", onToggle, true);
-            document.removeEventListener("transitionend", sync, true);
-            document.removeEventListener("animationend", sync, true);
+            document.removeEventListener("transitionend", onMotionEnd, true);
+            document.removeEventListener("animationend", onMotionEnd, true);
         };
     }, [snapshot, post]);
     return (

@@ -16,28 +16,47 @@ export function useOverviewMotion(
     root: RefObject<HTMLElement | null>,
     reduceMotion: boolean,
     orderKey: string,
+    layoutResetKey: string,
 ) {
     const positions = useRef(new Map<string, CardPosition>());
+    const prevResetKey = useRef(layoutResetKey);
 
     useLayoutEffect(() => {
         const container = root.current;
         if (!container) return;
+        const resetChanged = prevResetKey.current !== layoutResetKey;
+        prevResetKey.current = layoutResetKey;
         const reduced =
+            resetChanged ||
             reduceMotion ||
             matchMedia("(prefers-reduced-motion: reduce)").matches;
         const seen = new Set<string>();
 
+        // Phase 1: batch all DOM measurements before writing styles.
+        const measurements: Array<{
+            id: string;
+            card: HTMLElement;
+            x: number;
+            y: number;
+        }> = [];
         for (const card of container.querySelectorAll<HTMLElement>(
             "[data-overview-card]",
         )) {
             const id = card.dataset.overviewCard!;
             const rect = card.getBoundingClientRect();
-            const x = rect.left;
-            const y = rect.top;
-            const last = positions.current.get(id);
+            measurements.push({ id, card, x: rect.left, y: rect.top });
             seen.add(id);
+        }
 
-            if (last?.element === card && last.x === x && last.y === y) {
+        // Phase 2: apply FLIP animations without interleaving reads and writes.
+        for (const { id, card, x, y } of measurements) {
+            const last = positions.current.get(id);
+            if (
+                !resetChanged &&
+                last?.element === card &&
+                last.x === x &&
+                last.y === y
+            ) {
                 continue;
             }
             const offset = last?.animator.get();
@@ -63,7 +82,7 @@ export function useOverviewMotion(
             entry.animator.destroy();
             positions.current.delete(id);
         }
-    }, [root, orderKey, reduceMotion]);
+    }, [root, orderKey, layoutResetKey, reduceMotion]);
 
     useLayoutEffect(
         () => () => {

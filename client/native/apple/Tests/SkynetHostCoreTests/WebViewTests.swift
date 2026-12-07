@@ -612,9 +612,9 @@ final class WebViewTests: XCTestCase {
                 const r = preview.getBoundingClientRect();
                 const cx = r.left + r.width / 2;
                 const cy = r.top + r.height / 2;
-                preview.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, pointerId: 1, isPrimary: true, button: 0, clientX: cx, clientY: cy}));
-                preview.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, pointerId: 1, isPrimary: true, button: 0, clientX: cx, clientY: cy - 110}));
-                preview.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, pointerId: 1, isPrimary: true, button: 0, clientX: cx, clientY: cy - 110}));
+                preview.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1, clientX: cx, clientY: cy}));
+                preview.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1, clientX: cx, clientY: cy - 110}));
+                preview.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 0, clientX: cx, clientY: cy - 110}));
             })()
             """)
         try await until(

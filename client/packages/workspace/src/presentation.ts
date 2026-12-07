@@ -211,6 +211,44 @@ export function validateLoginInput(
     };
 }
 
+export function formatAccountSummary(
+    username: string,
+    rawUrl?: string,
+): string {
+    const host = rawUrl ? formatServerHost(rawUrl) : "";
+    return [username.trim(), host].filter(Boolean).join(" · ");
+}
+
+export function dockMetrics(
+    dockRowWidth: number,
+    visibleDockCount: number,
+    defaultIconSize = 60,
+): { iconSize: number; slotHalfGap: number } {
+    const count = Math.max(1, visibleDockCount);
+    if (dockRowWidth <= 0) {
+        return { iconSize: defaultIconSize, slotHalfGap: 6 };
+    }
+    const cardPadding = 20;
+    const wideSlotHalfGap = 6;
+    const wideSize = Math.floor(
+        (dockRowWidth - cardPadding - count * wideSlotHalfGap * 2) / count,
+    );
+    if (wideSize >= 36) {
+        return {
+            iconSize: Math.min(defaultIconSize, wideSize),
+            slotHalfGap: wideSlotHalfGap,
+        };
+    }
+    const compactSlotHalfGap = 3;
+    const compactSize = Math.floor(
+        (dockRowWidth - cardPadding - count * compactSlotHalfGap * 2) / count,
+    );
+    return {
+        iconSize: Math.max(24, Math.min(defaultIconSize, compactSize)),
+        slotHalfGap: compactSlotHalfGap,
+    };
+}
+
 export function formatServerHost(rawUrl: string): string {
     const trimmed = rawUrl.trim();
     if (!trimmed) return "";
@@ -548,7 +586,7 @@ export function buildWorkspaceCommands(
             label: "关闭全部后台应用",
             auxiliaryData: {
                 group: "工作区",
-                description: `关闭当前 ${workspace.recent.length} 个运行中的应用`,
+                description: `关闭当前 ${workspace.recent.length.toLocaleString("zh-CN")} 个运行中的应用`,
                 keywords: ["close", "clear", "全部关闭", "关闭"],
                 icon: "closeAll",
                 action: { kind: "closeAll" },
@@ -562,7 +600,7 @@ export function buildWorkspaceCommands(
             label: "退出登录",
             auxiliaryData: {
                 group: "账号",
-                description: `${user.username} · ${formatServerHost(user.url)}`,
+                description: formatAccountSummary(user.username, user.url),
                 keywords: ["logout", "signout", "退出", "登出", "账号"],
                 icon: "logout",
                 action: { kind: "requestLogout" },

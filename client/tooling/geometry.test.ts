@@ -157,6 +157,17 @@ describe("workspace direct manipulation", () => {
         expect(stepDivider(0.4, false)).toEqual({ ratio: 1 / 3 });
         expect(stepDivider(0.6, true)).toEqual({ ratio: 2 / 3 });
     });
+    it("reports progressive rubber-band barrier feedback before collapse commits", () => {
+        const stop = beginDividerDrag(1 / 3, 1280);
+        const partial = moveDividerDrag(stop, -56);
+        expect(partial.preview.collapse).toBeUndefined();
+        expect(partial.preview.barrierProgress).toBeCloseTo(0.5);
+        expect(partial.preview.barrierOffset).toBeLessThan(0);
+        expect(partial.preview.barrierOffset).toBeGreaterThan(-18);
+        const committed = moveDividerDrag(stop, -tokens.shell.collapseDistance);
+        expect(committed.preview.collapse).toBe("left");
+        expect(committed.preview.barrierProgress).toBe(1);
+    });
 });
 
 describe("settings runtime", () => {

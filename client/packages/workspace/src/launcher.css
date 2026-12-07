@@ -153,11 +153,49 @@
             transform: scale(0.96);
         }
     }
+}
 
-    :root:not([data-reduce-motion="true"]) [data-overview-card] {
-        transition:
-            transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
-            opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+/* Keyboard-triggered command palette opens and closes immediately (no 400ms enter lag) */
+dialog[data-command-palette],
+dialog[data-command-palette]::backdrop {
+    animation-name: none !important;
+    animation-duration: 0s !important;
+    transition: none !important;
+}
+
+/* Keep host toolbars strictly single-row so OverflowList collapses instead of wrapping */
+[role="toolbar"][data-single-row-toolbar] {
+    flex-wrap: nowrap !important;
+}
+
+[role="toolbar"][data-single-row-toolbar] > div {
+    min-width: 0 !important;
+    flex-wrap: nowrap !important;
+}
+
+[role="toolbar"][data-single-row-toolbar] > div:first-child {
+    flex: 0 1 auto;
+}
+
+[role="toolbar"][data-single-row-toolbar] > div:last-child {
+    flex: 1 1 auto;
+}
+
+[role="toolbar"][data-single-row-toolbar]
+    > div:last-child:has(> .astryx-overflow-list) {
+    flex: 1 1 40px;
+    min-width: 36px !important;
+}
+
+/* Expand split-pane divider touch grab area to 44px on coarse pointers without widening the visual gutter */
+[data-split-divider] {
+    position: relative;
+}
+
+@media (pointer: coarse) {
+    [data-split-divider] [role="separator"] {
+        min-width: 44px;
+        margin-inline: -18px;
     }
 }
 
@@ -176,10 +214,6 @@
 }
 
 :root[data-reduce-motion="true"] [data-dock-slot] {
-    transition-property: none;
-}
-
-:root[data-reduce-motion="true"] [data-overview-card] {
     transition-property: none;
 }
 

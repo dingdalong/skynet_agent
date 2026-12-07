@@ -6,7 +6,6 @@ import {
     useMemo,
     useRef,
     useState,
-    type PointerEvent as ReactPointerEvent,
     type ReactNode,
 } from "react";
 import {
@@ -57,7 +56,12 @@ import {
     Squares2X2Icon,
     TrashIcon,
 } from "@heroicons/react/24/outline";
-import { useHotkeys, usePanGesture } from "@astryxdesign/core/hooks";
+import {
+    useAnimator,
+    useHotkeys,
+    useMediaQuery,
+    usePanGesture,
+} from "@astryxdesign/core/hooks";
 import type {
     AppSummary,
     HostSnapshot,
@@ -142,10 +146,26 @@ const control = (
     />
 );
 
+const OVERVIEW_PAGE_SIZE = 24;
+
+function rubberband(offset: number, dimension: number, constant = 0.55) {
+    return (
+        (offset * dimension * constant) /
+        (dimension + constant * Math.abs(offset))
+    );
+}
+
+function projectMomentum(velocityPxPerSec: number, decelerationRate = 0.99) {
+    return (
+        ((velocityPxPerSec / 1000) * decelerationRate) / (1 - decelerationRate)
+    );
+}
+
 function OverviewCard({
     app,
     execute,
     compact,
+    mode,
     tall,
     preview,
     statusLabel,
@@ -155,225 +175,213 @@ function OverviewCard({
     app: AppSummary;
     execute: Execute;
     compact: boolean;
+    mode: OverviewViewMode;
     tall?: boolean;
     preview?: string;
     statusLabel?: string;
     statusVariant?: "info" | "success" | "warning" | "error" | "neutral";
     reduceMotion: boolean;
 }) {
-    const ref = useRef<HTMLDivElement>(null);
-    const dragRef = useRef<{
-        pointerId: number;
-        startX: number;
-        startY: number;
-        lastY: number;
-        lastTime: number;
-        velocityY: number;
-        locked: "none" | "up" | "ignore";
-    } | null>(null);
+    const innerRef = useRef<HTMLDivElement>(null);
+    const animator = useAnimator(innerRef);
     const suppressClick = useRef(false);
-    const [dragOffset, setDragOffset] = useState(0);
-    const [dismissing, setDismissing] = useState(false);
+    const ignorePan = useRef(false);
+    const panStartY = useRef(0);
+    const dismissToken = useRef(0);
+    const dismissing = useRef(false);
 
-    const dismiss = useCallback(() => {
-        if (dismissing) return;
-        if (reduceMotion) {
-            void execute("close", { appId: app.id });
-            return;
-        }
-        setDismissing(true);
-        setTimeout(() => {
-            void execute("close", { appId: app.id });
-        }, 160);
-    }, [app.id, dismissing, execute, reduceMotion]);
-
-    const onPointerDownCapture = (event: ReactPointerEvent<HTMLElement>) => {
-        if (dismissing || !event.isPrimary || event.button !== 0) return;
-        const target = event.target as Element | null;
-        if (target?.closest("[data-overview-close]")) return;
-        suppressClick.current = false;
-        dragRef.current = {
-            pointerId: event.pointerId,
-            startX: event.clientX,
-            startY: event.clientY,
-            lastY: event.clientY,
-            lastTime: event.timeStamp,
-            velocityY: 0,
-            locked: "none",
-        };
-    };
-
-    const onPointerMoveCapture = (event: ReactPointerEvent<HTMLElement>) => {
-        const drag = dragRef.current;
-        if (
-            !drag ||
-            drag.pointerId !== event.pointerId ||
-            drag.locked === "ignore"
-        ) {
-            return;
-        }
-        const dx = event.clientX - drag.startX;
-        const dy = event.clientY - drag.startY;
-        if (drag.locked === "none") {
-            if (Math.hypot(dx, dy) < 6) return;
-            if (compact && Math.abs(dx) > Math.abs(dy)) {
-                drag.locked = "ignore";
+    const commitDismiss = useCallback(
+        (velocityY = 0) => {
+            if (dismissing.current) return;
+            dismissing.current = true;
+            const token = ++dismissToken.current;
+            if (reduceMotion) {
+                void execute("close", { appId: app.id });
                 return;
             }
-            if (dy < 0 && Math.abs(dy) >= Math.abs(dx)) {
-                drag.locked = "up";
-                suppressClick.current = true;
-                try {
-                    event.currentTarget.setPointerCapture(event.pointerId);
-                } catch {
-                    // Synthetic pointer events in tests may not have an active pointer id.
+            const cardHeight = Math.max(
+                180,
+                innerRef.current?.getBoundingClientRect().height ?? 240,
+            );
+            void animator
+                .animate(
+                    { y: -(cardHeight + 48), opacity: 0 },
+                    velocityY < 0 ? { velocity: { y: velocityY } } : undefined,
+                )
+                .then(() => {
+                    if (dismissToken.current !== token) return;
+                    void execute("close", { appId: app.id });
+                });
+        },
+        [animator, app.id, execute, reduceMotion],
+    );
+
+    usePanGesture(innerRef, {
+        axis: "y",
+        onPan: ({ state, translation, velocity }) => {
+            if (ignorePan.current) {
+                if (state === "ended" || state === "cancelled") {
+                    ignorePan.current = false;
                 }
-            } else {
-                drag.locked = "ignore";
                 return;
             }
-        }
-        const dt = Math.max(1, event.timeStamp - drag.lastTime);
-        drag.velocityY = (event.clientY - drag.lastY) / dt;
-        drag.lastY = event.clientY;
-        drag.lastTime = event.timeStamp;
-        setDragOffset(Math.min(0, dy));
-    };
+            if (state === "began") {
+                // Interruptible: grabbing a dismissing or snapping card mid-flight cancels close.
+                if (dismissing.current) {
+                    dismissing.current = false;
+                    dismissToken.current += 1;
+                }
+                animator.stop();
+                panStartY.current = animator.get().y;
+                suppressClick.current = true;
+            }
+            const rawY = panStartY.current + translation.y;
+            if (state === "began" || state === "changed") {
+                const displayY = rawY > 0 ? rubberband(rawY, 160) : rawY;
+                const progress =
+                    displayY < 0 ? Math.min(1, Math.abs(displayY) / 180) : 0;
+                animator.set({ y: displayY, opacity: 1 - progress * 0.55 });
+                return;
+            }
+            const cardHeight = Math.max(
+                180,
+                innerRef.current?.getBoundingClientRect().height ?? 240,
+            );
+            const distanceThreshold = Math.min(cardHeight * 0.32, 84);
+            const projectedY = rawY + projectMomentum(velocity.y);
+            const shouldDismiss =
+                state === "ended" &&
+                (rawY <= -distanceThreshold ||
+                    projectedY <= -cardHeight * 0.5 ||
+                    (rawY < -20 && velocity.y < -450));
+            if (shouldDismiss) {
+                commitDismiss(velocity.y);
+            } else {
+                void animator.animate(
+                    { y: 0, opacity: 1 },
+                    { velocity: { y: velocity.y } },
+                );
+            }
+            window.setTimeout(() => {
+                suppressClick.current = false;
+            }, 0);
+        },
+    });
 
-    const finishDrag = (
-        event: ReactPointerEvent<HTMLElement>,
-        cancelled: boolean,
-    ) => {
-        const drag = dragRef.current;
-        if (!drag || drag.pointerId !== event.pointerId) return;
-        dragRef.current = null;
-        if (drag.locked !== "up") return;
-        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-            event.currentTarget.releasePointerCapture(event.pointerId);
-        }
-        const dy = event.clientY - drag.startY;
-        if (!cancelled && (dy < -72 || (dy < -36 && drag.velocityY < -0.45))) {
-            dismiss();
-        } else {
-            setDragOffset(0);
-        }
-        window.setTimeout(() => {
-            suppressClick.current = false;
-        }, 0);
-    };
-
-    const dragProgress = Math.min(1, Math.abs(dragOffset) / 160);
-    const transform = dismissing
-        ? "translateY(-220px)"
-        : dragOffset < 0
-          ? `translateY(${dragOffset}px)`
-          : undefined;
-    const opacity = dismissing ? 0 : 1 - dragProgress * 0.55;
+    const visibleBadgeLabel =
+        compact && mode === "grid" && statusLabel === "最近"
+            ? undefined
+            : statusLabel;
 
     return (
         <VStack
-            ref={ref}
             data-overview-card={app.id}
             width={tall ? "min(320px, 84vw)" : "100%"}
-            onPointerDownCapture={onPointerDownCapture}
-            onPointerMoveCapture={onPointerMoveCapture}
-            onPointerUpCapture={(event) => finishDrag(event, false)}
-            onPointerCancel={(event) => finishDrag(event, true)}
-            onLostPointerCapture={(event) => finishDrag(event, true)}
-            onDragStart={(event) => event.preventDefault()}
-            style={{
-                flexShrink: 0,
-                transform,
-                opacity,
-                transition: dragOffset < 0 && !dismissing ? "none" : undefined,
-                touchAction: compact ? "pan-x" : "none",
-            }}
+            style={{ flexShrink: 0 }}
         >
-            <ClickableCard
-                label={`打开${app.name}`}
-                padding={0}
-                elevation="med"
+            <VStack
+                ref={innerRef}
                 width="100%"
-                onClick={() => {
-                    if (suppressClick.current || dismissing) return;
-                    void execute("restore", { appId: app.id });
+                onPointerDownCapture={(event) => {
+                    const target = event.target as Element | null;
+                    ignorePan.current =
+                        Boolean(target?.closest("[data-overview-close]")) ||
+                        (mode === "grid" && event.pointerType === "touch");
+                    suppressClick.current = false;
+                }}
+                onDragStart={(event) => event.preventDefault()}
+                style={{
+                    touchAction: mode === "carousel" ? "pan-x" : "pan-y",
                 }}
             >
-                <VStack gap={0} width="100%" hAlign="stretch">
-                    <HStack
-                        data-overview-header=""
-                        padding={2}
-                        paddingInline={3}
-                        align="center"
-                        justify="between"
-                        gap={1.5}
-                    >
+                <ClickableCard
+                    label={`打开${app.name}`}
+                    padding={0}
+                    elevation="med"
+                    width="100%"
+                    onClick={() => {
+                        if (suppressClick.current || dismissing.current) return;
+                        void execute("restore", { appId: app.id });
+                    }}
+                >
+                    <VStack gap={0} width="100%" hAlign="stretch">
                         <HStack
+                            data-overview-header=""
+                            padding={2}
+                            paddingInline={3}
                             align="center"
-                            gap={2}
-                            style={{ flex: 1, minWidth: 0 }}
+                            justify="between"
+                            gap={1.5}
                         >
-                            <AppArtwork app={app} size={24} />
-                            <Text weight="semibold" size="sm" maxLines={1}>
-                                {app.name}
-                            </Text>
-                        </HStack>
-                        {statusLabel && (
-                            <Badge
-                                variant={statusVariant ?? "info"}
-                                label={statusLabel}
-                            />
-                        )}
-                        <IconButton
-                            data-overview-close=""
-                            icon={<Icon icon="close" size="sm" />}
-                            label={`关闭${app.name}`}
-                            tooltip={`关闭${app.name}`}
-                            variant="ghost"
-                            size="sm"
-                            onClick={(event) => {
-                                event.stopPropagation();
-                                dismiss();
-                            }}
-                        />
-                    </HStack>
-                    <Divider />
-                    <AspectRatio
-                        ratio={tall ? 9 / 14 : 16 / 10}
-                        data-overview-preview={app.id}
-                    >
-                        {preview ? (
-                            <Thumbnail
-                                className="skynet-overview-thumb"
-                                src={preview}
-                                alt=""
-                            />
-                        ) : (
-                            <Section
-                                variant="muted"
-                                width="100%"
-                                height="100%"
-                                padding={4}
+                            <HStack
+                                align="center"
+                                gap={2}
+                                style={{ flex: 1, minWidth: 0 }}
                             >
-                                <Center axis="both" height="100%">
-                                    <VStack align="center" gap={2}>
-                                        <AppArtwork app={app} size={60} />
-                                        <Text
-                                            size="xsm"
-                                            color="secondary"
-                                            maxLines={1}
-                                        >
-                                            {app.status === "failed"
-                                                ? "运行异常"
-                                                : statusLabel || "运行中"}
-                                        </Text>
-                                    </VStack>
-                                </Center>
-                            </Section>
-                        )}
-                    </AspectRatio>
-                </VStack>
-            </ClickableCard>
+                                <AppArtwork app={app} size={24} />
+                                <Text weight="semibold" size="sm" maxLines={1}>
+                                    {app.name}
+                                </Text>
+                            </HStack>
+                            {visibleBadgeLabel && (
+                                <Badge
+                                    variant={statusVariant ?? "info"}
+                                    label={visibleBadgeLabel}
+                                    style={{ flexShrink: 0 }}
+                                />
+                            )}
+                            <IconButton
+                                data-overview-close=""
+                                icon={<Icon icon="close" size="sm" />}
+                                label={`关闭${app.name}`}
+                                tooltip={`关闭${app.name}`}
+                                variant="ghost"
+                                size="sm"
+                                style={{ flexShrink: 0 }}
+                                onClick={(event) => {
+                                    event.stopPropagation();
+                                    commitDismiss(0);
+                                }}
+                            />
+                        </HStack>
+                        <Divider />
+                        <AspectRatio
+                            ratio={tall ? 9 / 14 : 16 / 10}
+                            data-overview-preview={app.id}
+                        >
+                            {preview ? (
+                                <Thumbnail
+                                    className="skynet-overview-thumb"
+                                    src={preview}
+                                    alt=""
+                                />
+                            ) : (
+                                <Section
+                                    variant="muted"
+                                    width="100%"
+                                    height="100%"
+                                    padding={4}
+                                >
+                                    <Center axis="both" height="100%">
+                                        <VStack align="center" gap={2}>
+                                            <AppArtwork app={app} size={60} />
+                                            <Text
+                                                size="xsm"
+                                                color="secondary"
+                                                maxLines={1}
+                                            >
+                                                {app.status === "failed"
+                                                    ? "运行异常"
+                                                    : statusLabel || "运行中"}
+                                            </Text>
+                                        </VStack>
+                                    </Center>
+                                </Section>
+                            )}
+                        </AspectRatio>
+                    </VStack>
+                </ClickableCard>
+            </VStack>
         </VStack>
     );
 }
@@ -383,15 +391,19 @@ function PlacementControl({
     width,
     side,
     execute,
+    onPreviewChange,
 }: {
     app: AppSummary;
     width: number;
     side: number;
     execute: Execute;
+    onPreviewChange?: (edge: Placement | undefined) => void;
 }) {
     const ref = useRef<HTMLButtonElement>(null);
+    const animator = useAnimator(ref);
     const start = useRef(0);
     const moved = useRef(false);
+    const latestEdge = useRef<Placement | undefined>(undefined);
     const [preview, setPreview] = useState<Placement>();
     const place = (edge: Placement) =>
         execute("split", { appId: app.id, edge });
@@ -399,7 +411,9 @@ function PlacementControl({
         axis: "x",
         onPan: ({ state, translation }) => {
             if (state === "began") {
-                const rect = ref.current!.getBoundingClientRect();
+                const node = ref.current;
+                if (!node) return;
+                const rect = node.getBoundingClientRect();
                 start.current = rect.left + rect.width / 2;
                 moved.current = true;
             }
@@ -408,10 +422,23 @@ function PlacementControl({
                 translation.x,
                 width,
             );
-            if (state === "changed") setPreview(edge);
+            latestEdge.current = edge;
+            if (state === "began" || state === "changed") {
+                const hintX =
+                    translation.x >= 0
+                        ? rubberband(translation.x, 12)
+                        : -rubberband(-translation.x, 12);
+                animator.set({ x: hintX });
+                setPreview(edge);
+                onPreviewChange?.(edge);
+            }
             if (state === "ended" || state === "cancelled") {
+                const committed = latestEdge.current;
+                latestEdge.current = undefined;
+                void animator.animate({ x: 0 });
                 setPreview(undefined);
-                if (state === "ended" && edge) place(edge);
+                onPreviewChange?.(undefined);
+                if (state === "ended" && committed) place(committed);
             }
         },
     });
@@ -466,6 +493,7 @@ function PanelToolbar({
     isSplit,
     isActive,
     recentCount,
+    onPlacementPreview,
 }: Pick<ShellProps, "activate" | "execute"> & {
     app: AppSummary;
     toolbar?: PaneToolbar;
@@ -475,6 +503,7 @@ function PanelToolbar({
     isSplit: boolean;
     isActive: boolean;
     recentCount: number;
+    onPlacementPreview?: (edge: Placement | undefined) => void;
 }) {
     const invoke = (id: string) =>
         toolbar && activate(app.id, toolbar.presentationId, id);
@@ -564,6 +593,7 @@ function PanelToolbar({
                     width={width}
                     side={index}
                     execute={execute}
+                    onPreviewChange={onPlacementPreview}
                 />
             ),
             menu: {
@@ -598,7 +628,7 @@ function PanelToolbar({
                     label="后台应用"
                     tooltip={
                         recentCount > 1
-                            ? `后台应用（${recentCount} 个）`
+                            ? `后台应用（${recentCount.toLocaleString("zh-CN")} 个）`
                             : "后台应用"
                     }
                     variant="ghost"
@@ -618,6 +648,7 @@ function PanelToolbar({
         <Toolbar
             label={`${app.name}工具栏`}
             data-pane-toolbar={app.id}
+            data-single-row-toolbar=""
             data-active-pane={isSplit && isActive ? "true" : "false"}
             onFocus={(event) => {
                 const target = event.target as HTMLElement;
@@ -686,36 +717,29 @@ function PanelToolbar({
                 </HStack>
             }
             endContent={
-                <HStack
-                    align="center"
-                    justify="end"
+                <OverflowList
                     gap={0.5}
-                    style={{ minWidth: 0 }}
+                    overflowRenderer={(hidden) => (
+                        <MoreMenu
+                            label="更多"
+                            alignment="end"
+                            items={hidden.map(
+                                ({ index: itemIdx }) =>
+                                    endActions[itemIdx].menu,
+                            )}
+                        />
+                    )}
                 >
-                    <OverflowList
-                        gap={0.5}
-                        overflowRenderer={(hidden) => (
-                            <MoreMenu
-                                label="更多"
-                                alignment="end"
-                                items={hidden.map(
-                                    ({ index: itemIdx }) =>
-                                        endActions[itemIdx].menu,
-                                )}
-                            />
-                        )}
-                    >
-                        {endActions.map((action) => (
-                            <HStack
-                                key={action.id}
-                                width="max-content"
-                                style={{ flexShrink: 0 }}
-                            >
-                                {action.control}
-                            </HStack>
-                        ))}
-                    </OverflowList>
-                </HStack>
+                    {endActions.map((action) => (
+                        <HStack
+                            key={action.id}
+                            width="max-content"
+                            style={{ flexShrink: 0 }}
+                        >
+                            {action.control}
+                        </HStack>
+                    ))}
+                </OverflowList>
             }
         />
     );
@@ -734,8 +758,14 @@ export function Workspace(props: ShellProps) {
     const [overviewFilter, setOverviewFilter] = useState<OverviewFilter>("all");
     const [overviewModeOverride, setOverviewModeOverride] =
         useState<OverviewViewMode | null>(null);
+    const [overviewLimit, setOverviewLimit] = useState(OVERVIEW_PAGE_SIZE);
     const showToast = useToast();
     const snapPaging = useSnapPaging({ pages: "item" });
+    const systemReduceMotion = useMediaQuery(
+        "(prefers-reduced-motion: reduce)",
+    );
+    const effectiveReduceMotion =
+        snapshot.preferences.reduceMotion || systemReduceMotion;
 
     useLayoutEffect(() => {
         const element = container.current!;
@@ -784,12 +814,18 @@ export function Workspace(props: ShellProps) {
           ? "list"
           : "cards";
 
+    const visibleOverviewApps = useMemo(
+        () => filteredRecentApps.slice(0, overviewLimit),
+        [filteredRecentApps, overviewLimit],
+    );
+    const hasMoreOverviewApps =
+        filteredRecentApps.length > visibleOverviewApps.length;
+
     useOverviewMotion(
         overviewGridRef,
-        preferences.reduceMotion,
-        filteredRecentApps.map((item) => item.id).join("|") +
-            ":" +
-            effectiveOverviewMode,
+        effectiveReduceMotion,
+        visibleOverviewApps.map((item) => item.id).join("|"),
+        `${overviewQuery}\0${overviewFilter}\0${effectiveOverviewMode}\0${overviewLimit}`,
     );
 
     useEffect(() => {
@@ -797,8 +833,13 @@ export function Workspace(props: ShellProps) {
             setOverviewQuery("");
             setOverviewFilter("all");
             setOverviewModeOverride(null);
+            setOverviewLimit(OVERVIEW_PAGE_SIZE);
         }
     }, [workspace.mode]);
+
+    useEffect(() => {
+        setOverviewLimit(OVERVIEW_PAGE_SIZE);
+    }, [overviewQuery, overviewFilter, effectiveOverviewMode]);
 
     useEffect(() => {
         if (overviewFilter !== "all" && filterCounts[overviewFilter] === 0) {
@@ -927,10 +968,12 @@ export function Workspace(props: ShellProps) {
     };
 
     const [animateDesktopEnter, setAnimateDesktopEnter] = useState(false);
+    const [animateAppsEnter, setAnimateAppsEnter] = useState(false);
     const prevModeRef = useRef(workspace.mode);
     useLayoutEffect(() => {
         if (prevModeRef.current !== workspace.mode) {
             setAnimateDesktopEnter(workspace.mode === "desktop");
+            setAnimateAppsEnter(workspace.mode === "apps");
             prevModeRef.current = workspace.mode;
         }
     }, [workspace.mode]);
@@ -987,6 +1030,7 @@ export function Workspace(props: ShellProps) {
                     >
                         <Toolbar
                             label="后台应用"
+                            data-single-row-toolbar=""
                             dividers={["bottom"]}
                             style={{
                                 paddingBlockStart:
@@ -1001,6 +1045,7 @@ export function Workspace(props: ShellProps) {
                                     align="center"
                                     gap={2}
                                     style={{
+                                        minWidth: 0,
                                         paddingInlineStart:
                                             "var(--window-controls-end, 0px)",
                                     }}
@@ -1014,7 +1059,14 @@ export function Workspace(props: ShellProps) {
                                     {recentApps.length > 0 && (
                                         <Badge
                                             variant="neutral"
-                                            label={`${recentApps.length}`}
+                                            label={recentApps.length.toLocaleString(
+                                                "zh-CN",
+                                            )}
+                                            style={{
+                                                flexShrink: 0,
+                                                fontVariantNumeric:
+                                                    "tabular-nums",
+                                            }}
                                         />
                                     )}
                                 </HStack>
@@ -1097,16 +1149,27 @@ export function Workspace(props: ShellProps) {
                                 wrap="wrap"
                                 align="center"
                                 justify="between"
+                                style={{
+                                    paddingInlineStart: compact
+                                        ? "max(var(--spacing-3), var(--safe-area-left, env(safe-area-inset-left, 0px)))"
+                                        : "max(var(--spacing-5), var(--safe-area-left, env(safe-area-inset-left, 0px)))",
+                                    paddingInlineEnd: compact
+                                        ? "max(var(--spacing-3), var(--safe-area-right, env(safe-area-inset-right, 0px)))"
+                                        : "max(var(--spacing-5), var(--safe-area-right, env(safe-area-inset-right, 0px)))",
+                                }}
                             >
                                 <TextInput
                                     type="search"
+                                    enterKeyHint="search"
                                     label="搜索后台应用"
                                     isLabelHidden
                                     size="sm"
                                     placeholder="搜索后台应用…"
                                     startIcon="search"
                                     hasClear
-                                    width={compact ? "100%" : 260}
+                                    width={
+                                        compact ? "100%" : "min(260px, 100%)"
+                                    }
                                     value={overviewQuery}
                                     onChange={setOverviewQuery}
                                 />
@@ -1119,31 +1182,37 @@ export function Workspace(props: ShellProps) {
                                         )
                                     }
                                 >
-                                    <HStack gap={1} wrap="wrap">
+                                    <HStack
+                                        gap={1}
+                                        wrap="wrap"
+                                        style={{
+                                            fontVariantNumeric: "tabular-nums",
+                                        }}
+                                    >
                                         <ToggleButton
                                             value="all"
                                             size="sm"
-                                            label={`全部 (${filterCounts.all})`}
+                                            label={`全部 (${filterCounts.all.toLocaleString("zh-CN")})`}
                                         />
                                         {filterCounts.split > 0 && (
                                             <ToggleButton
                                                 value="split"
                                                 size="sm"
-                                                label={`分屏中 (${filterCounts.split})`}
+                                                label={`分屏中 (${filterCounts.split.toLocaleString("zh-CN")})`}
                                             />
                                         )}
                                         {filterCounts.running > 0 && (
                                             <ToggleButton
                                                 value="running"
                                                 size="sm"
-                                                label={`运行中 (${filterCounts.running})`}
+                                                label={`运行中 (${filterCounts.running.toLocaleString("zh-CN")})`}
                                             />
                                         )}
                                         {filterCounts.failed > 0 && (
                                             <ToggleButton
                                                 value="failed"
                                                 size="sm"
-                                                label={`异常 (${filterCounts.failed})`}
+                                                label={`异常 (${filterCounts.failed.toLocaleString("zh-CN")})`}
                                             />
                                         )}
                                     </HStack>
@@ -1157,6 +1226,13 @@ export function Workspace(props: ShellProps) {
                             style={{
                                 flex: 1,
                                 minHeight: 0,
+                                overscrollBehavior: "contain",
+                                paddingInlineStart: compact
+                                    ? "max(var(--spacing-3), var(--safe-area-left, env(safe-area-inset-left, 0px)))"
+                                    : "max(var(--spacing-5), var(--safe-area-left, env(safe-area-inset-left, 0px)))",
+                                paddingInlineEnd: compact
+                                    ? "max(var(--spacing-3), var(--safe-area-right, env(safe-area-inset-right, 0px)))"
+                                    : "max(var(--spacing-5), var(--safe-area-right, env(safe-area-inset-right, 0px)))",
                                 paddingBlockEnd:
                                     "max(var(--spacing-5), var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
                             }}
@@ -1214,12 +1290,11 @@ export function Workspace(props: ShellProps) {
                                         hasDividers
                                         edge="flush"
                                     >
-                                        {filteredRecentApps.map((app) => {
+                                        {visibleOverviewApps.map((app) => {
                                             const meta = statusMetaForApp(app);
                                             return (
                                                 <ListItem
                                                     key={app.id}
-                                                    data-overview-card={app.id}
                                                     label={app.name}
                                                     description={
                                                         meta.label ?? "运行中"
@@ -1309,7 +1384,7 @@ export function Workspace(props: ShellProps) {
                                         hasEdgeFade={false}
                                         aria-label="后台应用卡片"
                                     >
-                                        {filteredRecentApps.map((app) => {
+                                        {visibleOverviewApps.map((app) => {
                                             const meta = statusMetaForApp(app);
                                             return (
                                                 <OverviewCard
@@ -1317,12 +1392,13 @@ export function Workspace(props: ShellProps) {
                                                     app={app}
                                                     execute={execute}
                                                     compact={compact}
+                                                    mode="carousel"
                                                     tall
                                                     preview={previews[app.id]}
                                                     statusLabel={meta.label}
                                                     statusVariant={meta.variant}
                                                     reduceMotion={
-                                                        preferences.reduceMotion
+                                                        effectiveReduceMotion
                                                     }
                                                 />
                                             );
@@ -1364,7 +1440,7 @@ export function Workspace(props: ShellProps) {
                                                     : 1320,
                                         }}
                                     >
-                                        {filteredRecentApps.map((app) => {
+                                        {visibleOverviewApps.map((app) => {
                                             const meta = statusMetaForApp(app);
                                             return (
                                                 <OverviewCard
@@ -1372,11 +1448,12 @@ export function Workspace(props: ShellProps) {
                                                     app={app}
                                                     execute={execute}
                                                     compact={compact}
+                                                    mode={effectiveOverviewMode}
                                                     preview={previews[app.id]}
                                                     statusLabel={meta.label}
                                                     statusVariant={meta.variant}
                                                     reduceMotion={
-                                                        preferences.reduceMotion
+                                                        effectiveReduceMotion
                                                     }
                                                 />
                                             );
@@ -1384,18 +1461,32 @@ export function Workspace(props: ShellProps) {
                                     </Grid>
                                 </Center>
                             )}
+                            {hasMoreOverviewApps && (
+                                <Center paddingBlock={3}>
+                                    <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        label={`显示更多（剩余 ${(filteredRecentApps.length - visibleOverviewApps.length).toLocaleString("zh-CN")} 个）`}
+                                        onClick={() =>
+                                            setOverviewLimit(
+                                                (n) => n + OVERVIEW_PAGE_SIZE,
+                                            )
+                                        }
+                                    />
+                                </Center>
+                            )}
                         </VStack>
                     </VStack>
                 </VStack>
             ) : (
                 <Panes
-                    key={panes.join("|")}
                     {...{
                         ...props,
                         width,
                         wide,
                         panes,
                         activePane,
+                        animateEnter: animateAppsEnter,
                     }}
                 />
             )}
@@ -1413,7 +1504,9 @@ export function Workspace(props: ShellProps) {
                 title="确认退出登录？"
                 description={
                     snapshot.user
-                        ? `将断开与 ${formatServerHost(snapshot.user.url)}（${snapshot.user.username}）的连接并返回登录页。`
+                        ? formatServerHost(snapshot.user.url)
+                            ? `将断开与 ${formatServerHost(snapshot.user.url)}（${snapshot.user.username}）的连接并返回登录页。`
+                            : `将退出账号 ${snapshot.user.username} 并返回登录页。`
                         : "将断开当前工作区连接并返回登录页。"
                 }
                 cancelLabel="取消"
@@ -1458,16 +1551,38 @@ function Panes({
     wide,
     panes,
     activePane,
+    animateEnter,
 }: ShellProps & {
     width: number;
     wide: boolean;
     panes: (string | null)[];
     activePane: string | null;
+    animateEnter: boolean;
 }) {
     const drag = useRef<DividerDrag | null>(null);
+    const previewFrame = useRef(0);
     const [preview, setPreview] = useState<DividerDrag["preview"]>();
+    const [placementPreview, setPlacementPreview] = useState<
+        Placement | undefined
+    >(undefined);
     const { ratio } = snapshot.workspace;
     const isSplit = panes.length === 2;
+
+    useEffect(() => {
+        if (!isSplit) {
+            drag.current = null;
+            setPreview(undefined);
+        }
+    }, [isSplit]);
+
+    useEffect(
+        () => () => {
+            if (previewFrame.current) {
+                cancelAnimationFrame(previewFrame.current);
+            }
+        },
+        [],
+    );
     const frames = splitFrames(
         width,
         preview?.ratio ?? ratio,
@@ -1510,14 +1625,30 @@ function Panes({
                 _onResizeMove: (delta) => {
                     if (drag.current) {
                         drag.current = moveDividerDrag(drag.current, delta);
-                        setPreview(drag.current.preview);
+                        if (!previewFrame.current) {
+                            previewFrame.current = requestAnimationFrame(() => {
+                                previewFrame.current = 0;
+                                if (drag.current) {
+                                    setPreview(drag.current.preview);
+                                }
+                            });
+                        }
                     }
                 },
                 _onResizeCancel: () => {
+                    if (previewFrame.current) {
+                        cancelAnimationFrame(previewFrame.current);
+                        previewFrame.current = 0;
+                    }
                     drag.current = null;
                     setPreview(undefined);
                 },
                 _onResizeEnd: () => {
+                    if (previewFrame.current) {
+                        cancelAnimationFrame(previewFrame.current);
+                        previewFrame.current = 0;
+                    }
+                    // L-115: commit the synchronously tracked latest preview even before next rAF.
                     const end = drag.current?.preview;
                     drag.current = null;
                     setPreview(undefined);
@@ -1542,10 +1673,16 @@ function Panes({
                     <Fragment key={id ?? "launcher"}>
                         {index === 1 && (
                             <HStack
+                                data-split-divider=""
                                 width={frames.divider.width}
                                 height="100%"
                                 justify="center"
-                                style={{ flexShrink: 0 }}
+                                style={{
+                                    flexShrink: 0,
+                                    transform: preview?.barrierOffset
+                                        ? `translateX(${preview.barrierOffset}px)`
+                                        : undefined,
+                                }}
                             >
                                 {separator}
                             </HStack>
@@ -1554,7 +1691,9 @@ function Panes({
                             width={isSplit ? frames.panes[index].width : "100%"}
                             height="100%"
                             gap={0}
-                            className="skynet-pane-enter"
+                            className={
+                                animateEnter ? "skynet-pane-enter" : undefined
+                            }
                             data-pane-id={app?.id ?? "empty"}
                             data-pane-active={String(isActive)}
                             onPointerDownCapture={() => {
@@ -1566,6 +1705,16 @@ function Panes({
                                 minWidth: 0,
                                 overflow: "hidden",
                                 flexShrink: 0,
+                                opacity:
+                                    isSplit &&
+                                    preview?.barrier &&
+                                    preview.barrierProgress &&
+                                    ((preview.barrier.edge === "left" &&
+                                        index === 0) ||
+                                        (preview.barrier.edge === "right" &&
+                                            index === 1))
+                                        ? 1 - preview.barrierProgress * 0.35
+                                        : undefined,
                             }}
                         >
                             {app ? (
@@ -1581,6 +1730,7 @@ function Panes({
                                             isSplit,
                                             isActive,
                                         }}
+                                        onPlacementPreview={setPlacementPreview}
                                         recentCount={
                                             snapshot.workspace.recent.length
                                         }
@@ -1591,6 +1741,14 @@ function Panes({
                                         style={{
                                             flex: 1,
                                             minHeight: 0,
+                                            marginInlineStart:
+                                                index === 0
+                                                    ? "var(--safe-area-left, env(safe-area-inset-left, 0px))"
+                                                    : undefined,
+                                            marginInlineEnd:
+                                                !isSplit || index === 1
+                                                    ? "var(--safe-area-right, env(safe-area-inset-right, 0px))"
+                                                    : undefined,
                                             marginBlockEnd:
                                                 "var(--safe-area-bottom, env(safe-area-inset-bottom, 0px))",
                                         }}
@@ -1598,6 +1756,11 @@ function Panes({
                                         {errors[app.id] && (
                                             <Center height="100%" padding={6}>
                                                 <EmptyState
+                                                    style={{
+                                                        width: "100%",
+                                                        overflowWrap:
+                                                            "anywhere",
+                                                    }}
                                                     icon={
                                                         <Icon
                                                             icon={
@@ -1626,6 +1789,7 @@ function Panes({
                                 <VStack height="100%" gap={0}>
                                     <Toolbar
                                         label="分屏选择工具栏"
+                                        data-single-row-toolbar=""
                                         dividers={["bottom"]}
                                         style={{
                                             paddingBlockStart:
@@ -1695,15 +1859,17 @@ function Panes({
                     data-workspace-overlay="split-preview"
                     style={{
                         position: "absolute",
-                        left: Math.max(
+                        left: 0,
+                        top: "50%",
+                        transform: `translate3d(${Math.max(
                             88,
                             Math.min(
                                 Math.max(88, width - 88),
-                                frames.divider.left + frames.divider.width / 2,
+                                frames.divider.left +
+                                    frames.divider.width / 2 +
+                                    (preview?.barrierOffset ?? 0),
                             ),
-                        ),
-                        top: "50%",
-                        transform: "translate(-50%, -50%)",
+                        )}px, -50%, 0) translateX(-50%)`,
                         pointerEvents: "none",
                         zIndex: 20,
                     }}
@@ -1711,7 +1877,42 @@ function Panes({
                     <Badge
                         variant={feedback.collapsing ? "warning" : "neutral"}
                         label={feedback.label}
+                        style={{ fontVariantNumeric: "tabular-nums" }}
                     />
+                </Card>
+            )}
+            {placementPreview && (
+                <Card
+                    aria-hidden="true"
+                    padding={3}
+                    elevation="low"
+                    data-workspace-overlay="placement-preview"
+                    style={{
+                        position: "absolute",
+                        top: "var(--spacing-3)",
+                        bottom: "var(--spacing-3)",
+                        left:
+                            placementPreview === "left"
+                                ? "var(--spacing-3)"
+                                : "calc(50% + var(--spacing-2))",
+                        width: "calc(50% - var(--spacing-5))",
+                        backgroundColor:
+                            "color-mix(in oklab, var(--color-accent) 16%, transparent)",
+                        border: "2px solid var(--color-accent)",
+                        pointerEvents: "none",
+                        zIndex: 18,
+                    }}
+                >
+                    <Center axis="both" height="100%">
+                        <Badge
+                            variant="info"
+                            label={
+                                placementPreview === "left"
+                                    ? "松手放到左侧"
+                                    : "松手放到右侧"
+                            }
+                        />
+                    </Center>
                 </Card>
             )}
         </HStack>

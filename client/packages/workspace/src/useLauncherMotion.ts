@@ -8,6 +8,14 @@ type Position = {
     animator: Animator;
 };
 
+type LandingOrigin = {
+    id: string;
+    x: number;
+    y: number;
+    vx?: number;
+    vy?: number;
+};
+
 export function useLauncherMotion(
     root: RefObject<HTMLElement | null>,
     reduceMotion: boolean,
@@ -15,18 +23,30 @@ export function useLauncherMotion(
     skipDockFlip = false,
 ) {
     const positions = useRef(new Map<string, Position>());
-    const landing = useRef<{ id: string; x: number; y: number } | null>(null);
+    const landing = useRef<LandingOrigin | null>(null);
     const wasSkippingDock = useRef(false);
     useLayoutEffect(() => {
         const screen = root.current;
         if (!screen) return;
         let justFinishedDockGap = wasSkippingDock.current && !skipDockFlip;
         wasSkippingDock.current = skipDockFlip;
-        const measure = () => {
+        const measure = (animateChanges: boolean) => {
             const seen = new Set<string>();
             const reduced =
+                !animateChanges ||
                 reduceMotion ||
                 matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+            // Phase 1: batch all layout reads before writing any transforms.
+            const slots: Array<{
+                id: string;
+                element: HTMLElement;
+                inDock: boolean;
+                x: number;
+                y: number;
+                rectTop: number;
+                buttonHeight: number;
+            }> = [];
             for (const slot of screen.querySelectorAll<HTMLElement>(
                 "[data-launcher]",
             )) {
@@ -39,10 +59,29 @@ export function useLauncherMotion(
                     0;
                 const x = rect.left + rect.width / 2;
                 const y = rect.top + scroll;
+                const buttonHeight =
+                    landing.current?.id === id
+                        ? (element.querySelector("button")?.offsetHeight ?? 60)
+                        : 60;
+                slots.push({
+                    id,
+                    element,
+                    inDock,
+                    x,
+                    y,
+                    rectTop: rect.top,
+                    buttonHeight,
+                });
+                seen.add(id);
+            }
+
+            // Phase 2: write transforms/animations without forced synchronous layouts.
+            for (const item of slots) {
+                const { id, element, inDock, x, y, rectTop, buttonHeight } =
+                    item;
                 const last = positions.current.get(id);
                 const from =
                     landing.current?.id === id ? landing.current : null;
-                seen.add(id);
                 if (
                     last?.element === element &&
                     last.x === x &&
@@ -66,16 +105,27 @@ export function useLauncherMotion(
                     continue;
                 }
                 if (!reduced && (from || last)) {
-                    const button = element.querySelector("button");
                     animator.set({
                         x: from ? from.x - x : last!.x + (offset?.x ?? 0) - x,
                         y: from
-                            ? from.y -
-                              rect.top -
-                              (button?.offsetHeight ?? 60) / 2
+                            ? from.y - rectTop - buttonHeight / 2
                             : last!.y + (offset?.y ?? 0) - y,
                     });
-                    void animator.animate({ x: 0, y: 0 });
+                    const hasVelocity =
+                        from &&
+                        (Math.abs(from.vx ?? 0) > 1 ||
+                            Math.abs(from.vy ?? 0) > 1);
+                    void animator.animate(
+                        { x: 0, y: 0 },
+                        hasVelocity
+                            ? {
+                                  velocity: {
+                                      x: from.vx ?? 0,
+                                      y: from.vy ?? 0,
+                                  },
+                              }
+                            : undefined,
+                    );
                 } else {
                     animator.set({ x: 0, y: 0 });
                 }
@@ -86,9 +136,10 @@ export function useLauncherMotion(
                 positions.current.delete(id);
             }
         };
-        measure();
+        measure(true);
         justFinishedDockGap = false;
-        const observer = new ResizeObserver(measure);
+        // On window resize, update stored coordinates without springing icons behind the edge.
+        const observer = new ResizeObserver(() => measure(false));
         observer.observe(screen);
         return () => observer.disconnect();
     }, [root, layoutKey, reduceMotion, skipDockFlip]);
