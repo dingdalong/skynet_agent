@@ -29,6 +29,7 @@ import {
     formatAccountSummary,
     formatServerHost,
     isOverviewSplitApp,
+    overviewDismissDurationMs,
     overviewFilterCounts,
     overviewSplitPlan,
     parseServerAddress,
@@ -898,5 +899,19 @@ describe("workspace presentation", () => {
             { id: "agent", phase: "present" },
             { id: "settings", phase: "leaving-hold" },
         ]);
+    });
+
+    it("computes crisp velocity-aware Overview dismiss durations without waiting for a slow spring tail", () => {
+        // Button close or gentle drag past threshold uses 165ms crisp exit.
+        expect(overviewDismissDurationMs(260, 0)).toBe(165);
+        expect(overviewDismissDurationMs(260, -150)).toBe(165);
+
+        // Fast upward flick scales down to stay snappy (100-165ms).
+        const fastFlick = overviewDismissDurationMs(200, -2200);
+        expect(fastFlick).toBeGreaterThanOrEqual(100);
+        expect(fastFlick).toBeLessThan(165);
+
+        // Extreme flick clamps to 100ms minimum.
+        expect(overviewDismissDurationMs(150, -4000)).toBe(100);
     });
 });

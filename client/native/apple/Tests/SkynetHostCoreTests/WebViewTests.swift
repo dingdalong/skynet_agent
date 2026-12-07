@@ -250,6 +250,178 @@ final class WebViewTests: XCTestCase {
         }
     }
 
+    func testLauncherAndOverviewMotionInRealWebKit() async throws {
+        _ = NSApplication.shared
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let workspace = tests.appendingPathComponent("../../../../dist/workspace").standardizedFileURL
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.setURLSchemeHandler(AppAssets(bundledWorkspace: workspace), forURLScheme: "skynet-host")
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: """
+                    const apps = [
+                        {id:'agent', name:'Agent', version:'1.1.0', builtin:true, permissions:[], status:'running', pid:1, actions:{}},
+                        {id:'settings', name:'设置', version:'1.0.0', builtin:true, permissions:[], status:'running', pid:2, actions:{}},
+                        {id:'app-center', name:'应用中心', version:'1.0.0', builtin:true, permissions:[], status:'running', pid:3, actions:{}}
+                    ];
+                    window.__snapshot = {
+                        revision: 1,
+                        user: {userId:'u1', username:'测试', url:'http://localhost'},
+                        apps,
+                        capabilities: {splitView: true},
+                        preferences: {appearance: 'light', wallpaper: 'coast', reduceMotion: false},
+                        workspace: {
+                            mode: 'desktop',
+                            panes: [],
+                            recent: ['agent', 'settings', 'app-center'],
+                            ratio: 0.5,
+                            layouts: {
+                                wide: {desktop: ['agent', 'settings', 'app-center'], dock: []},
+                                narrow: {desktop: ['app-center', 'settings'], dock: ['agent']}
+                            }
+                        }
+                    };
+                    window.webkit = {messageHandlers: {workspace: {postMessage: async ({kind}) =>
+                        kind === 'initial' ? window.__snapshot : null}}};
+                    """,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true))
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 760), configuration: config)
+        defer { web.stopLoading() }
+        web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
+
+        func until(_ expr: String, message: String) async throws {
+            for _ in 0..<80 {
+                if (try? await web.evaluateJavaScript(expr)) as? Bool == true { return }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTFail(message)
+        }
+
+        try await until(
+            "document.querySelectorAll('[data-drop-area=desktop] [data-launcher]').length === 3",
+            message: "Desktop rendered 3 launchers")
+
+        // 1. Same-tier reorder must keep FLIP animations alive across ResizeObserver microtasks.
+        let reorderResult =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const beforeLeft = document.querySelector('[data-launcher=agent]').getBoundingClientRect().left;
+                    window.__snapshot = {
+                        ...window.__snapshot,
+                        revision: window.__snapshot.revision + 1,
+                        workspace: {
+                            ...window.__snapshot.workspace,
+                            layouts: {
+                                ...window.__snapshot.workspace.layouts,
+                                wide: {desktop: ['app-center', 'agent', 'settings'], dock: []}
+                            }
+                        }
+                    };
+                    window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+                    return beforeLeft;
+                })()
+                """) as? Double
+        let beforeLeft = try XCTUnwrap(reorderResult)
+        try await until(
+            "Math.abs(document.querySelector('[data-launcher=agent]').getBoundingClientRect().left - \(beforeLeft)) > 40",
+            message: "Agent slot shifted after reorder")
+        let launcherMotion =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const el = document.querySelector('[data-launcher=agent]').firstElementChild;
+                    const osReduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+                    const animCount = el.getAnimations().length;
+                    const translate = getComputedStyle(el).translate;
+                    return [osReduced ? 1 : 0, animCount, translate === 'none' ? 0 : 1];
+                })()
+                """) as? [Int]
+        let motion = try XCTUnwrap(launcherMotion)
+        if motion[0] == 0 {
+            XCTAssertTrue(
+                motion[1] > 0 || motion[2] == 1,
+                "Same-tier launcher reorder must retain active FLIP motion: \(motion)")
+        }
+
+        // 2. Desktop Overview cards keep identical width & height when count drops 3 -> 2 -> 1,
+        //    and animate an inner [data-overview-motion] wrapper so the static outer slot never shifts.
+        _ = try await web.evaluateJavaScript(
+            """
+            window.__snapshot = {
+                ...window.__snapshot,
+                revision: window.__snapshot.revision + 1,
+                workspace: {...window.__snapshot.workspace, mode: 'overview', recent: ['agent', 'settings', 'app-center']}
+            };
+            window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+            """)
+        try await until(
+            "document.querySelectorAll('[data-overview-card]').length === 3",
+            message: "Overview rendered 3 cards")
+        let rawSize3 =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const slot = document.querySelector('[data-overview-card=settings]');
+                    const r = slot.getBoundingClientRect();
+                    const hasMotion = slot.querySelector('[data-overview-motion]') !== null ? 1 : 0;
+                    const slotUntransformed = getComputedStyle(slot).translate === 'none' ? 1 : 0;
+                    return [r.width, r.height, hasMotion, slotUntransformed];
+                })()
+                """) as? [Double]
+        let size3 = try XCTUnwrap(rawSize3)
+        XCTAssertEqual(size3[2], 1, "OverviewCard renders dedicated [data-overview-motion] wrapper")
+        XCTAssertEqual(size3[3], 1, "Static outer [data-overview-card] slot is never transformed")
+
+        for expectedCount in [2, 1] {
+            let nextRecent =
+                expectedCount == 2 ? "['settings', 'app-center']" : "['settings']"
+            _ = try await web.evaluateJavaScript(
+                """
+                window.__snapshot = {
+                    ...window.__snapshot,
+                    revision: window.__snapshot.revision + 1,
+                    workspace: {...window.__snapshot.workspace, recent: \(nextRecent)}
+                };
+                window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+                """)
+            try await until(
+                "document.querySelectorAll('[data-overview-card]').length === \(expectedCount)",
+                message: "Overview shrank to \(expectedCount) cards")
+            let rawSize =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const slot = document.querySelector('[data-overview-card=settings]');
+                        const motionEl = slot.querySelector('[data-overview-motion]');
+                        const r = slot.getBoundingClientRect();
+                        const slotUntransformed = getComputedStyle(slot).translate === 'none' ? 1 : 0;
+                        const osReduced = matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0;
+                        const animActive = (motionEl.getAnimations().length > 0 || getComputedStyle(motionEl).translate !== 'none') ? 1 : 0;
+                        return [r.width, r.height, slotUntransformed, osReduced, animActive];
+                    })()
+                    """) as? [Double]
+            let size = try XCTUnwrap(rawSize)
+            XCTAssertEqual(
+                size[0], size3[0], accuracy: 1.0,
+                "Overview card width stays constant when shrinking to \(expectedCount) cards")
+            XCTAssertEqual(
+                size[1], size3[1], accuracy: 1.0,
+                "Overview card height stays constant when shrinking to \(expectedCount) cards")
+            XCTAssertEqual(
+                size[2], 1,
+                "Outer [data-overview-card] stays untransformed while shrinking to \(expectedCount) cards")
+            if size[3] == 0 {
+                XCTAssertEqual(
+                    size[4], 1,
+                    "Inner [data-overview-motion] FLIP glides cleanly when shrinking to \(expectedCount) cards"
+                )
+            }
+        }
+    }
+
     func testWorkspaceShellFlowsAndOverlayBridge() async throws {
         _ = NSApplication.shared
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

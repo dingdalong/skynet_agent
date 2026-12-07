@@ -27,6 +27,11 @@ export function useLauncherMotion(
     const landing = useRef<LandingOrigin | null>(null);
     const wasSkippingDock = useRef(false);
     const previousResetKey = useRef(resetKey);
+    const screenSize = useRef<{ width: number; height: number } | null>(null);
+    const measureRef = useRef<
+        (options: { animateChanges: boolean; forceReset: boolean }) => void
+    >(() => {});
+
     useLayoutEffect(() => {
         const screen = root.current;
         if (!screen) return;
@@ -37,7 +42,13 @@ export function useLauncherMotion(
         }
         let justFinishedDockGap = wasSkippingDock.current && !skipDockFlip;
         wasSkippingDock.current = skipDockFlip;
-        const measure = (animateChanges: boolean) => {
+        const measure = ({
+            animateChanges,
+            forceReset,
+        }: {
+            animateChanges: boolean;
+            forceReset: boolean;
+        }) => {
             const seen = new Set<string>();
             const reduced =
                 !animateChanges ||
@@ -90,7 +101,7 @@ export function useLauncherMotion(
                 const from =
                     landing.current?.id === id ? landing.current : null;
                 if (
-                    animateChanges &&
+                    !forceReset &&
                     last?.element === element &&
                     last.x === x &&
                     last.y === y &&
@@ -109,7 +120,7 @@ export function useLauncherMotion(
                 // the settle commit right after that transition completes—keep Dock icons synced
                 // to their CSS flex coordinates instead of re-running FLIP from the old position.
                 if (
-                    animateChanges &&
+                    !forceReset &&
                     inDock &&
                     (skipDockFlip || justFinishedDockGap) &&
                     !from
@@ -150,13 +161,39 @@ export function useLauncherMotion(
                 positions.current.delete(id);
             }
         };
-        measure(!resetChanged);
+        measureRef.current = measure;
+        measure({ animateChanges: !resetChanged, forceReset: resetChanged });
         justFinishedDockGap = false;
+    }, [root, layoutKey, reduceMotion, skipDockFlip, resetKey]);
+
+    useLayoutEffect(() => {
+        const screen = root.current;
+        if (!screen) return;
+        screenSize.current = {
+            width: screen.clientWidth,
+            height: screen.clientHeight,
+        };
         // On window resize, update stored coordinates without springing icons behind the edge.
-        const observer = new ResizeObserver(() => measure(false));
+        // Ignore the initial observation fired right after observe() when size has not changed,
+        // so active drag/drop FLIP springs are never cancelled.
+        const observer = new ResizeObserver(() => {
+            const width = screen.clientWidth;
+            const height = screen.clientHeight;
+            const previous = screenSize.current;
+            if (
+                previous &&
+                previous.width === width &&
+                previous.height === height
+            ) {
+                return;
+            }
+            screenSize.current = { width, height };
+            measureRef.current({ animateChanges: false, forceReset: false });
+        });
         observer.observe(screen);
         return () => observer.disconnect();
-    }, [root, layoutKey, reduceMotion, skipDockFlip, resetKey]);
+    }, [root]);
+
     useLayoutEffect(
         () => () => {
             for (const position of positions.current.values())

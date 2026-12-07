@@ -90,6 +90,7 @@ import {
     filterAndSortOverviewApps,
     formatServerHost,
     isOverviewSplitApp,
+    overviewDismissDurationMs,
     overviewFilterCounts,
     overviewSplitPlan,
     splitRatioPercentages,
@@ -187,31 +188,109 @@ function OverviewCard({
     const panStartY = useRef(0);
     const dismissToken = useRef(0);
     const dismissing = useRef(false);
+    const exitAnimRef = useRef<Animation | null>(null);
+
+    const cancelExitAnimation = useCallback(() => {
+        const anim = exitAnimRef.current;
+        if (!anim) return;
+        exitAnimRef.current = null;
+        const node = innerRef.current;
+        let live: { y: number; opacity: number } | null = null;
+        if (node) {
+            const style = getComputedStyle(node);
+            const opacity = Number.parseFloat(style.opacity);
+            let y = 0;
+            if (style.translate && style.translate !== "none") {
+                const parts = style.translate.trim().split(/\s+/);
+                const parsed = Number.parseFloat(parts[1] ?? "0");
+                if (Number.isFinite(parsed)) y = parsed;
+            }
+            live = { y, opacity: Number.isFinite(opacity) ? opacity : 1 };
+        }
+        anim.cancel();
+        if (live) {
+            animator.set(live);
+        }
+    }, [animator]);
+
+    useEffect(
+        () => () => {
+            exitAnimRef.current?.cancel();
+            exitAnimRef.current = null;
+        },
+        [],
+    );
 
     const commitDismiss = useCallback(
         (velocityY = 0) => {
             if (dismissing.current) return;
             dismissing.current = true;
             const token = ++dismissToken.current;
-            if (reduceMotion) {
-                void execute("close", { appId: app.id });
+            const finishClose = () => {
+                if (dismissToken.current !== token) return;
+                const rollback = () => {
+                    if (dismissToken.current !== token) return;
+                    dismissing.current = false;
+                    cancelExitAnimation();
+                    void animator.animate({ y: 0, opacity: 1 });
+                };
+                void execute("close", { appId: app.id })
+                    .then((ok) => {
+                        if (!ok) rollback();
+                    })
+                    .catch(rollback);
+            };
+            const node = innerRef.current;
+            if (
+                reduceMotion ||
+                matchMedia("(prefers-reduced-motion: reduce)").matches ||
+                !node ||
+                typeof node.animate !== "function"
+            ) {
+                finishClose();
                 return;
             }
+            const current = animator.get();
+            animator.stop();
             const cardHeight = Math.max(
                 180,
-                innerRef.current?.getBoundingClientRect().height ?? 240,
+                node.getBoundingClientRect().height || 240,
             );
-            void animator
-                .animate(
-                    { y: -(cardHeight + 48), opacity: 0 },
-                    velocityY < 0 ? { velocity: { y: velocityY } } : undefined,
-                )
+            const endY = -(cardHeight + 48);
+            const duration = overviewDismissDurationMs(
+                endY - current.y,
+                velocityY,
+            );
+            const animation = node.animate(
+                [
+                    {
+                        translate: `0px ${current.y}px`,
+                        opacity: current.opacity,
+                    },
+                    {
+                        translate: `0px ${endY}px`,
+                        opacity: 0,
+                    },
+                ],
+                {
+                    duration,
+                    easing:
+                        velocityY < -200
+                            ? "cubic-bezier(0.16, 1, 0.3, 1)"
+                            : "cubic-bezier(0.22, 1, 0.36, 1)",
+                    fill: "forwards",
+                },
+            );
+            exitAnimRef.current = animation;
+            void animation.finished
                 .then(() => {
-                    if (dismissToken.current !== token) return;
-                    void execute("close", { appId: app.id });
+                    finishClose();
+                })
+                .catch(() => {
+                    // Interrupted by grabbing the card back mid-exit or unmount.
                 });
         },
-        [animator, app.id, execute, reduceMotion],
+        [animator, app.id, cancelExitAnimation, execute, reduceMotion],
     );
 
     usePanGesture(allowSwipeDismiss ? innerRef : emptyPanRef, {
@@ -228,6 +307,7 @@ function OverviewCard({
                 if (dismissing.current) {
                     dismissing.current = false;
                     dismissToken.current += 1;
+                    cancelExitAnimation();
                 }
                 animator.stop();
                 panStartY.current = animator.get().y;
@@ -274,109 +354,128 @@ function OverviewCard({
     return (
         <VStack
             data-overview-card={app.id}
-            width={tall ? "min(20rem, 84vw)" : "100%"}
+            width={
+                tall
+                    ? "min(20rem, 84vw)"
+                    : mode === "cards"
+                      ? "min(25rem, 100%)"
+                      : "100%"
+            }
             style={{ flexShrink: 0 }}
         >
-            <VStack
-                ref={innerRef}
-                width="100%"
-                onPointerDownCapture={(event) => {
-                    const target = event.target as Element | null;
-                    ignorePan.current =
-                        !allowSwipeDismiss ||
-                        Boolean(target?.closest("[data-overview-close]"));
-                    suppressClick.current = false;
-                }}
-                onDragStart={(event) => event.preventDefault()}
-                style={allowSwipeDismiss ? undefined : { touchAction: "pan-y" }}
-            >
-                <ClickableCard
-                    label={`打开${app.name}`}
-                    padding={0}
-                    elevation="med"
+            <VStack data-overview-motion="" width="100%">
+                <VStack
+                    ref={innerRef}
                     width="100%"
-                    onClick={() => {
-                        if (suppressClick.current || dismissing.current) return;
-                        void execute("restore", { appId: app.id });
+                    onPointerDownCapture={(event) => {
+                        const target = event.target as Element | null;
+                        ignorePan.current =
+                            !allowSwipeDismiss ||
+                            Boolean(target?.closest("[data-overview-close]"));
+                        suppressClick.current = false;
                     }}
+                    onDragStart={(event) => event.preventDefault()}
+                    style={
+                        allowSwipeDismiss ? undefined : { touchAction: "pan-y" }
+                    }
                 >
-                    <VStack gap={0} width="100%" hAlign="stretch">
-                        <HStack
-                            data-overview-header=""
-                            padding={2}
-                            paddingInline={3}
-                            align="center"
-                            justify="between"
-                            gap={1.5}
-                        >
+                    <ClickableCard
+                        label={`打开${app.name}`}
+                        padding={0}
+                        elevation="med"
+                        width="100%"
+                        onClick={() => {
+                            if (suppressClick.current || dismissing.current)
+                                return;
+                            void execute("restore", { appId: app.id });
+                        }}
+                    >
+                        <VStack gap={0} width="100%" hAlign="stretch">
                             <HStack
+                                data-overview-header=""
+                                padding={2}
+                                paddingInline={3}
                                 align="center"
-                                gap={2}
-                                style={{ flex: 1, minWidth: 0 }}
+                                justify="between"
+                                gap={1.5}
                             >
-                                <AppArtwork app={app} size={24} />
-                                <Text weight="semibold" size="sm" maxLines={1}>
-                                    {app.name}
-                                </Text>
-                            </HStack>
-                            {visibleBadgeLabel && (
-                                <Badge
-                                    variant={statusVariant ?? "info"}
-                                    label={visibleBadgeLabel}
-                                    style={{ flexShrink: 0 }}
-                                />
-                            )}
-                            <IconButton
-                                data-overview-close=""
-                                icon={<Icon icon="close" size="sm" />}
-                                label={`关闭${app.name}`}
-                                tooltip={`关闭${app.name}`}
-                                variant="ghost"
-                                size="sm"
-                                style={{ flexShrink: 0 }}
-                                onClick={(event) => {
-                                    event.stopPropagation();
-                                    commitDismiss(0);
-                                }}
-                            />
-                        </HStack>
-                        <Divider />
-                        <AspectRatio
-                            ratio={tall ? 9 / 14 : 16 / 10}
-                            data-overview-preview={app.id}
-                        >
-                            {preview ? (
-                                <Thumbnail
-                                    className="skynet-overview-thumb"
-                                    src={preview}
-                                    alt=""
-                                />
-                            ) : (
-                                <Section
-                                    variant="muted"
-                                    width="100%"
-                                    height="100%"
-                                    padding={4}
+                                <HStack
+                                    align="center"
+                                    gap={2}
+                                    style={{ flex: 1, minWidth: 0 }}
                                 >
-                                    <Center axis="both" height="100%">
-                                        <VStack align="center" gap={2}>
-                                            <AppArtwork app={app} size={60} />
-                                            <Text
-                                                size="xsm"
-                                                color="secondary"
-                                                maxLines={1}
-                                            >
-                                                {app.status === "failed"
-                                                    ? "运行异常"
-                                                    : statusLabel || "运行中"}
-                                            </Text>
-                                        </VStack>
-                                    </Center>
-                                </Section>
-                            )}
-                        </AspectRatio>
-                    </VStack>
-                </ClickableCard>
+                                    <AppArtwork app={app} size={24} />
+                                    <Text
+                                        weight="semibold"
+                                        size="sm"
+                                        maxLines={1}
+                                    >
+                                        {app.name}
+                                    </Text>
+                                </HStack>
+                                {visibleBadgeLabel && (
+                                    <Badge
+                                        variant={statusVariant ?? "info"}
+                                        label={visibleBadgeLabel}
+                                        style={{ flexShrink: 0 }}
+                                    />
+                                )}
+                                <IconButton
+                                    data-overview-close=""
+                                    icon={<Icon icon="close" size="sm" />}
+                                    label={`关闭${app.name}`}
+                                    tooltip={`关闭${app.name}`}
+                                    variant="ghost"
+                                    size="sm"
+                                    style={{ flexShrink: 0 }}
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        commitDismiss(0);
+                                    }}
+                                />
+                            </HStack>
+                            <Divider />
+                            <AspectRatio
+                                ratio={tall ? 9 / 14 : 16 / 10}
+                                data-overview-preview={app.id}
+                            >
+                                {preview ? (
+                                    <Thumbnail
+                                        className="skynet-overview-thumb"
+                                        src={preview}
+                                        alt=""
+                                    />
+                                ) : (
+                                    <Section
+                                        variant="muted"
+                                        width="100%"
+                                        height="100%"
+                                        padding={4}
+                                    >
+                                        <Center axis="both" height="100%">
+                                            <VStack align="center" gap={2}>
+                                                <AppArtwork
+                                                    app={app}
+                                                    size={60}
+                                                />
+                                                <Text
+                                                    size="xsm"
+                                                    color="secondary"
+                                                    maxLines={1}
+                                                >
+                                                    {app.status === "failed"
+                                                        ? "运行异常"
+                                                        : statusLabel ||
+                                                          "运行中"}
+                                                </Text>
+                                            </VStack>
+                                        </Center>
+                                    </Section>
+                                )}
+                            </AspectRatio>
+                        </VStack>
+                    </ClickableCard>
+                </VStack>
             </VStack>
         </VStack>
     );
@@ -817,9 +916,10 @@ export function Workspace(props: ShellProps) {
 
     useOverviewMotion(
         overviewGridRef,
+        workspace.mode === "overview",
         effectiveReduceMotion,
         visibleOverviewApps.map((item) => item.id).join("|"),
-        `${overviewQuery}\0${overviewFilter}\0${effectiveOverviewMode}\0${overviewLimit}`,
+        `${workspace.mode}\0${overviewQuery}\0${overviewFilter}\0${effectiveOverviewMode}\0${overviewLimit}\0${compact}`,
     );
 
     useEffect(() => {
@@ -1404,7 +1504,7 @@ export function Workspace(props: ShellProps) {
                                         })}
                                     </Carousel>
                                 </Center>
-                            ) : (
+                            ) : compact ? (
                                 <Center
                                     axis="both"
                                     width="100%"
@@ -1414,30 +1514,9 @@ export function Workspace(props: ShellProps) {
                                     }}
                                 >
                                     <Grid
-                                        columns={
-                                            compact
-                                                ? { minWidth: 156, max: 2 }
-                                                : filteredRecentApps.length ===
-                                                    1
-                                                  ? { minWidth: 320, max: 1 }
-                                                  : filteredRecentApps.length ===
-                                                      2
-                                                    ? { minWidth: 420, max: 2 }
-                                                    : { minWidth: 360, max: 3 }
-                                        }
-                                        gap={compact ? 2 : 5}
+                                        columns={{ minWidth: 156, max: 2 }}
+                                        gap={2}
                                         width="100%"
-                                        style={{
-                                            maxWidth: compact
-                                                ? undefined
-                                                : filteredRecentApps.length ===
-                                                    1
-                                                  ? "45rem"
-                                                  : filteredRecentApps.length ===
-                                                      2
-                                                    ? "73.75rem"
-                                                    : "82.5rem",
-                                        }}
                                     >
                                         {visibleOverviewApps.map((app) => {
                                             const meta = statusMetaForApp(app);
@@ -1458,6 +1537,43 @@ export function Workspace(props: ShellProps) {
                                             );
                                         })}
                                     </Grid>
+                                </Center>
+                            ) : (
+                                <Center
+                                    axis="both"
+                                    width="100%"
+                                    style={{
+                                        flex: "1 0 auto",
+                                        minHeight: "100%",
+                                    }}
+                                >
+                                    <HStack
+                                        wrap="wrap"
+                                        justify="center"
+                                        align="start"
+                                        gap={5}
+                                        width="100%"
+                                        style={{ maxWidth: "80rem" }}
+                                    >
+                                        {visibleOverviewApps.map((app) => {
+                                            const meta = statusMetaForApp(app);
+                                            return (
+                                                <OverviewCard
+                                                    key={app.id}
+                                                    app={app}
+                                                    execute={execute}
+                                                    compact={compact}
+                                                    mode={effectiveOverviewMode}
+                                                    preview={previews[app.id]}
+                                                    statusLabel={meta.label}
+                                                    statusVariant={meta.variant}
+                                                    reduceMotion={
+                                                        effectiveReduceMotion
+                                                    }
+                                                />
+                                            );
+                                        })}
+                                    </HStack>
                                 </Center>
                             )}
                             {hasMoreOverviewApps && (

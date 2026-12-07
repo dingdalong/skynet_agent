@@ -646,3 +646,14 @@ export function defaultOverviewViewMode(
     if (compact) return count >= 9 ? "grid" : "carousel";
     return count >= 9 ? "list" : "cards";
 }
+
+export function overviewDismissDurationMs(
+    distancePx: number,
+    velocityYPxPerSec: number,
+): number {
+    const remaining = Math.max(60, Math.abs(distancePx));
+    const speed = Math.abs(Math.min(0, velocityYPxPerSec));
+    if (speed < 200) return 165;
+    const ms = Math.round((remaining / speed) * 1000 * 1.35);
+    return Math.max(100, Math.min(165, ms));
+}

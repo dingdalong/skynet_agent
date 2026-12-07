@@ -544,6 +544,7 @@ export function Launchers({
                     docked
                         ? {
                               flexShrink: 0,
+                              minWidth: 0,
                               marginInline: isCollapsed
                                   ? 0
                                   : `${dockSlotHalfGap}px`,
