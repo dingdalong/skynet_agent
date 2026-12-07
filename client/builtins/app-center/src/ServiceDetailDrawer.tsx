@@ -1,7 +1,6 @@
 import { formatPackageSize, permissionLabel } from "@skynet/contracts";
 import { useEffect, useState } from "react";
 import {
-    AspectRatio,
     Badge,
     Banner,
     Button,
@@ -19,14 +18,15 @@ import {
     MetadataListItem,
     StatusDot,
     Text,
-    Thumbnail,
     VStack,
     useToast,
 } from "@astryxdesign/core";
 import { useClipboard } from "@astryxdesign/core/hooks";
 import { CheckIcon, ClipboardDocumentIcon } from "@heroicons/react/24/outline";
+import { AppArtwork } from "./AppCenterViews";
 import {
     coverForApp,
+    formatPackageMeta,
     serviceDisplayName,
     serviceStatusMeta,
     type Service,
@@ -107,8 +107,13 @@ function PackageInfo({ client }: { client?: ClientPackage }) {
     return (
         <>
             <MetadataListItem label="客户端版本">
-                {client.version} · {client.build} ·{" "}
-                {formatPackageSize(client.size)}
+                <Text hasTabularNumbers style={{ overflowWrap: "anywhere" }}>
+                    {formatPackageMeta(
+                        client.version,
+                        client.build,
+                        formatPackageSize(client.size),
+                    )}
+                </Text>
             </MetadataListItem>
             <MetadataListItem label="客户端包摘要">
                 <CopyableValue
@@ -122,7 +127,11 @@ function PackageInfo({ client }: { client?: ClientPackage }) {
                     "无"}
             </MetadataListItem>
             <MetadataListItem label="客户端网络来源">
-                <Text type="supporting" wordBreak="break-all">
+                <Text
+                    type="supporting"
+                    wordBreak="break-all"
+                    data-selectable="true"
+                >
                     {(client.network_origins ?? []).join("、") || "无"}
                 </Text>
             </MetadataListItem>
@@ -185,24 +194,14 @@ export function ServiceDetailDrawer({
                         />
                     }
                     content={
-                        <LayoutContent isScrollable>
+                        <LayoutContent
+                            isScrollable
+                            style={{ overscrollBehavior: "contain" }}
+                        >
                             <VStack gap={5}>
                                 {cover && (
                                     <Card padding={0} elevation="none">
-                                        <AspectRatio
-                                            ratio={3 / 2}
-                                            aria-hidden="true"
-                                        >
-                                            <Thumbnail
-                                                src={cover}
-                                                alt=""
-                                                style={{
-                                                    width: "100%",
-                                                    height: "100%",
-                                                    borderRadius: 0,
-                                                }}
-                                            />
-                                        </AspectRatio>
+                                        <AppArtwork cover={cover} />
                                     </Card>
                                 )}
 
@@ -312,8 +311,12 @@ export function ServiceDetailDrawer({
                                                 label={status.label}
                                             />
                                             <Text type="supporting">
-                                                {status.label} ·{" "}
-                                                {status.description}
+                                                {[
+                                                    status.label,
+                                                    status.description,
+                                                ]
+                                                    .filter(Boolean)
+                                                    .join(" · ")}
                                             </Text>
                                         </HStack>
                                     </MetadataListItem>
@@ -326,7 +329,10 @@ export function ServiceDetailDrawer({
                                     </MetadataListItem>
                                     <MetadataListItem label="运行实例">
                                         <Text hasTabularNumbers>
-                                            {active.instances} 个
+                                            {active.instances.toLocaleString(
+                                                "zh-CN",
+                                            )}{" "}
+                                            个
                                         </Text>
                                     </MetadataListItem>
                                     <MetadataListItem label="期望状态">

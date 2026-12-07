@@ -2,6 +2,7 @@ import {
     Badge,
     Drawer,
     DrawerHeader,
+    HStack,
     Icon,
     Layout,
     LayoutContent,
@@ -10,6 +11,7 @@ import {
     SideNavHeading,
     SideNavItem,
     SideNavSection,
+    StackItem,
     Text,
     TextInput,
     VStack,
@@ -50,6 +52,7 @@ export function StoreSearch({
             isLabelHidden
             size="sm"
             hasClear
+            enterKeyHint="search"
             startIcon="search"
             width="100%"
             value={query}
@@ -85,7 +88,12 @@ function renderNavSections({
     const count = (id: StorePage) => {
         const number =
             id === "installed" ? updates : id === "services" ? pending : 0;
-        return number > 0 ? <Badge label={number} /> : undefined;
+        return number > 0 ? (
+            <Badge
+                label={number > 99 ? "99+" : number.toLocaleString("zh-CN")}
+                style={{ flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
+            />
+        ) : undefined;
     };
     const item = (entry: (typeof tabs)[number]) => (
         <SideNavItem
@@ -146,9 +154,22 @@ export function AppCenterSideNav({
             footer={
                 !collapsed &&
                 username && (
-                    <Text type="supporting" color="secondary" maxLines={1}>
-                        {username} · {administrator ? "管理员" : "普通用户"}
-                    </Text>
+                    <HStack gap={2} vAlign="center" width="100%">
+                        <StackItem size="fill" style={{ minWidth: 0 }}>
+                            <Text
+                                type="supporting"
+                                color="secondary"
+                                maxLines={1}
+                            >
+                                {username}
+                            </Text>
+                        </StackItem>
+                        <Badge
+                            variant={administrator ? "info" : "neutral"}
+                            label={administrator ? "管理员" : "普通用户"}
+                            style={{ flexShrink: 0 }}
+                        />
+                    </HStack>
                 )
             }
             collapsible={{
@@ -209,7 +230,7 @@ export function AppCenterDrawer({
                     />
                 }
                 content={
-                    <LayoutContent>
+                    <LayoutContent style={{ overscrollBehavior: "contain" }}>
                         <VStack gap={3}>
                             <StoreSearch
                                 query={query}
@@ -239,14 +260,24 @@ export function AppCenterDrawer({
                 footer={
                     username ? (
                         <LayoutFooter hasDivider>
-                            <Text
-                                type="supporting"
-                                color="secondary"
-                                maxLines={1}
-                            >
-                                {username} ·{" "}
-                                {administrator ? "管理员" : "普通用户"}
-                            </Text>
+                            <HStack gap={2} vAlign="center" width="100%">
+                                <StackItem size="fill" style={{ minWidth: 0 }}>
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        maxLines={1}
+                                    >
+                                        {username}
+                                    </Text>
+                                </StackItem>
+                                <Badge
+                                    variant={administrator ? "info" : "neutral"}
+                                    label={
+                                        administrator ? "管理员" : "普通用户"
+                                    }
+                                    style={{ flexShrink: 0 }}
+                                />
+                            </HStack>
                         </LayoutFooter>
                     ) : undefined
                 }

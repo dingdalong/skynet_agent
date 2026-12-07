@@ -36,7 +36,7 @@ export function DiscoverPage({
             {updates > 0 && (
                 <Banner
                     status="info"
-                    title={updates + " 个应用可更新"}
+                    title={`${updates.toLocaleString("zh-CN")} 个应用可更新`}
                     endContent={
                         <Button
                             size="sm"
@@ -59,7 +59,7 @@ export function DiscoverPage({
                     {remaining > 0 && (
                         <HStack hAlign="center" width="100%">
                             <Button
-                                label={`显示更多（剩余 ${remaining} 项）`}
+                                label={`显示更多（剩余 ${remaining.toLocaleString("zh-CN")} 项）`}
                                 size="sm"
                                 variant="secondary"
                                 onClick={() =>
@@ -71,12 +71,16 @@ export function DiscoverPage({
                 </VStack>
             ) : (
                 <EmptyState
-                    title={query ? "没有找到匹配的应用" : "暂无可探索的应用"}
+                    title={
+                        query.trim() ? "没有找到匹配的应用" : "暂无可探索的应用"
+                    }
                     description={
-                        query ? "试试更换关键词。" : "获批的应用会出现在这里。"
+                        query.trim()
+                            ? "试试更换关键词。"
+                            : "获批的应用会出现在这里。"
                     }
                     actions={
-                        query && (
+                        query.trim() && (
                             <Button
                                 label="清除搜索"
                                 size="sm"

@@ -103,6 +103,30 @@ export function formatVersionBadge(version?: string): string {
     return /^[vV]/.test(trimmed) ? trimmed : `v${trimmed}`;
 }
 
+export function formatUpdateTransition(
+    localVersion?: string,
+    nextVersion?: string,
+    sizeLabel?: string,
+): string {
+    const current = localVersion?.trim() ?? "";
+    const next = nextVersion?.trim() ?? "";
+    const versionPart =
+        current && next ? `${current} → ${next}` : next || current;
+    return [versionPart, sizeLabel?.trim() ?? ""].filter(Boolean).join(" · ");
+}
+
+export function formatPackageMeta(
+    version?: string,
+    build?: string,
+    sizeLabel?: string,
+): string {
+    return (
+        [version?.trim(), build?.trim(), sizeLabel?.trim()]
+            .filter(Boolean)
+            .join(" · ") || "—"
+    );
+}
+
 export function shortImageId(imageId?: string): string {
     const trimmed = imageId?.trim() ?? "";
     if (!trimmed) return "—";

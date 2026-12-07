@@ -4,7 +4,7 @@
   "stateVersion": 1,
   "id": "app-center",
   "name": "应用中心",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "发现、获取和管理应用。",
   "permissions": ["user.identity", "host.apps"],
   "networkOrigins": [],

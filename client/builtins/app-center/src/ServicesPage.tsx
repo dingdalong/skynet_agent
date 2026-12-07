@@ -5,6 +5,7 @@ import {
     DropdownMenu,
     EmptyState,
     HStack,
+    Icon,
     OverflowList,
     ToggleButton,
     ToggleButtonGroup,
@@ -72,7 +73,7 @@ export function ServicesPage({
             {summary.pending > 0 && filter !== "pending" && (
                 <Banner
                     status="warning"
-                    title={summary.pending + " 项上架申请待处理"}
+                    title={`${summary.pending.toLocaleString("zh-CN")} 项上架申请待处理`}
                     description="审核镜像与客户端包后再批准。"
                     endContent={
                         <Button
@@ -94,20 +95,37 @@ export function ServicesPage({
                 <OverflowList
                     gap={1.5}
                     behavior="observeParent"
-                    overflowRenderer={(items) => (
-                        <DropdownMenu
-                            button={{
-                                label: "更多筛选",
-                                variant: "ghost",
-                                size: "sm",
-                            }}
-                            items={items.map(({ index }) => ({
-                                id: filters[index].id,
-                                label: filters[index].label,
-                                onClick: () => onFilter(filters[index].id),
-                            }))}
-                        />
-                    )}
+                    overflowRenderer={(items) => {
+                        const activeOverflow = items.find(
+                            ({ index }) => filters[index].id === filter,
+                        );
+                        return (
+                            <DropdownMenu
+                                button={{
+                                    label: activeOverflow
+                                        ? `筛选：${filters[activeOverflow.index].label}`
+                                        : "更多筛选",
+                                    variant: activeOverflow
+                                        ? "secondary"
+                                        : "ghost",
+                                    size: "sm",
+                                }}
+                                items={items.map(({ index }) => ({
+                                    id: filters[index].id,
+                                    label: filters[index].label,
+                                    endContent:
+                                        filters[index].id === filter ? (
+                                            <Icon
+                                                icon="check"
+                                                size="sm"
+                                                color="accent"
+                                            />
+                                        ) : undefined,
+                                    onClick: () => onFilter(filters[index].id),
+                                }))}
+                            />
+                        );
+                    }}
                 >
                     {filters.map((item) => (
                         <ToggleButton
@@ -138,7 +156,7 @@ export function ServicesPage({
                     {remaining > 0 && (
                         <HStack hAlign="center" width="100%">
                             <Button
-                                label={`显示更多（剩余 ${remaining} 项）`}
+                                label={`显示更多（剩余 ${remaining.toLocaleString("zh-CN")} 项）`}
                                 size="sm"
                                 variant="secondary"
                                 onClick={() =>
@@ -148,9 +166,15 @@ export function ServicesPage({
                         </HStack>
                     )}
                 </VStack>
+            ) : services.length === 0 ? (
+                <EmptyState
+                    title="暂无已注册服务"
+                    description="新提交或获批的应用服务会显示在这里。"
+                />
             ) : (
                 <EmptyState
                     title="没有找到匹配的服务"
+                    description="试试切换状态筛选或更换搜索关键词。"
                     actions={
                         <Button
                             label="重置筛选"

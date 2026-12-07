@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
     Button,
     EmptyState,
@@ -12,14 +12,17 @@ import {
 } from "@astryxdesign/core";
 import { appSourceLabel, formatPackageSize } from "@skynet/contracts";
 import { AppMoreMenu, StoreActionButton } from "./AppPage";
-import type { StoreApp } from "./presentation";
+import { formatUpdateTransition, type StoreApp } from "./presentation";
 
 const PAGE_SIZE = 24;
 
 export function InstalledPage({
     items,
     updates,
+    totalCount,
+    query,
     busyId,
+    onClear,
     onUpdate,
     onOpen,
     onDetails,
@@ -27,15 +30,22 @@ export function InstalledPage({
 }: {
     items: StoreApp[];
     updates: StoreApp[];
+    totalCount: number;
+    query: string;
     busyId?: string;
+    onClear: () => void;
     onUpdate: (item: StoreApp) => void;
     onOpen: (item: StoreApp) => void;
     onDetails: (item: StoreApp) => void;
     onRemove: (item: StoreApp) => void;
 }) {
     const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+    useEffect(() => {
+        setVisibleLimit(PAGE_SIZE);
+    }, [query]);
     const visibleItems = items.slice(0, visibleLimit);
     const remaining = items.length - visibleItems.length;
+    const searching = query.trim().length > 0;
 
     return (
         <VStack gap={5} width="100%">
@@ -46,13 +56,24 @@ export function InstalledPage({
                         {updates.map((item) => (
                             <ListItem
                                 key={item.appId}
-                                label={item.name}
+                                label={<Text maxLines={1}>{item.name}</Text>}
                                 description={
-                                    item.localApp?.version +
-                                    " → " +
-                                    item.client!.version +
-                                    " · " +
-                                    formatPackageSize(item.client!.size)
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        maxLines={1}
+                                        hasTabularNumbers
+                                    >
+                                        {formatUpdateTransition(
+                                            item.localApp?.version,
+                                            item.client?.version,
+                                            item.client
+                                                ? formatPackageSize(
+                                                      item.client.size,
+                                                  )
+                                                : undefined,
+                                        )}
+                                    </Text>
                                 }
                                 endContent={
                                     <StoreActionButton
@@ -89,7 +110,9 @@ export function InstalledPage({
                             return (
                                 <ListItem
                                     key={item.appId}
-                                    label={local.name}
+                                    label={
+                                        <Text maxLines={1}>{local.name}</Text>
+                                    }
                                     startContent={
                                         local.status === "failed" && (
                                             <StatusDot
@@ -102,6 +125,8 @@ export function InstalledPage({
                                         <Text
                                             type="supporting"
                                             color="secondary"
+                                            maxLines={1}
+                                            hasTabularNumbers
                                         >
                                             {[
                                                 local.version,
@@ -114,7 +139,11 @@ export function InstalledPage({
                                         </Text>
                                     }
                                     endContent={
-                                        <HStack gap={1} vAlign="center">
+                                        <HStack
+                                            gap={1}
+                                            vAlign="center"
+                                            style={{ flexShrink: 0 }}
+                                        >
                                             <Button
                                                 label="打开"
                                                 size="sm"
@@ -142,7 +171,7 @@ export function InstalledPage({
                     {remaining > 0 && (
                         <HStack hAlign="center" width="100%">
                             <Button
-                                label={`显示更多（剩余 ${remaining} 项）`}
+                                label={`显示更多（剩余 ${remaining.toLocaleString("zh-CN")} 项）`}
                                 size="sm"
                                 variant="secondary"
                                 onClick={() =>
@@ -152,6 +181,19 @@ export function InstalledPage({
                         </HStack>
                     )}
                 </VStack>
+            ) : totalCount > 0 && searching ? (
+                <EmptyState
+                    title="没有找到匹配的已安装应用"
+                    description="试试更换关键词或清除搜索条件。"
+                    actions={
+                        <Button
+                            label="清除搜索"
+                            size="sm"
+                            variant="secondary"
+                            onClick={onClear}
+                        />
+                    }
+                />
             ) : (
                 <EmptyState
                     title="暂无已安装应用"

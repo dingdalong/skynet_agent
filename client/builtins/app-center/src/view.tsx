@@ -51,6 +51,7 @@ import {
     type StoreApp,
 } from "./presentation";
 import "../../../packages/tokens/theme.css";
+import "./styles.css";
 
 type Confirmation = {
     id: string;
@@ -415,10 +416,15 @@ function AppCenter() {
                         </LayoutHeader>
                     }
                     content={
-                        <LayoutContent isScrollable padding={wide ? 6 : 4}>
+                        <LayoutContent
+                            isScrollable
+                            padding={wide ? 6 : 4}
+                            style={{ overscrollBehavior: "contain" }}
+                        >
                             <VStack gap={4} width="100%">
                                 {loadError && (
                                     <Banner
+                                        data-selectable="true"
                                         status="error"
                                         title="目录加载失败"
                                         description={loadError}
@@ -438,6 +444,7 @@ function AppCenter() {
                                 {currentPage !== "services" &&
                                     (!canInstall || !sameDistributor) && (
                                         <Banner
+                                            data-selectable="true"
                                             status="info"
                                             title={
                                                 !canInstall
@@ -502,7 +509,10 @@ function AppCenter() {
                                             updates,
                                             query,
                                         )}
+                                        totalCount={installed.length}
+                                        query={query}
                                         busyId={busyId}
+                                        onClear={() => setQuery("")}
                                         onUpdate={install}
                                         onOpen={open}
                                         onDetails={(item) =>

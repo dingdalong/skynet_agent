@@ -11,6 +11,7 @@ import {
     MetadataList,
     MetadataListItem,
     Section,
+    StackItem,
     Text,
     Token,
     VStack,
@@ -48,6 +49,7 @@ export function StoreActionButton({
             label={actionLabels[action]}
             onClick={onAction}
             isLoading={busy}
+            style={{ flexShrink: 0 }}
             variant={
                 action === "get" || action === "update"
                     ? "primary"
@@ -143,66 +145,84 @@ export function AppPage({
           : local?.source === "catalog"
             ? "已下架"
             : "无关联服务";
+    const versionLabel = pkg?.version?.trim() || local?.version?.trim() || "";
     return (
         <VStack gap={5} width="100%">
             <Card padding={4} elevation="none">
-                <HStack gap={4} wrap="wrap" vAlign="center" hAlign="between">
-                    <VStack gap={2} width="12rem">
+                <HStack gap={4} wrap="wrap" vAlign="center" width="100%">
+                    <VStack
+                        gap={2}
+                        width="min(12rem, 100%)"
+                        style={{ flexShrink: 0 }}
+                    >
                         <AppArtwork cover={item.cover} />
                     </VStack>
-                    <VStack gap={2}>
-                        <Heading level={2}>{item.name}</Heading>
-                        <Text color="secondary">
-                            {description || "暂无简介"}
-                        </Text>
-                        {item.conflict && (
-                            <Text size="sm" color="secondary">
-                                {"本机已安装" +
-                                    (item.conflict.source === "local"
-                                        ? "开发包形式"
-                                        : "其他服务器分发") +
-                                    "的同名应用，卸载后才能从这里获取。"}
+                    <StackItem
+                        size="fill"
+                        style={{ flexBasis: "14rem", minWidth: 0 }}
+                    >
+                        <VStack gap={2} width="100%">
+                            <Heading
+                                level={2}
+                                style={{ overflowWrap: "anywhere" }}
+                            >
+                                {item.name}
+                            </Heading>
+                            <Text color="secondary" maxLines={2}>
+                                {description || "暂无简介"}
                             </Text>
-                        )}
-                        <HStack gap={2} wrap="wrap" vAlign="center">
-                            <StoreActionButton
-                                action={action}
-                                busy={busy}
-                                onAction={onAction}
-                            />
-                            {action === "update" && (
-                                <Button
-                                    size="sm"
-                                    label="打开"
-                                    variant="secondary"
-                                    onClick={onOpen}
-                                />
+                            {item.conflict && (
+                                <Text size="sm" color="secondary">
+                                    {"本机已安装" +
+                                        (item.conflict.source === "local"
+                                            ? "开发包形式"
+                                            : "其他服务器分发") +
+                                        "的同名应用，卸载后才能从这里获取。"}
+                                </Text>
                             )}
-                            <AppMoreMenu
-                                label={item.name + " 更多操作"}
-                                onRemove={onRemove}
-                                onService={onService}
-                                disabled={busy}
-                            />
-                        </HStack>
-                    </VStack>
+                            <HStack gap={2} wrap="wrap" vAlign="center">
+                                <StoreActionButton
+                                    action={action}
+                                    busy={busy}
+                                    onAction={onAction}
+                                />
+                                {action === "update" && (
+                                    <Button
+                                        size="sm"
+                                        label="打开"
+                                        variant="secondary"
+                                        onClick={onOpen}
+                                    />
+                                )}
+                                <AppMoreMenu
+                                    label={item.name + " 更多操作"}
+                                    onRemove={onRemove}
+                                    onService={onService}
+                                    disabled={busy}
+                                />
+                            </HStack>
+                        </VStack>
+                    </StackItem>
                 </HStack>
             </Card>
             <HStack gap={2} wrap="wrap" aria-label="应用概况">
-                {pkg?.version || local?.version ? (
-                    <Token label={pkg?.version ?? local!.version} />
-                ) : null}
+                {versionLabel ? <Token label={versionLabel} /> : null}
                 {size !== undefined && (
                     <Token label={formatPackageSize(size)} />
                 )}
-                <Token label={permissions.length + " 项权限"} />
+                <Token
+                    label={`${permissions.length.toLocaleString("zh-CN")} 项权限`}
+                />
                 <Token label={service} />
                 <Token label={source} />
             </HStack>
             <Section variant="muted" padding={4}>
                 <VStack gap={2}>
                     <Heading level={3}>简介</Heading>
-                    <Text data-selectable="true">
+                    <Text
+                        data-selectable="true"
+                        style={{ overflowWrap: "anywhere" }}
+                    >
                         {description || "该应用尚未提供简介。"}
                     </Text>
                 </VStack>
@@ -211,12 +231,25 @@ export function AppPage({
                 <VStack gap={3}>
                     <Heading level={3}>权限与隐私</Heading>
                     {permissions.length ? (
-                        <List aria-label="应用权限">
+                        <List
+                            aria-label="应用权限"
+                            density="compact"
+                            hasDividers
+                        >
                             {permissions.map((permission) => (
                                 <ListItem
                                     key={permission}
                                     label={permissionLabel(permission)}
-                                    description={permission}
+                                    description={
+                                        <Text
+                                            type="code"
+                                            color="secondary"
+                                            data-selectable="true"
+                                            style={{ overflowWrap: "anywhere" }}
+                                        >
+                                            {permission}
+                                        </Text>
+                                    }
                                 />
                             ))}
                         </List>
@@ -225,11 +258,26 @@ export function AppPage({
                     )}
                     <Heading level={4}>网络来源</Heading>
                     {origins.length ? (
-                        <HStack gap={2} wrap="wrap">
+                        <List
+                            aria-label="网络来源"
+                            density="compact"
+                            hasDividers
+                        >
                             {origins.map((origin) => (
-                                <Token key={origin} label={origin} />
+                                <ListItem
+                                    key={origin}
+                                    label={
+                                        <Text
+                                            type="code"
+                                            data-selectable="true"
+                                            style={{ overflowWrap: "anywhere" }}
+                                        >
+                                            {origin}
+                                        </Text>
+                                    }
+                                />
                             ))}
-                        </HStack>
+                        </List>
                     ) : (
                         <Text color="secondary">没有声明网络来源</Text>
                     )}
@@ -237,22 +285,28 @@ export function AppPage({
             </Section>
             <MetadataList title="信息" data-selectable="true">
                 <MetadataListItem label="应用标识">
-                    {item.appId}
+                    <Text type="code" style={{ overflowWrap: "anywhere" }}>
+                        {item.appId}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="目录客户端版本">
-                    {pkg?.version || "—"}
+                    <Text hasTabularNumbers>{pkg?.version || "—"}</Text>
                 </MetadataListItem>
                 <MetadataListItem label="已装版本">
-                    {local?.version || "—"}
+                    <Text hasTabularNumbers>{local?.version || "—"}</Text>
                 </MetadataListItem>
                 <MetadataListItem label="构建">
-                    {pkg?.build || local?.build || "—"}
+                    <Text type="code" style={{ overflowWrap: "anywhere" }}>
+                        {pkg?.build || local?.build || "—"}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="服务端版本">
-                    {item.version || "—"}
+                    <Text hasTabularNumbers>{item.version || "—"}</Text>
                 </MetadataListItem>
                 <MetadataListItem label="分发来源">
-                    {local?.distributor || source}
+                    <Text style={{ overflowWrap: "anywhere" }}>
+                        {local?.distributor || source}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="兼容性">
                     {local?.source === "builtin"

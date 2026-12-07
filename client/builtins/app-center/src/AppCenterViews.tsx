@@ -37,7 +37,7 @@ import {
 export function DiscoverSkeletonGrid() {
     return (
         <Grid
-            columns={{ minWidth: 320, max: 2, repeat: "fill" }}
+            columns={{ minWidth: 248, max: 3, repeat: "fill" }}
             gap={4}
             width="100%"
         >
@@ -78,6 +78,7 @@ export function AppArtwork({ cover }: { cover?: string }) {
                 <Thumbnail
                     src={cover}
                     alt=""
+                    className="app-center-cover-thumb"
                     style={{ width: "100%", height: "100%", borderRadius: 0 }}
                 />
             ) : (
@@ -112,10 +113,17 @@ export function AppGallery({
                     item.localApp?.version ||
                     item.version;
                 return (
-                    <Card key={item.key} padding={0} elevation="low">
+                    <Card
+                        key={item.key}
+                        padding={0}
+                        elevation="low"
+                        height="100%"
+                    >
                         <VStack
                             as="article"
                             gap={0}
+                            height="100%"
+                            style={{ justifyContent: "space-between" }}
                             data-discover-app={item.appId}
                         >
                             <ClickableCard
@@ -126,7 +134,13 @@ export function AppGallery({
                             >
                                 <AppArtwork cover={item.cover} />
                                 <VStack padding={4} gap={1}>
-                                    <Heading level={3}>{item.name}</Heading>
+                                    <Heading
+                                        level={3}
+                                        maxLines={2}
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
+                                        {item.name}
+                                    </Heading>
                                     <Text
                                         type="supporting"
                                         color="secondary"
@@ -140,6 +154,8 @@ export function AppGallery({
                                         type="supporting"
                                         color="secondary"
                                         size="xsm"
+                                        maxLines={1}
+                                        hasTabularNumbers
                                     >
                                         {[
                                             version,
@@ -223,7 +239,7 @@ export function ServiceSummaryStrip({ summary }: { summary: ServiceSummary }) {
                             </Text>
                         </HStack>
                         <Text size="lg" weight="semibold" hasTabularNumbers>
-                            {metric.value}
+                            {metric.value.toLocaleString("zh-CN")}
                         </Text>
                     </VStack>
                 </Card>
@@ -287,9 +303,11 @@ export function ServiceCard({
     const status = serviceStatusMeta(service);
     const displayName = serviceDisplayName(service);
     const cover = coverForApp(service.app_id);
+    const clientPkg = service.pending?.client ?? service.approved?.client;
+    const clientVersion = clientPkg?.version?.trim();
     const subtitleParts = [
         service.app_id,
-        `${service.instances} 个实例`,
+        `${service.instances.toLocaleString("zh-CN")} 个实例`,
         service.approved?.image,
     ].filter(Boolean);
 
@@ -303,31 +321,49 @@ export function ServiceCard({
             <Card padding={4} elevation="none">
                 <VStack gap={3}>
                     <HStack hAlign="between" vAlign="start" wrap="wrap" gap={3}>
-                        <StackItem size="fill">
-                            <HStack gap={3} vAlign="center">
+                        <StackItem
+                            size="fill"
+                            style={{ flexBasis: "14rem", minWidth: 0 }}
+                        >
+                            <HStack gap={3} vAlign="start" width="100%">
                                 {cover ? (
-                                    <Thumbnail src={cover} alt="" />
+                                    <Thumbnail
+                                        src={cover}
+                                        alt=""
+                                        style={{ flexShrink: 0 }}
+                                    />
                                 ) : (
                                     <Card
                                         variant="muted"
-                                        padding={3}
+                                        padding={0}
                                         elevation="none"
+                                        width={64}
+                                        height={64}
+                                        style={{ flexShrink: 0 }}
                                     >
-                                        <Icon
-                                            icon={CubeIcon}
-                                            size="md"
-                                            color="secondary"
-                                        />
+                                        <Center axis="both" height="100%">
+                                            <Icon
+                                                icon={CubeIcon}
+                                                size="md"
+                                                color="secondary"
+                                            />
+                                        </Center>
                                     </Card>
                                 )}
-                                <StackItem size="fill">
+                                <StackItem size="fill" style={{ minWidth: 0 }}>
                                     <VStack gap={1}>
                                         <HStack
                                             gap={2}
                                             vAlign="center"
                                             wrap="wrap"
                                         >
-                                            <Heading level={3} maxLines={1}>
+                                            <Heading
+                                                level={3}
+                                                maxLines={1}
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
                                                 {displayName}
                                             </Heading>
                                             {status.pulsing && (
@@ -340,18 +376,14 @@ export function ServiceCard({
                                             <Badge
                                                 variant={status.badgeVariant}
                                                 label={status.label}
+                                                style={{ flexShrink: 0 }}
                                             />
-                                            {(service.pending?.client ??
-                                            service.approved?.client) ? (
+                                            {clientPkg ? (
                                                 <Token
                                                     label={
-                                                        "客户端 " +
-                                                        (
-                                                            service.pending
-                                                                ?.client ??
-                                                            service.approved
-                                                                ?.client
-                                                        )?.version
+                                                        clientVersion
+                                                            ? `客户端 ${clientVersion}`
+                                                            : "含客户端包"
                                                     }
                                                 />
                                             ) : (
@@ -365,6 +397,7 @@ export function ServiceCard({
                                                             ? "更新待审"
                                                             : "首次上架待审"
                                                     }
+                                                    style={{ flexShrink: 0 }}
                                                 />
                                             )}
                                             {service.app_id ===
@@ -372,6 +405,7 @@ export function ServiceCard({
                                                 <Badge
                                                     variant="neutral"
                                                     label="平台核心"
+                                                    style={{ flexShrink: 0 }}
                                                 />
                                             )}
                                         </HStack>
@@ -474,6 +508,7 @@ export function ServiceCard({
                     {(status.failed ||
                         service.transition === "unavailable") && (
                         <Banner
+                            data-selectable="true"
                             status="error"
                             container="card"
                             title={status.label}

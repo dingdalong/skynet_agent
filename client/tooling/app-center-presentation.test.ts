@@ -8,6 +8,8 @@ import {
     coverForApp,
     filterStoreApps,
     filterServices,
+    formatPackageMeta,
+    formatUpdateTransition,
     formatVersionBadge,
     serviceDisplayName,
     serviceStatusMeta,
@@ -444,5 +446,24 @@ describe("app-center presentation helpers", () => {
             filterServices(services, "bob 故障", "all").map((s) => s.app_id),
         ).toEqual(["broken"]);
         expect(serviceDisplayName(services[2])).toBe("回显服务");
+    });
+
+    it("formats update transitions and package metadata without undefined or orphan separators", () => {
+        expect(formatUpdateTransition("1.0.0", "1.1.0", "128 KB")).toBe(
+            "1.0.0 → 1.1.0 · 128 KB",
+        );
+        expect(formatUpdateTransition(undefined, "1.1.0", "128 KB")).toBe(
+            "1.1.0 · 128 KB",
+        );
+        expect(formatUpdateTransition("1.0.0", "", "")).toBe("1.0.0");
+        expect(formatUpdateTransition(undefined, undefined, undefined)).toBe(
+            "",
+        );
+
+        expect(formatPackageMeta("1.2.0", "abc123", "2 MB")).toBe(
+            "1.2.0 · abc123 · 2 MB",
+        );
+        expect(formatPackageMeta("1.2.0", "", "2 MB")).toBe("1.2.0 · 2 MB");
+        expect(formatPackageMeta("", "", "")).toBe("—");
     });
 });
