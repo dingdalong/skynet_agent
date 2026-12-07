@@ -12,7 +12,11 @@ import {
 } from "@astryxdesign/core";
 import { appSourceLabel, formatPackageSize } from "@skynet/contracts";
 import { AppMoreMenu, StoreActionButton } from "./AppPage";
-import { formatUpdateTransition, type StoreApp } from "./presentation";
+import {
+    formatUpdateTransition,
+    installedEmptyState,
+    type StoreApp,
+} from "./presentation";
 
 const PAGE_SIZE = 24;
 
@@ -45,7 +49,7 @@ export function InstalledPage({
     }, [query]);
     const visibleItems = items.slice(0, visibleLimit);
     const remaining = items.length - visibleItems.length;
-    const searching = query.trim().length > 0;
+    const empty = installedEmptyState(totalCount, query);
 
     return (
         <VStack gap={5} width="100%">
@@ -181,23 +185,20 @@ export function InstalledPage({
                         </HStack>
                     )}
                 </VStack>
-            ) : totalCount > 0 && searching ? (
-                <EmptyState
-                    title="没有找到匹配的已安装应用"
-                    description="试试更换关键词或清除搜索条件。"
-                    actions={
-                        <Button
-                            label="清除搜索"
-                            size="sm"
-                            variant="secondary"
-                            onClick={onClear}
-                        />
-                    }
-                />
             ) : (
                 <EmptyState
-                    title="暂无已安装应用"
-                    description="从探索页获取应用，或安装本地开发包。"
+                    title={empty.title}
+                    description={empty.description}
+                    actions={
+                        empty.actionLabel && (
+                            <Button
+                                label={empty.actionLabel}
+                                size="sm"
+                                variant="secondary"
+                                onClick={onClear}
+                            />
+                        )
+                    }
                 />
             )}
         </VStack>

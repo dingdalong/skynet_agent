@@ -290,7 +290,8 @@ code,
     }
 
     .skynet-pop,
-    .skynet-pane-enter {
+    .skynet-pane-enter,
+    .skynet-overview-scrim.skynet-pane-enter {
         animation-duration: 0s;
     }
 }
@@ -300,11 +301,24 @@ code,
     scroll-behavior: auto;
 }
 
+/* Honor the in-app reduced-motion toggle across Astryx CSS transitions and animations
+   while keeping duration non-zero so transitionend / animationend listeners still fire. */
+:root[data-reduce-motion="true"] *,
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+    scroll-behavior: auto;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+}
+
 :root[data-reduce-motion="true"] .skynet-spin {
-    animation-duration: 2.4s;
+    animation-duration: 2.4s !important;
 }
 
 :root[data-reduce-motion="true"] .skynet-pop,
-:root[data-reduce-motion="true"] .skynet-pane-enter {
-    animation-duration: 0s;
+:root[data-reduce-motion="true"] .skynet-pane-enter,
+:root[data-reduce-motion="true"] .skynet-overview-scrim.skynet-pane-enter {
+    animation-duration: 0s !important;
 }

@@ -1,10 +1,13 @@
-import type {
-    Appearance,
-    AppSnapshot,
-    AppSummary,
-    HostCapabilities,
-    Wallpaper,
+import {
+    validateUsername,
+    type Appearance,
+    type AppSnapshot,
+    type AppSummary,
+    type HostCapabilities,
+    type Wallpaper,
 } from "@skynet/contracts";
+
+export { validateUsername };
 import type { Section } from "./runtime";
 
 export type SettingsGroup = "personalization" | "system";
@@ -243,22 +246,11 @@ export function roleLabel(role: string): string {
     return SYSTEM_ROLE_LABELS[role] ?? role;
 }
 
-export function validateUsername(rawUsername: string): string | undefined {
-    const username = rawUsername.trim();
-    if (!username) {
-        return "请输入用户名";
-    }
-    const chars = Array.from(username);
-    if (chars.length > 32) {
-        return "用户名长度不能超过 32 个字符";
-    }
-    for (const ch of chars) {
-        const code = ch.codePointAt(0) ?? 0;
-        if (code <= 0x1f || code === 0x7f) {
-            return "用户名不能包含控制字符";
-        }
-    }
-    return undefined;
+/** 决定异步变更失败时的提示落点：弹窗或抽屉仍处于当前目标打开态时就地展示，否则回落到主页面避免丢失或串号。 */
+export function resolveMutationErrorDestination(
+    targetOpen: boolean,
+): "modal" | "page" {
+    return targetOpen ? "modal" : "page";
 }
 
 export function formatServerHost(rawUrl?: string): string {

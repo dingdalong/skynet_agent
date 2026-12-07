@@ -3,17 +3,20 @@ import type { AppSummary } from "@skynet/contracts";
 import {
     addedGrants,
     buildStoreApps,
-    installedStoreApps,
-    storeAction,
     coverForApp,
-    filterStoreApps,
+    discoverEmptyState,
     filterServices,
+    filterStoreApps,
     formatPackageMeta,
     formatUpdateTransition,
     formatVersionBadge,
+    installedEmptyState,
+    installedStoreApps,
     serviceDisplayName,
+    servicesEmptyState,
     serviceStatusMeta,
     shortImageId,
+    storeAction,
     summarizeServices,
     type Directory,
     type Service,
@@ -464,6 +467,41 @@ describe("app-center presentation helpers", () => {
             "1.2.0 · abc123 · 2 MB",
         );
         expect(formatPackageMeta("1.2.0", "", "2 MB")).toBe("1.2.0 · 2 MB");
-        expect(formatPackageMeta("", "", "")).toBe("—");
+    });
+
+    it("selects distinct empty-state copy for empty catalogs vs filtered searches", () => {
+        expect(discoverEmptyState("")).toEqual({
+            title: "暂无可探索的应用",
+            description: "获批的应用会出现在这里。",
+        });
+        expect(discoverEmptyState("agent")).toEqual({
+            title: "没有找到匹配的应用",
+            description: "试试更换关键词。",
+            actionLabel: "清除搜索",
+        });
+
+        expect(installedEmptyState(0, "")).toEqual({
+            title: "暂无已安装应用",
+            description: "从探索页获取应用，或安装本地开发包。",
+        });
+        expect(installedEmptyState(0, "agent")).toEqual({
+            title: "暂无已安装应用",
+            description: "从探索页获取应用，或安装本地开发包。",
+        });
+        expect(installedEmptyState(3, "missing")).toEqual({
+            title: "没有找到匹配的已安装应用",
+            description: "试试更换关键词或清除搜索条件。",
+            actionLabel: "清除搜索",
+        });
+
+        expect(servicesEmptyState(0)).toEqual({
+            title: "暂无已注册服务",
+            description: "新提交或获批的应用服务会显示在这里。",
+        });
+        expect(servicesEmptyState(2)).toEqual({
+            title: "没有找到匹配的服务",
+            description: "试试切换状态筛选或更换搜索关键词。",
+            actionLabel: "重置筛选",
+        });
     });
 });

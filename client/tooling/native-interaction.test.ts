@@ -398,4 +398,21 @@ describe("native interaction guard", () => {
 
         uninstall();
     });
+
+    it("keeps in-app reduced-motion CSS overrides transitionend-safe and matches overview scrim in system reduced motion", async () => {
+        const { readFileSync } = await import("node:fs");
+        const css = readFileSync(
+            new URL("../packages/app-sdk/src/viewport.css", import.meta.url),
+            "utf8",
+        );
+        expect(css).toMatch(
+            /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.skynet-overview-scrim\.skynet-pane-enter[\s\S]*?animation-duration:\s*0s;/,
+        );
+        expect(css).toMatch(
+            /:root\[data-reduce-motion="true"\] \*[\s\S]*?transition-duration:\s*0\.01ms !important;/,
+        );
+        expect(css).toMatch(
+            /:root\[data-reduce-motion="true"\] \.skynet-spin\s*\{\s*animation-duration:\s*2\.4s !important;\s*\}/,
+        );
+    });
 });

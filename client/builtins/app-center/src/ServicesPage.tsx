@@ -18,6 +18,7 @@ import {
 } from "./AppCenterViews";
 import {
     filterServices,
+    servicesEmptyState,
     summarizeServices,
     type Service,
     type ServiceFilter,
@@ -166,24 +167,26 @@ export function ServicesPage({
                         </HStack>
                     )}
                 </VStack>
-            ) : services.length === 0 ? (
-                <EmptyState
-                    title="暂无已注册服务"
-                    description="新提交或获批的应用服务会显示在这里。"
-                />
             ) : (
-                <EmptyState
-                    title="没有找到匹配的服务"
-                    description="试试切换状态筛选或更换搜索关键词。"
-                    actions={
-                        <Button
-                            label="重置筛选"
-                            size="sm"
-                            variant="secondary"
-                            onClick={onClear}
+                (() => {
+                    const empty = servicesEmptyState(services.length);
+                    return (
+                        <EmptyState
+                            title={empty.title}
+                            description={empty.description}
+                            actions={
+                                empty.actionLabel && (
+                                    <Button
+                                        label={empty.actionLabel}
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={onClear}
+                                    />
+                                )
+                            }
                         />
-                    }
-                />
+                    );
+                })()
             )}
         </VStack>
     );

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
     Avatar,
     Badge,
@@ -35,6 +35,7 @@ import {
 import { request } from "@skynet/app-sdk";
 import type { Json, SystemRole } from "@skynet/contracts";
 import {
+    resolveMutationErrorDestination,
     roleLabel,
     SYSTEM_ROLE_OPTIONS,
     validateUsername,
@@ -83,6 +84,14 @@ export function UserManagementSection({
     const superAdmin = role === "super_admin";
     const cursor = cursors.at(-1) ?? "";
     const target = page.find(({ user_id }) => selected === user_id);
+    const creatingRef = useRef(creating);
+    creatingRef.current = creating;
+    const targetUserIdRef = useRef(target?.user_id ?? "");
+    targetUserIdRef.current = target?.user_id ?? "";
+
+    useEffect(() => {
+        setDrawerError("");
+    }, [target?.user_id]);
 
     useEffect(() => {
         let current = true;
@@ -129,11 +138,14 @@ export function UserManagementSection({
         input: Record<string, Json>,
         message: string,
         done?: () => void,
-        onError?: (message: string) => void,
+        modalError?: {
+            isOpen: () => boolean;
+            set: (message: string) => void;
+        },
     ) {
         if (busy || loading) return;
         setBusy(true);
-        if (onError) onError("");
+        if (modalError) modalError.set("");
         else setError("");
         setFeedback("");
         try {
@@ -144,14 +156,27 @@ export function UserManagementSection({
         } catch (reason) {
             const detail =
                 reason instanceof Error ? reason.message : String(reason);
-            if (onError) onError(detail);
-            else setError(detail);
+            if (
+                modalError &&
+                resolveMutationErrorDestination(modalError.isOpen()) === "modal"
+            ) {
+                modalError.set(detail);
+            } else {
+                setError(detail);
+            }
         } finally {
             setBusy(false);
         }
     }
 
-    function dismissCreate() {
+    function openCreate() {
+        setCreateError("");
+        setCreateFieldErrors({});
+        setCreating(true);
+    }
+
+    function dismissCreate(force = false) {
+        if (!force && busy) return;
         setCreating(false);
         setUsername("");
         setPassword("");
@@ -218,7 +243,7 @@ export function UserManagementSection({
                                 size="sm"
                                 icon={<Icon icon={PlusIcon} size="sm" />}
                                 isDisabled={busy}
-                                onClick={() => setCreating(true)}
+                                onClick={openCreate}
                             />
                         </HStack>
                     </HStack>
@@ -420,8 +445,11 @@ export function UserManagementSection({
                                             password,
                                         },
                                         "普通账号已创建",
-                                        dismissCreate,
-                                        setCreateError,
+                                        () => dismissCreate(true),
+                                        {
+                                            isOpen: () => creatingRef.current,
+                                            set: setCreateError,
+                                        },
                                     );
                                 }}
                             >
@@ -516,7 +544,8 @@ export function UserManagementSection({
                                 <Button
                                     label="取消"
                                     variant="secondary"
-                                    onClick={dismissCreate}
+                                    isDisabled={busy || loading}
+                                    onClick={() => dismissCreate()}
                                 />
                                 <Button
                                     type="submit"
@@ -534,7 +563,7 @@ export function UserManagementSection({
             <Drawer
                 isOpen={Boolean(target && !loading)}
                 onOpenChange={(open) => {
-                    if (!open) {
+                    if (!open && !busy) {
                         setDrawerError("");
                         select("");
                     }
@@ -550,7 +579,7 @@ export function UserManagementSection({
                                 title={`${target.username} 的权限`}
                                 hasDivider
                                 onOpenChange={(open) => {
-                                    if (!open) {
+                                    if (!open && !busy) {
                                         setDrawerError("");
                                         select("");
                                     }
@@ -578,16 +607,22 @@ export function UserManagementSection({
                                             onSubmit={(event) => {
                                                 event.preventDefault();
                                                 setDrawerError("");
+                                                const targetId = target.user_id;
                                                 void change(
                                                     "setSystemRole",
                                                     {
-                                                        user_id: target.user_id,
+                                                        user_id: targetId,
                                                         system_role:
                                                             desiredRole,
                                                     },
                                                     "系统角色已更新",
                                                     undefined,
-                                                    setDrawerError,
+                                                    {
+                                                        isOpen: () =>
+                                                            targetUserIdRef.current ===
+                                                            targetId,
+                                                        set: setDrawerError,
+                                                    },
                                                 );
                                             }}
                                         >
@@ -652,17 +687,24 @@ export function UserManagementSection({
                                                                 setDrawerError(
                                                                     "",
                                                                 );
+                                                                const targetId =
+                                                                    target.user_id;
                                                                 void change(
                                                                     "setAppAdmin",
                                                                     {
                                                                         user_id:
-                                                                            target.user_id,
+                                                                            targetId,
                                                                         app_id: id,
                                                                         enabled,
                                                                     },
                                                                     `${name}授权已更新`,
                                                                     undefined,
-                                                                    setDrawerError,
+                                                                    {
+                                                                        isOpen: () =>
+                                                                            targetUserIdRef.current ===
+                                                                            targetId,
+                                                                        set: setDrawerError,
+                                                                    },
                                                                 );
                                                             }}
                                                         />

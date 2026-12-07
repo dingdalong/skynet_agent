@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Banner, Button, EmptyState, HStack, VStack } from "@astryxdesign/core";
 import { AppGallery, DiscoverSkeletonGrid } from "./AppCenterViews";
-import type { StoreApp } from "./presentation";
+import { discoverEmptyState, type StoreApp } from "./presentation";
 
 const PAGE_SIZE = 24;
 
@@ -70,26 +70,25 @@ export function DiscoverPage({
                     )}
                 </VStack>
             ) : (
-                <EmptyState
-                    title={
-                        query.trim() ? "没有找到匹配的应用" : "暂无可探索的应用"
-                    }
-                    description={
-                        query.trim()
-                            ? "试试更换关键词。"
-                            : "获批的应用会出现在这里。"
-                    }
-                    actions={
-                        query.trim() && (
-                            <Button
-                                label="清除搜索"
-                                size="sm"
-                                variant="secondary"
-                                onClick={onClear}
-                            />
-                        )
-                    }
-                />
+                (() => {
+                    const empty = discoverEmptyState(query);
+                    return (
+                        <EmptyState
+                            title={empty.title}
+                            description={empty.description}
+                            actions={
+                                empty.actionLabel && (
+                                    <Button
+                                        label={empty.actionLabel}
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={onClear}
+                                    />
+                                )
+                            }
+                        />
+                    );
+                })()
             )}
         </VStack>
     );

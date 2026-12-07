@@ -255,8 +255,8 @@ export function ServiceSkeletonList() {
                 <Card key={index} padding={4} elevation="none">
                     <HStack gap={3} vAlign="center">
                         <Skeleton
-                            width={48}
-                            height={48}
+                            width="3rem"
+                            height="3rem"
                             radius={2}
                             index={index}
                         />
@@ -337,8 +337,8 @@ export function ServiceCard({
                                         variant="muted"
                                         padding={0}
                                         elevation="none"
-                                        width={64}
-                                        height={64}
+                                        width="4rem"
+                                        height="4rem"
                                         style={{ flexShrink: 0 }}
                                     >
                                         <Center axis="both" height="100%">

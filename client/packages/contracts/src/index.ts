@@ -60,6 +60,24 @@ export function appSourceLabel(source: AppSummary["source"]): string {
     return { builtin: "内置", catalog: "应用中心", local: "开发包" }[source];
 }
 
+export function validateUsername(rawUsername: string): string | undefined {
+    const username = rawUsername.trim();
+    if (!username) {
+        return "请输入用户名";
+    }
+    const chars = Array.from(username);
+    if (chars.length > 32) {
+        return "用户名长度不能超过 32 个字符";
+    }
+    for (const ch of chars) {
+        const code = ch.codePointAt(0) ?? 0;
+        if (code <= 0x1f || code === 0x7f) {
+            return "用户名不能包含控制字符";
+        }
+    }
+    return undefined;
+}
+
 export interface Workspace {
     mode: "desktop" | "apps" | "overview";
     panes: (string | null)[];

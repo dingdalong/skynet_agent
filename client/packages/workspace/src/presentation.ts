@@ -1,10 +1,12 @@
-import type {
-    AppSummary,
-    HostSnapshot,
-    Json,
-    Workspace,
-    WorkspaceCommandName,
+import {
+    validateUsername,
+    type AppSummary,
+    type HostSnapshot,
+    type Json,
+    type Workspace,
+    type WorkspaceCommandName,
 } from "@skynet/contracts";
+export { validateUsername };
 import type { SearchableItem } from "@astryxdesign/core/Typeahead";
 import type { Placement } from "./geometry";
 
@@ -168,24 +170,6 @@ export type LoginValidation = {
         username?: string;
     };
 };
-
-export function validateUsername(rawUsername: string): string | undefined {
-    const username = rawUsername.trim();
-    if (!username) {
-        return "请输入用户名";
-    }
-    const chars = Array.from(username);
-    if (chars.length > 32) {
-        return "用户名长度不能超过 32 个字符";
-    }
-    for (const ch of chars) {
-        const code = ch.codePointAt(0) ?? 0;
-        if (code <= 0x1f || code === 0x7f) {
-            return "用户名不能包含控制字符";
-        }
-    }
-    return undefined;
-}
 
 export function validateLoginInput(
     rawUrl: string,

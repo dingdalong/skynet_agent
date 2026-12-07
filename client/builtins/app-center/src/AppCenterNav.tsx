@@ -14,6 +14,7 @@ import {
     StackItem,
     Text,
     TextInput,
+    Token,
     VStack,
 } from "@astryxdesign/core";
 import {
@@ -118,6 +119,30 @@ function renderNavSections({
     );
 }
 
+function AccountFooter({
+    username,
+    administrator,
+}: {
+    username: string;
+    administrator: boolean;
+}) {
+    return (
+        <HStack gap={2} vAlign="center" width="100%">
+            <StackItem size="fill" style={{ minWidth: 0 }}>
+                <Text type="supporting" color="secondary" maxLines={1}>
+                    {username}
+                </Text>
+            </StackItem>
+            <Token
+                size="sm"
+                color={administrator ? "blue" : "default"}
+                label={administrator ? "管理员" : "普通用户"}
+                style={{ flexShrink: 0 }}
+            />
+        </HStack>
+    );
+}
+
 export function AppCenterSideNav({
     page,
     administrator,
@@ -154,22 +179,10 @@ export function AppCenterSideNav({
             footer={
                 !collapsed &&
                 username && (
-                    <HStack gap={2} vAlign="center" width="100%">
-                        <StackItem size="fill" style={{ minWidth: 0 }}>
-                            <Text
-                                type="supporting"
-                                color="secondary"
-                                maxLines={1}
-                            >
-                                {username}
-                            </Text>
-                        </StackItem>
-                        <Badge
-                            variant={administrator ? "info" : "neutral"}
-                            label={administrator ? "管理员" : "普通用户"}
-                            style={{ flexShrink: 0 }}
-                        />
-                    </HStack>
+                    <AccountFooter
+                        username={username}
+                        administrator={administrator}
+                    />
                 )
             }
             collapsible={{
@@ -260,24 +273,10 @@ export function AppCenterDrawer({
                 footer={
                     username ? (
                         <LayoutFooter hasDivider>
-                            <HStack gap={2} vAlign="center" width="100%">
-                                <StackItem size="fill" style={{ minWidth: 0 }}>
-                                    <Text
-                                        type="supporting"
-                                        color="secondary"
-                                        maxLines={1}
-                                    >
-                                        {username}
-                                    </Text>
-                                </StackItem>
-                                <Badge
-                                    variant={administrator ? "info" : "neutral"}
-                                    label={
-                                        administrator ? "管理员" : "普通用户"
-                                    }
-                                    style={{ flexShrink: 0 }}
-                                />
-                            </HStack>
+                            <AccountFooter
+                                username={username}
+                                administrator={administrator}
+                            />
                         </LayoutFooter>
                     ) : undefined
                 }

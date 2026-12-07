@@ -120,11 +120,9 @@ export function formatPackageMeta(
     build?: string,
     sizeLabel?: string,
 ): string {
-    return (
-        [version?.trim(), build?.trim(), sizeLabel?.trim()]
-            .filter(Boolean)
-            .join(" · ") || "—"
-    );
+    return [version?.trim(), build?.trim(), sizeLabel?.trim()]
+        .filter(Boolean)
+        .join(" · ");
 }
 
 export function shortImageId(imageId?: string): string {
@@ -433,4 +431,55 @@ export function serviceDisplayName(service: Service): string {
         service.pending?.name?.trim() ||
         service.app_id
     );
+}
+
+export interface EmptyStateCopy {
+    title: string;
+    description: string;
+    actionLabel?: string;
+}
+
+export function discoverEmptyState(query: string): EmptyStateCopy {
+    if (query.trim()) {
+        return {
+            title: "没有找到匹配的应用",
+            description: "试试更换关键词。",
+            actionLabel: "清除搜索",
+        };
+    }
+    return {
+        title: "暂无可探索的应用",
+        description: "获批的应用会出现在这里。",
+    };
+}
+
+export function installedEmptyState(
+    totalCount: number,
+    query: string,
+): EmptyStateCopy {
+    if (totalCount > 0 && query.trim()) {
+        return {
+            title: "没有找到匹配的已安装应用",
+            description: "试试更换关键词或清除搜索条件。",
+            actionLabel: "清除搜索",
+        };
+    }
+    return {
+        title: "暂无已安装应用",
+        description: "从探索页获取应用，或安装本地开发包。",
+    };
+}
+
+export function servicesEmptyState(totalCount: number): EmptyStateCopy {
+    if (totalCount === 0) {
+        return {
+            title: "暂无已注册服务",
+            description: "新提交或获批的应用服务会显示在这里。",
+        };
+    }
+    return {
+        title: "没有找到匹配的服务",
+        description: "试试切换状态筛选或更换搜索关键词。",
+        actionLabel: "重置筛选",
+    };
 }

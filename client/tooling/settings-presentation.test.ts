@@ -11,6 +11,7 @@ import {
     formatVersion,
     isolationLabel,
     platformLabel,
+    resolveMutationErrorDestination,
     roleLabel,
     searchSettings,
     sectionMeta,
@@ -288,5 +289,10 @@ describe("settings presentation helpers", () => {
         expect(roleLabel("admin")).toBe("系统管理员");
         expect(roleLabel("super_admin")).toBe("超级管理员");
         expect(roleLabel("auditor")).toBe("auditor");
+    });
+
+    it("routes async mutation errors to the page whenever the modal or drawer is closed", () => {
+        expect(resolveMutationErrorDestination(true)).toBe("modal");
+        expect(resolveMutationErrorDestination(false)).toBe("page");
     });
 });

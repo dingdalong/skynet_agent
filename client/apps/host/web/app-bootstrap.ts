@@ -16,17 +16,15 @@
         __skynetTransport: { value: Object.freeze({ postMessage: send }) },
     });
     const root = document.documentElement;
-    const media = matchMedia("(prefers-color-scheme: dark)");
     let preferences = snapshot.preferences;
     const applyTheme = () => {
         const { appearance, reduceMotion } = preferences;
         root.dataset.astryxTheme = "neutral";
-        root.dataset.theme =
-            appearance === "system"
-                ? media.matches
-                    ? "dark"
-                    : "light"
-                : appearance;
+        if (appearance === "light" || appearance === "dark") {
+            root.dataset.theme = appearance;
+        } else {
+            delete root.dataset.theme;
+        }
         root.dataset.reduceMotion = String(reduceMotion);
         root.toggleAttribute(
             "data-astryx-reduced-motion",
@@ -34,7 +32,6 @@
         );
     };
     applyTheme();
-    media.addEventListener("change", applyTheme);
 
     const capturePreview = () => {
         try {
