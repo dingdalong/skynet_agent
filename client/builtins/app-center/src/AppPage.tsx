@@ -234,6 +234,7 @@ export function AppPage({
                         <List
                             aria-label="应用权限"
                             density="compact"
+                            edge="flush"
                             hasDividers
                         >
                             {permissions.map((permission) => (
@@ -243,6 +244,7 @@ export function AppPage({
                                     description={
                                         <Text
                                             type="code"
+                                            size="sm"
                                             color="secondary"
                                             data-selectable="true"
                                             style={{ overflowWrap: "anywhere" }}
@@ -261,6 +263,7 @@ export function AppPage({
                         <List
                             aria-label="网络来源"
                             density="compact"
+                            edge="flush"
                             hasDividers
                         >
                             {origins.map((origin) => (
@@ -269,6 +272,7 @@ export function AppPage({
                                     label={
                                         <Text
                                             type="code"
+                                            size="sm"
                                             data-selectable="true"
                                             style={{ overflowWrap: "anywhere" }}
                                         >

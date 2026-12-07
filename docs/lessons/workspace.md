@@ -57,3 +57,11 @@ Verified · Seen: 1× (2026-11-14)
 最后一次 move 与松手可能落在同一次渲染之前。同步保存预览并用同一份状态绘制、提交和撤销，覆盖没有下一次渲染的释放。 [geometry.test.ts](../../client/tooling/geometry.test.ts)、[Workspace.tsx](../../client/packages/workspace/src/Workspace.tsx)
 
 Verified · Seen: 1× (2026-11-14)
+
+<a id="l-143"></a>
+
+### L-143 针对 Astryx 组件做局部适配前先核对真实渲染 DOM 与手势宿主行为
+
+未分层 CSS 与手势钩子覆盖 Astryx 组件时，不能凭猜测写结构选择器：`<Theme>` 切换外观会覆写根节点 `data-astryx-reduced-motion`，父级同步 effect 须依赖 `appearance`；`<Toolbar>` 末尾带 `<template>` 哨兵，末槽选择器要用 `:not([popover]):last-of-type` 而非 `:last-child`；`ResizeHandle` 的 `[role="separator"]` 是 1px 可见线体，热区在其 `> :first-child`；`usePanGesture` 会将 `pan-x` 与容器内联 `pan-y` 求交为 `none`，触屏列表滚动模式下须卸载手势附着。 [launcher.css](../../client/packages/workspace/src/launcher.css)、[Workspace.tsx](../../client/packages/workspace/src/Workspace.tsx)、[react.tsx](../../client/packages/app-sdk/src/react.tsx)
+
+Verified · Seen: 1× (2026-12-07)

@@ -97,12 +97,18 @@ type Gesture = {
     samples: PointerSample[];
 };
 
-function computeReleaseVelocity(samples: PointerSample[]): {
+function computeReleaseVelocity(
+    samples: PointerSample[],
+    releaseTime: number,
+): {
     vx: number;
     vy: number;
 } {
     if (samples.length < 2) return { vx: 0, vy: 0 };
     const last = samples[samples.length - 1];
+    if (releaseTime - last.t > 100) {
+        return { vx: 0, vy: 0 };
+    }
     let first = samples[0];
     for (let i = samples.length - 2; i >= 0; i -= 1) {
         first = samples[i];
@@ -468,7 +474,23 @@ export function Launchers({
         const target = destinationAt(source.app.id, source.x, source.y);
         setPlacement(target ? { id: source.app.id, ...target } : null);
     };
-    const finish = (commit: boolean, x?: number, y?: number) => {
+    useEffect(() => {
+        const node = root.current;
+        if (!node) return;
+        const onTouchMove = (event: TouchEvent) => {
+            if (gesture.current?.active && event.cancelable) {
+                event.preventDefault();
+            }
+        };
+        node.addEventListener("touchmove", onTouchMove, { passive: false });
+        return () => node.removeEventListener("touchmove", onTouchMove);
+    }, []);
+    const finish = (
+        commit: boolean,
+        x?: number,
+        y?: number,
+        releaseTime?: number,
+    ) => {
         const source = gesture.current;
         if (!source) return;
         if (source.holdTimer) {
@@ -480,7 +502,10 @@ export function Launchers({
         const pointerX = x ?? source.x;
         const pointerY = y ?? source.y;
         const id = source.app.id;
-        const { vx, vy } = computeReleaseVelocity(source.samples);
+        const { vx, vy } = computeReleaseVelocity(
+            source.samples,
+            releaseTime ?? performance.now(),
+        );
         landing.current = {
             id,
             ...source.centerAt(pointerX, pointerY),
@@ -657,7 +682,12 @@ export function Launchers({
             onPointerMoveCapture={follow}
             onPointerUpCapture={(event) => {
                 if (gesture.current?.pointer === event.pointerId)
-                    finish(true, event.clientX, event.clientY);
+                    finish(
+                        true,
+                        event.clientX,
+                        event.clientY,
+                        event.timeStamp || performance.now(),
+                    );
             }}
             onPointerCancel={(event) => {
                 if (gesture.current?.pointer === event.pointerId) finish(false);

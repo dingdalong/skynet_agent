@@ -183,6 +183,9 @@ function OverviewCard({
     reduceMotion: boolean;
 }) {
     const innerRef = useRef<HTMLDivElement>(null);
+    const emptyPanRef = useRef<HTMLDivElement>(null);
+    const coarsePointer = useMediaQuery("(pointer: coarse)");
+    const allowSwipeDismiss = mode === "carousel" || !coarsePointer;
     const animator = useAnimator(innerRef);
     const suppressClick = useRef(false);
     const ignorePan = useRef(false);
@@ -216,7 +219,7 @@ function OverviewCard({
         [animator, app.id, execute, reduceMotion],
     );
 
-    usePanGesture(innerRef, {
+    usePanGesture(allowSwipeDismiss ? innerRef : emptyPanRef, {
         axis: "y",
         onPan: ({ state, translation, velocity }) => {
             if (ignorePan.current) {
@@ -285,14 +288,12 @@ function OverviewCard({
                 onPointerDownCapture={(event) => {
                     const target = event.target as Element | null;
                     ignorePan.current =
-                        Boolean(target?.closest("[data-overview-close]")) ||
-                        (mode === "grid" && event.pointerType === "touch");
+                        !allowSwipeDismiss ||
+                        Boolean(target?.closest("[data-overview-close]"));
                     suppressClick.current = false;
                 }}
                 onDragStart={(event) => event.preventDefault()}
-                style={{
-                    touchAction: mode === "carousel" ? "pan-x" : "pan-y",
-                }}
+                style={allowSwipeDismiss ? undefined : { touchAction: "pan-y" }}
             >
                 <ClickableCard
                     label={`打开${app.name}`}
@@ -407,6 +408,7 @@ function PlacementControl({
     const [preview, setPreview] = useState<Placement>();
     const place = (edge: Placement) =>
         execute("split", { appId: app.id, edge });
+    useEffect(() => () => onPreviewChange?.(undefined), [onPreviewChange]);
     usePanGesture(ref, {
         axis: "x",
         onPan: ({ state, translation }) => {
@@ -1053,7 +1055,11 @@ export function Workspace(props: ShellProps) {
                                     {control("返回桌面", "chevronLeft", () =>
                                         execute("home"),
                                     )}
-                                    <Heading level={3} accessibilityLevel={1}>
+                                    <Heading
+                                        level={3}
+                                        accessibilityLevel={1}
+                                        maxLines={1}
+                                    >
                                         后台应用
                                     </Heading>
                                     {recentApps.length > 0 && (
@@ -1575,6 +1581,12 @@ function Panes({
         }
     }, [isSplit]);
 
+    useEffect(() => {
+        if (!wide) {
+            setPlacementPreview(undefined);
+        }
+    }, [wide]);
+
     useEffect(
         () => () => {
             if (previewFrame.current) {
@@ -1756,6 +1768,7 @@ function Panes({
                                         {errors[app.id] && (
                                             <Center height="100%" padding={6}>
                                                 <EmptyState
+                                                    data-selectable="true"
                                                     style={{
                                                         width: "100%",
                                                         overflowWrap:

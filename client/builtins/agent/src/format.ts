@@ -417,7 +417,10 @@ export function truncateLine(text: string, maxLength = 88): string {
 function truncateSinglePathMiddle(path: string, maxLength: number): string {
     const graphemes = splitGraphemes(path);
     if (graphemes.length <= maxLength) return path;
-    if (maxLength <= 4) return `${graphemes.slice(0, maxLength - 1).join("")}…`;
+    if (maxLength <= 1) return "…";
+    if (maxLength <= 4) {
+        return `${graphemes.slice(0, maxLength - 1).join("")}…`;
+    }
     const slashIndex = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
     if (slashIndex > 0) {
         const tail = path.slice(slashIndex);
@@ -427,20 +430,26 @@ function truncateSinglePathMiddle(path: string, maxLength: number): string {
             return `${graphemes.slice(0, headBudget).join("")}…${tail}`;
         }
     }
-    const tailLength = Math.max(4, Math.ceil((maxLength - 1) * 0.6));
-    const headLength = Math.max(2, maxLength - 1 - tailLength);
+    const tailLength = Math.min(
+        maxLength - 2,
+        Math.max(1, Math.ceil((maxLength - 1) * 0.6)),
+    );
+    const headLength = Math.max(1, maxLength - 1 - tailLength);
     return `${graphemes.slice(0, headLength).join("")}…${graphemes.slice(-tailLength).join("")}`;
 }
 
 export function truncatePathMiddle(path: string, maxLength = 48): string {
+    if (maxLength <= 1) return path ? "…" : "";
     if (splitGraphemes(path).length <= maxLength) return path;
     const arrow = " → ";
     const arrowIndex = path.indexOf(arrow);
-    if (arrowIndex > 0) {
+    if (arrowIndex > 0 && maxLength > arrow.length + 2) {
         const source = path.slice(0, arrowIndex);
         const target = path.slice(arrowIndex + arrow.length);
-        const budget = Math.max(10, Math.floor((maxLength - arrow.length) / 2));
-        return `${truncateSinglePathMiddle(source, budget)}${arrow}${truncateSinglePathMiddle(target, maxLength - arrow.length - budget)}`;
+        const usable = maxLength - arrow.length;
+        const budget = Math.floor(usable / 2);
+        const targetBudget = usable - budget;
+        return `${truncateSinglePathMiddle(source, budget)}${arrow}${truncateSinglePathMiddle(target, targetBudget)}`;
     }
     return truncateSinglePathMiddle(path, maxLength);
 }

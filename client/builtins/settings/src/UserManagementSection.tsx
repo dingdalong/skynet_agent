@@ -68,6 +68,7 @@ export function UserManagementSection({
     const [username, setUsername] = useState("");
     const [password, setPassword] = useState("");
     const [createError, setCreateError] = useState("");
+    const [drawerError, setDrawerError] = useState("");
     const [createFieldErrors, setCreateFieldErrors] = useState<{
         username?: string;
         password?: string;
@@ -386,6 +387,7 @@ export function UserManagementSection({
                             <VStack
                                 as="form"
                                 id="create-user-form"
+                                {...{ noValidate: true }}
                                 gap={3}
                                 onSubmit={(event) => {
                                     event.preventDefault();
@@ -532,7 +534,10 @@ export function UserManagementSection({
             <Drawer
                 isOpen={Boolean(target && !loading)}
                 onOpenChange={(open) => {
-                    if (!open) select("");
+                    if (!open) {
+                        setDrawerError("");
+                        select("");
+                    }
                 }}
                 side="end"
                 width={360}
@@ -545,19 +550,34 @@ export function UserManagementSection({
                                 title={`${target.username} 的权限`}
                                 hasDivider
                                 onOpenChange={(open) => {
-                                    if (!open) select("");
+                                    if (!open) {
+                                        setDrawerError("");
+                                        select("");
+                                    }
                                 }}
                             />
                         }
                         content={
-                            <LayoutContent>
+                            <LayoutContent
+                                style={{ overscrollBehavior: "contain" }}
+                            >
                                 <VStack gap={4}>
+                                    {drawerError && (
+                                        <Banner
+                                            data-selectable="true"
+                                            status="error"
+                                            title="权限更新失败"
+                                            description={drawerError}
+                                            onDismiss={() => setDrawerError("")}
+                                        />
+                                    )}
                                     {superAdmin && (
                                         <VStack
                                             as="form"
                                             gap={3}
                                             onSubmit={(event) => {
                                                 event.preventDefault();
+                                                setDrawerError("");
                                                 void change(
                                                     "setSystemRole",
                                                     {
@@ -566,6 +586,8 @@ export function UserManagementSection({
                                                             desiredRole,
                                                     },
                                                     "系统角色已更新",
+                                                    undefined,
+                                                    setDrawerError,
                                                 );
                                             }}
                                         >
@@ -626,7 +648,10 @@ export function UserManagementSection({
                                                             isDisabled={busy}
                                                             onChange={(
                                                                 enabled,
-                                                            ) =>
+                                                            ) => {
+                                                                setDrawerError(
+                                                                    "",
+                                                                );
                                                                 void change(
                                                                     "setAppAdmin",
                                                                     {
@@ -636,8 +661,10 @@ export function UserManagementSection({
                                                                         enabled,
                                                                     },
                                                                     `${name}授权已更新`,
-                                                                )
-                                                            }
+                                                                    undefined,
+                                                                    setDrawerError,
+                                                                );
+                                                            }}
                                                         />
                                                     );
                                                 },

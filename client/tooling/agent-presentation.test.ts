@@ -971,6 +971,13 @@ describe("agent UI presentation helpers", () => {
         );
         expect(move).toContain(" → ");
         expect(move).toContain("NewController.tsx");
+        expect(
+            Array.from(truncatePathMiddle(deep, 5)).length,
+        ).toBeLessThanOrEqual(5);
+        expect(
+            Array.from(truncatePathMiddle("abcdef → ghijkl", 10)).length,
+        ).toBeLessThanOrEqual(10);
+        expect(truncatePathMiddle(deep, 1)).toBe("…");
 
         expect(validateProjectDisplayName("  正常项目  ")).toEqual({
             value: "正常项目",

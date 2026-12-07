@@ -143,14 +143,30 @@ function PatchFileDiff({ file }: { file: PatchFile }) {
     }
     const language = /\.([a-z\d]+)$/i.exec(file.moveTo ?? file.path)?.[1];
     return (
-        <CodeBlock
-            title={displayTitle}
-            language={language?.toLowerCase()}
-            hasLanguageLabel={false}
-            hasLineNumbers={file.operation === "Add"}
-            isDiff
-            hasCopyButton={false}
-            endContent={
+        <Card padding={0} width="100%" className="agent-applied-diff">
+            <HStack
+                hAlign="between"
+                vAlign="center"
+                paddingInline={2}
+                paddingBlock={1}
+                gap={2}
+                className="agent-diff-header"
+            >
+                <StackItem size="fill" style={{ minWidth: 0 }}>
+                    <Tooltip
+                        content={title}
+                        isEnabled={displayTitle !== title}
+                        hasHoverIndication={false}
+                    >
+                        <Text
+                            type="code"
+                            maxLines={1}
+                            hasTruncateTooltip={displayTitle === title}
+                        >
+                            {displayTitle}
+                        </Text>
+                    </Tooltip>
+                </StackItem>
                 <HStack vAlign="center" gap={2} style={{ flexShrink: 0 }}>
                     {file.additions > 0 && (
                         <Badge
@@ -174,15 +190,23 @@ function PatchFileDiff({ file }: { file: PatchFile }) {
                     )}
                     {copyButton}
                 </HStack>
-            }
-            code={file.code}
-            width="100%"
-            size="sm"
-            maxHeight={360}
-            isCollapsible
-            collapsibleThreshold={20}
-            isWrapped
-        />
+            </HStack>
+            <CodeBlock
+                container="section"
+                language={language?.toLowerCase()}
+                hasLanguageLabel={false}
+                hasLineNumbers={file.operation === "Add"}
+                isDiff
+                hasCopyButton={false}
+                code={file.code}
+                width="100%"
+                size="sm"
+                maxHeight={360}
+                isCollapsible
+                collapsibleThreshold={20}
+                isWrapped
+            />
+        </Card>
     );
 }
 

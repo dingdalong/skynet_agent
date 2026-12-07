@@ -222,7 +222,8 @@ export function WorkspaceShell({
                 preferences.appearance === "dark" ||
                 (preferences.appearance === "system" && media.matches);
             const mode = dark ? "dark" : "light";
-            const desktop = snapshot.workspace.mode !== "apps";
+            const desktop =
+                Boolean(snapshot.user) && snapshot.workspace.mode !== "apps";
             const background = hostTheme[mode].background;
             const chrome = desktop
                 ? tokens.wallpapers[preferences.wallpaper][mode]
@@ -369,8 +370,16 @@ export function WorkspaceShell({
                 "data-workspace-overlay",
             ],
         });
+        const onVisibilityChange = () => {
+            if (document.hidden && syncFrame) {
+                cancelAnimationFrame(syncFrame);
+                syncFrame = 0;
+                flush();
+            }
+        };
         observe();
         media.addEventListener("change", sync);
+        document.addEventListener("visibilitychange", onVisibilityChange);
         document.addEventListener("toggle", onToggle, true);
         document.addEventListener("transitionend", onMotionEnd, true);
         document.addEventListener("animationend", onMotionEnd, true);
@@ -379,6 +388,10 @@ export function WorkspaceShell({
             observer.disconnect();
             mutation.disconnect();
             media.removeEventListener("change", sync);
+            document.removeEventListener(
+                "visibilitychange",
+                onVisibilityChange,
+            );
             document.removeEventListener("toggle", onToggle, true);
             document.removeEventListener("transitionend", onMotionEnd, true);
             document.removeEventListener("animationend", onMotionEnd, true);

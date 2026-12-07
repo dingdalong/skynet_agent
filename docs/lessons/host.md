@@ -89,3 +89,11 @@ Verified · Seen: 1× (2026-12-02)
 确认只比较权限名会漏掉新增网络来源；先存授权再换包，中途退出会得到旧包配新授权；状态只按应用 ID 存，换来源的同名应用会读到旧数据。确认覆盖权限和网络来源并由宿主按摘要锁定的清单复核，不可变包库加原子写入的安装记录作为唯一提交点，状态键带上发布来源。加载失败的记录要移除，否则会卡住分发来源且无法卸载。 [AppCatalog.swift](../../client/native/apple/Sources/SkynetHostCore/AppCatalog.swift)、[HostCore.swift](../../client/native/apple/Sources/SkynetHostCore/HostCore.swift)、[CLIENT_RUNTIME.md](../../docs/architecture/CLIENT_RUNTIME.md)
 
 Verified · Seen: 1× (2026-12-02)
+
+<a id="l-142"></a>
+
+### L-142 独立 JSC 沙盒业务运行时避免顶层初始化 `Intl.Segmenter` 或依赖浏览器编码器
+
+macOS `SkynetAppRuntime` 在严格沙盒化的 JavaScriptCore 中执行 `runtime.js`，顶层调用 `new Intl.Segmenter(...)` 会因无法读取 ICU 数据抛出 `TypeError: failed to initialize Segmenter` 并直接终止运行时。供业务运行时引用的共享工具模块对 UTF-8 字节计数使用纯 JS 计算，对 `Intl.Segmenter` 采用懒加载加 `try/catch` 回退到码点遍历，并在打包态 `ProcessTests` 与 `WebViewTests` 回归验证。 [selectors.ts](../../client/packages/agent-client/src/selectors.ts)、[format.ts](../../client/builtins/agent/src/format.ts)
+
+Verified · Seen: 1× (2026-12-07)

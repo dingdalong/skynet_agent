@@ -177,25 +177,23 @@ dialog[data-command-palette]::backdrop {
     flex: 0 1 auto;
 }
 
-[role="toolbar"][data-single-row-toolbar] > div:last-child {
+[role="toolbar"][data-single-row-toolbar] > div:not([popover]):last-of-type {
     flex: 1 1 auto;
 }
 
-[role="toolbar"][data-single-row-toolbar]
-    > div:last-child:has(> .astryx-overflow-list) {
+[role="toolbar"][data-single-row-toolbar] > div:has(> .astryx-overflow-list) {
     flex: 1 1 40px;
     min-width: 36px !important;
 }
 
-/* Expand split-pane divider touch grab area to 44px on coarse pointers without widening the visual gutter */
+/* Expand split-pane divider touch grab area to 44px on coarse pointers without widening the 1px visual line */
 [data-split-divider] {
     position: relative;
 }
 
 @media (pointer: coarse) {
-    [data-split-divider] [role="separator"] {
-        min-width: 44px;
-        margin-inline: -18px;
+    [data-split-divider] [role="separator"] > :first-child {
+        width: 44px;
     }
 }
 

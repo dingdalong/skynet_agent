@@ -110,6 +110,7 @@ export function AppBoundary({ children }: { children: ReactNode }) {
         }
     }, [
         snapshot?.preferences.reduceMotion,
+        // Re-apply data-astryx-reduced-motion after Astryx <Theme> updates root attributes on appearance change.
         snapshot?.preferences.appearance,
         snapshot?.capabilities?.platform,
     ]);
