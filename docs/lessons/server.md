@@ -42,22 +42,6 @@ Verified · Seen: 1× (2026-11-04)
 
 Verified · Seen: 1× (2026-11-05)
 
-<a id="l-014"></a>
-
-### L-014 路由入口统一显式传递 `username` 并隔离每用户状态
-
-Gateway 合并为单实例 `.router` 后，所有用户/连接入口均显式传递 `username`、来源由 dispatch 的 `source` 提供，单测覆盖登录与已认证转发的参数顺序。 [websocket/init.lua](../../server/gateway/src/service/websocket/init.lua)、[router/init.lua](../../server/gateway/src/service/router/init.lua)、[websocket_service_spec.lua](../../server/gateway/tests/unit/websocket_service_spec.lua)
-
-Verified · Seen: 1× (2026-11-05)
-
-<a id="l-016"></a>
-
-### L-016 登录编排在 websocket 读协程同步完成，握手后才登记连接
-
-连续收到登录和业务帧时，WebSocket 在当前连接的读协程同步完成 `router.open(ticket, id) → LoginRes`（由 `.router` 向 `.user_manager` 消费票据并加防撤销屏障）再处理下一帧；握手完成后才登记 `connections`，覆盖建连失败后的释放路径。 [websocket/init.lua](../../server/gateway/src/service/websocket/init.lua)、[websocket_service_spec.lua](../../server/gateway/tests/unit/websocket_service_spec.lua)
-
-Verified · Seen: 1× (2026-11-05)
-
 <a id="l-017"></a>
 
 ### L-017 共享 Protobuf schema 后，每个 VM 仍要建立本地映射
@@ -169,3 +153,19 @@ Verified · Seen: 1× (2026-11-07)
 服务端只看 `actions` 是否为 table，JSON 数组也会通过，宿主却按对象解码而失败；只差大小写的路径在 macOS 默认文件系统上会冲突。提交时用区分数组与对象的解码器，按宿主的 schema 子集校验动作，路径限定为可移植名称并按大小写不敏感去重。包清理区分「确定没写入」和「回执丢失」，状态不确定时保留包，对账后再清。 [client_package_extract.lua](../../server/app_center/deploy/client_package_extract.lua)、[app_catalog.lua](../../server/app_center/src/service/app_center/app_catalog.lua)、[app-center-package-e2e.mjs](../../client/tooling/app-center-package-e2e.mjs)
 
 Verified · Seen: 1× (2026-12-02)
+
+<a id="l-140"></a>
+
+### L-140 合并服务进同一 VM 后，外部数据库调用必须保持有界 `rpc.call`
+
+将独立服务合并为模块直调会消除原有服务间的 `rpc.call` 超时边界。如果内部继续沿用 `rpc.call_no_timeout(".database", ...)`，在 MongoDB 暂停或假死时会让 HTTP 认证处理器无限挂起；须统一改用有界 `rpc.call` 并在单测与 Docker 暂停验收中验证队列深度归零和可重试响应。 [auth_store.lua](../../server/gateway/src/service/gateway/auth_store.lua)、[auth_store_spec.lua](../../server/gateway/tests/unit/auth_store_spec.lua)
+
+Verified · Seen: 1× (2026-12-07)
+
+<a id="l-141"></a>
+
+### L-141 Skynet `http.websocket.connect` 默认省略 `Host` 端口，探针须显式补全 authority
+
+Skynet `http.websocket.connect` 构造握手请求时把不含端口的 `host_addr` 填入 `Host`，导致开启 `Origin == Host` 同源校验时被 403 拒绝。集成测试客户端须默认把 URL authority 写入 `headers.Host` 以对齐真实浏览器与反向代理行为。 [gateway_socket.lua](../../server/server_template/tests/testkit/gateway_socket.lua)、[agent_gateway_probe.lua](../../server/tests/integration/agent_gateway_probe.lua)
+
+Verified · Seen: 1× (2026-12-07)

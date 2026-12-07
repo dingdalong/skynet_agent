@@ -194,7 +194,7 @@ App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册�
 Compose 部署和 App Center 启动的应用都把源码打在镜像里。运行中的节点可用 `control.sh hotfix` 热修，不需要挂载源码目录：
 
 ```bash
-./server/control.sh hotfix gateway server/gateway/src/service/router/init.lua
+./server/control.sh hotfix gateway server/gateway/src/service/gateway/app_router.lua
 ./server/control.sh hotfix agent server/agent/src/service/agent/handler.lua server/server_template/src/lualib/base/rpc.lua
 ```
 
@@ -207,7 +207,7 @@ Compose 部署和 App Center 启动的应用都把源码打在镜像里。运行
 在使用 Skynet `debug_console` 的测试容器中，也可对指定实例发送热修命令。
 
 ```text
-dbgcmd .router HOTFIX router
+dbgcmd .gateway HOTFIX gateway.app_router
 ```
 
 目标使用以 `.` 开头的注册名或以 `:` 开头的数字地址。库文件映射到模块名，基础模块使用短名，

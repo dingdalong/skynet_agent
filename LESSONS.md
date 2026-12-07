@@ -39,3 +39,4 @@
 | L-076、L-078、L-080 | 单文件工作区原型及其 DOM 输入和焦点实现已移除。现行交互见[客户端设计规范](docs/design/CLIENT_DESIGN.md) | 2026-11-18 |
 | L-063、L-108 | Agent 本机目录执行与远程桌面执行器已移除 | 2026-12-04 |
 | L-048 | 服务端改为只在 Linux 镜像运行，macOS Seatbelt 沙盒已移除 | 2026-12-05 |
+| L-014、L-016 | Gateway 已合并为单实例 `.gateway` 并改为 WS Upgrade 握手鉴权，见[网关架构](docs/architecture/AGENT_GATEWAY.md) | 2026-12-07 |
