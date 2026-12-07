@@ -2,15 +2,25 @@ import { describe, it, expect } from "vitest";
 import type { AppSummary, HostSnapshot, Workspace } from "@skynet/contracts";
 import { visiblePanes } from "../packages/workspace/src/Workspace";
 import {
+    canAcceptDrop,
+    commitLauncherMove,
+    computeReleaseVelocity,
+    DOCK_LIMITS,
     insertionBefore,
+    LAYOUT_TIER_BREAKPOINT,
     launcherDragCenter,
+    layoutTierForWidth,
+    nextPreviewPlacement,
     previewPlacement,
+    settleCommittedPlacement,
+    TIER_DOCK_HALF_GAP,
+    TIER_GRID_COLUMNS,
+    type Placement,
 } from "../packages/workspace/src/launcherLayout";
 import {
     activePaneId,
     buildWorkspaceCommands,
     defaultOverviewViewMode,
-    dockMetrics,
     filterAndSortOverviewApps,
     filterWorkspaceCommands,
     formatAccountSummary,
@@ -631,16 +641,221 @@ describe("workspace presentation", () => {
         expect(loginCheck.errors.username).toBe("用户名长度不能超过 32 个字符");
     });
 
-    it("scales Dock icons proportionally at 320px with 7-10 pinned apps without overflow", () => {
-        for (const count of [7, 8, 9, 10]) {
-            const { iconSize, slotHalfGap } = dockMetrics(320, count);
-            expect(iconSize).toBeGreaterThanOrEqual(24);
-            expect(slotHalfGap).toBe(3);
-            expect(
-                count * (iconSize + slotHalfGap * 2) + 20,
-            ).toBeLessThanOrEqual(320);
-        }
-        expect(dockMetrics(1024, 4)).toEqual({ iconSize: 60, slotHalfGap: 6 });
+    it("switches workspace tiers at 720px and keeps narrow/wide Dock geometries within bounds", () => {
+        expect(LAYOUT_TIER_BREAKPOINT).toBe(720);
+        expect(layoutTierForWidth(0)).toBe("wide");
+        expect(layoutTierForWidth(320)).toBe("narrow");
+        expect(layoutTierForWidth(719)).toBe("narrow");
+        expect(layoutTierForWidth(720)).toBe("wide");
+        expect(layoutTierForWidth(1280)).toBe("wide");
+        expect(TIER_GRID_COLUMNS).toEqual({ wide: 6, narrow: 4 });
+        expect(DOCK_LIMITS).toEqual({ wide: 8, narrow: 4 });
+
+        // Narrow (320px minimum viewport - 24px outer padding = 296px): 4 x 60px + symmetrical 16px outer insets.
+        const narrowDockMaxWidth =
+            DOCK_LIMITS.narrow * (60 + TIER_DOCK_HALF_GAP.narrow * 2) +
+            (16 - TIER_DOCK_HALF_GAP.narrow) * 2;
+        expect(narrowDockMaxWidth).toBeLessThanOrEqual(320 - 24);
+
+        // Wide (720px minimum wide viewport - 24px outer padding = 696px): 8 x 60px + symmetrical 16px outer insets.
+        const wideDockMaxWidth =
+            DOCK_LIMITS.wide * (60 + TIER_DOCK_HALF_GAP.wide * 2) +
+            (16 - TIER_DOCK_HALF_GAP.wide) * 2;
+        expect(wideDockMaxWidth).toBeLessThanOrEqual(720 - 24);
+    });
+
+    it("rejects dropping non-Dock apps into a full Dock while permitting reordering inside it", () => {
+        const narrowFull = {
+            dock: ["a1", "a2", "a3", "a4"],
+            desktop: ["a5", "a6"],
+        };
+        expect(
+            canAcceptDrop(narrowFull, "a5", "dock", DOCK_LIMITS.narrow),
+        ).toBe(false);
+        expect(
+            previewPlacement(
+                narrowFull,
+                "a5",
+                { area: "dock", before: "a1" },
+                DOCK_LIMITS.narrow,
+            ),
+        ).toBe(narrowFull);
+
+        // Reordering an app already in the full Dock succeeds.
+        expect(
+            canAcceptDrop(narrowFull, "a4", "dock", DOCK_LIMITS.narrow),
+        ).toBe(true);
+        expect(
+            previewPlacement(
+                narrowFull,
+                "a4",
+                { area: "dock", before: "a1" },
+                DOCK_LIMITS.narrow,
+            ),
+        ).toEqual({
+            dock: ["a4", "a1", "a2", "a3"],
+            desktop: ["a5", "a6"],
+        });
+
+        // Undocking from a full Dock is always allowed.
+        expect(
+            canAcceptDrop(narrowFull, "a4", "desktop", DOCK_LIMITS.narrow),
+        ).toBe(true);
+    });
+
+    it("rolls back preview placement when host rejects or throws even after matching hover preview", async () => {
+        const layout = { dock: ["agent"], desktop: ["settings", "notes"] };
+        let current: Placement | null = null;
+        const setPreview = (next: Placement | null) => {
+            current = nextPreviewPlacement(current, next);
+        };
+        const setPending = (pending: Placement) => {
+            current = pending;
+        };
+        const clearPending = (pending: Placement) => {
+            current = settleCommittedPlacement(current, pending);
+        };
+
+        // Simulate follow() setting a preview with identical coordinates right before drop.
+        setPreview({ id: "settings", area: "dock", before: "agent" });
+        const previewBeforeDrop = current;
+        expect(previewBeforeDrop).not.toBeNull();
+
+        // Host rejects (`false`): commitLauncherMove must bypass dedup and clear preview.
+        const rejectedOutcome = await commitLauncherMove({
+            layout,
+            id: "settings",
+            destination: { area: "dock", before: "agent" },
+            tier: "wide",
+            dockLimit: DOCK_LIMITS.wide,
+            setPending,
+            clearPending,
+            execute: async () => false,
+        });
+        expect(rejectedOutcome).toBe("rejected");
+        expect(current).toBeNull();
+
+        // Host throws an error: preview must still roll back cleanly.
+        setPreview({ id: "notes", area: "dock", before: "" });
+        const threwOutcome = await commitLauncherMove({
+            layout,
+            id: "notes",
+            destination: { area: "dock", before: "" },
+            tier: "narrow",
+            dockLimit: DOCK_LIMITS.narrow,
+            setPending,
+            clearPending,
+            execute: async () => {
+                throw new Error("network");
+            },
+        });
+        expect(threwOutcome).toBe("rejected");
+        expect(current).toBeNull();
+
+        // Full Dock rejects locally without invoking host execute.
+        let calls = 0;
+        const fullOutcome = await commitLauncherMove({
+            layout: { dock: ["a1", "a2", "a3", "a4"], desktop: ["a5"] },
+            id: "a5",
+            destination: { area: "dock", before: "" },
+            tier: "narrow",
+            dockLimit: DOCK_LIMITS.narrow,
+            setPending,
+            clearPending,
+            execute: async () => {
+                calls += 1;
+                return true;
+            },
+        });
+        expect(fullOutcome).toBe("dock-full");
+        expect(calls).toBe(0);
+
+        // A newer in-flight drag must not be clobbered when an older move finishes.
+        let resolveFirst!: (ok: boolean) => void;
+        const firstMove = commitLauncherMove({
+            layout,
+            id: "settings",
+            destination: { area: "dock", before: "" },
+            tier: "wide",
+            dockLimit: DOCK_LIMITS.wide,
+            setPending,
+            clearPending,
+            execute: () =>
+                new Promise<boolean>((resolve) => {
+                    resolveFirst = resolve;
+                }),
+        });
+        const newerPreview: Placement = {
+            id: "notes",
+            area: "dock",
+            before: "agent",
+        };
+        setPending(newerPreview);
+        resolveFirst(false);
+        await firstMove;
+        expect(current).toBe(newerPreview);
+    });
+
+    it("computes clamped release velocity and zeros paused or insufficient pointer samples", () => {
+        expect(computeReleaseVelocity([], 100)).toEqual({ vx: 0, vy: 0 });
+        expect(computeReleaseVelocity([{ x: 10, y: 20, t: 50 }], 60)).toEqual({
+            vx: 0,
+            vy: 0,
+        });
+
+        // Normal fling over 80ms: dx = 80px -> 1000 px/s, dy = -40px -> -500 px/s.
+        const normal = computeReleaseVelocity(
+            [
+                { x: 0, y: 100, t: 100 },
+                { x: 40, y: 80, t: 140 },
+                { x: 80, y: 60, t: 180 },
+            ],
+            200,
+        );
+        expect(normal.vx).toBeCloseTo(1000);
+        expect(normal.vy).toBeCloseTo(-500);
+
+        // Extreme fling clamps to [-2400, 2400].
+        const clamped = computeReleaseVelocity(
+            [
+                { x: 0, y: 0, t: 100 },
+                { x: 500, y: -500, t: 120 },
+            ],
+            125,
+        );
+        expect(clamped).toEqual({ vx: 2400, vy: -2400 });
+
+        // Paused > 100ms before pointerup returns zero velocity.
+        expect(
+            computeReleaseVelocity(
+                [
+                    { x: 0, y: 0, t: 100 },
+                    { x: 80, y: 0, t: 160 },
+                ],
+                261,
+            ),
+        ).toEqual({ vx: 0, vy: 0 });
+
+        // Gap > 100ms between last two samples returns zero velocity.
+        expect(
+            computeReleaseVelocity(
+                [
+                    { x: 0, y: 0, t: 100 },
+                    { x: 80, y: 0, t: 250 },
+                ],
+                260,
+            ),
+        ).toEqual({ vx: 0, vy: 0 });
+    });
+
+    it("uses a popover-safe single-row toolbar end-slot selector in launcher.css", async () => {
+        const { readFileSync } = await import("node:fs");
+        const css = readFileSync(
+            new URL("../packages/workspace/src/launcher.css", import.meta.url),
+            "utf8",
+        );
+        expect(css).not.toContain(":not([popover]):last-of-type");
+        expect(css).toContain(":not([popover]):not(:first-child)");
     });
 
     it("omits orphan separators when account url is empty", () => {

@@ -18,6 +18,18 @@ export type DividerDrag = {
 export type PaneFrame = { left: number; width: number };
 const splitStops = [1 / 3, 1 / 2, 2 / 3];
 
+export function rubberband(
+    offset: number,
+    dimension: number,
+    constant = 0.55,
+): number {
+    if (dimension <= 0) return 0;
+    return (
+        (offset * dimension * constant) /
+        (dimension + constant * Math.abs(offset))
+    );
+}
+
 /** One container owns both panes and the divider; content never sets their widths. */
 export function splitFrames(
     width: number,
@@ -147,9 +159,7 @@ function dividerPosition(
             : Math.min(1, push / Math.max(1, tokens.shell.collapseDistance));
         const maxYield = 18;
         const yieldPx =
-            push > 0 && !collapsing
-                ? (push * maxYield * 0.55) / (maxYield + 0.55 * push)
-                : 0;
+            push > 0 && !collapsing ? rubberband(push, maxYield) : 0;
         const barrierOffset =
             yieldPx > 0 ? (edge === "left" ? -yieldPx : yieldPx) : 0;
         return {

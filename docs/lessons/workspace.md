@@ -62,6 +62,6 @@ Verified · Seen: 1× (2026-11-14)
 
 ### L-143 针对 Astryx 组件做局部适配前先核对真实渲染 DOM 与手势宿主行为
 
-未分层 CSS 与手势钩子覆盖 Astryx 组件时，不能凭猜测写结构选择器：`<Theme>` 切换外观会覆写根节点 `data-astryx-reduced-motion`，父级同步 effect 须依赖 `appearance`；`<Toolbar>` 末尾带 `<template>` 哨兵，末槽选择器要用 `:not([popover]):last-of-type` 而非 `:last-child`；`ResizeHandle` 的 `[role="separator"]` 是 1px 可见线体，热区在其 `> :first-child`；`usePanGesture` 会将 `pan-x` 与容器内联 `pan-y` 求交为 `none`，触屏列表滚动模式下须卸载手势附着。 [launcher.css](../../client/packages/workspace/src/launcher.css)、[Workspace.tsx](../../client/packages/workspace/src/Workspace.tsx)、[react.tsx](../../client/packages/app-sdk/src/react.tsx)
+未分层 CSS 与手势钩子覆盖 Astryx 组件时，不能凭猜测写结构选择器：`<Theme>` 切换外观会覆写根节点 `data-astryx-reduced-motion`，父级同步 effect 须依赖 `appearance`；`<Toolbar>` 末尾由 `useKeyboardHint` 渲染 `<template>` 哨兵并在无 portal 目标时紧跟 `<div popover="manual">`，CSS `:not([popover]):last-of-type` 会因 `:last-of-type` 先按标签计数而失效，应排除 `[popover]` 并用 `> div:not([popover]):not(:first-child)` 定位末槽；应用内减少动态效果应通过归零 Astryx `--duration-*` 令牌实现而非对 `*` 施加 `transition-duration: 0.01ms !important`（避免非动画元素在离屏 `WKWebView` 启动并冻结过渡，仅对依赖 `transitionend` 卸载的 `[data-toast-id]` 保留 `0.01ms`）；`ResizeHandle` 的 `[role="separator"]` 是 1px 可见线体，热区在其 `> :first-child`；`usePanGesture` 会将 `pan-x` 与容器内联 `pan-y` 求交为 `none`，触屏列表滚动模式下须卸载手势附着。 [launcher.css](../../client/packages/workspace/src/launcher.css)、[viewport.css](../../client/packages/app-sdk/src/viewport.css)、[Workspace.tsx](../../client/packages/workspace/src/Workspace.tsx)、[react.tsx](../../client/packages/app-sdk/src/react.tsx)
 
 Verified · Seen: 1× (2026-12-07)

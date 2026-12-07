@@ -40,8 +40,9 @@
 }
 
 .astryx-card[data-drop-area="dock"] {
-    /* 10px card inset + 6px per-slot inline margin = 16px symmetrical outer inset */
-    --dock-inset: calc(var(--spacing-4) - 6px);
+    /* Keep symmetrical 16px outer inset around Dock icons for wide (6px) and narrow (4px) half-gaps */
+    --dock-slot-half-gap: 6px;
+    --dock-inset: calc(var(--spacing-4) - var(--dock-slot-half-gap));
     display: flex;
     justify-content: center;
     align-items: center;
@@ -49,6 +50,16 @@
     overflow: visible;
     background-color: var(--color-background-surface);
     border-radius: var(--radius-page);
+}
+
+.astryx-card[data-drop-area="dock"][data-layout-tier="narrow"] {
+    --dock-slot-half-gap: 4px;
+}
+
+.astryx-card[data-drop-area="dock"][data-dock-full="true"] {
+    box-shadow:
+        inset 0 0 0 1.5px var(--color-border-emphasized, var(--color-border)),
+        var(--shadow-med);
 }
 
 .skynet-overview-scrim {
@@ -168,22 +179,23 @@ dialog[data-command-palette]::backdrop {
     flex-wrap: nowrap !important;
 }
 
-[role="toolbar"][data-single-row-toolbar] > div {
+[role="toolbar"][data-single-row-toolbar] > div:not([popover]) {
     min-width: 0 !important;
     flex-wrap: nowrap !important;
 }
 
-[role="toolbar"][data-single-row-toolbar] > div:first-child {
+[role="toolbar"][data-single-row-toolbar] > div:first-child:not([popover]) {
     flex: 0 1 auto;
 }
 
-[role="toolbar"][data-single-row-toolbar] > div:not([popover]):last-of-type {
+[role="toolbar"][data-single-row-toolbar]
+    > div:not([popover]):not(:first-child) {
     flex: 1 1 auto;
 }
 
 [role="toolbar"][data-single-row-toolbar] > div:has(> .astryx-overflow-list) {
-    flex: 1 1 40px;
-    min-width: 36px !important;
+    flex: 1 1 2.5rem;
+    min-width: 2.25rem !important;
 }
 
 /* Expand split-pane divider touch grab area to 44px on coarse pointers without widening the 1px visual line */

@@ -203,36 +203,6 @@ export function formatAccountSummary(
     return [username.trim(), host].filter(Boolean).join(" · ");
 }
 
-export function dockMetrics(
-    dockRowWidth: number,
-    visibleDockCount: number,
-    defaultIconSize = 60,
-): { iconSize: number; slotHalfGap: number } {
-    const count = Math.max(1, visibleDockCount);
-    if (dockRowWidth <= 0) {
-        return { iconSize: defaultIconSize, slotHalfGap: 6 };
-    }
-    const cardPadding = 20;
-    const wideSlotHalfGap = 6;
-    const wideSize = Math.floor(
-        (dockRowWidth - cardPadding - count * wideSlotHalfGap * 2) / count,
-    );
-    if (wideSize >= 36) {
-        return {
-            iconSize: Math.min(defaultIconSize, wideSize),
-            slotHalfGap: wideSlotHalfGap,
-        };
-    }
-    const compactSlotHalfGap = 3;
-    const compactSize = Math.floor(
-        (dockRowWidth - cardPadding - count * compactSlotHalfGap * 2) / count,
-    );
-    return {
-        iconSize: Math.max(24, Math.min(defaultIconSize, compactSize)),
-        slotHalfGap: compactSlotHalfGap,
-    };
-}
-
 export function formatServerHost(rawUrl: string): string {
     const trimmed = rawUrl.trim();
     if (!trimmed) return "";

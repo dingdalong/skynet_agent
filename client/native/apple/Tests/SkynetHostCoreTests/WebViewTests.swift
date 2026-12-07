@@ -31,14 +31,15 @@ final class WebViewTests: XCTestCase {
                 WKUserScript(
                     source: """
                         const apps = [{id:'agent', name:'Agent', builtin:true}, {id:'settings', name:'设置', builtin:true}];
-                        const placement = innerWidth < 600 ? apps : [...apps].reverse();
                         const extras = \(width) > 600 ? [{id:'notes', name:'笔记', builtin:false}] : [];
-                        const tierLayout = {desktop:[placement[0].id], dock:[placement[1].id, ...extras.map(app=>app.id)]};
                         const snapshot = {
                             revision:1, user:{userId:'test', username:'测试', url:'http://localhost'}, apps:[...apps, ...extras], capabilities:{splitView:true},
                             preferences:{appearance:'light', wallpaper:'coast', reduceMotion:true},
                             workspace:{mode:'desktop', panes:[], recent:apps.map(app=>app.id), ratio:0.5,
-                                layouts:{wide:tierLayout, narrow:tierLayout}}
+                                layouts:{
+                                    wide:{desktop:['settings'], dock:['agent', ...extras.map(app=>app.id)]},
+                                    narrow:{desktop:['agent'], dock:['settings']}
+                                }}
                         };
                         window.webkit = {messageHandlers:{workspace:{postMessage:async ({kind}) =>
                             kind === 'initial' ? snapshot : null}}};
@@ -133,6 +134,36 @@ final class WebViewTests: XCTestCase {
                     }
                 }
                 if area == "dock" {
+                    let tierInfo =
+                        try await web.evaluateJavaScript(
+                            """
+                            (() => {
+                                const dock = document.querySelector('[data-drop-area=dock]');
+                                const desktopIds = Array.from(
+                                    document.querySelectorAll('[data-drop-area=desktop] [data-launcher]'),
+                                    el => el.dataset.launcher
+                                );
+                                const dockIds = Array.from(
+                                    dock.querySelectorAll('[data-launcher]'),
+                                    el => el.dataset.launcher
+                                );
+                                return {
+                                    tier: dock.dataset.layoutTier,
+                                    limit: Number(dock.dataset.dockLimit),
+                                    desktopIds,
+                                    dockIds,
+                                };
+                            })()
+                            """) as? [String: Any]
+                    let expectedTier = width < 720 ? "narrow" : "wide"
+                    XCTAssertEqual(tierInfo?["tier"] as? String, expectedTier, "Tier at \(width)")
+                    XCTAssertEqual(tierInfo?["limit"] as? Int, width < 720 ? 4 : 8, "Dock limit at \(width)")
+                    XCTAssertEqual(
+                        tierInfo?["desktopIds"] as? [String], width < 720 ? ["agent"] : ["settings"],
+                        "Desktop order for tier \(expectedTier)")
+                    XCTAssertEqual(
+                        tierInfo?["dockIds"] as? [String], width < 720 ? ["settings"] : ["agent", "notes"],
+                        "Dock order for tier \(expectedTier)")
                     let iconInsets =
                         try await web.evaluateJavaScript(
                             """

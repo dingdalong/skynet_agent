@@ -3,6 +3,7 @@ import { tokens } from "@skynet/tokens";
 import {
     beginDividerDrag,
     moveDividerDrag,
+    rubberband,
     splitFrames,
     gripPlacement,
     splitLayout,
@@ -167,6 +168,16 @@ describe("workspace direct manipulation", () => {
         const committed = moveDividerDrag(stop, -tokens.shell.collapseDistance);
         expect(committed.preview.collapse).toBe("left");
         expect(committed.preview.barrierProgress).toBe(1);
+    });
+    it("applies symmetric rubber-band damping and guards non-positive dimensions", () => {
+        expect(rubberband(0, 160)).toBe(0);
+        expect(rubberband(100, 0)).toBe(0);
+        expect(rubberband(100, -10)).toBe(0);
+        const pos = rubberband(120, 160);
+        const neg = rubberband(-120, 160);
+        expect(pos).toBeGreaterThan(0);
+        expect(pos).toBeLessThan(160);
+        expect(neg).toBeCloseTo(-pos);
     });
 });
 

@@ -17,6 +17,7 @@ import {
     Kbd,
     Text,
     Toolbar,
+    useToast,
     VStack,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
@@ -33,16 +34,27 @@ import type {
     AppSummary,
     HostSnapshot,
     Json,
+    LayoutTier,
     WorkspaceCommandName,
 } from "@skynet/contracts";
 import {
+    canAcceptDrop,
+    commitLauncherMove,
+    computeReleaseVelocity,
+    DOCK_LIMITS,
     insertionBefore,
     launcherDragCenter,
+    nextPreviewPlacement,
     previewPlacement,
+    settleCommittedPlacement,
+    TIER_DOCK_HALF_GAP,
+    TIER_GRID_COLUMNS,
     type Destination,
     type LauncherArea,
+    type Placement,
+    type PointerSample,
 } from "./launcherLayout";
-import { dockMetrics, formatServerHost } from "./presentation";
+import { formatServerHost } from "./presentation";
 import { useLauncherMotion } from "./useLauncherMotion";
 import "./launcher.css";
 
@@ -79,13 +91,9 @@ export function AppArtwork({
     );
 }
 
-type Placement = Destination & { id: string };
-type PointerSample = { x: number; y: number; t: number };
 type Gesture = {
     app: AppSummary;
     pointer: number;
-    pointerType: string;
-    docked: boolean;
     startX: number;
     startY: number;
     x: number;
@@ -96,33 +104,6 @@ type Gesture = {
     holdTimer?: number;
     samples: PointerSample[];
 };
-
-function computeReleaseVelocity(
-    samples: PointerSample[],
-    releaseTime: number,
-): {
-    vx: number;
-    vy: number;
-} {
-    if (samples.length < 2) return { vx: 0, vy: 0 };
-    const last = samples[samples.length - 1];
-    if (releaseTime - last.t > 100) {
-        return { vx: 0, vy: 0 };
-    }
-    let first = samples[0];
-    for (let i = samples.length - 2; i >= 0; i -= 1) {
-        first = samples[i];
-        if (last.t - first.t >= 60) break;
-    }
-    const dt = (last.t - first.t) / 1000;
-    if (dt < 0.008 || last.t - samples[samples.length - 2].t > 100) {
-        return { vx: 0, vy: 0 };
-    }
-    return {
-        vx: Math.max(-2400, Math.min(2400, (last.x - first.x) / dt)),
-        vy: Math.max(-2400, Math.min(2400, (last.y - first.y) / dt)),
-    };
-}
 type DockSlotPhase =
     "entering" | "opening" | "present" | "leaving-hold" | "leaving";
 type DockSlot = { id: string; phase: DockSlotPhase };
@@ -173,6 +154,7 @@ export function Launchers({
     execute,
     embedded = false,
     compact = false,
+    layoutTier = "wide",
     animateEnter = false,
     onOpenPalette,
     onRequestLogout,
@@ -184,12 +166,14 @@ export function Launchers({
     ) => Promise<boolean>;
     embedded?: boolean;
     compact?: boolean;
+    layoutTier?: LayoutTier;
     animateEnter?: boolean;
     onOpenPalette?: () => void;
     onRequestLogout?: () => void;
 }) {
     const { apps, workspace, preferences } = snapshot;
     const hasSettings = apps.some((entry) => entry.id === "settings");
+    const showToast = useToast();
     const root = useRef<HTMLElement>(null);
     const dockRowRef = useRef<HTMLElement>(null);
     const previewRef = useRef<HTMLDivElement>(null);
@@ -197,35 +181,32 @@ export function Launchers({
     const placementRef = useRef<Placement | null>(null);
     const gesture = useRef<Gesture | null>(null);
     const suppressClick = useRef(false);
+    const prevTierRef = useRef<LayoutTier>(layoutTier);
     const [placement, setPlacementState] = useState<Placement | null>(null);
     const [liftedApp, setLiftedApp] = useState<AppSummary | null>(null);
+    const [dockFullHover, setDockFullHover] = useState(false);
     const [notice, setNotice] = useState("");
-    const [dockRowWidth, setDockRowWidth] = useState(0);
 
-    const setPlacement = (
-        next:
-            | Placement
-            | null
-            | ((previous: Placement | null) => Placement | null),
-    ) => {
-        if (typeof next === "function") {
-            setPlacementState((previous) => {
-                const resolved = next(previous);
-                placementRef.current = resolved;
-                return resolved;
-            });
-            return;
-        }
-        const prev = placementRef.current;
-        if (
-            prev?.id === next?.id &&
-            prev?.area === next?.area &&
-            prev?.before === next?.before
-        ) {
-            return;
-        }
-        placementRef.current = next;
-        setPlacementState(next);
+    const setPreviewPlacement = (next: Placement | null) => {
+        const resolved = nextPreviewPlacement(placementRef.current, next);
+        if (resolved === placementRef.current) return;
+        placementRef.current = resolved;
+        setPlacementState(resolved);
+    };
+
+    const setPendingPlacement = (pending: Placement) => {
+        // Bypass value-equality dedup so `clearPendingPlacement` always matches `pending`
+        // by reference and rolls back preview state if the host rejects or throws.
+        placementRef.current = pending;
+        setPlacementState(pending);
+    };
+
+    const clearPendingPlacement = (pending: Placement) => {
+        setPlacementState((previous) => {
+            const resolved = settleCommittedPlacement(previous, pending);
+            placementRef.current = resolved;
+            return resolved;
+        });
     };
 
     const syncPreviewTransform = (x: number, y: number) => {
@@ -242,9 +223,12 @@ export function Launchers({
         }
     }, [liftedApp]);
 
-    const tierLayout = workspace.layouts.wide;
+    const dockLimit = DOCK_LIMITS[layoutTier];
+    const dockSlotHalfGap = TIER_DOCK_HALF_GAP[layoutTier];
+    const gridColumns = TIER_GRID_COLUMNS[layoutTier];
+    const tierLayout = workspace.layouts[layoutTier];
     const layout = placement
-        ? previewPlacement(tierLayout, placement.id, placement)
+        ? previewPlacement(tierLayout, placement.id, placement, dockLimit)
         : tierLayout;
     const desktop = embedded
         ? [...tierLayout.desktop, ...tierLayout.dock]
@@ -261,11 +245,25 @@ export function Launchers({
     const dockKey = layout.dock.join("\0");
 
     useLayoutEffect(() => {
+        const switchedTier = prevTierRef.current !== layoutTier;
+        prevTierRef.current = layoutTier;
+        if (switchedTier) {
+            if (gesture.current?.holdTimer) {
+                window.clearTimeout(gesture.current.holdTimer);
+            }
+            gesture.current = null;
+            placementRef.current = null;
+            setPlacementState(null);
+            setLiftedApp(null);
+            setDockFullHover(false);
+            setDockSlots(layout.dock.map((id) => ({ id, phase: "present" })));
+            return;
+        }
         setDockSlots((previous) =>
             reconcileDockSlots(previous, layout.dock, reduceMotion),
         );
         // eslint-disable-next-line react-hooks/exhaustive-deps -- dockKey captures layout.dock order/items
-    }, [dockKey, reduceMotion]);
+    }, [dockKey, layoutTier, reduceMotion]);
 
     const dockPhaseKey = dockSlots
         .map((slot) => `${slot.id}:${slot.phase}`)
@@ -352,57 +350,48 @@ export function Launchers({
         [],
     );
 
-    useLayoutEffect(() => {
-        const row = dockRowRef.current;
-        if (!row) return;
-        const measure = () => setDockRowWidth(row.clientWidth);
-        measure();
-        const observer = new ResizeObserver(measure);
-        observer.observe(row);
-        return () => observer.disconnect();
-    }, [embedded]);
-
-    const visibleDockCount = Math.max(
-        1,
-        dockSlots.filter((slot) => slot.phase !== "leaving").length,
-    );
-    // Shrink Dock tiles automatically when many apps are pinned, just like macOS Dock,
-    // so the Dock never overflows or shows scrollbars even at 320px.
-    const { iconSize: dockIconSize, slotHalfGap: dockSlotHalfGap } =
-        dockMetrics(dockRowWidth, visibleDockCount, launcherIconSize);
-
     const dockAnimatingGap = dockSlots.some((slot) => slot.phase !== "present");
     const landing = useLauncherMotion(
         root,
         reduceMotion,
-        JSON.stringify([desktop, dockPhaseKey, liftedApp?.id]),
+        JSON.stringify([layoutTier, desktop, dockPhaseKey, liftedApp?.id]),
         dockAnimatingGap,
     );
     const byId = new Map(apps.map((app) => [app.id, app]));
     const move = (id: string, destination: Destination) => {
-        const { area, before } = destination;
-        const current = tierLayout[area].indexOf(id);
-        if (current >= 0 && (tierLayout[area][current + 1] ?? "") === before) {
-            setPlacement(null);
-            return;
-        }
-        const pending = { id, ...destination };
-        setPlacement(pending);
-        void execute(area === "dock" ? "dock" : "undock", {
-            appId: id,
-            beforeAppId: before,
-            tier: "wide",
-        })
-            .then(
-                (accepted) =>
-                    accepted &&
-                    setNotice(
-                        `${byId.get(id)?.name}，${area === "dock" ? "Dock" : "主屏幕"}第 ${previewPlacement(tierLayout, id, destination)[area].indexOf(id) + 1} 位`,
-                    ),
-            )
-            .finally(() =>
-                setPlacement((value) => (value === pending ? null : value)),
-            );
+        void commitLauncherMove({
+            layout: tierLayout,
+            id,
+            destination,
+            tier: layoutTier,
+            dockLimit,
+            setPending: setPendingPlacement,
+            clearPending: clearPendingPlacement,
+            execute,
+        }).then((outcome) => {
+            if (outcome === "noop") {
+                setPreviewPlacement(null);
+            } else if (outcome === "dock-full") {
+                setPreviewPlacement(null);
+                const message = `快捷栏最多放置 ${dockLimit} 个应用`;
+                setNotice(message);
+                showToast({
+                    type: "info",
+                    body: message,
+                    uniqueID: "dock-full",
+                    autoHideDuration: 2400,
+                });
+            } else if (outcome === "committed") {
+                const { area } = destination;
+                const position =
+                    previewPlacement(tierLayout, id, destination, dockLimit)[
+                        area
+                    ].indexOf(id) + 1;
+                setNotice(
+                    `${byId.get(id)?.name}，${area === "dock" ? "Dock" : "主屏幕"}第 ${position} 位`,
+                );
+            }
+        });
     };
     const destinationAt = (
         id: string,
@@ -429,11 +418,7 @@ export function Launchers({
             window.clearTimeout(source.holdTimer);
             source.holdTimer = undefined;
         }
-        try {
-            root.current?.setPointerCapture(source.pointer);
-        } catch {
-            // Synthetic test events may not have an active pointer id.
-        }
+        root.current?.setPointerCapture(source.pointer);
         suppressClick.current = true;
         source.active = true;
         const center = source.centerAt(source.x, source.y);
@@ -474,7 +459,16 @@ export function Launchers({
         if (source.samples.length > 6) source.samples.shift();
         syncPreviewTransform(center.x, center.y);
         const target = destinationAt(source.app.id, source.x, source.y);
-        setPlacement(target ? { id: source.app.id, ...target } : null);
+        if (
+            target &&
+            !canAcceptDrop(tierLayout, source.app.id, target.area, dockLimit)
+        ) {
+            setDockFullHover(true);
+            setPreviewPlacement(null);
+            return;
+        }
+        setDockFullHover(false);
+        setPreviewPlacement(target ? { id: source.app.id, ...target } : null);
     };
     useEffect(() => {
         const node = root.current;
@@ -514,9 +508,10 @@ export function Launchers({
             vx,
             vy,
         };
+        setDockFullHover(false);
         const target = commit && destinationAt(id, pointerX, pointerY);
         if (target) move(id, target);
-        else setPlacement(null);
+        else setPreviewPlacement(null);
         setLiftedApp(null);
         if (root.current?.hasPointerCapture(source.pointer))
             root.current.releasePointerCapture(source.pointer);
@@ -532,14 +527,14 @@ export function Launchers({
         const isLeaving =
             slotPhase === "leaving" || slotPhase === "leaving-hold";
         const isCollapsed = slotPhase === "entering" || slotPhase === "leaving";
-        const size = docked ? dockIconSize : launcherIconSize;
+        const size = launcherIconSize;
         return (
             <VStack
                 key={id}
                 data-launcher={isLeaving ? undefined : id}
                 data-dock-slot={docked ? slotPhase : undefined}
                 align="center"
-                width={docked ? (isCollapsed ? 0 : size) : 78}
+                width={docked ? (isCollapsed ? 0 : size) : "100%"}
                 style={
                     docked
                         ? {
@@ -549,7 +544,7 @@ export function Launchers({
                                   : `${dockSlotHalfGap}px`,
                               pointerEvents: isLeaving ? "none" : undefined,
                           }
-                        : undefined
+                        : { minWidth: 0 }
                 }
             >
                 <VStack
@@ -599,8 +594,6 @@ export function Launchers({
                             const nextGesture: Gesture = {
                                 app,
                                 pointer: event.pointerId,
-                                pointerType: event.pointerType,
-                                docked,
                                 startX: event.clientX,
                                 startY: event.clientY,
                                 x: event.clientX,
@@ -627,13 +620,9 @@ export function Launchers({
                                     touchHoldDelayMs,
                                 );
                             } else {
-                                try {
-                                    event.currentTarget.setPointerCapture(
-                                        event.pointerId,
-                                    );
-                                } catch {
-                                    // Synthetic pointer events in tests may not have an active pointer id.
-                                }
+                                event.currentTarget.setPointerCapture(
+                                    event.pointerId,
+                                );
                             }
                         }}
                         onClick={(event) => {
@@ -671,6 +660,7 @@ export function Launchers({
     return (
         <VStack
             ref={root}
+            data-layout-tier={layoutTier}
             className={
                 !embedded && animateEnter ? "skynet-pane-enter" : undefined
             }
@@ -778,8 +768,8 @@ export function Launchers({
                                         size: "sm",
                                         style: {
                                             maxWidth: compact
-                                                ? "min(160px, 46vw)"
-                                                : "220px",
+                                                ? "min(10rem, 46vw)"
+                                                : "13.75rem",
                                             minWidth: 0,
                                         },
                                         icon: (
@@ -914,10 +904,20 @@ export function Launchers({
                 >
                     <Grid
                         width="100%"
-                        style={{ maxWidth: "58rem" }}
-                        columns={{ minWidth: 94, max: 6, repeat: "fill" }}
-                        gap={3}
-                        rowGap={6}
+                        style={{
+                            maxWidth: embedded
+                                ? "36rem"
+                                : layoutTier === "wide"
+                                  ? "52rem"
+                                  : "32rem",
+                        }}
+                        columns={
+                            embedded
+                                ? { minWidth: 88, max: 4, repeat: "fill" }
+                                : gridColumns
+                        }
+                        gap={layoutTier === "wide" ? 3 : 2}
+                        rowGap={layoutTier === "wide" ? 6 : 5}
                         justify="center"
                     >
                         {desktop.map((id) => launcher(id, false))}
@@ -940,6 +940,9 @@ export function Launchers({
                             width="fit-content"
                             maxWidth="100%"
                             data-drop-area="dock"
+                            data-layout-tier={layoutTier}
+                            data-dock-limit={dockLimit}
+                            data-dock-full={dockFullHover ? "true" : undefined}
                             style={{ overflow: "visible" }}
                         >
                             <HStack
@@ -951,8 +954,8 @@ export function Launchers({
                                 paddingBlockStart={2}
                                 style={{
                                     minWidth:
-                                        dockIconSize + dockSlotHalfGap * 2,
-                                    minHeight: dockIconSize + 16,
+                                        launcherIconSize + dockSlotHalfGap * 2,
+                                    minHeight: "calc(60px + var(--spacing-4))",
                                     overflow: "visible",
                                 }}
                             >

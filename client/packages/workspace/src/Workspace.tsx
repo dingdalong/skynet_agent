@@ -78,10 +78,12 @@ import {
     beginDividerDrag,
     gripPlacement,
     moveDividerDrag,
+    rubberband,
     splitFrames,
     type DividerDrag,
     type Placement,
 } from "./geometry";
+import { layoutTierForWidth } from "./launcherLayout";
 import {
     activePaneId,
     defaultOverviewViewMode,
@@ -148,13 +150,6 @@ const control = (
 
 const OVERVIEW_PAGE_SIZE = 24;
 
-function rubberband(offset: number, dimension: number, constant = 0.55) {
-    return (
-        (offset * dimension * constant) /
-        (dimension + constant * Math.abs(offset))
-    );
-}
-
 function projectMomentum(velocityPxPerSec: number, decelerationRate = 0.99) {
     return (
         ((velocityPxPerSec / 1000) * decelerationRate) / (1 - decelerationRate)
@@ -185,7 +180,7 @@ function OverviewCard({
     const innerRef = useRef<HTMLDivElement>(null);
     const emptyPanRef = useRef<HTMLDivElement>(null);
     const coarsePointer = useMediaQuery("(pointer: coarse)");
-    const allowSwipeDismiss = mode === "carousel" || !coarsePointer;
+    const allowSwipeDismiss = mode !== "grid" || !coarsePointer;
     const animator = useAnimator(innerRef);
     const suppressClick = useRef(false);
     const ignorePan = useRef(false);
@@ -279,7 +274,7 @@ function OverviewCard({
     return (
         <VStack
             data-overview-card={app.id}
-            width={tall ? "min(320px, 84vw)" : "100%"}
+            width={tall ? "min(20rem, 84vw)" : "100%"}
             style={{ flexShrink: 0 }}
         >
             <VStack
@@ -426,11 +421,7 @@ function PlacementControl({
             );
             latestEdge.current = edge;
             if (state === "began" || state === "changed") {
-                const hintX =
-                    translation.x >= 0
-                        ? rubberband(translation.x, 12)
-                        : -rubberband(-translation.x, 12);
-                animator.set({ x: hintX });
+                animator.set({ x: rubberband(translation.x, 12) });
                 setPreview(edge);
                 onPreviewChange?.(edge);
             }
@@ -778,6 +769,7 @@ export function Workspace(props: ShellProps) {
         return () => observer.disconnect();
     }, []);
     const { workspace, preferences } = snapshot;
+    const layoutTier = layoutTierForWidth(width);
     const compact = width > 0 && width < 520;
     const wide =
         snapshot.capabilities.splitView &&
@@ -998,6 +990,7 @@ export function Workspace(props: ShellProps) {
                     snapshot={snapshot}
                     execute={execute}
                     compact={compact}
+                    layoutTier={layoutTier}
                     animateEnter={animateDesktopEnter}
                     onOpenPalette={() => setPaletteOpen(true)}
                     onRequestLogout={() => setLogoutOpen(true)}
@@ -1174,7 +1167,7 @@ export function Workspace(props: ShellProps) {
                                     startIcon="search"
                                     hasClear
                                     width={
-                                        compact ? "100%" : "min(260px, 100%)"
+                                        compact ? "100%" : "min(16.25rem, 100%)"
                                     }
                                     value={overviewQuery}
                                     onChange={setOverviewQuery}
@@ -1439,11 +1432,11 @@ export function Workspace(props: ShellProps) {
                                                 ? undefined
                                                 : filteredRecentApps.length ===
                                                     1
-                                                  ? 720
+                                                  ? "45rem"
                                                   : filteredRecentApps.length ===
                                                       2
-                                                    ? 1180
-                                                    : 1320,
+                                                    ? "73.75rem"
+                                                    : "82.5rem",
                                         }}
                                     >
                                         {visibleOverviewApps.map((app) => {
@@ -1855,6 +1848,9 @@ function Panes({
                                         <Launchers
                                             snapshot={snapshot}
                                             execute={execute}
+                                            layoutTier={layoutTierForWidth(
+                                                width,
+                                            )}
                                             embedded
                                         />
                                     </VStack>
