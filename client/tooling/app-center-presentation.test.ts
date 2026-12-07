@@ -214,7 +214,7 @@ describe("app-center presentation helpers", () => {
         expect(storeAction(entry, true, true)).toBe("get");
         expect(storeAction(entry, false, true)).toBe("browse");
         expect(storeAction(entry, true, false)).toBe("other-source");
-        const gateway = "wss://a.example.test/agent";
+        const gateway = "https://a.example.test";
         const local: AppSummary = {
             ...localApps[0],
             id: "calendar",
@@ -275,9 +275,9 @@ describe("app-center presentation helpers", () => {
             id: "calendar",
             name: "旧日历",
             source: "catalog",
-            distributor: "wss://b.example.test/agent",
+            distributor: "https://b.example.test",
         };
-        const gateway = "wss://a.example.test/agent";
+        const gateway = "https://a.example.test";
         const [listing] = buildStoreApps(directory, [other], gateway);
         expect(listing.localApp).toBeUndefined();
         expect(listing.conflict).toBe(other);

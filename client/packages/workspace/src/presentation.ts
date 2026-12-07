@@ -8,6 +8,157 @@ import type {
 import type { SearchableItem } from "@astryxdesign/core/Typeahead";
 import type { Placement } from "./geometry";
 
+export type ServerAddressResult =
+    | {
+          ok: true;
+          origin: string;
+          isLoopback: boolean;
+          isSecure: boolean;
+      }
+    | {
+          ok: false;
+          error: string;
+      };
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const MAX_SERVER_ADDRESS_BYTES = 4096;
+
+function hasControlOrWhitespace(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x20 || code === 0x7f) return true;
+    }
+    return false;
+}
+
+function hasEmptyPort(authority: string): boolean {
+    if (authority.startsWith("[")) {
+        const end = authority.indexOf("]");
+        return end >= 0 && authority.slice(end + 1) === ":";
+    }
+    return authority.endsWith(":");
+}
+
+export function parseServerAddress(
+    rawUrl: string,
+    options?: { isFixed?: boolean },
+): ServerAddressResult {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+        return { ok: false, error: "请输入服务器地址" };
+    }
+    if (
+        new TextEncoder().encode(trimmed).length > MAX_SERVER_ADDRESS_BYTES ||
+        hasControlOrWhitespace(trimmed)
+    ) {
+        return { ok: false, error: "请填写有效的服务器域名或 https:// 地址" };
+    }
+
+    const hasScheme = trimmed.includes("://");
+    let explicitScheme: "http:" | "https:" | undefined;
+    let authority: string;
+    let rawPath = "";
+
+    if (hasScheme) {
+        const schemeEnd = trimmed.indexOf("://");
+        const rawScheme = trimmed.slice(0, schemeEnd).toLowerCase();
+        if (rawScheme !== "http" && rawScheme !== "https") {
+            return {
+                ok: false,
+                error: "请填写服务器域名或 https:// 地址（仅本机允许 http://）",
+            };
+        }
+        explicitScheme = `${rawScheme}:` as "http:" | "https:";
+        const rest = trimmed.slice(schemeEnd + 3);
+        if (rest.includes("?") || rest.includes("#")) {
+            return {
+                ok: false,
+                error: "请填写有效的服务器域名或 https:// 地址",
+            };
+        }
+        const slashIndex = rest.indexOf("/");
+        authority = slashIndex >= 0 ? rest.slice(0, slashIndex) : rest;
+        rawPath = slashIndex >= 0 ? rest.slice(slashIndex) : "";
+    } else {
+        if (
+            trimmed.includes("?") ||
+            trimmed.includes("#") ||
+            trimmed.includes("@")
+        ) {
+            return {
+                ok: false,
+                error: "请填写有效的服务器域名或 https:// 地址",
+            };
+        }
+        const slashIndex = trimmed.indexOf("/");
+        authority = slashIndex >= 0 ? trimmed.slice(0, slashIndex) : trimmed;
+        rawPath = slashIndex >= 0 ? trimmed.slice(slashIndex) : "";
+    }
+
+    if (rawPath !== "" && rawPath !== "/") {
+        return {
+            ok: false,
+            error: "服务器地址无需填写路径，请填写域名或 https:// 地址",
+        };
+    }
+
+    if (!authority || authority.includes("@") || hasEmptyPort(authority)) {
+        return { ok: false, error: "请填写有效的服务器域名或 https:// 地址" };
+    }
+
+    let probe: URL;
+    try {
+        probe = new URL(`${explicitScheme ?? "https:"}//${authority}`);
+    } catch {
+        return { ok: false, error: "请填写有效的服务器域名或 https:// 地址" };
+    }
+
+    if (
+        !probe.hostname ||
+        probe.username ||
+        probe.password ||
+        probe.search ||
+        probe.hash
+    ) {
+        return { ok: false, error: "请填写有效的服务器域名或 https:// 地址" };
+    }
+
+    const host = probe.hostname.toLowerCase();
+    const isLoopback = LOOPBACK_HOSTS.has(host);
+    const scheme = explicitScheme ?? (isLoopback ? "http:" : "https:");
+
+    if (scheme === "http:" && !isLoopback && !options?.isFixed) {
+        return {
+            ok: false,
+            error: "远程服务器请填写域名或 https:// 地址（仅本机允许 http://）",
+        };
+    }
+
+    let parsed: URL;
+    try {
+        parsed = new URL(`${scheme}//${authority}`);
+    } catch {
+        return { ok: false, error: "请填写有效的服务器域名或 https:// 地址" };
+    }
+
+    if (parsed.port) {
+        const portNum = Number(parsed.port);
+        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+            return {
+                ok: false,
+                error: "请填写有效的服务器域名或 https:// 地址",
+            };
+        }
+    }
+
+    return {
+        ok: true,
+        origin: parsed.origin,
+        isLoopback,
+        isSecure: scheme === "https:",
+    };
+}
+
 export type LoginValidation = {
     valid: boolean;
     url: string;
@@ -21,31 +172,21 @@ export type LoginValidation = {
 export function validateLoginInput(
     rawUrl: string,
     rawUsername: string,
+    options?: { isFixed?: boolean },
 ): LoginValidation {
-    const url = rawUrl.trim();
+    const trimmedUrl = rawUrl.trim();
     const username = rawUsername.trim();
     const errors: LoginValidation["errors"] = {};
-    if (!url) {
-        errors.url = "请输入服务器地址";
-    } else {
-        try {
-            const parsed = new URL(url);
-            if (
-                (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") ||
-                !parsed.hostname
-            ) {
-                errors.url = "请输入有效的 ws:// 或 wss:// 服务器地址";
-            }
-        } catch {
-            errors.url = "请输入有效的 ws:// 或 wss:// 服务器地址";
-        }
+    const parsed = parseServerAddress(trimmedUrl, options);
+    if (!parsed.ok) {
+        errors.url = parsed.error;
     }
     if (!username) {
         errors.username = "请输入用户名";
     }
     return {
         valid: !errors.url && !errors.username,
-        url,
+        url: parsed.ok ? parsed.origin : trimmedUrl,
         username,
         errors,
     };

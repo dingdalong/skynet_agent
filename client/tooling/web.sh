@@ -41,7 +41,7 @@ verify_web_version() {
 }
 print_addresses() {
     printf 'Web 客户端：%s\n' "$SKYNET_WEB_ADDRESS"
-    printf 'Gateway：ws://127.0.0.1:%s/agent%s\n' "$SKYNET_WEB_GATEWAY_PORT" "${1:-}"
+    printf 'Gateway：http://127.0.0.1:%s%s\n' "$SKYNET_WEB_GATEWAY_PORT" "${1:-}"
 }
 case "${1:-}" in
     install) test_image_build ;;

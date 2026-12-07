@@ -569,8 +569,10 @@ export class HostCore {
             entry,
             generation,
             this.makeRuntime(entry, (error) => this.failActor(actor, error)),
-            new ResourceBroker(user.url, this.makeSocket, (event) =>
-                this.internal(actor, "$resource", event),
+            new ResourceBroker(
+                this.gateway.socketUrl,
+                this.makeSocket,
+                (event) => this.internal(actor, "$resource", event),
             ),
             account.key + "/state/" + id,
         );

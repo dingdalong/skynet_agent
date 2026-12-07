@@ -10,11 +10,11 @@ import XCTest
 @MainActor
 final class MobileHostTests: XCTestCase {
     private func login(_ core: HostCore) async throws {
-        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         _ = try? await workspace(core, "logout")
         _ = try await workspace(
             core, "login",
-            ["url": "\(endpoint)/agent", "username": "mobile-test", "password": "native-fixture-password"])
+            ["url": gateway, "username": "mobile-test", "password": "native-fixture-password"])
     }
     func testWebWorkspaceRestoresSplitWithoutRecreatingEitherApplication() async throws {
         let core = HostServices.core
@@ -250,7 +250,7 @@ final class MobileHostTests: XCTestCase {
     func testLargeHistoryAfterReloginAndFollowup() async throws {
         let core = HostServices.core
         let environment = ProcessInfo.processInfo.environment
-        let endpoint = try XCTUnwrap(environment["SKYNET_TEST_SOCKET"])
+        let gateway = try XCTUnwrap(environment["SKYNET_TEST_GATEWAY"])
         let username = environment["SKYNET_TEST_HISTORY_USER"] ?? "fragment-history"
         let id = "wire-history-fixture"
         // Each login creates fresh physical sockets for both the shell and Agent.
@@ -258,7 +258,7 @@ final class MobileHostTests: XCTestCase {
             _ = try? await workspace(core, "logout")
             _ = try await workspace(
                 core, "login",
-                ["url": "\(endpoint)/agent", "username": username, "password": "native-fixture-password"])
+                ["url": gateway, "username": username, "password": "native-fixture-password"])
             _ = try await workspace(core, "open", ["appId": "agent"])
             let lease = core.attach(appId: "agent") { _ in }
             defer { core.detach(lease) }
@@ -554,7 +554,7 @@ final class MobileHostTests: XCTestCase {
     }
 
     func testKeychainAutoLoginPersistsWithOpaqueTokenOnSimulator() async throws {
-        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let builtins = Bundle.main.resourceURL!.appendingPathComponent("builtins")
         let store = KeychainCredentialStore(service: "app.skynet.agent.tests.\(UUID().uuidString)")
         let firstRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -569,7 +569,7 @@ final class MobileHostTests: XCTestCase {
         _ = try await workspace(
             first, "login",
             [
-                "url": "\(endpoint)/agent", "username": "ios-auto", "password": "native-fixture-password",
+                "url": gateway, "username": "ios-auto", "password": "native-fixture-password",
                 "rememberMe": true,
             ])
         let initial = try XCTUnwrap(try store.load())

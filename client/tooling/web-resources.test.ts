@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { GatewaySession } from "../packages/web-host/src/gateway-session";
 import { ResourceBroker } from "../packages/web-host/src/resource-broker";
 
+const serverUrl = "http://127.0.0.1:18788";
 const url = "ws://127.0.0.1:18788/agent";
 
 function fixtureSockets(autoOpen = true) {
@@ -17,8 +18,10 @@ function fixtureSockets(autoOpen = true) {
         close: () => void;
     };
     const sockets: Socket[] = [];
+    const urls: string[] = [];
     const frames: ReturnType<typeof readFrame>[] = [];
-    const factory = () => {
+    const factory = (target: string) => {
+        urls.push(target);
         const socket: Socket = {
             readyState: WebSocket.OPEN,
             bufferedAmount: 0,
@@ -44,7 +47,7 @@ function fixtureSockets(autoOpen = true) {
             data: fromBase64(encodePacket(name, id, data))
                 .buffer as ArrayBuffer,
         });
-    return { factory, sockets, frames, receive };
+    return { factory, sockets, urls, frames, receive };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -129,7 +132,7 @@ it("connects directly on upgrade, multiplexes app requests, and reconnects or re
         message: "登录会话已过期，请重新登录",
     };
     const session = new GatewaySession(
-        url,
+        serverUrl,
         fixture.factory,
         { resume: async () => resumeResult },
         notify,
@@ -142,8 +145,9 @@ it("connects directly on upgrade, multiplexes app requests, and reconnects or re
     await expect(connected).resolves.toEqual({
         username: "fixture",
         userId: "fixture-id",
-        url,
+        url: serverUrl,
     });
+    expect(fixture.urls).toEqual([url]);
     expect(session.version).toBe("1.4.0");
     fixture.receive(fixture.sockets[0], "UserManagementChangedNtf", 0, {});
     expect(notify).toHaveBeenCalledWith(

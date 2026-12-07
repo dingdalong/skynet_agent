@@ -8,7 +8,7 @@ import { WorkspaceHost } from "./workspace-host";
 function run() {
     const root = createRoot(document.getElementById("root")!);
     const gateway = {
-        url: new URL("/agent", location.href).href.replace(/^http/, "ws"),
+        url: location.origin,
         isFixed: true,
     };
     let active = false;

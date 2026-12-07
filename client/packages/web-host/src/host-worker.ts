@@ -17,8 +17,7 @@ function runHostWorker() {
     let starting: Promise<HostCore> | undefined;
 
     async function start() {
-        const url = new URL("/agent", scope.location.href);
-        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+        const url = new URL(scope.location.origin);
         const [entries, wasm, dispatcher, version] = await Promise.all([
             loadCatalog(),
             WebAssembly.compileStreaming(asset("/workspace.wasm")),
@@ -41,7 +40,7 @@ function runHostWorker() {
             url.host,
         );
         const core = new HostCore(
-            url.href,
+            url.origin,
             entries,
             store,
             engine,

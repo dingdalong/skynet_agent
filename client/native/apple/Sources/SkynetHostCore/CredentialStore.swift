@@ -47,7 +47,7 @@ public final class KeychainCredentialStore: CredentialStore {
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data,
             let saved = try? JSONDecoder().decode(SavedLogin.self, from: data),
-            let normalized = try? ServerOrigin.gateway(saved.url),
+            let normalized = try? ServerOrigin.parse(saved.url),
             normalized == saved.url,
             !saved.username.isEmpty,
             !saved.token.isEmpty
@@ -56,7 +56,7 @@ public final class KeychainCredentialStore: CredentialStore {
     }
 
     public func save(_ login: SavedLogin) throws {
-        let normalized = try ServerOrigin.gateway(login.url)
+        let normalized = try ServerOrigin.parse(login.url)
         let canonical = SavedLogin(url: normalized, username: login.username, token: login.token)
         let data = try JSONEncoder().encode(canonical)
         let query = baseQuery()
@@ -95,7 +95,7 @@ public final class InMemoryCredentialStore: CredentialStore {
     }
 
     public func save(_ login: SavedLogin) throws {
-        let normalized = try ServerOrigin.gateway(login.url)
+        let normalized = try ServerOrigin.parse(login.url)
         saved = SavedLogin(url: normalized, username: login.username, token: login.token)
     }
 

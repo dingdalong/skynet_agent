@@ -19,6 +19,6 @@ const post: HostPost = (value) =>
 createRoot(document.getElementById("root")!).render(
     <WorkspaceShell
         post={post}
-        gateway={{ url: "ws://127.0.0.1:18787/agent", isFixed: false }}
+        gateway={{ url: "127.0.0.1:18787", isFixed: false }}
     />,
 );

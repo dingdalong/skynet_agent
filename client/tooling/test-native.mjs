@@ -7,6 +7,7 @@ import { fixtureGateway } from "./fixture-gateway.mjs";
 
 const clientRoot = fileURLToPath(new URL("../", import.meta.url));
 const gateway = await fixtureGateway();
+const altGateway = await fixtureGateway();
 const temporary = await mkdtemp(`${tmpdir()}/skynet-agent-fixture-`);
 const agentRuntime = `${temporary}/runtime.js`;
 await build({
@@ -38,6 +39,9 @@ const child = spawn(
             ...process.env,
             SKYNET_TEST_SOCKET: `ws://127.0.0.1:${gateway.port}`,
             TEST_RUNNER_SKYNET_TEST_SOCKET: `ws://127.0.0.1:${gateway.port}`,
+            SKYNET_TEST_GATEWAY: `http://127.0.0.1:${gateway.port}`,
+            SKYNET_TEST_GATEWAY_ALT: `http://127.0.0.1:${altGateway.port}`,
+            TEST_RUNNER_SKYNET_TEST_GATEWAY: `http://127.0.0.1:${gateway.port}`,
             SKYNET_TEST_AGENT_RUNTIME: agentRuntime,
         },
         stdio: "inherit",
@@ -48,5 +52,6 @@ const code = await new Promise((resolve, reject) => {
     child.once("error", reject);
 });
 await gateway.close();
+await altGateway.close();
 await rm(temporary, { recursive: true, force: true });
 process.exit(code ?? 1);

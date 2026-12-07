@@ -148,7 +148,7 @@ Agent 管理员可以调整所有账号统一适用的云端存储上限，或�
 macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录。每个应用只能通过宿主访问自己的状态。
 
 宿主持有已登录用户的身份。Agent 和应用中心使用同一登录信息。退出登录后可更换服务器或用户名。
-普通应用网络来源须列入 manifest 的 `networkOrigins`。远程服务器使用精确 `wss` 来源。
+普通应用网络来源须列入 manifest 的 `networkOrigins`。远程服务器地址统一为精确 `https` 来源（底层 WebSocket 自动走 `wss` 并连接 `/agent`）。
 远程服务器来源授权由原生宿主保存。
 连接、快照合并与中断规则见 [Agent 客户端](architecture/CLIENT_AGENT.md)。
 
@@ -156,7 +156,7 @@ macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录�
 
 Chromium Web 随 `server/start.sh` 启动，也可用 `make dev PLATFORM=web` 单独重建。沿用服务端的 `COMPOSE_PROJECT_NAME` 和 Gateway 端口。nginx 只监听 Web 回环端口，接入现有 Gateway，不接收数据库或模型凭据。远端开发只需转发 Web 页面端口的 SSH 隧道。
 
-本机回环连接可使用 `ws://`，其他地址使用 `wss://`，由反向代理终止 TLS 后转发到网关。
+本机回环连接允许明文（默认 `http`/`ws`），其他地址必须使用加密连接（`https`/`wss`），由反向代理终止 TLS 后转发到网关。
 模型密钥保存在 Agent 专属库中，管理员表单仅支持写入。
 
 Gateway 使用密码认证，限制密码尝试，并在服务端校验系统角色和应用管理权限。

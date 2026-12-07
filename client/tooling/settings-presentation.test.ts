@@ -59,7 +59,7 @@ describe("settings presentation helpers", () => {
         expect(searchSettings("不存在的关键词")).toEqual([]);
         expect(sectionMeta("appearance").label).toBe("外观与显示");
         expect(sectionMeta("apps").label).toBe("应用");
-        expect(formatServerHost("wss://gw.example.com/agent")).toBe(
+        expect(formatServerHost("https://gw.example.com")).toBe(
             "gw.example.com",
         );
     });

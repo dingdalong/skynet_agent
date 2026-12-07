@@ -89,7 +89,7 @@ it("waits for an in-flight commit on close and does not execute the old effects"
     };
     const seen: string[] = [];
     const stopped = vi.fn();
-    const url = "ws://127.0.0.1:18788/agent";
+    const url = "http://127.0.0.1:18788";
     const host = new HostCore(
         url,
         new Map([[entry.id, entry]]),

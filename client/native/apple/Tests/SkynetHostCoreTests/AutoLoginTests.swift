@@ -62,8 +62,7 @@ final class AutoLoginTests: XCTestCase {
     }
 
     func testRememberedLoginAutoRestoresWithOpaqueToken() throws {
-        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
-        let gatewayURL = "\(endpoint)/agent"
+        let gatewayURL = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let store = InMemoryCredentialStore()
 
         let first = try makeHost(credentials: store)
@@ -107,8 +106,7 @@ final class AutoLoginTests: XCTestCase {
     }
 
     func testUncheckedRememberMeClearsStoredCredentials() throws {
-        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
-        let gatewayURL = "\(endpoint)/agent"
+        let gatewayURL = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let store = InMemoryCredentialStore(
             saved: SavedLogin(url: gatewayURL, username: "old", token: String(repeating: "a", count: 64)))
 
@@ -130,8 +128,7 @@ final class AutoLoginTests: XCTestCase {
     }
 
     func testDefinitiveRejectionClearsStoreWhileTransientFailurePreservesIt() throws {
-        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
-        let gatewayURL = "\(endpoint)/agent"
+        let gatewayURL = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
 
         // 1. Definitive rejection clears dead token and returns pre-filled login hint.
         let rejectedStore = InMemoryCredentialStore(
@@ -151,7 +148,7 @@ final class AutoLoginTests: XCTestCase {
         wait(for: [shutdownRejected], timeout: 5)
 
         // 2. Transient network failure preserves stored token and enters retry state until forgotten.
-        let offlineURL = "ws://127.0.0.1:1/agent"
+        let offlineURL = "http://127.0.0.1:1"
         let offlineStore = InMemoryCredentialStore(
             saved: SavedLogin(
                 url: offlineURL, username: "offline-user", token: String(repeating: "e", count: 64)))
@@ -176,8 +173,7 @@ final class AutoLoginTests: XCTestCase {
     }
 
     func testDoubleBackgroundingPreservesKeychainAndResumesCleanly() throws {
-        let endpoint = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
-        let gatewayURL = "\(endpoint)/agent"
+        let gatewayURL = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let store = InMemoryCredentialStore()
 
         let host = try makeHost(credentials: store)
@@ -235,7 +231,7 @@ final class AutoLoginTests: XCTestCase {
         for (label, rawResponse) in cases {
             let server = try StubHTTPServer(response: rawResponse)
             defer { server.stop() }
-            let gatewayURL = "ws://127.0.0.1:\(server.port)/agent"
+            let gatewayURL = "http://127.0.0.1:\(server.port)"
             let store = InMemoryCredentialStore(
                 saved: SavedLogin(
                     url: gatewayURL, username: "portal-user", token: String(repeating: "c", count: 64)))
@@ -267,8 +263,7 @@ final class AutoLoginTests: XCTestCase {
         }
         let done = expectation(description: "registration status fails")
         var failedCode: String?
-        host.workspace("registration.status", input: ["url": "ws://127.0.0.1:\(badStatusServer.port)/agent"])
-        {
+        host.workspace("registration.status", input: ["url": "127.0.0.1:\(badStatusServer.port)"]) {
             result in
             if case .failure(let error) = result {
                 failedCode = (error as? HostError)?.code
@@ -287,7 +282,7 @@ final class AutoLoginTests: XCTestCase {
                 + body,
             delayMs: 300)
         defer { server.stop() }
-        let gatewayURL = "ws://127.0.0.1:\(server.port)/agent"
+        let gatewayURL = "http://127.0.0.1:\(server.port)"
         let store = InMemoryCredentialStore(
             saved: SavedLogin(
                 url: gatewayURL, username: "race-user", token: String(repeating: "d", count: 64)))

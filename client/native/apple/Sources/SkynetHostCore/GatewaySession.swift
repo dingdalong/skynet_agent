@@ -246,19 +246,7 @@ final class GatewaySession {
     }
 
     private func authEndpoint(url: String, action: String) throws -> URL {
-        let origin = try ServerOrigin.parse(url)
-        let httpOrigin: String
-        if origin.hasPrefix("wss://") {
-            httpOrigin = "https://" + origin.dropFirst("wss://".count)
-        } else if origin.hasPrefix("ws://") {
-            httpOrigin = "http://" + origin.dropFirst("ws://".count)
-        } else {
-            throw failure("network", "服务器地址无效")
-        }
-        guard let target = URL(string: "\(httpOrigin)/auth/\(action)") else {
-            throw failure("network", "服务器地址无效")
-        }
-        return target
+        try ServerOrigin.authURL(url, action: action)
     }
 
     private func authPost(
@@ -327,12 +315,8 @@ final class GatewaySession {
         throws
     {
         guard activeTask == nil else { throw failure("login", "登录连接已存在") }
-        _ = try ServerOrigin.parse(url)
+        let wsURL = try ServerOrigin.socketURL(url)
         _ = try ensureCodec()
-        guard let wsURL = URL(string: url), wsURL.user == nil, wsURL.password == nil, wsURL.fragment == nil
-        else {
-            throw failure("network", "服务器地址无效")
-        }
         var request = URLRequest(url: wsURL)
         request.timeoutInterval = 15
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

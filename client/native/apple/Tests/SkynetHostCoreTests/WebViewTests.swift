@@ -13,7 +13,7 @@ final class WebViewTests: XCTestCase {
         try await withCheckedThrowingContinuation { continuation in
             core.workspace(
                 "login",
-                input: ["url": "\(url)/agent", "username": username, "password": "native-fixture-password"]
+                input: ["url": url, "username": username, "password": "native-fixture-password"]
             ) {
                 continuation.resume(with: $0)
             }
@@ -34,7 +34,7 @@ final class WebViewTests: XCTestCase {
                         const placement = innerWidth < 600 ? apps : [...apps].reverse();
                         const extras = \(width) > 600 ? [{id:'notes', name:'笔记', builtin:false}] : [];
                         const snapshot = {
-                            revision:1, user:{userId:'test', username:'测试', url:'ws://localhost'}, apps:[...apps, ...extras], capabilities:{splitView:true},
+                            revision:1, user:{userId:'test', username:'测试', url:'http://localhost'}, apps:[...apps, ...extras], capabilities:{splitView:true},
                             preferences:{appearance:'light', wallpaper:'coast', reduceMotion:true},
                             workspace:{mode:'desktop', panes:[], recent:apps.map(app=>app.id), ratio:0.5,
                                 desktop:[placement[0].id], dock:[placement[1].id, ...extras.map(app=>app.id)]}
@@ -371,7 +371,7 @@ final class WebViewTests: XCTestCase {
             window.__fill('#gateway-username', '');
             window.__fill('#gateway-password', '');
             window.__registrationStatus = 'closed';
-            window.__fill('#gateway-url', 'ws://127.0.0.1:18788/agent');
+            window.__fill('#gateway-url', '127.0.0.1:18788');
             """)
         try await until(
             "document.querySelector('button[type=submit]')?.textContent.trim() === '登录'",
@@ -397,15 +397,15 @@ final class WebViewTests: XCTestCase {
                     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val);
                     el.dispatchEvent(new Event('input', {bubbles: true}));
                 };
-                set(document.querySelector('#gateway-url'), 'http://bad-protocol');
+                set(document.querySelector('#gateway-url'), 'ws://127.0.0.1:18787/agent');
                 set(document.querySelector('#gateway-username'), 'tester');
                 document.querySelector('button[type=submit]').click();
             })()
             """)
         try await until(
-            "document.body.innerText.includes('ws://') && window.__commands.length === 0",
-            message: "Non-ws URL rejected client-side")
-        _ = try await web.evaluateJavaScript("window.__fill('#gateway-url', 'ws://127.0.0.1:18787/agent')")
+            "document.body.innerText.includes('https://') && window.__commands.length === 0",
+            message: "Legacy ws:// URL rejected client-side")
+        _ = try await web.evaluateJavaScript("window.__fill('#gateway-url', '127.0.0.1:18787')")
         try await until("document.querySelector('button[type=submit]')?.textContent.trim() === '登录'")
         let toggleInsideInput =
             try await web.evaluateJavaScript(
@@ -712,6 +712,7 @@ final class WebViewTests: XCTestCase {
         try FileManager.default.copyItem(at: client.appendingPathComponent("dist/builtins"), to: builtins)
         let environment = ProcessInfo.processInfo.environment
         let url = try XCTUnwrap(environment["SKYNET_TEST_SOCKET"])
+        let gateway = try XCTUnwrap(environment["SKYNET_TEST_GATEWAY"])
         let runtime = try Data(
             contentsOf: URL(fileURLWithPath: XCTUnwrap(environment["SKYNET_TEST_AGENT_RUNTIME"])))
         let agent = builtins.appendingPathComponent("agent.skapp")
@@ -728,7 +729,7 @@ final class WebViewTests: XCTestCase {
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
             executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
             credentials: InMemoryCredentialStore())
-        _ = try await login(core, url: url, username: "webkit-agent")
+        _ = try await login(core, url: gateway, username: "webkit-agent")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
         defer {
             harness.close()
@@ -989,7 +990,7 @@ final class WebViewTests: XCTestCase {
             try? FileManager.default.removeItem(at: data)
         }
         _ = try await login(
-            core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]),
+            core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"]),
             username: "fragment-history")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
         defer { harness.close() }
@@ -1036,7 +1037,7 @@ final class WebViewTests: XCTestCase {
             try? FileManager.default.removeItem(at: data)
         }
         _ = try await login(
-            core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]),
+            core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"]),
             username: "app-center-test")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["app-center"]))
         defer { harness.close() }
@@ -1156,7 +1157,7 @@ final class WebViewTests: XCTestCase {
             executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
             credentials: InMemoryCredentialStore())
         _ = try await login(
-            core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]),
+            core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"]),
             username: "settings")
         let entry = try XCTUnwrap(core.appCatalog.entries["settings"])
         let harness = WebHarness(core: core, entry: entry)
@@ -1264,7 +1265,7 @@ final class WebViewTests: XCTestCase {
                 source: """
                     const apps = [{id:'agent', name:'Agent', builtin:true}, {id:'settings', name:'设置', builtin:true}];
                     const snapshot = {
-                        revision:1, user:{userId:'test', username:'测试', url:'ws://localhost'}, apps, capabilities:{splitView:true},
+                        revision:1, user:{userId:'test', username:'测试', url:'http://localhost'}, apps, capabilities:{splitView:true},
                         preferences:{appearance:'light', wallpaper:'coast', reduceMotion:true},
                         workspace:{mode:'desktop', panes:[], recent:[], ratio:0.5, desktop:['agent'], dock:['settings']}
                     };

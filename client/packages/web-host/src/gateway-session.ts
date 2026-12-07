@@ -42,11 +42,19 @@ export type GatewayEvent =
     | { kind: "platform"; name: string; app: string; data: string }
     | { kind: "notification"; app: string; data: string };
 
+export function gatewaySocketUrl(serverUrl: string): string {
+    const target = new URL("/agent", serverUrl);
+    if (target.protocol === "https:") target.protocol = "wss:";
+    else if (target.protocol === "http:") target.protocol = "ws:";
+    else throw new HostError("network", "服务器地址无效");
+    return target.href;
+}
+
 export function createCookieAuthClient(
     gatewayUrl: string,
     fetcher: typeof fetch = fetch,
 ): AuthClient {
-    const origin = new URL(gatewayUrl.replace(/^ws/, "http")).origin;
+    const origin = new URL(gatewayUrl).origin;
     async function postRaw(
         action: "status" | "login" | "register" | "resume" | "logout",
         payload?: Record<string, unknown>,
@@ -277,12 +285,16 @@ export class GatewaySession {
     #id = 0;
     #pending = new Map<number, PendingEntry>();
 
+    readonly socketUrl: string;
+
     constructor(
         readonly url: string,
         private readonly factory: SocketFactory,
         private readonly auth: Pick<AuthClient, "resume">,
         private readonly event: (event: GatewayEvent) => void,
-    ) {}
+    ) {
+        this.socketUrl = gatewaySocketUrl(url);
+    }
 
     get isOnline(): boolean {
         return this.#connection !== undefined && this.#online;
@@ -363,7 +375,7 @@ export class GatewaySession {
     private openSocket() {
         this.#id = 0;
         const connection = new GatewaySocket(
-            this.url,
+            this.socketUrl,
             this.factory,
             (data) => this.receive(data),
             (error) => this.onSocketDisconnected(connection, error),

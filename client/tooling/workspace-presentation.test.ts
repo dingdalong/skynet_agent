@@ -16,6 +16,7 @@ import {
     isOverviewSplitApp,
     overviewFilterCounts,
     overviewSplitPlan,
+    parseServerAddress,
     splitRatioPercentages,
     validateLoginInput,
 } from "../packages/workspace/src/presentation";
@@ -75,7 +76,7 @@ function makeSnapshot(overrides: Partial<HostSnapshot> = {}): HostSnapshot {
         user: {
             userId: "u1",
             username: "tester",
-            url: "ws://127.0.0.1:18787/agent",
+            url: "http://127.0.0.1:18787",
         },
         workspace: split,
         preferences: {
@@ -164,12 +165,70 @@ describe("workspace presentation", () => {
         expect(visiblePanes(workspace, false)).toEqual(["settings"]);
         expect(visiblePanes(workspace, true)).toEqual([null, "settings"]);
     });
-    it("validates login url and username before submitting", () => {
+    it("parses and validates simplified server addresses and usernames before submitting", () => {
+        expect(parseServerAddress("127.0.0.1:18787")).toEqual({
+            ok: true,
+            origin: "http://127.0.0.1:18787",
+            isLoopback: true,
+            isSecure: false,
+        });
+        expect(parseServerAddress("localhost:80/")).toEqual({
+            ok: true,
+            origin: "http://localhost",
+            isLoopback: true,
+            isSecure: false,
+        });
+        expect(parseServerAddress("127.0.0.1:443")).toEqual({
+            ok: true,
+            origin: "http://127.0.0.1:443",
+            isLoopback: true,
+            isSecure: false,
+        });
+        expect(parseServerAddress("[::1]:18787")).toEqual({
+            ok: true,
+            origin: "http://[::1]:18787",
+            isLoopback: true,
+            isSecure: false,
+        });
+        expect(parseServerAddress("https://127.0.0.1:18787")).toEqual({
+            ok: true,
+            origin: "https://127.0.0.1:18787",
+            isLoopback: true,
+            isSecure: true,
+        });
+        expect(parseServerAddress("Example.COM:443/")).toEqual({
+            ok: true,
+            origin: "https://example.com",
+            isLoopback: false,
+            isSecure: true,
+        });
+        expect(parseServerAddress("gw.example.com:80")).toEqual({
+            ok: true,
+            origin: "https://gw.example.com:80",
+            isLoopback: false,
+            isSecure: true,
+        });
         expect(
-            validateLoginInput("  wss://gw.example.com/agent ", " alice "),
+            parseServerAddress("http://skynet-18788.localhost:18788", {
+                isFixed: true,
+            }),
+        ).toEqual({
+            ok: true,
+            origin: "http://skynet-18788.localhost:18788",
+            isLoopback: false,
+            isSecure: false,
+        });
+        expect(
+            validateLoginInput("  https://gw.example.com/ ", " alice "),
         ).toEqual({
             valid: true,
-            url: "wss://gw.example.com/agent",
+            url: "https://gw.example.com",
+            username: "alice",
+            errors: {},
+        });
+        expect(validateLoginInput("  127.0.0.1:18787 ", " alice ")).toEqual({
+            valid: true,
+            url: "http://127.0.0.1:18787",
             username: "alice",
             errors: {},
         });
@@ -182,21 +241,72 @@ describe("workspace presentation", () => {
                 username: "请输入用户名",
             },
         });
-        expect(validateLoginInput("http://127.0.0.1:18787", "alice")).toEqual({
+        expect(
+            validateLoginInput("ws://127.0.0.1:18787/agent", "alice"),
+        ).toEqual({
             valid: false,
-            url: "http://127.0.0.1:18787",
+            url: "ws://127.0.0.1:18787/agent",
             username: "alice",
             errors: {
-                url: "请输入有效的 ws:// 或 wss:// 服务器地址",
+                url: "请填写服务器域名或 https:// 地址（仅本机允许 http://）",
             },
         });
-        expect(validateLoginInput("not a url", "alice").valid).toBe(false);
+        expect(
+            validateLoginInput("wss://gw.example.com/agent", "alice"),
+        ).toEqual({
+            valid: false,
+            url: "wss://gw.example.com/agent",
+            username: "alice",
+            errors: {
+                url: "请填写服务器域名或 https:// 地址（仅本机允许 http://）",
+            },
+        });
+        expect(validateLoginInput("http://gw.example.com", "alice")).toEqual({
+            valid: false,
+            url: "http://gw.example.com",
+            username: "alice",
+            errors: {
+                url: "远程服务器请填写域名或 https:// 地址（仅本机允许 http://）",
+            },
+        });
+        expect(validateLoginInput("127.0.0.1:18787/agent", "alice")).toEqual({
+            valid: false,
+            url: "127.0.0.1:18787/agent",
+            username: "alice",
+            errors: {
+                url: "服务器地址无需填写路径，请填写域名或 https:// 地址",
+            },
+        });
+        expect(
+            validateLoginInput("https://gw.example.com/agent", "alice"),
+        ).toEqual({
+            valid: false,
+            url: "https://gw.example.com/agent",
+            username: "alice",
+            errors: {
+                url: "服务器地址无需填写路径，请填写域名或 https:// 地址",
+            },
+        });
+        for (const bad of [
+            "not a url",
+            "127.0.0.1:",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "https://user:pass@gw.example.com",
+            "https://@gw.example.com",
+            "https://gw.example.com?a=1",
+            "https://gw.example.com#hash",
+            "https://gw.example.com//",
+            "ws:127.0.0.1:18787",
+        ]) {
+            expect(validateLoginInput(bad, "alice").valid).toBe(false);
+        }
     });
     it("formats server host cleanly with safe fallback", () => {
-        expect(formatServerHost("ws://127.0.0.1:18787/agent")).toBe(
+        expect(formatServerHost("http://127.0.0.1:18787")).toBe(
             "127.0.0.1:18787",
         );
-        expect(formatServerHost("wss://agent.example.com/ws")).toBe(
+        expect(formatServerHost("https://agent.example.com")).toBe(
             "agent.example.com",
         );
         expect(formatServerHost("raw-host")).toBe("raw-host");

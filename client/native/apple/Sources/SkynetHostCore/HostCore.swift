@@ -432,9 +432,7 @@ public final class HostCore {
                 completion?()
                 return
             }
-            guard let url = try? ServerOrigin.gateway(saved.url),
-                let origin = try? ServerOrigin.parse(url)
-            else {
+            guard let url = try? ServerOrigin.parse(saved.url) else {
                 self.credentials.clear()
                 self.authState = ["status": "idle"]
                 self.publish()
@@ -501,7 +499,7 @@ public final class HostCore {
                     } catch { finish(.failure(error)) }
                 }
             }
-            if origin.hasPrefix("wss://") {
+            if ServerOrigin.isSecure(url) {
                 self.serverAuthorization.authorize(url, completion: connect)
             } else {
                 connect(.success([:]))
@@ -539,7 +537,7 @@ public final class HostCore {
                     guard !self.loggingIn, self.gateway.user == nil, !self.suspended, !self.stopped,
                         let raw = input["url"] as? String
                     else { throw failure("login", "无法开始登录") }
-                    let url = try ServerOrigin.gateway(raw)
+                    let url = try ServerOrigin.parse(raw)
                     let username = (input["username"] as? String ?? "").trimmingCharacters(
                         in: CharacterSet(charactersIn: " \t\r\n\u{0b}\u{0c}"))
                     let status = command == "registration.status"
@@ -551,7 +549,6 @@ public final class HostCore {
                     guard status || (6...256).contains(password.utf8.count) else {
                         throw failure("login", "密码长度须为 6–256 字节")
                     }
-                    let origin = try ServerOrigin.parse(url)
                     self.restoreGeneration += 1
                     self.loggingIn = true
                     let connect: Reply = { approval in
@@ -602,7 +599,7 @@ public final class HostCore {
                             } catch { finished(.failure(error)) }
                         }
                     }
-                    if origin.hasPrefix("wss://") {
+                    if ServerOrigin.isSecure(url) {
                         self.serverAuthorization.authorize(url, completion: connect)
                     } else {
                         connect(.success([:]))

@@ -36,7 +36,7 @@ final class WorkspaceTests: XCTestCase {
     func testColdLaunchLoadsOnlyLauncherOrderAndVerifiedAgentData() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let gateway = "ws://localhost:18787"
+        let gateway = "http://localhost:18787"
         let user = ["url": gateway, "username": "alice", "userId": "id-a"]
         let legacy = try DocumentStore(root: root.appendingPathComponent("state"))
         let key = "agent-" + AccountSession.key(gateway: gateway, identity: "alice")

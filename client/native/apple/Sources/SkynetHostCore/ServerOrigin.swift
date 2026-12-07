@@ -6,34 +6,143 @@ import OSLog
 #endif
 
 enum ServerOrigin {
-    static func parse(_ raw: String) throws -> String {
-        guard raw.utf8.count <= 4096, let parts = URLComponents(string: raw),
-            let scheme = parts.scheme, let host = parts.host, !host.isEmpty,
-            parts.user == nil, parts.password == nil, parts.fragment == nil,
-            scheme == "wss" || scheme == "ws" && ["127.0.0.1", "localhost", "::1"].contains(host),
-            parts.port == nil || (1...65535).contains(parts.port!)
-        else { throw failure("network", "请输入完整 wss 地址；仅本机回环允许 ws") }
-        var origin = URLComponents()
-        origin.scheme = scheme
-        origin.host = host.lowercased()
-        origin.port = parts.port
-        guard let value = origin.string else { throw failure("network", "服务器地址无效") }
-        return value
+    static let socketPath = "/agent"
+    private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1"]
+
+    private static func bareHost(_ host: String) -> String {
+        let lower = host.lowercased()
+        if lower.hasPrefix("["), lower.hasSuffix("]") {
+            return String(lower.dropFirst().dropLast())
+        }
+        return lower
     }
 
-    /// One spelling per gateway address: account storage and the app distributor both key on it,
-    /// so letter case, the default port or a trailing slash must not split the same server.
-    static func gateway(_ raw: String) throws -> String {
-        _ = try parse(raw)
-        guard var parts = URLComponents(string: raw), let scheme = parts.scheme, let host = parts.host
-        else { throw failure("network", "服务器地址无效") }
-        if host != host.lowercased() { parts.host = host.lowercased() }
-        if parts.port == (scheme == "wss" ? 443 : 80) { parts.port = nil }
-        if parts.percentEncodedPath.count > 1, parts.percentEncodedPath.hasSuffix("/") {
-            parts.percentEncodedPath.removeLast()
+    static func isLoopback(_ host: String) -> Bool {
+        loopbackHosts.contains(bareHost(host))
+    }
+
+    static func isSecure(_ origin: String) -> Bool {
+        origin.hasPrefix("https://")
+    }
+
+    private static func hasEmptyPort(_ authority: Substring) -> Bool {
+        if authority.hasPrefix("[") {
+            guard let end = authority.firstIndex(of: "]") else { return false }
+            return authority[authority.index(after: end)...] == ":"
         }
-        guard let value = parts.string else { throw failure("network", "服务器地址无效") }
-        return value
+        return authority.hasSuffix(":")
+    }
+
+    /// Normalizes a user-supplied server address into its single canonical origin (`http://...` or `https://...`).
+    /// Account storage, trusted servers, and app distributors all key on this canonical form.
+    static func parse(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw failure("network", "请输入服务器地址")
+        }
+        guard trimmed.utf8.count <= 4096,
+            !trimmed.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7f })
+        else {
+            throw failure("network", "请填写有效的服务器域名或 https:// 地址")
+        }
+
+        let explicitScheme: String?
+        let authority: Substring
+        let rawPath: Substring
+
+        if let schemeRange = trimmed.range(of: "://") {
+            let rawScheme = trimmed[..<schemeRange.lowerBound].lowercased()
+            guard rawScheme == "http" || rawScheme == "https" else {
+                throw failure("network", "请填写服务器域名或 https:// 地址（仅本机允许 http://）")
+            }
+            explicitScheme = rawScheme
+            let rest = trimmed[schemeRange.upperBound...]
+            guard !rest.contains("?"), !rest.contains("#") else {
+                throw failure("network", "请填写有效的服务器域名或 https:// 地址")
+            }
+            if let slash = rest.firstIndex(of: "/") {
+                authority = rest[..<slash]
+                rawPath = rest[slash...]
+            } else {
+                authority = rest
+                rawPath = ""
+            }
+        } else {
+            guard !trimmed.contains("?"), !trimmed.contains("#"), !trimmed.contains("@") else {
+                throw failure("network", "请填写有效的服务器域名或 https:// 地址")
+            }
+            explicitScheme = nil
+            if let slash = trimmed.firstIndex(of: "/") {
+                authority = trimmed[..<slash]
+                rawPath = trimmed[slash...]
+            } else {
+                authority = trimmed[...]
+                rawPath = ""
+            }
+        }
+
+        guard rawPath.isEmpty || rawPath == "/" else {
+            throw failure("network", "服务器地址无需填写路径，请填写域名或 https:// 地址")
+        }
+        guard !authority.isEmpty, !authority.contains("@"), !hasEmptyPort(authority) else {
+            throw failure("network", "请填写有效的服务器域名或 https:// 地址")
+        }
+
+        let probeScheme = explicitScheme ?? "https"
+        guard let parts = URLComponents(string: "\(probeScheme)://\(authority)"),
+            let host = parts.host, !host.isEmpty,
+            parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+            parts.percentEncodedPath.isEmpty || parts.percentEncodedPath == "/",
+            parts.port == nil || (1...65535).contains(parts.port!)
+        else {
+            throw failure("network", "请填写有效的服务器域名或 https:// 地址")
+        }
+
+        let lowerHost = bareHost(host)
+        guard !lowerHost.isEmpty, !lowerHost.contains("%") else {
+            throw failure("network", "请填写有效的服务器域名或 https:// 地址")
+        }
+        let loopback = isLoopback(lowerHost)
+        let scheme = explicitScheme ?? (loopback ? "http" : "https")
+        guard scheme == "https" || loopback else {
+            throw failure("network", "远程服务器请填写域名或 https:// 地址（仅本机允许 http://）")
+        }
+
+        let defaultPort = scheme == "https" ? 443 : 80
+        let normalizedPort = parts.port == defaultPort ? nil : parts.port
+        let formattedHost = lowerHost.contains(":") ? "[\(lowerHost)]" : lowerHost
+        let portSuffix = normalizedPort.map { ":\($0)" } ?? ""
+        let canonical = "\(scheme)://\(formattedHost)\(portSuffix)"
+        guard let verified = URL(string: canonical), let verifiedHost = verified.host,
+            bareHost(verifiedHost) == lowerHost
+        else {
+            throw failure("network", "请填写有效的服务器域名或 https:// 地址")
+        }
+        return canonical
+    }
+
+    static func authURL(_ raw: String, action: String) throws -> URL {
+        let origin = try parse(raw)
+        guard let target = URL(string: "\(origin)/auth/\(action)") else {
+            throw failure("network", "服务器地址无效")
+        }
+        return target
+    }
+
+    static func socketURL(_ raw: String) throws -> URL {
+        let origin = try parse(raw)
+        let wsOrigin: String
+        if origin.hasPrefix("https://") {
+            wsOrigin = "wss://" + origin.dropFirst("https://".count)
+        } else if origin.hasPrefix("http://") {
+            wsOrigin = "ws://" + origin.dropFirst("http://".count)
+        } else {
+            throw failure("network", "服务器地址无效")
+        }
+        guard let target = URL(string: "\(wsOrigin)\(socketPath)") else {
+            throw failure("network", "服务器地址无效")
+        }
+        return target
     }
 }
 

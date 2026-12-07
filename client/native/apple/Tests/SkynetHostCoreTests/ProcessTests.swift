@@ -31,10 +31,10 @@ final class ProcessTests: XCTestCase {
             dataRoot: directory.appendingPathComponent("data"), builtins: builtins,
             launcher: launcher, executable: runtime, credentials: InMemoryCredentialStore())
         let online = expectation(description: "宿主已登录")
-        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         host.workspace(
             "login",
-            input: ["url": "\(url)/agent", "username": "native-agent", "password": "native-fixture-password"]
+            input: ["url": url, "username": "native-agent", "password": "native-fixture-password"]
         ) { result in
             if case .failure(let error) = result { XCTFail(String(describing: error)) }
             online.fulfill()
@@ -126,7 +126,7 @@ final class ProcessTests: XCTestCase {
             return try XCTUnwrap(response).get()
         }
         _ = try call { host.workspace("logout", completion: $0) }
-        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         _ = try call {
             host.workspace(
                 "login",
@@ -197,7 +197,7 @@ final class ProcessTests: XCTestCase {
             let (manifest, stage) = try library.stage(input)
             let record = InstalledApp(
                 digest: try XCTUnwrap(manifest.digest), permissions: manifest.permissions,
-                networkOrigins: origins, source: .catalog, distributor: "wss://a.example.test/agent")
+                networkOrigins: origins, source: .catalog, distributor: "https://a.example.test")
             return (record, try library.prepare(manifest, staging: stage, record: record).root)
         }
         let old = try prepare(catalog, "1.0.0", ["wss://old.example.test"])
@@ -214,7 +214,7 @@ final class ProcessTests: XCTestCase {
         XCTAssertEqual(old.0.stateKey(id), committed.0.stateKey(id))
         let other = InstalledApp(
             digest: committed.0.digest, permissions: [], networkOrigins: [], source: .catalog,
-            distributor: "wss://b.example.test/agent")
+            distributor: "https://b.example.test")
         let local = InstalledApp(
             digest: committed.0.digest, permissions: [], networkOrigins: [], source: .local,
             distributor: nil)
@@ -229,11 +229,37 @@ final class ProcessTests: XCTestCase {
     }
 
     func testGatewayAddressHasOneSpelling() throws {
-        XCTAssertEqual(try ServerOrigin.gateway("ws://localhost:80/agent/"), "ws://localhost/agent")
-        XCTAssertEqual(try ServerOrigin.gateway("wss://Example.TEST:443/agent"), "wss://example.test/agent")
+        XCTAssertEqual(try ServerOrigin.parse("127.0.0.1:18787"), "http://127.0.0.1:18787")
+        XCTAssertEqual(try ServerOrigin.parse("localhost:80/"), "http://localhost")
+        XCTAssertEqual(try ServerOrigin.parse("127.0.0.1:443"), "http://127.0.0.1:443")
+        XCTAssertEqual(try ServerOrigin.parse("[::1]:18787"), "http://[::1]:18787")
+        XCTAssertEqual(try ServerOrigin.parse("https://127.0.0.1:18787"), "https://127.0.0.1:18787")
+        XCTAssertEqual(try ServerOrigin.parse("Example.TEST:443/"), "https://example.test")
+        XCTAssertEqual(try ServerOrigin.parse("example.test:8443"), "https://example.test:8443")
+        XCTAssertEqual(try ServerOrigin.parse("example.test:80"), "https://example.test:80")
         XCTAssertEqual(
-            try ServerOrigin.gateway("wss://example.test:8443/agent"), "wss://example.test:8443/agent")
-        XCTAssertThrowsError(try ServerOrigin.gateway("ws://example.test/agent"))
+            try ServerOrigin.authURL("127.0.0.1:18787", action: "login").absoluteString,
+            "http://127.0.0.1:18787/auth/login")
+        XCTAssertEqual(
+            try ServerOrigin.socketURL("127.0.0.1:18787").absoluteString,
+            "ws://127.0.0.1:18787/agent")
+        XCTAssertEqual(
+            try ServerOrigin.socketURL("example.test").absoluteString,
+            "wss://example.test/agent")
+        for invalid in [
+            "http://example.test",
+            "ws://127.0.0.1:18787/agent",
+            "wss://example.test/agent",
+            "127.0.0.1:18787/agent",
+            "https://example.test/agent",
+            "127.0.0.1:",
+            "127.0.0.1:0",
+            "https://user@example.test",
+            "https://example.test?a=1",
+            "https://example.test#x",
+        ] {
+            XCTAssertThrowsError(try ServerOrigin.parse(invalid), "Expected \(invalid) to fail")
+        }
     }
 
     /// The fixture stalls file chunks of the second calendar version for catalog-slow.
@@ -246,11 +272,9 @@ final class ProcessTests: XCTestCase {
             launcher: launcher, executable: runtime,
             installTimeouts: .init(idle: .milliseconds(800), total: .seconds(60)),
             credentials: InMemoryCredentialStore())
-        let socket = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
-        let primary = socket + "/agent"
-        // Another path on the same loopback address is another gateway, without relying on
-        // how `localhost` resolves; the fixture serves every path except its wire probe.
-        let other = socket + "/agent-b"
+        let primary = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
+        // A second loopback fixture gateway port represents a distinct distributor.
+        let other = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY_ALT"])
 
         func call(_ command: (@escaping HostCore.Reply) -> Void) -> Result<[String: Any], Error> {
             let done = expectation(description: "宿主回复")
@@ -347,7 +371,7 @@ final class ProcessTests: XCTestCase {
         XCTAssertEqual(try downloads(), [])
 
         // Another gateway address is another distributor: it can neither replace nor update the install.
-        XCTAssertNotEqual(try ServerOrigin.gateway(primary), try ServerOrigin.gateway(other))
+        XCTAssertNotEqual(try ServerOrigin.parse(primary), try ServerOrigin.parse(other))
         try logout()
         try login(other)
         XCTAssertEqual(code(request("apps.install", try install(client(), base: base))), "source")
@@ -873,11 +897,11 @@ final class ProcessTests: XCTestCase {
             wait(for: [shutdown], timeout: 5)
         }
         let connected = expectation(description: "packaged Agent host login")
-        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         host.workspace(
             "login",
             input: [
-                "url": "\(url)/agent", "username": "native-agent", "password": "native-fixture-password",
+                "url": url, "username": "native-agent", "password": "native-fixture-password",
             ]
         ) { result in
             if case .failure(let error) = result { XCTFail(String(describing: error)) }
@@ -1006,10 +1030,10 @@ final class ProcessTests: XCTestCase {
         host.request(lease: oldLease, kind: "snapshot", input: [:], completion: reject)
         wait(for: [denied], timeout: 5)
         let login = expectation(description: "second user")
-        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         host.workspace(
             "login",
-            input: ["url": "\(url)/agent", "username": "another-user", "password": "native-fixture-password"]
+            input: ["url": url, "username": "another-user", "password": "native-fixture-password"]
         ) { response in
             XCTAssertEqual(dictionary(try? response.get()["user"])["username"] as? String, "another-user")
             login.fulfill()
@@ -1018,7 +1042,7 @@ final class ProcessTests: XCTestCase {
     }
 
     func testLoginSessionOwnsWorkspacePagesAndPrivateAppData() throws {
-        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let appId = "test-personal"
         let source = try package(
             appId,
@@ -1166,7 +1190,7 @@ final class ProcessTests: XCTestCase {
             }
         }
         wait(for: [ready], timeout: 4)
-        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let account = AccountSession.key(gateway: gateway, identity: "native")
         let file = directory.appendingPathComponent("data/accounts/\(account)/state/local-test-storage.json")
         try FileManager.default.removeItem(at: file)
@@ -1300,7 +1324,7 @@ final class ProcessTests: XCTestCase {
             }
         }
         wait(for: [ready], timeout: 4)
-        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"]) + "/agent"
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let account = AccountSession.key(gateway: gateway, identity: "native")
         let file = directory.appendingPathComponent("data/accounts/\(account)/state/local-\(id).json")
         let backup = file.appendingPathExtension("saved")

@@ -19,7 +19,8 @@ import {
 } from "../packages/web-host/src/worker-runtime";
 import { WorkspaceEngine } from "../packages/web-host/src/workspace";
 
-const url = "ws://127.0.0.1:18788/agent";
+const url = "http://127.0.0.1:18788";
+const socketUrl = "ws://127.0.0.1:18788/agent";
 type Input = {
     type: string;
     name?: string;
@@ -234,7 +235,7 @@ describe("browser host actors", () => {
                         {
                             id: "open",
                             kind: "socket.open",
-                            input: { key: "agent", url },
+                            input: { key: "agent", url: socketUrl },
                         },
                     ],
                 };

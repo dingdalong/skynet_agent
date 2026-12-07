@@ -23,7 +23,10 @@ import {
     UserIcon,
 } from "@heroicons/react/24/outline";
 import { SparklesIcon } from "@heroicons/react/24/solid";
-import { validateLoginInput } from "../../../packages/workspace/src/presentation";
+import {
+    parseServerAddress,
+    validateLoginInput,
+} from "../../../packages/workspace/src/presentation";
 
 type RegistrationStatus = "setup_required" | "open" | "closed";
 export type GatewayInput = { url: string; isFixed: boolean };
@@ -32,23 +35,11 @@ function discoveryMode(
     url: string,
     isFixed: boolean,
 ): "local" | "remote" | undefined {
-    try {
-        const address = new URL(url);
-        if (
-            isFixed &&
-            (address.protocol === "ws:" || address.protocol === "wss:")
-        )
-            return "local";
-        // A remote Gateway may require native trust confirmation. Wait for an explicit action.
-        if (address.protocol === "wss:") return "remote";
-        if (
-            address.protocol === "ws:" &&
-            ["127.0.0.1", "localhost", "[::1]"].includes(address.hostname)
-        )
-            return "local";
-    } catch {
-        return undefined;
-    }
+    const parsed = parseServerAddress(url, { isFixed });
+    if (!parsed.ok) return undefined;
+    if (isFixed) return "local";
+    // A remote Gateway may require native trust confirmation. Wait for an explicit action.
+    return parsed.isSecure ? "remote" : "local";
 }
 
 export function Login({
@@ -100,12 +91,21 @@ export function Login({
     const probe = useRef(Promise.resolve());
     const retrying = auth?.status === "retry";
     const address = url.trim();
-    const status = checked?.url === address ? checked.status : undefined;
+    const parsedAddress = parseServerAddress(address, {
+        isFixed: gateway.isFixed,
+    });
+    const normalizedAddress = parsedAddress.ok ? parsedAddress.origin : address;
+    const defaultParsed = parseServerAddress(gateway.url, {
+        isFixed: gateway.isFixed,
+    });
+    const defaultOrigin = defaultParsed.ok ? defaultParsed.origin : gateway.url;
+    const status =
+        checked?.url === normalizedAddress ? checked.status : undefined;
     const needsAdmin = status === "setup_required";
     const registration = needsAdmin || registering;
     const registrationClosed = registration && status === "closed";
     const discovery =
-        checked?.url !== address
+        checked?.url !== normalizedAddress
             ? discoveryMode(address, gateway.isFixed)
             : undefined;
     const checking = !retrying && discovery === "local";
@@ -125,19 +125,19 @@ export function Login({
                 // The native bridge handles one pre-login operation at a time.
                 probe.current = probe.current.then(async () => {
                     if (!active) return;
-                    const status = await registrationStatus(address).catch(
-                        () => undefined,
-                    );
-                    if (active) setChecked({ url: address, status });
+                    const status = await registrationStatus(
+                        normalizedAddress,
+                    ).catch(() => undefined);
+                    if (active) setChecked({ url: normalizedAddress, status });
                 });
             },
-            address === gateway.url ? 0 : 250,
+            normalizedAddress === defaultOrigin ? 0 : 250,
         );
         return () => {
             active = false;
             window.clearTimeout(timer);
         };
-    }, [address, checking, gateway.url, registrationStatus]);
+    }, [normalizedAddress, checking, defaultOrigin, registrationStatus]);
 
     async function checkStatus(url: string) {
         await probe.current;
@@ -156,7 +156,9 @@ export function Login({
             setFieldErrors({});
             return;
         }
-        const check = validateLoginInput(url, username);
+        const check = validateLoginInput(url, username, {
+            isFixed: gateway.isFixed,
+        });
         if (check.errors.url) {
             setFieldErrors({ url: check.errors.url });
             urlRef.current?.focus();
@@ -320,6 +322,7 @@ export function Login({
                                     const check = validateLoginInput(
                                         url,
                                         username,
+                                        { isFixed: gateway.isFixed },
                                     );
                                     if (connecting) {
                                         setBusy(true);
@@ -452,7 +455,7 @@ export function Login({
                                             isDisabled={busy}
                                             value={url}
                                             placeholder={gateway.url}
-                                            description="仅连接你信任的服务器，应用将使用该服务器上的用户身份。"
+                                            description="填写域名或 https:// 地址（本机默认明文），仅连接你信任的服务器。"
                                             startIcon={GlobeAltIcon}
                                             status={
                                                 fieldErrors.url
@@ -467,7 +470,22 @@ export function Login({
                                                 setUrl(next);
                                                 setKey("");
                                                 setRegistering(false);
-                                                if (next.trim() !== address) {
+                                                const nextTrimmed = next.trim();
+                                                const nextParsed =
+                                                    parseServerAddress(
+                                                        nextTrimmed,
+                                                        {
+                                                            isFixed:
+                                                                gateway.isFixed,
+                                                        },
+                                                    );
+                                                const nextKey = nextParsed.ok
+                                                    ? nextParsed.origin
+                                                    : nextTrimmed;
+                                                if (
+                                                    nextKey !==
+                                                    normalizedAddress
+                                                ) {
                                                     setChecked(undefined);
                                                     setError("");
                                                     setFieldErrors((prev) => ({

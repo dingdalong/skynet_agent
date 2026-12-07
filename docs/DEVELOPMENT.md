@@ -92,7 +92,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 同一个 Docker 主机上的服务端集成测试请串行运行，因为网关探针使用固定测试端口。
 运行 Agent 前可用 `docker version` 检查 Server 的 API 版本。如果发行版自带的 Docker 低于 1.47，可使用 [Docker 官方安装说明](https://docs.docker.com/engine/install/)。
 
-在 Linux 运行 `./server/start.sh` 后，可以在 Mac 执行 `ssh -N -L 127.0.0.1:28787:127.0.0.1:18787 user@linux-host`，再用 Mac 客户端连接 `ws://127.0.0.1:28787/agent`。Gateway 不需要改成对外监听。MongoDB 数据存放在 Docker 卷中，不会随项目目录复制。
+在 Linux 运行 `./server/start.sh` 后，可以在 Mac 执行 `ssh -N -L 127.0.0.1:28787:127.0.0.1:18787 user@linux-host`，再用 Mac 客户端连接 `127.0.0.1:28787`。Gateway 不需要改成对外监听。MongoDB 数据存放在 Docker 卷中，不会随项目目录复制。
 
 ## 查看和发布版本
 
