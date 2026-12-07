@@ -242,11 +242,12 @@ export function Launchers({
         }
     }, [liftedApp]);
 
+    const tierLayout = workspace.layouts.wide;
     const layout = placement
-        ? previewPlacement(workspace, placement.id, placement)
-        : workspace;
+        ? previewPlacement(tierLayout, placement.id, placement)
+        : tierLayout;
     const desktop = embedded
-        ? [...workspace.desktop, ...workspace.dock]
+        ? [...tierLayout.desktop, ...tierLayout.dock]
         : layout.desktop;
 
     const systemReduceMotion = useMediaQuery(
@@ -380,8 +381,8 @@ export function Launchers({
     const byId = new Map(apps.map((app) => [app.id, app]));
     const move = (id: string, destination: Destination) => {
         const { area, before } = destination;
-        const current = workspace[area].indexOf(id);
-        if (current >= 0 && (workspace[area][current + 1] ?? "") === before) {
+        const current = tierLayout[area].indexOf(id);
+        if (current >= 0 && (tierLayout[area][current + 1] ?? "") === before) {
             setPlacement(null);
             return;
         }
@@ -390,12 +391,13 @@ export function Launchers({
         void execute(area === "dock" ? "dock" : "undock", {
             appId: id,
             beforeAppId: before,
+            tier: "wide",
         })
             .then(
                 (accepted) =>
                     accepted &&
                     setNotice(
-                        `${byId.get(id)?.name}，${area === "dock" ? "Dock" : "主屏幕"}第 ${previewPlacement(workspace, id, destination)[area].indexOf(id) + 1} 位`,
+                        `${byId.get(id)?.name}，${area === "dock" ? "Dock" : "主屏幕"}第 ${previewPlacement(tierLayout, id, destination)[area].indexOf(id) + 1} 位`,
                     ),
             )
             .finally(() =>

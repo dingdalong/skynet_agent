@@ -1,9 +1,16 @@
-import type { Workspace } from "@skynet/contracts";
+import {
+    DOCK_LIMITS,
+    type LauncherLayout,
+    type LayoutTier,
+    type Workspace,
+} from "@skynet/contracts";
 import { HostError } from "./support";
 
 type Wasm = Record<string, (...args: number[]) => number> & {
     memory: WebAssembly.Memory;
 };
+
+const LAYOUT_TIERS: readonly LayoutTier[] = ["wide", "narrow"];
 
 export const workspaceCommands = [
     "home",
@@ -18,26 +25,57 @@ export const workspaceCommands = [
     "collapse",
 ] as const;
 
+function reconcileTier(
+    known: Set<string>,
+    layout: Partial<LauncherLayout> | undefined,
+    dockLimit: number,
+): LauncherLayout {
+    const seen = new Set<string>();
+    const take = (ids: unknown): string[] => {
+        if (!Array.isArray(ids)) return [];
+        const result: string[] = [];
+        for (const id of ids) {
+            if (typeof id === "string" && known.has(id) && !seen.has(id)) {
+                seen.add(id);
+                result.push(id);
+            }
+        }
+        return result;
+    };
+    const validDock = take(layout?.dock ?? ["agent"]);
+    const dock = validDock.slice(0, dockLimit);
+    const overflow = validDock.slice(dockLimit);
+    const desktop = take(layout?.desktop);
+    const missing = [...known].filter((id) => !seen.has(id)).sort();
+    return {
+        dock,
+        desktop: [...overflow, ...desktop, ...missing],
+    };
+}
+
+function deriveNarrow(wide: LauncherLayout): LauncherLayout {
+    return {
+        dock: wide.dock.slice(0, DOCK_LIMITS.narrow),
+        desktop: [...wide.dock.slice(DOCK_LIMITS.narrow), ...wide.desktop],
+    };
+}
+
 export function initialWorkspace(
     known: Set<string>,
-    layout?: Pick<Workspace, "dock" | "desktop">,
+    saved?: {
+        layouts?: Partial<Record<LayoutTier, Partial<LauncherLayout>>>;
+    },
 ): Workspace {
-    const dock = (layout?.dock ?? ["agent"]).filter((id) => known.has(id));
-    const desktop = (layout?.desktop ?? []).filter(
-        (id) => known.has(id) && !dock.includes(id),
-    );
+    const wide = reconcileTier(known, saved?.layouts?.wide, DOCK_LIMITS.wide);
+    const narrow = saved?.layouts?.narrow
+        ? reconcileTier(known, saved.layouts.narrow, DOCK_LIMITS.narrow)
+        : reconcileTier(known, deriveNarrow(wide), DOCK_LIMITS.narrow);
     return {
         mode: "desktop",
         panes: [],
         ratio: 0.5,
         recent: [],
-        dock,
-        desktop: [
-            ...desktop,
-            ...[...known]
-                .filter((id) => !dock.includes(id) && !desktop.includes(id))
-                .sort(),
-        ],
+        layouts: { wide, narrow },
     };
 }
 
@@ -94,8 +132,6 @@ export class WorkspaceEngine {
             for (const [method, values] of [
                 ["add_pane", state.panes],
                 ["add_recent", state.recent],
-                ["add_docked", state.dock],
-                ["add_desktop", state.desktop],
                 ["allow_app", [...known]],
             ] as const) {
                 for (const item of values)
@@ -106,8 +142,35 @@ export class WorkspaceEngine {
                         ),
                     );
             }
+            for (const tier of LAYOUT_TIERS) {
+                const tierPtr = alloc(tier);
+                for (const item of state.layouts[tier].dock) {
+                    check(
+                        api.sk_workspace_add_docked(
+                            handle,
+                            tierPtr,
+                            alloc(item),
+                        ),
+                    );
+                }
+                for (const item of state.layouts[tier].desktop) {
+                    check(
+                        api.sk_workspace_add_desktop(
+                            handle,
+                            tierPtr,
+                            alloc(item),
+                        ),
+                    );
+                }
+            }
             const ratio =
                 typeof input.ratio === "number" ? input.ratio : undefined;
+            const tier =
+                input.tier === undefined
+                    ? "wide"
+                    : typeof input.tier === "string"
+                      ? input.tier
+                      : "";
             check(
                 api.sk_workspace_apply(
                     handle,
@@ -117,6 +180,7 @@ export class WorkspaceEngine {
                     ratio === undefined ? 0 : 1,
                     ratio ?? 0,
                     alloc(input.beforeAppId),
+                    alloc(tier),
                 ),
             );
             const collect = (key: string, count = key + "_count") =>
@@ -124,13 +188,28 @@ export class WorkspaceEngine {
                     { length: api["sk_workspace_" + count](handle) },
                     (_, i) => read(api["sk_workspace_" + key](handle, i)),
                 );
+            const readLayout = (tier: LayoutTier): LauncherLayout => {
+                const tierPtr = alloc(tier);
+                const dock = Array.from(
+                    { length: api.sk_workspace_dock_count(handle, tierPtr) },
+                    (_, i) => read(api.sk_workspace_docked(handle, tierPtr, i)),
+                ) as string[];
+                const desktop = Array.from(
+                    { length: api.sk_workspace_desktop_count(handle, tierPtr) },
+                    (_, i) =>
+                        read(api.sk_workspace_desktop(handle, tierPtr, i)),
+                ) as string[];
+                return { dock, desktop };
+            };
             return {
                 mode: read(api.sk_workspace_mode(handle)) as Workspace["mode"],
                 panes: collect("pane"),
                 ratio: api.sk_workspace_ratio(handle),
                 recent: collect("recent") as string[],
-                dock: collect("docked", "dock_count") as string[],
-                desktop: collect("desktop") as string[],
+                layouts: {
+                    wide: readLayout("wide"),
+                    narrow: readLayout("narrow"),
+                },
             };
         } catch (error) {
             if (!(error instanceof WebAssembly.RuntimeError)) throw error;

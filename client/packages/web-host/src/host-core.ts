@@ -38,7 +38,16 @@ import type { BusinessRuntime, Transition } from "./worker-runtime";
 
 type Data = Record<string, unknown>;
 type Saved = { state: unknown; revision: number; pendingTasks: string[] };
-type Settings = Preferences & Pick<Workspace, "dock" | "desktop">;
+type Settings = Preferences & Pick<Workspace, "layouts">;
+
+function layoutsEqual(a: Workspace["layouts"], b: Workspace["layouts"]) {
+    return (
+        a.wide.dock.join("\0") === b.wide.dock.join("\0") &&
+        a.wide.desktop.join("\0") === b.wide.desktop.join("\0") &&
+        a.narrow.dock.join("\0") === b.narrow.dock.join("\0") &&
+        a.narrow.desktop.join("\0") === b.narrow.desktop.join("\0")
+    );
+}
 type Commit = { result: unknown; revision: number };
 type Reply = (value: unknown) => void;
 type Job = {
@@ -523,14 +532,10 @@ export class HostCore {
         }
         if (this.#account !== account)
             throw new HostError("login", "会话已结束");
-        if (
-            next.dock.join("\0") !== this.#workspace.dock.join("\0") ||
-            next.desktop.join("\0") !== this.#workspace.desktop.join("\0")
-        ) {
+        if (!layoutsEqual(next.layouts, this.#workspace.layouts)) {
             await this.store.write(account.key + "/preferences", {
                 ...this.#preferences,
-                dock: next.dock,
-                desktop: next.desktop,
+                layouts: next.layouts,
             });
             if (this.#account !== account)
                 throw new HostError("login", "会话已结束");
@@ -1047,11 +1052,9 @@ export class HostCore {
                 next.reduceMotion = value;
             else throw new HostError("preferences", "偏好值无效");
         }
-        const { dock, desktop } = this.#workspace;
         await this.store.write(account.key + "/preferences", {
             ...next,
-            dock,
-            desktop,
+            layouts: this.#workspace.layouts,
         });
         if (this.#account !== account)
             throw new HostError("login", "登录已结束");

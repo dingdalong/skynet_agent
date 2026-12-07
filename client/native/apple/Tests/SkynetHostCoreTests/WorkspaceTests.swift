@@ -7,30 +7,83 @@ final class WorkspaceTests: XCTestCase {
         var workspace = Workspace()
         let apps: Set<String> = ["agent", "settings", "notes"]
         workspace.reconcileLaunchers(knownApps: apps)
-        XCTAssertEqual(workspace.desktop, ["notes", "settings"])
-        try workspace.apply("undock", ["appId": "settings", "beforeAppId": "notes"], knownApps: apps)
-        try workspace.apply("undock", ["appId": "agent", "beforeAppId": "notes"], knownApps: apps)
+        XCTAssertEqual(workspace.layouts.wide.desktop, ["notes", "settings"])
+        XCTAssertEqual(workspace.layouts.narrow.desktop, ["notes", "settings"])
+        try workspace.apply(
+            "undock", ["appId": "settings", "beforeAppId": "notes", "tier": "wide"], knownApps: apps)
+        try workspace.apply(
+            "undock", ["appId": "agent", "beforeAppId": "notes", "tier": "wide"], knownApps: apps)
         XCTAssertThrowsError(
-            try workspace.apply("dock", ["appId": "settings", "beforeAppId": "notes"], knownApps: apps))
+            try workspace.apply(
+                "dock", ["appId": "settings", "beforeAppId": "notes", "tier": "wide"], knownApps: apps))
         workspace = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(workspace))
-        XCTAssertEqual(workspace.desktop, ["settings", "agent", "notes"])
-        XCTAssertEqual(workspace.dock, [])
+        XCTAssertEqual(workspace.layouts.wide.desktop, ["settings", "agent", "notes"])
+        XCTAssertEqual(workspace.layouts.wide.dock, [])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
+        XCTAssertEqual(workspace.layouts.narrow.desktop, ["notes", "settings"])
         workspace.reconcileLaunchers(knownApps: ["agent", "settings", "calendar"])
-        XCTAssertEqual(workspace.desktop, ["settings", "agent", "calendar"])
+        XCTAssertEqual(workspace.layouts.wide.desktop, ["settings", "agent", "calendar"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
+        XCTAssertEqual(workspace.layouts.narrow.desktop, ["settings", "calendar"])
     }
 
     func testDockOrderSurvivesRelaunchIncludingEmptyDock() throws {
         let apps: Set<String> = ["settings", "agent"]
         var workspace = Workspace()
-        XCTAssertEqual(workspace.dock, ["agent"])
-        try workspace.apply("dock", ["appId": "settings", "beforeAppId": "agent"], knownApps: apps)
+        XCTAssertEqual(workspace.layouts.wide.dock, ["agent"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
+        try workspace.apply(
+            "dock", ["appId": "settings", "beforeAppId": "agent", "tier": "wide"], knownApps: apps)
         workspace = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(workspace))
-        XCTAssertEqual(workspace.dock, ["settings", "agent"])
-        for id in workspace.dock { try workspace.apply("undock", ["appId": id], knownApps: apps) }
+        XCTAssertEqual(workspace.layouts.wide.dock, ["settings", "agent"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
+        for id in workspace.layouts.wide.dock {
+            try workspace.apply("undock", ["appId": id, "tier": "wide"], knownApps: apps)
+        }
+        try workspace.apply("undock", ["appId": "agent", "tier": "narrow"], knownApps: apps)
         workspace = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(workspace))
-        XCTAssertEqual(workspace.dock, [])
+        XCTAssertEqual(workspace.layouts.wide.dock, [])
+        XCTAssertEqual(workspace.layouts.narrow.dock, [])
         XCTAssertEqual(workspace.mode, "desktop")
         XCTAssertTrue(workspace.recent.isEmpty)
+    }
+
+    func testTwoTierDockLimitsAndNarrowDerivation() throws {
+        let apps = Set((1...9).map { "a\($0)" })
+        let wideOnlyJSON = Data(
+            """
+            {"layouts":{"wide":{"dock":["a1","a2","a3","a4","a5","a6"],"desktop":["a7","a8","a9"]}}}
+            """.utf8)
+        var workspace = try JSONDecoder().decode(Workspace.self, from: wideOnlyJSON)
+        XCTAssertEqual(workspace.layouts.wide.dock, ["a1", "a2", "a3", "a4", "a5", "a6"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["a1", "a2", "a3", "a4"])
+        XCTAssertEqual(workspace.layouts.narrow.desktop, ["a5", "a6", "a7", "a8", "a9"])
+
+        XCTAssertThrowsError(
+            try workspace.apply("dock", ["appId": "a5", "tier": "narrow"], knownApps: apps)
+        ) { error in
+            XCTAssertEqual((error as? HostError)?.code, "input")
+        }
+        try workspace.apply(
+            "dock", ["appId": "a4", "beforeAppId": "a1", "tier": "narrow"], knownApps: apps)
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["a4", "a1", "a2", "a3"])
+
+        try workspace.apply("dock", ["appId": "a7", "tier": "wide"], knownApps: apps)
+        try workspace.apply("dock", ["appId": "a8", "tier": "wide"], knownApps: apps)
+        XCTAssertEqual(workspace.layouts.wide.dock.count, 8)
+        XCTAssertThrowsError(
+            try workspace.apply("dock", ["appId": "a9", "tier": "wide"], knownApps: apps))
+
+        let oversizedJSON = Data(
+            """
+            {"layouts":{"wide":{"dock":["a1","a2","a3","a4","a5","a6","a7","a8","a9"],"desktop":[]},"narrow":{"dock":["a1","a2","a3","a4","a5"],"desktop":["a6"]}}}
+            """.utf8)
+        var clamped = try JSONDecoder().decode(Workspace.self, from: oversizedJSON)
+        clamped.reconcileLaunchers(knownApps: apps)
+        XCTAssertEqual(clamped.layouts.wide.dock.count, 8)
+        XCTAssertEqual(clamped.layouts.wide.desktop, ["a9"])
+        XCTAssertEqual(clamped.layouts.narrow.dock, ["a1", "a2", "a3", "a4"])
+        XCTAssertEqual(clamped.layouts.narrow.desktop, ["a5", "a6", "a7", "a8", "a9"])
     }
 
     func testColdLaunchLoadsOnlyLauncherOrderAndVerifiedAgentData() throws {
@@ -47,7 +100,8 @@ final class WorkspaceTests: XCTestCase {
             dataRoot: root, user: user.merging(["userId": "id-b"]) { _, b in b }, knownApps: apps)
         XCTAssertNil(try other.store.read("agent"))
         let login = try AccountSession(dataRoot: root, user: user, knownApps: apps)
-        try login.apply("dock", ["appId": "settings"], knownApps: apps)
+        try login.apply("dock", ["appId": "settings", "tier": "wide"], knownApps: apps)
+        try login.apply("undock", ["appId": "agent", "tier": "narrow"], knownApps: apps)
         try login.apply("open", ["appId": "agent"], knownApps: apps)
         try login.apply("split", ["appId": "agent", "edge": "right"], knownApps: apps)
         try login.apply("resize", ["ratio": 0.6], knownApps: apps)
@@ -56,7 +110,9 @@ final class WorkspaceTests: XCTestCase {
         try login.save(preferences)
         let relaunched = try AccountSession(dataRoot: root, user: user, knownApps: apps)
         XCTAssertEqual(relaunched.preferences.wallpaper, "forest")
-        XCTAssertEqual(relaunched.preferences.workspace.dock, login.preferences.workspace.dock)
+        XCTAssertEqual(relaunched.preferences.workspace.layouts, login.preferences.workspace.layouts)
+        XCTAssertEqual(relaunched.preferences.workspace.layouts.wide.dock, ["agent", "settings"])
+        XCTAssertEqual(relaunched.preferences.workspace.layouts.narrow.dock, [])
         XCTAssertEqual(relaunched.preferences.workspace.mode, "desktop")
         XCTAssertEqual(relaunched.preferences.workspace.ratio, 0.5)
         XCTAssertTrue(relaunched.preferences.workspace.recent.isEmpty)

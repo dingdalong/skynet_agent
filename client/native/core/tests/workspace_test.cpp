@@ -57,31 +57,79 @@ int main() {
     check(apply({"collapse", "", "left", {}}) == WorkspaceError::none &&
           state.mode == "desktop" && state.panes.empty(), "collapse into desktop");
 
+    // Two-tier layout independence and Dock capacity limits (wide <= 8, narrow <= 4).
+    const std::unordered_set<std::string> manyApps{
+        "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"};
+    Workspace tiered;
+    tiered.wide.desktop = {"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"};
+    tiered.narrow.desktop = {"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"};
+    const auto applyTier = [&](WorkspaceCommand command) {
+        return applyWorkspace(tiered, command, manyApps);
+    };
+    for (const auto* id : {"a1", "a2", "a3", "a4"}) {
+        check(applyTier({"dock", id, "", {}, "", "narrow"}) == WorkspaceError::none,
+              "fill narrow dock");
+    }
+    check(tiered.narrow.dock.size() == kNarrowDockLimit && tiered.wide.dock.empty(),
+          "narrow dock updates do not mutate wide");
+    check(applyTier({"dock", "a5", "", {}, "", "narrow"}) == WorkspaceError::dockFull &&
+          tiered.narrow.dock.size() == kNarrowDockLimit &&
+          tiered.narrow.desktop.size() == 5,
+          "reject 5th item in narrow dock atomically");
+    check(applyTier({"dock", "a4", "", {}, "a1", "narrow"}) == WorkspaceError::none &&
+          tiered.narrow.dock.front() == "a4" &&
+          tiered.narrow.dock.size() == kNarrowDockLimit,
+          "reorder inside full narrow dock succeeds");
+    for (const auto* id : {"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"}) {
+        check(applyTier({"dock", id, "", {}, "", "wide"}) == WorkspaceError::none,
+              "fill wide dock");
+    }
+    check(applyTier({"dock", "a9", "", {}, "", "wide"}) == WorkspaceError::dockFull &&
+          tiered.wide.dock.size() == kWideDockLimit,
+          "reject 9th item in wide dock atomically");
+    check(applyTier({"dock", "a8", "", {}, "a1", "wide"}) == WorkspaceError::none &&
+          tiered.wide.dock.front() == "a8",
+          "reorder inside full wide dock succeeds");
+    check(applyTier({"dock", "a1", "", {}, "", "tablet"}) == WorkspaceError::invalidTier &&
+          applyTier({"undock", "a1", "", {}, "", ""}) == WorkspaceError::invalidTier,
+          "reject unknown layout tiers");
+
     auto* handle = sk_workspace_create("apps", 0.5);
     check(handle != nullptr, "allocate C handle");
     check(sk_workspace_allow_app(handle, unicodeId) == 0, "UTF-8 identity");
     check(sk_workspace_add_pane(handle, nullptr) == 0, "null desktop");
     check(sk_workspace_add_pane(handle, unicodeId) == 0, "append app");
     check(sk_workspace_add_recent(handle, unicodeId) == 0, "append recent");
-    check(sk_workspace_apply(handle, "split", unicodeId, "left", 0, 0, "") == 0, "C transition");
-    check(sk_workspace_add_docked(handle, "agent") == 0 &&
-          sk_workspace_apply(handle, "dock", unicodeId, "", 0, 0, "agent") == 0 &&
-          sk_workspace_dock_count(handle) == 2 &&
-          std::string(sk_workspace_docked(handle, 0)) == unicodeId, "insert before a dock item");
-    check(sk_workspace_apply(handle, "dock", unicodeId, "", 0, 0, "") == 0 &&
-          sk_workspace_dock_count(handle) == 2 &&
-          std::string(sk_workspace_docked(handle, 1)) == unicodeId, "reorder without duplication");
-    check(sk_workspace_apply(handle, "dock", unicodeId, "", 0, 0, "missing") != 0 &&
-          sk_workspace_apply(handle, "dock", "missing", "", 0, 0, "") != 0 &&
-          sk_workspace_dock_count(handle) == 2, "reject invalid drops atomically");
-    check(sk_workspace_apply(handle, "undock", unicodeId, "", 0, 0, "") == 0 &&
-          sk_workspace_dock_count(handle) == 1, "return to desktop without closing");
+    check(sk_workspace_apply(handle, "split", unicodeId, "left", 0, 0, "", "") == 0, "C transition");
+    check(sk_workspace_add_docked(handle, "wide", "agent") == 0 &&
+          sk_workspace_add_desktop(handle, "narrow", "agent") == 0 &&
+          sk_workspace_apply(handle, "dock", unicodeId, "", 0, 0, "agent", "wide") == 0 &&
+          sk_workspace_dock_count(handle, "wide") == 2 &&
+          sk_workspace_dock_count(handle, "narrow") == 0 &&
+          std::string(sk_workspace_docked(handle, "wide", 0)) == unicodeId,
+          "insert before a dock item in wide tier only");
+    check(sk_workspace_apply(handle, "dock", unicodeId, "", 0, 0, "", "wide") == 0 &&
+          sk_workspace_dock_count(handle, "wide") == 2 &&
+          std::string(sk_workspace_docked(handle, "wide", 1)) == unicodeId, "reorder without duplication");
+    check(sk_workspace_apply(handle, "dock", unicodeId, "", 0, 0, "missing", "wide") != 0 &&
+          sk_workspace_apply(handle, "dock", "missing", "", 0, 0, "", "wide") != 0 &&
+          sk_workspace_apply(handle, "dock", unicodeId, "", 0, 0, "", "invalid") != 0 &&
+          sk_workspace_dock_count(handle, "wide") == 2, "reject invalid drops atomically");
+    check(sk_workspace_apply(handle, "undock", unicodeId, "", 0, 0, "", "wide") == 0 &&
+          sk_workspace_dock_count(handle, "wide") == 1 &&
+          sk_workspace_desktop_count(handle, "wide") == 1 &&
+          sk_workspace_desktop_count(handle, "narrow") == 1,
+          "return to wide desktop without closing or touching narrow");
+    check(sk_workspace_add_docked(handle, "invalid", "agent") != 0 &&
+          sk_workspace_dock_count(handle, "invalid") == 0 &&
+          sk_workspace_docked(handle, "invalid", 0) == nullptr,
+          "C ABI rejects invalid tier");
     check(std::string(sk_workspace_pane(handle, 0)) == unicodeId &&
           sk_workspace_pane(handle, 1) == nullptr, "C snapshot");
     check(sk_workspace_recent_count(handle) == 1 &&
           std::string(sk_workspace_recent(handle, 0)) == unicodeId, "C recent");
     check(sk_workspace_pane(handle, 99) == nullptr, "C bounds");
     sk_workspace_destroy(handle);
-    check(sk_workspace_apply(nullptr, "home", "", "", 0, 0, "") != 0, "null handle");
+    check(sk_workspace_apply(nullptr, "home", "", "", 0, 0, "", "") != 0, "null handle");
     std::cout << "Workspace transitions and C ABI passed\n";
 }

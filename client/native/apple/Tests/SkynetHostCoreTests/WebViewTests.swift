@@ -33,11 +33,12 @@ final class WebViewTests: XCTestCase {
                         const apps = [{id:'agent', name:'Agent', builtin:true}, {id:'settings', name:'设置', builtin:true}];
                         const placement = innerWidth < 600 ? apps : [...apps].reverse();
                         const extras = \(width) > 600 ? [{id:'notes', name:'笔记', builtin:false}] : [];
+                        const tierLayout = {desktop:[placement[0].id], dock:[placement[1].id, ...extras.map(app=>app.id)]};
                         const snapshot = {
                             revision:1, user:{userId:'test', username:'测试', url:'http://localhost'}, apps:[...apps, ...extras], capabilities:{splitView:true},
                             preferences:{appearance:'light', wallpaper:'coast', reduceMotion:true},
                             workspace:{mode:'desktop', panes:[], recent:apps.map(app=>app.id), ratio:0.5,
-                                desktop:[placement[0].id], dock:[placement[1].id, ...extras.map(app=>app.id)]}
+                                layouts:{wide:tierLayout, narrow:tierLayout}}
                         };
                         window.webkit = {messageHandlers:{workspace:{postMessage:async ({kind}) =>
                             kind === 'initial' ? snapshot : null}}};
@@ -187,7 +188,10 @@ final class WebViewTests: XCTestCase {
                             """
                             window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail:{
                                 ...snapshot,
-                                workspace:{...snapshot.workspace, desktop:apps.map(app=>app.id), dock:[]}
+                                workspace:{...snapshot.workspace, layouts:{
+                                    wide:{desktop:apps.map(app=>app.id), dock:[]},
+                                    narrow:{desktop:apps.map(app=>app.id), dock:[]}
+                                }}
                             }}))
                             """)
                         for _ in 0..<60 {
@@ -244,7 +248,7 @@ final class WebViewTests: XCTestCase {
                         apps,
                         capabilities: {platform:'macos', splitView:true, installApplications:true, runtimeIsolation:'process'},
                         preferences: {appearance:'light', wallpaper:'coast', reduceMotion:true},
-                        workspace: {mode:'desktop', panes:[], recent:['agent', 'settings'], ratio:0.5, desktop:['settings', 'app-center'], dock:['agent']}
+                        workspace: {mode:'desktop', panes:[], recent:['agent', 'settings'], ratio:0.5, layouts:{wide:{desktop:['settings', 'app-center'], dock:['agent']}, narrow:{desktop:['settings', 'app-center'], dock:['agent']}}}
                     };
                     const emit = () => {
                         window.__snapshot = {...window.__snapshot, revision: window.__snapshot.revision + 1};
@@ -1270,7 +1274,7 @@ final class WebViewTests: XCTestCase {
                     const snapshot = {
                         revision:1, user:{userId:'test', username:'测试', url:'http://localhost'}, apps, capabilities:{splitView:true},
                         preferences:{appearance:'light', wallpaper:'coast', reduceMotion:true},
-                        workspace:{mode:'desktop', panes:[], recent:[], ratio:0.5, desktop:['agent'], dock:['settings']}
+                        workspace:{mode:'desktop', panes:[], recent:[], ratio:0.5, layouts:{wide:{desktop:['agent'], dock:['settings']}, narrow:{desktop:['agent'], dock:['settings']}}}
                     };
                     window.webkit = {messageHandlers:{workspace:{postMessage:async ({kind}) =>
                         kind === 'initial' ? snapshot : null}}};

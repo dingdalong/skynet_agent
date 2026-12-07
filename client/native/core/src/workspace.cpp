@@ -19,10 +19,26 @@ WorkspaceError applyWorkspace(
 
     auto next = state;
     if (name == "dock" || name == "undock") {
-        for (auto* list : {&next.desktop, &next.dock}) {
+        LauncherLayout* target = nullptr;
+        std::size_t dockLimit = kWideDockLimit;
+        if (command.tier == "wide") {
+            target = &next.wide;
+            dockLimit = kWideDockLimit;
+        } else if (command.tier == "narrow") {
+            target = &next.narrow;
+            dockLimit = kNarrowDockLimit;
+        } else {
+            return WorkspaceError::invalidTier;
+        }
+        const bool alreadyInDock =
+            std::find(target->dock.begin(), target->dock.end(), id) != target->dock.end();
+        if (name == "dock" && !alreadyInDock && target->dock.size() >= dockLimit) {
+            return WorkspaceError::dockFull;
+        }
+        for (auto* list : {&target->desktop, &target->dock}) {
             list->erase(std::remove(list->begin(), list->end(), id), list->end());
         }
-        auto& list = name == "dock" ? next.dock : next.desktop;
+        auto& list = name == "dock" ? target->dock : target->desktop;
         const auto position = std::find(list.begin(), list.end(), command.beforeAppId);
         if (!command.beforeAppId.empty() && position == list.end()) {
             return WorkspaceError::invalidLauncherPosition;

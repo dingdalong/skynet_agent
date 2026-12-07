@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -7,13 +8,21 @@
 
 namespace skynet {
 
+constexpr std::size_t kWideDockLimit = 8;
+constexpr std::size_t kNarrowDockLimit = 4;
+
+struct LauncherLayout {
+    std::vector<std::string> dock;
+    std::vector<std::string> desktop;
+};
+
 struct Workspace {
     std::string mode = "desktop";
     std::vector<std::optional<std::string>> panes;
     double ratio = 0.5;
     std::vector<std::string> recent;
-    std::vector<std::string> dock;
-    std::vector<std::string> desktop;
+    LauncherLayout wide;
+    LauncherLayout narrow;
 };
 
 struct WorkspaceCommand {
@@ -22,6 +31,7 @@ struct WorkspaceCommand {
     std::string edge;
     std::optional<double> ratio;
     std::string beforeAppId{};
+    std::string tier{};
 };
 
 enum class WorkspaceError {
@@ -31,6 +41,8 @@ enum class WorkspaceError {
     invalidRatio,
     invalidCollapse,
     invalidLauncherPosition,
+    invalidTier,
+    dockFull,
     unknownCommand,
     unavailable
 };

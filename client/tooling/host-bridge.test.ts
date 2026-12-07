@@ -9,8 +9,10 @@ const snapshot = (revision: number): HostSnapshot => ({
         panes: [],
         ratio: 0.5,
         recent: [],
-        dock: ["agent"],
-        desktop: ["settings"],
+        layouts: {
+            wide: { dock: ["agent"], desktop: ["settings"] },
+            narrow: { dock: ["agent"], desktop: ["settings"] },
+        },
     },
     preferences: {
         appearance: "system",

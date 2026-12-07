@@ -2,29 +2,79 @@ import CryptoKit
 import Foundation
 import HostCoreNative
 
+public struct LauncherLayout: Codable, Equatable {
+    public var dock: [String]
+    public var desktop: [String]
+
+    public init(dock: [String] = ["agent"], desktop: [String] = []) {
+        self.dock = dock
+        self.desktop = desktop
+    }
+}
+
+public struct WorkspaceLayouts: Codable, Equatable {
+    public var wide: LauncherLayout
+    public var narrow: LauncherLayout
+
+    public init(
+        wide: LauncherLayout = LauncherLayout(),
+        narrow: LauncherLayout? = nil
+    ) {
+        self.wide = wide
+        self.narrow = narrow ?? Self.deriveNarrow(from: wide)
+    }
+
+    public static func deriveNarrow(from wide: LauncherLayout) -> LauncherLayout {
+        let kept = Array(wide.dock.prefix(Workspace.narrowDockLimit))
+        let overflow = Array(wide.dock.dropFirst(Workspace.narrowDockLimit))
+        return LauncherLayout(dock: kept, desktop: overflow + wide.desktop)
+    }
+
+    private enum CodingKeys: String, CodingKey { case wide, narrow }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedWide =
+            try container.decodeIfPresent(LauncherLayout.self, forKey: .wide) ?? LauncherLayout()
+        let decodedNarrow = try container.decodeIfPresent(LauncherLayout.self, forKey: .narrow)
+        self.wide = decodedWide
+        self.narrow = decodedNarrow ?? Self.deriveNarrow(from: decodedWide)
+    }
+}
+
 public struct Workspace: Codable {
-    private enum CodingKeys: String, CodingKey { case dockOrder, desktopOrder }
+    public static let wideDockLimit = 8
+    public static let narrowDockLimit = 4
+
+    private enum CodingKeys: String, CodingKey { case layouts }
 
     public var mode = "desktop"
     public var panes: [String?] = []
     public var ratio = 0.5
     public var recent: [String] = []
-    private var dockOrder: [String]?
-    public var dock: [String] {
-        get { dockOrder ?? ["agent"] }
-        set { dockOrder = newValue }
+    public var layouts = WorkspaceLayouts()
+
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        layouts = try container.decodeIfPresent(WorkspaceLayouts.self, forKey: .layouts) ?? WorkspaceLayouts()
     }
-    private var desktopOrder: [String]?
-    public var desktop: [String] {
-        get { desktopOrder ?? [] }
-        set { desktopOrder = newValue }
+
+    private static func reconcile(
+        _ layout: LauncherLayout, knownApps: Set<String>, dockLimit: Int
+    ) -> LauncherLayout {
+        var remaining = knownApps
+        let validDock = layout.dock.filter { remaining.remove($0) != nil }
+        let keptDock = Array(validDock.prefix(dockLimit))
+        let overflowDock = Array(validDock.dropFirst(dockLimit))
+        let placedDesktop = layout.desktop.filter { remaining.remove($0) != nil }
+        return LauncherLayout(dock: keptDock, desktop: overflowDock + placedDesktop + remaining.sorted())
     }
 
     mutating func reconcileLaunchers(knownApps: Set<String>) {
-        var remaining = knownApps
-        dock = dock.filter { remaining.remove($0) != nil }
-        let placed = desktop.filter { remaining.remove($0) != nil }
-        desktop = placed + remaining.sorted()
+        layouts.wide = Self.reconcile(layouts.wide, knownApps: knownApps, dockLimit: Self.wideDockLimit)
+        layouts.narrow = Self.reconcile(layouts.narrow, knownApps: knownApps, dockLimit: Self.narrowDockLimit)
     }
 
     public mutating func apply(_ command: String, _ input: [String: Any], knownApps: Set<String>) throws {
@@ -44,19 +94,32 @@ public struct Workspace: Codable {
                     ?? sk_workspace_add_pane(native, nil))
         }
         for id in recent { try check(id.withCString { sk_workspace_add_recent(native, $0) }) }
-        for id in dock { try check(sk_workspace_add_docked(native, id)) }
-        for id in desktop { try check(sk_workspace_add_desktop(native, id)) }
+        for (tier, layout) in [("wide", layouts.wide), ("narrow", layouts.narrow)] {
+            for id in layout.dock { try check(sk_workspace_add_docked(native, tier, id)) }
+            for id in layout.desktop { try check(sk_workspace_add_desktop(native, tier, id)) }
+        }
         for id in knownApps { try check(id.withCString { sk_workspace_allow_app(native, $0) }) }
         let id = input["appId"] as? String ?? ""
         let edge = input["edge"] as? String ?? ""
         let requestedRatio = input["ratio"] as? Double
+        let before = input["beforeAppId"] as? String ?? ""
+        let tier: String
+        if let rawTier = input["tier"] {
+            tier = rawTier as? String ?? ""
+        } else {
+            tier = "wide"
+        }
         let code = command.withCString { command in
             id.withCString { id in
                 edge.withCString { edge in
-                    sk_workspace_apply(
-                        native, command, id, edge,
-                        requestedRatio == nil ? 0 : 1, requestedRatio ?? 0,
-                        input["beforeAppId"] as? String ?? "")
+                    before.withCString { before in
+                        tier.withCString { tier in
+                            sk_workspace_apply(
+                                native, command, id, edge,
+                                requestedRatio == nil ? 0 : 1, requestedRatio ?? 0,
+                                before, tier)
+                        }
+                    }
                 }
             }
         }
@@ -71,16 +134,25 @@ public struct Workspace: Codable {
         recent = (0..<sk_workspace_recent_count(native)).map { index in
             String(cString: sk_workspace_recent(native, index))
         }
-        dock = (0..<sk_workspace_dock_count(native)).map { String(cString: sk_workspace_docked(native, $0)) }
-        desktop = (0..<sk_workspace_desktop_count(native)).map {
-            String(cString: sk_workspace_desktop(native, $0))
+        func readLayout(_ tier: String) -> LauncherLayout {
+            let dock = (0..<sk_workspace_dock_count(native, tier)).map {
+                String(cString: sk_workspace_docked(native, tier, $0))
+            }
+            let desktop = (0..<sk_workspace_desktop_count(native, tier)).map {
+                String(cString: sk_workspace_desktop(native, tier, $0))
+            }
+            return LauncherLayout(dock: dock, desktop: desktop)
         }
+        layouts = WorkspaceLayouts(wide: readLayout("wide"), narrow: readLayout("narrow"))
     }
 
     public var snapshot: [String: Any] {
         [
             "mode": mode, "panes": panes.map { $0 as Any? ?? NSNull() }, "ratio": ratio, "recent": recent,
-            "dock": dock, "desktop": desktop,
+            "layouts": [
+                "wide": ["dock": layouts.wide.dock, "desktop": layouts.wide.desktop],
+                "narrow": ["dock": layouts.narrow.dock, "desktop": layouts.narrow.desktop],
+            ],
         ]
     }
 }
@@ -145,9 +217,7 @@ final class AccountSession {
     func apply(_ command: String, _ input: [String: Any], knownApps: Set<String>) throws {
         var candidate = preferences
         try candidate.workspace.apply(command, input, knownApps: knownApps)
-        if candidate.workspace.dock != preferences.workspace.dock
-            || candidate.workspace.desktop != preferences.workspace.desktop
-        {
+        if candidate.workspace.layouts != preferences.workspace.layouts {
             try save(candidate)
         } else {
             preferences = candidate

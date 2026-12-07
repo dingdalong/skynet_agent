@@ -78,13 +78,24 @@ export function validateUsername(rawUsername: string): string | undefined {
     return undefined;
 }
 
+export type LayoutTier = "wide" | "narrow";
+
+export interface LauncherLayout {
+    dock: string[];
+    desktop: string[];
+}
+
+export const DOCK_LIMITS: Record<LayoutTier, number> = {
+    wide: 8,
+    narrow: 4,
+};
+
 export interface Workspace {
     mode: "desktop" | "apps" | "overview";
     panes: (string | null)[];
     ratio: number;
     recent: string[];
-    dock: string[];
-    desktop: string[];
+    layouts: Record<LayoutTier, LauncherLayout>;
 }
 
 export interface HostAuthState {

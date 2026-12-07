@@ -619,6 +619,34 @@ describe("browser host saved state", () => {
             draft: "",
         });
     });
+
+    it("persists wide and narrow workspace layouts independently across logins", async () => {
+        const records = new Map<string, unknown>();
+        const first = await harness(tasks(), { records });
+        await first.open();
+        await first.host.command("undock", { appId: "agent", tier: "narrow" });
+        expect(first.host.snapshot().workspace.layouts.wide.dock).toEqual([
+            "agent",
+        ]);
+        expect(first.host.snapshot().workspace.layouts.narrow.dock).toEqual([]);
+        expect(first.host.snapshot().workspace.layouts.narrow.desktop).toEqual([
+            "agent",
+        ]);
+        first.host.gateway.close();
+
+        const second = await harness(tasks(), { records });
+        await second.open();
+        expect(second.host.snapshot().workspace.layouts.wide.dock).toEqual([
+            "agent",
+        ]);
+        expect(second.host.snapshot().workspace.layouts.narrow.dock).toEqual(
+            [],
+        );
+        expect(second.host.snapshot().workspace.layouts.narrow.desktop).toEqual(
+            ["agent"],
+        );
+        second.host.gateway.close();
+    });
 });
 
 describe("browser App Center catalog", () => {

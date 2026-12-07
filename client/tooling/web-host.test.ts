@@ -175,4 +175,80 @@ it("instantiates the browser workspace ABI and exercises UTF-8 IDs", async () =>
     expect(() =>
         engine.apply(desktop, "open", { appId: "未知" }, apps),
     ).toThrow();
+
+    // 两档布局独立维护与容量上限（wide <= 8, narrow <= 4）
+    const many = new Set([
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "a6",
+        "a7",
+        "a8",
+        "a9",
+    ]);
+    const derived = initialWorkspace(many, {
+        layouts: {
+            wide: {
+                dock: ["a1", "a2", "a3", "a4", "a5", "a6"],
+                desktop: ["a7", "a8", "a9"],
+            },
+        },
+    });
+    expect(derived.layouts.wide.dock).toEqual([
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "a6",
+    ]);
+    expect(derived.layouts.narrow.dock).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(derived.layouts.narrow.desktop).toEqual([
+        "a5",
+        "a6",
+        "a7",
+        "a8",
+        "a9",
+    ]);
+
+    expect(() =>
+        engine.apply(derived, "dock", { appId: "a5", tier: "narrow" }, many),
+    ).toThrow("Dock is full");
+    const reorderedNarrow = engine.apply(
+        derived,
+        "dock",
+        { appId: "a4", beforeAppId: "a1", tier: "narrow" },
+        many,
+    );
+    expect(reorderedNarrow.layouts.narrow.dock).toEqual([
+        "a4",
+        "a1",
+        "a2",
+        "a3",
+    ]);
+    expect(reorderedNarrow.layouts.wide.dock).toEqual(
+        derived.layouts.wide.dock,
+    );
+
+    const wide7 = engine.apply(
+        reorderedNarrow,
+        "dock",
+        { appId: "a7", tier: "wide" },
+        many,
+    );
+    const wide8 = engine.apply(
+        wide7,
+        "dock",
+        { appId: "a8", tier: "wide" },
+        many,
+    );
+    expect(wide8.layouts.wide.dock).toHaveLength(8);
+    expect(() =>
+        engine.apply(wide8, "dock", { appId: "a9", tier: "wide" }, many),
+    ).toThrow("Dock is full");
+    expect(() =>
+        engine.apply(wide8, "dock", { appId: "a9", tier: "tablet" }, many),
+    ).toThrow("Invalid layout tier");
 });

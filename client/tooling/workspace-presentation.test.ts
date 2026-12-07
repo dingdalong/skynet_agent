@@ -30,8 +30,10 @@ const split: Workspace = {
     panes: ["settings", "agent"],
     ratio: 2 / 3,
     recent: ["agent", "settings"],
-    dock: ["agent"],
-    desktop: ["settings"],
+    layouts: {
+        wide: { dock: ["agent"], desktop: ["settings"] },
+        narrow: { dock: ["agent"], desktop: ["settings"] },
+    },
 };
 
 const apps: AppSummary[] = [
