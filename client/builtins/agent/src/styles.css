@@ -2,6 +2,7 @@
     height: 100%;
     min-height: 0;
     overflow-anchor: none;
+    overscroll-behavior: contain;
 }
 .user-message {
     white-space: pre-wrap;
@@ -103,7 +104,8 @@
     .agent-chat:has(#agent-message :focus) .composer-options {
         display: none;
     }
-    .agent-chat:has(#agent-message :focus) .composer-drawer {
+    .agent-chat:has(#agent-message :focus)
+        .composer-drawer[data-project-selected="true"] {
         display: none;
     }
 }

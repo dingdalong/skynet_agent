@@ -35,8 +35,9 @@ export function StorageLimitSettings({
 
     const submit = (event: SubmitEvent<HTMLElement>) => {
         event.preventDefault();
-        const mib = Number(value);
-        if (!/^\d+$/.test(value) || mib < 1 || mib > 0xffffffff) {
+        const trimmed = value.trim();
+        const mib = Number(trimmed);
+        if (!/^\d+$/.test(trimmed) || mib < 1 || mib > 0xffffffff) {
             setValidation("请输入大于 0 且不超过 4294967295 的整数");
             input.current?.focus();
             return;
@@ -55,8 +56,9 @@ export function StorageLimitSettings({
                     ref={input}
                     label="个人存储上限（MiB）"
                     inputMode="numeric"
+                    enterKeyHint="done"
                     isRequired
-                    description={`部署默认值为 ${policy.default_limit_mib} MiB`}
+                    description={`部署默认值为 ${policy.default_limit_mib.toLocaleString("zh-CN")} MiB`}
                     value={value}
                     isReadOnly={busy}
                     onChange={(next) => {

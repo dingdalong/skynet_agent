@@ -23,7 +23,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { app } from "@skynet/app-sdk";
 import type { ChatSession } from "@skynet/agent-client/types";
-import type { ProjectGroup } from "./format";
+import { validateProjectDisplayName, type ProjectGroup } from "./format";
 
 function ActionsMenu({
     label,
@@ -103,9 +103,13 @@ export function ProjectActions({
 }) {
     const [dialog, setDialog] = useState<"edit" | "remove" | null>(null);
     const [name, setName] = useState("");
+    const [nameError, setNameError] = useState("");
     const project = group.metadata;
     const disabled = !online || !project;
-    const close = () => setDialog(null);
+    const close = () => {
+        setDialog(null);
+        setNameError("");
+    };
     const unavailable = !online ? "请先连接服务器" : "原目录不可用";
     const createLabel =
         group.project && online ? `在「${group.name}」中新建会话` : unavailable;
@@ -126,6 +130,7 @@ export function ProjectActions({
             isDisabled: disabled,
             onClick: () => {
                 setName(group.displayName);
+                setNameError("");
                 setDialog("edit");
             },
         },
@@ -168,9 +173,18 @@ export function ProjectActions({
                         <LayoutContent>
                             <TextInput
                                 label="项目名称"
+                                enterKeyHint="done"
                                 hasAutoFocus
                                 value={name}
-                                onChange={setName}
+                                onChange={(value) => {
+                                    setName(value);
+                                    if (nameError) setNameError("");
+                                }}
+                                status={
+                                    nameError
+                                        ? { type: "error", message: nameError }
+                                        : undefined
+                                }
                                 onKeyDown={(e) => {
                                     if (
                                         e.key === "Enter" &&
@@ -203,7 +217,11 @@ export function ProjectActions({
             <AlertDialog
                 isOpen={dialog === "remove"}
                 title={`移除项目「${group.name}」？`}
-                description={`此项目的全部 ${group.sessionCount} 个会话及草稿将永久删除。云端目录及其中的所有文件也将永久删除。`}
+                description={
+                    group.sessionCount > 0
+                        ? `此项目的全部 ${group.sessionCount.toLocaleString("zh-CN")} 个会话及草稿将永久删除。云端目录及其中的所有文件也将永久删除。`
+                        : "此项目的云端目录及其中的所有文件将永久删除。"
+                }
                 actionLabel="删除项目及云端文件"
                 cancelLabel="取消"
                 actionVariant="destructive"
@@ -222,10 +240,15 @@ export function ProjectActions({
         </>
     );
     function save() {
-        if (!project || !online || !name.trim()) return;
+        if (!project || !online) return;
+        const checked = validateProjectDisplayName(name);
+        if (checked.error) {
+            setNameError(checked.error);
+            return;
+        }
         void app.command("project.update", {
             project_id: project.id,
-            display_name: name.trim(),
+            display_name: checked.value,
         });
         close();
     }

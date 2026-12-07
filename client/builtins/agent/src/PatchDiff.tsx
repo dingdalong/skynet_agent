@@ -4,7 +4,9 @@ import {
     Icon,
     IconButton,
     ScrollableArea,
+    StackItem,
     Text,
+    Tooltip,
     VStack,
     VisuallyHidden,
     useClipboard,
@@ -12,6 +14,7 @@ import {
 } from "@astryxdesign/core";
 import { tokenize, type TokenLine } from "@astryxdesign/core/CodeBlock";
 import { Fragment, type CSSProperties } from "react";
+import { truncatePathMiddle } from "./format";
 import type { AppliedPatchFile } from "./patch";
 
 export function PatchCopyButton({
@@ -29,6 +32,7 @@ export function PatchCopyButton({
             tooltip={isCopied ? "已复制" : "复制补丁"}
             variant="ghost"
             size="sm"
+            style={{ flexShrink: 0 }}
             icon={<Icon icon={isCopied ? "check" : "copy"} size="sm" />}
             onClick={() => {
                 void copy(text).then((copied) => {
@@ -75,6 +79,7 @@ function highlighted(text: string, tokens: TokenLine | undefined) {
 
 export function AppliedPatchDiff({ file }: { file: AppliedPatchFile }) {
     const title = file.move_to ? `${file.path} → ${file.move_to}` : file.path;
+    const displayTitle = truncatePathMiddle(title);
     const language =
         /\.([a-z\d]+)$/i.exec(file.move_to || file.path)?.[1]?.toLowerCase() ??
         "plaintext";
@@ -104,23 +109,49 @@ export function AppliedPatchDiff({ file }: { file: AppliedPatchFile }) {
                 gap={2}
                 className="agent-diff-header"
             >
-                <HStack vAlign="center" gap={1.5} className="agent-diff-title">
-                    <Text type="supporting" maxLines={1} wordBreak="break-all">
-                        {title}
+                <HStack
+                    vAlign="center"
+                    gap={1.5}
+                    className="agent-diff-title"
+                    style={{ flex: 1, minWidth: 0 }}
+                >
+                    <StackItem size="fill" style={{ minWidth: 0 }}>
+                        <Tooltip
+                            content={title}
+                            isEnabled={displayTitle !== title}
+                            hasHoverIndication={false}
+                        >
+                            <Text
+                                type="supporting"
+                                maxLines={1}
+                                hasTruncateTooltip={displayTitle === title}
+                                wordBreak="break-all"
+                            >
+                                {displayTitle}
+                            </Text>
+                        </Tooltip>
+                    </StackItem>
+                    <Text
+                        type="supporting"
+                        hasTabularNumbers
+                        style={{
+                            color: "var(--color-text-success)",
+                            flexShrink: 0,
+                            whiteSpace: "nowrap",
+                        }}
+                    >
+                        +{file.additions.toLocaleString("zh-CN")}
                     </Text>
                     <Text
                         type="supporting"
                         hasTabularNumbers
-                        style={{ color: "var(--color-text-success)" }}
+                        style={{
+                            color: "var(--color-text-error)",
+                            flexShrink: 0,
+                            whiteSpace: "nowrap",
+                        }}
                     >
-                        +{file.additions}
-                    </Text>
-                    <Text
-                        type="supporting"
-                        hasTabularNumbers
-                        style={{ color: "var(--color-text-error)" }}
-                    >
-                        -{file.deletions}
+                        -{file.deletions.toLocaleString("zh-CN")}
                     </Text>
                 </HStack>
                 {file.copyText && (
@@ -130,6 +161,7 @@ export function AppliedPatchDiff({ file }: { file: AppliedPatchFile }) {
             {file.hunks.length ? (
                 <ScrollableArea
                     axis="both"
+                    overscroll="contain"
                     label={`${title} 的文件差异`}
                     className="agent-diff-scroll"
                 >

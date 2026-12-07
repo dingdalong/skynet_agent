@@ -63,7 +63,10 @@ export function Connection({
                     />
                 }
                 content={
-                    <LayoutContent isScrollable>
+                    <LayoutContent
+                        isScrollable
+                        style={{ overscrollBehavior: "contain" }}
+                    >
                         <VStack gap={4}>
                             <Card variant="muted" padding={3}>
                                 <VStack gap={3}>
@@ -121,11 +124,24 @@ export function Connection({
                                     </HStack>
                                     <MetadataList label={{ position: "top" }}>
                                         <MetadataListItem label="当前账号">
-                                            {state.configuration.username ||
-                                                "未登录"}
+                                            <Text
+                                                data-selectable="true"
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
+                                                {state.configuration.username ||
+                                                    "未登录"}
+                                            </Text>
                                         </MetadataListItem>
                                         <MetadataListItem label="服务器地址">
-                                            <Text type="code">
+                                            <Text
+                                                type="code"
+                                                data-selectable="true"
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
                                                 {state.configuration.url ||
                                                     "未配置"}
                                             </Text>

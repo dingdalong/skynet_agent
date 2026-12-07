@@ -17,12 +17,17 @@ import {
     Text,
     type ChatComposerInputHandle,
 } from "@astryxdesign/core";
+import { useMediaQuery } from "@astryxdesign/core/hooks";
 import { ArrowPathIcon, CpuChipIcon } from "@heroicons/react/24/outline";
 import { ProjectPicker } from "./ProjectPicker";
 import {
+    MAX_MESSAGE_BYTES,
+    MESSAGE_BYTES_WARNING_THRESHOLD,
+    clampUtf8Bytes,
     creatingProject,
     draftProject,
     isSending,
+    utf8ByteLength,
 } from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
 import type { Json } from "@skynet/contracts";
@@ -75,7 +80,8 @@ export function Composer({
         (item) => item.name === "AgentSessionModelSetReq",
     );
     const online = state.connection.status === "online";
-    const coarsePointer = matchMedia("(pointer: coarse)").matches;
+    const coarsePointer = useMediaQuery("(pointer: coarse)");
+    const draftBytes = utf8ByteLength(draft);
     const modelAvailable = state.models.some(
         (model) => model.id === (session?.model_id || state.defaultModelId),
     );
@@ -88,7 +94,8 @@ export function Composer({
         !sending &&
         (!!session || (!!project && !creating)) &&
         !active &&
-        !!draft.trim();
+        !!draft.trim() &&
+        draftBytes <= MAX_MESSAGE_BYTES;
     const composerStatus =
         online && !state.models.length
             ? {
@@ -113,12 +120,17 @@ export function Composer({
                             ? "正在创建云端项目，请稍候…"
                             : "请先在上方选择或新建云端项目，再发送消息。",
                     }
-                  : draft.length >= 30_000
+                  : draftBytes > MAX_MESSAGE_BYTES
                     ? {
-                          type: "warning" as const,
-                          message: `输入字数已接近上限（${draft.length.toLocaleString()} / 32,000）`,
+                          type: "error" as const,
+                          message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${MAX_MESSAGE_BYTES.toLocaleString("zh-CN")} 字节）`,
                       }
-                    : undefined;
+                    : draftBytes >= MESSAGE_BYTES_WARNING_THRESHOLD
+                      ? {
+                            type: "warning" as const,
+                            message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${MAX_MESSAGE_BYTES.toLocaleString("zh-CN")} 字节）`,
+                        }
+                      : undefined;
     const currentModelId =
         changingModel?.text || session?.model_id || state.defaultModelId;
     const currentModel = state.models.find(
@@ -148,7 +160,7 @@ export function Composer({
         }
     }
     function changeDraft(value: string) {
-        const text = value.slice(0, 32_000);
+        const text = clampUtf8Bytes(value, MAX_MESSAGE_BYTES);
         if (text !== value) {
             const editable =
                 editorRoot.current?.querySelector("[contenteditable]");
@@ -169,7 +181,7 @@ export function Composer({
                 inputHandle.current?.focus();
             },
             applyDraft: (text: string) => {
-                const clipped = text.slice(0, 32_000);
+                const clipped = clampUtf8Bytes(text, MAX_MESSAGE_BYTES);
                 setDraft(clipped);
                 void send("draft.set", {
                     target: state.selectedId,
@@ -193,7 +205,10 @@ export function Composer({
         <ChatComposer
             drawer={
                 !session ? (
-                    <ChatComposerDrawer className="composer-drawer">
+                    <ChatComposerDrawer
+                        className="composer-drawer"
+                        data-project-selected={project ? "true" : "false"}
+                    >
                         <ProjectPicker
                             state={state}
                             send={send}
@@ -244,7 +259,12 @@ export function Composer({
                 />
             }
             footerActions={
-                <HStack className="composer-options" gap={1} wrap="wrap">
+                <HStack
+                    className="composer-options"
+                    gap={1}
+                    wrap="wrap"
+                    style={{ minWidth: 0, maxWidth: "100%" }}
+                >
                     <DropdownMenu
                         presentation="adaptive"
                         placement="above"
@@ -272,7 +292,7 @@ export function Composer({
                             ),
                             size: "sm",
                             variant: "ghost",
-                            tooltip: modelDisabledMessage,
+                            tooltip: modelDisabledMessage ?? currentModel?.name,
                             isLoading: !!changingModel,
                             isDisabled:
                                 !!session?.read_only ||

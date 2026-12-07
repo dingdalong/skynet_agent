@@ -19,8 +19,11 @@ import type {
     ChatSession,
 } from "../packages/agent-client/src/types";
 import {
+    MAX_MESSAGE_BYTES,
     activeCloudProjects,
+    clampUtf8Bytes,
     draftProject,
+    utf8ByteLength,
 } from "../packages/agent-client/src/selectors";
 import type { Json, Transition } from "@skynet/contracts";
 
@@ -1214,5 +1217,48 @@ describe("Agent actor", () => {
             thirdId,
         );
         expect(client.state.connection.status).toBe("online");
+    });
+
+    it("enforces the 20,000 UTF-8 byte message limit without splitting grapheme clusters", () => {
+        const client = new Client();
+        client.login([]);
+        client.command("project.select", { id: "演示", draftVersion: 0 });
+
+        // 7,000 个汉字在 UTF-16 里只有 7,000 长度，但 UTF-8 占 21,000 字节，必须被拦截。
+        const encoder = new TextEncoder();
+        for (const sample of ["", "abc", "éα", "汉字", "🚀", "👨‍👩‍👧‍👦", "\ud800"]) {
+            expect(utf8ByteLength(sample)).toBe(encoder.encode(sample).length);
+        }
+        const overLimitChinese = "汉".repeat(7_000);
+        expect(overLimitChinese.length).toBe(7_000);
+        expect(utf8ByteLength(overLimitChinese)).toBe(21_000);
+        client.command("draft.set", { target: "", text: overLimitChinese });
+        expect(client.state.error).toContain("20000 字节");
+        expect(client.state.drafts[""]).toBe("");
+        client.command("error.dismiss");
+        client.command("chat.send", { target: "", text: overLimitChinese });
+        expect(client.state.error).toContain("20000 字节");
+        expect(client.pending("AgentChatReq")).toBeUndefined();
+
+        // 截断工具应严格落在 20,000 字节以内，且不把多码点 emoji 切成半截。
+        const family = "👨‍👩‍👧‍👦";
+        const clampedChinese = clampUtf8Bytes(
+            overLimitChinese,
+            MAX_MESSAGE_BYTES,
+        );
+        expect(utf8ByteLength(clampedChinese)).toBeLessThanOrEqual(
+            MAX_MESSAGE_BYTES,
+        );
+        expect(clampedChinese.length).toBe(6_666);
+
+        const clampedEmoji = clampUtf8Bytes(
+            `${"a".repeat(19_990)}${family}`,
+            MAX_MESSAGE_BYTES,
+        );
+        expect(utf8ByteLength(clampedEmoji)).toBe(19_990);
+        expect(clampedEmoji.endsWith("a")).toBe(true);
+
+        client.command("draft.set", { target: "", text: clampedChinese });
+        expect(client.state.drafts[""]).toBe(clampedChinese);
     });
 });

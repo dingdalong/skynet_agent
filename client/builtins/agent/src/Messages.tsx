@@ -19,8 +19,10 @@ import {
     MetadataList,
     MetadataListItem,
     Spinner,
+    StackItem,
     Text,
     Timestamp,
+    Tooltip,
     VStack,
     useClipboard,
     useToast,
@@ -39,17 +41,22 @@ import type {
 import {
     assistantParts,
     assistantSteps,
+    isValidTimestampMs,
     presentToolCall,
+    truncatePathMiddle,
     type AssistantPart,
     type ToolCallPresentation,
 } from "./format";
 import type { PatchFile } from "./patch";
 import { AppliedPatchDiff, PatchCopyButton } from "./PatchDiff";
 
+const CHANGED_FILES_PAGE_SIZE = 24;
+
 const safeContent: Partial<MarkdownComponents> = {
     link: ({ href, children }) => (
         <Text>
-            {children} ({href})
+            {children}
+            {href?.trim() ? ` (${href.trim()})` : ""}
         </Text>
     ),
     image: ({ alt }) => <Text>{alt || "图片"}</Text>,
@@ -95,20 +102,41 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
 
 function PatchFileDiff({ file }: { file: PatchFile }) {
     const title = file.moveTo ? `${file.path} → ${file.moveTo}` : file.path;
+    const displayTitle = truncatePathMiddle(title);
     const copyButton = <PatchCopyButton title={title} text={file.patch} />;
     if (!file.code) {
         return (
-            <Card variant="muted" padding={2}>
-                <HStack vAlign="center" gap={2}>
-                    <Text type="code">{title}</Text>
-                    <Text type="supporting" color="secondary">
-                        {file.operation === "Delete"
-                            ? "删除文件"
-                            : file.moveTo
-                              ? "移动文件"
-                              : "新建空文件"}
-                    </Text>
-                    {copyButton}
+            <Card variant="muted" padding={2} width="100%">
+                <HStack vAlign="center" gap={2} width="100%">
+                    <StackItem size="fill" style={{ minWidth: 0 }}>
+                        <Tooltip
+                            content={title}
+                            isEnabled={displayTitle !== title}
+                            hasHoverIndication={false}
+                        >
+                            <Text
+                                type="code"
+                                maxLines={1}
+                                hasTruncateTooltip={displayTitle === title}
+                            >
+                                {displayTitle}
+                            </Text>
+                        </Tooltip>
+                    </StackItem>
+                    <HStack gap={1.5} vAlign="center" style={{ flexShrink: 0 }}>
+                        <Text
+                            type="supporting"
+                            color="secondary"
+                            style={{ whiteSpace: "nowrap" }}
+                        >
+                            {file.operation === "Delete"
+                                ? "删除文件"
+                                : file.moveTo
+                                  ? "移动文件"
+                                  : "新建空文件"}
+                        </Text>
+                        {copyButton}
+                    </HStack>
                 </HStack>
             </Card>
         );
@@ -116,19 +144,33 @@ function PatchFileDiff({ file }: { file: PatchFile }) {
     const language = /\.([a-z\d]+)$/i.exec(file.moveTo ?? file.path)?.[1];
     return (
         <CodeBlock
-            title={title}
+            title={displayTitle}
             language={language?.toLowerCase()}
             hasLanguageLabel={false}
             hasLineNumbers={file.operation === "Add"}
             isDiff
             hasCopyButton={false}
             endContent={
-                <HStack vAlign="center" gap={2}>
+                <HStack vAlign="center" gap={2} style={{ flexShrink: 0 }}>
                     {file.additions > 0 && (
-                        <Badge variant="success" label={`+${file.additions}`} />
+                        <Badge
+                            variant="success"
+                            label={`+${file.additions.toLocaleString("zh-CN")}`}
+                            style={{
+                                flexShrink: 0,
+                                fontVariantNumeric: "tabular-nums",
+                            }}
+                        />
                     )}
                     {file.deletions > 0 && (
-                        <Badge variant="error" label={`−${file.deletions}`} />
+                        <Badge
+                            variant="error"
+                            label={`−${file.deletions.toLocaleString("zh-CN")}`}
+                            style={{
+                                flexShrink: 0,
+                                fontVariantNumeric: "tabular-nums",
+                            }}
+                        />
                     )}
                     {copyButton}
                 </HStack>
@@ -151,6 +193,12 @@ function ToolDetails({
     tool: ToolCall;
     presentation: ToolCallPresentation;
 }) {
+    const [changedLimit, setChangedLimit] = useState(CHANGED_FILES_PAGE_SIZE);
+    const visibleChangedFiles = tool.changed_files.slice(0, changedLimit);
+    const remainingChangedFiles = Math.max(
+        0,
+        tool.changed_files.length - visibleChangedFiles.length,
+    );
     return (
         <VStack gap={3}>
             <MetadataList label={{ position: "start", width: "5em" }}>
@@ -168,7 +216,9 @@ function ToolDetails({
                 )}
                 {tool.working_directory && (
                     <MetadataListItem label="工作目录">
-                        <Text type="code">{tool.working_directory}</Text>
+                        <Text type="code" style={{ overflowWrap: "anywhere" }}>
+                            {tool.working_directory}
+                        </Text>
                     </MetadataListItem>
                 )}
                 {presentation.permission && (
@@ -217,11 +267,29 @@ function ToolDetails({
                     tool.changed_files.length > 0 && (
                         <MetadataListItem label="修改文件">
                             <VStack gap={1}>
-                                {tool.changed_files.map((file) => (
-                                    <Text type="code" key={file}>
+                                {visibleChangedFiles.map((file) => (
+                                    <Text
+                                        type="code"
+                                        key={file}
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
                                         {file}
                                     </Text>
                                 ))}
+                                {remainingChangedFiles > 0 && (
+                                    <Button
+                                        label={`显示更多（剩余 ${remainingChangedFiles.toLocaleString("zh-CN")} 个）`}
+                                        variant="ghost"
+                                        size="sm"
+                                        onClick={() =>
+                                            setChangedLimit(
+                                                (current) =>
+                                                    current +
+                                                    CHANGED_FILES_PAGE_SIZE,
+                                            )
+                                        }
+                                    />
+                                )}
                             </VStack>
                         </MetadataListItem>
                     )}
@@ -368,10 +436,11 @@ export function MessageRow({
                 )}
             </HStack>
         ) : undefined;
-    const metadata = (message.created_at > 0 || footer) && (
+    const hasValidTimestamp = isValidTimestampMs(message.created_at);
+    const metadata = (hasValidTimestamp || footer) && (
         <ChatMessageMetadata
             timestamp={
-                message.created_at > 0 && (
+                hasValidTimestamp && (
                     <Timestamp
                         value={message.created_at / 1000}
                         format="time"

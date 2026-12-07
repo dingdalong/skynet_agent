@@ -179,6 +179,8 @@ function Agent() {
                 <Center axis="both" height="100%" padding={6}>
                     {snapshot?.error ? (
                         <EmptyState
+                            data-selectable="true"
+                            style={{ width: "100%", overflowWrap: "anywhere" }}
                             icon={
                                 <Icon
                                     icon={ExclamationTriangleIcon}
@@ -342,6 +344,7 @@ function Agent() {
                                         error ? "需要处理" : "发送结果未确认"
                                     }
                                     description={error || state.notice}
+                                    data-selectable="true"
                                     isDismissable
                                     dismissLabel="关闭提示"
                                     onDismiss={() => {

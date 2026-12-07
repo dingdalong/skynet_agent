@@ -64,6 +64,7 @@ export function WelcomeView({
             <EmptyState
                 isCompact={!wide}
                 role="status"
+                style={{ width: "100%", overflowWrap: "anywhere" }}
                 icon={
                     <StatusDot
                         variant={connection.dotVariant}
@@ -93,9 +94,18 @@ export function WelcomeView({
             style={{ maxWidth: 680, marginInline: "auto" }}
             padding={wide ? 4 : 2}
         >
-            <VStack gap={2} hAlign="center">
+            <VStack
+                gap={2}
+                hAlign="center"
+                width="100%"
+                style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
+            >
                 <Icon icon={SparklesIcon} size="lg" color="accent" />
-                <Heading level={2} justify="center">
+                <Heading
+                    level={2}
+                    justify="center"
+                    style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
+                >
                     与 Agent 开始一个新任务
                 </Heading>
                 <Text
@@ -103,6 +113,7 @@ export function WelcomeView({
                     color="secondary"
                     justify="center"
                     className="agent-welcome-subtitle"
+                    style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
                 >
                     选个模板，或直接描述你的任务
                 </Text>
@@ -110,12 +121,14 @@ export function WelcomeView({
                     gap={1.5}
                     hAlign="center"
                     wrap="wrap"
+                    width="100%"
                     className="agent-welcome-badges"
                 >
                     {modelName && (
                         <Badge
                             variant="neutral"
                             label={`模型 · ${modelName}`}
+                            style={{ maxWidth: "100%" }}
                         />
                     )}
                 </HStack>

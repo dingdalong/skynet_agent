@@ -146,15 +146,21 @@ export function ProjectPicker({
             setPendingCreate(null);
         }
     }
+    const selectedLabel =
+        options.find((item) => item.id === id)?.label ?? "选择项目";
     return (
-        <HStack gap={1} wrap="wrap" vAlign="center">
+        <HStack
+            gap={1}
+            wrap="wrap"
+            vAlign="center"
+            style={{ minWidth: 0, maxWidth: "100%" }}
+        >
             <DropdownMenu
                 presentation="adaptive"
                 placement="above"
                 button={{
-                    label:
-                        options.find((item) => item.id === id)?.label ??
-                        "选择项目",
+                    label: selectedLabel,
+                    tooltip: id ? selectedLabel : undefined,
                     icon: (
                         <Icon icon={FolderIcon} size="sm" color="secondary" />
                     ),
@@ -218,6 +224,7 @@ export function ProjectPicker({
                                 <TextInput
                                     label="项目名称"
                                     placeholder="例如：演示项目"
+                                    enterKeyHint="done"
                                     hasAutoFocus
                                     isDisabled={submitting}
                                     value={name}

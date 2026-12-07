@@ -104,9 +104,16 @@ export function ModelProviderSettings({
     const normalized = normalizedAddress(address);
     const needsKey =
         !settings.api_key_configured || normalized !== settings.base_url;
-    const options = models
-        .filter((item) => item.id)
-        .map((item) => ({ value: item.id, label: item.name || item.id }));
+    const options = (() => {
+        const seen = new Set<string>();
+        const list: { value: string; label: string }[] = [];
+        for (const item of models) {
+            if (!item.id || seen.has(item.id)) continue;
+            seen.add(item.id);
+            list.push({ value: item.id, label: item.name || item.id });
+        }
+        return list;
+    })();
 
     function edit(row: number, field: "id" | "name", value: string) {
         const old = models.find((item) => item.row === row)!;
@@ -198,6 +205,9 @@ export function ModelProviderSettings({
                     label="API Key"
                     type="password"
                     autoComplete="new-password"
+                    autoCapitalize="none"
+                    hasAutoCorrect={false}
+                    hasSpellCheck={false}
                     value={key}
                     onChange={setKey}
                     isRequired={needsKey}
@@ -277,6 +287,7 @@ export function ModelProviderSettings({
                         status="error"
                         title="请检查模型服务配置"
                         description={error}
+                        data-selectable="true"
                     />
                 )}
                 <HStack gap={2} wrap="wrap">

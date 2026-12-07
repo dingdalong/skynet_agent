@@ -19,13 +19,17 @@ import {
     directoryBasename,
     formatStorageBytes,
     groupSessionsByProject,
+    isValidTimestampMs,
     messageDateLabel,
     presentToolCall,
     projectGroupStatusKind,
     sessionStatusKind,
     shouldShowDateDivider,
     sortSessions,
+    truncateLine,
+    truncatePathMiddle,
     validateCloudProjectName,
+    validateProjectDisplayName,
 } from "../builtins/agent/src/format";
 import { parseApplyPatch } from "../builtins/agent/src/patch";
 
@@ -33,6 +37,9 @@ it("formats occupied bytes and the cloud creation threshold in matching units", 
     expect(formatStorageBytes(0)).toBe("0 B");
     expect(formatStorageBytes(1536)).toBe("1.5 KiB");
     expect(formatStorageBytes(10 * 1024 ** 3)).toBe("10 GiB");
+    expect(formatStorageBytes(-1)).toBe("—");
+    expect(formatStorageBytes(Number.NaN)).toBe("—");
+    expect(formatStorageBytes(Number.POSITIVE_INFINITY)).toBe("—");
 });
 
 function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
@@ -946,5 +953,38 @@ describe("agent UI presentation helpers", () => {
         expect(html).toContain("支持图片输入");
         const checkedMatches = html.match(/type="checkbox"[^>]*checked/g) ?? [];
         expect(checkedMatches).toHaveLength(1);
+    });
+
+    it("truncates emoji lines safely, middle-truncates deep paths keeping filename, and validates rename byte limits", () => {
+        expect(truncateLine("🚀".repeat(10), 5)).toBe("🚀🚀🚀🚀…");
+        expect(truncateLine("👨‍👩‍👧‍👦".repeat(4), 3)).toBe("👨‍👩‍👧‍👦👨‍👩‍👧‍👦…");
+
+        const deep =
+            "client/packages/workspace/src/nested/deep/components/WorkspaceLayoutController.tsx";
+        const middle = truncatePathMiddle(deep, 42);
+        expect(middle).toContain("…");
+        expect(middle.endsWith("/WorkspaceLayoutController.tsx")).toBe(true);
+
+        const move = truncatePathMiddle(
+            "packages/very-long-old-directory/OldController.tsx → packages/very-long-new-directory/NewController.tsx",
+            48,
+        );
+        expect(move).toContain(" → ");
+        expect(move).toContain("NewController.tsx");
+
+        expect(validateProjectDisplayName("  正常项目  ")).toEqual({
+            value: "正常项目",
+            error: "",
+        });
+        expect(validateProjectDisplayName("   ").error).toContain("请输入");
+        expect(validateProjectDisplayName("a\nb").error).toContain("控制字符");
+        expect(validateProjectDisplayName("汉".repeat(86)).error).toContain(
+            "255 字节",
+        );
+
+        expect(isValidTimestampMs(0)).toBe(false);
+        expect(isValidTimestampMs(123)).toBe(false);
+        expect(isValidTimestampMs(Number.NaN)).toBe(false);
+        expect(isValidTimestampMs(now)).toBe(true);
     });
 });

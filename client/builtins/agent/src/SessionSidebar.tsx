@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+    type ComponentProps,
+} from "react";
 import {
     Button,
     ClickableCard,
@@ -20,11 +26,13 @@ import {
     Text,
     TextInput,
     ToggleButton,
+    Tooltip,
     VStack,
 } from "@astryxdesign/core";
 import {
     CloudIcon,
     Cog6ToothIcon,
+    EllipsisHorizontalIcon,
     SignalIcon,
     SparklesIcon,
 } from "@heroicons/react/24/outline";
@@ -41,7 +49,28 @@ import {
 import { ProjectActions, SessionActions } from "./SidebarActions";
 
 const VISIBLE_SESSIONS_LIMIT = 5;
+const COLLAPSED_SESSIONS_LIMIT = 12;
 const VISIBLE_PROJECTS_LIMIT = 20;
+
+function TitledSideNavItem({
+    showTooltip,
+    ...props
+}: ComponentProps<typeof SideNavItem> & { showTooltip: boolean }) {
+    const itemRef = useRef<HTMLElement>(null);
+    return (
+        <>
+            <SideNavItem ref={itemRef} {...props} />
+            <Tooltip
+                anchorRef={itemRef}
+                content={props.label}
+                isEnabled={showTooltip && props.label.length >= 12}
+                hasHoverIndication={false}
+                placement="end"
+                touchTrigger="none"
+            />
+        </>
+    );
+}
 
 interface SidebarSharedProps {
     state: AgentState;
@@ -55,7 +84,7 @@ interface SidebarSharedProps {
 function sessionEndIndicator(chat: ChatSession) {
     const status = sessionStatusKind(chat);
     if (status === "running") {
-        return <StatusDot variant="accent" isPulsing label="任务运行中" />;
+        return <StatusDot variant="accent" label="任务运行中" />;
     }
     if (status === "error") {
         return <StatusDot variant="error" label="最近任务失败" />;
@@ -74,9 +103,7 @@ function sessionEndIndicator(chat: ChatSession) {
 function projectGroupEndIndicator(sessions: ChatSession[]) {
     const status = projectGroupStatusKind(sessions);
     if (status === "running") {
-        return (
-            <StatusDot variant="accent" isPulsing label="包含运行中的任务" />
-        );
+        return <StatusDot variant="accent" label="包含运行中的任务" />;
     }
     if (status === "error") {
         return <StatusDot variant="error" label="包含失败的任务" />;
@@ -96,6 +123,7 @@ function SessionGroups({
     onClearQuery,
     onSelectSession,
     onCreateSessionInProject,
+    onExpandSidebar,
     isCollapsed,
 }: {
     sessions: ChatSession[];
@@ -106,6 +134,7 @@ function SessionGroups({
     onClearQuery: () => void;
     onSelectSession: (sessionId: string) => void;
     onCreateSessionInProject: (project: string) => void;
+    onExpandSidebar?: () => void;
     isCollapsed: boolean;
 }) {
     const filteredSessions = useMemo(
@@ -244,10 +273,8 @@ function SessionGroups({
     }
 
     const limitProjects =
-        !searching &&
-        !isCollapsed &&
-        !showAllProjects &&
-        groups.length > VISIBLE_PROJECTS_LIMIT;
+        groups.length > VISIBLE_PROJECTS_LIMIT &&
+        (isCollapsed || (!searching && !showAllProjects));
     const visibleGroups = limitProjects
         ? groups.slice(0, VISIBLE_PROJECTS_LIMIT)
         : groups;
@@ -260,11 +287,11 @@ function SessionGroups({
                 const isGroupExpanded = searching
                     ? !searchCollapsed[group.key]
                     : !!expanded[group.key];
-                const showAll =
-                    searching || isCollapsed || !!expandedLists[group.key];
-                const visibleSessions = showAll
-                    ? group.sessions
-                    : group.sessions.slice(0, VISIBLE_SESSIONS_LIMIT);
+                const visibleSessions = isCollapsed
+                    ? group.sessions.slice(0, COLLAPSED_SESSIONS_LIMIT)
+                    : searching || !!expandedLists[group.key]
+                      ? group.sessions
+                      : group.sessions.slice(0, VISIBLE_SESSIONS_LIMIT);
                 const hiddenCount =
                     group.sessions.length - visibleSessions.length;
                 const canToggleLimit =
@@ -278,9 +305,10 @@ function SessionGroups({
                     (!isGroupExpanded || isCollapsed);
                 const groupProject = group.project;
                 return (
-                    <SideNavItem
+                    <TitledSideNavItem
                         key={group.key}
                         label={group.name}
+                        showTooltip={!isCollapsed}
                         isSelected={isDraftSelected || isCollapsedActive}
                         icon={CloudIcon}
                         endContent={
@@ -330,32 +358,65 @@ function SessionGroups({
                     >
                         {hasSessions
                             ? [
-                                  ...visibleSessions.map((chat) => (
-                                      <SideNavItem
-                                          key={chat.session.id}
-                                          label={chat.session.title || "新会话"}
-                                          isSelected={
-                                              chat.session.id === selectedId
-                                          }
-                                          actions={
-                                              !isCollapsed ? (
-                                                  <SessionActions
-                                                      chat={chat}
-                                                      online={
-                                                          state.connection
-                                                              .status ===
-                                                              "online" &&
-                                                          !state.syncing
-                                                      }
-                                                  />
-                                              ) : undefined
-                                          }
-                                          endContent={sessionEndIndicator(chat)}
-                                          onClick={() =>
-                                              onSelectSession(chat.session.id)
-                                          }
-                                      />
-                                  )),
+                                  ...visibleSessions.map((chat) => {
+                                      const sessionTitle =
+                                          chat.session.title || "新会话";
+                                      return (
+                                          <TitledSideNavItem
+                                              key={chat.session.id}
+                                              label={sessionTitle}
+                                              showTooltip={!isCollapsed}
+                                              isSelected={
+                                                  chat.session.id === selectedId
+                                              }
+                                              actions={
+                                                  !isCollapsed ? (
+                                                      <SessionActions
+                                                          chat={chat}
+                                                          online={
+                                                              state.connection
+                                                                  .status ===
+                                                                  "online" &&
+                                                              !state.syncing
+                                                          }
+                                                      />
+                                                  ) : undefined
+                                              }
+                                              endContent={sessionEndIndicator(
+                                                  chat,
+                                              )}
+                                              onClick={() =>
+                                                  onSelectSession(
+                                                      chat.session.id,
+                                                  )
+                                              }
+                                          />
+                                      );
+                                  }),
+                                  ...(isCollapsed && hiddenCount > 0
+                                      ? [
+                                            <SideNavItem
+                                                key={`${group.key}:expand-sidebar`}
+                                                label="展开侧栏查看全部"
+                                                endContent={
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                        hasTabularNumbers
+                                                    >
+                                                        +
+                                                        {hiddenCount.toLocaleString(
+                                                            "zh-CN",
+                                                        )}
+                                                    </Text>
+                                                }
+                                                onClick={(event) => {
+                                                    event.stopPropagation();
+                                                    onExpandSidebar?.();
+                                                }}
+                                            />,
+                                        ]
+                                      : []),
                                   ...(canToggleLimit
                                       ? [
                                             <SideNavItem
@@ -370,8 +431,12 @@ function SessionGroups({
                                                         <Text
                                                             type="supporting"
                                                             color="secondary"
+                                                            hasTabularNumbers
                                                         >
-                                                            +{hiddenCount}
+                                                            +
+                                                            {hiddenCount.toLocaleString(
+                                                                "zh-CN",
+                                                            )}
                                                         </Text>
                                                     ) : undefined
                                                 }
@@ -390,19 +455,33 @@ function SessionGroups({
                                       : []),
                               ]
                             : undefined}
-                    </SideNavItem>
+                    </TitledSideNavItem>
                 );
             })}
             {hiddenProjectCount > 0 && (
                 <SideNavItem
                     key="projects:more"
-                    label="展开更多项目"
-                    endContent={
-                        <Text type="supporting" color="secondary">
-                            +{hiddenProjectCount}
-                        </Text>
+                    icon={isCollapsed ? EllipsisHorizontalIcon : undefined}
+                    label={
+                        isCollapsed
+                            ? `展开侧栏查看其余 ${hiddenProjectCount.toLocaleString("zh-CN")} 个项目`
+                            : "展开更多项目"
                     }
-                    onClick={() => setShowAllProjects(true)}
+                    endContent={
+                        !isCollapsed ? (
+                            <Text
+                                type="supporting"
+                                color="secondary"
+                                hasTabularNumbers
+                            >
+                                +{hiddenProjectCount.toLocaleString("zh-CN")}
+                            </Text>
+                        ) : undefined
+                    }
+                    onClick={() => {
+                        if (isCollapsed) onExpandSidebar?.();
+                        else setShowAllProjects(true);
+                    }}
                 />
             )}
             {showAllProjects &&
@@ -436,8 +515,8 @@ function SidebarFilterBar({
 }) {
     if (!hasProjects) return null;
     return (
-        <HStack gap={1.5} vAlign="center" width="100%">
-            <StackItem size="fill">
+        <HStack gap={1.5} vAlign="center" wrap="wrap" width="100%">
+            <StackItem size="fill" style={{ minWidth: 0 }}>
                 <TextInput
                     type="search"
                     label="搜索项目或会话"
@@ -446,6 +525,7 @@ function SidebarFilterBar({
                     placeholder="搜索项目或会话…"
                     startIcon="search"
                     hasClear
+                    enterKeyHint="search"
                     width="100%"
                     value={searchQuery}
                     onChange={onSearchChange}
@@ -453,9 +533,13 @@ function SidebarFilterBar({
             </StackItem>
             {(runningCount > 0 || runningOnly) && (
                 <ToggleButton
-                    label={`运行中 ${runningCount}`}
+                    label={`运行中 ${runningCount.toLocaleString("zh-CN")}`}
                     size="sm"
                     isPressed={runningOnly}
+                    style={{
+                        flexShrink: 0,
+                        fontVariantNumeric: "tabular-nums",
+                    }}
                     onPressedChange={onRunningOnlyChange}
                 />
             )}
@@ -551,7 +635,7 @@ export function SessionSideNav({
                     heading="Agent"
                     subheading={
                         sessions.length
-                            ? `${sessions.length} 个会话`
+                            ? `${sessions.length.toLocaleString("zh-CN")} 个会话`
                             : undefined
                     }
                     icon={<Icon icon={SparklesIcon} size="md" />}
@@ -625,6 +709,7 @@ export function SessionSideNav({
                 }}
                 onSelectSession={onSelectSession}
                 onCreateSessionInProject={onCreateSessionInProject}
+                onExpandSidebar={() => onCollapsedChange(false)}
                 isCollapsed={isCollapsed}
             />
         </SideNav>
@@ -673,7 +758,7 @@ export function SessionDrawer({
                         title="会话列表"
                         subtitle={
                             sessions.length
-                                ? `${sessions.length} 个会话`
+                                ? `${sessions.length.toLocaleString("zh-CN")} 个会话`
                                 : undefined
                         }
                         hasDivider
@@ -681,7 +766,7 @@ export function SessionDrawer({
                     />
                 }
                 content={
-                    <LayoutContent>
+                    <LayoutContent style={{ overscrollBehavior: "contain" }}>
                         <VStack gap={3}>
                             <SidebarFilterBar
                                 hasProjects={hasProjects}

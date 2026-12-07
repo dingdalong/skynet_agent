@@ -1,5 +1,68 @@
 import type { AgentState, ChatMessage, ChatSession } from "./types";
 
+export const MAX_MESSAGE_BYTES = 20_000;
+export const MESSAGE_BYTES_WARNING_THRESHOLD = 18_500;
+
+let cachedSegmenter: Intl.Segmenter | null | undefined;
+
+function getGraphemeSegmenter(): Intl.Segmenter | null {
+    if (cachedSegmenter !== undefined) return cachedSegmenter;
+    try {
+        cachedSegmenter =
+            typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+                ? new Intl.Segmenter("zh-CN", { granularity: "grapheme" })
+                : null;
+    } catch {
+        cachedSegmenter = null;
+    }
+    return cachedSegmenter;
+}
+
+export function utf8ByteLength(text: string): number {
+    let bytes = 0;
+    for (let index = 0; index < text.length; index++) {
+        const code = text.charCodeAt(index);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (
+            code >= 0xd800 &&
+            code <= 0xdbff &&
+            index + 1 < text.length &&
+            text.charCodeAt(index + 1) >= 0xdc00 &&
+            text.charCodeAt(index + 1) <= 0xdfff
+        ) {
+            bytes += 4;
+            index++;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+export function clampUtf8Bytes(
+    text: string,
+    maxBytes = MAX_MESSAGE_BYTES,
+): string {
+    if (maxBytes <= 0 || !text) return "";
+    if (utf8ByteLength(text) <= maxBytes) return text;
+    const segmenter = getGraphemeSegmenter();
+    const segments = segmenter
+        ? Array.from(segmenter.segment(text), (item) => item.segment)
+        : Array.from(text);
+    let result = "";
+    let total = 0;
+    for (const segment of segments) {
+        const bytes = utf8ByteLength(segment);
+        if (total + bytes > maxBytes) break;
+        result += segment;
+        total += bytes;
+    }
+    return result;
+}
+
 export function isSending(state: AgentState, target: string): boolean {
     return Object.values(state.connection.pending).some(
         (request) =>

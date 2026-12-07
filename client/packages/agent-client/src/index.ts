@@ -20,11 +20,13 @@ import type {
 } from "./types";
 export type * from "./types";
 import {
+    MAX_MESSAGE_BYTES,
     activeCloudProjects,
     creatingProject,
     draftProject,
     isSending,
     projectPreferenceKey,
+    utf8ByteLength,
 } from "./selectors";
 
 function emptyModelProvider(): AgentState["modelProvider"] {
@@ -1120,8 +1122,11 @@ export function reduceAgent(
                 break;
             }
             case "draft.set":
-                if (typeof body.text !== "string" || body.text.length > 32_000)
-                    throw Error("输入不能超过 32000 字符");
+                if (
+                    typeof body.text !== "string" ||
+                    utf8ByteLength(body.text) > MAX_MESSAGE_BYTES
+                )
+                    throw Error(`输入不能超过 ${MAX_MESSAGE_BYTES} 字节`);
                 if (body.target !== "" && !state.sessions[String(body.target)])
                     throw Error("草稿会话不存在");
                 state.drafts[String(body.target)] = body.text;
@@ -1189,8 +1194,8 @@ export function reduceAgent(
                     typeof body.text === "string"
                         ? body.text
                         : (state.drafts[state.selectedId] ?? "");
-                if (text.length > 32_000)
-                    throw Error("输入不能超过 32000 字符");
+                if (utf8ByteLength(text) > MAX_MESSAGE_BYTES)
+                    throw Error(`输入不能超过 ${MAX_MESSAGE_BYTES} 字节`);
                 if (!state.models.length)
                     throw Error("Agent 管理员尚未配置模型服务");
                 const modelId = session?.model_id || state.defaultModelId;

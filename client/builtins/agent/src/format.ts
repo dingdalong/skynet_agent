@@ -14,8 +14,61 @@ import {
 
 const VALID_TIMESTAMP_FLOOR_MS = 946_684_800_000;
 const DAY_MS = 86_400_000;
+let cachedGraphemeSegmenter: Intl.Segmenter | null | undefined;
+
+function getGraphemeSegmenter(): Intl.Segmenter | null {
+    if (cachedGraphemeSegmenter !== undefined) return cachedGraphemeSegmenter;
+    try {
+        cachedGraphemeSegmenter =
+            typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+                ? new Intl.Segmenter("zh-CN", { granularity: "grapheme" })
+                : null;
+    } catch {
+        cachedGraphemeSegmenter = null;
+    }
+    return cachedGraphemeSegmenter;
+}
+
+function utf8ByteLength(text: string): number {
+    let bytes = 0;
+    for (let index = 0; index < text.length; index++) {
+        const code = text.charCodeAt(index);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (
+            code >= 0xd800 &&
+            code <= 0xdbff &&
+            index + 1 < text.length &&
+            text.charCodeAt(index + 1) >= 0xdc00 &&
+            text.charCodeAt(index + 1) <= 0xdfff
+        ) {
+            bytes += 4;
+            index++;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+function splitGraphemes(text: string): string[] {
+    const segmenter = getGraphemeSegmenter();
+    if (segmenter) {
+        return Array.from(segmenter.segment(text), (item) => item.segment);
+    }
+    return Array.from(text);
+}
+
+export function isValidTimestampMs(timestampMs: number): boolean {
+    return (
+        Number.isFinite(timestampMs) && timestampMs >= VALID_TIMESTAMP_FLOOR_MS
+    );
+}
 
 export function formatStorageBytes(bytes: number) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "—";
     const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let unit = 0;
     while (bytes >= 1024 && unit < units.length - 1) {
@@ -194,7 +247,7 @@ export function validateCloudProjectName(
         value === "." ||
         value === ".." ||
         /[\\/\u0000-\u001f\u007f]/u.test(value) ||
-        new TextEncoder().encode(value).length > 255
+        utf8ByteLength(value) > 255
     ) {
         return {
             value,
@@ -206,6 +259,23 @@ export function validateCloudProjectName(
             value,
             error: `云端项目「${value}」已存在，请直接选择或换一个名称。`,
         };
+    }
+    return { value, error: "" };
+}
+
+export function validateProjectDisplayName(rawName: string): {
+    value: string;
+    error: string;
+} {
+    const value = rawName.trim();
+    if (!value) {
+        return { value, error: "请输入项目名称" };
+    }
+    if (/[\u0000-\u001f\u007f]/u.test(value)) {
+        return { value, error: "项目名称不能包含控制字符" };
+    }
+    if (utf8ByteLength(value) > 255) {
+        return { value, error: "项目名称不能超过 255 字节" };
     }
     return { value, error: "" };
 }
@@ -280,15 +350,12 @@ export function messageDateLabel(
     timestampMs: number,
     nowMs: number = Date.now(),
 ): string | null {
-    if (
-        !Number.isFinite(timestampMs) ||
-        timestampMs < VALID_TIMESTAMP_FLOOR_MS
-    ) {
+    if (!isValidTimestampMs(timestampMs)) {
         return null;
     }
     const todayStart = startOfLocalDay(nowMs);
     const messageDayStart = startOfLocalDay(timestampMs);
-    const diffDays = Math.floor((todayStart - messageDayStart) / DAY_MS);
+    const diffDays = Math.round((todayStart - messageDayStart) / DAY_MS);
     if (diffDays === 0) return "今天";
     if (diffDays === 1) return "昨天";
     const date = new Date(timestampMs);
@@ -336,14 +403,46 @@ export function projectDisplayName(
     return project?.display_name || cloud || "";
 }
 
-function truncateLine(text: string, maxLength = 88): string {
+export function truncateLine(text: string, maxLength = 88): string {
     const firstLine =
         text
             .split(/\r?\n/)
             .map((line) => line.trim())
             .find((line) => line.length > 0) ?? "";
-    if (firstLine.length <= maxLength) return firstLine;
-    return `${firstLine.slice(0, maxLength - 1)}…`;
+    const graphemes = splitGraphemes(firstLine);
+    if (graphemes.length <= maxLength) return firstLine;
+    return `${graphemes.slice(0, Math.max(1, maxLength - 1)).join("")}…`;
+}
+
+function truncateSinglePathMiddle(path: string, maxLength: number): string {
+    const graphemes = splitGraphemes(path);
+    if (graphemes.length <= maxLength) return path;
+    if (maxLength <= 4) return `${graphemes.slice(0, maxLength - 1).join("")}…`;
+    const slashIndex = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    if (slashIndex > 0) {
+        const tail = path.slice(slashIndex);
+        const tailGraphemes = splitGraphemes(tail);
+        const headBudget = maxLength - tailGraphemes.length - 1;
+        if (headBudget >= 4) {
+            return `${graphemes.slice(0, headBudget).join("")}…${tail}`;
+        }
+    }
+    const tailLength = Math.max(4, Math.ceil((maxLength - 1) * 0.6));
+    const headLength = Math.max(2, maxLength - 1 - tailLength);
+    return `${graphemes.slice(0, headLength).join("")}…${graphemes.slice(-tailLength).join("")}`;
+}
+
+export function truncatePathMiddle(path: string, maxLength = 48): string {
+    if (splitGraphemes(path).length <= maxLength) return path;
+    const arrow = " → ";
+    const arrowIndex = path.indexOf(arrow);
+    if (arrowIndex > 0) {
+        const source = path.slice(0, arrowIndex);
+        const target = path.slice(arrowIndex + arrow.length);
+        const budget = Math.max(10, Math.floor((maxLength - arrow.length) / 2));
+        return `${truncateSinglePathMiddle(source, budget)}${arrow}${truncateSinglePathMiddle(target, maxLength - arrow.length - budget)}`;
+    }
+    return truncateSinglePathMiddle(path, maxLength);
 }
 
 export type AssistantPart =

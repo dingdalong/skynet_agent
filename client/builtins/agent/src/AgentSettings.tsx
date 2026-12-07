@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
     Banner,
+    Button,
     Dialog,
     DialogHeader,
     Heading,
@@ -11,6 +12,7 @@ import {
     LayoutContent,
     List,
     ListItem,
+    ScrollableArea,
     Text,
     TextInput,
     VStack,
@@ -21,6 +23,8 @@ import type { Send } from "./Composer";
 import { formatStorageBytes } from "./format";
 import { ModelProviderSettings } from "./ModelProviderSettings";
 import { StorageLimitSettings } from "./StorageLimitSettings";
+
+const PROJECT_PAGE_SIZE = 24;
 
 export function AgentSettings({
     state,
@@ -44,6 +48,7 @@ export function AgentSettings({
         ),
     );
     const [projectQuery, setProjectQuery] = useState("");
+    const [visibleLimit, setVisibleLimit] = useState(PROJECT_PAGE_SIZE);
     useEffect(() => {
         if (online) {
             void send("storage.load");
@@ -61,6 +66,14 @@ export function AgentSettings({
                 project.project_id.toLowerCase().includes(needle),
         );
     }, [usage?.projects, projectQuery]);
+    const pagedProjects = useMemo(
+        () => visibleProjects.slice(0, visibleLimit),
+        [visibleProjects, visibleLimit],
+    );
+    const remainingProjects = Math.max(
+        0,
+        visibleProjects.length - pagedProjects.length,
+    );
 
     const limit = (usage?.limit_mib ?? 0) * 1024 * 1024;
     return (
@@ -82,7 +95,10 @@ export function AgentSettings({
                     />
                 }
                 content={
-                    <LayoutContent isScrollable>
+                    <LayoutContent
+                        isScrollable
+                        style={{ overscrollBehavior: "contain" }}
+                    >
                         <VStack gap={4} width="100%">
                             {online && state.modelProvider.settings && (
                                 <ModelProviderSettings
@@ -99,6 +115,7 @@ export function AgentSettings({
                                     status="error"
                                     title="模型服务操作未完成"
                                     description={state.modelProvider.error}
+                                    data-selectable="true"
                                 />
                             )}
                             {state.modelProvider.notice && (
@@ -144,6 +161,7 @@ export function AgentSettings({
                                     status="error"
                                     title="无法统计云端存储空间"
                                     description={usageError}
+                                    data-selectable="true"
                                 />
                             )}
                             {!usage && loading && (
@@ -156,7 +174,7 @@ export function AgentSettings({
                                         {formatStorageBytes(usage.used_bytes)} /{" "}
                                         {formatStorageBytes(limit)}
                                     </Text>
-                                    {usage.used_bytes >= limit && (
+                                    {limit > 0 && usage.used_bytes >= limit && (
                                         <Banner
                                             status="warning"
                                             title="已达新建上限"
@@ -171,7 +189,8 @@ export function AgentSettings({
                                         width="100%"
                                     >
                                         <Heading level={2}>各项目占用</Heading>
-                                        {usage.projects.length > 8 && (
+                                        {(usage.projects.length > 8 ||
+                                            projectQuery.trim().length > 0) && (
                                             <TextInput
                                                 type="search"
                                                 label="搜索云端项目"
@@ -180,56 +199,110 @@ export function AgentSettings({
                                                 placeholder="搜索项目…"
                                                 startIcon="search"
                                                 hasClear
-                                                width={200}
+                                                enterKeyHint="search"
+                                                width="min(200px, 100%)"
                                                 value={projectQuery}
-                                                onChange={setProjectQuery}
+                                                onChange={(value) => {
+                                                    setProjectQuery(value);
+                                                    setVisibleLimit(
+                                                        PROJECT_PAGE_SIZE,
+                                                    );
+                                                }}
                                             />
                                         )}
                                     </HStack>
                                     {visibleProjects.length ? (
-                                        <VStack
-                                            width="100%"
-                                            style={
-                                                visibleProjects.length > 6
-                                                    ? {
-                                                          maxHeight: 260,
-                                                          overflowY: "auto",
-                                                      }
-                                                    : undefined
-                                            }
-                                        >
-                                            <List
-                                                hasDividers
-                                                edge="flush"
-                                                density="compact"
+                                        <VStack gap={2} width="100%">
+                                            <ScrollableArea
+                                                axis="block"
+                                                overscroll="contain"
+                                                label="各项目云端存储占用"
+                                                width="100%"
+                                                style={
+                                                    pagedProjects.length > 6
+                                                        ? { maxHeight: 260 }
+                                                        : undefined
+                                                }
                                             >
-                                                {visibleProjects.map(
-                                                    (project) => (
-                                                        <ListItem
-                                                            key={
-                                                                project.project_id
-                                                            }
-                                                            label={project.name}
-                                                            endContent={
-                                                                <Text
-                                                                    hasTabularNumbers
-                                                                >
-                                                                    {formatStorageBytes(
-                                                                        project.used_bytes,
-                                                                    )}
-                                                                </Text>
-                                                            }
-                                                        />
-                                                    ),
-                                                )}
-                                            </List>
+                                                <List
+                                                    hasDividers
+                                                    edge="flush"
+                                                    density="compact"
+                                                >
+                                                    {pagedProjects.map(
+                                                        (project) => (
+                                                            <ListItem
+                                                                key={
+                                                                    project.project_id
+                                                                }
+                                                                label={
+                                                                    <Text
+                                                                        maxLines={
+                                                                            1
+                                                                        }
+                                                                    >
+                                                                        {
+                                                                            project.name
+                                                                        }
+                                                                    </Text>
+                                                                }
+                                                                endContent={
+                                                                    <Text
+                                                                        hasTabularNumbers
+                                                                        style={{
+                                                                            flexShrink: 0,
+                                                                        }}
+                                                                    >
+                                                                        {formatStorageBytes(
+                                                                            project.used_bytes,
+                                                                        )}
+                                                                    </Text>
+                                                                }
+                                                            />
+                                                        ),
+                                                    )}
+                                                </List>
+                                            </ScrollableArea>
+                                            {remainingProjects > 0 && (
+                                                <Button
+                                                    label={`显示更多（剩余 ${remainingProjects.toLocaleString("zh-CN")} 个）`}
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    onClick={() =>
+                                                        setVisibleLimit(
+                                                            (current) =>
+                                                                current +
+                                                                PROJECT_PAGE_SIZE,
+                                                        )
+                                                    }
+                                                />
+                                            )}
                                         </VStack>
                                     ) : (
-                                        <Text color="secondary">
-                                            {usage.projects.length
-                                                ? "没有匹配的项目。"
-                                                : "暂无云端项目。"}
-                                        </Text>
+                                        <HStack
+                                            gap={2}
+                                            vAlign="center"
+                                            wrap="wrap"
+                                        >
+                                            <Text color="secondary">
+                                                {usage.projects.length
+                                                    ? "没有匹配的项目。"
+                                                    : "暂无云端项目。"}
+                                            </Text>
+                                            {projectQuery.trim().length > 0 && (
+                                                <Button
+                                                    label="清除搜索"
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    onClick={() => {
+                                                        setProjectQuery("");
+                                                        setVisibleLimit(
+                                                            PROJECT_PAGE_SIZE,
+                                                        );
+                                                    }}
+                                                />
+                                            )}
+                                        </HStack>
                                     )}
                                 </>
                             )}
@@ -249,6 +322,7 @@ export function AgentSettings({
                                     status="error"
                                     title="管理员操作未完成"
                                     description={adminError}
+                                    data-selectable="true"
                                 />
                             )}
                             {notice && <Text role="status">{notice}</Text>}
