@@ -41,18 +41,23 @@ import {
     canAcceptDrop,
     commitLauncherMove,
     computeReleaseVelocity,
+    createPresentDockSlots,
     DOCK_LIMITS,
     insertionBefore,
     launcherDragCenter,
     nextPreviewPlacement,
     previewPlacement,
+    reconcileDockSlots,
+    resolveTierDockSlots,
     settleCommittedPlacement,
     TIER_DOCK_HALF_GAP,
     TIER_GRID_COLUMNS,
     type Destination,
+    type DockSlotPhase,
     type LauncherArea,
     type Placement,
     type PointerSample,
+    type TierDockState,
 } from "./launcherLayout";
 import { formatServerHost } from "./presentation";
 import { useLauncherMotion } from "./useLauncherMotion";
@@ -104,50 +109,6 @@ type Gesture = {
     holdTimer?: number;
     samples: PointerSample[];
 };
-type DockSlotPhase =
-    "entering" | "opening" | "present" | "leaving-hold" | "leaving";
-type DockSlot = { id: string; phase: DockSlotPhase };
-
-function reconcileDockSlots(
-    previous: DockSlot[],
-    target: string[],
-    reduceMotion: boolean,
-): DockSlot[] {
-    if (reduceMotion) {
-        return target.map((id) => ({ id, phase: "present" }));
-    }
-    const targetSet = new Set(target);
-    const prevById = new Map(previous.map((slot) => [slot.id, slot]));
-    const nextPresent: DockSlot[] = target.map((id) => {
-        const existing = prevById.get(id);
-        if (!existing) return { id, phase: "entering" };
-        if (existing.phase === "leaving" || existing.phase === "leaving-hold") {
-            return { id, phase: "opening" };
-        }
-        return existing;
-    });
-
-    // Keep vacated Dock slots in place briefly as blank space, then smoothly collapse them
-    // so remaining icons and the glass pill move together in lockstep like macOS Dock.
-    const result = [...nextPresent];
-    previous.forEach((slot, index) => {
-        if (targetSet.has(slot.id)) return;
-        const nextPhase: DockSlotPhase =
-            slot.phase === "leaving" ? "leaving" : "leaving-hold";
-        let insertAt = result.length;
-        for (let i = index + 1; i < previous.length; i += 1) {
-            const anchorIndex = result.findIndex(
-                (item) => item.id === previous[i].id,
-            );
-            if (anchorIndex >= 0) {
-                insertAt = anchorIndex;
-                break;
-            }
-        }
-        result.splice(insertAt, 0, { id: slot.id, phase: nextPhase });
-    });
-    return result;
-}
 
 export function Launchers({
     snapshot,
@@ -216,19 +177,34 @@ export function Launchers({
         }
     };
 
-    useLayoutEffect(() => {
-        if (liftedApp && previewRef.current) {
-            const { x, y } = liftedPosRef.current;
-            previewRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
-        }
-    }, [liftedApp]);
-
     const dockLimit = DOCK_LIMITS[layoutTier];
     const dockSlotHalfGap = TIER_DOCK_HALF_GAP[layoutTier];
     const gridColumns = TIER_GRID_COLUMNS[layoutTier];
     const tierLayout = workspace.layouts[layoutTier];
-    const layout = placement
-        ? previewPlacement(tierLayout, placement.id, placement, dockLimit)
+
+    const [dockState, setDockState] = useState<TierDockState>(() => ({
+        tier: layoutTier,
+        slots: createPresentDockSlots(tierLayout.dock),
+    }));
+    const tierSynced = dockState.tier === layoutTier;
+    const activePlacement = tierSynced ? placement : null;
+    const activeLiftedApp = tierSynced ? liftedApp : null;
+    const activeDockFullHover = tierSynced ? dockFullHover : false;
+
+    useLayoutEffect(() => {
+        if (activeLiftedApp && previewRef.current) {
+            const { x, y } = liftedPosRef.current;
+            previewRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+        }
+    }, [activeLiftedApp]);
+
+    const layout = activePlacement
+        ? previewPlacement(
+              tierLayout,
+              activePlacement.id,
+              activePlacement,
+              dockLimit,
+          )
         : tierLayout;
     const desktop = embedded
         ? [...tierLayout.desktop, ...tierLayout.dock]
@@ -239,8 +215,10 @@ export function Launchers({
     );
     const reduceMotion = preferences.reduceMotion || systemReduceMotion;
 
-    const [dockSlots, setDockSlots] = useState<DockSlot[]>(() =>
-        layout.dock.map((id) => ({ id, phase: "present" })),
+    const dockSlots = resolveTierDockSlots(
+        dockState,
+        layoutTier,
+        tierLayout.dock,
     );
     const dockKey = layout.dock.join("\0");
 
@@ -262,14 +240,22 @@ export function Launchers({
             setPlacementState(null);
             setLiftedApp(null);
             setDockFullHover(false);
-            setDockSlots(
-                tierLayout.dock.map((id) => ({ id, phase: "present" })),
-            );
+            setDockState({
+                tier: layoutTier,
+                slots: createPresentDockSlots(tierLayout.dock),
+            });
             return;
         }
-        setDockSlots((previous) =>
-            reconcileDockSlots(previous, layout.dock, reduceMotion),
-        );
+        setDockState((previous) => ({
+            tier: layoutTier,
+            slots: reconcileDockSlots(
+                previous.tier === layoutTier
+                    ? previous.slots
+                    : createPresentDockSlots(tierLayout.dock),
+                layout.dock,
+                reduceMotion,
+            ),
+        }));
         // eslint-disable-next-line react-hooks/exhaustive-deps -- dockKey captures layout.dock order/items
     }, [dockKey, layoutTier, reduceMotion]);
 
@@ -286,14 +272,19 @@ export function Launchers({
         let frame2 = 0;
         const frame1 = requestAnimationFrame(() => {
             frame2 = requestAnimationFrame(() => {
-                setDockSlots((previous) =>
-                    previous.map((slot) =>
-                        slot.phase === "entering"
-                            ? { ...slot, phase: "opening" }
-                            : slot.phase === "leaving-hold"
-                              ? { ...slot, phase: "leaving" }
-                              : slot,
-                    ),
+                setDockState((previous) =>
+                    previous.tier !== layoutTier
+                        ? previous
+                        : {
+                              tier: previous.tier,
+                              slots: previous.slots.map((slot) =>
+                                  slot.phase === "entering"
+                                      ? { ...slot, phase: "opening" }
+                                      : slot.phase === "leaving-hold"
+                                        ? { ...slot, phase: "leaving" }
+                                        : slot,
+                              ),
+                          },
                 );
             });
         });
@@ -302,7 +293,7 @@ export function Launchers({
             cancelAnimationFrame(frame2);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps -- dockPhaseKey captures every slot phase transition
-    }, [dockPhaseKey]);
+    }, [dockPhaseKey, layoutTier]);
 
     useEffect(() => {
         const hasTransitioning = dockSlots.some(
@@ -310,14 +301,19 @@ export function Launchers({
         );
         if (!hasTransitioning) return;
         const settle = () => {
-            setDockSlots((previous) =>
-                previous
-                    .filter((slot) => slot.phase !== "leaving")
-                    .map((slot) =>
-                        slot.phase === "opening"
-                            ? { ...slot, phase: "present" }
-                            : slot,
-                    ),
+            setDockState((previous) =>
+                previous.tier !== layoutTier
+                    ? previous
+                    : {
+                          tier: previous.tier,
+                          slots: previous.slots
+                              .filter((slot) => slot.phase !== "leaving")
+                              .map((slot) =>
+                                  slot.phase === "opening"
+                                      ? { ...slot, phase: "present" }
+                                      : slot,
+                              ),
+                      },
             );
         };
         if (reduceMotion) {
@@ -347,7 +343,7 @@ export function Launchers({
             window.clearTimeout(timer);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps -- dockPhaseKey captures every slot phase transition
-    }, [dockPhaseKey, reduceMotion]);
+    }, [dockPhaseKey, layoutTier, reduceMotion]);
 
     useEffect(
         () => () => {
@@ -362,7 +358,7 @@ export function Launchers({
     const landing = useLauncherMotion(
         root,
         reduceMotion,
-        JSON.stringify([desktop, dockPhaseKey, liftedApp?.id]),
+        JSON.stringify([desktop, dockPhaseKey, activeLiftedApp?.id]),
         dockAnimatingGap,
         layoutTier,
     );
@@ -564,7 +560,7 @@ export function Launchers({
                     style={{
                         minWidth: 0,
                         visibility:
-                            liftedApp?.id === id ||
+                            activeLiftedApp?.id === id ||
                             isLeaving ||
                             slotPhase === "entering"
                                 ? "hidden"
@@ -951,7 +947,9 @@ export function Launchers({
                             data-drop-area="dock"
                             data-layout-tier={layoutTier}
                             data-dock-limit={dockLimit}
-                            data-dock-full={dockFullHover ? "true" : undefined}
+                            data-dock-full={
+                                activeDockFullHover ? "true" : undefined
+                            }
                             style={{ overflow: "visible" }}
                         >
                             <HStack
@@ -976,7 +974,7 @@ export function Launchers({
                     </HStack>
                 )}
             </VStack>
-            {liftedApp && (
+            {activeLiftedApp && (
                 <HStack
                     ref={previewRef}
                     aria-hidden="true"
@@ -989,7 +987,7 @@ export function Launchers({
                         zIndex: 1,
                     }}
                 >
-                    <AppArtwork app={liftedApp} />
+                    <AppArtwork app={activeLiftedApp} />
                 </HStack>
             )}
             <HStack

@@ -10,6 +10,65 @@ export type LauncherArea = "desktop" | "dock";
 export type Destination = { area: LauncherArea; before: string };
 export type Placement = Destination & { id: string };
 export type PointerSample = { x: number; y: number; t: number };
+export type DockSlotPhase =
+    "entering" | "opening" | "present" | "leaving-hold" | "leaving";
+export type DockSlot = { id: string; phase: DockSlotPhase };
+export type TierDockState = { tier: LayoutTier; slots: DockSlot[] };
+
+export function createPresentDockSlots(dock: readonly string[]): DockSlot[] {
+    return dock.map((id) => ({ id, phase: "present" }));
+}
+
+export function resolveTierDockSlots(
+    state: TierDockState,
+    layoutTier: LayoutTier,
+    tierDock: readonly string[],
+): DockSlot[] {
+    return state.tier === layoutTier
+        ? state.slots
+        : createPresentDockSlots(tierDock);
+}
+
+export function reconcileDockSlots(
+    previous: DockSlot[],
+    target: string[],
+    reduceMotion: boolean,
+): DockSlot[] {
+    if (reduceMotion) {
+        return createPresentDockSlots(target);
+    }
+    const targetSet = new Set(target);
+    const prevById = new Map(previous.map((slot) => [slot.id, slot]));
+    const nextPresent: DockSlot[] = target.map((id) => {
+        const existing = prevById.get(id);
+        if (!existing) return { id, phase: "entering" };
+        if (existing.phase === "leaving" || existing.phase === "leaving-hold") {
+            return { id, phase: "opening" };
+        }
+        return existing;
+    });
+
+    // Keep vacated Dock slots in place briefly as blank space, then smoothly collapse them
+    // so remaining icons and the glass pill move together in lockstep like macOS Dock.
+    const result = [...nextPresent];
+    previous.forEach((slot, index) => {
+        if (targetSet.has(slot.id)) return;
+        const nextPhase: DockSlotPhase =
+            slot.phase === "leaving" ? "leaving" : "leaving-hold";
+        let insertAt = result.length;
+        for (let i = index + 1; i < previous.length; i += 1) {
+            const anchorIndex = result.findIndex(
+                (item) => item.id === previous[i].id,
+            );
+            if (anchorIndex >= 0) {
+                insertAt = anchorIndex;
+                break;
+            }
+        }
+        result.splice(insertAt, 0, { id: slot.id, phase: nextPhase });
+    });
+    return result;
+}
 
 export const LAYOUT_TIER_BREAKPOINT = 720;
 

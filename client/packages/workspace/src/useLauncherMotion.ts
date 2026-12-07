@@ -90,6 +90,7 @@ export function useLauncherMotion(
                 const from =
                     landing.current?.id === id ? landing.current : null;
                 if (
+                    animateChanges &&
                     last?.element === element &&
                     last.x === x &&
                     last.y === y &&
@@ -107,7 +108,12 @@ export function useLauncherMotion(
                 // While Dock slots are smoothly expanding/collapsing their gap width—and on
                 // the settle commit right after that transition completes—keep Dock icons synced
                 // to their CSS flex coordinates instead of re-running FLIP from the old position.
-                if (inDock && (skipDockFlip || justFinishedDockGap) && !from) {
+                if (
+                    animateChanges &&
+                    inDock &&
+                    (skipDockFlip || justFinishedDockGap) &&
+                    !from
+                ) {
                     if (skipDockFlip) animator.set({ x: 0, y: 0 });
                     continue;
                 }

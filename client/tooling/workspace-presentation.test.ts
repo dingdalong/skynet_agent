@@ -5,6 +5,7 @@ import {
     canAcceptDrop,
     commitLauncherMove,
     computeReleaseVelocity,
+    createPresentDockSlots,
     DOCK_LIMITS,
     insertionBefore,
     LAYOUT_TIER_BREAKPOINT,
@@ -12,6 +13,8 @@ import {
     layoutTierForWidth,
     nextPreviewPlacement,
     previewPlacement,
+    reconcileDockSlots,
+    resolveTierDockSlots,
     settleCommittedPlacement,
     TIER_DOCK_HALF_GAP,
     TIER_GRID_COLUMNS,
@@ -863,5 +866,37 @@ describe("workspace presentation", () => {
         expect(formatAccountSummary("alice", "http://127.0.0.1:18787")).toBe(
             "alice · 127.0.0.1:18787",
         );
+    });
+
+    it("resolves new-tier Dock slots synchronously on Render 1 without stale previous-tier slots", () => {
+        const wideState = {
+            tier: "wide" as const,
+            slots: [
+                { id: "agent", phase: "present" as const },
+                { id: "settings", phase: "leaving-hold" as const },
+            ],
+        };
+        // Same tier keeps in-flight slot phases for smooth same-tier Dock animation.
+        expect(
+            resolveTierDockSlots(wideState, "wide", ["agent", "settings"]),
+        ).toBe(wideState.slots);
+
+        // Crossing 720px immediately returns clean "present" slots for the target tier
+        // so Render 1 never renders stale icons from the previous tier or triggers a second FLIP pass.
+        expect(resolveTierDockSlots(wideState, "narrow", ["agent"])).toEqual(
+            createPresentDockSlots(["agent"]),
+        );
+
+        // Same-tier reconciliation still marks added/removed slots for smooth gap animation.
+        expect(
+            reconcileDockSlots(
+                createPresentDockSlots(["agent", "settings"]),
+                ["agent"],
+                false,
+            ),
+        ).toEqual([
+            { id: "agent", phase: "present" },
+            { id: "settings", phase: "leaving-hold" },
+        ]);
     });
 });
