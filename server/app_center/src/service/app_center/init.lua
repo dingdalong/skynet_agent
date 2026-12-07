@@ -187,8 +187,10 @@ function Center:register(_, id, key, port, generation)
     end
     local address = nodes.application(id, endpoint)
     local code, actual, instance, count, version = rpc.call(address, "hello", key)
-    if code ~= error_code.succ or actual ~= id or instance ~= generation or count < 1 or app.key ~= key
-        or self.freezing or not self:_desired(app) or app.transition == "disabling" then
+    if code ~= error_code.succ or actual ~= id or instance ~= generation
+        or type(count) ~= "number" or count < 1
+        or (version ~= nil and type(version) ~= "string")
+        or app.key ~= key or self.freezing or not self:_desired(app) or app.transition == "disabling" then
         return false
     end
     app.version = version

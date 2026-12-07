@@ -198,6 +198,18 @@ describe("应用中心公开目录", function()
         assert.are.equal("节点正在关闭", denied.error.message)
     end)
 
+    it("register 拒绝非字符串 version 或无效实例数，防止异常应用污染目录编码", function()
+        center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
+        center.apps.echo = { app_id = "echo", key = "app-key", enabled = true }
+        package.loaded["network.nodes"].application = function() return 99 end
+        package.loaded.rpc.call = function(_, command)
+            if command == "hello" then return error_code.succ, "echo", "g1", 1, 123 end
+            return error_code.succ
+        end
+        assert.is_false(center:register({}, "echo", "app-key", 21234, "g1"))
+        assert.is_nil(center.apps.echo.address)
+    end)
+
     it("包提取在应用锁外执行，不阻塞目录查询与关服并回收暂存目录", function()
         local root = os.tmpname()
         os.remove(root)
