@@ -56,7 +56,7 @@ Web 提供设置、应用中心、远程 Agent 与分屏，可在浏览器中注
 `make client-core-test` 使用 CMake/CTest 独立验证公共 C++ 内核和 C ABI。
 CI 的 `client-core.yml` 提供 macOS、Linux、Windows 编译测试矩阵；未实际运行的 CI 不计作验证。
 
-完整客户端使用 `make client-build PLATFORM=macos`，开发入口为 `make dev PLATFORM=macos`。构建默认自动检测本机唯一 `Apple Development` 证书（或通过 `SKYNET_APPLE_TEAM` 指定开发团队），嵌入描述文件与 `keychain-access-groups` 权限，使重编译继续继承 Data Protection Keychain 凭据与系统权限；无证书环境自动退回本地 ad-hoc 签名。
+完整客户端使用 `make client-build PLATFORM=macos`，开发入口为 `make dev PLATFORM=macos`。构建默认自动检测本机唯一 `Apple Development` 证书（或通过 `SKYNET_APPLE_TEAM` 指定开发团队），嵌入描述文件与 `keychain-access-groups` 权限，使重编译继续继承 Data Protection Keychain 凭据与系统权限；无证书、存在多张证书或设置 `SKYNET_APPLE_TEAM=none` 时退回本地 ad-hoc 签名。
 其他平台完成宿主与资源适配、构建及实际验收后，才登记为 supported。
 本机入口封装平台工具链；未来全平台发布由各操作系统构建执行器汇总产物，
 不承诺一台 macOS 主机原生构建所有桌面平台。

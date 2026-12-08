@@ -1,4 +1,4 @@
-macos|supported|darwin|WebKit|darwin|本机 ad-hoc App；正式签名与公证未接入
+macos|supported|darwin|WebKit|darwin|Apple Development 自动签名或 ad-hoc App；发布签名与公证未接入
 ios|supported|darwin|WebKit||iPhone/iPad 模拟器；真机、签名与 App Store 审核未验收
 android|planned||||Android 宿主与运行时待接入
 windows|planned|win32||win32|需选择受支持版本并验证原生桥；没有 Windows 原生构建证据

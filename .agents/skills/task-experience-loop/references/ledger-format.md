@@ -28,14 +28,14 @@ Verified · Seen: 1× (YYYY-MM-DD)
 
 - 使用稳定的小写编号锚点 `<a id="l-nnn"></a>`，改标题时保留锚点。
 - **编号全局唯一且只增不复用**：新增前同时核对 `LESSONS.md` 的「下一编号」与全部 `docs/lessons/*.md`，严禁在多个主题中撞号；条目退役或被规范吸收后直接删除并清理引用，旧编号不再复用。
-- **复现与升级**：合并同一根因与预防动作时，按不同本地日期取并集（同日多次只计一次）；成功复用不增加日期。达到三个不同本地日期后将状态由 `Verified` 改为 `Promoted`，并在 `LESSONS.md` 增加对应 `LC-NNN`。
+- **复现与升级**：仅同一根因才合并条目，并按不同本地日期取并集（同日多次只计一次）；不同根因保持独立条目；成功复用不增加日期。达到三个不同本地日期后将状态由 `Verified` 改为 `Promoted`，并在 `LESSONS.md` 增加对应 `LC-NNN`。
 
 ## 临时草稿（按需，收尾即删）
 
-仅长任务中断、跨天推进或根因待查时，才在 `.agents/experience/sessions/<YYYYMMDDTHHmmss>-<slug>.md` 创建草稿（使用本地时间，不分配 `L-NNN` 编号）：
+仅长任务中断、跨天推进或根因待查时，才在 `.agents/experience/sessions/<YYYYMMDDTHHmmss>-<slug>.md` 创建临时草稿（使用本地时间，不分配 `L-NNN` 编号）：
 
 ```md
-# 任务经验草稿
+# 临时草稿
 
 - 状态：In progress
 - 任务：<目标>

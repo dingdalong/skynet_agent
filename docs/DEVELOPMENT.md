@@ -56,7 +56,7 @@ Mac 构建、运行或测试原生 App 前，Make 会先从同一份 Docker 构�
 `make client-core-test` 在 Docker 中独立验证公共 C++ 核心。
 支持矩阵及后续接入门槛见[客户端平台接入](architecture/CLIENT_PLATFORMS.md)。
 macOS 产物位于 `client/dist/macos/Skynet Agent.app`。
-本机构建优先自动检测并使用本机 `Apple Development` 证书签名（也可通过 `SKYNET_APPLE_TEAM` 指定开发团队）以启用 Data Protection Keychain，无证书环境自动退回 ad-hoc 签名。
+本机构建仅在检测到本机唯一一张 `Apple Development` 证书时自动签名（也可通过 `SKYNET_APPLE_TEAM` 指定开发团队）以启用 Data Protection Keychain；无证书、存在多张证书或设置 `SKYNET_APPLE_TEAM=none` 时退回 ad-hoc 签名。
 正式分发需配置发布身份、启用 Hardened Runtime 并公证，详见[客户端平台接入](architecture/CLIENT_PLATFORMS.md)。
 
 iPhone/iPad 使用 `make install PLATFORM=ios`、`make dev PLATFORM=ios`；

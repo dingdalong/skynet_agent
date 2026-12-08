@@ -4,17 +4,17 @@
 
 <a id="l-037"></a>
 
-### L-037 变更项目扩展配置后在重启后的新进程核对实际作用域
+### L-037 安装项目扩展后检查实际生效的作用域
 
-管理界面显示启用时，已运行的服务仍可能沿用旧环境或全局禁用状态。重新加载承载工具的客户端，核对项目来源、模型可见技能及只读查询返回的目标服务。 [AGENTS.md](../../AGENTS.md)、[config.toml](../../.codex/config.toml)
+核对项目来源、有效配置、模型可见技能及运行时工具。对照项目外的状态，辨别管理清单里仍列出的禁用项。 [AGENTS.md](../../AGENTS.md)、[config.toml](../../.codex/config.toml)
 
 Verified · Seen: 2× (2026-11-06, 2026-11-10)
 
 <a id="l-046"></a>
 
-### L-046 验证 macOS App 签名时检查整包并直接启动触发 dyld 校验
+### L-046 验证签名时检查整个 macOS App bundle
 
-只验主可执行文件会漏掉嵌入资源，且 dyld 对嵌入框架的校验发生在启动时。对产物执行 `codesign --verify --deep --strict` 后再直接启动验证界面。 [macos.mjs](../../client/tooling/macos.mjs)
+可执行文件的签名不覆盖所有资源。对实际产物执行 `codesign --verify --deep --strict`，随后使用 [L-095](#l-095) 的启动检查。 [macos.mjs](../../client/tooling/macos.mjs)
 
 Verified · Seen: 1× (2026-11-07)
 
@@ -31,6 +31,22 @@ Verified · Seen: 1× (2026-11-08)
 ### L-094 用完整的新目录替换带摘要的内置资源
 
 叠加复制会留下旧哈希文件，导致清单与实际内容不符。从已有旧资源的产物更新，再启动并校验包。 [copy-resources.mjs](../../client/tooling/copy-resources.mjs)
+
+Verified · Seen: 1× (2026-11-13)
+
+<a id="l-095"></a>
+
+### L-095 直接启动新构建且已完成签名的 macOS App
+
+dyld 对嵌入框架与动态库的校验发生在启动时，仅 `codesign` 通过不代表能够运行。构建后直接启动产物验证运行与界面，发行签名、Hardened Runtime 与公证按发行流程另验。 [macos.mjs](../../client/tooling/macos.mjs)、[编码与协作规范.md](../../client/编码与协作规范.md)
+
+Verified · Seen: 1× (2026-11-13)
+
+<a id="l-097"></a>
+
+### L-097 扩展配置变更后在新服务进程验证
+
+管理界面显示启用时，已运行的服务进程仍可能沿用旧启动环境。重新加载承载工具的客户端，以只读查询确认本项目实际连接到期望服务。 [AGENTS.md](../../AGENTS.md)、[config.toml](../../.codex/config.toml)
 
 Verified · Seen: 1× (2026-11-13)
 
