@@ -129,7 +129,7 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 节点启动回调只执行一次，不保存在节点实例中；业务编排与公共启动流程的调整通过重启生效。
 节点始终启用控制文件（目录由 `NODE_CONTROL_DIR` 指定，默认 `/tmp`），不定时扫盘；项目与模板的模块名冲突在镜像构建期由 `check_modules.lua` 检查。
 节点在控制文件轮询中检查热修请求文件 `skynet-hotfix`：首行是请求编号，其余每行一个相对节点工作目录的文件。
-`helper.hotfix_watch` 按显式文件列表执行单条串行流程：校验路径并映射到模块名（排除 `hotfix.lua` 中声明的不可热修模块）→ 编译全部候选源码（L-032，不执行代码）→ 统一清一次 `codecache` → 向 `.main` 及全部已就绪业务服务广播 `HOTFIX` → 汇总结果并原子写回 `skynet-hotfix-result`。
+`helper.hotfix_watch` 按显式文件列表执行单条串行流程：校验路径并映射到模块名（排除 `hotfix.lua` 中声明的不可热修模块）→ 仅编译校验全部候选源码（不执行代码）→ 统一清一次 `codecache` → 向 `.main` 及全部已就绪业务服务广播 `HOTFIX` → 汇总结果并原子写回 `skynet-hotfix-result`。
 状态 `ok` 表示请求文件全部生效；`rejected` 表示尚未向任何服务派发（文件不支持热修、语法预检失败或节点正在关闭）；`failed` 表示派发后存在失败或部分更新。`control.sh hotfix` 据此恢复原文件，`failed` 时再请求一次把已更新的服务换回原代码。
 模块映射覆盖库、服务主体和私有模块：服务入口 `service/<name>/init.lua` 映射为 `<name>`，子目录 `init.lua` 映射为父模块名，基础目录文件映射为短模块名。不可热修名单统一维护在 `hotfix.lua` 中。
 服务不单独记录热修日志，由协调者按批次统一输出一次汇总。各 VM 的更新结果独立，不保证跨 VM 同时生效。
@@ -173,20 +173,13 @@ sequenceDiagram
     G-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
 ```
 
-`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头。WS 建连在 HTTP Upgrade 阶段直接校验 Cookie（`skynet_session_v1`，`Origin == Host` + `Sec-Fetch-Site`）或 Bearer 令牌（浏览器禁止 Bearer），验签并绑定在线用户和会话后返回 `101 Switching Protocols`；回环 `web-client` Nginx 对 `/auth/` 与 `/agent` 提供本机 Web 入口频率保护（超限返 `429`），`.gateway` 内保留宽松全局 `resume` 兜底限流保护认证队列，对外按客户端 IP 的细粒度限流由外部反向代理承担。
+`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头；具体鉴权端点、令牌与会话过期策略见[外部消息格式](#外部消息格式)。回环 `web-client` Nginx 对 `/auth/` 与 `/agent` 提供本机 Web 入口频率保护（超限返 `429`），`.gateway` 内保留宽松全局 `resume` 兜底限流保护认证队列，对外按客户端 IP 的细粒度限流由外部反向代理承担。
 
-普通登录不会自动创建账号。`.gateway` 内部不设后台定时协程：WS Upgrade 上线时若持久化会话距上次写库超 1 小时则顺延 `expires_at`（`POST /auth/resume` 仅只读校验，不写库）；在线热路径仅读内存会话与权限，不对已在线活跃连接强行踢出 30 天上限（超过上限仅在重新建连或续期时要求重新认证）；该会话最后一条连接断开或正常关服时回写一次最新 `expires_at` 并立刻从内存移除该会话（离线 0 残留）。登出、淘汰、改权限在写库后于同一 VM 内同步踢出连接或更新 `user.permissions` 并推送 `UserManagementChangedNtf`；若首次超管、公开注册开关或权限写入遇数据库超时结果未知，则记录脏标记并在数据库恢复后的下一次访问自动回读对账。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
+普通登录不会自动创建账号。`.gateway` 内部不设后台定时协程：WS Upgrade 上线时若持久化会话距上次写库超 1 小时则顺延 `expires_at`（`POST /auth/resume` 仅只读校验，不写库）；在线热路径仅读内存会话与权限，不中断已在线活跃连接，该会话最后一条连接断开或正常关服时回写一次最新 `expires_at` 并立刻释放内存（离线 0 残留）。登出、淘汰、改权限在写库后于同一 VM 内同步踢出连接或更新 `user.permissions` 并推送 `UserManagementChangedNtf`；若首次超管、公开注册开关或权限写入遇数据库超时结果未知，则记录脏标记并在数据库恢复后的下一次访问自动回读对账。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
 
 每次接入生成独立 `connection_id`，所有状态回调均检查当前连接对象身份，连接清理至多发生一次。单实例 `.gateway` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，并通过 `skynet.fork` 异步派发每条业务请求（单连接在途上限 64，超限返回独立限流错误码 `too_many_requests`）避免阻塞读帧循环；同时通过 `http.websocket` 原生 `handle.warning` 回调监控写缓冲，待发缓冲达到 16 MiB 时主动断开慢客户端。
 
-单实例 `.gateway` 容量基线（压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-gateway` 离线复现；Linux `aarch64` 容器，Skynet `thread=8`，100 条真实 WebSocket 连接，经真实本机 `clusterd`/`clusterproxy` 往返，通过 `debug STAT` 采样 `cpu` 与 `mqlen`）：
-
-| 压测场景 | 吞吐 | `.gateway` CPU 占用 | `.gateway` `mqlen`（均值 / 峰值） |
-| --- | --- | --- | --- |
-| 100 用户真实 WS 混合负载（512 B 请求 + 256 B 流式通知 32 条合批） | 971 req/s + 4,604 ntf/s | 0.132 core | 7.9 / 100 |
-| `publish_batch` 合批推送峰值（32 条/批，256 B/条） | 104,301 ntf/s | 0.321 core | 0.6 / 4 |
-
-单实例 `.gateway` 在百人并发真实 WebSocket 流式场景下 CPU 占用约 0.13 核；如后续突破单节点上限，可通过前端多节点水平扩展承载。
+单实例 `.gateway` 的离线容量压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-gateway` 复现；如后续突破单节点上限，可通过前端多节点水平扩展承载。
 应用节点完成 Cluster 握手后进入路由表，并通过 1 秒 `register` 心跳续活（超时 5 秒触发 App Center 自动拉起）及获取 Gateway 集群地址。其 `app_endpoint` 解码消息并按 `FNV-1a32(用户名) % N + 1` 选择 Actor，N 为应用配置的实例数。
 应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程按最多 32 条且总载荷不超过 192 KiB 合批，经 `publish_batch` 直推 Gateway `.gateway`（校验 `app_id + generation + key`）；Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。Skynet Cluster 通过模板层的 `clusteragent.lua` / `clustersender.lua` 包装器统一将 `socket.lwrite` 指向 `socket.write`，保证大包与小包同优先级严格保序。
 
@@ -287,7 +280,7 @@ WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身�
 取消已结束任务幂等成功，不存在的会话返回失败；服务关闭时取消任务并等待上游资源释放。
 
 历史保留全部轮次，模型上下文保留已完成响应和已执行工具事实；流式中间片段不落盘，仅用于实时显示，终态（完成、取消或失败）一次落盘并保留已收到的思考与正文。
-最新可重试失败轮次由客户端以原提问文本新起一轮 `AgentChatReq`，保留原失败轮次历史并分配新的消息 ID 与 `run_id`，不做原位替换。用户身份保存在平台库。Agent 通过本节点的 `.database` 在专属库中保存 `settings`、`sessions` 和 `history`，
+最新可重试失败轮次由客户端以原提问文本新起一轮 `AgentChatReq`，保留原失败轮次历史并分配新的消息 ID 与 `run_id`，不做原位替换。用户身份保存在平台库。Agent 通过本节点的 `.database` 在专属库中保存 `app_settings`（管理员模型与存储上限配置）、`settings`（用户偏好与项目资料）、`sessions` 和 `history`，
 登录恢复直接按 `user_id` 查询 `sessions` 元数据集合，展开会话时按需分页重放 `history`。首条提问包含会话格式版本，每条事件带独立版本。
 完整工具请求写入成功后才派发，结果写入成功后才继续调用模型。恢复时将缺少结果的请求标为执行中断，要求模型核查副作用。
 未知版本和上下文缺口会让受影响的会话只读，其余会话独立恢复。
@@ -304,9 +297,7 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 ## 工具执行与权限
 
 `server/agent/src/service/agent/` 统一保存 Agent、模型封装、工具、工作区和权限代码。
-权限检查按风险分级执行：工作区内不含删除的 `apply_patch` 与 `browser` 中除 `navigate`、`evaluate` 以外的交互动作直接免检放行，非法浏览器协议在 `browser.lua` 参数校验阶段直接拦截；`exec_command`、`browser.navigate`、`browser.evaluate` 及含删除的 `apply_patch` 交由 `permission/llm_judge.lua` 通过 Responses API 结构化输出（`json_schema` 返回 `{ allowed, reason }`）独立判断。
-判断模型与主模型分别持有客户端，请求超时互不修改。安检单严格限定为最近 1–3 条真实用户原文、可选 `reason` 意图、最近 3–5 步工具摘要（绝不含工具输出正文或项目规则）以及本次完整动作。
-判断结果只对应本次动作和实际权限；失败、格式无效或信息不足时拒绝执行，不产生人工审批请求。
+权限检查按风险分级执行，受审动作交由 `permission/llm_judge.lua` 独立判断（免检范围、极简安检单与结构化输出约束见[独立权限判断](PROMPTS.md#独立权限判断)）。判断模型与主模型分别持有客户端，请求超时互不修改；失败、格式无效或信息不足时拒绝执行，不产生人工审批请求。
 
 内置工具在 `tools/buildin/` 中实现并返回模型可见的 `spec`、准备动作的 `prepare` 和执行动作的 `execute`，由 `agent.tools` 静态注册并校验；新增工具修改注册列表后随服务重启生效。
 会话共享工具注册表，各自持有工作目录、权限模型和服务端工具运行时（`agent.tools.runtime`），所有调用都经 `agent.tools` 检查权限。
@@ -354,9 +345,7 @@ Web 与原生核心均检查版本连续性，出现缺口重新获取当前会�
 公共提示和工具定义保持稳定，会话环境位于公共前缀之后，历史与工具结果只追加。
 根项目规则在会话开始时读取一次，后续修改在新开会话生效。
 应用、项目规则和直接用户输入的来源保存在内部历史中，发送供应商请求前去除内部来源字段。
-权限模型使用独立提示词与 Responses API 结构化输出（`json_schema`），按极简安检单提供最近 1–3 条真实用户原文、最近 3–5 步工具摘要、可选 `reason` 意图与本次完整动作，绝不包含工具返回正文或项目规则。
-直连客户端使用 `cjson` 编码一次请求体并直接流式解析 SSE 响应。
-模型用量按主模型与权限模型分别记录；命中以供应商实际返回的 cached tokens 为准。
+直连客户端使用 `cjson` 编码一次请求体并直接流式解析 SSE 响应；模型用量按主模型与权限模型分别记录，命中以供应商实际返回的 cached tokens 为准。
 
 ## 项目资料与删除
 

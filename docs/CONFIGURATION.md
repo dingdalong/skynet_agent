@@ -31,6 +31,8 @@
 | `GATEWAY_HOST` | Gateway 的监听地址，未设置时为 `127.0.0.1`。日常 Compose 使用回环监听。 |
 | `MONGO_HOST` | 平台节点连接 MongoDB 的地址，默认 `127.0.0.1`。 |
 | `CLUSTER_KEY_FILE` | Gateway 和 App Center 使用的共享密钥文件，默认 `/cluster/gateway.key`。 |
+| `APP_PROJECT` | App Center 归属的平台 Compose 项目名，由根 `compose.yaml` 从 `COMPOSE_PROJECT_NAME` 传入，默认 `skynet-agent`。 |
+| `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages`。 |
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work`。部署自定义项目工作卷时传入其容器内挂载路径。 |
 | `AGENT_BROKER_SOCKET` | Agent 直连项目执行服务的 Unix socket 路径，默认 `/run/skynet-project/broker.sock`。 |
 | `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由部署脚本注入，`APP_SCHEMA` 在应用镜像中设置。 |
@@ -60,15 +62,17 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | `agent_gateway.socket.host`         | 非空监听地址                         |
 | `agent_gateway.socket.port`         | 1–65535 的整数                       |
 | `agent_gateway.socket.path`         | 以 `/` 开头的 WebSocket 路径         |
+| `app_center.project`                | 平台 Compose 项目名，默认 `skynet-agent`，由 `APP_PROJECT` 提供 |
+| `app_center.user_authdb`            | 业务应用专属账号的 MongoDB 认证库，默认 `app_credentials` |
+| `app_center.client_package_root`    | 客户端包存储的安全绝对路径，默认 `/client-packages`，由 `CLIENT_PACKAGE_ROOT` 提供 |
+| `app_center.client_package_timeout_ticks` | 100–12000 的整数；客户端包归档提取截止时间 |
 | `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供 |
 | `app_center.app_environment`        | 按 `app_id` 映射的环境变量对象，由 `APP_ENVIRONMENT` 提供，禁止覆盖平台保留键 |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。环境变量 `APP_INSTANCES` 优先于覆盖配置文件 |
 | `agent_gateway.handshake_timeout_ticks` | 正整数；HTTP 请求头读取超时时间 |
 
-平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和启动环境。`cluster-key` 卷供 App Center 和 Gateway 使用。
-
-App Center 使用 `client-packages` 卷保存待审和已批准的客户端包，默认挂载在 `/client-packages`。自定义挂载位置用 `CLIENT_PACKAGE_ROOT` 指定，必须是安全的绝对路径。归档提取截止时间由 `app_center.client_package_timeout_ticks` 控制。
-WebSocket 传输上限由 [common/proto/wire.json](../common/proto/wire.json) 静态定义并在前后端共享（单帧 256 KiB、分片块 192 KiB、整包 4 MiB），不提供运行时动态协商或配置项。
+平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和启动环境。`cluster-key` 卷供 App Center 和 Gateway 使用，`client-packages` 卷供 App Center 持久化待审和已批准的客户端包。
+WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
 按 Agent 的 [Compose 清单](../server/agent/deploy/compose.yaml)（由根 `compose.yaml` 只读挂载到 App Center 的 `/manifests/agent/compose.yaml`），`<平台项目名>_agent-work` 外部卷由 `server/start.sh` 或测试夹具预先创建，挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，`browser-control` 卷由执行器按浏览器实例分子目录挂载控制 socket，两者均随应用组移除。临时工作区与浏览器容器由执行器直连 Docker Engine API 按需创建，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
@@ -81,6 +85,7 @@ flowchart LR
     gateway["Gateway"] -->|使用| root["root · 在 admin 认证"]
     center["App Center"] -->|使用| root
     root -->|访问账号和权限| users[("skynet_agent.user_accounts")]
+    root -->|保存登录会话摘要| sessions[("skynet_agent.user_sessions")]
     root -->|访问注册开关| settings[("skynet_agent.platform_settings")]
     root -->|保存审批和数据库分配记录| apps[("skynet_agent.app_center")]
     root -->|创建和授权| account["业务 App 专属账号"]
@@ -121,6 +126,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 | -------------------------------- | -------------------------------------------------------------- |
 | `agent.tools.broker_socket`      | 非空路径；项目执行服务 Unix socket 路径，默认 `/run/skynet-project/broker.sock`，可由 `AGENT_BROKER_SOCKET` 提供 |
 | `agent.tools.workspace_root`     | 非空路径；云端工作目录根路径，可由 `AGENT_WORKSPACE_ROOT` 提供 |
+| `agent.tools.tcp_ports`          | 可选，逗号分隔端口列表；允许工作区与隔离浏览器连接的出站 TCP 端口，可由 `AGENT_TOOL_TCP_PORTS` 提供，禁止与 `blocked_tcp_ports` 重叠 |
 | `agent.tools.blocked_tcp_ports`  | 逗号分隔端口列表；工作区沙箱与浏览器禁止连接的平台内部端口，默认 `18000,18081,18082,18083`，可由 `AGENT_BLOCKED_TCP_PORTS` 提供 |
 | `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
 | `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
@@ -128,7 +134,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 | `agent.permission.timeout_ticks` | 1–12000 的整数；独立权限判断超时                               |
 
 所有 `_ticks` 字段单位为厘秒，工具执行的 `timeout_ms` 单位为毫秒。工具调用次数不设上限。
-权限判断按风险分级执行：工作区内不含删除的 `apply_patch` 与 `browser` 中除 `navigate`、`evaluate` 以外的交互动作直接免检放行，其余受审动作由独立权限模型以结构化输出（`json_schema`）自动判断；拒绝、失败或判断无效均不执行工具，也不转交人工审批。
+权限检查按风险分级自动执行，不转交人工审批；具体免检范围、独立权限模型与安检单边界见[独立权限判断](architecture/PROMPTS.md#独立权限判断)。
 
 所有工具统一在项目工作区容器内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，出站 TCP 端口受 `AGENT_TOOL_TCP_PORTS` 白名单与 `AGENT_BLOCKED_TCP_PORTS` 内部禁连清单双重约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。
 项目文件独立保留在磁盘卷，不随清空聊天历史或服务端重启自动删除。

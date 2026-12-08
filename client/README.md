@@ -25,8 +25,8 @@ tooling/           构建、打包、架构检查、原生验收与应用模板
 在项目根目录运行 `make install` 和 `make client-check`。Linux 与 macOS 都在 Docker 里检查共享代码，只有 Mac 会检查 Swift 和运行原生测试。
 在 Mac 上用 `make dev` 构建并打开 App。各平台的测试入口与实际界面验收见[验收手册](../docs/ACCEPTANCE.md)。
 共享资源始终在 Docker 中打包，Mac 只负责组装、签名、启动或测试原生 App。
-`make client-build` 的产物位于 `client/dist/macos/Skynet Agent.app`，当前为本机架构和本地签名；
-公证、发布签名另行接入。
+`make client-build` 的产物位于 `client/dist/macos/Skynet Agent.app`，优先使用本机 `Apple Development` 证书自动签名（无证书时退回 ad-hoc 签名）；
+公证与发布签名另行接入。
 
 使用 `make install PLATFORM=ios` 安装 iOS 工程依赖，`make dev PLATFORM=ios`
 运行 iPhone 模拟器；可用 `SKYNET_IOS_DEVICE` 指定 iPad 的名称或 UDID。

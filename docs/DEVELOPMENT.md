@@ -56,8 +56,8 @@ Mac 构建、运行或测试原生 App 前，Make 会先从同一份 Docker 构�
 `make client-core-test` 在 Docker 中独立验证公共 C++ 核心。
 支持矩阵及后续接入门槛见[客户端平台接入](architecture/CLIENT_PLATFORMS.md)。
 macOS 产物位于 `client/dist/macos/Skynet Agent.app`。
-本机构建使用 ad-hoc 签名，不启用要求 Team ID 的 Hardened Runtime 库校验。
-正式分发需配置同一开发者身份签名宿主与嵌入引擎、启用 Hardened Runtime 并公证。
+本机构建优先自动检测并使用本机 `Apple Development` 证书签名（也可通过 `SKYNET_APPLE_TEAM` 指定开发团队）以启用 Data Protection Keychain，无证书环境自动退回 ad-hoc 签名。
+正式分发需配置发布身份、启用 Hardened Runtime 并公证，详见[客户端平台接入](architecture/CLIENT_PLATFORMS.md)。
 
 iPhone/iPad 使用 `make install PLATFORM=ios`、`make dev PLATFORM=ios`；
 `SKYNET_IOS_DEVICE` 可指定模拟器名字或 UDID。`make client-build PLATFORM=ios`
@@ -163,7 +163,7 @@ Agent 的项目执行服务和临时容器如何协作，见[工具执行与权�
 沿用基础镜像的工作目录 `/opt/skynet/server/app`，其中已带默认启动配置。将 `.proto` 放在 `../../common/proto/`，将应用入口放在 `src/service/<模块>/init.lua`，发布号写在 `VERSION`。模块名取 `app_id` 并将连字符换成下划线。构建时运行 `../server_template/bin/lua ../server_template/deploy/check_protocol.lua <app_id> <协议入口>` 与 `../server_template/bin/lua ../server_template/deploy/check_modules.lua`。
 Actor 提供 `handle_request`、`disconnect`、`drain`，通知通过本节点的 `app_endpoint.publish` 发送。客户端应用用自己的描述建立编解码器。完整示例在 `server/server_template/tests/fixtures/echo/`。
 
-在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，可选 `APP_INSTANCES` 指定 Actor 数量。若应用需要多容器编排，由部署方将受信任的 `compose.yaml` 只读挂载到 App Center 的 `<APP_MANIFEST_ROOT>/<app_id>/compose.yaml`，并在 `APP_ENVIRONMENT` 中按 `app_id` 提供附加环境变量；未挂载清单的应用默认通过 Docker Engine API 直接拉起容器。清单中与 `app_id` 同名的服务是主服务，其容器名、平台标签和主机网络由 App Center 统一设置，权限限制在清单中声明。在运行 App Center 的部署机执行：
+在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，可选 `APP_INSTANCES` 指定 Actor 数量。所有应用统一由 App Center 经 Docker Compose 启停：若应用需要多容器编排，由部署方将受信任的 `compose.yaml` 只读挂载到 App Center 的 `<APP_MANIFEST_ROOT>/<app_id>/compose.yaml`，并在 `APP_ENVIRONMENT` 中按 `app_id` 提供附加环境变量；未挂载清单时在内存生成默认单服务 Compose 定义经 `-f -` 启停。清单中与 `app_id` 同名的服务是主服务，其容器名、平台标签和主机网络由 App Center 统一设置，权限限制在清单中声明。在运行 App Center 的部署机执行：
 
 ```sh
 make -C server/server_template images

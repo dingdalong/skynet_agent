@@ -18,7 +18,7 @@ UI 规格见[客户端设计规范](../design/CLIENT_DESIGN.md)。
 
 Web 宿主由专用 Worker 持有连接、应用状态与工作区 C++ Wasm。主线程只合成界面，使用不透明源的受限 iframe 展现内置应用。每个应用代次拥有独立业务 Worker，超时可终止。Worker 没有独立权限或内存配额，只运行随宿主交付的可信包。浏览器构建预生成协议编解码器，不为运行时动态编译放开 CSP。
 
-重载 iframe 只换界面租约，不释放业务 Worker 或连接。整页刷新或重新打开浏览器后，Web 宿主通过同源 `POST /auth/resume` 附带 `HttpOnly` + `SameSite=Strict` Cookie 恢复登录（不透明令牌不轮换），随后直接携带同源 Cookie 在 WebSocket Upgrade 阶段建连，持久化令牌永不暴露给前端脚本或浏览器存储。明确退出或服务端明确拒绝恢复会清除 Cookie，临时断网或服务端暂时不可用不会清除并允许重试。所有登录会话均持久化于平台库，Gateway 重启后仍可自动恢复登录，Agent 自身重启后恢复已保存历史，不重放中断工作。
+重载 iframe 只换界面租约，不释放业务 Worker 或连接。整页刷新或重新打开浏览器后，Web 宿主通过同源 `POST /auth/resume`（携带 `HttpOnly` Cookie）恢复登录，并在 WebSocket Upgrade 阶段直接建连，会话令牌永不暴露给前端脚本或浏览器存储。明确退出或服务端明确拒绝恢复会清除 Cookie，临时断网或服务端暂时不可用不会清除并允许重试。所有登录会话均持久化于平台库，Gateway 重启后仍可自动恢复登录，Agent 自身重启后恢复已保存历史，不重放中断工作。
 
 IndexedDB 事务完成才算提交。关闭应用时取消尚未开始写入的转换，等待已开启的事务结束，再允许新代次读盘。关闭期间提交的状态保留，未开始的效果不发出，由下次启动处理 `$interrupted`。
 
@@ -107,7 +107,7 @@ WebKit 与业务初始化并行，SDK 等待初始化状态提交后发送 `view
 当前支持 `gateway.request`、`socket.open`、`socket.send`、`socket.close`、`timer.wait` 和 `apps.call` 效果。
 任何在清单中声明并获得 `gateway` 权限的平台子应用（含内置 Agent 及未来扩展应用）均可通过 `gateway.request` 复用宿主唯一一条已鉴权 WebSocket 连接：宿主强制以该子应用的真实 `app_id` 封装公共帧，并将该应用的推送通知及平台上下线状态经内部命令 `$gateway` 投递给子应用，子应用无需单独建连或二次鉴权。
 `socket.send` 在 `text` 与 base64 `data` 之间二选一，收包使用相同字段区分帧类型；
-可以绑定 `connectionId` 拒绝旧连接发送。宿主与 Gateway 之间的唯一连接按共享 [wire.json](../../common/proto/wire.json) 执行固定上限透明分片（单帧 ≤ 256 KiB、≤ 192 KiB 直发、> 192 KiB 分片、整包 ≤ 4 MiB，子应用无感知）；第三方应用的原生 `ResourceBroker` 外部直连仍保持单帧 256 KiB 上限。
+可以绑定 `connectionId` 拒绝旧连接发送。宿主与 Gateway 之间的唯一连接按共享 [wire.json](../../common/proto/wire.json) 执行透明分片重组（上限与格式见[公共隐式约定](../../隐式约定.md#公共协议)，子应用无感知）；第三方应用的原生 `ResourceBroker` 外部直连仍保持单帧 256 KiB 上限。
 `timer.wait` 由宿主执行，按应用和 key 管理，替换同 key 时旧任务收到失败；退出应用时清理。
 计时范围和并发数量有硬限制，不能在 reducer 或 Web 页面持有业务重连计时器。
 网络权限需要 manifest 声明并得到安装授权；仅允许精确 `wss` 来源及显式回环 `ws`。
