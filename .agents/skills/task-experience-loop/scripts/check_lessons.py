@@ -166,9 +166,12 @@ def main() -> int:
             [
                 "git",
                 "grep",
+                "--untracked",
+                "-I",
                 "-n",
+                "-w",
                 "-E",
-                r"\bL-[0-9]{3,}\b",
+                r"L-[0-9]{3,}",
                 "--",
                 ":!LESSONS.md",
                 ":!docs/lessons/*",
@@ -181,9 +184,12 @@ def main() -> int:
         )
         if grep_proc.returncode == 0:
             for line in grep_proc.stdout.splitlines():
-                for ref in re.findall(r"\bL-\d{3,}\b", line):
+                for ref in re.findall(r"(?<![A-Za-z0-9_-])L-\d{3,}(?![A-Za-z0-9_-])", line):
                     if ref not in entries:
                         errors.append(f"存在失效的经验编号引用：{line}（缺少 {ref}）")
+        elif grep_proc.returncode != 1:
+            detail = grep_proc.stderr.strip() or f"exit {grep_proc.returncode}"
+            errors.append(f"执行 git grep 失败（退出码 {grep_proc.returncode}）：{detail}")
     except OSError as exc:
         errors.append(f"执行 git grep 失败：{exc}")
 
