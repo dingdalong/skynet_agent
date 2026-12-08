@@ -13,7 +13,7 @@
 
 struct ar_process {
     pid_t pid;
-    int output, error, control, done, code;
+    int input, output, error, control, done, code;
 };
 
 static int safe_fd(int fd) {
@@ -59,6 +59,8 @@ void ar_close(ar_process *p) {
     if (!p)
         return;
     ar_terminate(p);
+    if (p->input >= 0)
+        close(p->input);
     if (p->output >= 0)
         close(p->output);
     if (p->error >= 0)
@@ -75,7 +77,14 @@ void ar_take_fds(ar_process *p, int *output, int *errors) {
     *errors = p->error;
     p->output = p->error = -1;
 }
-ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *argv, const char *const *env) {
+int ar_take_stdin_fd(ar_process *p) {
+    int fd = p->input;
+    p->input = -1;
+    return fd;
+}
+
+static ar_process *spawn_internal(const char *launcher, const char *cwd, const char *const *argv,
+                                  const char *const *env, int with_stdin) {
     size_t argc = 0;
     while (argv[argc]) {
         if (++argc > 256) {
@@ -90,21 +99,27 @@ ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *a
     args[1] = (char *)cwd;
     for (size_t i = 0; i < argc; ++i)
         args[i + 2] = (char *)argv[i];
-    int control[2] = {-1, -1}, output[2] = {-1, -1}, errors[2] = {-1, -1};
-    int input = -1, code = 0, actions_ready = 0;
+    int control[2] = {-1, -1}, output[2] = {-1, -1}, errors[2] = {-1, -1}, input_pair[2] = {-1, -1};
+    int input_null = -1, code = 0, actions_ready = 0;
     posix_spawn_file_actions_t actions;
     if (pair(control) < 0 || pair(output) < 0 || pair(errors) < 0)
         goto failed;
-    input = safe_fd(open("/dev/null", O_RDONLY));
-    if (input < 0)
-        goto failed;
+    if (with_stdin) {
+        if (pair(input_pair) < 0)
+            goto failed;
+    } else {
+        input_null = safe_fd(open("/dev/null", O_RDONLY));
+        if (input_null < 0)
+            goto failed;
+    }
     code = posix_spawn_file_actions_init(&actions);
     if (code) {
         errno = code;
         goto failed;
     }
     actions_ready = 1;
-    if ((code = posix_spawn_file_actions_adddup2(&actions, input, 0)) ||
+    int child_stdin = with_stdin ? input_pair[1] : input_null;
+    if ((code = posix_spawn_file_actions_adddup2(&actions, child_stdin, 0)) ||
         (code = posix_spawn_file_actions_adddup2(&actions, output[1], 1)) ||
         (code = posix_spawn_file_actions_adddup2(&actions, errors[1], 2)) ||
         (code = posix_spawn_file_actions_adddup2(&actions, control[1], 3))) {
@@ -121,7 +136,10 @@ ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *a
     }
     close(control[1]);
     close(output[1]);
-    close(input);
+    if (with_stdin)
+        close(input_pair[1]);
+    else
+        close(input_null);
     close(errors[1]);
     ar_process *p = malloc(sizeof(*p));
     if (!p) {
@@ -129,13 +147,23 @@ ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *a
         close(control[0]);
         close(output[0]);
         close(errors[0]);
+        if (with_stdin)
+            close(input_pair[0]);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
         }
         free(args);
         errno = saved;
         return NULL;
     }
-    *p = (ar_process){.pid = pid, .output = output[0], .error = errors[0], .control = control[0]};
+    *p = (ar_process){
+        .pid = pid,
+        .input = with_stdin ? input_pair[0] : -1,
+        .output = output[0],
+        .error = errors[0],
+        .control = control[0],
+    };
+    if (p->input >= 0)
+        fcntl(p->input, F_SETFL, fcntl(p->input, F_GETFL) | O_NONBLOCK);
     fcntl(p->output, F_SETFL, fcntl(p->output, F_GETFL) | O_NONBLOCK);
     fcntl(p->error, F_SETFL, fcntl(p->error, F_GETFL) | O_NONBLOCK);
     free(args);
@@ -144,9 +172,11 @@ failed:
     code = errno;
     if (actions_ready)
         posix_spawn_file_actions_destroy(&actions);
-    if (input >= 0)
-        close(input);
+    if (input_null >= 0)
+        close(input_null);
     for (int i = 0; i < 2; ++i) {
+        if (input_pair[i] >= 0)
+            close(input_pair[i]);
         if (control[i] >= 0)
             close(control[i]);
         if (output[i] >= 0)
@@ -157,4 +187,13 @@ failed:
     free(args);
     errno = code;
     return NULL;
+}
+
+ar_process *ar_spawn(const char *launcher, const char *cwd, const char *const *argv, const char *const *env) {
+    return spawn_internal(launcher, cwd, argv, env, 0);
+}
+
+ar_process *ar_spawn_with_stdin(const char *launcher, const char *cwd, const char *const *argv,
+                                const char *const *env) {
+    return spawn_internal(launcher, cwd, argv, env, 1);
 }

@@ -45,7 +45,6 @@ local function operate()
     local action = assert(req.action, "缺少容器操作")
     local app = req.app_id or ""
     local image = req.image or ""
-    local manifest = type(req.manifest) == "string" and req.manifest ~= "" and req.manifest or nil
     local app_env = type(req.app_env) == "table" and req.app_env or {}
     local project = assert(os.getenv("APP_PROJECT"))
     assert(project:match("^[a-z0-9][a-z0-9_-]*$") and (Frame.valid_app(app) or
@@ -75,22 +74,28 @@ local function operate()
         return values
     end
 
-    -- 统一走 docker compose 启停；settings 与数据库/注册凭据仅放进 -f - 的主服务覆盖层，不进入进程环境变量。
+    -- 统一走 docker compose 启停；全部业务应用均使用平台生成的单容器受限 Compose，凭据与参数仅放进 stdin 覆盖层。
     local function start_compose(image_id, container_labels, env, options)
         local values = compose_environment(image_id)
-        local overlay = manifest
-            and AppEnvironment.main_service_overlay(app, name, container_labels, image_id, env, options)
-            or AppEnvironment.default_compose(app, name, container_labels, image_id, env, options)
+        local overlay = AppEnvironment.default_compose(app, name, container_labels, image_id, env, options)
         local input = json.encode(overlay)
         assert(
-            compose.run(name, manifest, { "up", "-d", "--no-build", "--pull", "never", "--wait", app }, input, values),
+            compose.run(name, nil, { "up", "-d", "--no-build", "--pull", "never", "--wait", app }, input, values),
             "启动应用组失败"
         )
     end
 
     if action == "retain" then
-        -- containerd 镜像存储会删除失去全部标签的镜像。已批准的版本由应用专用标签保留，重建同名镜像不影响它。
+        -- containerd 镜像存储会删除失去全部标签的镜像。已批准的主镜像与全部沙盒镜像均由专用标签锁定。
         engine.tag(image, name, "approved")
+        if type(req.sandbox_images) == "table" then
+            for _, item in ipairs(req.sandbox_images) do
+                if type(item) == "table" and type(item.image_id) == "string" and item.image_id ~= "" then
+                    local repo = string.format("%s-sb-%s-%s", name, tostring(item.template), tostring(item.container))
+                    engine.tag(item.image_id, repo, "approved")
+                end
+            end
+        end
         return { exit_code = 0 }
     end
 
@@ -115,6 +120,10 @@ local function operate()
             APP_ID = app,
             APP_CENTER_PORT = assert(os.getenv("APP_CENTER_PORT")),
         }
+        if type(req.sandbox) == "table" then
+            env.SANDBOX_MANAGER_ADDR = assert(req.sandbox.addr, "缺少沙盒管理器地址")
+            env.APP_SANDBOX_TOKEN = assert(req.sandbox.token, "缺少沙盒鉴权令牌")
+        end
         for key, value in pairs(app_env) do
             env[key] = value
         end
@@ -181,20 +190,15 @@ local function operate()
             end
             assert(not engine.inspect(record.Id).State.Running, "应用仍在运行")
         end
-        if manifest then
-            local values = compose_environment(image)
-            assert(compose.run(name, manifest, { "stop" }, nil, values), "停止应用组失败")
-        end
         return { exit_code = 0 }, warning
     end
 
     if action == "remove" then
-        local has_compose = manifest ~= nil
-            or record ~= nil
+        local has_compose = record ~= nil
             or #(engine.list({ ["com.docker.compose.project"] = name }) or {}) > 0
         if has_compose then
             local values = compose_environment(image)
-            assert(compose.run(name, manifest, { "down", "--volumes", "--remove-orphans" }, nil, values),
+            assert(compose.run(name, nil, { "down", "--volumes", "--remove-orphans" }, nil, values),
                 "清理应用组失败")
         end
         -- Docker Compose v2 只按 oneoff=False 识别孤儿；过渡期间 broker 创建的沙盒容器无该标签，需按项目标签兜底清干净再删卷。

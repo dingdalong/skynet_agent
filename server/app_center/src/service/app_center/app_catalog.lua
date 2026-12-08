@@ -80,7 +80,7 @@ function AppCatalog.purge_database(center, id)
         if drop_code ~= error_code.succ then retryable_error("应用数据库删除未完成，请重试") end
         doc.database = nil
     end
-    doc.approved, doc.settings, doc.secret_keys = nil, nil, nil
+    doc.approved, doc.settings, doc.secret_keys, doc.sandbox_token = nil, nil, nil, nil
     save(center, doc)
 end
 
@@ -95,9 +95,50 @@ function AppCatalog.open(center)
     Deployment.cleanup_packages()
 end
 
+local function collect_sandbox_images(deploy)
+    local result = {}
+    if type(deploy) ~= "table" or type(deploy.sandboxes) ~= "table"
+        or type(deploy.sandboxes.templates) ~= "table" then
+        return result
+    end
+    local tpl_names = {}
+    for name in pairs(deploy.sandboxes.templates) do
+        tpl_names[#tpl_names + 1] = name
+    end
+    table.sort(tpl_names)
+    for _, tpl_name in ipairs(tpl_names) do
+        local tpl = deploy.sandboxes.templates[tpl_name]
+        for _, c in ipairs(tpl.containers or {}) do
+            result[#result + 1] = {
+                template = tpl_name,
+                container = c.name,
+                image = c.image,
+                image_id = c.image_id,
+            }
+        end
+    end
+    return result
+end
+
+local function same_sandboxes(left_deploy, right_deploy)
+    local left_imgs = collect_sandbox_images(left_deploy)
+    local right_imgs = collect_sandbox_images(right_deploy)
+    if #left_imgs ~= #right_imgs then return false end
+    for i = 1, #left_imgs do
+        if left_imgs[i].template ~= right_imgs[i].template
+            or left_imgs[i].container ~= right_imgs[i].container
+            or left_imgs[i].image ~= right_imgs[i].image
+            or left_imgs[i].image_id ~= right_imgs[i].image_id then
+            return false
+        end
+    end
+    return true
+end
+
 local function same(left, right)
     return left and left.name == right.name and left.image == right.image and left.image_id == right.image_id
         and (left.client or {}).digest == (right.client or {}).digest
+        and same_sandboxes(left.deploy, right.deploy)
 end
 
 function AppCatalog.submit(center, id, args, packaged)
@@ -148,12 +189,23 @@ function AppCatalog.review(center, id, args, reviewer)
         local next_settings, next_secrets, settings_changed = AppEnvironment.apply_settings(
             pending.deploy, base_settings, base_secrets, args.settings
         )
-        -- 先校验必填项并让 Docker 保留待批镜像，再按 request_id 确定性建库，最后一次写回批准与数据库凭据。
-        Deployment.manage({ app_id = doc._id, image = pending.image_id }, "retain")
+        -- 先校验必填项并让 Docker 保留待批主镜像与全部沙盒镜像，再按 request_id 确定性建库，最后一次写回批准与凭据。
+        local sandbox_images = collect_sandbox_images(pending.deploy)
+        local retain_extra = #sandbox_images > 0 and { sandbox_images = sandbox_images } or nil
+        Deployment.manage({ app_id = doc._id, image = pending.image_id }, "retain", retain_extra)
         if not doc.database then
             local code, account = rpc.call_no_timeout(".database", "provision", pending.request_id)
             if code ~= error_code.succ then retryable_error("创建应用数据库未完成，请重试") end
             doc.database = account
+        end
+        if type(pending.deploy) == "table" and type(pending.deploy.sandboxes) == "table" then
+            if doc.removed or not doc.sandbox_token then
+                doc.sandbox_token = crypt.hexencode(
+                    crypt.randomkey() .. crypt.randomkey() .. crypt.randomkey() .. crypt.randomkey()
+                )
+            end
+        else
+            doc.sandbox_token = nil
         end
         doc.settings = next_settings
         doc.secret_keys = next_secrets
@@ -193,7 +245,7 @@ function AppCatalog.remove(center, id)
     if doc.removed then return end
     assert(doc.approved, "应用尚未批准")
     doc.removed, doc.desired, doc.pending = true, false, nil
-    doc.settings, doc.secret_keys = nil, nil
+    doc.settings, doc.secret_keys, doc.sandbox_token = nil, nil, nil
     save(center, doc)
 end
 

@@ -1,0 +1,2 @@
+template_root = "../server_template/"
+include "../../server_template/etc/config.path"

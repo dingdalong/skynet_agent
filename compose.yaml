@@ -13,6 +13,8 @@ x-node: &node
     MONGO_ROOT_PASSWORD_FILE: /mongo-secret/root.password
     APP_CENTER_PORT: ${APP_CENTER_PORT:-18081}
     GATEWAY_CLUSTER_PORT: ${GATEWAY_CLUSTER_PORT:-18082}
+    SANDBOX_MANAGER_PORT: ${SANDBOX_MANAGER_PORT:-18091}
+    SANDBOX_MANAGER_CLUSTER_PORT: ${SANDBOX_MANAGER_CLUSTER_PORT:-18092}
 services:
   mongodb:
     image: mongo:8.0
@@ -39,13 +41,22 @@ services:
       <<: *cluster
       APP_PROJECT: ${COMPOSE_PROJECT_NAME:-skynet-agent}
       CLIENT_PACKAGE_ROOT: /client-packages
-      APP_MANIFEST_ROOT: /manifests
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - cluster-key:/cluster
       - client-packages:/client-packages
       - mongo-secret:/mongo-secret:ro
-      - ./server/agent/deploy/compose.yaml:/manifests/agent/compose.yaml:ro
+  sandbox-manager:
+    <<: *node
+    build: { context: ., dockerfile: server/sandbox_manager/Dockerfile, target: sandbox-manager }
+    depends_on:
+      app-center: { condition: service_healthy }
+    environment:
+      <<: *cluster
+      APP_PROJECT: ${COMPOSE_PROJECT_NAME:-skynet-agent}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - cluster-key:/cluster:ro
   gateway:
     <<: *node
     build: { context: ., dockerfile: server/gateway/Dockerfile, target: gateway }

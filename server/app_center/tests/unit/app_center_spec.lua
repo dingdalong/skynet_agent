@@ -607,5 +607,81 @@ describe("应用中心审批与写入边界", function()
         assert.is_nil(persisted.approved)
         assert.is_nil(persisted.settings)
         assert.is_nil(persisted.secret_keys)
+        assert.is_nil(persisted.sandbox_token)
+    end)
+
+    it("沙盒策略按 epoch+revision 同步并在停用时通知 Sandbox Manager 清理", function()
+        local calls = {}
+        local scope = Scope.new({
+            skynet = { now = function() return 100 end },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                start = function(_, app) app.enabled, app.address = true, 42 end,
+                stop = function(_, app) app.enabled, app.address = false, nil end,
+            },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["skynet.crypt"] = {},
+            ["skynet.cluster"] = {
+                proxy = function(node, name)
+                    if node == "sandbox_manager" and name == "@sandbox_manager" then return 88 end
+                    return 81
+                end,
+            },
+            ["network.nodes"] = {},
+            ["etc.cfg"] = {
+                cluster = { peers = { gateway = "127.0.0.1:18082", sandbox_manager = "127.0.0.1:18092" } },
+                app_center = { project = "skynet-test", client_package_root = "/unused" },
+            },
+            log = { info = function() end, failure = function() end },
+            rpc = {
+                call = function(addr, command, key, payload)
+                    calls[#calls + 1] = { addr = addr, command = command, key = key, payload = payload }
+                    return error_code.succ, true
+                end,
+                call_timeout = function(_, addr, command, key, app_id)
+                    calls[#calls + 1] = { addr = addr, command = command, key = key, app_id = app_id }
+                    return error_code.succ, true
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+        local center = require("app_center"):new()
+        center.codec:init("app-center")
+        center.key, center.epoch = "k", "ep-1"
+        center.documents.agent = {
+            _id = "agent",
+            desired = true,
+            sandbox_token = "tok-64",
+            approved = {
+                name = "Agent",
+                image_id = "sha256:agent",
+                deploy = {
+                    volume_mount_path = "/work",
+                    sandboxes = { max_concurrent = 20, templates = { workspace = {} } },
+                },
+            },
+        }
+
+        local snap = center:sandbox_policies({}, "k")
+        assert.are.equal("ep-1", snap.epoch)
+        assert.are.equal(0, snap.revision)
+        assert.are.equal("tok-64", snap.apps.agent.token)
+        assert.are.equal("skynet-test_vol_agent", snap.apps.agent.volume_name)
+        assert.is_nil(center:sandbox_policies({}, "k", "ep-1", 0))
+
+        center.apps.agent = { app_id = "agent", enabled = true, address = 42 }
+        center.documents.agent.desired = false
+        center:_set(center.apps.agent, false)
+        local saw_cleanup = false
+        for _, item in ipairs(calls) do
+            if item.addr == 88 and item.command == "cleanup_app" and item.app_id == "agent" then
+                saw_cleanup = true
+            end
+        end
+        assert.is_true(saw_cleanup)
     end)
 end)

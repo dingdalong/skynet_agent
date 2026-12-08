@@ -138,12 +138,10 @@ end
 
 function Deployment.manage(app, action, extra)
     validate_app(app)
-    local center = config.app_center
     local payload = {
         action = action,
         app_id = app.app_id,
         image = app.image,
-        manifest = AppEnvironment.manifest_path(center.manifest_root, app.app_id),
     }
     if extra then
         for key, value in pairs(extra) do payload[key] = value end
@@ -157,8 +155,16 @@ function Deployment.start(center, app)
     assert(database, "应用专属数据库未就绪")
     local approved = doc and not doc.removed and doc.approved
     local deploy = approved and approved.deploy or nil
+    local sandbox
+    if type(deploy) == "table" and type(deploy.sandboxes) == "table" then
+        sandbox = {
+            addr = assert(config.app_center.sandbox_manager_addr, "缺少沙盒管理器地址"),
+            token = assert(doc.sandbox_token, "应用缺少沙盒鉴权令牌"),
+        }
+    end
     local started = Deployment.manage(app, "start", {
         deploy = deploy,
+        sandbox = sandbox,
         app_env = AppEnvironment.resolve_env(deploy, doc and doc.settings),
         database = {
             host = config.database.host,

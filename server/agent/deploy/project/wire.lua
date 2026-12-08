@@ -1,5 +1,5 @@
 local stream = require("deploy.project.stream")
-local M = { socket = "/run/skynet-project/broker.sock", limit = 2 * 1024 * 1024 }
+local M = { limit = 2 * 1024 * 1024 }
 
 function M.exact(fd, size)
     local parts = {}
@@ -18,10 +18,6 @@ end
 function M.payload(value)
     assert(#value <= M.limit, "项目请求过长")
     return string.pack(">I4", #value) .. value
-end
-
-function M.frame(fd, kind, data)
-    stream.write(fd, string.pack(">BxxxI4", kind, #data) .. data)
 end
 
 return M

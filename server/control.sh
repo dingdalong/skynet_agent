@@ -4,8 +4,7 @@ cd "$(dirname "$0")/.."
 compose() { docker compose "$@"; }
 project=$(sh server/deploy/compose-project.sh)
 apps() { docker ps "$@" --filter "label=io.skynet.project=$project"; }
-agent_stack() { APP_PROJECT="$project" docker compose -p "$project-app-agent" -f server/agent/deploy/compose.yaml "$@"; }
-usage() { echo '用法: control.sh status|stop|force-stop|hotfix <gateway|app-center|应用ID> <源码文件>...' >&2; exit 1; }
+usage() { echo '用法: control.sh status|stop|force-stop|hotfix <gateway|app-center|sandbox-manager|应用ID> <源码文件>...' >&2; exit 1; }
 # 把仓库内的源码路径换成节点工作目录的相对路径和容器内的绝对路径。
 hotfix_path() {
     file=${1#./}
@@ -28,7 +27,7 @@ hotfix() {
     target=$1
     shift
     case "$target" in
-        gateway|app-center) id=$(compose ps -q "$target") ;;
+        gateway|app-center|sandbox-manager) id=$(compose ps -q "$target") ;;
         *) id=$(docker inspect -f '{{if .State.Running}}{{.Id}}{{end}}' "$project-app-$target" 2>/dev/null || :) ;;
     esac
     [ -n "$id" ] || { echo "$target 没有在运行" >&2; exit 1; }
@@ -115,22 +114,20 @@ send_hotfix_request() {
     summary=$(printf '%s\n' "$result" | sed 1,2d)
 }
 case "${1:-status}" in
-    status) compose ps -a; apps -a; agent_stack ps -a project-executor ;;
+    status) compose ps -a; apps -a ;;
     stop)
-        for node in app-center gateway; do
+        for node in app-center sandbox-manager gateway; do
             id=$(compose ps -q "$node")
             [ -n "$id" ] || continue
             compose exec -T "$node" sh -c 'touch "${NODE_CONTROL_DIR:-/tmp}/skynet-stop"'
             result=$(docker wait "$id")
             [ "$result" = 0 ] || { echo "$node 清理失败，退出码 $result" >&2; exit 1; }
         done
-        agent_stack stop
         compose down
         ;;
     force-stop)
-        compose kill app-center
+        compose kill app-center sandbox-manager
         for id in $(apps -q); do docker kill "$id"; done
-        agent_stack stop
         compose down
         ;;
     hotfix) shift; hotfix "$@" ;;

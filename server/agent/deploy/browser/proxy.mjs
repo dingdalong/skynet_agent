@@ -3,26 +3,8 @@ import { lookup } from "node:dns/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect, isIP } from "node:net";
 
-export const DEFAULT_BLOCKED_TCP_PORTS = "18000,18081,18082,18083";
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
 const UPSTREAM_TIMEOUT_MS = 30_000;
-
-export function parseBlockedPorts(raw = process.env.AGENT_BLOCKED_TCP_PORTS) {
-    const value = String(raw ?? DEFAULT_BLOCKED_TCP_PORTS).trim() || DEFAULT_BLOCKED_TCP_PORTS;
-    const ports = new Set();
-    for (const part of value.split(",")) {
-        const trimmed = part.trim();
-        if (!trimmed || !/^\d+$/.test(trimmed)) continue;
-        const port = Number(trimmed);
-        if (port >= 1 && port <= 65535) {
-            ports.add(port);
-        }
-    }
-    if (ports.size === 0) {
-        for (const port of [18000, 18081, 18082, 18083]) ports.add(port);
-    }
-    return ports;
-}
 
 function ipv4ToInt(ip) {
     const parts = ip.split(".");
@@ -117,15 +99,15 @@ export function isBlockedIp(rawIp) {
     return false;
 }
 
-export function parseAllowedPorts(raw, blockedPorts = parseBlockedPorts()) {
-    const value = String(raw ?? "80,443").trim();
+export function parseAllowedPorts(raw = process.env.SKYNET_SANDBOX_TCP_PORTS) {
+    const value = raw === undefined ? "80,443" : String(raw).trim();
     const ports = new Set();
     for (const part of value.split(",")) {
         const trimmed = part.trim();
         if (!trimmed) continue;
         if (!/^\d+$/.test(trimmed)) continue;
         const port = Number(trimmed);
-        if (port >= 1 && port <= 65535 && port !== 53 && !blockedPorts.has(port)) {
+        if (port >= 1 && port <= 65535 && port !== 53) {
             ports.add(port);
         }
     }
@@ -155,17 +137,13 @@ export function validateNavigationUrl(rawUrl, options = {}) {
         throw new Error("网址端口无效");
     }
     const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    const blockedPorts = options.blockedPorts ?? parseBlockedPorts();
     if (isLoopbackHostname(cleanHost)) {
-        if (blockedPorts.has(port)) {
-            throw new Error(`禁止访问平台内部端口: ${port}`);
-        }
         return parsed.toString();
     }
     if (isIP(cleanHost) && isBlockedIp(cleanHost)) {
         throw new Error("禁止访问内网或保留地址");
     }
-    const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS, blockedPorts);
+    const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.SKYNET_SANDBOX_TCP_PORTS);
     if (!allowedPorts.has(port)) {
         throw new Error(`目标端口不在允许范围: ${port}`);
     }
@@ -178,18 +156,14 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error("目标端口无效");
     }
-    const blockedPorts = options.blockedPorts ?? parseBlockedPorts();
     if (isLoopbackHostname(cleanHost)) {
         if (options.proxyPort && port === options.proxyPort) {
             throw new Error("禁止回环访问浏览器代理端口");
         }
-        if (blockedPorts.has(port)) {
-            throw new Error(`禁止访问内部服务端口: ${port}`);
-        }
         const loopbackHost = cleanHost === "::1" ? "::1" : "127.0.0.1";
         return { mode: "tcp", host: loopbackHost, port, label: "workspace-loopback" };
     }
-    const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS, blockedPorts);
+    const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.SKYNET_SANDBOX_TCP_PORTS);
     if (!allowedPorts.has(port)) {
         throw new Error(`禁止访问外部端口: ${port}`);
     }
@@ -265,8 +239,7 @@ export async function startBrowserProxy(options = {}) {
     const username = "skynet";
     const password = randomBytes(24).toString("hex");
     const expectedAuth = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
-    const blockedPorts = options.blockedPorts ?? parseBlockedPorts();
-    const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.AGENT_TOOL_TCP_PORTS, blockedPorts);
+    const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.SKYNET_SANDBOX_TCP_PORTS);
     const customLookup = options.lookup;
 
     let proxyPort = 0;
@@ -293,7 +266,6 @@ export async function startBrowserProxy(options = {}) {
         resolveProxyTarget(parsed.hostname, port, {
             proxyPort,
             allowedPorts,
-            blockedPorts,
             lookup: customLookup,
         })
             .then((target) => {
@@ -374,7 +346,6 @@ export async function startBrowserProxy(options = {}) {
         resolveProxyTarget(authority.host, authority.port, {
             proxyPort,
             allowedPorts,
-            blockedPorts,
             lookup: customLookup,
         })
             .then((target) => {
@@ -426,7 +397,6 @@ export async function startBrowserProxy(options = {}) {
         password,
         serverUrl: `http://127.0.0.1:${proxyPort}`,
         allowedPorts,
-        blockedPorts,
         close: () =>
             new Promise((resolve) => {
                 server.close(() => resolve());

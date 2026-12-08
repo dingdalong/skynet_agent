@@ -12,11 +12,9 @@
 | `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent`；`skynet-test-` 前缀留给测试 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
-| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | 两个基础节点的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
+| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | App Center 与 Gateway 的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
+| `SANDBOX_MANAGER_PORT`、`SANDBOX_MANAGER_CLUSTER_PORT` | 平台 Sandbox Manager 的回环 TCP 服务端口（默认 18091）与 Cluster 端口（默认 18092）。 |
 | `MONGO_PORT` | MongoDB 在主机回环地址上的端口，默认 18083。Compose 部署中 Gateway 与 App Center 固定通过 `127.0.0.1` 连接。 |
-| `APP_MANIFEST_ROOT` | App Center 读取部署方 Compose 清单的只读目录，默认 `/manifests`（阶段 1 过渡，供 Agent 伴随容器使用，阶段 2 移除）。应用自身能力与运行参数由镜像内 `/opt/skynet/deploy.json` 声明。 |
-| `AGENT_TOOL_TCP_PORTS` | 工作区容器与隔离浏览器允许连接的出站 TCP 端口，逗号分隔，默认 `53,80,443`。禁止包含 `AGENT_BLOCKED_TCP_PORTS` 中的平台内部端口。 |
-| `AGENT_BLOCKED_TCP_PORTS` | 工作区沙箱与隔离浏览器禁止访问的平台内部 TCP 端口，逗号分隔，默认 `18000,18081,18082,18083`。 |
 
 ### 进程和镜像环境变量
 
@@ -31,7 +29,8 @@
 | `APP_PROJECT` | App Center 归属的平台 Compose 项目名，由根 `compose.yaml` 从 `COMPOSE_PROJECT_NAME` 传入，默认 `skynet-agent`。 |
 | `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages`。 |
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work`。部署自定义项目工作卷时传入其容器内挂载路径。 |
-| `AGENT_BROKER_SOCKET` | Agent 直连项目执行服务的 Unix socket 路径，默认 `/run/skynet-project/broker.sock`。 |
+| `SANDBOX_MANAGER_ADDR`、`APP_SANDBOX_TOKEN` | 由 App Center 自动注入给声明了 `sandboxes` 模板的应用主容器：分别指定平台 Sandbox Manager 的 TCP 地址（默认 `127.0.0.1:18091`）与应用专属 32 字节随机鉴权令牌。 |
+| `SKYNET_SANDBOX_TCP_PORTS` | 由 Sandbox Manager 按已批准模板的 `egressPorts` 自动注入沙盒容器，作为工作区 Landlock 与浏览器代理的唯一出网端口真源。 |
 | `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由部署脚本注入，`APP_SCHEMA` 在应用镜像中设置。 |
 | `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua`。 |
 | `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp`。同容器运行多节点时各自指定独立目录。 |
@@ -63,14 +62,15 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | `app_center.user_authdb`            | 业务应用专属账号的 MongoDB 认证库，默认 `app_credentials` |
 | `app_center.client_package_root`    | 客户端包存储的安全绝对路径，默认 `/client-packages`，由 `CLIENT_PACKAGE_ROOT` 提供 |
 | `app_center.client_package_timeout_ticks` | 100–12000 的整数；客户端包归档提取截止时间 |
-| `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供（过渡至阶段 2） |
+| `app_center.sandbox_manager_addr`   | 合法的 `host:port` 地址，默认 `127.0.0.1:18091`，由 `SANDBOX_MANAGER_PORT` 提供 |
+| `sandbox_manager.listen_host` / `port` | Sandbox Manager 回环监听地址（阶段 2 仅允许 `127.0.0.1` / `::1`）与端口（默认 `18091`） |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。可在镜像 `/opt/skynet/deploy.json` 的 `settings` 声明 `APP_INSTANCES` 并在应用中心调整 |
 | `agent_gateway.handshake_timeout_ticks` | 正整数；HTTP 请求头读取超时时间 |
 
-平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷保存数据和账号，使用 `mongo-secret` 卷保存自动生成的随机 `root` 密码文件 `/mongo-secret/root.password`（若单删 `mongo-data` 会自动沿用已有密码文件重初始化；若保留 `mongo-data` 却删掉了密码文件，入口脚本会直接报错退出防止静默失配）。`cluster-key` 卷供 App Center 和 Gateway 使用，`client-packages` 卷供 App Center 持久化待审和已批准的客户端包。
+平台 Compose 项目运行 MongoDB、App Center、Sandbox Manager 和 Gateway。MongoDB 使用 `mongo-data` 卷保存数据和账号，使用 `mongo-secret` 卷保存自动生成的随机 `root` 密码文件 `/mongo-secret/root.password`（若单删 `mongo-data` 会自动沿用已有密码文件重初始化；若保留 `mongo-data` 却删掉了密码文件，入口脚本会直接报错退出防止静默失配）。`cluster-key` 卷供 App Center、Sandbox Manager 和 Gateway 使用，`client-packages` 卷供 App Center 持久化待审和已批准的客户端包。
 WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
-应用能力与运行参数由镜像内只读文件 `/opt/skynet/deploy.json` 声明（内存上限、是否出网、单私有卷挂载路径及纯字符串运行参数，支持 `secret` 与 `required`）：App Center 自动创建带标签的外部私有卷 `<平台项目名>_vol_<app_id>`，在「应用中心 → 服务管理」审批页填齐缺失必填项后才能批准，修改运行参数后运行中的应用自动重启生效。停用保留数据库、私有卷与参数；下架经管理员二次确认后彻底删容器、撤销账号、删库、按标签删私有卷并清空参数。Agent 过渡期间仍在 `/manifests/agent/compose.yaml` 保留 `project-executor` 及内部控制卷，私有工作卷已改为由 App Center 管理的 `<平台项目名>_vol_agent`，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+应用能力、运行参数与沙盒模板统一由镜像内只读文件 `/opt/skynet/deploy.json` 声明（内存上限、是否出网、单私有卷挂载路径、纯字符串运行参数含 `secret` / `required`，以及 `sandboxes` 同生共死沙盒模板）：App Center 自动创建带标签的外部私有卷 `<平台项目名>_vol_<app_id>`，在「应用中心 → 服务管理」审批页填齐缺失必填项后才能批准，并锁定主镜像与全部沙盒镜像；修改运行参数后运行中的应用自动重启生效。停用立即清空该应用全部沙盒并保留数据库、私有卷与参数；下架经管理员二次确认后彻底删容器与沙盒、撤销账号、删库、按标签删私有卷并清空参数。所有业务应用（含 Agent）均不持有 `/var/run/docker.sock`，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
 业务容器的数据库连接由部署脚本经 `-f -` 主服务覆盖层通过 `APP_DATABASE_CONFIG` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和撤销专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
 
@@ -120,10 +120,10 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 
 | 配置                             | 可用值与含义                                                   |
 | -------------------------------- | -------------------------------------------------------------- |
-| `agent.tools.broker_socket`      | 非空路径；项目执行服务 Unix socket 路径，默认 `/run/skynet-project/broker.sock`，可由 `AGENT_BROKER_SOCKET` 提供 |
+| `agent.tools.sandbox_addr`       | 合法的 `host:port` 地址；平台 Sandbox Manager 的 TCP 地址，默认 `127.0.0.1:18091`，由 `SANDBOX_MANAGER_ADDR` 注入 |
+| `agent.tools.sandbox_token`      | 可选非空字符串；应用沙盒鉴权令牌，由 App Center 通过 `APP_SANDBOX_TOKEN` 注入 |
+| `agent.tools.sandbox_template`   | 非空字符串；使用的沙盒模板名，默认 `workspace` |
 | `agent.tools.workspace_root`     | 非空路径；云端工作目录根路径，可由 `AGENT_WORKSPACE_ROOT` 提供 |
-| `agent.tools.tcp_ports`          | 可选，逗号分隔端口列表；允许工作区与隔离浏览器连接的出站 TCP 端口，可由 `AGENT_TOOL_TCP_PORTS` 提供，禁止与 `blocked_tcp_ports` 重叠 |
-| `agent.tools.blocked_tcp_ports`  | 逗号分隔端口列表；工作区沙箱与浏览器禁止连接的平台内部端口，默认 `18000,18081,18082,18083`，可由 `AGENT_BLOCKED_TCP_PORTS` 提供 |
 | `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
 | `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |
@@ -132,7 +132,7 @@ Agent 管理员在「Agent 设置 → 模型服务」配置支持 Responses API�
 所有 `_ticks` 字段单位为厘秒，工具执行的 `timeout_ms` 单位为毫秒。工具调用次数不设上限。
 权限检查按风险分级自动执行，不转交人工审批；具体免检范围、独立权限模型与安检单边界见[独立权限判断](architecture/PROMPTS.md#独立权限判断)。
 
-所有工具统一在项目工作区容器内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，出站 TCP 端口受 `AGENT_TOOL_TCP_PORTS` 白名单与 `AGENT_BLOCKED_TCP_PORTS` 内部禁连清单双重约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。
+所有工具统一由平台 `Sandbox Manager` 调度在同生共死项目沙盒组（`runner` + `browser`）内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，出站 TCP 端口由 `deploy.json` 声明并由平台注入 `SKYNET_SANDBOX_TCP_PORTS` 统一约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。
 项目文件独立保留在磁盘卷，不随清空聊天历史或服务端重启自动删除。
 
 执行、取消和重试机制见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。

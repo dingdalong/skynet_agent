@@ -1,6 +1,3 @@
-local lfs = require("lfs")
-local Frame = require("network.frame")
-
 local M = {}
 
 M.MAX_SETTING_VALUE_BYTES = 4096
@@ -218,25 +215,6 @@ function M.mask_settings(approved_deploy, pending_deploy, saved_values, saved_se
         end
     end
     return masked
-end
-
----@param manifest_root string
----@param app_id string
----@return string?
-function M.manifest_path(manifest_root, app_id)
-    assert(
-        type(manifest_root) == "string"
-        and manifest_root:match("^/[%w_./-]+$")
-        and not manifest_root:find("..", 1, true),
-        "应用部署清单目录无效"
-    )
-    assert(Frame.valid_app(app_id), "应用 ID 无效")
-    local root = manifest_root:gsub("/+$", "")
-    local path = root .. "/" .. app_id .. "/compose.yaml"
-    if lfs.attributes(path, "mode") == "file" then
-        return path
-    end
-    return nil
 end
 
 ---生成 Compose 主服务覆盖层。App Center 按容器名和标签识别应用，应用以回环地址向 App Center 注册，

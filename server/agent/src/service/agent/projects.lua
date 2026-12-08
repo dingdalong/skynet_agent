@@ -138,7 +138,7 @@ end
 
 local function release_container(app, item)
     local binding = workspace.binding(config.tools.workspace_root, app.identity.user_id, item)
-    require("agent.tools.runtime").release(binding, config.tools.broker_socket)
+    require("agent.tools.runtime").release(binding, config.tools)
 end
 
 function Projects.finish(app)

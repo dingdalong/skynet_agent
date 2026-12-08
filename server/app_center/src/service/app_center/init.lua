@@ -21,6 +21,7 @@ local CATALOG_PAGE_MAX_BYTES = 64 * 1024
 ---@field key string?
 ---@field epoch string?
 ---@field gateway integer?
+---@field sandbox_manager integer?
 ---@field documents table<string, table>
 ---@field locks table
 ---@field reconciling table
@@ -35,18 +36,20 @@ local Center = class()
 
 Center.commands = {
     directory = true,
+    sandbox_policies = true,
     register = true,
     submit = true,
     request = true,
 }
 Center.closing_commands = {
     directory = true,
+    sandbox_policies = true,
     register = true,
 }
 
 function Center:ctor()
     self.apps = {}
-    self.key, self.epoch, self.gateway = nil, nil, nil
+    self.key, self.epoch, self.gateway, self.sandbox_manager = nil, nil, nil, nil
     self.documents, self.locks, self.reconciling, self.uncertain, self.retired = {}, {}, {}, {}, {}
     self.revision = 0
     self.closed = false
@@ -67,6 +70,7 @@ function Center:_reconcile(id)
         app = {
             app_id = id,
             image = doc.approved.image_id,
+            request_id = doc.approved.request_id,
             settings_revision = doc.settings_revision or 0,
             count = 0,
             enabled = false,
@@ -78,6 +82,7 @@ function Center:_reconcile(id)
         local stopped = self:_change(app, false)
         if stopped.ret ~= error_code.succ then return stopped end
         if self.freezing then return end
+        self:_cleanup_sandboxes(id)
         Deployment.manage(app, "remove")
         if self.freezing then return end
         AppCatalog.purge_database(self, id)
@@ -94,13 +99,16 @@ function Center:_reconcile(id)
     end
     if self.freezing then return end
     local target_revision = doc.settings_revision or 0
-    if app.image ~= doc.approved.image_id or (app.settings_revision or 0) ~= target_revision then
+    if app.image ~= doc.approved.image_id
+        or app.request_id ~= doc.approved.request_id
+        or (app.settings_revision or 0) ~= target_revision then
         if app.enabled or app.address or not app.checked or app.transition then
             local stopped = self:_change(app, false)
             if stopped.ret ~= error_code.succ then return stopped end
             if self.freezing then return end
         end
         app.image = doc.approved.image_id
+        app.request_id = doc.approved.request_id
         app.settings_revision = target_revision
     end
     if app.enabled ~= doc.desired or not app.checked or app.transition then
@@ -176,10 +184,55 @@ function Center:directory(_, key, epoch, revision)
     if epoch ~= self.epoch or revision ~= self.revision then return self:_snapshot() end
 end
 
+function Center:_sandbox_policies_snapshot()
+    local policies = {}
+    local project = config.app_center.project or "skynet-agent"
+    for id, doc in pairs(self.documents) do
+        local approved = doc and not doc.removed and doc.desired and doc.approved or nil
+        local deploy = approved and approved.deploy or nil
+        if type(deploy) == "table" and type(deploy.sandboxes) == "table"
+            and type(doc.sandbox_token) == "string" and doc.sandbox_token ~= "" then
+            policies[id] = {
+                app_id = id,
+                token = doc.sandbox_token,
+                volume_name = deploy.volume_mount_path and (project .. "_vol_" .. id) or nil,
+                sandboxes = deploy.sandboxes,
+            }
+        end
+    end
+    return { apps = policies, revision = self.revision, epoch = self.epoch }
+end
+
+function Center:sandbox_policies(_, key, epoch, revision)
+    assert(key == self.key)
+    if not self.sandbox_manager then
+        local ok, proxy = pcall(cluster.proxy, "sandbox_manager", "@sandbox_manager")
+        if ok then self.sandbox_manager = proxy end
+    end
+    if epoch ~= self.epoch or revision ~= self.revision then
+        return self:_sandbox_policies_snapshot()
+    end
+end
+
+function Center:_cleanup_sandboxes(app_id)
+    if not self.sandbox_manager then return end
+    local ok, err = pcall(rpc.call_timeout, 3000, self.sandbox_manager, "cleanup_app", self.key, app_id)
+    if not ok then
+        log.failure("app_center", "cleanup_sandboxes app=" .. tostring(app_id), err)
+    end
+end
+
 function Center:_sync()
     self.revision = self.revision + 1
     if self.gateway then
         rpc.call(self.gateway, "update", self.key, self:_snapshot())
+    end
+    if self.sandbox_manager then
+        local ok, err = pcall(rpc.call, self.sandbox_manager, "update_policies", self.key,
+            self:_sandbox_policies_snapshot())
+        if not ok then
+            log.failure("app_center", "push sandbox policies", err)
+        end
     end
 end
 
@@ -216,7 +269,12 @@ function Center:_set(app, enabled)
     app.transition = enabled and "enabling" or "disabling"
     app.enabled = false
     self:_sync()
-    if enabled then Deployment.start(self, app) else Deployment.stop(self, app) end
+    if enabled then
+        Deployment.start(self, app)
+    else
+        Deployment.stop(self, app)
+        self:_cleanup_sandboxes(app.app_id)
+    end
     app.transition, app.checked = nil, true
     self:_sync()
 end

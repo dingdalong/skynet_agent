@@ -6,7 +6,7 @@ local loader = require("config.loader")
 local schema = require("etc.cfg.schema")
 
 describe("deploy_manifest、app_environment 与部署清单路由", function()
-    it("严格白名单解析 deploy.json 并返回规范化摘要", function()
+    it("严格白名单解析 deploy.json（含 sandboxes 同生共死模板）并返回规范化摘要", function()
         assert.same({
             schema_version = 1,
             memory_mib = 512,
@@ -24,18 +24,130 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
             "settings": {
                 "UPSTREAM_API_KEY": { "title": "上游密钥", "secret": true, "required": true },
                 "APP_INSTANCES": { "title": "实例数", "default": "2" }
+            },
+            "sandboxes": {
+                "maxConcurrent": 20,
+                "templates": {
+                    "workspace": {
+                        "idleTimeoutSeconds": 300,
+                        "egress": true,
+                        "egressPorts": [53, 80, 443],
+                        "containers": [
+                            {
+                                "name": "runner",
+                                "image": "skynet-agent-workspace:local",
+                                "user": "65532:65532",
+                                "workdir": "/workspace",
+                                "command": ["/usr/bin/sleep", "infinity"],
+                                "memoryMiB": 2048,
+                                "pidsLimit": 512,
+                                "tmpfsMiB": 512,
+                                "mountAppVolume": {
+                                    "mountPath": "/workspace",
+                                    "subpathRequired": true
+                                }
+                            },
+                            {
+                                "name": "browser",
+                                "image": "skynet-agent-browser:local",
+                                "user": "65532:65532",
+                                "memoryMiB": 1024,
+                                "pidsLimit": 256,
+                                "shmMiB": 256,
+                                "tmpfsMiB": 256
+                            }
+                        ],
+                        "channels": {
+                            "exec": {
+                                "container": "runner",
+                                "argv": ["/usr/local/libexec/skynet/lua", "task.lua"]
+                            },
+                            "browser": {
+                                "container": "browser",
+                                "argv": ["node", "/opt/skynet/browser/bridge.mjs"]
+                            }
+                        }
+                    }
+                }
             }
         }]])
-        assert.same({
-            schema_version = 1,
-            memory_mib = 1024,
-            egress = true,
-            volume_mount_path = "/work",
-            settings = {
-                { key = "APP_INSTANCES", title = "实例数", default_value = "2", secret = false, required = false },
-                { key = "UPSTREAM_API_KEY", title = "上游密钥", secret = true, required = true },
-            },
-        }, parsed)
+        assert.are.equal(1024, parsed.memory_mib)
+        assert.are.equal("/work", parsed.volume_mount_path)
+        assert.are.equal(20, parsed.sandboxes.max_concurrent)
+        assert.are.equal(300, parsed.sandboxes.templates.workspace.idle_timeout_seconds)
+        assert.same({ 53, 80, 443 }, parsed.sandboxes.templates.workspace.egress_ports)
+        assert.are.equal("runner", parsed.sandboxes.templates.workspace.containers[1].name)
+        assert.are.equal("browser", parsed.sandboxes.templates.workspace.containers[2].name)
+        assert.are.equal(2, #deploy_manifest.sandbox_images(parsed))
+    end)
+
+    it("拒绝非法 sandboxes 配置（非 65532 用户、无主卷挂应用卷、subpathRequired 非 true、未知通道容器）", function()
+        -- 禁止 root 用户
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{"name":"r","image":"img:1","user":"0:0"}],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]])
+        end, "65532:65532")
+
+        -- mountAppVolume 需要 main.volume
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{
+                                "name":"r","image":"img:1","user":"65532:65532",
+                                "mountAppVolume":{"mountPath":"/workspace","subpathRequired":true}
+                            }],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]])
+        end, "需要主容器声明 main.volume")
+
+        -- 禁止 optional 字段（同生共死模型）
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{"name":"r","image":"img:1","user":"65532:65532","optional":true}],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]])
+        end, "不支持的字段")
+
+        -- 通道必须指向已声明容器
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{"name":"r","image":"img:1","user":"65532:65532"}],
+                            "channels": {"c":{"container":"missing","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]])
+        end, "已声明容器")
     end)
 
     it("拒绝未知字段、危险挂载路径、保留环境变量与机密参数默认值", function()
@@ -191,28 +303,7 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         ))
     end)
 
-    it("按部署清单目录是否存在决定外挂清单路径", function()
-        local root = os.tmpname()
-        os.remove(root)
-        assert(lfs.mkdir(root))
-        assert(lfs.mkdir(root .. "/demo"))
-        local handle <close> = assert(io.open(root .. "/demo/compose.yaml", "wb"))
-        assert(handle:write("services: {}\n"))
-        assert(handle:flush())
-        finally(function()
-            os.remove(root .. "/demo/compose.yaml")
-            lfs.rmdir(root .. "/demo")
-            lfs.rmdir(root)
-        end)
-
-        assert.are.equal(root .. "/demo/compose.yaml", app_environment.manifest_path(root, "demo"))
-        assert.is_nil(app_environment.manifest_path(root, "plain"))
-        assert.has_error(function() app_environment.manifest_path("relative", "demo") end)
-        assert.has_error(function() app_environment.manifest_path("/a/../b", "demo") end)
-        assert.has_error(function() app_environment.manifest_path(root, "Invalid") end)
-    end)
-
-    it("app_center 配置不再包含 app_environment 并拒绝非法 manifest_root", function()
+    it("app_center 配置已彻底移除 manifest_root 并校验 sandbox_manager_addr", function()
         local scope = Scope.new({
             skynet = {
                 getenv = function(key)
@@ -228,10 +319,13 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         local cfg = loader.build(common, { runtime = { debug_console_port = 18004 } }, schema)
         assert.are.equal("database", cfg.database.service)
         assert.are.equal(18081, cfg.cluster.port)
-        assert.are.equal("/manifests", cfg.app_center.manifest_root)
+        assert.is_nil(cfg.app_center.manifest_root)
         assert.is_nil(cfg.app_center.app_environment)
+        assert.is_nil(app_environment.manifest_path)
+        assert.are.equal("127.0.0.1:18091", cfg.app_center.sandbox_manager_addr)
+        assert.are.equal("127.0.0.1:18092", cfg.cluster.peers.sandbox_manager)
         assert.has_error(function()
-            loader.build(common, { app_center = { manifest_root = "manifests" } }, schema)
+            loader.build(common, { app_center = { sandbox_manager_addr = "bad-addr" } }, schema)
         end)
     end)
 end)

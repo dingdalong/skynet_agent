@@ -24,40 +24,39 @@ describe("agent 配置校验", function()
         scope:restore()
     end)
 
-    it("默认配置加载并通过 schema 校验", function()
+    it("默认配置加载并通过 schema 校验，不再保留旧 broker 或端口黑名单配置", function()
         local cfg = loader.build(common, { runtime = { debug_console_port = 18005 } }, schema)
-        assert.are.equal("/run/skynet-project/broker.sock", cfg.agent.tools.broker_socket)
+        assert.are.equal("127.0.0.1:18091", cfg.agent.tools.sandbox_addr)
+        assert.are.equal("workspace", cfg.agent.tools.sandbox_template)
+        assert.are.equal("agent", cfg.agent.tools.app_id)
+        assert.is_nil(cfg.agent.tools.broker_socket)
+        assert.is_nil(cfg.agent.tools.tcp_ports)
+        assert.is_nil(cfg.agent.tools.blocked_tcp_ports)
         assert.are.equal(10240, cfg.agent.storage_limit_mib)
     end)
 
-    it("拒绝无效存储上限、空执行器 socket 和无效权限超时", function()
+    it("拒绝无效存储上限、无效沙盒地址、空令牌和无效权限超时", function()
         assert.has_error(function()
             loader.build(common, { agent = { storage_limit_mib = 0 } }, schema)
         end)
         assert.has_error(function()
-            loader.build(common, { agent = { tools = { broker_socket = "" } } }, schema)
+            loader.build(common, { agent = { tools = { sandbox_addr = "" } } }, schema)
+        end)
+        assert.has_error(function()
+            loader.build(common, { agent = { tools = { sandbox_addr = "not-an-endpoint" } } }, schema)
+        end)
+        assert.has_error(function()
+            loader.build(common, { agent = { tools = { sandbox_token = "" } } }, schema)
         end)
         assert.has_error(function()
             loader.build(common, { agent = { permission = { timeout_ticks = 0 } } }, schema)
         end)
-        for _, bad_ports in ipairs({ "", "80,", "abc", "0", "70000", "53,18083" }) do
-            assert.has_error(function()
-                loader.build(common, { agent = { tools = { tcp_ports = bad_ports } } }, schema)
-            end)
-        end
-        local ok_cfg = loader.build(common, { agent = { tools = { tcp_ports = "53,80,443,8080" } } }, schema)
-        assert.are.equal("53,80,443,8080", ok_cfg.agent.tools.tcp_ports)
-        assert.are.equal("18000,18081,18082,18083", ok_cfg.agent.tools.blocked_tcp_ports)
-
-        assert.has_error(function()
-            loader.build(common, {
-                agent = { tools = { blocked_tcp_ports = "18000,28081,28082,28083", tcp_ports = "53,80,28083" } },
-            }, schema)
-        end)
-        local custom_cfg = loader.build(common, {
-            agent = { tools = { blocked_tcp_ports = "18000,28081,28082,28083", tcp_ports = "53,80,18083" } },
+        local custom = loader.build(common, {
+            application = { id = "custom-agent" },
+            agent = { tools = { sandbox_addr = "127.0.0.1:28091", sandbox_token = "tok-123" } },
         }, schema)
-        assert.are.equal("18000,28081,28082,28083", custom_cfg.agent.tools.blocked_tcp_ports)
-        assert.are.equal("53,80,18083", custom_cfg.agent.tools.tcp_ports)
+        assert.are.equal("127.0.0.1:28091", custom.agent.tools.sandbox_addr)
+        assert.are.equal("tok-123", custom.agent.tools.sandbox_token)
+        assert.are.equal("custom-agent", custom.agent.tools.app_id)
     end)
 end)

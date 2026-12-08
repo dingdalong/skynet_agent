@@ -33,13 +33,14 @@ template-images:
 
 build: template-images
 	@project="$$(sh deploy/compose-project.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" build
-	@cd "$(REPOSITORY)" && docker compose build gateway app-center
+	@cd "$(REPOSITORY)" && docker compose build gateway app-center sandbox-manager
 
 dev-image:
 	@$(MAKE) -C server_template build-image
 	@$(MAKE) -C server_template dev-image
 	@$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image
 	@$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image
+	@$(MAKE) -C sandbox_manager DEV_IMAGE_DEPS= dev-image
 	@$(MAKE) -C agent DEV_IMAGE_DEPS= dev-image
 	@cd "$(REPOSITORY)" && docker buildx build --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
 
@@ -53,6 +54,7 @@ test: dev-image
 	@$(MAKE) -C server_template DEV_IMAGE_DEP= test
 	@$(MAKE) -C gateway TEST_DEV_IMAGE_DEP= test
 	@$(MAKE) -C app_center TEST_DEV_IMAGE_DEP= test
+	@$(MAKE) -C sandbox_manager TEST_DEV_IMAGE_DEP= test
 	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test
 
 test-protobuf-shared:

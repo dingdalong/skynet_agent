@@ -1,21 +1,25 @@
 local class = require("class")
 local json = require("cjson")
-local errno = require("posix.errno")
-local fcntl = require("posix.fcntl")
-local posix_socket = require("posix.sys.socket")
-local unistd = require("posix.unistd")
 local skynet = require("skynet")
 local socket = require("skynet.socket")
 local Run = require("agent.run")
 local log = require("log")
 
-local DEFAULT_BROKER_SOCKET = "/run/skynet-project/broker.sock"
+local DEFAULT_SANDBOX_ADDR = "127.0.0.1:18091"
+local DEFAULT_SANDBOX_TEMPLATE = "workspace"
 local WIRE_LIMIT = 2 * 1024 * 1024
 local MAX_FRAME_BYTES = 4 * 1024 * 1024
+
+local KIND_STDOUT = 1
+local KIND_STDERR = 2
+local KIND_EXIT = 3
+local KIND_STDIN = 4
+local KIND_ERROR = 6
 
 ---@class agent.tools.Runtime
 ---@field root string
 ---@field config agent.ToolConfig
+---@field app_id string
 ---@field binding table?
 ---@field owner agent.session.AgentSession?
 ---@field session_id string
@@ -40,104 +44,110 @@ local function text_bytes(bytes, final)
     return table.concat(output):gsub("[%z\1-\8\11\12\14-\31\127]", ""), bytes:sub(index)
 end
 
-local function encode_request(payload)
+local function parse_endpoint(addr)
+    local endpoint = addr or DEFAULT_SANDBOX_ADDR
+    local host, raw_port = endpoint:match("^%[([%x:]+)%]:(%d+)$")
+    if not host then
+        host, raw_port = endpoint:match("^([^:%s]+):(%d+)$")
+    end
+    local port = raw_port and math.tointeger(raw_port) or nil
+    assert(host and port and port >= 1 and port <= 65535, "沙盒管理器地址无效: " .. tostring(endpoint))
+    return host, port
+end
+
+local function lease_key(binding)
+    return tostring(binding.directory) .. ":" .. tostring(binding.project_id)
+end
+
+local function encode_handshake(payload)
     local encoded = json.encode(payload)
-    assert(#encoded <= WIRE_LIMIT, "项目请求过长")
+    assert(#encoded <= 65536, "沙盒握手请求过长")
     return string.pack(">I4", #encoded) .. encoded
 end
 
-local function connect_broker(socket_path)
-    local path = socket_path or DEFAULT_BROKER_SOCKET
+local function encode_stdin_task(task)
+    local encoded = json.encode(task)
+    assert(#encoded <= WIRE_LIMIT, "项目请求过长")
+    local inner = string.pack(">I4", #encoded) .. encoded
+    return string.pack(">BI4", KIND_STDIN, #inner) .. inner
+end
+
+local function connect_sandbox(addr)
+    local host, port = parse_endpoint(addr)
     local deadline = skynet.now() + 50
+    local last_err = nil
     while true do
-        local fd, err = posix_socket.socket(posix_socket.AF_UNIX, posix_socket.SOCK_STREAM, 0)
-        assert(fd, "创建项目执行连接失败: " .. tostring(err))
-        local configured, cfg_err = pcall(function()
-            assert(fcntl.fcntl(fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC))
-            local flags = assert(fcntl.fcntl(fd, fcntl.F_GETFL))
-            assert(fcntl.fcntl(fd, fcntl.F_SETFL, flags | fcntl.O_NONBLOCK))
-        end)
-        if not configured then
-            pcall(unistd.close, fd)
-            error(cfg_err, 0)
+        local sid, err = socket.open(host, port)
+        if sid then
+            return sid
         end
-        local ok, cerr, code = posix_socket.connect(fd, { family = posix_socket.AF_UNIX, path = path })
-        if ok or code == errno.EINPROGRESS then
-            local bound, sid = pcall(socket.bind, fd)
-            if bound and sid then return sid, fd end
-            pcall(unistd.close, fd)
-            error("绑定项目执行连接失败: " .. tostring(sid), 0)
-        end
-        pcall(unistd.close, fd)
-        if (code == errno.EAGAIN or code == errno.ECONNREFUSED) and skynet.now() < deadline then
+        last_err = err
+        if skynet.now() < deadline then
             skynet.sleep(2)
         else
-            error(Run.error("runtime_unavailable", "项目执行环境不可用: " .. tostring(cerr)), 0)
+            error(Run.error("runtime_unavailable", "沙盒执行环境不可用: " .. tostring(last_err)), 0)
         end
     end
 end
 
-local function close_os_fd(holder)
-    if holder.fd then
-        local fd = holder.fd
-        holder.fd = nil
-        pcall(unistd.close, fd)
-    end
-end
-
-local function read_exit_code(sid, fd, timeout_ticks)
-    local done, exit_code = false, nil
+local function read_exit_code(sid, timeout_ticks)
+    local done, exit_code, err_message = false, nil, nil
     skynet.timeout(timeout_ticks, function()
         if not done then
-            pcall(posix_socket.shutdown, fd, posix_socket.SHUT_RDWR)
             pcall(socket.shutdown, sid)
         end
     end)
     local ok, err = pcall(function()
         while true do
-            local header = socket.read(sid, 8)
-            if not header or #header < 8 then break end
-            local kind, length = string.unpack(">BxxxI4", header)
+            local header = socket.read(sid, 5)
+            if not header or #header < 5 then break end
+            local kind, length = string.unpack(">BI4", header)
             if length > MAX_FRAME_BYTES then break end
             local data = length > 0 and socket.read(sid, length) or ""
             if length > 0 and (not data or #data < length) then break end
-            if kind == 3 then
+            if kind == KIND_EXIT then
                 exit_code = data:byte(1) or 125
+                break
+            elseif kind == KIND_ERROR then
+                err_message = data
+                exit_code = 125
                 break
             end
         end
     end)
     done = true
     pcall(socket.close, sid)
-    pcall(unistd.close, fd)
     if not ok then return nil, err end
-    return exit_code
+    return exit_code, err_message
 end
 
----直接经 broker.sock 释放指定项目的工作区与浏览器容器。
+---经平台 Sandbox Manager 释放指定项目的沙盒组。
 ---@param project table
----@param broker_socket string?
-function Runtime.release(project, broker_socket)
-    local sid, fd = connect_broker(broker_socket)
-    local packet = encode_request({
-        directory = project.directory,
-        project_id = project.project_id,
-        project_name = project.project_name,
-        release = true,
+---@param tools_config agent.ToolConfig?
+function Runtime.release(project, tools_config)
+    local cfg = type(tools_config) == "table" and tools_config or {}
+    local sid = connect_sandbox(cfg.sandbox_addr)
+    local packet = encode_handshake({
+        op = "release",
+        app_id = cfg.app_id or "agent",
+        token = cfg.sandbox_token,
+        template = cfg.sandbox_template or DEFAULT_SANDBOX_TEMPLATE,
+        lease_key = lease_key(project),
+        display_name = project.project_name,
     })
     local ok, write_err = pcall(socket.write, sid, packet)
     if not ok or not write_err then
         pcall(socket.close, sid)
-        pcall(unistd.close, fd)
-        error("无法发送项目容器释放请求", 0)
+        error("无法发送项目沙盒释放请求", 0)
     end
-    local code = read_exit_code(sid, fd, 6000)
-    assert(code == 0, "无法确认项目容器已释放，请重试")
+    local code, err_msg = read_exit_code(sid, 6000)
+    assert(code == 0, err_msg or "无法确认项目沙盒已释放，请重试")
 end
 
 function Runtime:ctor(options)
     self.root = options.workspace
     self.config = options.tools
+    self.app_id = options.app_id or (self.config and self.config.app_id) or "agent"
     self.binding = options.project
     self.owner = options.owner
     self.session_id = options.session_id
@@ -191,17 +201,24 @@ function Runtime:_read(process)
     local utf8_pending = ""
     local ok, err = pcall(function()
         while true do
-            local header = socket.read(sid, 8)
-            if not header or #header < 8 then break end
-            local kind, length = string.unpack(">BxxxI4", header)
+            local header = socket.read(sid, 5)
+            if not header or #header < 5 then break end
+            local kind, length = string.unpack(">BI4", header)
             if length > MAX_FRAME_BYTES then
-                error("项目执行返回帧超出上限")
+                error("沙盒返回帧超出上限")
             end
-            if kind == 3 then
+            if kind == KIND_EXIT then
                 local body = length > 0 and socket.read(sid, length) or ""
                 if body and #body >= 1 then
                     process.exit_code = body:byte(1)
                 end
+                break
+            end
+            if kind == KIND_ERROR then
+                local body = length > 0 and socket.read(sid, length) or ""
+                process.sandbox_error = body
+                process.exit_code = 125
+                log.failure("agent.tools.runtime", "sandbox_error process=" .. process.id, body)
                 break
             end
             local remaining = length
@@ -211,17 +228,17 @@ function Runtime:_read(process)
                 if not chunk or #chunk < take then return end
                 remaining = remaining - #chunk
                 if internal then
-                    if kind == 1 then
+                    if kind == KIND_STDOUT then
                         if raw_bytes + #chunk <= raw_cap then
                             raw_chunks[#raw_chunks + 1] = chunk
                             raw_bytes = raw_bytes + #chunk
                         else
                             process.truncated = true
                         end
-                    elseif kind == 2 then
+                    elseif kind == KIND_STDERR then
                         log.failure("agent.tools.runtime", "stderr process=" .. process.id, chunk:sub(1, 512))
                     end
-                elseif kind == 1 or kind == 2 then
+                elseif kind == KIND_STDOUT or kind == KIND_STDERR then
                     local text
                     text, utf8_pending = text_bytes(utf8_pending .. chunk, false)
                     self:_append(process, text)
@@ -240,10 +257,8 @@ function Runtime:_read(process)
     end
     -- 先置 closing 再让出关闭，避免超时或取消回调在 socket.close 期间覆写已完成的退出状态。
     process.closing = true
-    -- Skynet 的 socket.bind 不会关闭底层 OS fd，必须先 socket.close 再 unistd.close。
     process.sid = nil
     pcall(socket.close, sid)
-    close_os_fd(process)
     if process.exit_code == nil then process.exit_code = 125 end
     process.done = true
     process.record.exit_code = process.exit_code
@@ -251,6 +266,9 @@ function Runtime:_read(process)
         or process.stopping and "cancelled"
         or process.exit_code == 0 and "completed"
         or "failed"
+    if process.sandbox_error and not process.record.error then
+        process.record.error = process.sandbox_error
+    end
     if process.exit_code ~= 0 then
         log.info("agent.tools.runtime", "exit", "process=%s code=%d status=%s",
             process.id, process.exit_code, process.record.status)
@@ -272,31 +290,34 @@ function Runtime:start(task, timeout, run, record)
     end
     local request_task = table.copy(task)
     request_task.timeout = timeout
-    local packet = encode_request({
-        directory = self.binding.directory,
-        project_id = self.binding.project_id,
-        project_name = self.binding.project_name,
-        task = request_task,
-    })
-    local sid, fd = connect_broker(self.config.broker_socket)
+    local is_browser = task.kind == "browser"
+    local packet = encode_handshake({
+        op = "exec",
+        app_id = self.app_id,
+        token = self.config.sandbox_token,
+        template = self.config.sandbox_template or DEFAULT_SANDBOX_TEMPLATE,
+        lease_key = lease_key(self.binding),
+        subpath = self.binding.directory,
+        display_name = self.binding.project_name,
+        channel = is_browser and "browser" or "exec",
+        existing_only = task.existing_only == true or nil,
+    }) .. encode_stdin_task(request_task)
+    local sid = connect_sandbox(self.config.sandbox_addr)
     if self.closed or (run and run.cancelled) then
         pcall(socket.close, sid)
-        pcall(unistd.close, fd)
         if self.closed then error(Run.error("runtime_closed", "工具执行器已经关闭"), 0) end
         error(Run.error("llm_cancelled", "任务已取消"), 0)
     end
     local written_ok, written = pcall(socket.write, sid, packet)
     if not written_ok or not written then
         pcall(socket.close, sid)
-        pcall(unistd.close, fd)
-        error(Run.error("runtime_unavailable", "项目执行请求发送失败"), 0)
+        error(Run.error("runtime_unavailable", "沙盒执行请求发送失败"), 0)
     end
     self.sequence = self.sequence + 1
     local id = tostring(self.session_id) .. ":" .. self.sequence
     local process = {
         id = id,
         sid = sid,
-        fd = fd,
         pending = "",
         record = record,
         message_id = run.message_id,
@@ -308,6 +329,7 @@ function Runtime:start(task, timeout, run, record)
         timed_out = false,
         truncated = false,
         exit_code = nil,
+        sandbox_error = nil,
     }
     self.processes[id] = process
     if run.executions then run.executions[id] = self end
@@ -324,7 +346,7 @@ function Runtime:start(task, timeout, run, record)
     return process
 end
 
--- 准备和执行在同一工作区容器解析路径；控制进程只持有项目定位信息。
+-- 准备和执行在同一工作区沙盒解析路径；控制进程只持有项目定位信息。
 function Runtime:project_result(task, run)
     local record = { output = "", internal = true }
     local process = self:start(task, self.config.timeout_ms or 300000, run, record)
@@ -333,7 +355,7 @@ function Runtime:project_result(task, run)
     process.pending, process.record.output = "", ""
     if run.cancelled then error(Run.error("llm_cancelled", "任务已取消"), 0) end
     if process.exit_code ~= 0 or process.truncated then
-        error(Run.error("runtime_unavailable", "项目执行环境不可用"), 0)
+        error(Run.error("runtime_unavailable", process.sandbox_error or "项目执行环境不可用"), 0)
     end
     local ok, result = pcall(json.decode, raw)
     if not ok or type(result) ~= "table" then
@@ -356,8 +378,6 @@ function Runtime:run_shell(action, run, record)
         kind = "shell",
         argv = { "/bin/bash", "--noprofile", "--norc", "-c", action.args.cmd },
         cwd = action.cwd,
-        ports = self.config.tcp_ports or "53,80,443",
-        blocked_ports = self.config.blocked_tcp_ports or "18000,18081,18082,18083",
     }
     local process = self:start(task, action.timeout, run, record)
     while not process.done do skynet.sleep(1) end
@@ -398,8 +418,11 @@ function Runtime:browser(task, run, record)
     process.pending, process.record.output = "", ""
     if run.cancelled then return { ok = false, error = "任务已停止" } end
     if process.timed_out then return { ok = false, error = "浏览器操作超时，会话已重置，请重新 navigate" } end
+    if task.existing_only and process.exit_code == 0 and raw == "" then
+        return { ok = true, action = task.action, closed = false }
+    end
     if process.exit_code ~= 0 or process.truncated then
-        error(Run.error("browser_unavailable", "浏览器执行环境不可用"), 0)
+        error(Run.error("browser_unavailable", process.sandbox_error or "浏览器执行环境不可用"), 0)
     end
     local ok, decoded = pcall(json.decode, raw)
     if not ok or type(decoded) ~= "table" then
@@ -421,7 +444,6 @@ function Runtime:terminate(id)
     local process = self.processes[id]
     if process and not process.done and not process.closing and not process.stopping then
         process.stopping = true
-        if process.fd then pcall(posix_socket.shutdown, process.fd, posix_socket.SHUT_RDWR) end
         if process.sid then pcall(socket.shutdown, process.sid) end
     end
 end
@@ -435,26 +457,30 @@ function Runtime:close()
     if self.browser_used and self.binding then
         self.browser_used = false
         pcall(function()
-            local sid, fd = connect_broker(self.config.broker_socket)
-            local packet = encode_request({
-                directory = self.binding.directory,
-                project_id = self.binding.project_id,
-                project_name = self.binding.project_name,
-                task = {
-                    kind = "browser",
-                    session_id = self.session_id or "default",
-                    action = "close",
-                    existing_only = true,
-                    timeout = 3000,
-                },
+            local sid = connect_sandbox(self.config.sandbox_addr)
+            local packet = encode_handshake({
+                op = "exec",
+                app_id = self.app_id,
+                token = self.config.sandbox_token,
+                template = self.config.sandbox_template or DEFAULT_SANDBOX_TEMPLATE,
+                lease_key = lease_key(self.binding),
+                subpath = self.binding.directory,
+                display_name = self.binding.project_name,
+                channel = "browser",
+                existing_only = true,
+            }) .. encode_stdin_task({
+                kind = "browser",
+                session_id = self.session_id or "default",
+                action = "close",
+                existing_only = true,
+                timeout = 3000,
             })
             local ok, written = pcall(socket.write, sid, packet)
             if not ok or not written then
                 pcall(socket.close, sid)
-                pcall(unistd.close, fd)
                 return
             end
-            read_exit_code(sid, fd, 300)
+            read_exit_code(sid, 300)
         end)
     end
 end

@@ -35,7 +35,7 @@ console.error(
     project,
 );
 const ports = await Promise.all(
-    Array.from({ length: 4 }, async () => {
+    Array.from({ length: 7 }, async () => {
         for (;;) {
             const server = createServer().listen(
                 randomInt(20000, 32000),
@@ -50,9 +50,15 @@ const ports = await Promise.all(
         }
     }),
 );
-const [gatewayPort, centerPort, clusterPort, mongoPort] = ports.map(
-    (server) => server.address().port,
-);
+const [
+    gatewayPort,
+    centerPort,
+    clusterPort,
+    mongoPort,
+    sandboxPort,
+    sandboxClusterPort,
+    webPort,
+] = ports.map((server) => server.address().port);
 await Promise.all(
     ports.map((server) => new Promise((done) => server.close(done))),
 );
@@ -63,6 +69,9 @@ const environment = {
     APP_CENTER_PORT: String(centerPort),
     MONGO_PORT: String(mongoPort),
     GATEWAY_CLUSTER_PORT: String(clusterPort),
+    SANDBOX_MANAGER_PORT: String(sandboxPort),
+    SANDBOX_MANAGER_CLUSTER_PORT: String(sandboxClusterPort),
+    WEB_CLIENT_PORT: String(webPort),
 };
 const options = { cwd: root, env: environment, maxBuffer: 16 * 1024 * 1024 };
 const compose = (...args) =>
@@ -73,25 +82,19 @@ const compose = (...args) =>
     );
 const docker = (...args) => run("docker", args, options);
 const container = (id) => `${project}-app-${id}`;
-const agentStack = (...args) =>
-    run(
-        "docker",
-        [
-            "compose",
-            "-p",
-            container("agent"),
-            "-f",
-            "server/agent/deploy/compose.yaml",
-            ...args,
-        ],
-        { ...options, env: { ...environment, APP_PROJECT: project } },
-    );
-const agentServices = async (...args) =>
-    (await agentStack("ps", ...args, "--services")).stdout
+const sandboxContainers = async (extraFilter = []) =>
+    (
+        await docker(
+            "ps",
+            "-aq",
+            "--filter",
+            `label=io.skynet.sandbox-manager=${project}`,
+            ...extraFilter,
+        )
+    ).stdout
         .trim()
         .split(/\s+/)
-        .filter(Boolean)
-        .sort();
+        .filter(Boolean);
 const mongo = async (script) =>
     (
         await compose(
@@ -193,7 +196,7 @@ let socket;
 let orphanCid;
 try {
     await run("make", ["-C", "server/server_template", "images"], options);
-    await compose("build", "gateway", "app-center");
+    await compose("build", "gateway", "app-center", "sandbox-manager");
     await run(
         "make",
         [
@@ -243,7 +246,7 @@ try {
             {_id: "docker-racer", user_id: "legacy-racer-id"},
         ]);
     `);
-    await compose("up", "-d", "gateway");
+    await compose("up", "-d", "--wait", "gateway", "sandbox-manager");
     await assert.rejects(
         compose(
             "run",
@@ -778,7 +781,7 @@ try {
         socket.close();
         await closed;
         await run("./server/control.sh", ["stop"], options);
-        await compose("up", "-d", "gateway");
+        await compose("up", "-d", "--wait", "gateway", "sandbox-manager");
         await registrationStatus();
         await loginAdmin();
     };
@@ -807,7 +810,7 @@ try {
             `name=^/${container("agent")}$`,
         );
         assert.equal(result.stdout.trim(), "");
-        assert.deepEqual(await agentServices("-a"), []);
+        assert.deepEqual(await sandboxContainers(), []);
         assert.equal((await request("AgentSnapshotReq")).name, "RoutingError");
     };
     assert.deepEqual(
@@ -816,7 +819,7 @@ try {
     );
     assert.equal(
         (await compose("ps", "-q")).stdout.trim().split("\n").length,
-        3,
+        4,
     );
     await assertAgentAbsent();
     const agentRequest = await submit("agent", "Agent");
@@ -846,7 +849,37 @@ try {
     const agentReady = async () =>
         (await request("AgentSnapshotReq")).body.ret === 1;
     await until(agentReady, "Agent 批准后就绪");
-    assert.deepEqual(await agentServices(), ["agent", "project-executor"]);
+    assert.equal(await appRunning("agent"), true);
+    // 零特权审计：Agent 及其沙盒镜像已锁定，且 Agent 无任何 docker.sock 挂载。
+    for (const sbTag of [
+        `${container("agent")}-sb-workspace-runner:approved`,
+        `${container("agent")}-sb-workspace-browser:approved`,
+    ]) {
+        assert.ok(
+            (
+                await docker("image", "inspect", "-f", "{{.Id}}", sbTag)
+            ).stdout.trim(),
+        );
+    }
+    const agentMounts = JSON.parse(
+        (await docker("inspect", "-f", "{{json .Mounts}}", container("agent")))
+            .stdout,
+    );
+    assert.ok(
+        agentMounts.every(
+            (m) =>
+                !String(m.Source).includes("docker.sock") &&
+                !String(m.Destination).includes("docker.sock"),
+        ),
+        "Agent 不应挂载 docker.sock",
+    );
+    await docker(
+        "exec",
+        container("agent"),
+        "sh",
+        "-ec",
+        "test ! -e /var/run/docker.sock",
+    );
     await compose("restart", "--no-deps", "gateway");
     await registrationStatus();
     await loginAdmin();
@@ -1000,78 +1033,205 @@ try {
     const quotaPath = `/work/${Buffer.from(loginId).toString("hex")}/projects-by-id/${quotaProject.id.slice("project/".length)}`;
     const workspaceContainers = async () =>
         (
-            await docker(
-                "ps",
-                "-aq",
-                "--filter",
-                `label=io.skynet.project-executor=${project}`,
+            await sandboxContainers([
                 "--filter",
                 `label=io.skynet.project-name=${quotaProjectName}`,
-            )
-        ).stdout.trim();
-    await docker(
-        "exec",
-        "-e",
-        `PAYLOAD=${JSON.stringify({
-            directory: quotaPath.slice("/work/".length),
-            project_id: quotaProject.id,
-            project_name: quotaProjectName,
-            task: {
-                kind: "shell",
-                cwd: "/workspace",
-                ports: "53,80,443",
-                timeout: 10000,
-                argv: [
-                    "/bin/sh",
-                    "-ec",
-                    `
-                    mkdir -p build/nested .tool-cache
-                    printf source > source.txt
-                    python3 -c 'from pathlib import Path; Path("build/nested/output").write_bytes(b"x" * 1048576)'
-                    ln -s /usr .tool-cache/external-link
-                `,
-                ],
-            },
-        })}`,
-        container("agent"),
-        "../server_template/bin/lua",
-        "-e",
-        `
-            package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
-            local sock = require("posix.sys.socket")
-            local unistd = require("posix.unistd")
-            local payload = assert(os.getenv("PAYLOAD"))
-            local fd = assert(sock.socket(sock.AF_UNIX, sock.SOCK_STREAM, 0))
-            assert(sock.connect(fd, { family = sock.AF_UNIX, path = "/run/skynet-project/broker.sock" }))
-            local req = string.pack(">I4", #payload) .. payload
-            local off = 0
-            while off < #req do
-                off = off + assert(unistd.write(fd, req, #req - off, off))
-            end
-            local function exact(n)
-                local parts = {}
-                while n > 0 do
-                    local chunk = assert(unistd.read(fd, n))
-                    if chunk == "" then return nil end
-                    parts[#parts + 1] = chunk
-                    n = n - #chunk
+            ])
+        ).join("\n");
+    const runAgentSandboxShell = async (
+        subpath,
+        projectId,
+        projectName,
+        script,
+    ) => {
+        const taskPayload = JSON.stringify({
+            kind: "shell",
+            cwd: "/workspace",
+            timeout: 10000,
+            argv: ["/bin/sh", "-ec", script],
+        });
+        return docker(
+            "exec",
+            "-e",
+            `SB_SUBPATH=${subpath}`,
+            "-e",
+            `SB_LEASE=${subpath}:${projectId}`,
+            "-e",
+            `SB_DISPLAY=${projectName}`,
+            "-e",
+            `SB_TASK=${taskPayload}`,
+            container("agent"),
+            "../server_template/bin/lua",
+            "-e",
+            `
+                package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
+                local sock = require("posix.sys.socket")
+                local unistd = require("posix.unistd")
+                local json = require("cjson")
+                local addr = assert(os.getenv("SANDBOX_MANAGER_ADDR"))
+                local host, raw_port = assert(addr:match("^([^:]+):(%d+)$"))
+                local fd = assert(sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0))
+                assert(sock.connect(fd, { family = sock.AF_INET, addr = host, port = tonumber(raw_port) }))
+                local function write_all(buf)
+                    local off = 0
+                    while off < #buf do
+                        off = off + assert(unistd.write(fd, buf, #buf - off, off))
+                    end
                 end
-                return table.concat(parts)
-            end
-            local code = 125
-            while true do
-                local head = exact(8)
-                if not head then break end
-                local kind, len = string.unpack(">BxxxI4", head)
-                local body = len > 0 and assert(exact(len)) or ""
-                if kind == 1 then io.stdout:write(body); io.stdout:flush()
-                elseif kind == 2 then io.stderr:write(body); io.stderr:flush()
-                elseif kind == 3 then code = body:byte(1) or 125; break end
-            end
-            unistd.close(fd)
-            os.exit(code)
+                local hs = json.encode({
+                    op = "exec",
+                    app_id = "agent",
+                    token = assert(os.getenv("APP_SANDBOX_TOKEN")),
+                    template = "workspace",
+                    lease_key = assert(os.getenv("SB_LEASE")),
+                    subpath = assert(os.getenv("SB_SUBPATH")),
+                    display_name = assert(os.getenv("SB_DISPLAY")),
+                    channel = "exec",
+                })
+                local task = assert(os.getenv("SB_TASK"))
+                local inner = string.pack(">I4", #task) .. task
+                write_all(string.pack(">I4", #hs) .. hs .. string.pack(">BI4", 4, #inner) .. inner)
+                local function exact(n)
+                    local parts = {}
+                    while n > 0 do
+                        local chunk = assert(unistd.read(fd, n))
+                        if chunk == "" then return nil end
+                        parts[#parts + 1] = chunk
+                        n = n - #chunk
+                    end
+                    return table.concat(parts)
+                end
+                local code = 125
+                while true do
+                    local head = exact(5)
+                    if not head then break end
+                    local kind, len = string.unpack(">BI4", head)
+                    local body = len > 0 and assert(exact(len)) or ""
+                    if kind == 1 then io.stdout:write(body); io.stdout:flush()
+                    elseif kind == 2 then io.stderr:write(body); io.stderr:flush()
+                    elseif kind == 6 then io.stderr:write("SANDBOX_ERR:" .. body .. "\\n"); code = 6; break
+                    elseif kind == 3 then code = body:byte(1) or 125; break end
+                end
+                unistd.close(fd)
+                os.exit(code)
+            `,
+        );
+    };
+    await runAgentSandboxShell(
+        quotaPath.slice("/work/".length),
+        quotaProject.id,
+        quotaProjectName,
+        `
+            mkdir -p build/nested .tool-cache
+            printf source > source.txt
+            python3 -c 'from pathlib import Path; Path("build/nested/output").write_bytes(b"x" * 1048576)'
+            ln -s /usr .tool-cache/external-link
         `,
     );
+    // 阶段 2 网络边界审计：沙盒容器内经桥接网关尝试访问全部平台端口与 Agent 随机集群端口必须全部连不上。
+    {
+        const runnerCid = (
+            await sandboxContainers([
+                "--filter",
+                "label=io.skynet.sandbox-container=runner",
+            ])
+        )[0];
+        assert.ok(runnerCid, "应存在运行中的 runner 沙盒容器");
+        const bridgeGw = (
+            await docker(
+                "network",
+                "inspect",
+                "-f",
+                "{{(index .IPAM.Config 0).Gateway}}",
+                `${project}-sandbox-exec`,
+            )
+        ).stdout.trim();
+        assert.ok(bridgeGw, "未获取到沙盒执行网桥接网关地址");
+        const { stdout: agentLogs, stderr: agentErr } = await docker(
+            "logs",
+            container("agent"),
+        );
+        const liveAgentPort = Number(
+            [
+                ...(agentLogs + agentErr).matchAll(
+                    /endpoint=127\.0\.0\.1:(\d+)/g,
+                ),
+            ].at(-1)?.[1],
+        );
+        assert.ok(liveAgentPort > 0, "未获取到 Agent 实际集群端口");
+        const webProbe = createServer().listen(webPort, "127.0.0.1");
+        await once(webProbe, "listening");
+        try {
+            const targetPorts = [
+                centerPort,
+                clusterPort,
+                gatewayPort,
+                webPort,
+                mongoPort,
+                sandboxPort,
+                sandboxClusterPort,
+                liveAgentPort,
+            ];
+            await docker(
+                "exec",
+                runnerCid,
+                "python3",
+                "-c",
+                `
+import socket, sys
+gw = sys.argv[1]
+ports = [int(p) for p in sys.argv[2:]]
+for p in ports:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.8)
+    try:
+        s.connect((gw, p))
+        s.close()
+        raise SystemExit(f"沙盒居然经桥接网关 {gw}:{p} 连上了平台端口")
+    except OSError:
+        s.close()
+print("ALL_BLOCKED")
+`,
+                bridgeGw,
+                ...targetPorts.map(String),
+            );
+        } finally {
+            await new Promise((done) => webProbe.close(done));
+        }
+        // Sandbox Manager 重启必须自动清孤儿并按 epoch+revision 恢复策略，后续沙盒执行照常可用。
+        const beforeRestartCids = await sandboxContainers();
+        assert.ok(
+            beforeRestartCids.length >= 2,
+            "同生共死沙盒应至少包含 runner 与 browser",
+        );
+        await compose("restart", "sandbox-manager");
+        await until(async () => {
+            const ready = await compose(
+                "exec",
+                "-T",
+                "sandbox-manager",
+                "test",
+                "-f",
+                "/tmp/skynet-ready",
+            ).then(
+                () => true,
+                () => false,
+            );
+            return ready;
+        }, "Sandbox Manager 重启就绪");
+        assert.deepEqual(
+            await sandboxContainers(),
+            [],
+            "Sandbox Manager 重启后必须清空旧孤儿沙盒",
+        );
+        const afterRestart = await runAgentSandboxShell(
+            quotaPath.slice("/work/".length),
+            quotaProject.id,
+            quotaProjectName,
+            "cat source.txt",
+        );
+        assert.equal(afterRestart.stdout.trim(), "source");
+    }
     assert.ok(await workspaceContainers());
     const fullUsage = (await request("AgentStorageUsageReq")).body;
     assert.equal(fullUsage.ret, 1, JSON.stringify(fullUsage.error));
@@ -1384,7 +1544,7 @@ try {
         "app-center",
         "sh",
         "-ec",
-        "test ! -e deploy/agent/compose.yaml && test ! -d ../../common/proto/agent && test -f /manifests/agent/compose.yaml",
+        "test ! -e deploy/agent/compose.yaml && test ! -d ../../common/proto/agent && test ! -e /manifests",
     );
     const agentEnv = JSON.parse(
         (
@@ -1397,7 +1557,20 @@ try {
         ).stdout,
     );
     assert.ok(agentEnv.includes("AGENT_STORAGE_LIMIT_MIB=64"));
-    assert.ok(agentEnv.includes("AGENT_TOOL_TCP_PORTS=53,80,443"));
+    assert.ok(
+        agentEnv.includes(`SANDBOX_MANAGER_ADDR=127.0.0.1:${sandboxPort}`),
+    );
+    assert.ok(
+        agentEnv.some((entry) =>
+            /^APP_SANDBOX_TOKEN=[0-9a-f]{64}$/.test(entry),
+        ),
+    );
+    assert.ok(
+        !agentEnv.some((entry) => entry.startsWith("AGENT_TOOL_TCP_PORTS=")),
+    );
+    assert.ok(
+        !agentEnv.some((entry) => entry.startsWith("AGENT_BLOCKED_TCP_PORTS=")),
+    );
     const agentVolLabels = JSON.parse(
         (
             await docker(
@@ -1435,14 +1608,6 @@ try {
         }
         if (!denied) throw Error("旧仓库默认 root 密码居然登录成功");
     `);
-    const executorCid = (
-        await agentStack("ps", "-q", "project-executor")
-    ).stdout.trim();
-    const executorEnv = JSON.parse(
-        (await docker("inspect", "-f", "{{json .Config.Env}}", executorCid))
-            .stdout,
-    );
-    assert.ok(executorEnv.includes("AGENT_TOOL_TCP_PORTS=53,80,443"));
     const firstRequest = await submit("echo", "Echo");
     assert.match(firstRequest, /^[0-9a-f]{32}$/);
     const publicDirectory = await withAccount("docker-reader", (ask) =>
@@ -1587,6 +1752,14 @@ try {
     assert.notEqual((await review("echo", firstRequest, true)).ret, 1);
     await docker("rm", container("echo"));
     await until(() => enabled("echo"), "Echo 自动启动");
+    // 零特权审计：Echo 同样无 /var/run/docker.sock 挂载。
+    await docker(
+        "exec",
+        container("echo"),
+        "sh",
+        "-ec",
+        "test ! -e /var/run/docker.sock",
+    );
     const accounts = JSON.parse(
         await mongo(`
         const doc = apps.findOne({_id: "echo"});
@@ -1841,6 +2014,17 @@ try {
         "-ec",
         "test ! -e /usr/local/libexec/workspace-sandbox && mkdir -p /work/check && echo kept > /work/check/probe",
     );
+    // 先在 Agent 内跑一次沙盒任务，再验证停用 Agent 立即通过 cleanup_app 销毁其全部沙盒。
+    await runAgentSandboxShell(
+        `${Buffer.from(loginId).toString("hex")}/projects-by-id/${createdProject.id.slice("project/".length)}`,
+        createdProject.id,
+        projectName,
+        "cat resume.txt",
+    );
+    assert.ok(
+        (await sandboxContainers()).length >= 2,
+        "停用前应存在活跃沙盒组",
+    );
     const first = messages.length;
     const stopping = request("AppCenterSetReq", {
         app_id: "agent",
@@ -1873,9 +2057,13 @@ try {
     );
     assert.equal((await request("AgentSnapshotReq")).name, "RoutingError");
     assert.equal(await appRunning("agent"), false);
-    assert.deepEqual(await agentServices(), []);
+    assert.deepEqual(
+        await sandboxContainers(),
+        [],
+        "停用 Agent 后必须立即清空其全部沙盒",
+    );
     await set("agent", true);
-    assert.deepEqual(await agentServices(), ["agent", "project-executor"]);
+    assert.equal(await appRunning("agent"), true);
     assert.equal((await request("AgentSnapshotReq")).body.ret, 1);
     await docker(
         "exec",
@@ -2242,28 +2430,39 @@ try {
             throw Error("下架 Agent 后未删除其专属数据库");
     `);
     console.log(
-        "Docker 应用接入、随机密码文件、deploy.json、运行参数与下架彻底清除均已通过",
+        "Docker 应用接入、零特权沙盒调度、防越权审计、deploy.json 与下架彻底清除均已通过",
     );
 } catch (error) {
     console.error(
-        (await compose("logs", "--tail=35", "gateway", "app-center")).stdout,
+        (
+            await compose(
+                "logs",
+                "--tail=35",
+                "gateway",
+                "app-center",
+                "sandbox-manager",
+            )
+        ).stdout,
     );
     throw error;
 } finally {
     socket?.terminate();
     if (orphanCid) await docker("rm", "-fv", orphanCid).catch(() => {});
-    // 停止平台的自动恢复，再回收业务容器，避免边回收边被应用中心重建。
+    // 停止平台的自动恢复，再回收业务容器与沙盒，避免边回收边被应用中心重建。
     await compose("down", "--volumes", "--rmi", "local");
-    await agentStack("down", "--volumes", "--remove-orphans").catch(() => {});
-    await docker(
-        "compose",
-        "-p",
-        container("echo"),
-        "down",
-        "--volumes",
-        "--remove-orphans",
-    ).catch(() => {});
+    for (const cid of await sandboxContainers().catch(() => [])) {
+        await docker("rm", "-fv", cid).catch(() => {});
+    }
+    await docker("network", "rm", `${project}-sandbox-exec`).catch(() => {});
     for (const id of ["agent", "echo"]) {
+        await docker(
+            "compose",
+            "-p",
+            container(id),
+            "down",
+            "--volumes",
+            "--remove-orphans",
+        ).catch(() => {});
         await docker("rm", "-fv", container(id)).catch(() => {});
         await docker("image", "rm", `${project}-${id}:test`).catch(() => {});
         await docker("image", "rm", `${container(id)}:approved`).catch(
@@ -2275,10 +2474,17 @@ try {
     await docker("image", "rm", `${project}-echo:previous`).catch(() => {});
     await docker("image", "rm", `${project}-echo:deploy-bad`).catch(() => {});
     await docker("image", "rm", `${project}-echo:deploy-good`).catch(() => {});
+    await docker(
+        "image",
+        "rm",
+        `${container("agent")}-sb-workspace-runner:approved`,
+    ).catch(() => {});
+    await docker(
+        "image",
+        "rm",
+        `${container("agent")}-sb-workspace-browser:approved`,
+    ).catch(() => {});
     await docker("image", "rm", `${project}-agent-workspace:local`).catch(
-        () => {},
-    );
-    await docker("image", "rm", `${project}-project-executor:local`).catch(
         () => {},
     );
     await docker("image", "rm", `${project}-agent-browser:local`).catch(

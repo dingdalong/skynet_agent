@@ -213,6 +213,44 @@ int main(int argc, char **argv) {
     close(err_fd);
     CHECK(done == 1 && code == 128 + 9);
     ar_close(process);
+
+    /* 流式写入 stdin 并在关闭写端后触发子进程观察 EOF 正常退出。 */
+    const char *echo_stdin[] = {"/bin/bash", "-c", "IFS= read -r line; printf 'stdin:%s' \"$line\"; cat >/dev/null",
+                                NULL};
+    process = ar_spawn_with_stdin(argv[1], root, echo_stdin, env);
+    CHECK(process);
+    int in_fd = ar_take_stdin_fd(process);
+    CHECK(in_fd >= 0);
+    CHECK(ar_take_stdin_fd(process) == -1);
+    ar_take_fds(process, &out_fd, &err_fd);
+    CHECK(out_fd >= 0 && err_fd >= 0);
+    const char *msg = "hello-stream\n";
+    CHECK(write(in_fd, msg, strlen(msg)) == (ssize_t)strlen(msg));
+    memset(output, 0, sizeof output);
+    used = 0;
+    for (int i = 0; i < 1000 && used < strlen("stdin:hello-stream"); ++i) {
+        ssize_t n = read(out_fd, output + used, sizeof output - 1 - used);
+        if (n > 0)
+            used += (size_t)n;
+        else
+            usleep(1000);
+    }
+    CHECK(!strcmp(output, "stdin:hello-stream"));
+    /* 未关闭 stdin 前 cat 仍等待输入。 */
+    CHECK(ar_poll(process, &code) == 0);
+    close(in_fd);
+    done = 0;
+    for (int i = 0; i < 1000; ++i) {
+        done = ar_poll(process, &code);
+        if (done)
+            break;
+        usleep(1000);
+    }
+    close(out_fd);
+    close(err_fd);
+    CHECK(done == 1 && code == 0);
+    ar_close(process);
+
     unlink(link);
     unlink(moved);
     unlink(file);

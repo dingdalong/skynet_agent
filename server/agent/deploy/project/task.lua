@@ -36,10 +36,13 @@ local function run_shell(task)
     local cwd = task.cwd or "."
     local dir = assert(fs.realpath(cwd:sub(1, 1) == "/" and cwd or root .. "/" .. cwd))
     assert(dir == root or dir:sub(1, #root + 1) == root .. "/", "工作目录超出当前项目")
+    local ports = os.getenv("SKYNET_SANDBOX_TCP_PORTS")
+    if ports == nil then
+        ports = "53,80,443"
+    end
     local argv = {
         sandbox,
-        "--tcp=" .. (task.ports or "53,80,443"),
-        "--block=" .. (task.blocked_ports or "18000,18081,18082,18083"),
+        "--tcp=" .. ports,
         "--",
         table.unpack(task.argv),
     }

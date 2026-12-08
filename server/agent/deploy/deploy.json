@@ -16,5 +16,53 @@
       "title": "云端存储上限 (MiB)",
       "default": "10240"
     }
+  },
+  "sandboxes": {
+    "maxConcurrent": 20,
+    "templates": {
+      "workspace": {
+        "idleTimeoutSeconds": 300,
+        "egress": true,
+        "egressPorts": [53, 80, 443],
+        "containers": [
+          {
+            "name": "runner",
+            "image": "skynet-agent-workspace:local",
+            "user": "65532:65532",
+            "workdir": "/workspace",
+            "command": ["/usr/bin/sleep", "infinity"],
+            "memoryMiB": 2048,
+            "pidsLimit": 512,
+            "tmpfsMiB": 512,
+            "mountAppVolume": {
+              "mountPath": "/workspace",
+              "subpathRequired": true
+            }
+          },
+          {
+            "name": "browser",
+            "image": "skynet-agent-browser:local",
+            "user": "65532:65532",
+            "memoryMiB": 1024,
+            "pidsLimit": 256,
+            "shmMiB": 256,
+            "tmpfsMiB": 256
+          }
+        ],
+        "channels": {
+          "exec": {
+            "container": "runner",
+            "argv": [
+              "/usr/local/libexec/skynet/lua",
+              "/usr/local/libexec/skynet/lua_lib/deploy/project/task.lua"
+            ]
+          },
+          "browser": {
+            "container": "browser",
+            "argv": ["node", "/opt/skynet/browser/bridge.mjs"]
+          }
+        }
+      }
+    }
   }
 }

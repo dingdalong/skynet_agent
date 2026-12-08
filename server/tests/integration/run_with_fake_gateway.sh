@@ -121,16 +121,9 @@ fi
 
 export SKYNET_CFG_OVERRIDE="tests/fixtures/config.lua"
 export AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
-export AGENT_BROKER_SOCKET="$temp_dir/broker.sock"
+fake_sm_port_file="$temp_dir/fake-sm.port"
+fake_sm_token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 mkdir -p "$AGENT_WORKSPACE_ROOT"
-cat >"$temp_dir/agent-override.lua" <<EOF
-local cfg = dofile("tests/fixtures/config.lua")
-cfg.agent = cfg.agent or {}
-cfg.agent.tools = cfg.agent.tools or {}
-cfg.agent.tools.workspace_root = [[$temp_dir/work_dir]]
-cfg.agent.tools.broker_socket = [[$temp_dir/broker.sock]]
-return cfg
-EOF
 (
     umask 077
     printf '%s\n' "$MONGO_ROOT_PASSWORD" >"$temp_dir/mongo-root.password"
@@ -138,13 +131,13 @@ EOF
 export MONGO_ROOT_PASSWORD_FILE="$temp_dir/mongo-root.password"
 unset MONGO_ROOT_PASSWORD
 "$server_root/server_template/bin/lua" "$server_root/agent/tests/integration/fake_broker.lua" \
-    "$server_root/agent" "$AGENT_BROKER_SOCKET" "$AGENT_WORKSPACE_ROOT" \
+    "$server_root/agent" "$fake_sm_port_file" "$AGENT_WORKSPACE_ROOT" \
     "$server_root/server_template/bin/lua" "$server_root/server_template/bin/process_launcher" \
-    "/usr/local/libexec/workspace-sandbox" >"$fake_broker_log" 2>&1 &
+    "/usr/local/libexec/workspace-sandbox" "$fake_sm_token" "53,80,443" >"$fake_broker_log" 2>&1 &
 fake_broker_pid=$!
 attempt=1
 while [ "$attempt" -le 30 ]; do
-    if grep -q FAKE_BROKER_READY "$fake_broker_log"; then break; fi
+    if [ -s "$fake_sm_port_file" ]; then break; fi
     if ! kill -0 "$fake_broker_pid" 2>/dev/null; then
         cat "$fake_broker_log" >&2
         exit 1
@@ -152,7 +145,19 @@ while [ "$attempt" -le 30 ]; do
     attempt=$((attempt + 1))
     sleep 0.1
 done
-grep -q FAKE_BROKER_READY "$fake_broker_log"
+[ -s "$fake_sm_port_file" ]
+fake_sm_port=$(cat "$fake_sm_port_file")
+export SANDBOX_MANAGER_ADDR="127.0.0.1:$fake_sm_port"
+export APP_SANDBOX_TOKEN="$fake_sm_token"
+cat >"$temp_dir/agent-override.lua" <<EOF
+local cfg = dofile("tests/fixtures/config.lua")
+cfg.agent = cfg.agent or {}
+cfg.agent.tools = cfg.agent.tools or {}
+cfg.agent.tools.workspace_root = [[$temp_dir/work_dir]]
+cfg.agent.tools.sandbox_addr = [[127.0.0.1:$fake_sm_port]]
+cfg.agent.tools.sandbox_token = [[$fake_sm_token]]
+return cfg
+EOF
 
 export APP_CENTER_PORT=19881
 export GATEWAY_CLUSTER_PORT=19882

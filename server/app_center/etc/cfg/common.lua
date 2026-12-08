@@ -7,12 +7,14 @@ defaults.cluster = {
     peers = {
         center = "127.0.0.1:18081",
         gateway = "127.0.0.1:18082",
+        sandbox_manager = "127.0.0.1:18092",
     },
     key_file = "/cluster/gateway.key",
     exposed = {
         [".app_center"] = {
             commands = {
                 directory = true,
+                sandbox_policies = true,
                 register = true,
                 submit = true,
                 request = true,
@@ -25,7 +27,7 @@ defaults.app_center = {
     client_package_root = "/client-packages",
     client_package_timeout_ticks = 4500,
     project = "skynet-agent",
-    manifest_root = "/manifests",
+    sandbox_manager_addr = "127.0.0.1:18091",
 }
 
 return defaults

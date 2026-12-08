@@ -25,7 +25,7 @@ trap 'exit 143' TERM
 
 inventory() {
     # 收集命令独立运行，Docker 查询失败时不能把空输出当作清理成功。
-    docker ps -a --no-trunc --format '{{printf "container\t%s\t%s\t%s\t%s\t%s\t%s\t%s" .ID .State (.Label "com.docker.compose.project") (.Label "com.docker.compose.oneoff") (.Label "io.skynet.project") (.Label "io.skynet.project-executor") (.Label "io.skynet.test-project")}}' > "$tmp/raw"
+    docker ps -a --no-trunc --format '{{printf "container\t%s\t%s\t%s\t%s\t%s\t%s\t%s" .ID .State (.Label "com.docker.compose.project") (.Label "com.docker.compose.oneoff") (.Label "io.skynet.project") (.Label "io.skynet.sandbox-manager") (.Label "io.skynet.test-project")}}' > "$tmp/raw"
     docker network ls --no-trunc --format '{{printf "network\t%s\t%s\t%s" .ID (.Label "com.docker.compose.project") (.Label "io.skynet.project")}}' >> "$tmp/raw"
     docker volume ls --format '{{printf "volume\t%s\t%s\t%s" .Name (.Label "com.docker.compose.project") (.Label "io.skynet.project")}}' >> "$tmp/raw"
     docker image ls --format '{{printf "image\t%s:%s" .Repository .Tag}}' >> "$tmp/raw"
@@ -52,10 +52,11 @@ inventory() {
             }
         }
         $1 == "image" {
-            # Compose 的四个服务、构建脚本与客户端包夹具、App Center 的批准引用。
+            # Compose 服务、构建脚本与客户端包夹具、App Center 的批准引用（含沙盒镜像）。
             owner = $2
-            if (sub(/-(app-center|gateway|web-client):latest$/, "", owner) ||
-                sub(/-(project-executor|agent-workspace|agent-browser):local$/, "", owner) ||
+            if (sub(/-(app-center|gateway|sandbox-manager|web-client):latest$/, "", owner) ||
+                sub(/-(agent-workspace|agent-browser):local$/, "", owner) ||
+                sub(/-app-[a-z0-9-]+-sb-[a-z0-9_-]+:approved$/, "", owner) ||
                 sub(/-app-(agent|echo):approved$/, "", owner) ||
                 sub(/-(agent|echo):test$/, "", owner) ||
                 sub(/-echo:(previous|client-[A-Za-z0-9_.-]+)$/, "", owner)) emit(owner, "image")

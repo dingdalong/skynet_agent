@@ -61,9 +61,9 @@ flowchart LR
 停用、重启和升级保留原库、私有卷与已保存运行参数。下架经二次确认后彻底停止并移除关联容器与孤儿沙盒、撤销账号、删除专属数据库、按标签删除私有外部卷并清空运行参数（含密钥）。重新批准时分配新库与新卷。
 
 App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
-App Center 统一经 Docker Compose 启停全部应用：提交镜像时从不启动的临时容器同步提取并白名单校验 `/opt/skynet/deploy.json`（单主容器内存上限、出网标记、最多一个私有卷 `<project>_vol_<app_id>` 与纯字符串 `settings`，支持 `secret` 与 `required`）；过渡期间 `<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（仅向 `compose.run` 进程传入 `APP_PROJECT` 与 `APP_IMAGE`，应用参数、私有卷挂载与数据库/注册凭据仅放进 `-f -` 覆盖层）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），再停止伴随服务。下架执行 `down --volumes --remove-orphans`、按标签删除外部私有卷并删库清参数。Gateway 只持有用户管理协议，由单实例 `.gateway` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
+App Center 统一经 Docker Compose 启停全部应用：提交镜像时从不启动的临时容器同步提取并白名单校验 `/opt/skynet/deploy.json`（单主容器内存上限、出网标记、最多一个私有卷 `<project>_vol_<app_id>`、纯字符串 `settings` 含 `secret` / `required`，以及可选的 `sandboxes` 同生共死沙盒模板并解析锁定全部沙盒镜像 ID）；已彻底移除外挂 Compose 清单目录，全部应用都在内存生成默认单服务受限 Compose 定义经 `-f -` 启停（仅向 `compose.run` 进程传入 `APP_PROJECT` 与 `APP_IMAGE`，应用参数、沙盒令牌与数据库/注册凭据仅放进 `-f -` 覆盖层）。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），随后立即调用 `Sandbox Manager` 的 `cleanup_app` 清空该应用的全部沙盒。下架执行 `down --volumes --remove-orphans`、按标签删除外部私有卷并删库清参数。Gateway 只持有用户管理协议，由单实例 `.gateway` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
 
-应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/server_template/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
+App Center 与平台级 `Sandbox Manager` 节点分别通过独立的非阻塞子进程脚本使用 Docker Engine 与 Compose（业务应用不挂载 `/var/run/docker.sock`）。`Sandbox Manager` 按 `epoch + revision` 与 App Center 拉推对账沙盒策略，在禁互通的桥接执行网内按同生共死模板调度沙盒组，并通过 `process_launcher` 与 `docker exec -i` 流式转发自有帧。
 
 提交镜像时，应用中心在应用锁外从不启动的临时容器提取可选的客户端包到 `<root>/.tmp/`，不阻塞目录查询与关服。归档总量、逐项大小、条目数和提取时间均受限，归档库只读取条目，不负责解包写盘；校验完成后合并单次批量 `sha256sum` 核对摘要，进入应用锁原子落盘至 `<root>/<app_id>/<digest>`，并通过同一份申请记录审批镜像和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
 
@@ -74,7 +74,7 @@ App Center 统一经 Docker Compose 启停全部应用：提交镜像时从不�
 
 ### 服务目录与模块加载
 
-服务端拆分为共享底座 `server/server_template` 与三个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/agent`；跨节点平台测试位于 `server/tests`。
+服务端拆分为共享底座 `server/server_template` 与四个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/sandbox_manager`、`server/agent`；跨节点平台测试位于 `server/tests`。
 
 | 目录 / 服务                                     | 职责                                                        |
 | ----------------------------------------------- | ----------------------------------------------------------- |
@@ -310,11 +310,11 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 首条 `AgentChatReq` 通过 `cloud_project` 和 `project_id` 绑定已创建的云端项目及其代次。服务端校验身份并锁定会话项目，续聊和重试只需会话 ID。
 `AgentCloudProjectCreateReq` 按账号创建命名项目，重复请求复用目录。项目名通过响应和 `AgentCloudProjectCreatedNtf` 返回，重连通过快照同步。项目文件可跨会话使用，历史、任务和进程按会话隔离。项目规则从当前项目目录读取。
 
-Docker 部署中，Agent 通过 `luaposix` 直连私有 Unix socket（`broker.sock`）并交给 `skynet.socket.bind` 收发，向项目执行服务申请执行。执行服务通过 `docker/engine.lua` 的原生 Unix socket HTTP 客户端直接调用 Docker Engine API 按需创建并启动工作区容器（基于干净的 `agent-workspace` 镜像，仅含 `bash`/`git`/`python3`、`workspace-sandbox` 与 `task.lua`，不含 `/opt/skynet` 服务端源码），容器按 `<项目>-ws-<短编号>` 命名，`io.skynet.project-name` 标签保留完整的侧栏显示名，重名时自动加长后缀。同一账号的同一项目按完整标识复用实例。每个容器通过 Docker volume subpath 单独挂载本项目到 `/workspace`，使用非 root、只读根文件系统、降权和 `/tmp` 临时挂载。工具准备、规则读取、二进制写入与补丁均在 `task.lua` 进程内直接执行；Shell 命令经 `process_launcher` 与 `workspace-sandbox`（Landlock ABI ≥ 6 执行 `AGENT_TOOL_TCP_PORTS` 出站 TCP 端口白名单与 `AGENT_BLOCKED_TCP_PORTS` 内部禁连清单，以及信号/抽象 Unix socket 作用域隔离）执行。本地预览服务可通过 `setsid nohup … >/tmp/preview.log 2>&1 &` 脱离命令进程组在容器内运行，并通过 `browser` 工具验收。最后一个操作结束 60 秒后回收容器，移除项目时先回收容器再清理文件。执行服务下线时工具调用失败，重启后清理本部署遗留的执行容器。
+部署中，无特权的 Agent 通过 `skynet.socket.open` 直连平台 `Sandbox Manager`（回环 TCP `:18091`），首包携带应用令牌、已批准模板、租约键、通道名与受限 `subpath`（仅允许 `[a-z0-9/_-]`），随后通过自有帧（`1=stdout`、`2=stderr`、`3=exit`、`4=stdin`、`6=error`）收发流式数据。`Sandbox Manager` 校验策略与 `maxConcurrent` 后，在禁互通的执行网内整组创建或复用同生共死沙盒组（`runner` + `network_mode: container:<runner>` 的 `browser`），统一注入 `SKYNET_SANDBOX_TCP_PORTS`（来自已批准模板的 `egressPorts`），并以非 root `65532:65532`、只读根文件系统、全降权和 `/tmp` 临时挂载运行。工作区 `runner` 容器仅挂载授权 `subpath` 到 `/workspace`，工具准备、规则读取、二进制写入与补丁均在 `task.lua` 进程内直接完成并在写出响应后立即退出；Shell 命令经 `process_launcher` 与 `workspace-sandbox`（Landlock ABI ≥ 6 执行 `SKYNET_SANDBOX_TCP_PORTS` 出站端口白名单与信号/抽象 Unix socket 作用域隔离）执行。客户端取消时 `Sandbox Manager` 关闭 `docker exec -i` 的 `stdin`，触发 `task.lua` 终止子进程组并退出。
 
-当会话调用 `browser` 工具时，项目执行服务另行通过 Docker Engine API 按需创建隔离的 `browser` 容器（基于 `agent-browser` 镜像，命名 `<项目>-browser-<短编号>`，内置 Playwright 与无头 Chromium），与所属项目的 `workspace` 容器共享网络命名空间以便直接访问项目内的回环预览端口，同时不挂载 `/workspace` 目录，保持非 root、只读根文件系统、降权及内存/进程数限额运行。浏览器控制套接字（`daemon.sock`）存放在独立的 `browser-control` 卷中，由执行器在启动前创建按实例隔离的子目录并赋权给 `65532:65532`，仅挂给对应浏览器容器与执行器，执行器直连 `daemon.sock` 收发并在销毁浏览器容器时同步删除子目录。浏览器守护进程按聊天会话隔离 `BrowserContext`，支持跨 `srcdoc` `iframe` 生成会话内单调递增的 `@eN` 交互元素引用、采集控制台与页面错误，并通过内置代理阻止 SSRF、私网地址与平台内部端口；单个动作设有整体截止时间，操作超时或被取消时自动关闭并重置该会话的浏览器上下文，避免页面死循环阻塞后续操作。截图原图保留在会话历史中，开启「支持图片输入」的模型随请求收到原图，关闭该能力的模型只收到本次请求的纯文本说明（权限判断历史中脱敏为 `[页面截图]`），指定工作区相对路径时经项目容器拒绝符号链接后安全写入。包含浏览器的项目租约空闲回收周期与浏览器会话寿命对齐（5 分钟），移除项目或执行服务下线时按先 `browser` 后 `workspace` 的顺序回收；会话关闭时仅清理仍存活的浏览器容器，不触发容器重建。
+`browser` 伴随容器与 `runner` 同生共死并共享回环网络命名空间，可直接访问 `runner` 内 `setsid nohup` 启动的本地预览服务，不挂载 `/workspace`，且因 `daemon.mjs` 懒启动 Chromium，空载内存开销极低。容器内不再需要外部控制卷，直接将 `daemon.sock` 置于 `/tmp` 临时文件系统，由一请求一进程的 `bridge.mjs` 经 `docker exec -i` 桥接：写完响应立即退出，客户端取消触发 `stdin EOF` 时立即断连 `daemon.sock`，由 `daemon.mjs` 自行重置该聊天会话的 `BrowserContext`。浏览器守护进程支持跨 `srcdoc` `iframe` 生成会话内单调递增的 `@eN` 交互元素引用、采集控制台与页面错误，并通过内置代理读取 `SKYNET_SANDBOX_TCP_PORTS` 与 `isBlockedIp` 阻止 SSRF 与非白名单端口；整个沙盒组共享统一 `idleTimeoutSeconds`（默认 300 秒）空闲回收，任一容器退出时整组销毁重建，删除项目走 `op=release`，停用/下架应用由 App Center 通知 `Sandbox Manager` 执行 `cleanup_app` 立即清空全部沙盒。
 
-工具执行集成测试在 Linux 开发镜像内通过本地执行器夹具与 Landlock `workspace-sandbox` 验证 TCP 白名单、超时取消、`setsid` 后台进程与 `apply_patch`；容器验收脚本进一步核对干净工作区镜像与 `browser-control` 子目录回收。
+工具执行集成测试在 Linux 开发镜像内通过 TCP 自有帧假 `Sandbox Manager` 与 Landlock `workspace-sandbox` 验证白名单、令牌校验、超时取消、`setsid` 后台进程与 `apply_patch`；容器验收脚本经真实 `Sandbox Manager` 核对同生共死沙盒组、防越权拒绝、`bridge.mjs` 取消重置与空闲回收。
 文件写入使用目录句柄逐级检查、拒绝符号链接并原子替换单个文件；多文件操作失败时报告已完成的部分。
 
 `ChatMessage.tool_calls` 保存工具记录，`AgentToolUpdatedNtf` 更新单条记录并推进会话 revision。

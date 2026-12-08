@@ -21,14 +21,42 @@ local function remove_tree(path)
     end
 end
 
+local function spawn_fake_manager(cwd, root, lua_bin, launcher, sandbox, token, ports)
+    local port_file = root .. "/sm-" .. tostring(ports):gsub("[^%w]", "_") .. ".port"
+    os.remove(port_file)
+    local proc = require("agent_process").spawn(launcher, cwd, {
+        lua_bin,
+        cwd .. "/tests/integration/fake_broker.lua",
+        cwd,
+        port_file,
+        root,
+        lua_bin,
+        launcher,
+        sandbox,
+        token,
+        ports,
+    }, { "PATH=/usr/local/bin:/usr/bin:/bin" })
+    local ready_deadline = skynet.now() + 300
+    while not lfs.symlinkattributes(port_file) and skynet.now() < ready_deadline do
+        skynet.sleep(2)
+    end
+    assert(lfs.symlinkattributes(port_file), "本地假 Sandbox Manager 未就绪")
+    local port = assert(tonumber(filesystem.read_file(port_file, 32)))
+    return proc, "127.0.0.1:" .. tostring(port)
+end
+
 skynet.start(function()
     local ok, failure = xpcall(function()
         if os.getenv("SKYNET_TEST_PROJECT_CONTAINER") then
             local dir = assert(os.getenv("SKYNET_TEST_PROJECT_DIR"))
             local project_id = assert(os.getenv("SKYNET_TEST_PROJECT_ID"))
+            local sandbox_addr = assert(os.getenv("SANDBOX_MANAGER_ADDR"))
+            local sandbox_token = assert(os.getenv("APP_SANDBOX_TOKEN"))
             local config = {
-                broker_socket = "/run/skynet-project/broker.sock",
-                tcp_ports = "53,80,443",
+                sandbox_addr = sandbox_addr,
+                sandbox_token = sandbox_token,
+                sandbox_template = "workspace",
+                app_id = "agent",
                 max_processes = 8,
                 timeout_ms = 10000,
                 max_output_bytes = 1048576,
@@ -52,7 +80,7 @@ skynet.start(function()
             local result = runtime:execute(Bash, action, run, record)
             assert(result.exit_code == 0 and result.output == "/workspace\naa\n", result.output)
 
-            -- 取消正在执行的命令，确认不会创建 late 文件。
+            -- 取消正在执行的命令，确认 stdin EOF 立即终止容器内进程且不创建 late 文件。
             local cancel_run = Run:new()
             local cancel_action = {
                 name = "exec_command",
@@ -88,27 +116,11 @@ skynet.start(function()
             cloud_project = "probe",
             storage_key = storage_key,
         })
-        local sock_path = root .. "/broker.sock"
         local cwd = assert(filesystem.realpath("."))
         local lua_bin = assert(filesystem.realpath("../server_template/bin/lua"))
         local launcher = assert(filesystem.realpath("../server_template/bin/process_launcher"))
         local sandbox = "/usr/local/libexec/workspace-sandbox"
-        local broker = require("agent_process").spawn(launcher, cwd, {
-            lua_bin,
-            cwd .. "/tests/integration/fake_broker.lua",
-            cwd,
-            sock_path,
-            root,
-            lua_bin,
-            launcher,
-            sandbox,
-        }, { "PATH=/usr/local/bin:/usr/bin:/bin" })
-
-        local ready_deadline = skynet.now() + 300
-        while not lfs.symlinkattributes(sock_path) and skynet.now() < ready_deadline do
-            skynet.sleep(2)
-        end
-        assert(lfs.symlinkattributes(sock_path), "本地 broker 夹具未就绪")
+        local token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
         local listener_id, _, listen_port = socket.listen("127.0.0.1", 0)
         socket.start(listener_id, function(client_id)
@@ -116,9 +128,16 @@ skynet.start(function()
             socket.close(client_id)
         end)
 
+        local default_mgr, default_addr = spawn_fake_manager(cwd, root, lua_bin, launcher, sandbox, token, "53,80,443")
+        local custom_mgr, custom_addr = spawn_fake_manager(
+            cwd, root, lua_bin, launcher, sandbox, token, "53,80,443," .. tostring(listen_port)
+        )
+
         local config = {
-            broker_socket = sock_path,
-            tcp_ports = "53,80,443",
+            sandbox_addr = default_addr,
+            sandbox_token = token,
+            sandbox_template = "workspace",
+            app_id = "agent",
             max_processes = 8,
             timeout_ms = 300000,
             max_output_bytes = 1048576,
@@ -130,9 +149,9 @@ skynet.start(function()
             project = binding,
         })
 
-        local function run_cmd(cmd, timeout, ports)
-            local prev_ports = config.tcp_ports
-            if ports ~= nil then config.tcp_ports = ports end
+        local function run_cmd(cmd, timeout, addr_override)
+            local prev_addr = config.sandbox_addr
+            if addr_override ~= nil then config.sandbox_addr = addr_override end
             local req = Run:new()
             req.message_id = "probe-message"
             local record = { output = "" }
@@ -144,7 +163,7 @@ skynet.start(function()
             }
             runtime:prepare(Bash, action, req, record)
             local res = runtime:execute(Bash, action, req, record)
-            config.tcp_ports = prev_ports
+            config.sandbox_addr = prev_addr
             return res, record
         end
 
@@ -169,19 +188,24 @@ skynet.start(function()
                 args = { patch = "*** Begin Patch\n*** Add File: ../outside\n+nope\n*** End Patch" },
             }, patch_run, { output = "" }), "补丁未拒绝越界路径")
 
-            -- 3. Landlock TCP 出口白名单拦截非白名单端口并放行白名单端口，同时禁止内部端口
+            -- 3. Landlock TCP 出口白名单由 SKYNET_SANDBOX_TCP_PORTS 单一真源控制
             local blocked = run_cmd("exec 3<>/dev/tcp/127.0.0.1/" .. listen_port)
             assert(blocked.exit_code ~= 0, "Landlock 未拦截非白名单 TCP 端口 " .. tostring(listen_port))
-            local allowed = run_cmd("exec 3<>/dev/tcp/127.0.0.1/" .. listen_port, 5000, "53,80,443," .. listen_port)
+            local allowed = run_cmd("exec 3<>/dev/tcp/127.0.0.1/" .. listen_port, 5000, custom_addr)
             assert(allowed.exit_code == 0, "Landlock 未放行白名单 TCP 端口: " .. tostring(allowed.output))
-            local forbidden = run_cmd("echo nope", 5000, "18081")
-            assert(forbidden.exit_code ~= 0, "Landlock 未拒绝预留内部端口 18081")
 
-            -- 4. 超时终止前台进程组
+            -- 4. 伪造令牌被拒绝并返回 error 帧
+            local prev_tok = config.sandbox_token
+            config.sandbox_token = "forged-token"
+            local bad_ok = pcall(run_cmd, "echo nope")
+            config.sandbox_token = prev_tok
+            assert(not bad_ok, "伪造令牌未被拒绝")
+
+            -- 5. 超时终止前台进程组
             local timed_res, timed_record = run_cmd("sleep 10", 150)
             assert(timed_res.exit_code ~= 0 and timed_record.error == "命令执行超时", "执行超时未终止进程")
 
-            -- 5. max_processes 数量上限与取消终止
+            -- 6. max_processes 数量上限与取消终止
             config.max_processes = 1
             local cancel_run = Run:new()
             cancel_run.message_id = "cancel-message"
@@ -202,7 +226,6 @@ skynet.start(function()
                 kind = "shell",
                 argv = { "/bin/bash", "-c", "printf never" },
                 cwd = project_dir,
-                ports = "53,80,443",
             }, 5000, cancel_run, { output = "" }), "运行进程数量限制失效")
             cancel_run:cancel()
             local cancel_deadline = skynet.now() + 200
@@ -210,13 +233,13 @@ skynet.start(function()
             assert(cancel_done and cancel_res.exit_code ~= 0 and cancel_record.status == "cancelled", "取消未终止进程")
             config.max_processes = 8
 
-            -- 6. 输出截断
+            -- 7. 输出截断
             config.max_output_bytes = 4096
             local big_res = run_cmd("printf '%8192s' x")
             assert(big_res.truncated and #big_res.output <= 4096, "输出缓冲未按上限截断")
             config.max_output_bytes = 1048576
 
-            -- 7. setsid nohup 后台进程在命令结束后继续存活
+            -- 8. setsid nohup 后台进程在命令结束后继续存活
             local bg_res = run_cmd("setsid nohup sleep 30 </dev/null >/dev/null 2>&1 & echo $!")
             assert(bg_res.exit_code == 0, "后台进程启动失败: " .. tostring(bg_res.output))
             local bg_pid = tonumber(bg_res.output:match("(%d+)"))
@@ -225,17 +248,19 @@ skynet.start(function()
             assert(alive == 0, "setsid nohup 后台进程被误杀")
             pcall(require("posix.signal").kill, bg_pid, require("posix.signal").SIGKILL)
 
-            -- 8. release 直连 broker.sock
-            Runtime.release(binding, sock_path)
+            -- 9. release 直连 TCP Sandbox Manager
+            Runtime.release(binding, config)
             runtime:close()
         end, debug.traceback)
 
         socket.close(listener_id)
-        broker:terminate()
-        broker:close()
+        default_mgr:terminate()
+        default_mgr:close()
+        custom_mgr:terminate()
+        custom_mgr:close()
         remove_tree(root)
         assert(ok_all, test_err)
-        print("工具执行验证通过: broker.sock 直连 / Landlock TCP 白名单 / 超时取消 / 截断 / setsid 后台进程 / apply_patch")
+        print("工具执行验证通过: TCP 自有帧直连 / SKYNET_SANDBOX_TCP_PORTS Landlock / 伪造令牌拦截 / 超时取消 / 截断 / setsid 后台进程 / apply_patch")
     end, debug.traceback)
     if not ok then io.stderr:write(tostring(failure), "\n") end
     os.exit(ok and 0 or 1)

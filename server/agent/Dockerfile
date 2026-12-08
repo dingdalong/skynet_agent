@@ -15,6 +15,8 @@ RUN mkdir -p luaclib \
 FROM ${TEMPLATE_RUNTIME_IMAGE} AS template-runtime
 
 FROM ${TEMPLATE_APP_IMAGE} AS agent
+ARG AGENT_WORKSPACE_IMAGE=skynet-agent-workspace:local
+ARG AGENT_BROWSER_IMAGE=skynet-agent-browser:local
 WORKDIR /opt/skynet/server/agent
 ENV APP_SCHEMA=agent/schema.proto
 RUN install -d -o 65532 -g 65532 /work
@@ -24,6 +26,22 @@ COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/
 COPY server/agent/etc ./etc
 COPY server/agent/src ./src
 COPY server/agent/deploy/deploy.json /opt/skynet/deploy.json
+RUN AGENT_WORKSPACE_IMAGE="${AGENT_WORKSPACE_IMAGE}" AGENT_BROWSER_IMAGE="${AGENT_BROWSER_IMAGE}" \
+    ../server_template/bin/lua -e ' \
+    package.cpath = "../server_template/luaclib/?.so;" .. package.cpath; \
+    local json = require("cjson"); \
+    json.encode_escape_forward_slash(false); \
+    local ws = assert(os.getenv("AGENT_WORKSPACE_IMAGE")); \
+    local br = assert(os.getenv("AGENT_BROWSER_IMAGE")); \
+    local f = assert(io.open("/opt/skynet/deploy.json", "rb")); \
+    local doc = json.decode(assert(f:read("a"))); \
+    f:close(); \
+    for _, c in ipairs(doc.sandboxes.templates.workspace.containers) do \
+        if c.name == "runner" then c.image = ws elseif c.name == "browser" then c.image = br end \
+    end; \
+    local out = assert(io.open("/opt/skynet/deploy.json", "wb")); \
+    assert(out:write(json.encode(doc), "\n")); \
+    out:close()'
 COPY server/agent/VERSION ./VERSION
 RUN ../server_template/bin/lua ../server_template/deploy/check_protocol.lua agent agent/schema.proto \
     && ../server_template/bin/lua ../server_template/deploy/check_modules.lua
@@ -55,32 +73,15 @@ WORKDIR /workspace
 ENTRYPOINT ["/usr/bin/sleep"]
 CMD ["infinity"]
 
-FROM debian:13-slim AS project-executor
-WORKDIR /opt/skynet/server/agent
-RUN install -d -o 0 -g 0 /run/skynet-project /run/skynet-browser-control
-COPY --from=template-runtime /opt/skynet/server/server_template/bin/lua ../server_template/bin/lua
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/cjson.so ../server_template/luaclib/
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/lfs.so ../server_template/luaclib/
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/posix ../server_template/luaclib/posix
-COPY --from=template-runtime /opt/skynet/server/server_template/src/lualib/docker/engine.lua \
-    ../server_template/src/lualib/docker/engine.lua
-COPY --from=template-runtime /usr/share/doc/luaposix/copyright /usr/share/doc/luaposix/copyright
-COPY server/agent/deploy/broker.lua ./deploy/
-COPY server/agent/deploy/project/wire.lua server/agent/deploy/project/stream.lua ./deploy/project/
-ENV LUA_PATH="./?.lua;../server_template/src/lualib/?.lua;;" \
-    LUA_CPATH="../server_template/luaclib/?.so;;"
-ENTRYPOINT ["../server_template/bin/lua", "deploy/broker.lua"]
-
 FROM node:26.7.0-trixie-slim AS agent-browser
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    SKYNET_BROWSER_SOCKET=/run/skynet-browser/daemon.sock
+    SKYNET_BROWSER_SOCKET=/tmp/skynet-browser-daemon.sock
 WORKDIR /opt/skynet/browser
 RUN npm install --no-save --omit=dev playwright-core@1.64.1 \
     && node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
     && apt-get update && apt-get install -y --no-install-recommends fonts-wqy-microhei \
     && rm -rf /var/lib/apt/lists/* /root/.npm \
-    && chmod -R a+rX /ms-playwright \
-    && install -d -o 65532 -g 65532 /run/skynet-browser
+    && chmod -R a+rX /ms-playwright
 COPY server/agent/deploy/browser/*.mjs ./
 USER 65532:65532
 ENTRYPOINT ["node", "/opt/skynet/browser/daemon.mjs"]

@@ -1,10 +1,12 @@
--- 供无 Docker 集成测试使用的本地项目执行器夹具，实现与 deploy/broker.lua 相同的 Unix socket 协议。
+-- 供无 Docker 集成测试使用的本地假 Sandbox Manager 夹具，实现与平台 Sandbox Manager 一致的 TCP + 自有帧协议。
 local agent_dir = assert(arg[1], "缺少 agent 目录")
-local sock_path = assert(arg[2], "缺少 socket 路径")
+local port_file = assert(arg[2], "缺少端口输出文件")
 local work_root = assert(arg[3], "缺少工作区根目录")
 local lua_bin = assert(arg[4], "缺少 lua 路径")
 local launcher = assert(arg[5], "缺少 process_launcher 路径")
 local sandbox = assert(arg[6], "缺少 workspace-sandbox 路径")
+local expected_token = assert(arg[7], "缺少测试鉴权令牌")
+local allowed_ports = arg[8] or "53,80,443"
 
 package.path = agent_dir .. "/?.lua;" .. agent_dir .. "/src/service/?.lua;" .. agent_dir .. "/src/service/?/init.lua;"
     .. package.path
@@ -13,18 +15,42 @@ package.cpath = agent_dir .. "/../server_template/luaclib/?.so;" .. package.cpat
 local errno = require("posix.errno")
 local signal = require("posix.signal")
 local socket = require("posix.sys.socket")
-local stat = require("posix.sys.stat")
 local unistd = require("posix.unistd")
 local wait = require("posix.sys.wait")
 local json = require("cjson")
 local stream = require("deploy.project.stream")
-local wire = require("deploy.project.wire")
 
 local task_script = agent_dir .. "/deploy/project/task.lua"
 local stopping = false
 
-local function run_task(client, header)
-    local dir = work_root .. "/" .. header.directory
+local KIND_STDOUT = 1
+local KIND_STDERR = 2
+local KIND_EXIT = 3
+local KIND_STDIN = 4
+local KIND_ERROR = 6
+
+local function write_frame(fd, kind, data)
+    local body = data or ""
+    stream.write(fd, string.pack(">BI4", kind, #body) .. body)
+end
+
+local function read_exact(fd, size)
+    local parts = {}
+    while size > 0 do
+        local ready = stream.poll({ fd }, 30000)
+        if #ready == 0 then return nil end
+        local data = stream.read(fd, size)
+        if data == "" then return nil end
+        if data then
+            parts[#parts + 1] = data
+            size = size - #data
+        end
+    end
+    return table.concat(parts)
+end
+
+local function run_task(client, handshake)
+    local dir = work_root .. "/" .. handshake.subpath
     local in_r, in_w = assert(unistd.pipe())
     local out_r, out_w = assert(unistd.pipe())
     local err_r, err_w = assert(unistd.pipe())
@@ -43,6 +69,7 @@ local function run_task(client, header)
         setenv("LUA_PATH", agent_dir .. "/?.lua;" .. agent_dir .. "/src/service/?.lua;"
             .. agent_dir .. "/src/service/?/init.lua;;", true)
         setenv("LUA_CPATH", agent_dir .. "/../server_template/luaclib/?.so;;", true)
+        setenv("SKYNET_SANDBOX_TCP_PORTS", allowed_ports, true)
         unistd.exec(lua_bin, { task_script, dir, launcher, sandbox })
         unistd._exit(127)
     end
@@ -52,10 +79,10 @@ local function run_task(client, header)
     stream.configure(in_w)
     stream.configure(out_r)
     stream.configure(err_r)
-    stream.write(in_w, wire.payload(json.encode(header.task)))
 
     local fds = { out_r, err_r, client }
     local stdin_open = true
+    local client_buf = ""
     local function remove_fd(target)
         for i, fd in ipairs(fds) do
             if fd == target then
@@ -64,7 +91,24 @@ local function run_task(client, header)
             end
         end
     end
-    while #fds > (stdin_open and 1 or 0) do
+    local function consume_client_frames()
+        while #client_buf >= 5 do
+            local kind, len = string.unpack(">BI4", client_buf, 1)
+            if #client_buf < 5 + len then break end
+            local body = client_buf:sub(6, 5 + len)
+            client_buf = client_buf:sub(6 + len)
+            if kind == KIND_STDIN and stdin_open then
+                if #body == 0 then
+                    stdin_open = false
+                    stream.close(in_w)
+                else
+                    stream.write(in_w, body)
+                end
+            end
+        end
+    end
+
+    while true do
         local has_pipe = false
         for _, fd in ipairs(fds) do
             if fd == out_r or fd == err_r then
@@ -87,9 +131,12 @@ local function run_task(client, header)
                 end
             elseif data then
                 if fd == out_r then
-                    stream.write(client, string.pack(">BxxxI4", 1, #data) .. data)
+                    write_frame(client, KIND_STDOUT, data)
                 elseif fd == err_r then
-                    stream.write(client, string.pack(">BxxxI4", 2, #data) .. data)
+                    write_frame(client, KIND_STDERR, data)
+                elseif fd == client then
+                    client_buf = client_buf .. data
+                    consume_client_frames()
                 end
             end
         end
@@ -99,65 +146,68 @@ local function run_task(client, header)
     return reason == "exited" and status or (128 + (status or 1))
 end
 
+local function handle_client(client)
+    local head = read_exact(client, 4)
+    if not head then return end
+    local len = string.unpack(">I4", head)
+    if len <= 0 or len > 65536 then
+        pcall(write_frame, client, KIND_ERROR, "握手长度无效")
+        return
+    end
+    local raw = read_exact(client, len)
+    if not raw then return end
+    local ok_json, hs = pcall(json.decode, raw)
+    if not ok_json or type(hs) ~= "table" then
+        pcall(write_frame, client, KIND_ERROR, "握手 JSON 无效")
+        return
+    end
+    if hs.token ~= expected_token then
+        pcall(write_frame, client, KIND_ERROR, "沙盒鉴权令牌无效")
+        return
+    end
+    if hs.op == "release" then
+        pcall(write_frame, client, KIND_EXIT, "\0")
+        return
+    end
+    if type(hs.subpath) ~= "string" or not hs.subpath:match("^[a-z0-9/_-]+$") or hs.subpath:find("..", 1, true) then
+        pcall(write_frame, client, KIND_ERROR, "沙盒挂载子路径非法")
+        return
+    end
+    local ok, code = pcall(run_task, client, hs)
+    if ok then
+        pcall(write_frame, client, KIND_EXIT, string.char((math.tointeger(code) or 125) & 255))
+    else
+        pcall(write_frame, client, KIND_ERROR, tostring(code))
+    end
+end
+
 assert(signal.signal(signal.SIGTERM, function() stopping = true end))
 assert(signal.signal(signal.SIGINT, function() stopping = true end))
-os.remove(sock_path)
-local listener = stream.configure(assert(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0)))
-assert(socket.bind(listener, { family = socket.AF_UNIX, path = sock_path }))
-assert(socket.listen(listener, 64))
-io.write("FAKE_BROKER_READY\n")
-io.flush()
 
-local pending = {}
+local listener = stream.configure(assert(socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0)))
+assert(socket.setsockopt(listener, socket.SOL_SOCKET, socket.SO_REUSEADDR, 1))
+assert(socket.bind(listener, { family = socket.AF_INET, addr = "127.0.0.1", port = 0 }))
+assert(socket.listen(listener, 64))
+local bound = assert(socket.getsockname(listener))
+local out <close> = assert(io.open(port_file .. ".tmp", "wb"))
+assert(out:write(tostring(bound.port)))
+assert(out:flush())
+assert(os.rename(port_file .. ".tmp", port_file))
+
 while not stopping do
-    local fds = { listener }
-    for fd in pairs(pending) do fds[#fds + 1] = fd end
-    for _, fd in ipairs(stream.poll(fds, 100)) do
+    for _, fd in ipairs(stream.poll({ listener }, 100)) do
         if fd == listener then
             local client = socket.accept(listener)
             if client then
                 stream.configure(client)
-                pending[client] = { parts = {}, remaining = 4, header = false }
-            end
-        else
-            local state = pending[fd]
-            local data = stream.read(fd, state.remaining)
-            if data == "" then
-                pending[fd] = nil
-                stream.close(fd)
-            elseif data then
-                state.parts[#state.parts + 1] = data
-                state.remaining = state.remaining - #data
-                if state.remaining == 0 then
-                    local value = table.concat(state.parts)
-                    if not state.header then
-                        local len = string.unpack(">I4", value)
-                        state.parts, state.remaining, state.header = {}, len, true
-                    else
-                        local header = json.decode(value)
-                        pending[fd] = nil
-                        if header.release then
-                            pcall(wire.frame, fd, 3, "\0")
-                            stream.close(fd)
-                        else
-                            local pid = assert(unistd.fork())
-                            if pid == 0 then
-                                stream.close(listener)
-                                for other in pairs(pending) do stream.close(other) end
-                                local ok, code = pcall(run_task, fd, header)
-                                if ok then
-                                    pcall(wire.frame, fd, 3, string.char(code & 255))
-                                else
-                                    pcall(wire.frame, fd, 2, tostring(code) .. "\n")
-                                    pcall(wire.frame, fd, 3, string.char(125))
-                                end
-                                stream.close(fd)
-                                os.exit(0, false)
-                            end
-                            stream.close(fd)
-                        end
-                    end
+                local pid = assert(unistd.fork())
+                if pid == 0 then
+                    stream.close(listener)
+                    handle_client(client)
+                    stream.close(client)
+                    os.exit(0, false)
                 end
+                stream.close(client)
             end
         end
     end
@@ -167,4 +217,4 @@ while not stopping do
     end
 end
 stream.close(listener)
-os.remove(sock_path)
+os.remove(port_file)

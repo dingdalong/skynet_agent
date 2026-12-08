@@ -5,7 +5,6 @@ import test from "node:test";
 import {
     isBlockedIp,
     parseAllowedPorts,
-    parseBlockedPorts,
     resolveProxyTarget,
     startBrowserProxy,
     validateNavigationUrl,
@@ -43,7 +42,14 @@ test("isBlockedIp 阻止内网、回环、元数据与映射地址并放行公�
     }
 });
 
-test("validateNavigationUrl 校验协议、端口与内网/元数据地址", () => {
+test("parseAllowedPorts 统一解析 SKYNET_SANDBOX_TCP_PORTS（排除 53，空串放行零外部端口）", () => {
+    assert.deepEqual([...parseAllowedPorts("53,80,443")], [80, 443]);
+    assert.deepEqual([...parseAllowedPorts("")], []);
+    assert.deepEqual([...parseAllowedPorts(undefined)], [80, 443]);
+    assert.deepEqual([...parseAllowedPorts("80,443,8080")], [80, 443, 8080]);
+});
+
+test("validateNavigationUrl 校验协议、外部白名单端口、沙盒回环与内网/元数据地址", () => {
     const opts = {
         allowedPorts: parseAllowedPorts("53,80,443"),
     };
@@ -58,26 +64,15 @@ test("validateNavigationUrl 校验协议、端口与内网/元数据地址", () 
         "javascript:alert(1)",
         "chrome://settings",
         "data:text/html,<h1>hi</h1>",
-        "http://127.0.0.1:18083/",
-        "http://127.0.0.1:18081/",
         "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.2/",
         "https://example.com:8443/",
     ]) {
         assert.throws(() => validateNavigationUrl(bad, opts), `应拒绝 ${bad}`);
     }
-
-    const customBlocked = parseBlockedPorts("18000,28081,28082,28083");
-    const customOpts = {
-        allowedPorts: parseAllowedPorts("53,80,443,28083", customBlocked),
-        blockedPorts: customBlocked,
-    };
-    assert.equal(customOpts.allowedPorts.has(28083), false);
-    assert.throws(() => validateNavigationUrl("http://127.0.0.1:28083/", customOpts));
-    assert.equal(validateNavigationUrl("http://127.0.0.1:18083/", customOpts), "http://127.0.0.1:18083/");
 });
 
-test("resolveProxyTarget 阻止非白名单端口和 DNS 解析到内网地址", async () => {
+test("resolveProxyTarget 阻止非白名单外部端口、代理自身端口与 DNS 解析到内网地址", async () => {
     const loopback = await resolveProxyTarget("127.0.0.1", 5173, {
         allowedPorts: parseAllowedPorts("80,443"),
     });
@@ -99,10 +94,11 @@ test("resolveProxyTarget 阻止非白名单端口和 DNS 解析到内网地址",
     });
 
     await assert.rejects(
-        resolveProxyTarget("127.0.0.1", 18083, {
+        resolveProxyTarget("127.0.0.1", 9999, {
+            proxyPort: 9999,
             allowedPorts: parseAllowedPorts("80,443"),
         }),
-        /内部服务端口/,
+        /浏览器代理端口/,
     );
     await assert.rejects(
         resolveProxyTarget("example.com", 8443, {
@@ -125,7 +121,7 @@ test("resolveProxyTarget 阻止非白名单端口和 DNS 解析到内网地址",
     assert.equal(resolved.port, 443);
 });
 
-test("startBrowserProxy 校验代理鉴权、路由项目回环端口与 CONNECT 隧道", async () => {
+test("startBrowserProxy 校验代理鉴权、路由沙盒回环端口与 CONNECT 隧道", async () => {
     const devServer = createHttpServer((req, res) => {
         if (req.url === "/reset-mid-stream") {
             res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": "100" });
@@ -200,10 +196,10 @@ test("startBrowserProxy 校验代理鉴权、路由项目回环端口与 CONNECT
         assert.equal(spoofRes.status, 200);
         assert.equal(spoofRes.headers["x-skynet-proxy-error"], undefined);
 
-        const internal = await proxyGet("http://127.0.0.1:18083/", {
+        const selfLoop = await proxyGet(`http://127.0.0.1:${proxy.port}/`, {
             "Proxy-Authorization": authHeader,
         });
-        assert.equal(internal.status, 403);
+        assert.equal(selfLoop.status, 403);
 
         const ssrf = await proxyGet("http://rebind.example/", {
             "Proxy-Authorization": authHeader,

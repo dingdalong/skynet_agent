@@ -358,6 +358,13 @@ function M.package(project, id, image, root, extract_id)
     else
         deploy = deploy_manifest.default()
     end
+    if type(deploy.sandboxes) == "table" and type(deploy.sandboxes.templates) == "table" then
+        for _, tpl in pairs(deploy.sandboxes.templates) do
+            for _, c in ipairs(tpl.containers or {}) do
+                c.image_id = engine.image_id(c.image)
+            end
+        end
+    end
     if not engine.archive(container.id, "/opt/skynet/client", archive, store.max_package + 4 * 1024 * 1024) then
         return { image_id = image_id, deploy = deploy }
     end

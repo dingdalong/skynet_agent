@@ -11,10 +11,6 @@ describe("应用容器操作", function()
         root = os.tmpname()
         os.remove(root)
         assert(lfs.mkdir(root))
-        assert(lfs.mkdir(root .. "/demo"))
-        local handle <close> = assert(io.open(root .. "/demo/compose.yaml", "wb"))
-        assert(handle:write("services: {}\n"))
-        assert(handle:flush())
 
         files, spawned, warnings = {}, {}, {}
         now_ticks, closed_sockets, closed_fds, next_fd = 100, {}, {}, 20
@@ -110,7 +106,7 @@ describe("应用容器操作", function()
                     user_authdb = "app_credentials",
                     client_package_root = root .. "/packages",
                     client_package_timeout_ticks = 20,
-                    manifest_root = root,
+                    sandbox_manager_addr = "127.0.0.1:18091",
                 },
             },
             ["app_center.deployment"] = false,
@@ -121,12 +117,10 @@ describe("应用容器操作", function()
     after_each(function()
         scope:restore()
         for _, path in ipairs(files) do os.remove(path) end
-        os.remove(root .. "/demo/compose.yaml")
-        lfs.rmdir(root .. "/demo")
         lfs.rmdir(root)
     end)
 
-    it("统一通过非阻塞子进程和临时请求文件传递部署清单路径与运行参数", function()
+    it("统一通过非阻塞子进程和临时请求文件传递容器操作，不再传递外挂清单路径", function()
         assert.same({ running = false }, Deployment.manage({ app_id = "demo", image = "sha256:abc" }, "inspect"))
         assert.same({ running = false }, Deployment.manage({ app_id = "plain", image = "sha256:abc" }, "stop"))
 
@@ -143,7 +137,6 @@ describe("应用容器操作", function()
             action = "inspect",
             app_id = "demo",
             image = "sha256:abc",
-            manifest = root .. "/demo/compose.yaml",
         }, spawned[1].req)
         assert.same({
             action = "stop",
@@ -172,6 +165,10 @@ describe("应用容器操作", function()
                 { key = "NOTE", title = "备注", default_value = "default-note", secret = false, required = false },
                 { key = "TOKEN", title = "令牌", secret = true, required = true },
             },
+            sandboxes = {
+                max_concurrent = 4,
+                templates = {},
+            },
         }
         local center = {
             freezing = false,
@@ -179,6 +176,7 @@ describe("应用容器操作", function()
                 demo = {
                     approved = { deploy = deploy },
                     settings = { TOKEN = "s$1" },
+                    sandbox_token = "sb-token-hex",
                     database = { name = "app_db", username = "app_db", password = "secret" },
                 },
             },
@@ -189,6 +187,7 @@ describe("应用容器操作", function()
         assert.are.equal("start", spawned[1].req.action)
         assert.are.equal("secret", spawned[1].req.database.password)
         assert.same({ NOTE = "default-note", TOKEN = "s$1" }, spawned[1].req.app_env)
+        assert.same({ addr = "127.0.0.1:18091", token = "sb-token-hex" }, spawned[1].req.sandbox)
         assert.are.equal("/work", spawned[1].req.deploy.volume_mount_path)
         assert.are.equal("reg-key-1", reused.key)
         assert.are.equal(99, reused.address)

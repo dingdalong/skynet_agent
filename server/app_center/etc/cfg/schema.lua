@@ -6,27 +6,29 @@ function Schema.env(loader)
     }
     local center_port = loader.env("APP_CENTER_PORT")
     local gateway_cluster_port = loader.env("GATEWAY_CLUSTER_PORT")
+    local sandbox_cluster_port = loader.env("SANDBOX_MANAGER_CLUSTER_PORT")
     local key_file = loader.env("CLUSTER_KEY_FILE")
-    if center_port or gateway_cluster_port or key_file then
+    if center_port or gateway_cluster_port or sandbox_cluster_port or key_file then
         env.cluster = {
             port = center_port and (tonumber(center_port) or center_port) or nil,
             key_file = key_file,
         }
-        if center_port or gateway_cluster_port then
+        if center_port or gateway_cluster_port or sandbox_cluster_port then
             env.cluster.peers = {
                 center = center_port and ("127.0.0.1:" .. center_port) or nil,
                 gateway = gateway_cluster_port and ("127.0.0.1:" .. gateway_cluster_port) or nil,
+                sandbox_manager = sandbox_cluster_port and ("127.0.0.1:" .. sandbox_cluster_port) or nil,
             }
         end
     end
     local package_root = loader.env("CLIENT_PACKAGE_ROOT")
     local project = loader.env("APP_PROJECT")
-    local manifest_root = loader.env("APP_MANIFEST_ROOT")
-    if package_root or project or manifest_root then
+    local sandbox_port = loader.env("SANDBOX_MANAGER_PORT")
+    if package_root or project or sandbox_port then
         env.app_center = {
             client_package_root = package_root,
             project = project,
-            manifest_root = manifest_root,
+            sandbox_manager_addr = sandbox_port and ("127.0.0.1:" .. sandbox_port) or nil,
         }
     end
     return env
@@ -41,7 +43,7 @@ function Schema.validate(config, loader)
         loader.string_field(center.project, "app_center.project"):match("^[a-z0-9][a-z0-9_-]*$"),
         "服务器配置 app_center.project 无效"
     )
-    loader.safe_absolute_path(center.manifest_root, "app_center.manifest_root")
+    loader.endpoint_field(center.sandbox_manager_addr, "app_center.sandbox_manager_addr")
 end
 
 return Schema
