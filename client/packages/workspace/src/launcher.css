@@ -40,9 +40,8 @@
 }
 
 .astryx-card[data-drop-area="dock"] {
-    /* Keep symmetrical 16px outer inset around Dock icons for wide (6px) and narrow (4px) half-gaps */
-    --dock-slot-half-gap: 6px;
-    --dock-inset: calc(var(--spacing-4) - var(--dock-slot-half-gap));
+    /* Keep symmetrical 16px outer inset around Dock icons using JS-provided half-gap */
+    --dock-inset: calc(var(--spacing-4) - var(--dock-slot-half-gap, 0px));
     display: flex;
     justify-content: center;
     align-items: center;
@@ -50,10 +49,6 @@
     overflow: visible;
     background-color: var(--color-background-surface);
     border-radius: var(--radius-page);
-}
-
-.astryx-card[data-drop-area="dock"][data-layout-tier="narrow"] {
-    --dock-slot-half-gap: 4px;
 }
 
 .astryx-card[data-drop-area="dock"][data-dock-full="true"] {

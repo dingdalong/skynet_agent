@@ -35,7 +35,6 @@ import {
 import { request } from "@skynet/app-sdk";
 import type { Json, SystemRole } from "@skynet/contracts";
 import {
-    resolveMutationErrorDestination,
     roleLabel,
     SYSTEM_ROLE_OPTIONS,
     validateUsername,
@@ -84,8 +83,6 @@ export function UserManagementSection({
     const superAdmin = role === "super_admin";
     const cursor = cursors.at(-1) ?? "";
     const target = page.find(({ user_id }) => selected === user_id);
-    const creatingRef = useRef(creating);
-    creatingRef.current = creating;
     const targetUserIdRef = useRef(target && !loading ? target.user_id : "");
     targetUserIdRef.current = target && !loading ? target.user_id : "";
 
@@ -139,7 +136,7 @@ export function UserManagementSection({
         message: string,
         done?: () => void,
         modalError?: {
-            isOpen: () => boolean;
+            isOpen?: () => boolean;
             set: (message: string) => void;
         },
     ) {
@@ -156,10 +153,7 @@ export function UserManagementSection({
         } catch (reason) {
             const detail =
                 reason instanceof Error ? reason.message : String(reason);
-            if (
-                modalError &&
-                resolveMutationErrorDestination(modalError.isOpen()) === "modal"
-            ) {
+            if (modalError && (modalError.isOpen?.() ?? true)) {
                 modalError.set(detail);
             } else {
                 setError(detail);
@@ -446,10 +440,7 @@ export function UserManagementSection({
                                         },
                                         "普通账号已创建",
                                         () => dismissCreate(true),
-                                        {
-                                            isOpen: () => creatingRef.current,
-                                            set: setCreateError,
-                                        },
+                                        { set: setCreateError },
                                     );
                                 }}
                             >

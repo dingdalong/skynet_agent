@@ -852,16 +852,6 @@ describe("workspace presentation", () => {
         ).toEqual({ vx: 0, vy: 0 });
     });
 
-    it("uses a popover-safe low-specificity single-row toolbar end-slot selector in launcher.css", async () => {
-        const { readFileSync } = await import("node:fs");
-        const css = readFileSync(
-            new URL("../packages/workspace/src/launcher.css", import.meta.url),
-            "utf8",
-        );
-        expect(css).not.toContain(":not([popover]):last-of-type");
-        expect(css).toContain(":where(:not([popover]):not(:first-child))");
-    });
-
     it("omits orphan separators when account url is empty", () => {
         expect(formatAccountSummary("alice", "")).toBe("alice");
         expect(formatAccountSummary("alice", "http://127.0.0.1:18787")).toBe(

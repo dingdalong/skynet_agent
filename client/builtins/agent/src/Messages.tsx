@@ -115,7 +115,7 @@ export function PatchFileDiff({ file }: { file: PatchFile }) {
                     title={title}
                     statusText={statusText}
                     copyText={file.patch}
-                    badgeCounts
+                    variant="card"
                 />
             </Card>
         );
@@ -130,7 +130,7 @@ export function PatchFileDiff({ file }: { file: PatchFile }) {
                 additions={file.additions}
                 deletions={file.deletions}
                 copyText={file.patch}
-                badgeCounts
+                variant="card"
                 leading={
                     canCollapse ? (
                         <IconButton
@@ -139,7 +139,7 @@ export function PatchFileDiff({ file }: { file: PatchFile }) {
                             variant="ghost"
                             size="sm"
                             aria-expanded={!collapsed}
-                            aria-controls={codeRegionId}
+                            aria-controls={collapsed ? undefined : codeRegionId}
                             icon={
                                 <Icon
                                     icon={

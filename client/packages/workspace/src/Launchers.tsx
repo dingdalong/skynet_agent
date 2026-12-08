@@ -3,6 +3,7 @@ import {
     useLayoutEffect,
     useRef,
     useState,
+    type CSSProperties,
     type PointerEvent,
 } from "react";
 import {
@@ -163,11 +164,12 @@ export function Launchers({
     };
 
     const clearPendingPlacement = (pending: Placement) => {
-        setPlacementState((previous) => {
-            const resolved = settleCommittedPlacement(previous, pending);
-            placementRef.current = resolved;
-            return resolved;
-        });
+        const resolved = settleCommittedPlacement(
+            placementRef.current,
+            pending,
+        );
+        placementRef.current = resolved;
+        setPlacementState(resolved);
     };
 
     const syncPreviewTransform = (x: number, y: number) => {
@@ -951,7 +953,12 @@ export function Launchers({
                             data-dock-full={
                                 activeDockFullHover ? "true" : undefined
                             }
-                            style={{ overflow: "visible" }}
+                            style={
+                                {
+                                    overflow: "visible",
+                                    "--dock-slot-half-gap": `${dockSlotHalfGap}px`,
+                                } as CSSProperties
+                            }
                         >
                             <HStack
                                 justify="center"

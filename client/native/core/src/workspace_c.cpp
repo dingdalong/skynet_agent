@@ -148,6 +148,12 @@ const char* sk_workspace_recent(const sk_workspace* workspace, size_t index) {
     if (!workspace || index >= workspace->state.recent.size()) return nullptr;
     return workspace->state.recent[index].c_str();
 }
+size_t sk_workspace_dock_limit(const char* tier) {
+    if (!tier) return 0;
+    if (std::strcmp(tier, "wide") == 0) return skynet::kWideDockLimit;
+    if (std::strcmp(tier, "narrow") == 0) return skynet::kNarrowDockLimit;
+    return 0;
+}
 size_t sk_workspace_dock_count(const sk_workspace* workspace, const char* tier) {
     if (!workspace) return 0;
     const auto* target = layoutForTier(workspace->state, tier);

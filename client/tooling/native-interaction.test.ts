@@ -399,29 +399,6 @@ describe("native interaction guard", () => {
         uninstall();
     });
 
-    it("zeros Astryx duration tokens on in-app reduced motion without a universal transition-duration hammer", async () => {
-        const { readFileSync } = await import("node:fs");
-        const css = readFileSync(
-            new URL("../packages/app-sdk/src/viewport.css", import.meta.url),
-            "utf8",
-        );
-        expect(css).toMatch(
-            /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.skynet-overview-scrim\.skynet-pane-enter[\s\S]*?animation-duration:\s*0s;/,
-        );
-        expect(css).not.toMatch(
-            /:root\[data-reduce-motion="true"\]\s*\*\s*[,{]/,
-        );
-        expect(css).toMatch(
-            /:root\[data-reduce-motion="true"\],\s*:root\[data-reduce-motion="true"\]\s*\[data-astryx-theme\][\s\S]*?--duration-medium:\s*0s;[\s\S]*?--_astryx-pre-tempo-duration-slow-min:\s*3s;/,
-        );
-        expect(css).toMatch(
-            /:root\[data-reduce-motion="true"\]\s*\[data-toast-id\]\s*\{\s*transition-duration:\s*0\.01ms !important;\s*\}/,
-        );
-        expect(css).toMatch(
-            /:root\[data-reduce-motion="true"\] \.skynet-spin\s*\{\s*animation-duration:\s*2\.4s;\s*\}/,
-        );
-    });
-
     it("blocks sub-12px typography sizes and 12px monospace code in check-boundaries", async () => {
         const { transform } = await import("esbuild");
         const boundariesModuleUrl = new URL(

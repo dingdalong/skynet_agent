@@ -120,6 +120,11 @@ int main() {
           sk_workspace_desktop_count(handle, "wide") == 1 &&
           sk_workspace_desktop_count(handle, "narrow") == 1,
           "return to wide desktop without closing or touching narrow");
+    check(sk_workspace_dock_limit("wide") == kWideDockLimit &&
+          sk_workspace_dock_limit("narrow") == kNarrowDockLimit &&
+          sk_workspace_dock_limit("invalid") == 0 &&
+          sk_workspace_dock_limit(nullptr) == 0,
+          "C ABI exposes dock limits per tier");
     check(sk_workspace_add_docked(handle, "invalid", "agent") != 0 &&
           sk_workspace_dock_count(handle, "invalid") == 0 &&
           sk_workspace_docked(handle, "invalid", 0) == nullptr,

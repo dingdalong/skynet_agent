@@ -64,8 +64,8 @@ public struct WorkspaceLayouts: Codable, Equatable {
 }
 
 public struct Workspace: Codable {
-    public static let wideDockLimit = 8
-    public static let narrowDockLimit = 4
+    public static let wideDockLimit = Int(sk_workspace_dock_limit("wide"))
+    public static let narrowDockLimit = Int(sk_workspace_dock_limit("narrow"))
 
     private enum CodingKeys: String, CodingKey { case layouts }
 
@@ -128,12 +128,7 @@ public struct Workspace: Codable {
         let edge = input["edge"] as? String ?? ""
         let requestedRatio = input["ratio"] as? Double
         let before = input["beforeAppId"] as? String ?? ""
-        let tier: String
-        if let rawTier = input["tier"] {
-            tier = rawTier as? String ?? ""
-        } else {
-            tier = "wide"
-        }
+        let tier = input["tier"] as? String ?? ""
         let code = command.withCString { command in
             id.withCString { id in
                 edge.withCString { edge in

@@ -30,6 +30,7 @@ size_t sk_workspace_pane_count(const sk_workspace* workspace);
 const char* sk_workspace_pane(const sk_workspace* workspace, size_t index);
 size_t sk_workspace_recent_count(const sk_workspace* workspace);
 const char* sk_workspace_recent(const sk_workspace* workspace, size_t index);
+size_t sk_workspace_dock_limit(const char* tier);
 size_t sk_workspace_dock_count(const sk_workspace* workspace, const char* tier);
 const char* sk_workspace_docked(const sk_workspace* workspace, const char* tier, size_t index);
 size_t sk_workspace_desktop_count(const sk_workspace* workspace, const char* tier);

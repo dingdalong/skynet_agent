@@ -70,9 +70,19 @@ final class WorkspaceTests: XCTestCase {
 
         try workspace.apply("dock", ["appId": "a7", "tier": "wide"], knownApps: apps)
         try workspace.apply("dock", ["appId": "a8", "tier": "wide"], knownApps: apps)
-        XCTAssertEqual(workspace.layouts.wide.dock.count, 8)
+        XCTAssertEqual(workspace.layouts.wide.dock.count, Workspace.wideDockLimit)
         XCTAssertThrowsError(
             try workspace.apply("dock", ["appId": "a9", "tier": "wide"], knownApps: apps))
+        XCTAssertThrowsError(
+            try workspace.apply("dock", ["appId": "a9"], knownApps: apps)
+        ) { error in
+            XCTAssertEqual((error as? HostError)?.code, "input")
+        }
+        XCTAssertThrowsError(
+            try workspace.apply("undock", ["appId": "a1"], knownApps: apps)
+        ) { error in
+            XCTAssertEqual((error as? HostError)?.code, "input")
+        }
 
         let oversizedJSON = Data(
             """
@@ -80,8 +90,9 @@ final class WorkspaceTests: XCTestCase {
             """.utf8)
         var clamped = try JSONDecoder().decode(Workspace.self, from: oversizedJSON)
         clamped.reconcileLaunchers(knownApps: apps)
-        XCTAssertEqual(clamped.layouts.wide.dock.count, 8)
+        XCTAssertEqual(clamped.layouts.wide.dock.count, Workspace.wideDockLimit)
         XCTAssertEqual(clamped.layouts.wide.desktop, ["a9"])
+        XCTAssertEqual(clamped.layouts.narrow.dock.count, Workspace.narrowDockLimit)
         XCTAssertEqual(clamped.layouts.narrow.dock, ["a1", "a2", "a3", "a4"])
         XCTAssertEqual(clamped.layouts.narrow.desktop, ["a5", "a6", "a7", "a8", "a9"])
 

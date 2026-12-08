@@ -246,13 +246,6 @@ export function roleLabel(role: string): string {
     return SYSTEM_ROLE_LABELS[role] ?? role;
 }
 
-/** 决定异步变更失败时的提示落点：弹窗或抽屉仍处于当前目标打开态时就地展示，否则回落到主页面避免丢失或串号。 */
-export function resolveMutationErrorDestination(
-    targetOpen: boolean,
-): "modal" | "page" {
-    return targetOpen ? "modal" : "page";
-}
-
 export function formatServerHost(rawUrl?: string): string {
     const trimmed = rawUrl?.trim() ?? "";
     if (!trimmed) return "";

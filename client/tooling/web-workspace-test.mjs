@@ -24,6 +24,42 @@ export async function verifyWorkspace(page) {
     assert(composerInteraction);
     assert.equal(composerInteraction.userSelect, "text");
     assert.equal(composerInteraction.contextBlocked, false);
+
+    // Pasting over-limit text mid-draft must reject the paste cleanly without truncating existing text.
+    const box = editor(page);
+    await box.fill("hello world");
+    await agentFrame.evaluate(() => {
+        const editable = document.querySelector(
+            '#agent-message [contenteditable="true"]',
+        );
+        if (!editable) throw Error("composer editable not found");
+        editable.focus();
+        const textNode = editable.firstChild;
+        if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+            const range = document.createRange();
+            range.setStart(textNode, 6);
+            range.collapse(true);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+        }
+        const dt = new DataTransfer();
+        dt.setData("text/plain", "x".repeat(25_000));
+        editable.dispatchEvent(
+            new ClipboardEvent("paste", {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt,
+            }),
+        );
+    });
+    assert.equal(await box.innerText(), "hello world");
+    await page
+        .frameLocator('iframe[title="Agent"]')
+        .getByText(/未粘贴/)
+        .first()
+        .waitFor();
+    await box.fill("");
     const palette = page.getByPlaceholder("搜索应用、分屏或工作区命令…");
     await editor(page).click();
     await page.keyboard.press("Control+k");
@@ -55,6 +91,26 @@ export async function verifyWorkspace(page) {
         .locator('[role="tooltip"]')
         .first()
         .waitFor({ state: "visible" });
+    const toolbarLayout = await page.evaluate(() => {
+        const toolbar = document.querySelector('[data-pane-toolbar="agent"]');
+        if (!toolbar) return null;
+        const slots = Array.from(toolbar.children).filter(
+            (el) => el.tagName === "DIV" && !el.hasAttribute("popover"),
+        );
+        const popovers = Array.from(toolbar.children).filter((el) =>
+            el.hasAttribute("popover"),
+        );
+        return {
+            flexWrap: getComputedStyle(toolbar).flexWrap,
+            slotGrows: slots.map((el) => getComputedStyle(el).flexGrow),
+            popoverGrows: popovers.map((el) => getComputedStyle(el).flexGrow),
+        };
+    });
+    assert(toolbarLayout);
+    assert.equal(toolbarLayout.flexWrap, "nowrap");
+    assert.equal(toolbarLayout.slotGrows[0], "0");
+    assert(toolbarLayout.slotGrows.slice(1).every((grow) => grow === "1"));
+    assert(toolbarLayout.popoverGrows.every((grow) => grow !== "1"));
     await page.waitForFunction(
         () =>
             document.querySelector('[data-pane-toolbar="settings"]')?.dataset
@@ -78,6 +134,72 @@ export async function verifyWorkspace(page) {
     await settingsFrame.waitForFunction(
         () => document.documentElement.dataset.theme === "dark",
     );
+    // Toggle in-app reduced motion and verify real computed CSS tokens & animations.
+    const reduceSwitch = settings.getByRole("switch", {
+        name: "减少动态效果",
+        exact: true,
+    });
+    await reduceSwitch.click();
+    await settingsFrame.waitForFunction(
+        () => document.documentElement.dataset.reduceMotion === "true",
+    );
+    const reducedStyles = await settingsFrame.evaluate(() => {
+        const rootStyle = getComputedStyle(document.documentElement);
+        const themed = document.querySelector("[data-astryx-theme]");
+        const themedStyle = themed ? getComputedStyle(themed) : rootStyle;
+        const spin = document.createElement("div");
+        spin.className = "skynet-spin";
+        const scrim = document.createElement("div");
+        scrim.className = "skynet-overview-scrim skynet-pane-enter";
+        const toast = document.createElement("div");
+        toast.setAttribute("data-toast-id", "probe");
+        document.body.append(spin, scrim, toast);
+        try {
+            return {
+                rootDurationMedium: rootStyle
+                    .getPropertyValue("--duration-medium")
+                    .trim(),
+                themedDurationMedium: themedStyle
+                    .getPropertyValue("--duration-medium")
+                    .trim(),
+                slowMin: themedStyle
+                    .getPropertyValue("--_astryx-pre-tempo-duration-slow-min")
+                    .trim(),
+                spinDuration: getComputedStyle(spin).animationDuration,
+                scrimDuration: getComputedStyle(scrim).animationDuration,
+                toastTransition: parseFloat(
+                    getComputedStyle(toast).transitionDuration,
+                ),
+            };
+        } finally {
+            spin.remove();
+            scrim.remove();
+            toast.remove();
+        }
+    });
+    assert.equal(reducedStyles.rootDurationMedium, "0s");
+    assert.equal(reducedStyles.themedDurationMedium, "0s");
+    assert.equal(reducedStyles.slowMin, "3s");
+    assert.equal(reducedStyles.spinDuration, "2.4s");
+    assert.equal(reducedStyles.scrimDuration, "0s");
+    assert(
+        reducedStyles.toastTransition > 0 &&
+            reducedStyles.toastTransition < 0.001,
+        `expected tiny positive toast transition duration, got ${reducedStyles.toastTransition}`,
+    );
+    await reduceSwitch.click();
+    await settingsFrame.waitForFunction(
+        () => document.documentElement.dataset.reduceMotion !== "true",
+    );
+    const restoredMedium = await settingsFrame.evaluate(() =>
+        getComputedStyle(
+            document.querySelector("[data-astryx-theme]") ??
+                document.documentElement,
+        )
+            .getPropertyValue("--duration-medium")
+            .trim(),
+    );
+    assert.notEqual(restoredMedium, "0s");
     await page.reload();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await settings

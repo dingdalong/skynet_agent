@@ -1080,7 +1080,7 @@ final class ProcessTests: XCTestCase {
                     host.request(lease: lease, kind: "command", input: message, completion: $0)
                 }["result"])
         }
-        _ = try command("dock", ["appId": appId])
+        _ = try command("dock", ["appId": appId, "tier": "wide"])
         _ = try command("open", ["appId": appId])
         _ = try previousState(["page": "detail", "draft": "account A"])
         let key = AccountSession.key(gateway: url, identity: "native")

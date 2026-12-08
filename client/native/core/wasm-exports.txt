@@ -16,6 +16,7 @@ _sk_workspace_pane_count
 _sk_workspace_pane
 _sk_workspace_recent_count
 _sk_workspace_recent
+_sk_workspace_dock_limit
 _sk_workspace_dock_count
 _sk_workspace_docked
 _sk_workspace_desktop_count

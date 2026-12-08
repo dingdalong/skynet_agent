@@ -57,7 +57,7 @@ export function PatchFileHeader({
     copyText,
     statusText,
     leading,
-    badgeCounts = false,
+    variant = "inline",
 }: {
     title: string;
     additions?: number;
@@ -65,8 +65,9 @@ export function PatchFileHeader({
     copyText?: string;
     statusText?: string;
     leading?: ReactNode;
-    badgeCounts?: boolean;
+    variant?: "inline" | "card";
 }) {
+    const isCard = variant === "card";
     const displayTitle = truncatePathMiddle(title);
     return (
         <HStack
@@ -91,16 +92,16 @@ export function PatchFileHeader({
                         hasHoverIndication={false}
                     >
                         <Text
-                            type={badgeCounts ? "code" : "supporting"}
+                            type={isCard ? "code" : "supporting"}
                             maxLines={1}
                             hasTruncateTooltip={displayTitle === title}
-                            wordBreak={badgeCounts ? undefined : "break-all"}
+                            wordBreak={isCard ? undefined : "break-all"}
                         >
                             {displayTitle}
                         </Text>
                     </Tooltip>
                 </StackItem>
-                {!badgeCounts && !statusText && (
+                {!isCard && !statusText && (
                     <>
                         <Text
                             type="supporting"
@@ -137,7 +138,7 @@ export function PatchFileHeader({
                         {statusText}
                     </Text>
                 )}
-                {badgeCounts && additions > 0 && (
+                {isCard && additions > 0 && (
                     <Badge
                         variant="success"
                         label={`+${additions.toLocaleString("zh-CN")}`}
@@ -147,7 +148,7 @@ export function PatchFileHeader({
                         }}
                     />
                 )}
-                {badgeCounts && deletions > 0 && (
+                {isCard && deletions > 0 && (
                     <Badge
                         variant="error"
                         label={`−${deletions.toLocaleString("zh-CN")}`}

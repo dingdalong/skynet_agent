@@ -93,6 +93,19 @@ export class WorkspaceEngine {
         return api;
     }
 
+    dockLimit(tier: LayoutTier): number {
+        const api = this.#api;
+        const bytes = new TextEncoder().encode(tier + "\0");
+        const ptr = api.malloc(bytes.length);
+        if (!ptr) throw new HostError("workspace", "无法分配工作区资源");
+        try {
+            new Uint8Array(api.memory.buffer).set(bytes, ptr);
+            return api.sk_workspace_dock_limit(ptr);
+        } finally {
+            api.free(ptr);
+        }
+    }
+
     apply(
         state: Workspace,
         command: string,
@@ -165,12 +178,7 @@ export class WorkspaceEngine {
             }
             const ratio =
                 typeof input.ratio === "number" ? input.ratio : undefined;
-            const tier =
-                input.tier === undefined
-                    ? "wide"
-                    : typeof input.tier === "string"
-                      ? input.tier
-                      : "";
+            const tier = typeof input.tier === "string" ? input.tier : "";
             check(
                 api.sk_workspace_apply(
                     handle,

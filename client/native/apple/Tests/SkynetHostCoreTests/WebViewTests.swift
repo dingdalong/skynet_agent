@@ -157,7 +157,10 @@ final class WebViewTests: XCTestCase {
                             """) as? [String: Any]
                     let expectedTier = width < 720 ? "narrow" : "wide"
                     XCTAssertEqual(tierInfo?["tier"] as? String, expectedTier, "Tier at \(width)")
-                    XCTAssertEqual(tierInfo?["limit"] as? Int, width < 720 ? 4 : 8, "Dock limit at \(width)")
+                    XCTAssertEqual(
+                        tierInfo?["limit"] as? Int,
+                        width < 720 ? Workspace.narrowDockLimit : Workspace.wideDockLimit,
+                        "Dock limit at \(width)")
                     XCTAssertEqual(
                         tierInfo?["desktopIds"] as? [String], width < 720 ? ["agent"] : ["settings"],
                         "Desktop order for tier \(expectedTier)")

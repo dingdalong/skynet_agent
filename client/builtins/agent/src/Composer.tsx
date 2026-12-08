@@ -3,6 +3,7 @@ import {
     useLayoutEffect,
     useRef,
     useState,
+    type ClipboardEvent,
     type Ref,
 } from "react";
 import {
@@ -46,28 +47,33 @@ export function Composer({
     handleRef,
 }: Props & { wide?: boolean; handleRef?: Ref<ComposerHandle> }) {
     const saved = state.drafts[state.selectedId] ?? "";
-    const previous = useRef(saved);
+    const previous = useRef({ id: state.selectedId, saved });
     const editorRoot = useRef<HTMLDivElement>(null);
     const inputHandle = useRef<ChatComposerInputHandle>(null);
     const [draft, setDraft] = useState(saved);
     const [stoppingRun, setStoppingRun] = useState("");
     const [projectHint, setProjectHint] = useState(false);
-    const [clippedNotice, setClippedNotice] = useState(false);
+    const [overflowNotice, setOverflowNotice] = useState<
+        "paste" | "clipped" | null
+    >(null);
+    const draftRef = useRef(draft);
     useLayoutEffect(() => {
-        const lastSaved = previous.current;
-        previous.current = saved;
-        setDraft((current) => {
-            if (current === lastSaved) {
-                if (saved !== current) setClippedNotice(false);
-                return saved;
-            }
-            return current;
-        });
-    }, [saved]);
+        draftRef.current = draft;
+    }, [draft]);
     useLayoutEffect(() => {
-        setProjectHint(false);
-        setClippedNotice(false);
-    }, [state.selectedId]);
+        const last = previous.current;
+        previous.current = { id: state.selectedId, saved };
+        if (last.id !== state.selectedId) {
+            setProjectHint(false);
+            setOverflowNotice(null);
+            setDraft(saved);
+            return;
+        }
+        if (draftRef.current === last.saved && saved !== draftRef.current) {
+            setOverflowNotice(null);
+            setDraft(saved);
+        }
+    }, [saved, state.selectedId]);
     const session = state.sessions[state.selectedId];
     const project = draftProject(state);
     const creating = creatingProject(state);
@@ -135,17 +141,22 @@ export function Composer({
                           type: "error" as const,
                           message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                       }
-                    : clippedNotice
+                    : overflowNotice === "paste"
                       ? {
                             type: "warning" as const,
-                            message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                            message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
                         }
-                      : draftBytes >= warningBytesThreshold
+                      : overflowNotice === "clipped"
                         ? {
                               type: "warning" as const,
-                              message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                              message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
                           }
-                        : undefined;
+                        : draftBytes >= warningBytesThreshold
+                          ? {
+                                type: "warning" as const,
+                                message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                            }
+                          : undefined;
     const currentModelId =
         changingModel?.text || session?.model_id || state.defaultModelId;
     const currentModel = state.models.find(
@@ -161,7 +172,7 @@ export function Composer({
     function submit() {
         if (canSend) {
             setProjectHint(false);
-            setClippedNotice(false);
+            setOverflowNotice(null);
             void send("chat.send", { target: state.selectedId, text: draft });
             return;
         }
@@ -175,22 +186,41 @@ export function Composer({
             setProjectHint(true);
         }
     }
-    function changeDraft(value: string) {
-        const text = clampUtf8Bytes(value, maxMessageBytes);
-        const clipped = text !== value;
-        setClippedNotice(clipped);
-        if (clipped) {
-            const editable =
-                editorRoot.current?.querySelector("[contenteditable]");
-            if (editable) {
-                editable.textContent = text;
-                const selection = window.getSelection();
-                selection?.selectAllChildren(editable);
-                selection?.collapseToEnd();
+    function handlePaste(
+        _event: ClipboardEvent<HTMLDivElement>,
+        text: string,
+    ): boolean {
+        if (!text) return false;
+        const editable = editorRoot.current?.querySelector("[contenteditable]");
+        let selectedBytes = 0;
+        const selection = window.getSelection();
+        if (
+            editable &&
+            selection &&
+            selection.rangeCount > 0 &&
+            !selection.isCollapsed
+        ) {
+            const range = selection.getRangeAt(0);
+            if (editable.contains(range.commonAncestorContainer)) {
+                selectedBytes = utf8ByteLength(range.toString());
             }
         }
-        setDraft(text);
-        void send("draft.set", { target: state.selectedId, text });
+        const nextBytes =
+            utf8ByteLength(draft) - selectedBytes + utf8ByteLength(text);
+        if (nextBytes > maxMessageBytes) {
+            setOverflowNotice("paste");
+            return true;
+        }
+        setOverflowNotice(null);
+        return false;
+    }
+    function changeDraft(value: string) {
+        if (value === draft) return;
+        setOverflowNotice(null);
+        setDraft(value);
+        if (utf8ByteLength(value) <= maxMessageBytes) {
+            void send("draft.set", { target: state.selectedId, text: value });
+        }
     }
     useImperativeHandle(
         handleRef,
@@ -200,7 +230,7 @@ export function Composer({
             },
             applyDraft: (text: string) => {
                 const clipped = clampUtf8Bytes(text, maxMessageBytes);
-                setClippedNotice(clipped !== text);
+                setOverflowNotice(clipped !== text ? "clipped" : null);
                 setDraft(clipped);
                 void send("draft.set", {
                     target: state.selectedId,
@@ -262,6 +292,7 @@ export function Composer({
                                 : "描述你的任务…"
                     }
                     onChange={changeDraft}
+                    onPaste={handlePaste}
                     onKeyDownCapture={(event) => {
                         if (event.key !== "Enter" || event.shiftKey) return;
                         event.stopPropagation();
