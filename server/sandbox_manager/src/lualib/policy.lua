@@ -1,35 +1,22 @@
+local crypto = require("helper.crypto")
 local json = require("cjson")
 local Frame = require("network.frame")
 
 local M = {}
 
----128 位确定性 FNV-1a 哈希（双独立偏移与盐值），用于生成沙盒租约标识与容器后缀。
+---128 位确定性 SHA-256 前缀哈希，用于生成沙盒租约标识与模板指纹。
 ---@param data string
 ---@return string
 function M.hash_hex(data)
-    local h1, h2 = 0xcbf29ce484222325, 0x84222325cbf29ce4
-    local prime = 0x100000001b3
-    for i = 1, #data do
-        local byte = data:byte(i)
-        h1 = (h1 ~ byte) * prime
-        h2 = (h2 ~ ((byte + i) & 0xff)) * prime
-    end
-    return string.format("%016x%016x", h1, h2)
+    return crypto.sha256_hex(data):sub(1, 32)
 end
 
----常量时间比较两个令牌字符串，避免按首字节提前返回泄露信息。
+---常量时间比较两个非空令牌字符串，避免按首字节提前返回泄露信息。
 ---@param left any
 ---@param right any
 ---@return boolean
 function M.constant_time_equal(left, right)
-    if type(left) ~= "string" or type(right) ~= "string" or #left == 0 or #left ~= #right then
-        return false
-    end
-    local diff = 0
-    for index = 1, #left do
-        diff = diff | (left:byte(index) ~ right:byte(index))
-    end
-    return diff == 0
+    return type(left) == "string" and #left > 0 and crypto.equals(left, right)
 end
 
 ---校验挂载子路径：仅允许 `[a-z0-9/_-]`，禁止 `..`、开头/结尾 `/` 与空段 `//`。

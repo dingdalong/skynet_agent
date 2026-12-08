@@ -1,7 +1,7 @@
 local skynet = require("skynet")
 local class = require("class")
 local mongo = require("skynet.db.mongo")
-local crypt = require("skynet.crypt")
+local crypto = require("helper.crypto")
 local config = require("etc.cfg")
 local Base = require("database.base")
 
@@ -27,13 +27,6 @@ local function check_role(user, database)
     assert(#roles == 1 and roles[1].db == database and roles[1].role == "readWrite", "数据库账号授权不符")
 end
 
-local function random_password()
-    local file <close> = assert(io.open("/dev/urandom", "rb"))
-    local value = assert(file:read(32))
-    assert(#value == 32, "读取数据库随机密码失败")
-    return crypt.hexencode(value)
-end
-
 local function app_users(self, context, name)
     assert(context.source == skynet.localname(".app_center"), "仅本机应用中心可管理数据库账号")
     assert(type(name) == "string" and name:match("^app_%x+$") and #name == 36, "应用数据库标识无效")
@@ -43,7 +36,7 @@ end
 function Database:provision(context, request_id)
     assert(type(request_id) == "string" and request_id:match("^%x+$") and #request_id == 32, "审批请求标识无效")
     local name = "app_" .. request_id
-    local account = { name = name, username = name, password = random_password() }
+    local account = { name = name, username = name, password = crypto.random_hex(32) }
     local users = app_users(self, context, name)
     local user = user_info(users, account.username)
     if not user then

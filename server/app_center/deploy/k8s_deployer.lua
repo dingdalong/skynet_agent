@@ -1,9 +1,11 @@
 #!../server_template/bin/lua
-package.cpath = "./luaclib/?.so;../server_template/luaclib/?.so;" .. package.cpath
+package.cpath = "./luaclib/?.so;../server_template/luaclib/?.so;../server_template/3rd/skynet/luaclib/?.so;"
+    .. package.cpath
 package.path = "./?.lua;./src/lualib/?.lua;./src/lualib/?/init.lua;./src/service/?.lua;./src/service/?/init.lua;"
     .. "../server_template/src/lualib/?.lua;../server_template/src/lualib/?/init.lua;"
     .. "../server_template/src/lualib/base/?.lua;" .. package.path
 
+local crypto = require("helper.crypto")
 local json = require("cjson")
 local time = require("posix.time")
 local Frame = require("network.frame")
@@ -21,13 +23,6 @@ local function read_request(path)
     local file <close> = assert(io.open(path, "rb"))
     local raw = assert(file:read("a"))
     return json.decode(raw)
-end
-
-local function registration_key()
-    local random <close> = assert(io.open("/dev/urandom", "rb"))
-    local bytes = assert(random:read(32))
-    assert(#bytes == 32)
-    return (bytes:gsub(".", function(byte) return string.format("%02x", byte:byte()) end))
 end
 
 local function sleep_ms(ms)
@@ -119,7 +114,7 @@ local function operate()
         end
         local current_env, current_rev = compiler.decode_secret(existing_secret)
         local reg_key = (type(current_env.APP_REGISTRATION_KEY) == "string" and #current_env.APP_REGISTRATION_KEY == 64)
-            and current_env.APP_REGISTRATION_KEY or registration_key()
+            and current_env.APP_REGISTRATION_KEY or crypto.random_hex(32)
 
         local desired_env = {
             APP_ID = app,
@@ -178,7 +173,7 @@ local function operate()
         if secret_needs_write then
             apply_one(apps_ns, compiler.runtime_secret(compile_opts))
         end
-        apply_one(apps_ns, compiler.headless_service(compile_opts))
+        apply_one(apps_ns, compiler.app_service(compile_opts))
         apply_one(apps_ns, compiler.app_network_policy(compile_opts))
 
         local sb_policy = compiler.sandbox_network_policy(compile_opts)
@@ -192,7 +187,7 @@ local function operate()
 
         return {
             key = reg_key,
-            host = compiler.headless_host(app, apps_ns),
+            host = compiler.app_host(app, apps_ns),
         }
     end
 

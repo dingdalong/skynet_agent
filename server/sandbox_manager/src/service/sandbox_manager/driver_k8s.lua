@@ -1,13 +1,9 @@
 local class = require("class")
+local crypto = require("helper.crypto")
 local skynet = require("skynet")
 local json = require("cjson")
 local kubectl = require("k8s.kubectl")
-
-local function random_hex(bytes_len)
-    local f <close> = assert(io.open("/dev/urandom", "rb"))
-    local raw = assert(f:read(bytes_len))
-    return (raw:gsub(".", function(b) return string.format("%02x", b:byte()) end))
-end
+local names = require("k8s.names")
 
 local READY_POLL_TICKS = 20
 local FATAL_WAIT_REASONS = {
@@ -66,8 +62,7 @@ end
 ---@return table manifest
 function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
     local app_id = assert(spec.app_id, "缺少 app_id")
-    local app_hash = kubectl.app_hash(app_id)
-    local pvc_name = "vol-" .. app_hash
+    local pvc_name = names.pvc_name(app_id)
     local ports_csv = format_egress_ports(spec)
 
     local containers = {}
@@ -151,15 +146,11 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
         containers[#containers + 1] = container_spec
     end
 
-    local labels = {
-        ["skynet.io/project"] = project,
-        ["skynet.io/role"] = "sandbox",
-        ["skynet.io/app"] = app_id,
-        ["skynet.io/app-hash"] = app_hash,
+    local labels = names.base_labels(project, app_id, "sandbox", {
         ["skynet.io/sandbox-manager"] = project,
         ["skynet.io/sandbox-template"] = tostring(spec.template_name or "workspace"),
         ["skynet.io/sandbox-lease"] = tostring(spec.lease_hash or ""),
-    }
+    })
 
     return {
         apiVersion = "v1",
@@ -260,10 +251,7 @@ end
 ---@param spec table
 ---@return { pod_name: string, lease_hash: string, containers: table<string, string>, expected: table<string, boolean> }
 function K8sDriver:create_group(spec)
-    local app_hash = kubectl.app_hash(spec.app_id)
-    local suffix = random_hex(3)
-    local lease_short = tostring(spec.lease_hash or ""):sub(1, 8)
-    local pod_name = string.format("sb-%s-%s-%s", app_hash, lease_short, suffix)
+    local pod_name = names.sandbox_pod_name(spec.app_id, spec.lease_hash, crypto.random_hex(3))
     local manifest = K8sDriver.build_pod(self.project, self.apps_namespace, spec, pod_name)
 
     local ok, _, stderr = kubectl.apply(self.apps_namespace, json.encode(manifest), self:_kubectl_opts({

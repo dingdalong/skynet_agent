@@ -1,5 +1,6 @@
 PROJECT_NAME := app_center
 IMAGE ?= skynet-app-center:local
+DEV_IMAGE_DEPS := template-dev-image
 
 include ../server_template/project.mk
 

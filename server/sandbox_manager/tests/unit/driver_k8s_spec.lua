@@ -1,5 +1,5 @@
 local Scope = require("testkit.modules")
-local kubectl = require("k8s.kubectl")
+local names = require("k8s.names")
 
 describe("sandbox_manager.driver_k8s", function()
     local scope, K8sDriver
@@ -7,7 +7,6 @@ describe("sandbox_manager.driver_k8s", function()
     before_each(function()
         scope = Scope.new({
             skynet = { now = function() return 100 end, sleep = function() end },
-            ["skynet.crypt"] = { randomkey = function() return "12345678" end, hexencode = function() return "abcdef12" end },
             ["sandbox_manager.driver_k8s"] = false,
         })
         K8sDriver = require("sandbox_manager.driver_k8s")
@@ -20,7 +19,7 @@ describe("sandbox_manager.driver_k8s", function()
     it("编译同生共死沙盒 Pod 清单：满足 VAP 全部约束（精确 PVC、无 Secret、@sha256、非 root 只读）", function()
         local digest_a = "registry.local:15000/ws@sha256:" .. string.rep("1", 64)
         local digest_b = "registry.local:15000/br@sha256:" .. string.rep("2", 64)
-        local app_hash = kubectl.app_hash("agent")
+        local app_hash = names.app_hash("agent")
         local pod_name = "sb-" .. app_hash .. "-11223344-abcdef"
         local pod = K8sDriver.build_pod("skynet-agent", "skynet-agent-apps", {
             app_id = "agent",

@@ -6,7 +6,7 @@
 
 static int random_bytes(lua_State *L) {
     lua_Integer length = luaL_checkinteger(L, 1);
-    unsigned char bytes[32];
+    unsigned char bytes[64];
     luaL_argcheck(L, length >= 1 && length <= (lua_Integer)sizeof(bytes), 1, "invalid random length");
     if (RAND_bytes(bytes, (int)length) != 1)
         return luaL_error(L, "secure random generation failed");
@@ -22,7 +22,7 @@ static int derive(lua_State *L) {
     unsigned char hash[32];
     luaL_argcheck(L, size <= 256, 1, "invalid password length");
     luaL_argcheck(L, salt_size == 16, 2, "invalid salt length");
-    /* Keep one derivation within a single user-manager VM and cap its memory. */
+    /* Keep one derivation within a single worker VM and cap its memory. */
     if (EVP_PBE_scrypt(password, size, salt, salt_size, 32768, 8, 3, 64 * 1024 * 1024, hash,
                        sizeof(hash)) != 1)
         return luaL_error(L, "password derivation failed");
@@ -52,7 +52,7 @@ static int equals(lua_State *L) {
     return 1;
 }
 
-LUAMOD_API int luaopen_user_credentials(lua_State *L) {
+LUAMOD_API int luaopen_agent_crypto(lua_State *L) {
     const luaL_Reg api[] = {
         {"random_bytes", random_bytes},
         {"derive", derive},

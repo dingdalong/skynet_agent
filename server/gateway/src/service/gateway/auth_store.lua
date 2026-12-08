@@ -1,8 +1,7 @@
 local class = require("class")
 local skynet = require("skynet")
 local queue = require("skynet.queue")
-local crypt = require("skynet.crypt")
-local credentials = require("user_credentials")
+local crypto = require("helper.crypto")
 local rpc = require("rpc")
 local log = require("log")
 local usernames = require("username")
@@ -67,14 +66,6 @@ local function derive_password(password, salt)
     local code, derived = rpc.call_no_timeout(".scrypt", "derive", password, salt)
     assert(code == error_code.succ and type(derived) == "string", "密码校验服务不可用")
     return derived
-end
-
-local function random(length)
-    return crypt.hexencode(credentials.random_bytes(length))
-end
-
-local function sha256_hex(value)
-    return crypt.hexencode(credentials.sha256(value))
 end
 
 local function valid_token(value)
@@ -173,11 +164,11 @@ function AuthStore:ctor(gateway)
 end
 
 function AuthStore:init()
-    self.dummy_salt = credentials.random_bytes(16)
+    self.dummy_salt = crypto.random_bytes(16)
     self.initialized = load_initialized()
     self.registration_open = load_registration_open()
     if not self.initialized then
-        self.bootstrap_key = random(32)
+        self.bootstrap_key = crypto.random_hex(32)
         log.info("gateway.auth", "bootstrap", "首次超管注册 key=%s", self.bootstrap_key)
     end
     log.info("gateway.auth", "init", "用户认证模块已就绪 bootstrap=%s", tostring(self.bootstrap_key ~= nil))
@@ -369,14 +360,14 @@ function AuthStore:_create_account(name, password, first)
     if db("find_one", ACCOUNT, { _id = name }) then
         return nil, failure("用户名已存在，请登录或选择其他用户名")
     end
-    local salt = credentials.random_bytes(16)
+    local salt = crypto.random_bytes(16)
     local derived = derive_password(password, salt)
     local doc = {
         _id = name,
-        user_id = "user-" .. random(16),
+        user_id = "user-" .. crypto.random_hex(16),
         system_role = first and "super_admin" or "user",
-        password_salt = crypt.hexencode(salt),
-        password_hash = crypt.hexencode(derived),
+        password_salt = crypto.hex_encode(salt),
+        password_hash = crypto.hex_encode(derived),
     }
     if first then doc.bootstrap = true end
     local ok, inserted = pcall(db, "insert_user_account", doc)
@@ -403,7 +394,7 @@ function AuthStore:_register(name, args)
     local first = not self.initialized
     local key = args.bootstrap_key
     if first then
-        if not self.bootstrap_key or type(key) ~= "string" or not credentials.equals(self.bootstrap_key, key) then
+        if not self.bootstrap_key or type(key) ~= "string" or not crypto.equals(self.bootstrap_key, key) then
             return nil, failure("请输入当前启动日志中的首次注册 key")
         end
     elseif (type(key) == "string" and key ~= "") or not self.registration_open then
@@ -423,9 +414,9 @@ end
 function AuthStore:_authenticate(name, password)
     if not self:_admit_password(name) then return nil, failure("尝试过于频繁，请稍后重试", error_code.server_busy, true) end
     local doc = db("find_one", ACCOUNT, { _id = name })
-    local salt = doc and crypt.hexdecode(doc.password_salt) or self.dummy_salt
+    local salt = doc and crypto.hex_decode(doc.password_salt) or self.dummy_salt
     local hash = derive_password(password, salt)
-    if not doc or not credentials.equals(hash, crypt.hexdecode(doc.password_hash)) then
+    if not doc or not crypto.equals(hash, crypto.hex_decode(doc.password_hash)) then
         self:_password_failure(name)
         return nil, failure("用户名或密码不正确")
     end
@@ -435,8 +426,8 @@ end
 
 function AuthStore:_issue_session(doc, persistent)
     local now = os.time()
-    local raw_token = random(32)
-    local token_hash = sha256_hex(raw_token)
+    local raw_token = crypto.random_hex(32)
+    local token_hash = crypto.sha256_hex(raw_token)
     local session_id = token_session_id(token_hash)
     local bound = identity(doc)
     local expires_at = persistent and (now + PERSISTENT_SLIDING_SECONDS) or (now + EPHEMERAL_SESSION_SECONDS)
@@ -501,9 +492,9 @@ function AuthStore:_resume_token(raw_token)
     if not self:_admit_resume() then
         return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
     end
-    local hash = sha256_hex(raw_token)
+    local hash = crypto.sha256_hex(raw_token)
     local session, is_online = self:_find_session_doc(hash)
-    if not session or not credentials.equals(session.token_hash, hash) then
+    if not session or not crypto.equals(session.token_hash, hash) then
         return failure("登录会话已过期，请重新登录")
     end
     local now = os.time()
@@ -526,9 +517,9 @@ end
 
 function AuthStore:_logout_token(raw_token)
     if valid_token(raw_token) then
-        local hash = sha256_hex(raw_token)
+        local hash = crypto.sha256_hex(raw_token)
         local session = self:_find_session_doc(hash)
-        if session and credentials.equals(session.token_hash, hash) then
+        if session and crypto.equals(session.token_hash, hash) then
             self:_revoke_session(session.id, session.identity.username)
         end
     end
@@ -557,10 +548,10 @@ function AuthStore:open_connection(raw_token)
     if not valid_token(raw_token) then
         return failure("登录会话已过期，请重新登录")
     end
-    local hash = sha256_hex(raw_token)
+    local hash = crypto.sha256_hex(raw_token)
     local session_id = token_session_id(hash)
     local online = self.sessions[session_id]
-    if online and credentials.equals(online.token_hash, hash)
+    if online and crypto.equals(online.token_hash, hash)
         and os.time() < online.absolute_expires_at
         and not self.dirty_permissions[online.identity.username] then
         online.count = online.count + 1
@@ -583,12 +574,12 @@ function AuthStore:open_connection(raw_token)
 end
 
 function AuthStore:_open_connection(raw_token)
-    local hash = sha256_hex(raw_token)
+    local hash = crypto.sha256_hex(raw_token)
     local session_id = token_session_id(hash)
     local now = os.time()
     local online = self.sessions[session_id]
     if online then
-        if not credentials.equals(online.token_hash, hash) then
+        if not crypto.equals(online.token_hash, hash) then
             return failure("登录会话已过期，请重新登录")
         end
         if now >= online.absolute_expires_at then
@@ -604,7 +595,7 @@ function AuthStore:_open_connection(raw_token)
         }
     end
     local doc = db("find_one", SESSIONS, { _id = session_id })
-    if not doc or not credentials.equals(doc.token_hash, hash) then
+    if not doc or not crypto.equals(doc.token_hash, hash) then
         return failure("登录会话已过期，请重新登录")
     end
     local session = hydrate_session(doc)

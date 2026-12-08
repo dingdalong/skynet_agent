@@ -1,14 +1,6 @@
 local Scope = require("testkit.modules")
 local error_code = require("error_code")
-local credentials = require("user_credentials")
-
-local function hex(raw)
-    return (raw:gsub(".", function(byte) return string.format("%02x", byte:byte()) end))
-end
-
-local function unhex(text)
-    return (text:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end))
-end
+local crypto = require("helper.crypto")
 
 describe("gateway.auth_store 认证、极简续期与离线清内存", function()
     local scope, store, accounts, sessions, settings, kicks, perm_pushes, touches
@@ -39,10 +31,6 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
 
         scope = Scope.new({
             ["gateway.auth_store"] = false,
-            ["skynet.crypt"] = {
-                hexencode = hex,
-                hexdecode = unhex,
-            },
             ["skynet.queue"] = function()
                 return function(fn, ...) return fn(...) end
             end,
@@ -55,7 +43,7 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
                     assert.are.equal(".scrypt", address)
                     assert.are.equal("derive", command)
                     local password, salt = ...
-                    return error_code.succ, credentials.derive(password, salt)
+                    return error_code.succ, crypto.derive(password, salt)
                 end,
                 call = function(address, command, ...)
                     assert.are.equal(".database", address)
@@ -174,7 +162,7 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
         -- 库内只保存 SHA-256 摘要，不存原始令牌。
         local stored = sessions[reg.session]
         assert.are_not.equal(reg.token, stored.token_hash)
-        assert.are.equal(hex(credentials.sha256(reg.token)), stored.token_hash)
+        assert.are.equal(crypto.sha256_hex(reg.token), stored.token_hash)
     end)
 
     it("上线查库带 1 小时节流续期，最后一条连接下线写库并立刻从内存清除", function()

@@ -1,5 +1,5 @@
 local crane = require("k8s.crane")
-local kubectl = require("k8s.kubectl")
+local crypto = require("helper.crypto")
 local deploy_manifest = require("deploy.deploy_manifest")
 local store = require("app_center.client_package_store")
 local mkdtemp = require("posix.stdlib").mkdtemp
@@ -46,7 +46,7 @@ local function hash_all(stage, paths)
     for _, rel in ipairs(paths) do
         local file <close> = assert(io.open(stage .. "/" .. rel, "rb"), "无法读取待摘要文件: " .. rel)
         local raw = assert(file:read("a"))
-        digests[rel] = kubectl.sha256_hex(raw)
+        digests[rel] = crypto.sha256_hex(raw)
     end
     return digests
 end

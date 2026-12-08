@@ -187,6 +187,14 @@ function SandboxManager:_accept(fd, addr)
     end)
 end
 
+local function make_socket_reader(fd)
+    return function(size)
+        local data = socket.read(fd, size)
+        if not data or #data < size then return nil end
+        return data
+    end
+end
+
 ---向非阻塞 stdin fd 完整写入数据块，写满缓冲时以 skynet.sleep(1) 让出，不阻塞工作线程。
 ---@param get_fd fun(): integer?
 ---@param data string
@@ -310,11 +318,7 @@ function SandboxManager:_run_exec(fd, auth)
 
     -- 转发客户端发来的 kind=4 stdin 帧；若客户端提前断开则关闭 stdin 触发通道优雅取消。
     skynet.fork(function()
-        local function read_exact(size)
-            local data = socket.read(fd, size)
-            if not data or #data < size then return nil end
-            return data
-        end
+        local read_exact = make_socket_reader(fd)
         local ok_read = pcall(function()
             while not exec_done do
                 local kind, data = Wire.read_frame(read_exact)
@@ -411,13 +415,7 @@ function SandboxManager:_serve(fd, addr)
         end
     end)
 
-    local function read_exact(size)
-        local data = socket.read(fd, size)
-        if not data or #data < size then return nil end
-        return data
-    end
-
-    local ok_hs, req = pcall(Wire.read_handshake, read_exact)
+    local ok_hs, req = pcall(Wire.read_handshake, make_socket_reader(fd))
     local timed_out = timer.done or self.handshakes[fd] ~= timer
     timer.done = true
     if self.handshakes[fd] == timer then

@@ -124,6 +124,28 @@ local function check_int(value, min_val, max_val, label)
     return value
 end
 
+local function opt_int(value, default, min_val, max_val, label)
+    if value == nil then return default end
+    return check_int(value, min_val, max_val, label)
+end
+
+local function opt_bool(value, default, label)
+    if value == nil then return default end
+    assert(type(value) == "boolean", label .. " 必须是布尔值")
+    return value
+end
+
+local function sorted_keys(tbl)
+    local keys = {}
+    for key in pairs(tbl) do keys[#keys + 1] = key end
+    table.sort(keys)
+    return keys
+end
+
+local function valid_identifier(name)
+    return type(name) == "string" and name:match("^[a-z][a-z0-9_-]*$") ~= nil and #name <= 32
+end
+
 local function validate_mount_path(path, label)
     local prefix = label or "部署清单 volume.mountPath"
     assert(type(path) == "string" and #path >= 2 and #path <= 128, prefix .. " 长度无效")
@@ -168,33 +190,20 @@ local function parse_sandboxes(raw, has_app_volume)
         "部署清单 sandboxes.maxConcurrent")
     assert(is_object(raw.templates), "部署清单 sandboxes.templates 必须是对象")
 
-    local tpl_names = {}
-    for name in pairs(raw.templates) do
-        tpl_names[#tpl_names + 1] = name
-    end
+    local tpl_names = sorted_keys(raw.templates)
     assert(#tpl_names >= 1 and #tpl_names <= M.MAX_SANDBOX_TEMPLATES,
         "部署清单 sandboxes.templates 必须包含 1 到 " .. M.MAX_SANDBOX_TEMPLATES .. " 个模板")
-    table.sort(tpl_names)
 
     local templates = {}
     for _, tpl_name in ipairs(tpl_names) do
-        assert(type(tpl_name) == "string" and tpl_name:match("^[a-z][a-z0-9_-]*$") and #tpl_name <= 32,
-            "部署清单沙盒模板名无效: " .. tostring(tpl_name))
+        assert(valid_identifier(tpl_name), "部署清单沙盒模板名无效: " .. tostring(tpl_name))
         local tpl = raw.templates[tpl_name]
         local tpl_label = "部署清单 sandboxes.templates." .. tpl_name
         assert(is_object(tpl), tpl_label .. " 必须是对象")
         check_whitelist(tpl, TEMPLATE_KEYS, tpl_label)
 
-        local idle_timeout = 300
-        if tpl.idleTimeoutSeconds ~= nil then
-            idle_timeout = check_int(tpl.idleTimeoutSeconds, 10, 3600, tpl_label .. ".idleTimeoutSeconds")
-        end
-
-        local egress = false
-        if tpl.egress ~= nil then
-            assert(type(tpl.egress) == "boolean", tpl_label .. ".egress 必须是布尔值")
-            egress = tpl.egress
-        end
+        local idle_timeout = opt_int(tpl.idleTimeoutSeconds, 300, 10, 3600, tpl_label .. ".idleTimeoutSeconds")
+        local egress = opt_bool(tpl.egress, false, tpl_label .. ".egress")
 
         local egress_ports = {}
         if tpl.egressPorts ~= nil then
@@ -227,38 +236,20 @@ local function parse_sandboxes(raw, has_app_volume)
             local c_label = tpl_label .. ".containers[" .. tostring(index) .. "]"
             assert(is_object(c), c_label .. " 必须是对象")
             check_whitelist(c, CONTAINER_KEYS, c_label)
-            assert(type(c.name) == "string" and c.name:match("^[a-z][a-z0-9_-]*$") and #c.name <= 32,
-                c_label .. ".name 无效")
+            assert(valid_identifier(c.name), c_label .. ".name 无效")
             assert(not container_names[c.name], c_label .. ".name 重复: " .. c.name)
             container_names[c.name] = true
 
             local image = validate_image(c.image, c_label .. ".image")
             assert(c.user == "65532:65532", c_label .. ".user 必须固定为 65532:65532")
 
-            local workdir = nil
-            if c.workdir ~= nil then
-                workdir = validate_mount_path(c.workdir, c_label .. ".workdir")
-            end
-            local command = nil
-            if c.command ~= nil then
-                command = validate_argv(c.command, c_label .. ".command")
-            end
-            local memory_mib = M.DEFAULT_MEMORY_MIB
-            if c.memoryMiB ~= nil then
-                memory_mib = check_int(c.memoryMiB, M.MIN_MEMORY_MIB, M.MAX_MEMORY_MIB, c_label .. ".memoryMiB")
-            end
-            local pids_limit = 256
-            if c.pidsLimit ~= nil then
-                pids_limit = check_int(c.pidsLimit, 32, 4096, c_label .. ".pidsLimit")
-            end
-            local shm_mib = nil
-            if c.shmMiB ~= nil then
-                shm_mib = check_int(c.shmMiB, 16, 2048, c_label .. ".shmMiB")
-            end
-            local tmpfs_mib = 256
-            if c.tmpfsMiB ~= nil then
-                tmpfs_mib = check_int(c.tmpfsMiB, 16, 4096, c_label .. ".tmpfsMiB")
-            end
+            local workdir = c.workdir ~= nil and validate_mount_path(c.workdir, c_label .. ".workdir") or nil
+            local command = c.command ~= nil and validate_argv(c.command, c_label .. ".command") or nil
+            local memory_mib = opt_int(c.memoryMiB, M.DEFAULT_MEMORY_MIB, M.MIN_MEMORY_MIB, M.MAX_MEMORY_MIB,
+                c_label .. ".memoryMiB")
+            local pids_limit = opt_int(c.pidsLimit, 256, 32, 4096, c_label .. ".pidsLimit")
+            local shm_mib = opt_int(c.shmMiB, nil, 16, 2048, c_label .. ".shmMiB")
+            local tmpfs_mib = opt_int(c.tmpfsMiB, 256, 16, 4096, c_label .. ".tmpfsMiB")
             local mount_app_volume = nil
             if c.mountAppVolume ~= nil then
                 assert(has_app_volume, c_label .. ".mountAppVolume 需要主容器声明 main.volume")
@@ -289,18 +280,13 @@ local function parse_sandboxes(raw, has_app_volume)
         assert(container_count == #tpl.containers, tpl_label .. ".containers 不能包含空洞")
 
         assert(is_object(tpl.channels), tpl_label .. ".channels 必须是对象")
-        local ch_names = {}
-        for name in pairs(tpl.channels) do
-            ch_names[#ch_names + 1] = name
-        end
+        local ch_names = sorted_keys(tpl.channels)
         assert(#ch_names >= 1 and #ch_names <= M.MAX_SANDBOX_CHANNELS,
             tpl_label .. ".channels 必须包含 1 到 " .. M.MAX_SANDBOX_CHANNELS .. " 个通道")
-        table.sort(ch_names)
 
         local channels = {}
         for _, ch_name in ipairs(ch_names) do
-            assert(type(ch_name) == "string" and ch_name:match("^[a-z][a-z0-9_-]*$") and #ch_name <= 32,
-                tpl_label .. ".channels 名称无效: " .. tostring(ch_name))
+            assert(valid_identifier(ch_name), tpl_label .. ".channels 名称无效: " .. tostring(ch_name))
             local ch = tpl.channels[ch_name]
             local ch_label = tpl_label .. ".channels." .. ch_name
             assert(is_object(ch), ch_label .. " 必须是对象")
@@ -337,12 +323,7 @@ function M.sandbox_images(deploy)
         or type(deploy.sandboxes.templates) ~= "table" then
         return result
     end
-    local tpl_names = {}
-    for name in pairs(deploy.sandboxes.templates) do
-        tpl_names[#tpl_names + 1] = name
-    end
-    table.sort(tpl_names)
-    for _, tpl_name in ipairs(tpl_names) do
+    for _, tpl_name in ipairs(sorted_keys(deploy.sandboxes.templates)) do
         local tpl = deploy.sandboxes.templates[tpl_name]
         for _, c in ipairs(tpl.containers or {}) do
             result[#result + 1] = {
@@ -384,13 +365,9 @@ function M.parse(raw)
     if doc.main ~= nil then
         assert(is_object(doc.main), "部署清单 main 必须是对象")
         check_whitelist(doc.main, MAIN_KEYS, "部署清单 main")
-        if doc.main.memoryMiB ~= nil then
-            memory_mib = check_int(doc.main.memoryMiB, M.MIN_MEMORY_MIB, M.MAX_MEMORY_MIB, "部署清单 main.memoryMiB")
-        end
-        if doc.main.egress ~= nil then
-            assert(type(doc.main.egress) == "boolean", "部署清单 main.egress 必须是布尔值")
-            egress = doc.main.egress
-        end
+        memory_mib = opt_int(doc.main.memoryMiB, M.DEFAULT_MEMORY_MIB, M.MIN_MEMORY_MIB, M.MAX_MEMORY_MIB,
+            "部署清单 main.memoryMiB")
+        egress = opt_bool(doc.main.egress, false, "部署清单 main.egress")
         if doc.main.volume ~= nil then
             assert(is_object(doc.main.volume), "部署清单 main.volume 必须是对象")
             check_whitelist(doc.main.volume, VOLUME_KEYS, "部署清单 main.volume")
@@ -401,35 +378,24 @@ function M.parse(raw)
     local settings = {}
     if doc.settings ~= nil then
         assert(is_object(doc.settings), "部署清单 settings 必须是对象")
-        local keys = {}
-        for key in pairs(doc.settings) do
-            keys[#keys + 1] = key
-        end
+        local keys = sorted_keys(doc.settings)
         assert(#keys <= M.MAX_SETTINGS, "部署清单 settings 数量超过上限")
-        table.sort(keys)
         for _, key in ipairs(keys) do
             assert(AppEnvironment.valid_env_key(key), "部署清单 settings 参数名无效: " .. tostring(key))
             assert(not AppEnvironment.is_reserved(key), "部署清单 settings 不能覆盖平台保留键: " .. key)
             local def = doc.settings[key]
-            assert(is_object(def), "部署清单 settings." .. key .. " 必须是对象")
-            check_whitelist(def, SETTING_KEYS, "部署清单 settings." .. key)
-            assert(valid_title(def.title), "部署清单 settings." .. key .. ".title 必须是有效标题")
-            local secret = false
-            if def.secret ~= nil then
-                assert(type(def.secret) == "boolean", "部署清单 settings." .. key .. ".secret 必须是布尔值")
-                secret = def.secret
-            end
-            local required = false
-            if def.required ~= nil then
-                assert(type(def.required) == "boolean", "部署清单 settings." .. key .. ".required 必须是布尔值")
-                required = def.required
-            end
+            local def_label = "部署清单 settings." .. key
+            assert(is_object(def), def_label .. " 必须是对象")
+            check_whitelist(def, SETTING_KEYS, def_label)
+            assert(valid_title(def.title), def_label .. ".title 必须是有效标题")
+            local secret = opt_bool(def.secret, false, def_label .. ".secret")
+            local required = opt_bool(def.required, false, def_label .. ".required")
             local default_value
             if def.default ~= nil then
                 assert(type(def.default) == "string"
                     and #def.default <= AppEnvironment.MAX_SETTING_VALUE_BYTES
                     and not def.default:find("%z"),
-                    "部署清单 settings." .. key .. ".default 必须是有效字符串")
+                    def_label .. ".default 必须是有效字符串")
                 assert(not (secret and def.default ~= ""), "部署清单机密参数不能声明默认值: " .. key)
                 default_value = def.default
             end
@@ -443,10 +409,7 @@ function M.parse(raw)
         end
     end
 
-    local sandboxes = nil
-    if doc.sandboxes ~= nil then
-        sandboxes = parse_sandboxes(doc.sandboxes, volume_mount_path ~= nil)
-    end
+    local sandboxes = doc.sandboxes ~= nil and parse_sandboxes(doc.sandboxes, volume_mount_path ~= nil) or nil
 
     return {
         schema_version = 1,
@@ -456,26 +419,6 @@ function M.parse(raw)
         settings = settings,
         sandboxes = sandboxes,
     }
-end
-
----从 Docker `/archive` 导出的单文件 tar 归档中安全提取并校验 `deploy.json`。
----@param archive_path string
----@return table
-function M.extract(archive_path)
-    local reader <close> = require("package_archive")(archive_path)
-    local path, directory, size = reader:next()
-    assert(path == "deploy.json" and not directory, "镜像中的 /opt/skynet/deploy.json 必须是普通文件")
-    assert(size > 0 and size <= M.MAX_BYTES, "部署清单大小无效")
-    local chunks = {}
-    local remaining = size
-    while remaining > 0 do
-        local data = reader:read(math.min(remaining, 65536))
-        assert(#data > 0 and #data <= remaining, "部署清单归档长度不符")
-        chunks[#chunks + 1] = data
-        remaining = remaining - #data
-    end
-    assert(reader:next() == nil, "部署清单归档包含多余条目")
-    return M.parse(table.concat(chunks))
 end
 
 return M

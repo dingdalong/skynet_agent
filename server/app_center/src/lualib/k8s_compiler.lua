@@ -1,5 +1,6 @@
+local crypto = require("helper.crypto")
 local json = require("cjson")
-local kubectl = require("k8s.kubectl")
+local names = require("k8s.names")
 
 local M = {}
 
@@ -23,88 +24,13 @@ M.BLOCKED_IPV4_CIDRS = {
     "240.0.0.0/4",
 }
 
-local B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local B64_DEC = {}
-for i = 1, #B64_ALPHABET do
-    B64_DEC[B64_ALPHABET:byte(i)] = i - 1
-end
-
----@param input string
----@return string
-function M.base64_decode(input)
-    local cleaned = input:gsub("%s+", "")
-    local out = {}
-    local i = 1
-    local len = #cleaned
-    while i <= len do
-        local c1, c2, c3, c4 = cleaned:byte(i, i + 3)
-        i = i + 4
-        local v1 = B64_DEC[c1]
-        local v2 = B64_DEC[c2]
-        if not v1 or not v2 then break end
-        local b1 = (v1 << 2) | (v2 >> 4)
-        out[#out + 1] = string.char(b1 & 0xff)
-        if c3 and c3 ~= 61 then -- '='
-            local v3 = B64_DEC[c3]
-            if not v3 then break end
-            local b2 = ((v2 & 0x0f) << 4) | (v3 >> 2)
-            out[#out + 1] = string.char(b2 & 0xff)
-            if c4 and c4 ~= 61 then
-                local v4 = B64_DEC[c4]
-                if not v4 then break end
-                local b3 = ((v3 & 0x03) << 6) | v4
-                out[#out + 1] = string.char(b3 & 0xff)
-            end
-        end
-    end
-    return table.concat(out)
-end
-
----@param app_id string
----@return string
-function M.app_hash(app_id)
-    return kubectl.app_hash(app_id)
-end
-
----@param app_id string
----@return string
-function M.app_name(app_id)
-    return "app-" .. M.app_hash(app_id)
-end
-
----@param app_id string
----@return string
-function M.secret_name(app_id)
-    return M.app_name(app_id) .. "-runtime"
-end
-
----@param app_id string
----@return string
-function M.pvc_name(app_id)
-    return "vol-" .. M.app_hash(app_id)
-end
-
----@param app_id string
----@return string
-function M.sandbox_policy_name(app_id)
-    return "sb-" .. M.app_hash(app_id)
-end
-
----@param app_id string
----@param apps_namespace string
----@return string
-function M.headless_host(app_id, apps_namespace)
-    return string.format("%s.%s.svc", M.app_name(app_id), apps_namespace)
-end
-
-local function base_labels(project, app_id, role)
-    return {
-        ["skynet.io/project"] = project,
-        ["skynet.io/app"] = app_id,
-        ["skynet.io/app-hash"] = M.app_hash(app_id),
-        ["skynet.io/role"] = role or "app",
-    }
-end
+M.base64_decode = crypto.base64_decode
+M.app_hash = names.app_hash
+M.app_name = names.app_name
+M.secret_name = names.secret_name
+M.pvc_name = names.pvc_name
+M.sandbox_policy_name = names.sandbox_policy_name
+M.app_host = names.app_host
 
 ---从现有 K8s Secret 解码所有环境变量与当前 runtime-revision 注解。
 ---@param existing table?
@@ -167,8 +93,8 @@ end
 
 ---@param opts table
 ---@return table
-function M.headless_service(opts)
-    local labels = base_labels(opts.project, opts.app_id, "app")
+function M.app_service(opts)
+    local labels = names.base_labels(opts.project, opts.app_id, "app")
     return {
         apiVersion = "v1",
         kind = "Service",
@@ -199,7 +125,7 @@ end
 ---@param opts table
 ---@return table
 function M.runtime_secret(opts)
-    local labels = base_labels(opts.project, opts.app_id, "app")
+    local labels = names.base_labels(opts.project, opts.app_id, "app")
     local revision = assert(math.tointeger(opts.runtime_revision), "缺少 runtime_revision")
     return {
         apiVersion = "v1",
@@ -225,7 +151,7 @@ function M.pvc(opts)
     if type(mount_path) ~= "string" or mount_path == "" then
         return nil
     end
-    local labels = base_labels(opts.project, opts.app_id, "app")
+    local labels = names.base_labels(opts.project, opts.app_id, "app")
     local spec = {
         accessModes = { opts.volume_access_mode or "ReadWriteOnce" },
         resources = {
@@ -255,7 +181,7 @@ function M.deployment(opts)
     assert(type(opts.image) == "string" and opts.image:find("@sha256:", 1, true),
         "K8s 应用主镜像必须锁定 @sha256 摘要")
     local deploy = type(opts.deploy) == "table" and opts.deploy or {}
-    local labels = base_labels(opts.project, opts.app_id, "app")
+    local labels = names.base_labels(opts.project, opts.app_id, "app")
     local name = M.app_name(opts.app_id)
     local revision = assert(math.tointeger(opts.runtime_revision), "缺少 runtime_revision")
     local memory_mib = math.tointeger(deploy.memory_mib) or 512
@@ -429,7 +355,7 @@ end
 ---@return table
 function M.app_network_policy(opts)
     local deploy = type(opts.deploy) == "table" and opts.deploy or {}
-    local labels = base_labels(opts.project, opts.app_id, "app")
+    local labels = names.base_labels(opts.project, opts.app_id, "app")
     local core_ns = assert(opts.core_namespace, "缺少 core_namespace")
     local has_sandboxes = type(deploy.sandboxes) == "table" and type(deploy.sandboxes.templates) == "table"
 
@@ -501,7 +427,7 @@ function M.sandbox_network_policy(opts)
     if not deploy or type(deploy.sandboxes) ~= "table" or type(deploy.sandboxes.templates) ~= "table" then
         return nil
     end
-    local labels = base_labels(opts.project, opts.app_id, "sandbox")
+    local labels = names.base_labels(opts.project, opts.app_id, "sandbox")
     local port_set = {}
     local any_egress = false
     for _, tpl in pairs(deploy.sandboxes.templates) do

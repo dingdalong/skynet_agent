@@ -4,7 +4,7 @@ local json = require("cjson")
 describe("k8s_compiler", function()
     local digest_img = "registry.skynet-registry.svc:15000/agent@sha256:" .. string.rep("a", 64)
 
-    it("编译 Headless Service、Recreate Deployment（同步 Secret 版本注解）、单 PVC 与 Secret 比对", function()
+    it("编译 App Service、Recreate Deployment（同步 Secret 版本注解）、单 PVC 与 Secret 比对", function()
         local opts = {
             project = "skynet-agent",
             app_id = "agent",
@@ -41,9 +41,9 @@ describe("k8s_compiler", function()
         }
 
         local hash = compiler.app_hash("agent")
-        assert.are.equal("app-" .. hash .. ".skynet-agent-apps.svc", compiler.headless_host("agent", "skynet-agent-apps"))
+        assert.are.equal("app-" .. hash .. ".skynet-agent-apps.svc", compiler.app_host("agent", "skynet-agent-apps"))
 
-        local svc = compiler.headless_service(opts)
+        local svc = compiler.app_service(opts)
         assert.is_nil(svc.spec.clusterIP)
         assert.is_true(svc.spec.publishNotReadyAddresses)
         assert.are.equal(18090, svc.spec.ports[1].port)

@@ -1,5 +1,6 @@
 PROJECT_NAME := gateway
 IMAGE ?= skynet-gateway:local
+DEV_IMAGE_DEPS := template-dev-image
 
 include ../server_template/project.mk
 
