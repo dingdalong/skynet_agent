@@ -41,3 +41,11 @@ Verified · Seen: 1× (2026-11-09)
 秒级时间戳可能让同一秒更新的 stamp 与旧对象同龄。配置内容改变才强制重建，连续切换参数并检查实际编译。 [makefile](../../common/native/agent_runtime/makefile)
 
 Verified · Seen: 1× (2026-11-10)
+
+<a id="l-154"></a>
+
+### L-154 K8s `ValidatingAdmissionPolicy` 拦截 `pods/exec` 须拆分独立 `CONNECT` 规则
+
+`pods/exec` 的 `CONNECT` 准入上下文中 `object` 是 `PodExecOptions` 而非 `Pod`，若与 `CREATE/UPDATE` 合并进引用 `object.spec` 的策略会导致校验报错或失效。须将 `pods` 与 `pods/exec` 拆为两条独立 VAP（`exec` 按 `request.name.startsWith('sb-')` 校验）并在集群中分别实测拦截。 [admission-policy.yaml](../../deploy/k8s/base/admission-policy.yaml)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-08)

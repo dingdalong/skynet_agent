@@ -89,3 +89,11 @@ Verified · Seen: 2× (2026-12-02, 2026-12-08)
 macOS 使用 `kSecUseDataProtectionKeychain` 时，ad-hoc 签名无法稳定继承凭据与系统权限，需要 Apple Development 自动签名、声明 `keychain-access-groups`，并在外层封签前用 `EXPANDED_CODE_SIGN_IDENTITY` 签名嵌入 helper；iOS 模拟器构建传 `CODE_SIGNING_ALLOWED=NO` 会触发 `OSStatus -34018`，需改用模拟器 ad-hoc 签名（`CODE_SIGN_IDENTITY=-`、`CODE_SIGNING_REQUIRED=NO`）。 [macos.mjs](../../client/tooling/macos.mjs)、[ios.mjs](../../client/tooling/ios.mjs)、[copy-resources.mjs](../../client/tooling/copy-resources.mjs)
 
 Verified · Seen: 1× (2026-12-03)
+
+<a id="l-155"></a>
+
+### L-155 本机开 Fake-IP 模式 TUN 会触发全出网 `NetworkPolicy` 拦截模型与外网域名
+
+`NetworkPolicy` 与浏览器代理按 `isBlockedIp` 统一封禁 RFC 2544 网段 `198.18.0.0/15`；本机若开启 Fake-IP 模式 TUN，容器内 DNS 会把外网与模型域名解析为 `198.18.x.x` 导致出网报 `Connection refused`。本地开发应关闭 TUN 并由 `deploy/docker-build.sh`（`BUILD_PROXY=auto`）透传系统代理加速构镜像，或将代理 DNS 切为真实 IP 模式。 [docker-build.sh](../../deploy/docker-build.sh)、[k8s_compiler.lua](../../server/app_center/src/lualib/k8s_compiler.lua)、[proxy.mjs](../../server/agent/deploy/browser/proxy.mjs)
+
+Verified · Seen: 1× (2026-12-08)

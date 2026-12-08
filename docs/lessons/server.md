@@ -121,3 +121,35 @@ Verified · Seen: 1× (2026-12-07)
 Skynet `http.websocket.connect` 构造握手请求时把不含端口的 `host_addr` 填入 `Host`，导致开启 `Origin == Host` 同源校验时被 403 拒绝。集成测试客户端须默认把 URL authority 写入 `headers.Host` 以对齐真实浏览器与反向代理行为。 [gateway_socket.lua](../../server/server_template/tests/testkit/gateway_socket.lua)、[agent_gateway_probe.lua](../../server/tests/integration/agent_gateway_probe.lua)
 
 Verified · Seen: 1× (2026-12-07)
+
+<a id="l-150"></a>
+
+### L-150 Skynet `clustersender` 关闭断连对端前须先 `socket.shutdown`
+
+K8s Pod 被强杀后 Linux `conntrack` 不一定发 TCP RST，旧连接会停留在 `ESTABLISHED` 且滞留未确认发送缓冲；Skynet `socket.close` 在发送缓冲非空时不会触发 `SKYNET_SOCKET_TYPE_CLOSE`，导致 `changenode` 死锁。须在 `clustersender` 中包装 `socket.close` 先调用 `socket.shutdown` 走 `force_close`，并用单测与 K8s 强杀重建验证。 [clustersender.lua](../../server/server_template/src/clustersender.lua)、[cluster_order_spec.lua](../../server/server_template/tests/unit/cluster_order_spec.lua)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-151"></a>
+
+### L-151 K8s ClusterIP 0-endpoint 会令 `conntrack` 卡死 `connect()`，须限集群建连超时并保序启动
+
+K8s Service 暂无后端时首包 `SYN` 会生成未 DNAT 的 `conntrack` 条目，`kube-proxy` 返回的 `ICMP Port Unreachable` 在 Linux `SYN_SENT` 阶段属软错误，后续重试复用同一五元组跳过 `nat/PREROUTING` 卡死约 127 秒。`clustersender` 须对 `socket.open` 加有界超时（超时调 `driver.shutdown` 换源端口重试），核心 Service 开 `publishNotReadyAddresses: true`，部署脚本按 `app-center` 先行就绪顺序启动。 [clustersender.lua](../../server/server_template/src/clustersender.lua)、[app-center.yaml](../../deploy/k8s/base/app-center.yaml)、[start.sh](../../server/start.sh)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-152"></a>
+
+### L-152 K8s 应用 Service 使用 `ClusterIP` + `publishNotReadyAddresses` 避开 CoreDNS 30 秒缓存黑洞
+
+`k3s` 默认 CoreDNS 带 `cache 30`，若应用采用 `clusterIP: None`（Headless Service），Pod 重建换 IP 后网关和中心节点在缓存过期前最长 30 秒仍连向旧 Pod IP。应用改用稳定 `ClusterIP` 并开启 `publishNotReadyAddresses: true`，由 `kube-proxy` 百毫秒内刷新后端并在强杀/升级后验收零黑洞恢复。 [k8s_compiler.lua](../../server/app_center/src/lualib/k8s_compiler.lua)、[k8s_compiler_spec.lua](../../server/app_center/tests/unit/k8s_compiler_spec.lua)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-08)
+
+<a id="l-153"></a>
+
+### L-153 Lua `cjson` 编码 K8s 清单里的空数组须挂 `cjson.empty_array_mt`
+
+Lua 空表 `{}` 会被 `cjson.encode` 编码为 JSON 对象 `{}` 而非 `[]`，提交 `NetworkPolicy`（如 `ingress = {}`）时会被 K8s API 以 `expected list` 拒绝。对所有可能为空的清单数组字段显式挂载 `cjson.empty_array_mt` 并在单测断言 JSON 序列化结果。 [k8s_compiler.lua](../../server/app_center/src/lualib/k8s_compiler.lua)、[k8s_compiler_spec.lua](../../server/app_center/tests/unit/k8s_compiler_spec.lua)
+
+Verified · Seen: 1× (2026-12-08)
