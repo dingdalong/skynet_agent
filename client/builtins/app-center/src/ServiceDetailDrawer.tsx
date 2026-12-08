@@ -18,6 +18,7 @@ import {
     MetadataListItem,
     StatusDot,
     Text,
+    TextInput,
     VStack,
     useToast,
 } from "@astryxdesign/core";
@@ -26,11 +27,17 @@ import { CheckIcon, ClipboardDocumentIcon } from "@heroicons/react/24/outline";
 import { AppArtwork } from "./AppCenterViews";
 import {
     coverForApp,
+    formatMemoryMiB,
     formatPackageMeta,
+    missingRequiredSettings,
     serviceDisplayName,
     serviceStatusMeta,
-    type Service,
     type ClientPackage,
+    type DeploySummary,
+    type Service,
+    type SettingDef,
+    type SettingInput,
+    type SettingValue,
 } from "./presentation";
 
 function CopyableValue({
@@ -139,19 +146,154 @@ function PackageInfo({ client }: { client?: ClientPackage }) {
     );
 }
 
+function DeployInfo({ deploy }: { deploy?: DeploySummary }) {
+    if (!deploy) return null;
+    return (
+        <>
+            <MetadataListItem label="内存上限">
+                <Text hasTabularNumbers>
+                    {formatMemoryMiB(deploy.memory_mib)}
+                </Text>
+            </MetadataListItem>
+            <MetadataListItem label="外部网络">
+                {deploy.egress ? "允许出网" : "禁止出网"}
+            </MetadataListItem>
+            <MetadataListItem label="私有数据卷">
+                {deploy.volume_mount_path || "无"}
+            </MetadataListItem>
+        </>
+    );
+}
+
+function SettingField({
+    def,
+    saved,
+    draft,
+    cleared,
+    disabled,
+    onChange,
+    onToggleClear,
+}: {
+    def: SettingDef;
+    saved?: SettingValue;
+    draft?: string;
+    cleared?: boolean;
+    disabled: boolean;
+    onChange: (value: string) => void;
+    onToggleClear?: () => void;
+}) {
+    const label = def.title ? `${def.title}（${def.key}）` : def.key;
+    const isSecret = Boolean(def.secret);
+    const hasSaved = Boolean(saved?.configured);
+    const value =
+        draft !== undefined
+            ? draft
+            : !isSecret && hasSaved && !cleared
+              ? (saved?.value ?? "")
+              : "";
+    const placeholder = isSecret
+        ? hasSaved && !cleared
+            ? "已配置，留空保持不变"
+            : "请输入机密参数值"
+        : def.default_value
+          ? `默认值：${def.default_value}`
+          : "请输入参数值";
+    const description = isSecret
+        ? cleared
+            ? "保存后将清除已存储的机密值。"
+            : hasSaved
+              ? "已保存机密值，输入新值可覆盖；不会回显明文。"
+              : "机密参数，保存后不再回显明文。"
+        : cleared
+          ? def.default_value
+              ? `保存后将恢复默认值 ${def.default_value}。`
+              : "保存后将清除已配置值。"
+          : def.default_value
+            ? `未配置时使用默认值 ${def.default_value}。`
+            : undefined;
+    const canClear =
+        Boolean(onToggleClear) &&
+        hasSaved &&
+        (!def.required || Boolean(def.default_value));
+
+    return (
+        <VStack gap={1.5} width="100%">
+            <TextInput
+                label={label}
+                type={isSecret ? "password" : "text"}
+                autoComplete={isSecret ? "new-password" : "off"}
+                autoCapitalize="none"
+                hasAutoCorrect={false}
+                hasSpellCheck={false}
+                isRequired={Boolean(def.required)}
+                isDisabled={disabled}
+                placeholder={placeholder}
+                description={description}
+                value={value}
+                onChange={onChange}
+            />
+            {canClear && (
+                <HStack hAlign="end" width="100%">
+                    <Button
+                        size="sm"
+                        variant="ghost"
+                        label={
+                            cleared
+                                ? "取消清除"
+                                : isSecret
+                                  ? "清除密钥"
+                                  : "恢复默认"
+                        }
+                        isDisabled={disabled}
+                        onClick={onToggleClear}
+                    />
+                </HStack>
+            )}
+        </VStack>
+    );
+}
+
+function buildSettingInputs(
+    defs: SettingDef[],
+    drafts: Record<string, string>,
+    clears: Record<string, boolean>,
+): SettingInput[] {
+    const inputs: SettingInput[] = [];
+    for (const def of defs) {
+        if (clears[def.key]) {
+            inputs.push({ key: def.key, clear: true });
+            continue;
+        }
+        if (!Object.hasOwn(drafts, def.key)) continue;
+        const raw = drafts[def.key];
+        if (def.secret) {
+            if (raw !== "") inputs.push({ key: def.key, value: raw });
+        } else {
+            inputs.push({ key: def.key, value: raw });
+        }
+    }
+    return inputs;
+}
+
 export function ServiceDetailDrawer({
     service,
     busy,
     onClose,
     onToggleEnabled,
     onReview,
+    onSaveSettings,
     onRequestRemove,
 }: {
     service: Service | null;
     busy: boolean;
     onClose: () => void;
     onToggleEnabled: (service: Service, enable: boolean) => void;
-    onReview: (service: Service, approve: boolean) => void;
+    onReview: (
+        service: Service,
+        approve: boolean,
+        settings?: SettingInput[],
+    ) => void;
+    onSaveSettings: (service: Service, settings: SettingInput[]) => void;
     onRequestRemove: (service: Service) => void;
 }) {
     const [cached, setCached] = useState<Service | null>(service);
@@ -160,9 +302,47 @@ export function ServiceDetailDrawer({
     }, [service]);
 
     const active = service ?? cached;
+    const [reviewDrafts, setReviewDrafts] = useState<Record<string, string>>(
+        {},
+    );
+    const [editDrafts, setEditDrafts] = useState<Record<string, string>>({});
+    const [editClears, setEditClears] = useState<Record<string, boolean>>({});
+
+    const pendingKey = `${active?.app_id ?? ""}:${active?.pending?.request_id ?? ""}`;
+    useEffect(() => {
+        setReviewDrafts({});
+    }, [pendingKey]);
+
+    const settingsKey = `${active?.app_id ?? ""}:${JSON.stringify(active?.settings ?? [])}`;
+    useEffect(() => {
+        setEditDrafts({});
+        setEditClears({});
+    }, [settingsKey]);
+
     const status = active ? serviceStatusMeta(active) : null;
     const displayName = active ? serviceDisplayName(active) : "服务详情";
     const cover = active ? coverForApp(active.app_id) : undefined;
+    const savedByKey = new Map(
+        (active?.settings ?? []).map((item) => [item.key, item]),
+    );
+    const pendingDefs = active?.pending?.deploy?.settings ?? [];
+    const pendingMissing = active?.pending
+        ? missingRequiredSettings(
+              active.pending.deploy,
+              active.settings,
+              reviewDrafts,
+          )
+        : [];
+    const approvedDefs = active?.approved?.deploy?.settings ?? [];
+    const editMissing = active?.approved
+        ? missingRequiredSettings(
+              active.approved.deploy,
+              active.settings,
+              editDrafts,
+              editClears,
+          )
+        : [];
+    const editInputs = buildSettingInputs(approvedDefs, editDrafts, editClears);
 
     return (
         <Drawer
@@ -270,12 +450,57 @@ export function ServiceDetailDrawer({
                                                         toastLabel="镜像摘要"
                                                     />
                                                 </MetadataListItem>
+                                                <DeployInfo
+                                                    deploy={
+                                                        active.pending.deploy
+                                                    }
+                                                />
                                                 <PackageInfo
                                                     client={
                                                         active.pending.client
                                                     }
                                                 />
                                             </MetadataList>
+                                            {pendingDefs.length > 0 && (
+                                                <VStack gap={3} width="100%">
+                                                    <Heading level={4}>
+                                                        上架运行参数
+                                                    </Heading>
+                                                    {pendingDefs.map((def) => (
+                                                        <SettingField
+                                                            key={def.key}
+                                                            def={def}
+                                                            saved={savedByKey.get(
+                                                                def.key,
+                                                            )}
+                                                            draft={
+                                                                reviewDrafts[
+                                                                    def.key
+                                                                ]
+                                                            }
+                                                            disabled={busy}
+                                                            onChange={(value) =>
+                                                                setReviewDrafts(
+                                                                    (prev) => ({
+                                                                        ...prev,
+                                                                        [def.key]:
+                                                                            value,
+                                                                    }),
+                                                                )
+                                                            }
+                                                        />
+                                                    ))}
+                                                    {pendingMissing.length >
+                                                        0 && (
+                                                        <Banner
+                                                            status="warning"
+                                                            container="card"
+                                                            title="请先填齐必填参数"
+                                                            description={`缺少必填项：${pendingMissing.map((item) => item.title || item.key).join("、")}`}
+                                                        />
+                                                    )}
+                                                </VStack>
+                                            )}
                                             <HStack gap={2} hAlign="end">
                                                 <Button
                                                     label="拒绝"
@@ -289,9 +514,21 @@ export function ServiceDetailDrawer({
                                                     label="批准"
                                                     variant="primary"
                                                     isLoading={busy}
-                                                    isDisabled={busy}
+                                                    isDisabled={
+                                                        busy ||
+                                                        pendingMissing.length >
+                                                            0
+                                                    }
                                                     onClick={() =>
-                                                        onReview(active, true)
+                                                        onReview(
+                                                            active,
+                                                            true,
+                                                            buildSettingInputs(
+                                                                pendingDefs,
+                                                                reviewDrafts,
+                                                                {},
+                                                            ),
+                                                        )
                                                     }
                                                 />
                                             </HStack>
@@ -347,6 +584,103 @@ export function ServiceDetailDrawer({
                                     </MetadataListItem>
                                 </MetadataList>
 
+                                {active.approved && approvedDefs.length > 0 && (
+                                    <Card padding={4}>
+                                        <VStack gap={3} width="100%">
+                                            <Heading level={3}>
+                                                运行参数
+                                            </Heading>
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                            >
+                                                保存参数后，运行中的服务将自动重启以使新配置生效。
+                                            </Text>
+                                            {approvedDefs.map((def) => (
+                                                <SettingField
+                                                    key={def.key}
+                                                    def={def}
+                                                    saved={savedByKey.get(
+                                                        def.key,
+                                                    )}
+                                                    draft={editDrafts[def.key]}
+                                                    cleared={
+                                                        editClears[def.key]
+                                                    }
+                                                    disabled={
+                                                        busy || status.changing
+                                                    }
+                                                    onChange={(value) => {
+                                                        setEditClears(
+                                                            (prev) => ({
+                                                                ...prev,
+                                                                [def.key]: false,
+                                                            }),
+                                                        );
+                                                        setEditDrafts(
+                                                            (prev) => ({
+                                                                ...prev,
+                                                                [def.key]:
+                                                                    value,
+                                                            }),
+                                                        );
+                                                    }}
+                                                    onToggleClear={() => {
+                                                        setEditClears(
+                                                            (prev) => ({
+                                                                ...prev,
+                                                                [def.key]:
+                                                                    !prev[
+                                                                        def.key
+                                                                    ],
+                                                            }),
+                                                        );
+                                                        setEditDrafts(
+                                                            (prev) => {
+                                                                const next = {
+                                                                    ...prev,
+                                                                };
+                                                                delete next[
+                                                                    def.key
+                                                                ];
+                                                                return next;
+                                                            },
+                                                        );
+                                                    }}
+                                                />
+                                            ))}
+                                            {editMissing.length > 0 && (
+                                                <Banner
+                                                    status="warning"
+                                                    container="card"
+                                                    title="必填参数不能为空"
+                                                    description={`请填写：${editMissing.map((item) => item.title || item.key).join("、")}`}
+                                                />
+                                            )}
+                                            <HStack hAlign="end" width="100%">
+                                                <Button
+                                                    label="保存参数"
+                                                    variant="primary"
+                                                    isLoading={busy}
+                                                    isDisabled={
+                                                        busy ||
+                                                        status.changing ||
+                                                        editInputs.length ===
+                                                            0 ||
+                                                        editMissing.length > 0
+                                                    }
+                                                    onClick={() =>
+                                                        onSaveSettings(
+                                                            active,
+                                                            editInputs,
+                                                        )
+                                                    }
+                                                />
+                                            </HStack>
+                                        </VStack>
+                                    </Card>
+                                )}
+
                                 {active.approved && (
                                     <MetadataList
                                         title="已批准版本"
@@ -370,6 +704,9 @@ export function ServiceDetailDrawer({
                                                 toastLabel="镜像摘要"
                                             />
                                         </MetadataListItem>
+                                        <DeployInfo
+                                            deploy={active.approved.deploy}
+                                        />
                                         <PackageInfo
                                             client={active.approved.client}
                                         />

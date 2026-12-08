@@ -10,8 +10,6 @@ model_settings=$(sh "$server_root/tests/integration/daily_model_provider.sh" "$d
 daily_provider() { printf '%s\n' "$model_settings"; }
 export COMPOSE_PROJECT_NAME="skynet-test-live-$(date +%s)-$$"
 export AGENT_IMAGE="$COMPOSE_PROJECT_NAME-agent:test"
-MONGO_ROOT_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
-export MONGO_ROOT_PASSWORD
 compose() { docker compose "$@"; }
 run_in_dev_image() { sh "$server_root/tests/integration/run_in_dev_image.sh" "$@"; }
 probe() { run_in_dev_image integration/run_probe.sh "$@"; }
@@ -58,11 +56,11 @@ cleanup() {
     fi
     if [ "$ready" -eq 1 ]; then "$server_root/control.sh" stop || cleanup_failed=1; fi
     APP_PROJECT="$COMPOSE_PROJECT_NAME" docker compose -p "$COMPOSE_PROJECT_NAME-app-agent" \
-        -f server/agent/deploy/compose.yaml down --volumes || cleanup_failed=1
+        -f server/agent/deploy/compose.yaml down --volumes --remove-orphans || cleanup_failed=1
     docker image rm "$COMPOSE_PROJECT_NAME-agent-workspace:local" >/dev/null 2>&1 || true
     docker image rm "$COMPOSE_PROJECT_NAME-project-executor:local" >/dev/null 2>&1 || true
     docker image rm "$COMPOSE_PROJECT_NAME-agent-browser:local" >/dev/null 2>&1 || true
-    docker volume rm "${COMPOSE_PROJECT_NAME}_agent-work" >/dev/null 2>&1 || true
+    docker volume rm "${COMPOSE_PROJECT_NAME}_vol_agent" >/dev/null 2>&1 || true
     compose down --volumes --rmi local || cleanup_failed=1
     docker image rm "$AGENT_IMAGE" "$COMPOSE_PROJECT_NAME-app-agent:approved" >/dev/null 2>&1 || true
     rm -rf "$evidence"

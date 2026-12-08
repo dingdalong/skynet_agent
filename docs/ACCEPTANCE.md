@@ -43,7 +43,7 @@ flowchart TD
 | `make client-test` | 所选平台集成。Mac 覆盖原生 JSC、权限、安装和连接生命周期。 |
 | `make client-test PLATFORM=ios` | iPhone/iPad 模拟器、独立 JSC VM、移动权限、前后台和 WebKit 触控布局。 |
 | `make client-test PLATFORM=web` | 隔离的 Chromium 与夹具 Gateway，验证面板重载和登录恢复。 |
-| `make client-e2e` | 独立 Compose 项目的应用登记、路由、包分发、停用与恢复。需要 Docker socket 与宿主网络。 |
+| `make client-e2e` | 独立 Compose 项目的应用登记、随机 MongoDB 密码文件、`deploy.json` 校验与参数管理、路由、包分发、停用保留与下架彻底清除。需要 Docker socket 与宿主网络。 |
 | `make check-full` | 依次执行基础回归、服务端集成、跨应用验收。 |
 | `make build` / `make -C server build` | 构建两端或单独构建服务端镜像。Linux 默认客户端为 Web，Mac 默认为原生 App。 |
 | `make test-live` / `make -C server test-live` | 完整日常交付入口，或单独核对运行镜像、登录与历史分页。 |

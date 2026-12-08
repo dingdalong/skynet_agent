@@ -57,6 +57,18 @@
                     "size": { "id": 4, "type": "uint64" }
                   }
                 },
+                "AppCenterDeploySummary": {
+                  "fields": {
+                    "egress": { "id": 2, "type": "bool" },
+                    "memory_mib": { "id": 1, "type": "uint32" },
+                    "settings": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "AppCenterSettingDef"
+                    },
+                    "volume_mount_path": { "id": 3, "type": "string" }
+                  }
+                },
                 "AppCenterListReq": {
                   "fields": { "after_app_id": { "id": 1, "type": "string" } }
                 },
@@ -91,7 +103,12 @@
                   "fields": {
                     "app_id": { "id": 1, "type": "string" },
                     "approve": { "id": 3, "type": "bool" },
-                    "request_id": { "id": 2, "type": "string" }
+                    "request_id": { "id": 2, "type": "string" },
+                    "settings": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "AppCenterSettingInput"
+                    }
                   }
                 },
                 "AppCenterReviewRes": {
@@ -111,6 +128,11 @@
                     "last": { "id": 9, "type": "AppCenterVersion" },
                     "name": { "id": 2, "type": "string" },
                     "pending": { "id": 8, "type": "AppCenterVersion" },
+                    "settings": {
+                      "id": 12,
+                      "rule": "repeated",
+                      "type": "AppCenterSettingValue"
+                    },
                     "transition": { "id": 6, "type": "string" }
                   },
                   "reserved": [[3, 3]]
@@ -127,10 +149,50 @@
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
+                "AppCenterSettingDef": {
+                  "fields": {
+                    "default_value": { "id": 3, "type": "string" },
+                    "key": { "id": 1, "type": "string" },
+                    "required": { "id": 5, "type": "bool" },
+                    "secret": { "id": 4, "type": "bool" },
+                    "title": { "id": 2, "type": "string" }
+                  }
+                },
+                "AppCenterSettingInput": {
+                  "fields": {
+                    "clear": { "id": 3, "type": "bool" },
+                    "key": { "id": 1, "type": "string" },
+                    "value": { "id": 2, "type": "string" }
+                  }
+                },
+                "AppCenterSettingValue": {
+                  "fields": {
+                    "configured": { "id": 3, "type": "bool" },
+                    "key": { "id": 1, "type": "string" },
+                    "value": { "id": 2, "type": "string" }
+                  }
+                },
+                "AppCenterSettingsSetReq": {
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "settings": {
+                      "id": 2,
+                      "rule": "repeated",
+                      "type": "AppCenterSettingInput"
+                    }
+                  }
+                },
+                "AppCenterSettingsSetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AppCenterVersion": {
                   "fields": {
                     "accepted": { "id": 5, "type": "bool" },
                     "client": { "id": 7, "type": "AppCenterClientPackage" },
+                    "deploy": { "id": 8, "type": "AppCenterDeploySummary" },
                     "image": { "id": 3, "type": "string" },
                     "image_id": { "id": 4, "type": "string" },
                     "name": { "id": 2, "type": "string" },

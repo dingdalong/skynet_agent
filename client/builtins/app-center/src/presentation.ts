@@ -18,6 +18,33 @@ export interface CatalogEntry {
     client?: ClientPackage;
 }
 
+export interface SettingDef {
+    key: string;
+    title: string;
+    default_value?: string;
+    secret?: boolean;
+    required?: boolean;
+}
+
+export interface DeploySummary {
+    memory_mib?: number;
+    egress?: boolean;
+    volume_mount_path?: string;
+    settings?: SettingDef[];
+}
+
+export interface SettingValue {
+    key: string;
+    value?: string;
+    configured?: boolean;
+}
+
+export interface SettingInput {
+    key: string;
+    value?: string;
+    clear?: boolean;
+}
+
 export interface ServiceVersion {
     name: string;
     request_id: string;
@@ -26,6 +53,7 @@ export interface ServiceVersion {
     accepted: boolean;
     reviewer: string;
     client?: ClientPackage;
+    deploy?: DeploySummary;
 }
 
 export interface Service {
@@ -39,6 +67,7 @@ export interface Service {
     last?: ServiceVersion;
     desired: boolean;
     can_set_enabled: boolean;
+    settings?: SettingValue[];
 }
 
 export interface Directory {
@@ -132,6 +161,48 @@ export function shortImageId(imageId?: string): string {
     if (match) return `${match[1]}:${match[2]}`;
     if (trimmed.length > 24) return `${trimmed.slice(0, 21)}…`;
     return trimmed;
+}
+
+export function formatMemoryMiB(memoryMiB?: number): string {
+    if (!memoryMiB || memoryMiB <= 0) return "默认 (512 MiB)";
+    if (memoryMiB >= 1024 && memoryMiB % 1024 === 0) {
+        return `${memoryMiB / 1024} GiB`;
+    }
+    return `${memoryMiB} MiB`;
+}
+
+export function missingRequiredSettings(
+    deploy?: DeploySummary,
+    saved: SettingValue[] = [],
+    drafts: Record<string, string> = {},
+    clears: Record<string, boolean> = {},
+): SettingDef[] {
+    const defs = deploy?.settings ?? [];
+    if (!defs.length) return [];
+    const savedByKey = new Map(saved.map((item) => [item.key, item]));
+    return defs.filter((def) => {
+        if (!def.required) return false;
+        const cleared = clears[def.key] === true;
+        const hasDraft = Object.hasOwn(drafts, def.key);
+        const draft = drafts[def.key] ?? "";
+        const stored = savedByKey.get(def.key);
+        if (def.secret) {
+            if (draft !== "") return false;
+            if (!cleared && stored?.configured) return false;
+            return true;
+        }
+        if (hasDraft) return draft === "";
+        if (cleared) return !(def.default_value ?? "");
+        if (stored?.configured) return (stored.value ?? "") === "";
+        return !(def.default_value ?? "");
+    });
+}
+
+export function hasPendingMissingRequired(service: Service): boolean {
+    return (
+        missingRequiredSettings(service.pending?.deploy, service.settings)
+            .length > 0
+    );
 }
 
 function tokenizeQuery(query: string): string[] {

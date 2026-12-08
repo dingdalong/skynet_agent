@@ -19,8 +19,7 @@ bench-gateway: dev-image
 	@$(DEV_RUN) --network none \
 		-e SKYNET_CFG_OVERRIDE=./tests/bench/override.lua \
 		-e CLUSTER_KEY_FILE=/tmp/bench.key \
-		-e MONGO_ROOT_PASSWORD=bench-secret-password \
 		-e APP_CENTER_PORT=19982 \
 		-e GATEWAY_CLUSTER_PORT=19982 \
 		"$(DEV_IMAGE)" \
-		sh -ec 'echo "ENV: $$(uname -s) $$(uname -m), nproc=$$(nproc)"; ../server_template/3rd/skynet/skynet ./tests/bench/router.config'
+		sh -ec 'umask 077; printf "%s\n" bench-secret-password >/tmp/mongo-root.password; export MONGO_ROOT_PASSWORD_FILE=/tmp/mongo-root.password; echo "ENV: $$(uname -s) $$(uname -m), nproc=$$(nproc)"; ../server_template/3rd/skynet/skynet ./tests/bench/router.config'

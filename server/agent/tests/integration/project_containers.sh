@@ -6,7 +6,7 @@ APP_PROJECT="skynet-test-work-$(openssl rand -hex 5)"
 APP_IMAGE=${1:?需要 Agent 测试镜像}
 export APP_PROJECT APP_IMAGE
 app="$APP_PROJECT-app-agent"
-volume="${APP_PROJECT}_agent-work"
+volume="${APP_PROJECT}_vol_agent"
 tmp=$(mktemp -d)
 blocker=
 compose() { docker compose -p "$app" -f server/agent/deploy/compose.yaml "$@"; }
@@ -16,7 +16,7 @@ cleanup() {
     trap - EXIT
     if [ "$result" -ne 0 ]; then compose logs --tail=25 project-executor >&2 || true; fi
     if [ -n "$blocker" ]; then docker rm "$blocker" >/dev/null 2>&1 || true; fi
-    compose down --volumes
+    compose down --volumes --remove-orphans
     docker volume rm "$volume" >/dev/null 2>&1 || true
     docker image rm "$APP_PROJECT-agent-workspace:local" >/dev/null 2>&1 || true
     docker image rm "$APP_PROJECT-project-executor:local" >/dev/null 2>&1 || true
@@ -89,10 +89,10 @@ shell_task() {
 }
 
 printf '跨应用验收运行器 %s 测试项目 %s 子项目 %s\n' "${SKYNET_E2E_RUNNER:--}" "${COMPOSE_PROJECT_NAME:--}" "$APP_PROJECT" >&2
-docker volume create "$volume" >/dev/null
+docker volume create --label "io.skynet.project=$APP_PROJECT" --label "io.skynet.app=agent" "$volume" >/dev/null
 make -C server/agent APP_PROJECT="$APP_PROJECT" build-agent-workspace build-project-executor >/dev/null
-jq -n --arg fixture "$PWD/server/agent/tests/integration/" \
-    '{services:{agent:{entrypoint:["sleep","infinity"],volumes:[("tool_process.config","tool_process_probe.lua") as $f | $fixture+$f+":/opt/skynet/server/agent/tests/integration/"+$f+":ro"]}}}' \
+jq -n --arg fixture "$PWD/server/agent/tests/integration/" --arg vol "$volume" \
+    '{services:{agent:{entrypoint:["sleep","infinity"],volumes:[($vol+":/work"), (("tool_process.config","tool_process_probe.lua") as $f | $fixture+$f+":/opt/skynet/server/agent/tests/integration/"+$f+":ro")]}},volumes:{($vol):{external:true}}}' \
     >"$tmp/fixture.json"
 compose -f "$tmp/fixture.json" up -d --wait --no-build
 

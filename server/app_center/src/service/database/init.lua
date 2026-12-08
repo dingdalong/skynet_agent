@@ -13,6 +13,7 @@ Database.initial_collection = "app_center"
 Database.commands = setmetatable({
     provision = true,
     revoke = true,
+    drop_database = true,
 }, { __index = Base.commands })
 
 local function user_info(db, username)
@@ -78,6 +79,13 @@ function Database:revoke(context, name)
         local result = users:runCommand("dropUser", name, "writeConcern", { w = 1, j = true })
         assert(result.ok == 1 and not result.writeConcernError, "撤销数据库账号失败")
     end
+    return true
+end
+
+function Database:drop_database(context, name)
+    app_users(self, context, name)
+    local result = self.client:getDB(name):runCommand("dropDatabase", 1, "writeConcern", { w = 1, j = true })
+    assert(result.ok == 1 and not result.writeConcernError, "删除应用数据库失败")
     return true
 end
 

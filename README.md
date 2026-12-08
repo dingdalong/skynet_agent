@@ -26,7 +26,7 @@ make install
 
 ### 3. 启动服务端并提交 Agent
 
-正式部署前请在环境变量中设置自己的 `MONGO_ROOT_PASSWORD`（已有数据卷须继续使用原口令）。
+首次部署时，MongoDB 会自动生成高熵随机 `root` 密码并保存在 `mongo-secret` 命名卷中（`/mongo-secret/root.password`），App Center 与 Gateway 以只读挂载自动读取，无需手动配置密码环境变量。
 
 ```bash
 ./server/start.sh

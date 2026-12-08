@@ -486,4 +486,126 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(request_id, persisted.approved.request_id)
         assert.is_true(persisted.desired)
     end)
+
+    it("审批缺必填参数时在 retain 前拒绝；填齐后批准，修改参数触发重启且下架删库清参数", function()
+        local request_id = string.rep("e", 32)
+        local calls, persisted = {}, nil
+        local deploy = {
+            schema_version = 1,
+            memory_mib = 512,
+            egress = true,
+            volume_mount_path = "/work",
+            settings = {
+                { key = "API_KEY", title = "上游密钥", secret = true, required = true },
+                { key = "MODE", title = "模式", default_value = "safe", secret = false, required = false },
+            },
+        }
+        local scope = Scope.new({
+            skynet = { now = function() return 100 end },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                manage = function(_, action)
+                    calls[#calls + 1] = "manage:" .. action
+                    return { exit_code = 0 }
+                end,
+                start = function(_, app)
+                    calls[#calls + 1] = "start"
+                    app.enabled, app.address = true, 42
+                end,
+                stop = function(_, app)
+                    calls[#calls + 1] = "stop"
+                    app.enabled, app.address = false, nil
+                end,
+            },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["skynet.crypt"] = {},
+            ["skynet.cluster"] = {},
+            ["network.nodes"] = {},
+            ["etc.cfg"] = config,
+            log = { info = function() end, failure = function() end },
+            rpc = {
+                call_no_timeout = function(_, command, arg)
+                    calls[#calls + 1] = command .. ":" .. tostring(arg)
+                    if command == "provision" then
+                        return error_code.succ, { name = "app_" .. arg, username = "app_" .. arg, password = "pw" }
+                    end
+                    return error_code.succ, true
+                end,
+                call_timeout = function(_, _, command, _, _, doc)
+                    if command == "replace_one" then persisted = doc end
+                    return error_code.succ, 1
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+        local center = require("app_center"):new()
+        center.codec:init("app-center")
+        center.apps["app-center"] = { enabled = true, version = "1.3.0" }
+        center.documents.demo = {
+            _id = "demo",
+            pending = {
+                request_id = request_id,
+                name = "Demo",
+                image = "demo:v1",
+                image_id = "sha256:1",
+                deploy = deploy,
+            },
+        }
+
+        -- 缺必填项在 retain 前被拦截
+        local denied = center:handle_request({ administrator = true, username = "admin" }, "AppCenterReviewReq", {
+            app_id = "demo",
+            request_id = request_id,
+            approve = true,
+        })
+        assert.are.equal(error_code.fail, denied.ret)
+        assert.matches("缺少必填参数: API_KEY", denied.error.message)
+        assert.same({}, calls)
+
+        -- 填齐必填项后批准成功，目录掩码不返回明文 secret
+        local approved = center:handle_request({ administrator = true, username = "admin" }, "AppCenterReviewReq", {
+            app_id = "demo",
+            request_id = request_id,
+            approve = true,
+            settings = { { key = "API_KEY", value = "super-secret" } },
+        })
+        assert.are.equal(error_code.succ, approved.ret)
+        assert.same({ "manage:retain", "provision:" .. request_id }, calls)
+        assert.are.equal("super-secret", persisted.settings.API_KEY)
+
+        local listed = center:handle_request({ administrator = true }, "AppCenterListReq", {})
+        assert.same({
+            { key = "API_KEY", value = "", configured = true },
+            { key = "MODE",    value = "", configured = false },
+        }, listed.services[2].settings)
+
+        -- 运行中修改参数自动停启生效
+        center:_reconcile("demo")
+        calls = {}
+        local updated = center:handle_request({ administrator = true }, "AppCenterSettingsSetReq", {
+            app_id = "demo",
+            settings = { { key = "MODE", value = "fast" } },
+        })
+        assert.are.equal(error_code.succ, updated.ret)
+        assert.same({ "stop", "start" }, calls)
+
+        -- 下架彻底删容器、撤销账号、删库并清空参数与 approved
+        calls = {}
+        local removed = center:handle_request({ administrator = true }, "AppCenterRemoveReq", { app_id = "demo" })
+        assert.are.equal(error_code.succ, removed.ret)
+        assert.same({
+            "stop",
+            "manage:remove",
+            "revoke:app_" .. request_id,
+            "drop_database:app_" .. request_id,
+        }, calls)
+        assert.is_nil(persisted.database)
+        assert.is_nil(persisted.approved)
+        assert.is_nil(persisted.settings)
+        assert.is_nil(persisted.secret_keys)
+    end)
 end)

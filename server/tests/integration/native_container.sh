@@ -67,18 +67,24 @@ case "$action" in
                 app_dir="$FIXTURE_DIR/server/agent"
                 schema="agent/schema.proto"
                 log_file="$FIXTURE_DIR/app.log"
+                if [ -f "$FIXTURE_DIR/agent-override.lua" ]; then
+                    cfg_override="$FIXTURE_DIR/agent-override.lua"
+                else
+                    cfg_override="tests/fixtures/config.lua"
+                fi
             else
                 app_dir="$FIXTURE_DIR/server/echo"
                 schema="echo.proto"
                 log_file="$FIXTURE_DIR/echo.log"
+                cfg_override="tests/fixtures/config.lua"
             fi
             ctrl_dir="$FIXTURE_DIR/ctrl-$app"
             mkdir -p "$ctrl_dir"
             # 脱离 process_launcher 进程组，模拟容器在后台独立存活。
             setsid sh -c '
                 cd "$1"
-                unset MONGO_ROOT_PASSWORD
-                export NODE_CONTROL_DIR="$2" SKYNET_CFG_OVERRIDE="tests/fixtures/config.lua"
+                unset MONGO_ROOT_PASSWORD MONGO_ROOT_PASSWORD_FILE
+                export NODE_CONTROL_DIR="$2" SKYNET_CFG_OVERRIDE="${10}"
                 export APP_DATABASE_CONFIG="$3" APP_ID="$4" APP_SCHEMA="$5" APP_REGISTRATION_KEY="$6"
                 status=0
                 ../server_template/3rd/skynet/skynet etc/config </dev/null >>"$7" 2>&1 &
@@ -88,7 +94,7 @@ case "$action" in
                 wait "$child" || status=$?
                 printf "%s\n" "$status" > "$9.tmp"
                 mv "$9.tmp" "$9"
-            ' _ "$app_dir" "$ctrl_dir" "$database" "$app" "$schema" "$key" "$log_file" "$state" "$exit_file" \
+            ' _ "$app_dir" "$ctrl_dir" "$database" "$app" "$schema" "$key" "$log_file" "$state" "$exit_file" "$cfg_override" \
                 </dev/null >/dev/null 2>&1 &
             attempt=0
             while [ ! -f "$state" ]; do

@@ -58,10 +58,10 @@ flowchart LR
 首次批准时，App Center 先用 Docker `retain` 保留待批镜像，再由本机 `.database` 按 `app_<request_id>` 确定性创建或刷新专属账号并验证建库（在目标库创建空集合 `_app_center`）。
 成功后，App Center 一次写入 `database` 和批准版本。创建或写回失败时申请仍待审，重试会幂等刷新同一账号并完成写入；拒绝审批时若该应用尚未绑定数据库，幂等撤销 `app_<request_id>` 残留账号。
 启动时 App Center 通过 0600 临时请求文件（子进程读后即删）与 Compose `-f -` 主服务覆盖层将凭据只交给主服务，业务节点从 `config.database` 获取连接参数。
-停用、重启和升级沿用原库。下架时撤销专属账号并保留旧库数据。重新批准时分配新库。
+停用、重启和升级保留原库、私有卷与已保存运行参数。下架经二次确认后彻底停止并移除关联容器与孤儿沙盒、撤销账号、删除专属数据库、按标签删除私有外部卷并清空运行参数（含密钥）。重新批准时分配新库与新卷。
 
 App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
-App Center 统一经 Docker Compose 启停全部应用：`<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（通过 `${APP_IMAGE}` 传入获批镜像 ID，仅向主服务叠加数据库与注册凭据，并统一主服务的容器名、平台标签和主机网络，外部卷由部署脚本或测试夹具预先创建）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。Agent 的清单留在 `server/agent/deploy/compose.yaml`，由根 `compose.yaml` 只读挂载给 App Center，并通过 `APP_ENVIRONMENT` 按 `app_id` 传入 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`AGENT_BLOCKED_TCP_PORTS` 与 `AGENT_STORAGE_LIMIT_MIB`。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），再停止伴随服务并回收临时项目容器。下架会移除该组的容器、网络和控制卷，保留项目工作卷。Gateway 只持有用户管理协议，由单实例 `.gateway` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
+App Center 统一经 Docker Compose 启停全部应用：提交镜像时从不启动的临时容器同步提取并白名单校验 `/opt/skynet/deploy.json`（单主容器内存上限、出网标记、最多一个私有卷 `<project>_vol_<app_id>` 与纯字符串 `settings`，支持 `secret` 与 `required`）；过渡期间 `<manifest_root>/<app_id>/compose.yaml` 存在时作为基础清单并叠加 `-f -` 主服务覆盖层（仅向 `compose.run` 进程传入 `APP_PROJECT` 与 `APP_IMAGE`，应用参数、私有卷挂载与数据库/注册凭据仅放进 `-f -` 覆盖层）；未挂载清单的应用在内存生成默认单服务 Compose 定义经 `-f -` 启停。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），再停止伴随服务。下架执行 `down --volumes --remove-orphans`、按标签删除外部私有卷并删库清参数。Gateway 只持有用户管理协议，由单实例 `.gateway` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
 
 应用中心和项目执行服务通过 Docker socket 使用 Docker Engine 和 Compose，封装位于 `server/server_template/src/lualib/docker/`。应用中心负责整组启停。项目执行服务用 Lua 串行分配容器，每条命令独立转发输入输出，并在命令结束时释放占用。执行服务和项目工具通过 LuaPOSIX 操作 Unix socket、交互终端和进程信号。Docker 构建时使用与运行时相同的 Lua 解释器及头文件编译这些绑定。
 

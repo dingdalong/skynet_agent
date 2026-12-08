@@ -1,5 +1,3 @@
-local app_environment = require("app_environment")
-
 local Schema = {}
 
 function Schema.env(loader)
@@ -24,13 +22,11 @@ function Schema.env(loader)
     local package_root = loader.env("CLIENT_PACKAGE_ROOT")
     local project = loader.env("APP_PROJECT")
     local manifest_root = loader.env("APP_MANIFEST_ROOT")
-    local raw_environment = loader.env("APP_ENVIRONMENT")
-    if package_root or project or manifest_root or raw_environment then
+    if package_root or project or manifest_root then
         env.app_center = {
             client_package_root = package_root,
             project = project,
             manifest_root = manifest_root,
-            app_environment = raw_environment and app_environment.parse(raw_environment) or nil,
         }
     end
     return env
@@ -46,7 +42,6 @@ function Schema.validate(config, loader)
         "服务器配置 app_center.project 无效"
     )
     loader.safe_absolute_path(center.manifest_root, "app_center.manifest_root")
-    app_environment.validate(center.app_environment)
 end
 
 return Schema

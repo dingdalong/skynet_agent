@@ -148,8 +148,8 @@ Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PRO
 
 ### 停用与下架
 
-- **停用后再启用**沿用原库和工作卷。Agent 恢复已保存的会话历史，不续跑被中断的任务。
-- **下架后再批准**会用新的空库。下架会结束在途任务、移除容器并撤销旧库账号，但保留旧库和工作卷。
+- **停用后再启用**保留数据库账号、库数据、私有数据卷及运行参数（含密钥）。Agent 恢复已保存的会话历史，不续跑被中断的任务。
+- **下架**经管理员二次确认后彻底清理：排空并删除关联容器与孤儿沙盒、撤销账号并删除专属数据库、按标签删除私有外部卷并清空所有已保存运行参数（含密钥）。重新上架批准后会分配全新的空库与新卷。
 
 Agent 的项目执行服务和临时容器如何协作，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
@@ -163,7 +163,7 @@ Agent 的项目执行服务和临时容器如何协作，见[工具执行与权�
 沿用基础镜像的工作目录 `/opt/skynet/server/app`，其中已带默认启动配置。将 `.proto` 放在 `../../common/proto/`，将应用入口放在 `src/service/<模块>/init.lua`，发布号写在 `VERSION`。模块名取 `app_id` 并将连字符换成下划线。构建时运行 `../server_template/bin/lua ../server_template/deploy/check_protocol.lua <app_id> <协议入口>` 与 `../server_template/bin/lua ../server_template/deploy/check_modules.lua`。
 Actor 提供 `handle_request`、`disconnect`、`drain`，通知通过本节点的 `app_endpoint.publish` 发送。客户端应用用自己的描述建立编解码器。完整示例在 `server/server_template/tests/fixtures/echo/`。
 
-在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，可选 `APP_INSTANCES` 指定 Actor 数量。所有应用统一由 App Center 经 Docker Compose 启停：若应用需要多容器编排，由部署方将受信任的 `compose.yaml` 只读挂载到 App Center 的 `<APP_MANIFEST_ROOT>/<app_id>/compose.yaml`，并在 `APP_ENVIRONMENT` 中按 `app_id` 提供附加环境变量；未挂载清单时在内存生成默认单服务 Compose 定义经 `-f -` 启停。清单中与 `app_id` 同名的服务是主服务，其容器名、平台标签和主机网络由 App Center 统一设置，权限限制在清单中声明。在运行 App Center 的部署机执行：
+在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，并通过可选的只读文件 `/opt/skynet/deploy.json`（白名单校验 `schemaVersion: 1`、`main.memoryMiB`、`main.egress`、`main.volume.mountPath` 及纯字符串 `settings`，支持 `title`、`default`、`secret`、`required`，禁止覆盖平台保留键）声明资源、单私有卷与运行参数；未携带 `deploy.json` 时按默认单容器（512 MiB、无卷、无参数）启停。在运行 App Center 的部署机执行：
 
 ```sh
 make -C server/server_template images
@@ -171,7 +171,7 @@ docker build -f server/server_template/Dockerfile --target echo-fixture -t skyne
 ./server/app_center/appctl submit --app-id echo --name Echo --image skynet-echo:local
 ```
 
-命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、镜像 ID 和可选客户端包后批准或拒绝。首次获批时分配专属库和账号，默认启用。更新审批期间原版本继续服务，批准后沿用原库和之前的启停选择。
+命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、镜像 ID、`deploy.json` 摘要和可选客户端包；若有必填运行参数需在审批页填齐后才能点击批准。首次获批时分配专属库和账号，默认启用；运行中修改参数会自动重启应用生效。更新审批期间原版本继续服务，批准后沿用原库、私有卷与既有参数。
 
 如需同时分发客户端，在构建应用镜像时把 `.skapp` 目录内容复制到 `/opt/skynet/client/`，确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载，前 12 位是界面显示的构建短码。
 提交时按 macOS 宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。

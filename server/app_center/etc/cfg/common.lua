@@ -26,7 +26,6 @@ defaults.app_center = {
     client_package_timeout_ticks = 4500,
     project = "skynet-agent",
     manifest_root = "/manifests",
-    app_environment = {},
 }
 
 return defaults

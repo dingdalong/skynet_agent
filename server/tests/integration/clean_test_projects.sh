@@ -26,8 +26,8 @@ trap 'exit 143' TERM
 inventory() {
     # 收集命令独立运行，Docker 查询失败时不能把空输出当作清理成功。
     docker ps -a --no-trunc --format '{{printf "container\t%s\t%s\t%s\t%s\t%s\t%s\t%s" .ID .State (.Label "com.docker.compose.project") (.Label "com.docker.compose.oneoff") (.Label "io.skynet.project") (.Label "io.skynet.project-executor") (.Label "io.skynet.test-project")}}' > "$tmp/raw"
-    docker network ls --no-trunc --format '{{printf "network\t%s\t%s" .ID (.Label "com.docker.compose.project")}}' >> "$tmp/raw"
-    docker volume ls --format '{{printf "volume\t%s\t%s" .Name (.Label "com.docker.compose.project")}}' >> "$tmp/raw"
+    docker network ls --no-trunc --format '{{printf "network\t%s\t%s\t%s" .ID (.Label "com.docker.compose.project") (.Label "io.skynet.project")}}' >> "$tmp/raw"
+    docker volume ls --format '{{printf "volume\t%s\t%s\t%s" .Name (.Label "com.docker.compose.project") (.Label "io.skynet.project")}}' >> "$tmp/raw"
     docker image ls --format '{{printf "image\t%s:%s" .Repository .Tag}}' >> "$tmp/raw"
 
     awk -F '\t' '
@@ -44,8 +44,11 @@ inventory() {
         }
         $1 == "network" || $1 == "volume" {
             if ($3 != "") emit(compose_owner($3), $1)
-            else if ($1 == "volume" && $2 ~ /_agent-work$/) {
-                owner = $2; sub(/_agent-work$/, "", owner); emit(owner, "volume")
+            if ($4 != "") emit($4, $1)
+            else if ($3 == "" && $1 == "volume" && ($2 ~ /_agent-work$/ || $2 ~ /_vol_[a-z0-9-]+$/)) {
+                owner = $2
+                sub(/(_agent-work|_vol_[a-z0-9-]+)$/, "", owner)
+                emit(owner, "volume")
             }
         }
         $1 == "image" {

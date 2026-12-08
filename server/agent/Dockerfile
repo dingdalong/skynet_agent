@@ -23,6 +23,7 @@ COPY common/proto/agent ../../common/proto/agent
 COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/
 COPY server/agent/etc ./etc
 COPY server/agent/src ./src
+COPY server/agent/deploy/deploy.json /opt/skynet/deploy.json
 COPY server/agent/VERSION ./VERSION
 RUN ../server_template/bin/lua ../server_template/deploy/check_protocol.lua agent agent/schema.proto \
     && ../server_template/bin/lua ../server_template/deploy/check_modules.lua

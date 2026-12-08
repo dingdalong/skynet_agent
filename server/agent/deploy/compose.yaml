@@ -12,8 +12,10 @@ services:
     labels:
       io.skynet.project: ${APP_PROJECT:-skynet-agent}
       io.skynet.app: agent
+    environment:
+      AGENT_TOOL_TCP_PORTS: ${AGENT_TOOL_TCP_PORTS:-53,80,443}
+      AGENT_BLOCKED_TCP_PORTS: ${AGENT_BLOCKED_TCP_PORTS:-18000,18081,18082,18083}
     volumes:
-      - agent-work:/work
       - project-control:/run/skynet-project:ro
   project-executor:
     image: ${APP_PROJECT:-skynet-agent}-project-executor:local
@@ -39,6 +41,3 @@ networks:
 volumes:
   project-control: {}
   browser-control: {}
-  agent-work:
-    external: true
-    name: ${APP_PROJECT:-skynet-agent}_agent-work

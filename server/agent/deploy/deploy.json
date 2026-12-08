@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "main": {
+    "memoryMiB": 512,
+    "egress": true,
+    "volume": {
+      "mountPath": "/work"
+    }
+  },
+  "settings": {
+    "APP_INSTANCES": {
+      "title": "实例数",
+      "default": "2"
+    },
+    "AGENT_STORAGE_LIMIT_MIB": {
+      "title": "云端存储上限 (MiB)",
+      "default": "10240"
+    }
+  }
+}

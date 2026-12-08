@@ -72,18 +72,15 @@ local function operate()
         if image_id and image_id ~= "" then
             values.APP_IMAGE = image_id
         end
-        for key, value in pairs(app_env) do
-            values[key] = value
-        end
         return values
     end
 
-    -- 统一走 docker compose 启停；数据库与注册凭据仅放进 -f - 的主服务覆盖层，不进入进程环境变量。
-    local function start_compose(image_id, container_labels, env)
+    -- 统一走 docker compose 启停；settings 与数据库/注册凭据仅放进 -f - 的主服务覆盖层，不进入进程环境变量。
+    local function start_compose(image_id, container_labels, env, options)
         local values = compose_environment(image_id)
         local overlay = manifest
-            and AppEnvironment.main_service_overlay(app, name, container_labels, image_id, env)
-            or AppEnvironment.default_compose(app, name, container_labels, image_id, env)
+            and AppEnvironment.main_service_overlay(app, name, container_labels, image_id, env, options)
+            or AppEnvironment.default_compose(app, name, container_labels, image_id, env, options)
         local input = json.encode(overlay)
         assert(
             compose.run(name, manifest, { "up", "-d", "--no-build", "--pull", "never", "--wait", app }, input, values),
@@ -104,6 +101,16 @@ local function operate()
 
     if action == "start" then
         local database = assert(type(req.database) == "table" and req.database, "缺少应用数据库配置")
+        local deploy = type(req.deploy) == "table" and req.deploy or nil
+        local mount_path = deploy and type(deploy.volume_mount_path) == "string"
+            and deploy.volume_mount_path ~= "" and deploy.volume_mount_path or nil
+        local memory_mib = deploy and math.tointeger(deploy.memory_mib) or nil
+        local volume_opt
+        if mount_path then
+            local vol_name = project .. "_vol_" .. app
+            engine.ensure_volume(vol_name, labels)
+            volume_opt = { name = vol_name, mount_path = mount_path }
+        end
         local env = {
             APP_ID = app,
             APP_CENTER_PORT = assert(os.getenv("APP_CENTER_PORT")),
@@ -115,10 +122,14 @@ local function operate()
         for key in pairs(env) do env_keys[#env_keys + 1] = key end
         table.sort(env_keys)
         local expected_env_keys = table.concat(env_keys, ",")
+        local expected_mount = mount_path or ""
+        local expected_memory = tostring(memory_mib or "")
         local container_labels = {
             ["io.skynet.project"] = project,
             ["io.skynet.app"] = app,
             ["io.skynet.env-keys"] = expected_env_keys,
+            ["io.skynet.volume-mount"] = expected_mount,
+            ["io.skynet.memory-mib"] = expected_memory,
         }
         local id = engine.image_id(image)
         if record then
@@ -126,6 +137,8 @@ local function operate()
             local same = record.Image == id
                 and record.Config.Labels["com.docker.compose.project"] == name
                 and record.Config.Labels["io.skynet.env-keys"] == expected_env_keys
+                and (record.Config.Labels["io.skynet.volume-mount"] or "") == expected_mount
+                and (record.Config.Labels["io.skynet.memory-mib"] or "") == expected_memory
             for key, value in pairs(env) do same = same and current[key] == value end
             -- JSON 对象的键顺序独立于数据库配置是否变更。
             local ok_db, previous = pcall(json.decode, current.APP_DATABASE_CONFIG or "")
@@ -147,7 +160,7 @@ local function operate()
         end
         env.APP_REGISTRATION_KEY = env.APP_REGISTRATION_KEY or registration_key()
         env.APP_DATABASE_CONFIG = env.APP_DATABASE_CONFIG or json.encode(database)
-        start_compose(id, container_labels, env)
+        start_compose(id, container_labels, env, { volume = volume_opt, memory_mib = memory_mib })
         return { key = env.APP_REGISTRATION_KEY }
     end
 
@@ -176,14 +189,29 @@ local function operate()
     end
 
     if action == "remove" then
-        if manifest or record then
+        local has_compose = manifest ~= nil
+            or record ~= nil
+            or #(engine.list({ ["com.docker.compose.project"] = name }) or {}) > 0
+        if has_compose then
             local values = compose_environment(image)
-            assert(compose.run(name, manifest, { "down", "--volumes" }, nil, values), "清理应用组失败")
+            assert(compose.run(name, manifest, { "down", "--volumes", "--remove-orphans" }, nil, values),
+                "清理应用组失败")
+        end
+        -- Docker Compose v2 只按 oneoff=False 识别孤儿；过渡期间 broker 创建的沙盒容器无该标签，需按项目标签兜底清干净再删卷。
+        for _, orphan in ipairs(engine.list({ ["com.docker.compose.project"] = name }) or {}) do
+            if orphan.Id then
+                engine.remove(orphan.Id, true, true, true)
+            end
         end
         local remaining = inspect()
         if remaining then
             assert(not remaining.State.Running, "应用仍在运行")
             engine.remove(remaining.Id, false, true)
+        end
+        for _, vol in ipairs(engine.list_volumes(labels)) do
+            if vol.Name then
+                engine.remove_volume(vol.Name, false, true)
+            end
         end
         return { exit_code = 0 }
     end

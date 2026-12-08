@@ -5,22 +5,18 @@
 
 ## 部署配置（compose.yaml）
 
-数据库连接与服务端口由根目录的 Compose 清单配置。正式部署在启动前设置独立的 MongoDB root 口令。已有数据卷每次启动都要提供原口令。带变量表达式的端口和口令可以用同名 shell 变量覆盖。
+数据库连接与服务端口由根目录的 Compose 清单配置。MongoDB 首次初始化时自动在 `mongo-secret` 卷中生成高熵随机 `root` 密码文件（`/mongo-secret/root.password`，权限 `0600`），App Center 与 Gateway 仅通过 `MONGO_ROOT_PASSWORD_FILE` 只读读取；带变量表达式的端口可以用同名 shell 变量覆盖。
 
 | 变量                   | 用途与可用值                                                                             |
 | ---------------------- | ---------------------------------------------------------------------------------------- |
 | `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent`；`skynet-test-` 前缀留给测试 |
-| `AGENT_STORAGE_LIMIT_MIB` | 所有账号统一适用的 Agent 默认云端存储上限，单位 MiB，默认 `10240`，范围 1–4294967295。经 `APP_ENVIRONMENT` 传给 Agent，每个账号分别统计用量。 |
 | `GATEWAY_PORT` | 主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | 两个基础节点的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
 | `MONGO_PORT` | MongoDB 在主机回环地址上的端口，默认 18083。Compose 部署中 Gateway 与 App Center 固定通过 `127.0.0.1` 连接。 |
-| `MONGO_ROOT_PASSWORD` | 实例管理员 `root` 的密码，认证库为 `admin`。Compose 将此密码提供给 MongoDB、Gateway 和 App Center。 |
-| `APP_MANIFEST_ROOT` | App Center 读取部署方 Compose 清单的只读目录，默认 `/manifests`。所有应用统一经 Docker Compose 启停；存在 `<manifest_root>/<app_id>/compose.yaml` 时以此为主清单并叠加主服务配置，不存在时在内存生成默认单服务 Compose 定义经 `-f -` 启停。 |
-| `APP_ENVIRONMENT` | 交给 App Center 的 JSON 对象，按 `app_id` 为对应应用注入附加环境变量（同时用于主服务环境和 Compose 变量插值），只放非机密配置。禁止覆盖平台保留键，也不能使用 `PATH`、`HOME` 及 `DOCKER_`、`COMPOSE_`、`LD_` 开头的变量，以免改变 App Center 执行的 Docker 命令。根 `compose.yaml` 默认将 `APP_INSTANCES`、`AGENT_TOOL_TCP_PORTS`、`AGENT_BLOCKED_TCP_PORTS` 与 `AGENT_STORAGE_LIMIT_MIB` 组装给 `agent`。 |
-| `APP_INSTANCES` | Agent 的 Actor 数量，范围 1–32。自定义应用可在镜像或 `APP_ENVIRONMENT` 中单独设置。 |
+| `APP_MANIFEST_ROOT` | App Center 读取部署方 Compose 清单的只读目录，默认 `/manifests`（阶段 1 过渡，供 Agent 伴随容器使用，阶段 2 移除）。应用自身能力与运行参数由镜像内 `/opt/skynet/deploy.json` 声明。 |
 | `AGENT_TOOL_TCP_PORTS` | 工作区容器与隔离浏览器允许连接的出站 TCP 端口，逗号分隔，默认 `53,80,443`。禁止包含 `AGENT_BLOCKED_TCP_PORTS` 中的平台内部端口。 |
-| `AGENT_BLOCKED_TCP_PORTS` | 工作区沙箱与隔离浏览器禁止访问的平台内部 TCP 端口，逗号分隔。默认自动跟随 `18000` 及部署时的 `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT`、`MONGO_PORT`（默认 `18000,18081,18082,18083`）。 |
+| `AGENT_BLOCKED_TCP_PORTS` | 工作区沙箱与隔离浏览器禁止访问的平台内部 TCP 端口，逗号分隔，默认 `18000,18081,18082,18083`。 |
 
 ### 进程和镜像环境变量
 
@@ -30,6 +26,7 @@
 | --- | --- |
 | `GATEWAY_HOST` | Gateway 的监听地址，未设置时为 `127.0.0.1`。日常 Compose 使用回环监听。 |
 | `MONGO_HOST` | 平台节点连接 MongoDB 的地址，默认 `127.0.0.1`。 |
+| `MONGO_ROOT_PASSWORD_FILE` | 平台节点（Gateway、App Center）读取 MongoDB `root` 密码的文件路径，默认在 `compose.yaml` 中指向 `/mongo-secret/root.password`（读取时去掉末尾换行）。 |
 | `CLUSTER_KEY_FILE` | Gateway 和 App Center 使用的共享密钥文件，默认 `/cluster/gateway.key`。 |
 | `APP_PROJECT` | App Center 归属的平台 Compose 项目名，由根 `compose.yaml` 从 `COMPOSE_PROJECT_NAME` 传入，默认 `skynet-agent`。 |
 | `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages`。 |
@@ -39,7 +36,7 @@
 | `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua`。 |
 | `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp`。同容器运行多节点时各自指定独立目录。 |
 | `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `debug_console`，仅供测试与排查使用。 |
-| `SSL_CERT_FILE`、`SSL_CERT_DIR` | OpenSSL 根证书文件或目录路径。Agent 发起 HTTPS 模型请求时默认校验系统根证书；对接自建私有 CA 模型网关时，可将私有根证书打入 Agent 镜像的系统信任库，或在 `APP_ENVIRONMENT` 中为 `agent` 设置这两个变量指向挂载的根证书文件/目录。 |
+| `SSL_CERT_FILE`、`SSL_CERT_DIR` | OpenSSL 根证书文件或目录路径。Agent 发起 HTTPS 模型请求时默认校验系统根证书；对接自建私有 CA 模型网关时，可将私有根证书打入 Agent 镜像的系统信任库，或在镜像 `/opt/skynet/deploy.json` 的 `settings` 中声明后于应用中心配置。 |
 
 ## 配置加载顺序
 
@@ -66,15 +63,14 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | `app_center.user_authdb`            | 业务应用专属账号的 MongoDB 认证库，默认 `app_credentials` |
 | `app_center.client_package_root`    | 客户端包存储的安全绝对路径，默认 `/client-packages`，由 `CLIENT_PACKAGE_ROOT` 提供 |
 | `app_center.client_package_timeout_ticks` | 100–12000 的整数；客户端包归档提取截止时间 |
-| `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供 |
-| `app_center.app_environment`        | 按 `app_id` 映射的环境变量对象，由 `APP_ENVIRONMENT` 提供，禁止覆盖平台保留键 |
-| `application.instances`             | 每个应用节点的业务实例数，范围 1–32。环境变量 `APP_INSTANCES` 优先于覆盖配置文件 |
+| `app_center.manifest_root`          | 安全绝对路径，默认 `/manifests`，由 `APP_MANIFEST_ROOT` 提供（过渡至阶段 2） |
+| `application.instances`             | 每个应用节点的业务实例数，范围 1–32。可在镜像 `/opt/skynet/deploy.json` 的 `settings` 声明 `APP_INSTANCES` 并在应用中心调整 |
 | `agent_gateway.handshake_timeout_ticks` | 正整数；HTTP 请求头读取超时时间 |
 
-平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷持久保存数据和账号。首次初始化时，MongoDB 用 `MONGO_ROOT_PASSWORD` 创建实例管理员。复用已有数据卷时填写该账号的当前密码，改密时同步更新 MongoDB 和启动环境。`cluster-key` 卷供 App Center 和 Gateway 使用，`client-packages` 卷供 App Center 持久化待审和已批准的客户端包。
+平台 Compose 项目运行 MongoDB、App Center 和 Gateway。MongoDB 使用 `mongo-data` 卷保存数据和账号，使用 `mongo-secret` 卷保存自动生成的随机 `root` 密码文件 `/mongo-secret/root.password`（若单删 `mongo-data` 会自动沿用已有密码文件重初始化；若保留 `mongo-data` 却删掉了密码文件，入口脚本会直接报错退出防止静默失配）。`cluster-key` 卷供 App Center 和 Gateway 使用，`client-packages` 卷供 App Center 持久化待审和已批准的客户端包。
 WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
-按 Agent 的 [Compose 清单](../server/agent/deploy/compose.yaml)（由根 `compose.yaml` 只读挂载到 App Center 的 `/manifests/agent/compose.yaml`），`<平台项目名>_agent-work` 外部卷由 `server/start.sh` 或测试夹具预先创建，挂载到 Agent 的 `/work`，下架后仍保留。`project-control` 卷用于 Agent 与项目执行服务之间的连接，`browser-control` 卷由执行器按浏览器实例分子目录挂载控制 socket，两者均随应用组移除。临时工作区与浏览器容器由执行器直连 Docker Engine API 按需创建，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+应用能力与运行参数由镜像内只读文件 `/opt/skynet/deploy.json` 声明（内存上限、是否出网、单私有卷挂载路径及纯字符串运行参数，支持 `secret` 与 `required`）：App Center 自动创建带标签的外部私有卷 `<平台项目名>_vol_<app_id>`，在「应用中心 → 服务管理」审批页填齐缺失必填项后才能批准，修改运行参数后运行中的应用自动重启生效。停用保留数据库、私有卷与参数；下架经管理员二次确认后彻底删容器、撤销账号、删库、按标签删私有卷并清空参数。Agent 过渡期间仍在 `/manifests/agent/compose.yaml` 保留 `project-executor` 及内部控制卷，私有工作卷已改为由 App Center 管理的 `<平台项目名>_vol_agent`，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
 业务容器的数据库连接由部署脚本经 `-f -` 主服务覆盖层通过 `APP_DATABASE_CONFIG` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和撤销专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
 
@@ -94,7 +90,7 @@ flowchart LR
 ```
 
 账号可由首次超级管理员注册、系统管理员创建，或在开放公开注册后由用户自行注册。Gateway 重启后，已注册账号仍保有同一个 `user_id`。
-用 Compass 查看所有库时，填写本机实例地址、用户名 `root`、认证库 `admin`，密码使用 `MONGO_ROOT_PASSWORD` 对应的值。
+用 Compass 查看所有库时，填写本机实例地址、用户名 `root`、认证库 `admin`，密码通过 `docker compose exec mongodb cat /mongo-secret/root.password` 获取。
 
 ### 模型与会话
 

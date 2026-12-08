@@ -1,5 +1,6 @@
 local engine = require("docker.engine")
 local command = require("docker.command")
+local deploy_manifest = require("deploy.deploy_manifest")
 local store = require("app_center.client_package_store")
 local mkdtemp = require("posix.stdlib").mkdtemp
 local lfs = require("lfs")
@@ -315,6 +316,7 @@ function M.cleanup(project, id, root, extract_id)
         local tmp = store.temp_root(root)
         store.remove_tree(tmp .. "/.stage-" .. extract_id)
         os.remove(tmp .. "/.archive-" .. extract_id)
+        os.remove(tmp .. "/.archive-" .. extract_id .. "-deploy")
     end
 end
 
@@ -332,6 +334,7 @@ function M.package(project, id, image, root, extract_id)
         stage = assert(mkdtemp(tmp .. "/.stage-XXXXXX"))
     end
     local archive = stage:gsub("/%.stage%-", "/.archive-", 1)
+    local deploy_archive = archive .. "-deploy"
     local keep_stage = false
     local container <close> = setmetatable({}, {
         __close = function(value)
@@ -341,6 +344,7 @@ function M.package(project, id, image, root, extract_id)
     local work <close> = setmetatable({}, {
         __close = function()
             os.remove(archive)
+            os.remove(deploy_archive)
             if not keep_stage then store.remove_tree(stage) end
         end
     })
@@ -348,12 +352,18 @@ function M.package(project, id, image, root, extract_id)
         Image = image_id, Labels = labels(project, id, extract_id), HostConfig = { NetworkMode = "none" },
     })
     container.id = assert(created.Id)
+    local deploy
+    if engine.archive(container.id, "/opt/skynet/deploy.json", deploy_archive, deploy_manifest.MAX_BYTES + 16384) then
+        deploy = deploy_manifest.extract(deploy_archive)
+    else
+        deploy = deploy_manifest.default()
+    end
     if not engine.archive(container.id, "/opt/skynet/client", archive, store.max_package + 4 * 1024 * 1024) then
-        return { image_id = image_id }
+        return { image_id = image_id, deploy = deploy }
     end
     local client = extract(archive, stage, id)
     keep_stage = true
-    return { image_id = image_id, client = client, stage = stage }
+    return { image_id = image_id, client = client, deploy = deploy, stage = stage }
 end
 
 return M

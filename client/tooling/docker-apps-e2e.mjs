@@ -62,9 +62,7 @@ const environment = {
     GATEWAY_PORT: String(gatewayPort),
     APP_CENTER_PORT: String(centerPort),
     MONGO_PORT: String(mongoPort),
-    MONGO_ROOT_PASSWORD: randomUUID(),
     GATEWAY_CLUSTER_PORT: String(clusterPort),
-    AGENT_STORAGE_LIMIT_MIB: "64",
 };
 const options = { cwd: root, env: environment, maxBuffer: 16 * 1024 * 1024 };
 const compose = (...args) =>
@@ -105,7 +103,8 @@ const mongo = async (script) =>
             "--eval",
             `
         const admin = db.getSiblingDB("admin");
-        if (!admin.auth("root", process.env.MONGO_INITDB_ROOT_PASSWORD).ok)
+        const rootPassword = require("fs").readFileSync("/mongo-secret/root.password", "utf8").trim();
+        if (!admin.auth("root", rootPassword).ok)
             throw Error("测试管理员登录失败");
         const apps = db.getSiblingDB("skynet_agent").app_center;
         const users = db.getSiblingDB("app_credentials");
@@ -191,6 +190,7 @@ async function until(check, label) {
     throw Error(`等待超时 ${label}`);
 }
 let socket;
+let orphanCid;
 try {
     await run("make", ["-C", "server/server_template", "images"], options);
     await compose("build", "gateway", "app-center");
@@ -236,7 +236,6 @@ try {
         if (line.startsWith("跨应用验收运行器 ")) console.error(line);
     });
     await browserTest;
-    await docker("volume", "create", `${project}_agent-work`);
     await compose("up", "-d", "--wait", "mongodb");
     await mongo(`
         db.getSiblingDB("skynet_agent").user.insertMany([
@@ -252,23 +251,11 @@ try {
             "--no-deps",
             "-T",
             "-e",
-            "MONGO_ROOT_PASSWORD=invalid-test-password",
+            "MONGO_ROOT_PASSWORD_FILE=/etc/hostname",
             "app-center",
         ),
         (error) =>
             /初始化服务失败: \.database/.test(error.stdout + error.stderr),
-    );
-    await assert.rejects(
-        compose(
-            "run",
-            "--rm",
-            "--no-deps",
-            "-T",
-            "-e",
-            'APP_ENVIRONMENT={"agent":{"APP_ID":"override"}}',
-            "app-center",
-        ),
-        (error) => /不能覆盖平台保留键/.test(error.stdout + error.stderr),
     );
     const connect = async (headers = {}) => {
         const origin = `127.0.0.1:${gatewayPort}`;
@@ -803,9 +790,15 @@ try {
             (await request("AppCenterSetReq", { app_id, enabled })).body.ret,
             1,
         );
-    const review = async (app_id, request_id, approve) =>
-        (await request("AppCenterReviewReq", { app_id, request_id, approve }))
-            .body;
+    const review = async (app_id, request_id, approve, settings) =>
+        (
+            await request("AppCenterReviewReq", {
+                app_id,
+                request_id,
+                approve,
+                ...(settings ? { settings } : {}),
+            })
+        ).body;
     const assertAgentAbsent = async () => {
         const result = await docker(
             "ps",
@@ -829,13 +822,27 @@ try {
     const agentRequest = await submit("agent", "Agent");
     const pendingAgent = (await list()).find((app) => app.app_id === "agent");
     assert.equal(pendingAgent.pending.request_id, agentRequest);
+    assert.equal(pendingAgent.pending.deploy.memory_mib, 512);
+    assert.equal(pendingAgent.pending.deploy.egress, true);
+    assert.equal(pendingAgent.pending.deploy.volume_mount_path, "/work");
+    assert.deepEqual(
+        pendingAgent.pending.deploy.settings.map((item) => item.key),
+        ["AGENT_STORAGE_LIMIT_MIB", "APP_INSTANCES"],
+    );
     assert.equal(pendingAgent.can_set_enabled, false);
     await assertAgentAbsent();
     assert.equal((await review("agent", agentRequest, false)).ret, 1);
     await assertAgentAbsent();
     const resubmission = await submit("agent", "Agent");
     assert.notEqual(resubmission, agentRequest);
-    assert.equal((await review("agent", resubmission, true)).ret, 1);
+    assert.equal(
+        (
+            await review("agent", resubmission, true, [
+                { key: "AGENT_STORAGE_LIMIT_MIB", value: "64" },
+            ])
+        ).ret,
+        1,
+    );
     const agentReady = async () =>
         (await request("AgentSnapshotReq")).body.ret === 1;
     await until(agentReady, "Agent 批准后就绪");
@@ -1391,6 +1398,43 @@ try {
     );
     assert.ok(agentEnv.includes("AGENT_STORAGE_LIMIT_MIB=64"));
     assert.ok(agentEnv.includes("AGENT_TOOL_TCP_PORTS=53,80,443"));
+    const agentVolLabels = JSON.parse(
+        (
+            await docker(
+                "volume",
+                "inspect",
+                "-f",
+                "{{json .Labels}}",
+                `${project}_vol_agent`,
+            )
+        ).stdout,
+    );
+    assert.equal(agentVolLabels["io.skynet.project"], project);
+    assert.equal(agentVolLabels["io.skynet.app"], "agent");
+    // 在应用主容器内用旧仓库默认密码登录 MongoDB root 必须失败。
+    await docker(
+        "exec",
+        container("agent"),
+        "../server_template/bin/lua",
+        "-e",
+        `
+        package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
+        package.path = "../server_template/src/lualib/?.lua;../server_template/3rd/skynet/lualib/?.lua;" .. package.path
+        local json = require("cjson")
+        local cfg = json.decode(assert(os.getenv("APP_DATABASE_CONFIG")))
+        assert(cfg.host == "127.0.0.1" and cfg.port == ${mongoPort})
+        `,
+    );
+    await mongo(`
+        const legacy = new Mongo("mongodb://127.0.0.1:27017").getDB("admin");
+        let denied = false;
+        try {
+            denied = legacy.auth("root", "df0ccd7295651ac94c1a9e01c1388abce77d7fe62257fa73404cd4dd340179ea").ok !== 1;
+        } catch (err) {
+            denied = err.code === 18;
+        }
+        if (!denied) throw Error("旧仓库默认 root 密码居然登录成功");
+    `);
     const executorCid = (
         await agentStack("ps", "-q", "project-executor")
     ).stdout.trim();
@@ -1976,9 +2020,11 @@ try {
     await mongo(`
         const doc = apps.findOne({_id: "echo"});
         const old = fixture.accounts.findOne({_id: "echo"});
-        if (doc.database || users.getUser(old.username) ||
-            db.getSiblingDB(old.name).isolation_probe.findOne({_id: "same-id"})?.owner !== "echo")
-            throw Error("旧库保留或账号撤销失败");
+        if (doc.database || doc.approved || doc.settings || users.getUser(old.username))
+            throw Error("下架后账号、批准状态或运行参数未清理");
+        const dbNames = db.adminCommand({ listDatabases: 1 }).databases.map((item) => item.name);
+        if (dbNames.includes(old.name))
+            throw Error("下架后未删除应用数据库");
         const auth = new Mongo("mongodb://127.0.0.1:27017").getDB("app_credentials");
         let denied;
         try {
@@ -2025,8 +2071,178 @@ try {
         withAccount,
         until,
     });
+    // 验证 deploy.json 白名单拦截、审批必填参数、secret 掩码、修改参数自动重启及下架彻底删卷删库删孤儿。
+    const badDeployBuild = docker(
+        "build",
+        "-t",
+        `${project}-echo:deploy-bad`,
+        "-",
+    );
+    badDeployBuild.child.stdin.end(
+        `FROM ${project}-echo:test\nRUN printf '%s\\n' '{"schemaVersion":1,"privileged":true}' >/opt/skynet/deploy.json\n`,
+    );
+    await badDeployBuild;
+    await assert.rejects(
+        submit("echo", "Echo Bad", `${project}-echo:deploy-bad`),
+        /不支持的字段|privileged/,
+    );
+    const settingsDeploy = JSON.stringify({
+        schemaVersion: 1,
+        main: {
+            memoryMiB: 256,
+            egress: false,
+            volume: { mountPath: "/data" },
+        },
+        settings: {
+            API_SECRET: { title: "上游密钥", secret: true, required: true },
+            ECHO_TAG: { title: "标签", default: "v1" },
+        },
+    });
+    const goodDeployBuild = docker(
+        "build",
+        "-t",
+        `${project}-echo:deploy-good`,
+        "-",
+    );
+    goodDeployBuild.child.stdin.end(
+        `FROM ${project}-echo:test\nRUN printf '%s\\n' '${settingsDeploy}' >/opt/skynet/deploy.json\n`,
+    );
+    await goodDeployBuild;
+    assert.equal(
+        (await request("AppCenterRemoveReq", { app_id: "echo" })).body.ret,
+        1,
+    );
+    const deployReq = await submit(
+        "echo",
+        "Echo Deploy",
+        `${project}-echo:deploy-good`,
+    );
+    const missingRequiredRes = await review("echo", deployReq, true);
+    assert.notEqual(missingRequiredRes.ret, 1);
+    assert.match(missingRequiredRes.error.message, /缺少必填参数: API_SECRET/);
+    assert.equal(
+        (
+            await review("echo", deployReq, true, [
+                { key: "API_SECRET", value: "s3cr3t-v1" },
+            ])
+        ).ret,
+        1,
+    );
+    await until(() => enabled("echo"), "带 deploy.json 与必填参数的 Echo 就绪");
+    const deployedEchoSvc = await echoService();
+    assert.deepEqual(deployedEchoSvc.settings, [
+        { key: "API_SECRET", value: "", configured: true },
+        { key: "ECHO_TAG", value: "", configured: false },
+    ]);
+    const echoEnvBefore = JSON.parse(
+        (
+            await docker(
+                "inspect",
+                "-f",
+                "{{json .Config.Env}}",
+                container("echo"),
+            )
+        ).stdout,
+    );
+    assert.ok(echoEnvBefore.includes("API_SECRET=s3cr3t-v1"));
+    assert.ok(echoEnvBefore.includes("ECHO_TAG=v1"));
+    await docker(
+        "exec",
+        container("echo"),
+        "sh",
+        "-c",
+        "echo persist-check >/data/marker.txt",
+    );
+    const echoCidBefore = (
+        await docker("inspect", "-f", "{{.Id}}", container("echo"))
+    ).stdout.trim();
+    assert.equal(
+        (
+            await request("AppCenterSettingsSetReq", {
+                app_id: "echo",
+                settings: [{ key: "ECHO_TAG", value: "v2" }],
+            })
+        ).body.ret,
+        1,
+    );
+    await until(async () => {
+        const cid = await docker("inspect", "-f", "{{.Id}}", container("echo"))
+            .then((r) => r.stdout.trim())
+            .catch(() => "");
+        return cid && cid !== echoCidBefore && (await enabled("echo"));
+    }, "修改运行参数后重启 Echo");
+    const echoEnvAfter = JSON.parse(
+        (
+            await docker(
+                "inspect",
+                "-f",
+                "{{json .Config.Env}}",
+                container("echo"),
+            )
+        ).stdout,
+    );
+    assert.ok(echoEnvAfter.includes("API_SECRET=s3cr3t-v1"));
+    assert.ok(echoEnvAfter.includes("ECHO_TAG=v2"));
+    assert.equal(
+        (
+            await docker("exec", container("echo"), "cat", "/data/marker.txt")
+        ).stdout.trim(),
+        "persist-check",
+    );
+    // 停用再启用保留卷与参数（含 secret）。
+    await set("echo", false);
+    await set("echo", true);
+    await until(() => enabled("echo"), "停用再启用 Echo");
+    assert.equal(
+        (
+            await docker("exec", container("echo"), "cat", "/data/marker.txt")
+        ).stdout.trim(),
+        "persist-check",
+    );
+    assert.equal(
+        (await request("AppCenterRemoveReq", { app_id: "echo" })).body.ret,
+        1,
+    );
+    await assert.rejects(
+        docker("volume", "inspect", `${project}_vol_echo`),
+        /no such volume/i,
+    );
+    // 下架 Agent 时即使存在挂载私有卷的孤儿沙盒容器，也经 --remove-orphans 一并清理并删除私有卷。
+    orphanCid = (
+        await docker(
+            "run",
+            "-d",
+            "--label",
+            `com.docker.compose.project=${container("agent")}`,
+            "--label",
+            "com.docker.compose.service=workspace",
+            "--label",
+            `io.skynet.test-project=${project}`,
+            "-v",
+            `${project}_vol_agent:/workspace`,
+            `${project}-agent-workspace:local`,
+        )
+    ).stdout.trim();
+    assert.ok(orphanCid);
+    assert.equal(
+        (await request("AppCenterRemoveReq", { app_id: "agent" })).body.ret,
+        1,
+    );
+    await assert.rejects(docker("inspect", orphanCid), /no such/i);
+    await assert.rejects(
+        docker("volume", "inspect", `${project}_vol_agent`),
+        /no such volume/i,
+    );
+    await mongo(`
+        const agentDoc = apps.findOne({_id: "agent"});
+        if (agentDoc.database || agentDoc.approved || agentDoc.settings)
+            throw Error("下架 Agent 后未彻底清除记录");
+        const dbNames = db.adminCommand({ listDatabases: 1 }).databases.map((item) => item.name);
+        if (dbNames.includes("${agentDb.name}"))
+            throw Error("下架 Agent 后未删除其专属数据库");
+    `);
     console.log(
-        "Docker 应用接入、数据库隔离与归档、审批恢复、通知、沙盒和容器启停通过",
+        "Docker 应用接入、随机密码文件、deploy.json、运行参数与下架彻底清除均已通过",
     );
 } catch (error) {
     console.error(
@@ -2035,22 +2251,30 @@ try {
     throw error;
 } finally {
     socket?.terminate();
+    if (orphanCid) await docker("rm", "-fv", orphanCid).catch(() => {});
     // 停止平台的自动恢复，再回收业务容器，避免边回收边被应用中心重建。
     await compose("down", "--volumes", "--rmi", "local");
-    await agentStack("down", "--volumes");
-    await docker("compose", "-p", container("echo"), "down", "--volumes").catch(
-        () => {},
-    );
+    await agentStack("down", "--volumes", "--remove-orphans").catch(() => {});
+    await docker(
+        "compose",
+        "-p",
+        container("echo"),
+        "down",
+        "--volumes",
+        "--remove-orphans",
+    ).catch(() => {});
     for (const id of ["agent", "echo"]) {
         await docker("rm", "-fv", container(id)).catch(() => {});
         await docker("image", "rm", `${project}-${id}:test`).catch(() => {});
         await docker("image", "rm", `${container(id)}:approved`).catch(
             () => {},
         );
+        await docker("volume", "rm", `${project}_vol_${id}`).catch(() => {});
     }
     await docker("image", "rm", `${project}-echo:missing`).catch(() => {});
     await docker("image", "rm", `${project}-echo:previous`).catch(() => {});
-    await docker("volume", "rm", `${project}_agent-work`).catch(() => {});
+    await docker("image", "rm", `${project}-echo:deploy-bad`).catch(() => {});
+    await docker("image", "rm", `${project}-echo:deploy-good`).catch(() => {});
     await docker("image", "rm", `${project}-agent-workspace:local`).catch(
         () => {},
     );

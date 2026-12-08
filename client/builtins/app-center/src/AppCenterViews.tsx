@@ -26,6 +26,7 @@ import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
 import {
     coverForApp,
     formatVersionBadge,
+    missingRequiredSettings,
     serviceDisplayName,
     serviceStatusMeta,
     shortImageId,
@@ -300,6 +301,12 @@ export function ServiceCard({
     const cover = coverForApp(service.app_id);
     const clientPkg = service.pending?.client ?? service.approved?.client;
     const clientVersion = clientPkg?.version?.trim();
+    const missingRequired = missingRequiredSettings(
+        service.pending?.deploy,
+        service.settings,
+    );
+    const needsInspect =
+        Boolean(service.pending?.client) || missingRequired.length > 0;
     const subtitleParts = [
         service.app_id,
         `${service.instances.toLocaleString("zh-CN")} 个实例`,
@@ -421,17 +428,13 @@ export function ServiceCard({
                             {service.pending && (
                                 <>
                                     <Button
-                                        label={
-                                            service.pending.client
-                                                ? "审核"
-                                                : "批准"
-                                        }
+                                        label={needsInspect ? "审核" : "批准"}
                                         variant="primary"
                                         size="sm"
                                         isLoading={rowBusy}
                                         isDisabled={busy}
                                         onClick={
-                                            service.pending.client
+                                            needsInspect
                                                 ? onInspect
                                                 : () => onReview(true)
                                         }
@@ -496,6 +499,13 @@ export function ServiceCard({
                                     摘要：
                                     {shortImageId(service.pending.image_id)}
                                 </Text>
+                                {missingRequired.length > 0 && (
+                                    <Text type="supporting" color="secondary">
+                                        需在服务详情中填齐{" "}
+                                        {missingRequired.length}{" "}
+                                        项必填运行参数后批准
+                                    </Text>
+                                )}
                             </VStack>
                         </Section>
                     )}

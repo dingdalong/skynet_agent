@@ -48,6 +48,7 @@ import {
     type Directory,
     type Service,
     type ServiceFilter,
+    type SettingInput,
     type StoreApp,
 } from "./presentation";
 import "../../../packages/tokens/theme.css";
@@ -289,16 +290,44 @@ function AppCenter() {
             });
     }
 
-    function review(service: Service, accept: boolean) {
+    function review(
+        service: Service,
+        accept: boolean,
+        settings?: SettingInput[],
+    ) {
         if (!service.pending?.request_id) return;
+        const fields: Record<string, Json> = {
+            request_id: service.pending.request_id,
+            approve: accept,
+        };
+        if (accept && settings && settings.length > 0) {
+            fields.settings = settings.map((item) => ({
+                key: item.key,
+                ...(item.value !== undefined ? { value: item.value } : {}),
+                ...(item.clear ? { clear: true } : {}),
+            }));
+        }
         void perform(
             service.app_id,
-            serviceRequest(service, "review", {
-                request_id: service.pending.request_id,
-                approve: accept,
-            }),
+            serviceRequest(service, "review", fields),
             "remote",
             accept ? "已批准上架申请" : "已拒绝上架申请",
+        );
+    }
+
+    function saveSettings(service: Service, settings: SettingInput[]) {
+        if (!settings.length) return;
+        void perform(
+            service.app_id,
+            serviceRequest(service, "settingsSet", {
+                settings: settings.map((item) => ({
+                    key: item.key,
+                    ...(item.value !== undefined ? { value: item.value } : {}),
+                    ...(item.clear ? { clear: true } : {}),
+                })),
+            }),
+            "remote",
+            "运行参数已保存",
         );
     }
 
@@ -310,7 +339,7 @@ function AppCenter() {
                 id: service.app_id,
                 title: "停用「" + serviceDisplayName(service) + "」？",
                 label: "停用",
-                detail: "服务会结束在途任务。已安装的客户端和已写入的数据会保留。",
+                detail: "服务会结束在途任务。数据库账号、库数据、私有数据卷及运行参数都会保留。",
                 destructive: true,
                 run,
             });
@@ -320,8 +349,8 @@ function AppCenter() {
         setConfirmation({
             id: service.app_id,
             title: "下架「" + serviceDisplayName(service) + "」？",
-            label: "下架",
-            detail: "服务将停止，客户端包将不再分发。已安装的客户端和本地数据不会被删除。",
+            label: "彻底下架",
+            detail: "将停止并删除服务容器，同时彻底删除专属数据库、私有数据卷及已保存的运行参数（含密钥），且无法恢复。客户端包将不再分发。",
             destructive: true,
             run: serviceRequest(service, "remove"),
         });
@@ -550,6 +579,7 @@ function AppCenter() {
                     onClose={() => setServiceId(undefined)}
                     onToggleEnabled={toggle}
                     onReview={review}
+                    onSaveSettings={saveSettings}
                     onRequestRemove={removeService}
                 />
                 {confirmation && (

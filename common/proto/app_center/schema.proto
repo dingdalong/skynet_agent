@@ -16,6 +16,29 @@ message AppCenterClientPackage {
   repeated string permissions = 6;
   repeated string network_origins = 7;
 }
+message AppCenterSettingDef {
+  string key = 1;
+  string title = 2;
+  string default_value = 3;
+  bool secret = 4;
+  bool required = 5;
+}
+message AppCenterDeploySummary {
+  uint32 memory_mib = 1;
+  bool egress = 2;
+  string volume_mount_path = 3;
+  repeated AppCenterSettingDef settings = 4;
+}
+message AppCenterSettingValue {
+  string key = 1;
+  string value = 2;
+  bool configured = 3;
+}
+message AppCenterSettingInput {
+  string key = 1;
+  string value = 2;
+  bool clear = 3;
+}
 message AppCenterVersion {
   string request_id = 1;
   string name = 2;
@@ -24,6 +47,7 @@ message AppCenterVersion {
   bool accepted = 5;
   string reviewer = 6;
   AppCenterClientPackage client = 7;
+  AppCenterDeploySummary deploy = 8;
 }
 message AppCenterService {
   string app_id = 1;
@@ -37,6 +61,7 @@ message AppCenterService {
   AppCenterVersion last = 9;
   bool desired = 10;
   bool can_set_enabled = 11;
+  repeated AppCenterSettingValue settings = 12;
 }
 message AppCenterCatalogEntry {
   string app_id = 1;
@@ -78,8 +103,17 @@ message AppCenterReviewReq {
   string app_id = 1;
   string request_id = 2;
   bool approve = 3;
+  repeated AppCenterSettingInput settings = 4;
 }
 message AppCenterReviewRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+message AppCenterSettingsSetReq {
+  string app_id = 1;
+  repeated AppCenterSettingInput settings = 2;
+}
+message AppCenterSettingsSetRes {
   int32 ret = 1;
   ErrorInfo error = 2;
 }

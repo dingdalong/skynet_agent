@@ -11,6 +11,7 @@ local Protocol = require("network.protocol")
 local Frame = require("network.frame")
 local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
+local AppEnvironment = require("app_environment")
 local Packages = require("app_center.client_package_store")
 
 local HEARTBEAT_TIMEOUT_TICKS = 500
@@ -63,7 +64,13 @@ function Center:_reconcile(id)
     if doc.removed and not doc.database and self.retired[id] then return end
     local app = self.apps[id]
     if not app then
-        app = { app_id = id, image = doc.approved.image_id, count = 0, enabled = false }
+        app = {
+            app_id = id,
+            image = doc.approved.image_id,
+            settings_revision = doc.settings_revision or 0,
+            count = 0,
+            enabled = false,
+        }
         self.apps[id] = app
     end
     if skynet.now() < (app.retry_at or 0) then return end
@@ -73,7 +80,7 @@ function Center:_reconcile(id)
         if self.freezing then return end
         Deployment.manage(app, "remove")
         if self.freezing then return end
-        AppCatalog.archive_database(self, id)
+        AppCatalog.purge_database(self, id)
         self.retired[id], self.apps[id] = true, nil
         self:_sync()
         return
@@ -86,11 +93,15 @@ function Center:_reconcile(id)
         self:_sync()
     end
     if self.freezing then return end
-    if app.image ~= doc.approved.image_id then
-        local stopped = self:_change(app, false)
-        if stopped.ret ~= error_code.succ then return stopped end
-        if self.freezing then return end
+    local target_revision = doc.settings_revision or 0
+    if app.image ~= doc.approved.image_id or (app.settings_revision or 0) ~= target_revision then
+        if app.enabled or app.address or not app.checked or app.transition then
+            local stopped = self:_change(app, false)
+            if stopped.ret ~= error_code.succ then return stopped end
+            if self.freezing then return end
+        end
         app.image = doc.approved.image_id
+        app.settings_revision = target_revision
     end
     if app.enabled ~= doc.desired or not app.checked or app.transition then
         if self.freezing then return end
@@ -232,7 +243,7 @@ function Center:_manage(id, operation, ...)
             message = (tostring(result):match("([^\n]+)") or "应用管理失败"):gsub("^.-:%d+: ", "")
         end
         local doc = self.documents[id]
-        local revoking = doc and doc.removed == true and doc.database ~= nil
+        local revoking = doc and doc.removed == true and (doc.database ~= nil or doc.approved ~= nil)
         return failure(message, retryable or self.uncertain[id] == true or revoking == true)
     end
     return type(result) == "table" and result or { ret = error_code.succ, request_id = result }
@@ -311,6 +322,12 @@ function Center:_catalog_page(administrator, after)
                         can_set_enabled = AppCatalog.can_set_enabled(doc),
                         desired = doc.desired,
                         transition = app and app.transition,
+                        settings = AppEnvironment.mask_settings(
+                            approved and approved.deploy,
+                            doc.pending and doc.pending.deploy,
+                            doc.settings,
+                            doc.secret_keys
+                        ),
                     }
                 end
             end
@@ -380,6 +397,15 @@ function Center:handle_request(identity, name, args)
             local app = center.apps[id]
             assert(not (args.enabled and app and app.transition == "disable_failed"), "请先完成服务下线")
             AppCatalog.set(center, id, args.enabled == true)
+            if app then app.retry_at = nil end
+            return center:_reconcile(id)
+        end)
+    elseif name == "AppCenterSettingsSetReq" then
+        return self:_manage(args.app_id, function(center, id)
+            local app = center.apps[id]
+            assert(not (app and app.transition == "disable_failed"), "请先完成服务下线")
+            local changed = AppCatalog.set_settings(center, id, args.settings)
+            if not changed then return { ret = error_code.succ } end
             if app then app.retry_at = nil end
             return center:_reconcile(id)
         end)

@@ -37,6 +37,7 @@ const hostTransaction = new Set([
     "apps.remove",
     "app-center.set",
     "app-center.remove",
+    "app-center.settingsSet",
 ]);
 // 页面等待略长于宿主上限（目录 45s、审批 120s），避免宿主尚未返回前页面抢先报超时。
 const longRequests = new Map([

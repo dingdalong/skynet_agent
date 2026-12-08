@@ -523,9 +523,11 @@ export class GatewaySession {
             gatewayMaxMessageBytes,
         );
         const reply = deferred<Record<string, unknown>>();
-        const managed = ["AppCenterSetReq", "AppCenterRemoveReq"].includes(
-            name,
-        );
+        const managed = [
+            "AppCenterSetReq",
+            "AppCenterRemoveReq",
+            "AppCenterSettingsSetReq",
+        ].includes(name);
         const timer = managed
             ? undefined
             : setTimeout(

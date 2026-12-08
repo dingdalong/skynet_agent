@@ -4,9 +4,12 @@ project=${1:?需要日常 Compose 项目名}
 docker compose -p "$project" exec -T mongodb mongosh --quiet --norc --eval '
 const admin = db.getSiblingDB("admin");
 let authenticated = false;
-try { authenticated = admin.auth("root", process.env.MONGO_INITDB_ROOT_PASSWORD).ok === 1; } catch (_) {}
+try {
+  const password = require("fs").readFileSync("/mongo-secret/root.password", "utf8").trim();
+  authenticated = admin.auth("root", password).ok === 1;
+} catch (_) {}
 if (!authenticated) {
-  console.error("无法用日常 MongoDB 容器的 root 口令认证，请确认启动日常部署时导出了原 MONGO_ROOT_PASSWORD");
+  console.error("无法用日常 MongoDB 容器的密码文件 /mongo-secret/root.password 认证，请确认日常部署已完成随机密码初始化");
   quit(1);
 }
 const agent = db.getSiblingDB("skynet_agent").app_center.findOne({_id: "agent"}, { "database.name": 1 });

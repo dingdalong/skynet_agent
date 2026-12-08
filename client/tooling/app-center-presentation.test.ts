@@ -7,11 +7,14 @@ import {
     discoverEmptyState,
     filterServices,
     filterStoreApps,
+    formatMemoryMiB,
     formatPackageMeta,
     formatUpdateTransition,
     formatVersionBadge,
+    hasPendingMissingRequired,
     installedEmptyState,
     installedStoreApps,
+    missingRequiredSettings,
     serviceDisplayName,
     servicesEmptyState,
     serviceStatusMeta,
@@ -503,5 +506,68 @@ describe("app-center presentation helpers", () => {
             description: "试试切换状态筛选或更换搜索关键词。",
             actionLabel: "重置筛选",
         });
+    });
+
+    it("formats memory limits and detects missing required settings", () => {
+        expect(formatMemoryMiB(undefined)).toBe("默认 (512 MiB)");
+        expect(formatMemoryMiB(512)).toBe("512 MiB");
+        expect(formatMemoryMiB(2048)).toBe("2 GiB");
+
+        const deploy = {
+            memory_mib: 512,
+            egress: true,
+            volume_mount_path: "/work",
+            settings: [
+                {
+                    key: "API_KEY",
+                    title: "上游密钥",
+                    secret: true,
+                    required: true,
+                },
+                {
+                    key: "ENDPOINT",
+                    title: "地址",
+                    required: true,
+                },
+                {
+                    key: "APP_INSTANCES",
+                    title: "实例数",
+                    default_value: "2",
+                    required: true,
+                },
+            ],
+        };
+        expect(missingRequiredSettings(deploy).map((item) => item.key)).toEqual(
+            ["API_KEY", "ENDPOINT"],
+        );
+        expect(
+            missingRequiredSettings(
+                deploy,
+                [{ key: "API_KEY", value: "", configured: true }],
+                { ENDPOINT: "https://example.com" },
+            ),
+        ).toEqual([]);
+        expect(
+            missingRequiredSettings(
+                deploy,
+                [{ key: "API_KEY", value: "", configured: true }],
+                {},
+                { API_KEY: true },
+            ).map((item) => item.key),
+        ).toEqual(["API_KEY", "ENDPOINT"]);
+
+        const pendingService = makeService({
+            app_id: "demo",
+            pending: {
+                name: "Demo",
+                request_id: "req-1",
+                image: "demo:1",
+                image_id: "sha256:1",
+                accepted: false,
+                reviewer: "",
+                deploy,
+            },
+        });
+        expect(hasPendingMissingRequired(pendingService)).toBe(true);
     });
 });

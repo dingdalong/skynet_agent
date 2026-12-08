@@ -86,6 +86,7 @@ return {
     runtime = { debug_console_port = 18005 },
     application = { instances = 1 },
     protocol = { agent_gateway_schema_dir = "proto" },
+    echo = { drain_ticks = 550 },
 }
 EOF
     cp "$server_root/server_template/tests/fixtures/echo/init.lua" "$temp_dir/server/echo/src/service/echo/init.lua"
@@ -122,6 +123,20 @@ export SKYNET_CFG_OVERRIDE="tests/fixtures/config.lua"
 export AGENT_WORKSPACE_ROOT="$temp_dir/work_dir"
 export AGENT_BROKER_SOCKET="$temp_dir/broker.sock"
 mkdir -p "$AGENT_WORKSPACE_ROOT"
+cat >"$temp_dir/agent-override.lua" <<EOF
+local cfg = dofile("tests/fixtures/config.lua")
+cfg.agent = cfg.agent or {}
+cfg.agent.tools = cfg.agent.tools or {}
+cfg.agent.tools.workspace_root = [[$temp_dir/work_dir]]
+cfg.agent.tools.broker_socket = [[$temp_dir/broker.sock]]
+return cfg
+EOF
+(
+    umask 077
+    printf '%s\n' "$MONGO_ROOT_PASSWORD" >"$temp_dir/mongo-root.password"
+)
+export MONGO_ROOT_PASSWORD_FILE="$temp_dir/mongo-root.password"
+unset MONGO_ROOT_PASSWORD
 "$server_root/server_template/bin/lua" "$server_root/agent/tests/integration/fake_broker.lua" \
     "$server_root/agent" "$AGENT_BROKER_SOCKET" "$AGENT_WORKSPACE_ROOT" \
     "$server_root/server_template/bin/lua" "$server_root/server_template/bin/process_launcher" \
@@ -145,12 +160,6 @@ export GATEWAY_PORT="$gateway_port"
 export CLUSTER_KEY_FILE="$temp_dir/cluster.key"
 export CLIENT_PACKAGE_ROOT="$temp_dir/client-packages"
 export FIXTURE_DIR="$temp_dir"
-if [ "$probe" = service_control_probe ]; then
-    export ECHO_DRAIN_TICKS=550
-    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\",\"AGENT_BROKER_SOCKET\":\"$temp_dir/broker.sock\"},\"echo\":{\"ECHO_DRAIN_TICKS\":\"550\"}}"
-else
-    export APP_ENVIRONMENT="{\"agent\":{\"AGENT_WORKSPACE_ROOT\":\"$temp_dir/work_dir\",\"AGENT_BROKER_SOCKET\":\"$temp_dir/broker.sock\"}}"
-fi
 
 start_center() {
     rm -f "$temp_dir/ctrl-center/skynet-ready"

@@ -11,7 +11,7 @@ if [ $# -lt 1 ]; then
 fi
 export APP_PROJECT APP_IMAGE
 app="$APP_PROJECT-app-agent"
-volume="${APP_PROJECT}_agent-work"
+volume="${APP_PROJECT}_vol_agent"
 tmp=$(mktemp -d)
 
 compose() { docker compose -p "$app" -f server/agent/deploy/compose.yaml "$@"; }
@@ -22,7 +22,7 @@ cleanup() {
     if [ "$result" -ne 0 ]; then
         compose logs --tail=25 project-executor >&2 || true
     fi
-    compose down --volumes >/dev/null 2>&1 || true
+    compose down --volumes --remove-orphans >/dev/null 2>&1 || true
     for cid in $(owned -a); do docker rm -fv "$cid" >/dev/null 2>&1 || true; done
     docker volume rm "$volume" >/dev/null 2>&1 || true
     docker image rm "$APP_PROJECT-agent-workspace:local" >/dev/null 2>&1 || true
@@ -98,9 +98,11 @@ printf '跨应用验收运行器 %s 测试项目 %s 子项目 %s\n' "${SKYNET_E2
 if [ "$BUILT_AGENT" -eq 1 ]; then
     make -C server/agent AGENT_IMAGE="$APP_IMAGE" build-agent >/dev/null
 fi
-docker volume create "$volume" >/dev/null
+docker volume create --label "io.skynet.project=$APP_PROJECT" --label "io.skynet.app=agent" "$volume" >/dev/null
 make -C server/agent APP_PROJECT="$APP_PROJECT" build-agent-workspace build-project-executor build-agent-browser >/dev/null
-jq -n '{services:{agent:{entrypoint:["sleep","infinity"]}}}' >"$tmp/fixture.json"
+jq -n --arg vol "$volume" \
+    '{services:{agent:{entrypoint:["sleep","infinity"],volumes:[($vol+":/work")]}},volumes:{($vol):{external:true}}}' \
+    >"$tmp/fixture.json"
 compose -f "$tmp/fixture.json" up -d --wait --no-build >/dev/null
 
 docker exec "$app" mkdir -p "/work/$dir_aa" "/work/$dir_bb"

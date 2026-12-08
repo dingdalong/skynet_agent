@@ -1,5 +1,4 @@
 name: skynet-agent
-x-mongo-root-password: &mongo-root-password ${MONGO_ROOT_PASSWORD:-df0ccd7295651ac94c1a9e01c1388abce77d7fe62257fa73404cd4dd340179ea}
 x-node: &node
   network_mode: host
   init: true
@@ -11,7 +10,7 @@ x-node: &node
   environment: &cluster
     MONGO_HOST: 127.0.0.1
     MONGO_PORT: ${MONGO_PORT:-18083}
-    MONGO_ROOT_PASSWORD: *mongo-root-password
+    MONGO_ROOT_PASSWORD_FILE: /mongo-secret/root.password
     APP_CENTER_PORT: ${APP_CENTER_PORT:-18081}
     GATEWAY_CLUSTER_PORT: ${GATEWAY_CLUSTER_PORT:-18082}
 services:
@@ -21,10 +20,10 @@ services:
     ports: ["127.0.0.1:${MONGO_PORT:-18083}:27017"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: root
-      MONGO_INITDB_ROOT_PASSWORD: *mongo-root-password
     entrypoint: ["/bin/bash", "/mongo-start.sh"]
     volumes:
       - mongo-data:/data/db
+      - mongo-secret:/mongo-secret
       - ./server/deploy/mongo-start.sh:/mongo-start.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "test \"$$(cat /proc/1/comm)\" = mongod && mongosh --quiet --eval 'quit(db.runCommand({ping:1}).ok ? 0 : 1)'"]
@@ -41,11 +40,11 @@ services:
       APP_PROJECT: ${COMPOSE_PROJECT_NAME:-skynet-agent}
       CLIENT_PACKAGE_ROOT: /client-packages
       APP_MANIFEST_ROOT: /manifests
-      APP_ENVIRONMENT: '{"agent":{"APP_INSTANCES":"${APP_INSTANCES:-}","AGENT_TOOL_TCP_PORTS":"${AGENT_TOOL_TCP_PORTS:-53,80,443}","AGENT_BLOCKED_TCP_PORTS":"${AGENT_BLOCKED_TCP_PORTS:-18000,${APP_CENTER_PORT:-18081},${GATEWAY_CLUSTER_PORT:-18082},${MONGO_PORT:-18083}}","AGENT_STORAGE_LIMIT_MIB":"${AGENT_STORAGE_LIMIT_MIB:-10240}"}}'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - cluster-key:/cluster
       - client-packages:/client-packages
+      - mongo-secret:/mongo-secret:ro
       - ./server/agent/deploy/compose.yaml:/manifests/agent/compose.yaml:ro
   gateway:
     <<: *node
@@ -57,6 +56,7 @@ services:
       GATEWAY_PORT: ${GATEWAY_PORT:-18787}
     volumes:
       - cluster-key:/cluster:ro
+      - mongo-secret:/mongo-secret:ro
   web-client:
     build: { context: ., dockerfile: client/Dockerfile, target: web }
     network_mode: host
@@ -71,5 +71,6 @@ services:
       retries: 15
 volumes:
   mongo-data: {}
+  mongo-secret: {}
   cluster-key: {}
   client-packages: {}

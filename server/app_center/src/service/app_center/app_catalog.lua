@@ -4,6 +4,7 @@ local queue = require("skynet.queue")
 local crypt = require("skynet.crypt")
 local Deployment = require("app_center.deployment")
 local Packages = require("app_center.client_package_store")
+local AppEnvironment = require("app_environment")
 local config = require("etc.cfg")
 local log = require("log")
 local AppCatalog = {}
@@ -65,16 +66,21 @@ local function decision(pending, accepted, reviewer)
         image = pending.image,
         image_id = pending.image_id,
         client = pending.client,
+        deploy = pending.deploy,
     }
 end
 
-function AppCatalog.archive_database(center, id)
-    local doc = table.copy(center.documents[id])
-    if not doc.database then return end
+function AppCatalog.purge_database(center, id)
+    local doc = table.deep_copy(center.documents[id])
     assert(doc.removed, "应用尚未下架")
-    local code = rpc.call_no_timeout(".database", "revoke", doc.database.name)
-    if code ~= error_code.succ then retryable_error("数据库账号撤销未完成，请重试") end
-    doc.database = nil
+    if doc.database then
+        local code = rpc.call_no_timeout(".database", "revoke", doc.database.name)
+        if code ~= error_code.succ then retryable_error("数据库账号撤销未完成，请重试") end
+        local drop_code = rpc.call_no_timeout(".database", "drop_database", doc.database.name)
+        if drop_code ~= error_code.succ then retryable_error("应用数据库删除未完成，请重试") end
+        doc.database = nil
+    end
+    doc.approved, doc.settings, doc.secret_keys = nil, nil, nil
     save(center, doc)
 end
 
@@ -98,12 +104,19 @@ function AppCatalog.submit(center, id, args, packaged)
     assert(type(args.name) == "string" and #args.name > 0 and #args.name <= 128 and utf8.len(args.name),
         "应用名称无效")
     assert(type(packaged) == "table" and type(packaged.image_id) == "string", "应用镜像信息无效")
-    local client = packaged.client and table.copy(packaged.client) or nil
+    local client = packaged.client and table.deep_copy(packaged.client) or nil
+    local deploy = packaged.deploy and table.deep_copy(packaged.deploy) or nil
     assert(not client or client.name == args.name, "应用包名称与上架申请不一致")
     if client then client.name = nil end
-    local candidate = { name = args.name, image = args.image, image_id = packaged.image_id, client = client }
-    local doc = table.copy(center.documents[id] or { _id = id })
-    if doc.removed and doc.database then retryable_error("数据库变更未完成") end
+    local candidate = {
+        name = args.name,
+        image = args.image,
+        image_id = packaged.image_id,
+        client = client,
+        deploy = deploy,
+    }
+    local doc = table.deep_copy(center.documents[id] or { _id = id })
+    if doc.removed and (doc.database or doc.approved) then retryable_error("下架清理未完成") end
     if doc.pending then
         assert(same(doc.pending, candidate), "已有其他待审申请")
         return doc.pending.request_id
@@ -120,22 +133,32 @@ function AppCatalog.submit(center, id, args, packaged)
 end
 
 function AppCatalog.review(center, id, args, reviewer)
-    local doc = table.copy(assert(center.documents[id], "未找到申请"))
+    local doc = table.deep_copy(assert(center.documents[id], "未找到申请"))
     local accepted = args.approve == true
     if doc.last and doc.last.request_id == args.request_id then
         assert(doc.last.accepted == accepted, "该申请已完成审批")
         return
     end
     assert(doc.pending and doc.pending.request_id == args.request_id, "待审申请已变更")
-    if doc.removed and doc.database then retryable_error("数据库变更未完成，请重试") end
+    if doc.removed and (doc.database or doc.approved) then retryable_error("下架清理未完成，请重试") end
     local pending = doc.pending
     if accepted then
-        -- 先让 Docker 保留待批镜像再按 request_id 确定性建库，最后一次写回批准与数据库凭据。
+        local base_settings = doc.removed and {} or doc.settings
+        local base_secrets = doc.removed and {} or doc.secret_keys
+        local next_settings, next_secrets, settings_changed = AppEnvironment.apply_settings(
+            pending.deploy, base_settings, base_secrets, args.settings
+        )
+        -- 先校验必填项并让 Docker 保留待批镜像，再按 request_id 确定性建库，最后一次写回批准与数据库凭据。
         Deployment.manage({ app_id = doc._id, image = pending.image_id }, "retain")
         if not doc.database then
             local code, account = rpc.call_no_timeout(".database", "provision", pending.request_id)
             if code ~= error_code.succ then retryable_error("创建应用数据库未完成，请重试") end
             doc.database = account
+        end
+        doc.settings = next_settings
+        doc.secret_keys = next_secrets
+        if settings_changed or not doc.approved or doc.removed then
+            doc.settings_revision = (doc.settings_revision or 0) + 1
         end
         doc.last = decision(pending, true, reviewer)
         if not doc.approved or doc.removed then doc.desired = true end
@@ -151,11 +174,26 @@ function AppCatalog.review(center, id, args, reviewer)
     save(center, doc)
 end
 
+function AppCatalog.set_settings(center, id, inputs)
+    local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
+    assert(AppCatalog.can_set_enabled(doc), "应用尚未上架")
+    local next_settings, next_secrets, changed = AppEnvironment.apply_settings(
+        doc.approved.deploy, doc.settings, doc.secret_keys, inputs
+    )
+    if not changed then return false end
+    doc.settings = next_settings
+    doc.secret_keys = next_secrets
+    doc.settings_revision = (doc.settings_revision or 0) + 1
+    save(center, doc)
+    return true
+end
+
 function AppCatalog.remove(center, id)
-    local doc = table.copy(assert(center.documents[id], "应用未登记"))
-    assert(doc.approved, "应用尚未批准")
+    local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
     if doc.removed then return end
+    assert(doc.approved, "应用尚未批准")
     doc.removed, doc.desired, doc.pending = true, false, nil
+    doc.settings, doc.secret_keys = nil, nil
     save(center, doc)
 end
 
@@ -164,7 +202,7 @@ function AppCatalog.can_set_enabled(doc)
 end
 
 function AppCatalog.set(center, id, desired)
-    local doc = table.copy(assert(center.documents[id], "应用未登记"))
+    local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
     assert(AppCatalog.can_set_enabled(doc), "应用尚未上架")
     if doc.desired == desired then return end
     doc.desired = desired

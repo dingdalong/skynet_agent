@@ -144,7 +144,6 @@ function Deployment.manage(app, action, extra)
         app_id = app.app_id,
         image = app.image,
         manifest = AppEnvironment.manifest_path(center.manifest_root, app.app_id),
-        app_env = AppEnvironment.for_app(center.app_environment, app.app_id),
     }
     if extra then
         for key, value in pairs(extra) do payload[key] = value end
@@ -156,7 +155,11 @@ function Deployment.start(center, app)
     local doc = center.documents[app.app_id]
     local database = doc and not doc.removed and doc.database
     assert(database, "应用专属数据库未就绪")
+    local approved = doc and not doc.removed and doc.approved
+    local deploy = approved and approved.deploy or nil
     local started = Deployment.manage(app, "start", {
+        deploy = deploy,
+        app_env = AppEnvironment.resolve_env(deploy, doc and doc.settings),
         database = {
             host = config.database.host,
             port = config.database.port,

@@ -41,7 +41,7 @@ describe("app-sdk page bridge timeout rules", () => {
         return { request: mod.request, sent, reply };
     }
 
-    it("keeps app-center.set and app-center.remove waiting beyond 15s until host replies", async () => {
+    it("keeps app-center.set, app-center.remove, and app-center.settingsSet waiting beyond 15s until host replies", async () => {
         vi.useFakeTimers();
         const { request, sent, reply } = await loadBridge();
 
@@ -50,14 +50,20 @@ describe("app-sdk page bridge timeout rules", () => {
             enabled: true,
         });
         const removePromise = request("app-center.remove", { app_id: "echo" });
-        expect(sent).toHaveLength(2);
+        const settingsPromise = request("app-center.settingsSet", {
+            app_id: "echo",
+            settings: [{ key: "MODE", value: "fast" }],
+        });
+        expect(sent).toHaveLength(3);
 
         await vi.advanceTimersByTimeAsync(60_000);
         reply(sent[0].requestId, { value: { ret: 1 } });
         reply(sent[1].requestId, { value: { ret: 1 } });
+        reply(sent[2].requestId, { value: { ret: 1 } });
 
         await expect(setPromise).resolves.toEqual({ ret: 1 });
         await expect(removePromise).resolves.toEqual({ ret: 1 });
+        await expect(settingsPromise).resolves.toEqual({ ret: 1 });
     });
 
     it("allows 135s for app-center.review, 60s for catalog queries, and 15s for regular requests", async () => {

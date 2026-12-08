@@ -111,7 +111,6 @@ describe("应用容器操作", function()
                     client_package_root = root .. "/packages",
                     client_package_timeout_ticks = 20,
                     manifest_root = root,
-                    app_environment = { demo = { NOTE = "it's $HOME" }, other = { OTHER = "1" } },
                 },
             },
             ["app_center.deployment"] = false,
@@ -127,7 +126,7 @@ describe("应用容器操作", function()
         lfs.rmdir(root)
     end)
 
-    it("统一通过非阻塞子进程和临时请求文件传递部署清单路径与附加环境变量", function()
+    it("统一通过非阻塞子进程和临时请求文件传递部署清单路径与运行参数", function()
         assert.same({ running = false }, Deployment.manage({ app_id = "demo", image = "sha256:abc" }, "inspect"))
         assert.same({ running = false }, Deployment.manage({ app_id = "plain", image = "sha256:abc" }, "stop"))
 
@@ -145,13 +144,11 @@ describe("应用容器操作", function()
             app_id = "demo",
             image = "sha256:abc",
             manifest = root .. "/demo/compose.yaml",
-            app_env = { NOTE = "it's $HOME" },
         }, spawned[1].req)
         assert.same({
             action = "stop",
             app_id = "plain",
             image = "sha256:abc",
-            app_env = {},
         }, spawned[2].req)
         for _, path in ipairs(files) do assert.is_nil(lfs.attributes(path)) end
         assert.same({ 1020, 1021, 1022, 1023 }, closed_sockets)
@@ -165,11 +162,25 @@ describe("应用容器操作", function()
         assert.same({ 20, 21 }, closed_fds)
     end)
 
-    it("启动更换注册凭据时清空旧地址并等待新容器注册，同凭据直接复用", function()
+    it("启动更换注册凭据时清空旧地址并等待新容器注册，同凭据直接复用并透传 deploy 与 settings", function()
+        local deploy = {
+            schema_version = 1,
+            memory_mib = 512,
+            egress = true,
+            volume_mount_path = "/work",
+            settings = {
+                { key = "NOTE", title = "备注", default_value = "default-note", secret = false, required = false },
+                { key = "TOKEN", title = "令牌", secret = true, required = true },
+            },
+        }
         local center = {
             freezing = false,
             documents = {
-                demo = { database = { name = "app_db", username = "app_db", password = "secret" } },
+                demo = {
+                    approved = { deploy = deploy },
+                    settings = { TOKEN = "s$1" },
+                    database = { name = "app_db", username = "app_db", password = "secret" },
+                },
             },
         }
         local reused = { app_id = "demo", image = "sha256:abc", key = "reg-key-1", address = 99 }
@@ -177,6 +188,8 @@ describe("应用容器操作", function()
         assert.are.equal(1, #spawned)
         assert.are.equal("start", spawned[1].req.action)
         assert.are.equal("secret", spawned[1].req.database.password)
+        assert.same({ NOTE = "default-note", TOKEN = "s$1" }, spawned[1].req.app_env)
+        assert.are.equal("/work", spawned[1].req.deploy.volume_mount_path)
         assert.are.equal("reg-key-1", reused.key)
         assert.are.equal(99, reused.address)
         assert.is_true(reused.enabled)
