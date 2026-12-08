@@ -30,7 +30,7 @@ Verified · Seen: 1× (2026-11-05)
 
 ### L-019 迟到的连接回调只能清理所属代次
 
-断开、重连之后再交付旧结果，核对新连接、请求和草稿。旧请求自己的资源收尾另见 L-105。 [index.ts](../../client/packages/agent-client/src/index.ts)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
+断开、重连之后再交付旧结果，核对新连接、请求和草稿。旧请求自己的资源收尾另见 [L-105](host.md#l-105)。 [index.ts](../../client/packages/agent-client/src/index.ts)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
 
 Verified · Seen: 1× (2026-11-05)
 
@@ -49,14 +49,6 @@ Verified · Seen: 1× (2026-11-05)
 用户切换会话或输入下一条草稿后，旧失败仍可能到达。客户端重试以原提问文本新起一轮 `AgentChatReq` 并保留失败轮次历史，同时按原会话和显示中的 `run_id` 校验点击归属，并验证发起重试后保留新草稿。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[CLIENT_AGENT.md](../../docs/architecture/CLIENT_AGENT.md)
 
 Verified · Seen: 1× (2026-11-06)
-
-<a id="l-040"></a>
-
-### L-040 断线只释放连接，用户任务继续运行
-
-多端共享用户数据，同会话的生成占用随任务结束释放。用第二条连接恢复快照并观察离线期间的生成结果。 [app.lua](../../server/agent/src/service/agent/app.lua)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
-
-Verified · Seen: 1× (2026-11-07)
 
 <a id="l-041"></a>
 
@@ -95,22 +87,6 @@ Verified · Seen: 1× (2026-11-09)
 ### L-103 在实际 JSC 业务运行时加载协议依赖并收发消息
 
 Node 提供的文本编码 API 在独立 JSC 中可能缺失。构建时提供受限的文本编解码实现，用实际内置应用验证登录与消息处理。 [text-codec.ts](../../client/packages/app-runtime/src/text-codec.ts)、[build-apps.mjs](../../client/tooling/build-apps.mjs)、[test-native.mjs](../../client/tooling/test-native.mjs)
-
-Verified · Seen: 1× (2026-11-14)
-
-<a id="l-104"></a>
-
-### L-104 按消息、工具身份与 revision 定位工具状态更新
-
-客户端按会话、消息、工具身份和 revision 定位并更新工具记录，不依赖当前运行态，避免迟到通知覆盖新状态。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[AGENT_GATEWAY.md](../../docs/architecture/AGENT_GATEWAY.md)
-
-Verified · Seen: 1× (2026-11-14)
-
-<a id="l-106"></a>
-
-### L-106 相同模型的重复选择应幂等
-
-区分正在请求、已生效和不同目标。请求期间显示目标，重复输入保持原结果，避免错误横幅挤动聊天内容。 [agent-client.test.ts](../../client/tooling/agent-client.test.ts)、[view.tsx](../../client/builtins/agent/src/view.tsx)
 
 Verified · Seen: 1× (2026-11-14)
 

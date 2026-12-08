@@ -2,14 +2,6 @@
 
 [返回经验索引](../../LESSONS.md)
 
-<a id="l-001"></a>
-
-### L-001 Lua 服务间消息固定通过 RPC 指定协议
-
-`skynet.send` 的第二个参数是协议名。业务命令放在 `"lua"` 后面，测试同时检查消息类型和接收端参数。 [rpc.lua](../../server/server_template/src/lualib/base/rpc.lua)
-
-Verified · Seen: 1× (2026-11-04)
-
 <a id="l-002"></a>
 
 ### L-002 新增 Lua 搜索目录时同时验证运行时和 Busted
@@ -25,14 +17,6 @@ Verified · Seen: 1× (2026-11-04)
 顶层加载会捕获当时的依赖，惰性加载会暴露对测试顺序的依赖。显式注入并恢复受影响的 `package.loaded` 项，单独运行原用例。 [modules.lua](../../server/server_template/tests/testkit/modules.lua)
 
 Verified · Seen: 2× (2026-11-04, 2026-11-08)
-
-<a id="l-009"></a>
-
-### L-009 进程配置由实际消费者读取
-
-`etc.cfg` 在启动时结合默认配置、可选覆盖文件与环境变量确定节点配置。把配置和连接回调分开，业务模块读取配置，调用方传递每个实例独有的数据。 [loader.lua](../../server/server_template/src/lualib/config/loader.lua)、[编码与协作规范.md](../../server/编码与协作规范.md)
-
-Verified · Seen: 1× (2026-11-04)
 
 <a id="l-011"></a>
 
@@ -66,35 +50,11 @@ Verified · Seen: 1× (2026-11-05)
 
 Verified · Seen: 1× (2026-11-05)
 
-<a id="l-023"></a>
-
-### L-023 服务主体的模块名贯穿加载、测试和热修
-
-`src/service/init.lua` 按服务名加载主体，`main` 持有节点入口。移动目录后重启，再在新结构上验证已有实例的兼容方法热修。 [init.lua](../../server/server_template/src/service/init.lua)、[service_runtime.lua](../../server/server_template/tests/integration/service_runtime.lua)
-
-Verified · Seen: 1× (2026-11-05)
-
 <a id="l-024"></a>
 
 ### L-024 关闭前等待在途命令，并汇总迟到的清理错误
 
 先保存要等待的请求，再发出取消并等到实际退出。让释放错误传到节点最终结果，覆盖取消已确认、清理随后失败的时序。 [service.lua](../../server/server_template/src/lualib/base/service.lua)、[shutdown_runtime.lua](../../server/server_template/tests/integration/shutdown_runtime.lua)
-
-Verified · Seen: 1× (2026-11-05)
-
-<a id="l-025"></a>
-
-### L-025 生命周期等待与业务 RPC 超时分别处理
-
-启动和正常关闭可能合法地长时间等待，应使用无超时调用；启动或清理卡住时由外部容器管理器强制结束（`control.sh force-stop` 执行 `docker kill`）。 [node.lua](../../server/server_template/src/lualib/base/node.lua)、[shutdown_runtime.lua](../../server/server_template/tests/integration/shutdown_runtime.lua)
-
-Verified · Seen: 1× (2026-11-05)
-
-<a id="l-026"></a>
-
-### L-026 调整本机服务端口时同步控制工具和调用地址
-
-项目服务使用 10000 以上的默认端口。变更监听地址前检查占用，再用目标端口实际访问网关和控制台。 [common.lua](../../server/server_template/src/lualib/config/loader.lua)、[DEVELOPMENT.md](../../docs/DEVELOPMENT.md)
 
 Verified · Seen: 1× (2026-11-05)
 
@@ -138,14 +98,6 @@ Verified · Seen: 2× (2026-11-06, 2026-11-13)
 
 Verified · Seen: 1× (2026-11-06)
 
-<a id="l-042"></a>
-
-### L-042 新请求要同时检查协议方向和实际暴露的 handler
-
-入口校验 `Req`，绑定后仅从已登记的 `REQUEST` 表按短消息名查找。保留表引用，每次分发时查函数，以便热修对已有用户生效。 [隐式约定.md](../../server/隐式约定.md)、[agent_service_spec.lua](../../server/agent/tests/unit/agent_service_spec.lua)
-
-Verified · Seen: 1× (2026-11-07)
-
 <a id="l-139"></a>
 
 ### L-139 服务端审批的客户端包不能比宿主的安装校验更宽
@@ -154,17 +106,17 @@ Verified · Seen: 1× (2026-11-07)
 
 Verified · Seen: 1× (2026-12-02)
 
-<a id="l-140"></a>
+<a id="l-144"></a>
 
-### L-140 合并服务进同一 VM 后，外部数据库调用必须保持有界 `rpc.call`
+### L-144 合并服务进同一 VM 后，外部数据库调用必须保持有界 `rpc.call`
 
 将独立服务合并为模块直调会消除原有服务间的 `rpc.call` 超时边界。如果内部继续沿用 `rpc.call_no_timeout(".database", ...)`，在 MongoDB 暂停或假死时会让 HTTP 认证处理器无限挂起；须统一改用有界 `rpc.call` 并在单测与 Docker 暂停验收中验证队列深度归零和可重试响应。 [auth_store.lua](../../server/gateway/src/service/gateway/auth_store.lua)、[auth_store_spec.lua](../../server/gateway/tests/unit/auth_store_spec.lua)
 
 Verified · Seen: 1× (2026-12-07)
 
-<a id="l-141"></a>
+<a id="l-145"></a>
 
-### L-141 Skynet `http.websocket.connect` 默认省略 `Host` 端口，探针须显式补全 authority
+### L-145 Skynet `http.websocket.connect` 默认省略 `Host` 端口，探针须显式补全 authority
 
 Skynet `http.websocket.connect` 构造握手请求时把不含端口的 `host_addr` 填入 `Host`，导致开启 `Origin == Host` 同源校验时被 403 拒绝。集成测试客户端须默认把 URL authority 写入 `headers.Host` 以对齐真实浏览器与反向代理行为。 [gateway_socket.lua](../../server/server_template/tests/testkit/gateway_socket.lua)、[agent_gateway_probe.lua](../../server/tests/integration/agent_gateway_probe.lua)
 

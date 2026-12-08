@@ -14,7 +14,7 @@ Verified · Seen: 1× (2026-11-06)
 
 ### L-051 有限动效的终态与过渡帧分别验收
 
-控件已启用、布局已提交时，颜色和矩形仍可能在变化。先等实际过渡结束再量终态，验证中断或反向接管时则单独取受控中间帧。11 月 8 日读到中间色，10 日将 900px 面板量成约 887px，12 日分屏几何断言读到过渡位置。旧证据可查 `git show 8986035:LESSONS.md` 的 L-051、L-079。 [workspace-presentation.test.ts](../../client/tooling/workspace-presentation.test.ts)
+控件已启用、布局已提交时，颜色和矩形仍可能在变化。先等实际过渡结束再量终态，验证中断或反向接管时则单独取受控中间帧。11 月 8 日读到中间色，10 日将 900px 面板量成约 887px，12 日分屏几何断言读到过渡位置。旧证据可查 `git show 8986035:LESSONS.md`。 [workspace-presentation.test.ts](../../client/tooling/workspace-presentation.test.ts)
 
 Promoted · Seen: 3× (2026-11-08, 2026-11-10, 2026-11-12)
 
@@ -60,8 +60,40 @@ Verified · Seen: 1× (2026-11-14)
 
 <a id="l-143"></a>
 
-### L-143 针对 Astryx 组件做局部适配前先核对真实渲染 DOM 与手势宿主行为
+### L-143 定位 Astryx `Toolbar` 末槽时避开末尾 `<template>` 与 `[popover]` 节点
 
-未分层 CSS 与手势钩子覆盖 Astryx 组件时，不能凭猜测写结构选择器：`<Theme>` 切换外观会覆写根节点 `data-astryx-reduced-motion`，父级同步 effect 须依赖 `appearance`；`<Toolbar>` 末尾由 `useKeyboardHint` 渲染 `<template>` 哨兵并在无 portal 目标时紧跟 `<div popover="manual">`，CSS `:not([popover]):last-of-type` 会因 `:last-of-type` 先按标签计数而失效，应使用低优先级 `> div:where(:not([popover]):not(:first-child))` 定位末槽，避免优先级超过 `> div:has(> .astryx-overflow-list)`；应用内减少动态效果应通过归零 Astryx `--duration-*` 令牌实现而非对 `*` 施加 `transition-duration: 0.01ms !important`（避免非动画元素在离屏 `WKWebView` 启动并冻结过渡，仅对依赖 `transitionend` 卸载的 `[data-toast-id]` 保留 `0.01ms`）；`ResizeHandle` 的 `[role="separator"]` 是 1px 可见线体，热区在其 `> :first-child`；`usePanGesture` 会将 `pan-x` 与容器内联 `pan-y` 求交为 `none`，触屏列表滚动模式下须卸载手势附着。 [launcher.css](../../client/packages/workspace/src/launcher.css)、[viewport.css](../../client/packages/app-sdk/src/viewport.css)、[Workspace.tsx](../../client/packages/workspace/src/Workspace.tsx)、[react.tsx](../../client/packages/app-sdk/src/react.tsx)
+`<Toolbar>` 末尾由 `useKeyboardHint` 渲染 `<template>` 哨兵并在无 portal 目标时紧跟 `<div popover="manual">`，`:not([popover]):last-of-type` 会因 `:last-of-type` 先按标签计数而失效。应使用低优先级 `> div:where(:not([popover]):not(:first-child))` 定位末槽，避免优先级超过 `> div:has(> .astryx-overflow-list)`。 [launcher.css](../../client/packages/workspace/src/launcher.css)
+
+Verified · Seen: 1× (2026-12-07)
+
+<a id="l-146"></a>
+
+### L-146 同步 Astryx `<Theme>` 根节点 `data-astryx-reduced-motion` 时须依赖 `appearance`
+
+`<Theme>` 切换浅深外观时会覆写根节点上的 `data-astryx-reduced-motion` 属性。父级同步该属性的 effect 必须把 `appearance` 加入依赖数组，并在切换外观后检查减少动态效果仍生效。 [react.tsx](../../client/packages/app-sdk/src/react.tsx)
+
+Verified · Seen: 1× (2026-12-07)
+
+<a id="l-147"></a>
+
+### L-147 应用内减少动态效果应归零 `--duration-*` 令牌，不要对 `*` 设 `0.01ms`
+
+对 `*` 施加 `transition-duration: 0.01ms !important` 会让原本无过渡的元素在离屏 `WKWebView` 中启动并冻结过渡。应改为归零 Astryx `--duration-*` 令牌，仅对依赖 `transitionend` 卸载的 `[data-toast-id]` 保留 `0.01ms`。 [viewport.css](../../client/packages/app-sdk/src/viewport.css)
+
+Verified · Seen: 1× (2026-12-07)
+
+<a id="l-148"></a>
+
+### L-148 调整 Astryx `ResizeHandle` 拖拽热区时操作 `> :first-child`
+
+Astryx `ResizeHandle` 的 `[role="separator"]` 元素本身是 1px 可见线体，实际命中热区在其子元素 `> :first-child`。调整热区宽度或指针样式时须作用于 `> :first-child`，并用真实点击拖拽验证。 [launcher.css](../../client/packages/workspace/src/launcher.css)
+
+Verified · Seen: 1× (2026-12-07)
+
+<a id="l-149"></a>
+
+### L-149 触屏列表滚动模式下须卸载 `usePanGesture` 附着
+
+`usePanGesture` 会将 `pan-x` 与容器内联的 `pan-y` 求交为 `none`，导致触屏设备无法纵向滚动列表。在列表滚动模式下应条件卸载该手势附着，并在触屏视图验证纵向滚动。 [Workspace.tsx](../../client/packages/workspace/src/Workspace.tsx)
 
 Verified · Seen: 1× (2026-12-07)
