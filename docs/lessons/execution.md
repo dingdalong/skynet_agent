@@ -4,11 +4,11 @@
 
 <a id="l-050"></a>
 
-### L-050 核验容器隔离边界时分别检查容器内视图与卷上边界
+### L-050 核验容器隔离边界时分别检查容器内视图、卷边界与全出网 NetworkPolicy
 
-工作区文件系统隔离由干净的 `agent-workspace` 镜像、只读根文件系统和按项目 `subpath` 挂载承担，Landlock 负责出站 TCP 端口白名单与信号/抽象 socket 作用域。核验隔离边界时分别检查容器内视图与卷内其他项目目录，避免伪成功掩盖越界。 [workspace_sandbox.c](../../server/agent/native/workspace_sandbox.c)、[project_containers.sh](../../server/agent/tests/integration/project_containers.sh)
+工作区文件系统隔离由干净的 `agent-workspace` 镜像、只读根文件系统和按项目 `subpath` 挂载承担，Landlock ABI 6 负责容器内出站 TCP 端口白名单与信号/抽象 socket 作用域，Kubernetes `NetworkPolicy` 负责所有出网 Pod（应用主 Pod 与沙盒 Pod）的网段封禁（含内网网段、其他应用 Pod IP 与云主机元数据 `169.254.0.0/16`）。核验隔离边界时必须分别实测容器内视图、卷内其他项目目录、Landlock 信号/socket 拦截以及 `169.254.169.254` / 私网 / Gateway 明文端口的网络阻断，避免伪成功掩盖越界。 [workspace_sandbox.c](../../server/agent/native/workspace_sandbox.c)、[project_containers.sh](../../server/agent/tests/integration/project_containers.sh)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
 
-Verified · Seen: 1× (2026-11-08)
+Verified · Seen: 2× (2026-11-08, 2026-12-08)
 
 <a id="l-055"></a>
 

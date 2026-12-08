@@ -1,37 +1,83 @@
 local Schema = {}
 
+local function env_bool(loader, name)
+    local raw = loader.env(name)
+    if raw == nil then return nil end
+    if raw == "1" or raw == "true" or raw == "yes" then return true end
+    if raw == "0" or raw == "false" or raw == "no" then return false end
+    return raw
+end
+
 function Schema.env(loader)
     local env = {
         database = loader.mongo_database_env(),
     }
+    local bind_host = loader.env("CLUSTER_BIND_HOST")
     local center_port = loader.env("APP_CENTER_PORT")
-    local gateway_cluster_port = loader.env("GATEWAY_CLUSTER_PORT")
-    local sandbox_cluster_port = loader.env("SANDBOX_MANAGER_CLUSTER_PORT")
+    local center_addr = loader.cluster_peer("APP_CENTER_ADDR", "APP_CENTER_PORT")
+    local gateway_cluster_addr = loader.cluster_peer("GATEWAY_CLUSTER_ADDR", "GATEWAY_CLUSTER_PORT")
+    local sandbox_cluster_addr = loader.cluster_peer("SANDBOX_MANAGER_CLUSTER_ADDR", "SANDBOX_MANAGER_CLUSTER_PORT")
     local key_file = loader.env("CLUSTER_KEY_FILE")
-    if center_port or gateway_cluster_port or sandbox_cluster_port or key_file then
+    if bind_host or center_port or center_addr or gateway_cluster_addr or sandbox_cluster_addr or key_file then
         env.cluster = {
+            bind_host = bind_host,
             port = center_port and (tonumber(center_port) or center_port) or nil,
             key_file = key_file,
         }
-        if center_port or gateway_cluster_port or sandbox_cluster_port then
+        if center_addr or gateway_cluster_addr or sandbox_cluster_addr then
             env.cluster.peers = {
-                center = center_port and ("127.0.0.1:" .. center_port) or nil,
-                gateway = gateway_cluster_port and ("127.0.0.1:" .. gateway_cluster_port) or nil,
-                sandbox_manager = sandbox_cluster_port and ("127.0.0.1:" .. sandbox_cluster_port) or nil,
+                center = center_addr,
+                gateway = gateway_cluster_addr,
+                sandbox_manager = sandbox_cluster_addr,
             }
         end
     end
     local package_root = loader.env("CLIENT_PACKAGE_ROOT")
     local project = loader.env("APP_PROJECT")
-    local sandbox_port = loader.env("SANDBOX_MANAGER_PORT")
-    if package_root or project or sandbox_port then
+    local core_namespace = loader.env("CORE_NAMESPACE")
+    local apps_namespace = loader.env("APPS_NAMESPACE")
+    local sandbox_addr = loader.cluster_peer("SANDBOX_MANAGER_ADDR", "SANDBOX_MANAGER_PORT")
+    local deployer = loader.env("APP_DEPLOYER")
+    local crane_insecure = env_bool(loader, "CRANE_INSECURE")
+    local crane_platform = loader.env("CRANE_PLATFORM")
+    local storage_class = loader.env("APP_STORAGE_CLASS")
+    local volume_access_mode = loader.env("APP_VOLUME_ACCESS_MODE")
+    local volume_size = loader.env("APP_VOLUME_SIZE")
+    if package_root or project or core_namespace or apps_namespace or sandbox_addr or deployer
+        or crane_insecure ~= nil or crane_platform or storage_class or volume_access_mode or volume_size then
         env.app_center = {
             client_package_root = package_root,
             project = project,
-            sandbox_manager_addr = sandbox_port and ("127.0.0.1:" .. sandbox_port) or nil,
+            core_namespace = core_namespace,
+            apps_namespace = apps_namespace,
+            sandbox_manager_addr = sandbox_addr,
+            deployer = deployer,
+            crane_insecure = crane_insecure,
+            crane_platform = crane_platform,
+            app_storage_class = storage_class,
+            app_volume_access_mode = volume_access_mode,
+            app_volume_size = volume_size,
         }
     end
     return env
+end
+
+function Schema.normalize(config)
+    local center = config.app_center
+    if type(center) == "table" and type(center.project) == "string" then
+        local prefix = center.project:gsub("_", "-")
+        if center.core_namespace == nil or center.core_namespace == "" then
+            center.core_namespace = prefix .. "-core"
+        end
+        if center.apps_namespace == nil or center.apps_namespace == "" then
+            center.apps_namespace = prefix .. "-apps"
+        end
+    end
+end
+
+local function valid_namespace(value, field, loader)
+    local ns = loader.string_field(value, field)
+    assert(#ns <= 63 and ns:match("^[a-z0-9][a-z0-9-]*[a-z0-9]$"), "服务器配置 " .. field .. " 无效")
 end
 
 function Schema.validate(config, loader)
@@ -43,7 +89,21 @@ function Schema.validate(config, loader)
         loader.string_field(center.project, "app_center.project"):match("^[a-z0-9][a-z0-9_-]*$"),
         "服务器配置 app_center.project 无效"
     )
+    valid_namespace(center.core_namespace, "app_center.core_namespace", loader)
+    valid_namespace(center.apps_namespace, "app_center.apps_namespace", loader)
     loader.endpoint_field(center.sandbox_manager_addr, "app_center.sandbox_manager_addr")
+    loader.string_field(center.deployer, "app_center.deployer")
+    loader.boolean_field(center.crane_insecure, "app_center.crane_insecure")
+    if center.crane_platform ~= nil then
+        loader.string_field(center.crane_platform, "app_center.crane_platform")
+    end
+    if center.app_storage_class ~= nil then
+        loader.string_field(center.app_storage_class, "app_center.app_storage_class")
+    end
+    assert(center.app_volume_access_mode == "ReadWriteOnce" or center.app_volume_access_mode == "ReadWriteMany",
+        "服务器配置 app_center.app_volume_access_mode 必须是 ReadWriteOnce 或 ReadWriteMany")
+    assert(loader.string_field(center.app_volume_size, "app_center.app_volume_size"):match("^%d+[MG]i$"),
+        "服务器配置 app_center.app_volume_size 无效")
 end
 
 return Schema

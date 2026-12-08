@@ -168,11 +168,16 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                 deploy_manifest.parse('{"schemaVersion":1,"settings":{"' .. reserved .. '":{"title":"x"}}}')
             end, "不能覆盖平台保留键")
         end
-        for _, reserved in ipairs({ "DOCKER_HOST", "DOCKER_CONFIG", "COMPOSE_PROFILES", "COMPOSE_FILE", "LD_PRELOAD" }) do
-            assert.error_matches(function()
-                deploy_manifest.parse('{"schemaVersion":1,"settings":{"' .. reserved .. '":{"title":"x"}}}')
-            end, "不能覆盖平台保留键")
-        end
+        assert.error_matches(function()
+            deploy_manifest.parse('{"schemaVersion":1,"settings":{"LD_PRELOAD":{"title":"x"}}}')
+        end, "不能覆盖平台保留键")
+        -- 阶段 3 Docker Compose 已退役，DOCKER_/COMPOSE_ 不再作为平台保留前缀。
+        assert.are.equal("DOCKER_TAG",
+            deploy_manifest.parse('{"schemaVersion":1,"settings":{"DOCKER_TAG":{"title":"x"}}}')
+            .settings[1].key)
+        assert.are.equal("COMPOSE_LABEL",
+            deploy_manifest.parse('{"schemaVersion":1,"settings":{"COMPOSE_LABEL":{"title":"x"}}}')
+            .settings[1].key)
         assert.error_matches(function()
             deploy_manifest.parse(
                 '{"schemaVersion":1,"settings":{"API_KEY":{"title":"密钥","secret":true,"default":"abc"}}}')
@@ -258,52 +263,7 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         end, "重复键")
     end)
 
-    it("主服务覆盖层与默认 Compose 统一单卷、内存上限与 $ 转义", function()
-        local labels = { ["io.skynet.project"] = "skynet-agent", ["io.skynet.app"] = "demo" }
-        assert.same({
-            services = {
-                demo = {
-                    image = "sha256:abc",
-                    container_name = "skynet-agent-app-demo",
-                    labels = labels,
-                    network_mode = "host",
-                    mem_limit = "512m",
-                    volumes = { "skynet-agent_vol_demo:/work" },
-                    environment = { APP_ID = "demo", PASSWORD = "a$$b$${HOME}" },
-                },
-            },
-            volumes = {
-                ["skynet-agent_vol_demo"] = { external = true },
-            },
-        }, app_environment.main_service_overlay(
-            "demo", "skynet-agent-app-demo", labels, "sha256:abc",
-            { APP_ID = "demo", PASSWORD = "a$b${HOME}" },
-            { memory_mib = 512, volume = { name = "skynet-agent_vol_demo", mount_path = "/work" } }
-        ))
-
-        local plain_labels = { ["io.skynet.project"] = "skynet-agent", ["io.skynet.app"] = "plain" }
-        assert.same({
-            services = {
-                plain = {
-                    image = "sha256:abc",
-                    container_name = "skynet-agent-app-plain",
-                    labels = plain_labels,
-                    network_mode = "host",
-                    init = true,
-                    cap_drop = { "ALL" },
-                    security_opt = { "no-new-privileges:true" },
-                    mem_limit = "256m",
-                    environment = { APP_ID = "plain", SECRET = "x$$y" },
-                },
-            },
-        }, app_environment.default_compose(
-            "plain", "skynet-agent-app-plain", plain_labels, "sha256:abc",
-            { APP_ID = "plain", SECRET = "x$y" },
-            { memory_mib = 256 }
-        ))
-    end)
-
-    it("app_center 配置已彻底移除 manifest_root 并校验 sandbox_manager_addr", function()
+    it("app_center 配置已彻底移除 manifest_root 并校验 K8s 双 Namespace 与 sandbox_manager_addr", function()
         local scope = Scope.new({
             skynet = {
                 getenv = function(key)

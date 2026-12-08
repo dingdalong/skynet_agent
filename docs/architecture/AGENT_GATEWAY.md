@@ -53,24 +53,23 @@ flowchart LR
 
 ### 节点编排与数据库分配
 
-每个 Skynet 容器内的 `main` 持有该节点的协议和服务地址。Compose 等 MongoDB 就绪后启动 App Center，其注册接口就绪后启动 Gateway。
+每个 Skynet 容器内的 `main` 持有该节点的协议和服务地址。Kubernetes 在 `<project>-core` Namespace 中运行 MongoDB（StatefulSet）、App Center、Sandbox Manager、Gateway 与本地入口代理 `web-client`（`local` overlay），按依赖就绪顺序完成连接。
 每个节点在业务服务之前启动本机唯一的 `.database`，通过 Skynet 原生 MongoDB 驱动建立连接。各服务通过本机 RPC 读写集合，关服时在业务服务退出后断开连接。
-首次批准时，App Center 先用 Docker `retain` 保留待批镜像，再由本机 `.database` 按 `app_<request_id>` 确定性创建或刷新专属账号并验证建库（在目标库创建空集合 `_app_center`）。
+首次批准时，App Center 先按提交阶段由 `crane digest` 锁定的仓库不可变 `@sha256` 摘要校验主镜像与沙盒镜像，再由本机 `.database` 按 `app_<request_id>` 确定性创建或刷新专属账号并验证建库（在目标库创建空集合 `_app_center`）。
 成功后，App Center 一次写入 `database` 和批准版本。创建或写回失败时申请仍待审，重试会幂等刷新同一账号并完成写入；拒绝审批时若该应用尚未绑定数据库，幂等撤销 `app_<request_id>` 残留账号。
-启动时 App Center 通过 0600 临时请求文件（子进程读后即删）与 Compose `-f -` 主服务覆盖层将凭据只交给主服务，业务节点从 `config.database` 获取连接参数。
-停用、重启和升级保留原库、私有卷与已保存运行参数。下架经二次确认后彻底停止并移除关联容器与孤儿沙盒、撤销账号、删除专属数据库、按标签删除私有外部卷并清空运行参数（含密钥）。重新批准时分配新库与新卷。
+启动时 App Center 在 `<project>-apps` Namespace 编排 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC `vol-<app-hash>`、专属 `Secret` 与全出网 `NetworkPolicy`：数据库凭据、注册 key 与运行参数统一写入专属 `Secret`（重拉时沿用已存注册 key，配置变化递增 `Secret` 注解 `skynet.io/runtime-revision` 并同步到 Pod 模板触发重建），业务节点从 `config.database` 获取连接参数。
+停用、重启和升级保留原库、PVC 与已保存运行参数。下架经二次确认后彻底删除全部 K8s 资源（Deployment、Service、Secret、NetworkPolicy、沙盒 Pod 与 PVC）、撤销账号、删除专属数据库并清空运行参数（含密钥）。重新批准时分配新库与新 PVC。
 
-App Center 从 MongoDB 加载审批和期望启停状态，按批准的镜像 ID 管理 Docker 容器。批准时先给镜像加上应用专用的 `<Compose 项目>-app-<应用 ID>:approved` 标签，再写入批准版本。之后重建同名镜像，已批准的版本也不会被 Docker 删除。下一次批准会把这个标签移到新版本。
-App Center 统一经 Docker Compose 启停全部应用：提交镜像时从不启动的临时容器同步提取并白名单校验 `/opt/skynet/deploy.json`（单主容器内存上限、出网标记、最多一个私有卷 `<project>_vol_<app_id>`、纯字符串 `settings` 含 `secret` / `required`，以及可选的 `sandboxes` 同生共死沙盒模板并解析锁定全部沙盒镜像 ID）；已彻底移除外挂 Compose 清单目录，全部应用都在内存生成默认单服务受限 Compose 定义经 `-f -` 启停（仅向 `compose.run` 进程传入 `APP_PROJECT` 与 `APP_IMAGE`，应用参数、沙盒令牌与数据库/注册凭据仅放进 `-f -` 覆盖层）。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接走 `docker stop` 强停，非 0 退出记日志不卡死），随后立即调用 `Sandbox Manager` 的 `cleanup_app` 清空该应用的全部沙盒。下架执行 `down --volumes --remove-orphans`、按标签删除外部私有卷并删库清参数。Gateway 只持有用户管理协议，由单实例 `.gateway` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
+App Center 从 MongoDB 加载审批和期望启停状态，按批准的仓库 `@sha256` 不可变摘要在 `<project>-apps` Namespace 管理业务 Deployment。提交镜像时通过 `crane digest` 锁定主镜像与全部沙盒镜像摘要，并经路径过滤的 `crane export` 提取校验 `/opt/skynet/deploy.json`（单主容器内存上限、出网标记、最多一个私有 PVC `vol-<app-hash>`、纯字符串 `settings` 含 `secret` / `required`，以及可选的 `sandboxes` 同生共死沙盒模板）与可选客户端包。编排器注入 `CLUSTER_BIND_HOST=0.0.0.0` 与固定集群端口 `APP_CLUSTER_PORT=18090` 并返回应用 Service DNS 主机名 `host`，由应用注册上报端口拼装 `host:port`。停用时先带 60 秒超时排空应用（`drain` 超时记录 `drain_timeout` 后直接缩容），随后将 Deployment 缩容为 0 并立即调用 `Sandbox Manager` 的 `cleanup_app` 清空该应用的全部沙盒 Pod。下架彻底删除应用相关全部 K8s 资源与 PVC、删库并清参数。Gateway 只持有用户管理协议，由单实例 `.gateway` 接收应用目录并按 `(app_id, endpoint)` 缓存本机代理。
 
-App Center 与平台级 `Sandbox Manager` 节点分别通过独立的非阻塞子进程脚本使用 Docker Engine 与 Compose（业务应用不挂载 `/var/run/docker.sock`）。`Sandbox Manager` 按 `epoch + revision` 与 App Center 拉推对账沙盒策略，在禁互通的桥接执行网内按同生共死模板调度沙盒组，并通过 `process_launcher` 与 `docker exec -i` 流式转发自有帧。
+App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校验 SHA-256 的静态 `kubectl`（App Center 另带 `crane`），经 `process_launcher` 非阻塞调用 Kubernetes API 与 `kubectl exec -i`（所有业务应用零特权、不持有集群凭证或 `docker.sock`）。`Sandbox Manager` 按 `epoch + revision` 与 App Center 拉推对账沙盒策略，在 `<project>-apps` 按同生共死模板创建 `sb-` 沙盒 Pod，并受集群级 `ValidatingAdmissionPolicy` 强制约束边界。
 
-提交镜像时，应用中心在应用锁外从不启动的临时容器提取可选的客户端包到 `<root>/.tmp/`，不阻塞目录查询与关服。归档总量、逐项大小、条目数和提取时间均受限，归档库只读取条目，不负责解包写盘；校验完成后合并单次批量 `sha256sum` 核对摘要，进入应用锁原子落盘至 `<root>/<app_id>/<digest>`，并通过同一份申请记录审批镜像和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
+提交镜像时，应用中心在应用锁外经路径过滤的 `crane export` 提取可选的客户端包到 `<root>/.tmp/`，不阻塞目录查询与关服。归档总量、逐项大小、条目数和提取时间均受限，校验完成后核对摘要，进入应用锁原子落盘至 `<root>/<app_id>/<digest>`，并通过同一份申请记录审批镜像摘要和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
 
-落盘、提交和运行期清理按应用加锁；启动时清理残留的 `<root>/.tmp/` 与临时提取容器。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
-正常关服时，`Node:close` 按逆序对各业务服务调用单阶段 `close`。关服期间拒绝新业务，但允许各服务在 `closing_commands` 中声明仍需受理的收尾与协调命令（例如 App Center 的 `directory` 心跳与 `register`）。App Center 在 `close` 中冻结运维变更、排空应用并将最后通知送达在线的 Gateway，随后逆序关闭 `.database`。
-应用注册和网关获取目录有就绪期限，失败的应用按退避间隔重试。正常关闭保留服务 VM 至进程结束。清理成功退出 0，清理失败退出 1；
-卡住时的强制停止统一由外部容器管理器执行（`control.sh force-stop` 的 `docker kill`）。进程重启由外部管理器负责。
+落盘、提交和运行期清理按应用加锁；启动时清理残留的 `<root>/.tmp/`。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
+正常关服时，`Node:close` 按逆序对各业务服务调用单阶段 `close`。关服期间拒绝新业务，但允许各服务在 `closing_commands` 中声明仍需受理的收尾与协调命令（例如 App Center 的 `directory` 心跳与 `register`）。App Center 在 `close` 中冻结运维变更、并发排空并缩容应用，将最后通知送达在线的 Gateway，随后逆序关闭 `.database`。
+应用注册和网关获取目录有就绪期限。正常关闭保留服务 VM 至进程结束，清理成功退出 0，清理失败退出 1；
+卡住时的强制停止统一由 Kubernetes 执行（`control.sh force-stop` 强制缩容/删 Pod）。容器原地重启由 Kubelet 负责，Pod 丢失重建由 ReplicaSet 控制器负责。
 
 ### 服务目录与模块加载
 
@@ -94,7 +93,7 @@ App Center 与平台级 `Sandbox Manager` 节点分别通过独立的非阻塞�
 `server_template/src/service/init.lua` 是公共业务入口，统一调用 `service.start(SERVICE_NAME)`。
 独立脚本和 Skynet 内置服务优先于公共入口。业务服务入口统一放在各项目 `src/service/<name>/init.lua`（`require("agent")` 直接命中 `src/service/agent/init.lua`）。节点内的实例仍使用 `.agent_1` 等地址。
 每个服务的私有模块和资源与入口同目录，按模块名加载，例如 `agent.session` 和 `agent.agent`。
-`server_template/src/lualib` 保存公共框架、配置加载器、Docker 封装与协议编解码，各项目 `src/lualib` 仅放本项目私有库（如 `gateway/src/lualib/username.lua`、`app_center/src/lualib/app_environment.lua`）。各节点的 `main` 通过 `node.init(callback)` 定制业务启动，
+`server_template/src/lualib` 保存公共框架、配置加载器、Kubernetes (`kubectl` / `crane`) 封装与协议编解码，各项目 `src/lualib` 仅放本项目私有库（如 `gateway/src/lualib/username.lua`、`app_center/src/lualib/k8s_compiler.lua`）。各节点的 `main` 通过 `node.init(callback)` 定制业务启动，
 回调接收节点实例；`node` 先完成公共初始化，再执行回调，最后进入就绪状态。
 `node` 复用服务基础层的初始化与命令分发，统一管理进程生命周期，业务服务清单由 main 决定。
 节点实例的 `launch(name, count, params, registered_name)` 默认按服务名和编号注册；
@@ -180,12 +179,12 @@ sequenceDiagram
 每次接入生成独立 `connection_id`，所有状态回调均检查当前连接对象身份，连接清理至多发生一次。单实例 `.gateway` 直接从 App Center 获取路由快照、按 `(app_id, endpoint)` 缓存集群代理，并通过 `skynet.fork` 异步派发每条业务请求（单连接在途上限 64，超限返回独立限流错误码 `too_many_requests`）避免阻塞读帧循环；同时通过 `http.websocket` 原生 `handle.warning` 回调监控写缓冲，待发缓冲达到 16 MiB 时主动断开慢客户端。
 
 单实例 `.gateway` 的离线容量压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-gateway` 复现；如后续突破单节点上限，可通过前端多节点水平扩展承载。
-应用节点完成 Cluster 握手后进入路由表，并通过 1 秒 `register` 心跳续活（超时 5 秒触发 App Center 自动拉起）及获取 Gateway 集群地址。其 `app_endpoint` 解码消息并按 `FNV-1a32(用户名) % N + 1` 选择 Actor，N 为应用配置的实例数。
+应用节点完成 Cluster 握手后进入路由表，并通过 1 秒 `register` 心跳维持在线状态及获取 Gateway 集群地址（原地重启由 Kubelet 负责、Pod 丢失重建由 ReplicaSet 控制器负责）。其 `app_endpoint` 解码消息并按 `FNV-1a32(用户名) % N + 1` 选择 Actor，N 为应用配置的实例数。
 应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程按最多 32 条且总载荷不超过 192 KiB 合批，经 `publish_batch` 直推 Gateway `.gateway`（校验 `app_id + generation + key`）；Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。Skynet Cluster 通过模板层的 `clusteragent.lua` / `clustersender.lua` 包装器统一将 `socket.lwrite` 指向 `socket.write`，保证大包与小包同优先级严格保序。
 
-管理员停用应用时，主服先撤回新请求的路由，Agent 取消在途任务、等待发送协程带超时推完缓存通知后退出，App Center 通过 Docker 确认退出状态。再次启用时生成新的代次，沿用专属库和工作卷，Gateway 的登录会话不受影响。
-Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架后再批准分配新的空库，旧库和工作卷仍保留。
-应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用意外退出时，App Center 通过心跳超时发现并重启容器，等待新实例通过注册握手；关服时并发停用全部应用。单独重启 Gateway 会断开当前 WebSocket 连接，但所有登录会话均持久化保存在平台库 `user_sessions` 中（仅存令牌 SHA-256 摘要，以 `persistent` 区分持久化与临时会话），Gateway 恢复后客户端可自动免登录重连，且不会停止运行中的 Agent。
+管理员停用应用时，主服先撤回新请求的路由，Agent 取消在途任务、等待发送协程带超时推完缓存通知后退出，App Center 随后将 Deployment 缩容为 0 并清空全部沙盒 Pod。再次启用时生成新的代次，沿用专属库和 PVC，Gateway 的登录会话不受影响。
+Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架经二次确认后彻底删除全部 K8s 资源与 PVC、撤销账号并删除专属库，重新批准时分配全新的空库与新 PVC。
+应用中心将期望的启用状态写入 MongoDB 的 `skynet_agent.app_center`。启用的应用 Pod 意外终止时，Kubelet / ReplicaSet 控制器自动原地重启或重建 Pod，新实例启动后主动向 App Center 注册自动恢复路由；关服时并发排空并缩容全部应用。单独重启 Gateway 会断开当前 WebSocket 连接，但所有登录会话均持久化保存在平台库 `user_sessions` 中（仅存令牌 SHA-256 摘要，以 `persistent` 区分持久化与临时会话），Gateway 恢复后客户端可自动免登录重连（本地 `web-client` 通过 CoreDNS 动态解析无需重启），且不会停止运行中的 Agent。
 
 Agent 服务校验路由来源和用户 ID，再从 `agent.handler.REQUEST` 动态查找方法。
 返回结果只发给请求连接。应用通知由 `.gateway` 按应用代次、密钥和用户推送到已访问该应用的活跃连接。
@@ -310,9 +309,9 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 首条 `AgentChatReq` 通过 `cloud_project` 和 `project_id` 绑定已创建的云端项目及其代次。服务端校验身份并锁定会话项目，续聊和重试只需会话 ID。
 `AgentCloudProjectCreateReq` 按账号创建命名项目，重复请求复用目录。项目名通过响应和 `AgentCloudProjectCreatedNtf` 返回，重连通过快照同步。项目文件可跨会话使用，历史、任务和进程按会话隔离。项目规则从当前项目目录读取。
 
-部署中，无特权的 Agent 通过 `skynet.socket.open` 直连平台 `Sandbox Manager`（回环 TCP `:18091`），首包携带应用令牌、已批准模板、租约键、通道名与受限 `subpath`（仅允许 `[a-z0-9/_-]`），随后通过自有帧（`1=stdout`、`2=stderr`、`3=exit`、`4=stdin`、`6=error`）收发流式数据。`Sandbox Manager` 校验策略与 `maxConcurrent` 后，在禁互通的执行网内整组创建或复用同生共死沙盒组（`runner` + `network_mode: container:<runner>` 的 `browser`），统一注入 `SKYNET_SANDBOX_TCP_PORTS`（来自已批准模板的 `egressPorts`），并以非 root `65532:65532`、只读根文件系统、全降权和 `/tmp` 临时挂载运行。工作区 `runner` 容器仅挂载授权 `subpath` 到 `/workspace`，工具准备、规则读取、二进制写入与补丁均在 `task.lua` 进程内直接完成并在写出响应后立即退出；Shell 命令经 `process_launcher` 与 `workspace-sandbox`（Landlock ABI ≥ 6 执行 `SKYNET_SANDBOX_TCP_PORTS` 出站端口白名单与信号/抽象 Unix socket 作用域隔离）执行。客户端取消时 `Sandbox Manager` 关闭 `docker exec -i` 的 `stdin`，触发 `task.lua` 终止子进程组并退出。
+部署中，无特权的 Agent 通过 `skynet.socket.open` 直连平台 `Sandbox Manager`（`<project>-core` Service TCP `:18091`），首包携带应用令牌、已批准模板、租约键、通道名与受限 `subpath`（仅允许 `[a-z0-9/_-]`），随后通过自有帧（`1=stdout`、`2=stderr`、`3=exit`、`4=stdin`、`6=error`）收发流式数据。`Sandbox Manager` 校验策略与 `maxConcurrent` 后，在 `<project>-apps` 创建或复用同生共死沙盒 Pod（`sb-<app-hash>-<lease8>-<rand6>`，`restartPolicy: Never`，同 Pod 内 `runner` 与 `browser` 共享回环网络命名空间，所有出网 Pod 均受统一 `isBlockedIp` `NetworkPolicy` 阻断私网与 `169.254.0.0/16` 元数据地址），统一注入 `SKYNET_SANDBOX_TCP_PORTS`（来自已批准模板的 `egressPorts`），并以非 root `65532:65532`、只读根文件系统、全降权和 `emptyDir` `/tmp` 运行（集群级 VAP 强制审计该约束）。工作区 `runner` 容器仅挂载应用 PVC `vol-<app-hash>` 的授权 `subPath` 到 `/workspace`，工具准备、规则读取、二进制写入与补丁均在 `task.lua` 进程内直接完成并在写出响应后立即退出；Shell 命令经 `process_launcher` 与 `workspace-sandbox`（Landlock ABI ≥ 6 执行 `SKYNET_SANDBOX_TCP_PORTS` 出站端口白名单与信号/抽象 Unix socket 作用域隔离）执行。客户端取消时 `Sandbox Manager` 关闭 `kubectl exec -i` 的 `stdin`，触发 `task.lua` 终止子进程组并退出。
 
-`browser` 伴随容器与 `runner` 同生共死并共享回环网络命名空间，可直接访问 `runner` 内 `setsid nohup` 启动的本地预览服务，不挂载 `/workspace`，且因 `daemon.mjs` 懒启动 Chromium，空载内存开销极低。容器内不再需要外部控制卷，直接将 `daemon.sock` 置于 `/tmp` 临时文件系统，由一请求一进程的 `bridge.mjs` 经 `docker exec -i` 桥接：写完响应立即退出，客户端取消触发 `stdin EOF` 时立即断连 `daemon.sock`，由 `daemon.mjs` 自行重置该聊天会话的 `BrowserContext`。浏览器守护进程支持跨 `srcdoc` `iframe` 生成会话内单调递增的 `@eN` 交互元素引用、采集控制台与页面错误，并通过内置代理读取 `SKYNET_SANDBOX_TCP_PORTS` 与 `isBlockedIp` 阻止 SSRF 与非白名单端口；整个沙盒组共享统一 `idleTimeoutSeconds`（默认 300 秒）空闲回收，任一容器退出时整组销毁重建，删除项目走 `op=release`，停用/下架应用由 App Center 通知 `Sandbox Manager` 执行 `cleanup_app` 立即清空全部沙盒。
+`browser` 伴随容器与 `runner` 同 Pod 同生共死并共享回环网络命名空间，可直接访问 `runner` 内 `setsid nohup` 启动的本地预览服务，不挂载 `/workspace`，且因 `daemon.mjs` 懒启动 Chromium，空载内存开销极低。容器内直接将 `daemon.sock` 置于 `/tmp` 临时文件系统，由一请求一进程的 `bridge.mjs` 经 `kubectl exec -i` 桥接：写完响应立即退出，客户端取消触发 `stdin EOF` 时立即断连 `daemon.sock`，由 `daemon.mjs` 自行重置该聊天会话的 `BrowserContext`。浏览器守护进程支持跨 `srcdoc` `iframe` 生成会话内单调递增的 `@eN` 交互元素引用、采集控制台与页面错误，并通过内置代理读取 `SKYNET_SANDBOX_TCP_PORTS` 与 `isBlockedIp` 阻止 SSRF 与非白名单端口；整个沙盒 Pod 共享统一 `idleTimeoutSeconds`（默认 300 秒）空闲回收，任一容器退出时整 Pod 销毁重建，删除项目走 `op=release`，停用/下架应用由 App Center 通知 `Sandbox Manager` 执行 `cleanup_app` 立即清空全部沙盒 Pod。
 
 工具执行集成测试在 Linux 开发镜像内通过 TCP 自有帧假 `Sandbox Manager` 与 Landlock `workspace-sandbox` 验证白名单、令牌校验、超时取消、`setsid` 后台进程与 `apply_patch`；容器验收脚本经真实 `Sandbox Manager` 核对同生共死沙盒组、防越权拒绝、`bridge.mjs` 取消重置与空闲回收。
 文件写入使用目录句柄逐级检查、拒绝符号链接并原子替换单个文件；多文件操作失败时报告已完成的部分。

@@ -13,4 +13,4 @@ help:
 		"  make test       运行 Sandbox Manager 离线单元测试"
 
 build: template-images
-	@cd "$(REPOSITORY)" && docker buildx build --load -f server/sandbox_manager/Dockerfile --target sandbox-manager -t "$(IMAGE)" .
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/sandbox_manager/Dockerfile --target sandbox-manager -t "$(IMAGE)" .

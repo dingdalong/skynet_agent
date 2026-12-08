@@ -10,26 +10,29 @@ import {
 
 const project = process.env.SKYNET_WEB_RECOVERY_PROJECT;
 assert(/^skynet-test-live-\d+-\d+$/.test(project ?? ""), "禁止重启日常服务");
+const coreNs = `${project}-core`;
+const appsNs = `${project}-apps`;
 const run = promisify(execFile);
-const docker = (args) =>
-    run("docker", args, { timeout: 45_000 }).then(({ stdout }) =>
+const kctl = (args) => {
+    const full = process.env.KUBE_CONTEXT
+        ? ["--context", process.env.KUBE_CONTEXT, ...args]
+        : args;
+    return run("kubectl", full, { timeout: 60_000 }).then(({ stdout }) =>
         stdout.trim(),
     );
-const gateway = project + "-gateway-1",
-    agent = project + "-app-agent";
-async function checkLabel(container, key, expected) {
-    const label = await docker([
-        "inspect",
-        "-f",
-        `{{ index .Config.Labels "${key}" }}`,
-        container,
-    ]);
-    assert.equal(label, expected, "目标容器不属于当前独立验收项目");
-}
-await checkLabel(gateway, "com.docker.compose.project", project);
-await checkLabel(gateway, "com.docker.compose.service", "gateway");
-await checkLabel(agent, "io.skynet.project", project);
-await checkLabel(agent, "com.docker.compose.service", "agent");
+};
+
+const webUidBefore = await kctl([
+    "-n",
+    coreNs,
+    "get",
+    "pods",
+    "-l",
+    "skynet.io/component=web-client",
+    "-o",
+    "jsonpath={.items[0].metadata.uid}",
+]);
+assert(webUidBefore, "找不到运行中的 web-client Pod");
 
 const { SKYNET_TEST_USERNAME: username, SKYNET_TEST_PASSWORD: password } =
     process.env;
@@ -50,7 +53,17 @@ await browserTest(async ({ page, url }) => {
         )
         .then((handle) => handle.jsonValue());
     assert(session);
-    await docker(["restart", "--timeout", "15", agent]);
+
+    // 删除 Agent Pod 由 ReplicaSet 重建，验证保持登录、恢复历史且不续跑任务。
+    await kctl([
+        "-n",
+        appsNs,
+        "delete",
+        "pod",
+        "-l",
+        "skynet.io/role=app,skynet.io/app=agent",
+        "--wait=true",
+    ]);
     await page.getByRole("button", { name: "关闭Agent", exact: true }).click();
     await openAgent(page);
     await (
@@ -61,7 +74,7 @@ await browserTest(async ({ page, url }) => {
             window.__webTestSnapshot.state.sessions[id] &&
             !window.__webTestSnapshot.state.sessions[id].session.run_id,
         session,
-        { timeout: 45_000 },
+        { timeout: 60_000 },
     );
     assert.equal(
         await page
@@ -72,10 +85,18 @@ await browserTest(async ({ page, url }) => {
             .then((v) => v.cookie === "" && v.session === null),
         true,
     );
-    console.log("Agent 独立重启后保持登录、恢复历史且不续跑任务");
+    console.log("Agent Pod 重建后保持登录、恢复历史且不续跑任务");
 
-    await docker(["restart", "--timeout", "15", gateway]);
-    // 宿主单 WS 原地退避重连，Gateway 重启恢复后已打开的 Agent 窗口自动回到在线状态，不踢回登录页。
+    // 删除 Gateway Pod 由 ReplicaSet 重建且不重启 web-client，验证 Nginx 动态 DNS 解析与单 WS 原地重连恢复。
+    await kctl([
+        "-n",
+        coreNs,
+        "delete",
+        "pod",
+        "-l",
+        "skynet.io/component=gateway",
+        "--wait=true",
+    ]);
     await (
         await agentDocument(page)
     ).waitForFunction(
@@ -83,7 +104,22 @@ await browserTest(async ({ page, url }) => {
             window.__webTestSnapshot?.state?.connection?.status === "online" &&
             window.__webTestSnapshot.state.sessions[id],
         session,
-        { timeout: 45_000 },
+        { timeout: 60_000 },
+    );
+    const webUidAfter = await kctl([
+        "-n",
+        coreNs,
+        "get",
+        "pods",
+        "-l",
+        "skynet.io/component=web-client",
+        "-o",
+        "jsonpath={.items[0].metadata.uid}",
+    ]);
+    assert.equal(
+        webUidAfter,
+        webUidBefore,
+        "Gateway 重建期间不应重启 web-client",
     );
     await page.reload();
     await page
@@ -91,6 +127,6 @@ await browserTest(async ({ page, url }) => {
         .first()
         .waitFor({ timeout: 45_000 });
     console.log(
-        "Gateway 独立重启后宿主单 WS 原地重连，且页面刷新通过 HttpOnly Cookie 自动免登录恢复",
+        "Gateway Pod 重建且不重启 web-client 后，宿主单 WS 原地重连与 HttpOnly Cookie 免登录恢复通过",
     );
 });

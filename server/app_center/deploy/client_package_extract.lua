@@ -1,5 +1,5 @@
-local engine = require("docker.engine")
-local command = require("docker.command")
+local crane = require("k8s.crane")
+local kubectl = require("k8s.kubectl")
 local deploy_manifest = require("deploy.deploy_manifest")
 local store = require("app_center.client_package_store")
 local mkdtemp = require("posix.stdlib").mkdtemp
@@ -42,20 +42,12 @@ local function count_keys(value)
 end
 
 local function hash_all(stage, paths)
-    local argv = { "sha256sum", "--" }
+    local digests = {}
     for _, rel in ipairs(paths) do
-        argv[#argv + 1] = stage .. "/" .. rel
+        local file <close> = assert(io.open(stage .. "/" .. rel, "rb"), "无法读取待摘要文件: " .. rel)
+        local raw = assert(file:read("a"))
+        digests[rel] = kubectl.sha256_hex(raw)
     end
-    local output = assert(command.run(argv), "无法计算文件摘要")
-    local digests, index = {}, 0
-    local prefix = stage .. "/"
-    for line in output:gmatch("[^\n]+") do
-        local digest, full = line:match("^([0-9a-f]+)  (.+)$")
-        index = index + 1
-        assert(digest and #digest == 64 and full == prefix .. paths[index], "无法解析文件摘要")
-        digests[paths[index]] = digest
-    end
-    assert(index == #paths, "文件摘要数量不符")
     return digests
 end
 
@@ -245,51 +237,39 @@ local function validate(stage, id, files, total)
     }
 end
 
-local function extract(archive, stage, id)
-    local reader <close> = require("package_archive")(archive)
-    local files, seen, claims, prefix, entries, total = {}, {}, {}, nil, 0, 0
-    while true do
-        local path, directory, size = reader:next()
-        if not path then break end
-        entries = entries + 1
-        assert(entries <= 512, "应用包条目过多")
-        if directory then path = path:gsub("/$", "") end
-        if not prefix then
-            assert(path == "client" and directory, "镜像中的客户端包必须是 client 目录")
-            prefix = "client/"
-        else
-            assert(path:sub(1, #prefix) == prefix, "容器归档根目录无效")
-            path = path:sub(#prefix + 1)
-            assert(store.safe_path(path) and not seen[path], "归档路径无效或重复")
-            seen[path] = true
-            local parent = path:match("^(.+)/[^/]+$")
-            while parent do
-                claim_path(claims, parent, true)
-                parent = parent:match("^(.+)/[^/]+$")
+local function scan_extracted_client(client_dir, id)
+    local files, claims, entries, total = {}, {}, 0, 0
+    local function walk(abs_dir, rel_prefix)
+        local names = {}
+        for name in lfs.dir(abs_dir) do
+            if name ~= "." and name ~= ".." then
+                names[#names + 1] = name
             end
-            claim_path(claims, path, directory)
-            local target = stage .. "/" .. path
+        end
+        table.sort(names)
+        for _, name in ipairs(names) do
+            entries = entries + 1
+            assert(entries <= 512, "应用包条目过多")
+            local rel = rel_prefix == "" and name or (rel_prefix .. "/" .. name)
+            assert(store.safe_path(rel), "归档路径无效")
+            local full = abs_dir .. "/" .. name
+            local attr = assert(lfs.symlinkattributes(full))
+            local directory = attr.mode == "directory"
+            assert(directory or attr.mode == "file", "镜像内客户端包仅允许普通文件或目录")
+            claim_path(claims, rel, directory)
             if directory then
-                store.ensure_directory(target)
+                walk(full, rel)
             else
-                local limit = path == "manifest.json" and store.max_manifest or store.max_file
+                local size = attr.size or 0
+                local limit = rel == "manifest.json" and store.max_manifest or store.max_file
                 assert(size <= limit and total + size <= store.max_package, "应用文件或应用包过大")
-                assert(not lfs.symlinkattributes(target), "归档文件路径冲突")
-                store.ensure_directory(assert(target:match("^(.+)/[^/]+$")))
-                local output <close> = assert(io.open(target, "wb"))
-                local remaining = size
-                while remaining > 0 do
-                    local data = reader:read(math.min(remaining, 65536))
-                    assert(#data > 0 and #data <= remaining, "归档条目长度不符")
-                    assert(output:write(data))
-                    remaining = remaining - #data
-                end
-                assert(output:flush())
-                files[path], total = true, total + size
+                files[rel] = true
+                total = total + size
             end
         end
     end
-    return validate(stage, id, files, total)
+    walk(client_dir, "")
+    return validate(client_dir, id, files, total)
 end
 
 local function valid_extract_id(extract_id)
@@ -297,80 +277,89 @@ local function valid_extract_id(extract_id)
         extract_id:match("^[0-9a-f]+$") ~= nil
 end
 
-local function labels(project, id, extract_id)
-    local result = { ["io.skynet.project"] = project, ["io.skynet.extract-client"] = "true" }
-    result["io.skynet.app"] = id
-    if extract_id ~= nil then
-        assert(valid_extract_id(extract_id), "提取标识无效")
-        result["io.skynet.extract-id"] = extract_id
-    end
-    return result
-end
-
-function M.cleanup(project, id, root, extract_id)
-    for _, record in ipairs(engine.list(labels(project, id, extract_id))) do
-        engine.remove(record.Id, true, true, true)
-    end
+function M.cleanup(_, _, root, extract_id)
     if type(root) == "string" and root ~= "" and extract_id ~= nil then
         assert(valid_extract_id(extract_id), "提取标识无效")
         local tmp = store.temp_root(root)
         store.remove_tree(tmp .. "/.stage-" .. extract_id)
-        os.remove(tmp .. "/.archive-" .. extract_id)
-        os.remove(tmp .. "/.archive-" .. extract_id .. "-deploy")
+        store.remove_tree(tmp .. "/.export-" .. extract_id)
     end
 end
 
-function M.package(project, id, image, root, extract_id)
-    local image_id = engine.image_id(image)
+local function crane_options(opts)
+    opts = opts or {}
+    local insecure = opts.insecure
+    if insecure == nil then
+        local env_val = os.getenv("CRANE_INSECURE")
+        insecure = env_val == "1" or env_val == "true" or env_val == "yes"
+    end
+    local platform = opts.platform or os.getenv("CRANE_PLATFORM")
+    if platform == "" then platform = nil end
+    return {
+        bin = opts.crane_bin,
+        insecure = insecure,
+        platform = platform,
+        timeout_ms = opts.timeout_ms,
+        max_files = 512 + 2,
+        max_bytes = store.max_package + deploy_manifest.MAX_BYTES + 1024 * 1024,
+    }
+end
+
+function M.package(_, id, image, root, extract_id, opts)
+    local c_opts = crane_options(opts)
+    local pinned_image = crane.digest(image, c_opts)
+
     local tmp = store.temp_root(root)
     store.ensure_directory(tmp)
-    local stage
+    local export_dir, stage
     if extract_id ~= nil then
         assert(valid_extract_id(extract_id), "提取标识无效")
+        export_dir = tmp .. "/.export-" .. extract_id
         stage = tmp .. "/.stage-" .. extract_id
+        store.remove_tree(export_dir)
         store.remove_tree(stage)
-        assert(lfs.mkdir(stage))
+        assert(lfs.mkdir(export_dir))
     else
-        stage = assert(mkdtemp(tmp .. "/.stage-XXXXXX"))
+        export_dir = assert(mkdtemp(tmp .. "/.export-XXXXXX"))
+        stage = export_dir:gsub("/%.export%-", "/.stage-", 1)
     end
-    local archive = stage:gsub("/%.stage%-", "/.archive-", 1)
-    local deploy_archive = archive .. "-deploy"
+
     local keep_stage = false
-    local container <close> = setmetatable({}, {
-        __close = function(value)
-            if value.id then engine.remove(value.id, true, true, true) end
-        end
-    })
     local work <close> = setmetatable({}, {
         __close = function()
-            os.remove(archive)
-            os.remove(deploy_archive)
+            store.remove_tree(export_dir)
             if not keep_stage then store.remove_tree(stage) end
-        end
+        end,
     })
-    local created = engine.request("POST", "/containers/create", {
-        Image = image_id, Labels = labels(project, id, extract_id), HostConfig = { NetworkMode = "none" },
-    })
-    container.id = assert(created.Id)
+
+    local exported = crane.export_paths(pinned_image, export_dir, c_opts)
     local deploy
-    if engine.archive(container.id, "/opt/skynet/deploy.json", deploy_archive, deploy_manifest.MAX_BYTES + 16384) then
-        deploy = deploy_manifest.extract(deploy_archive)
+    if exported.deploy_json then
+        local attr = assert(lfs.symlinkattributes(exported.deploy_json))
+        assert(attr.mode == "file" and attr.size > 0 and attr.size <= deploy_manifest.MAX_BYTES,
+            "部署清单大小无效")
+        local f <close> = assert(io.open(exported.deploy_json, "rb"))
+        deploy = deploy_manifest.parse(assert(f:read("a")))
     else
         deploy = deploy_manifest.default()
     end
+
     if type(deploy.sandboxes) == "table" and type(deploy.sandboxes.templates) == "table" then
         for _, tpl in pairs(deploy.sandboxes.templates) do
             for _, c in ipairs(tpl.containers or {}) do
-                c.image_id = engine.image_id(c.image)
+                c.image_id = crane.digest(c.image, c_opts)
             end
         end
     end
-    if not engine.archive(container.id, "/opt/skynet/client", archive, store.max_package + 4 * 1024 * 1024) then
-        return { image_id = image_id, deploy = deploy }
+
+    if not exported.client_dir then
+        return { image_id = pinned_image, deploy = deploy }
     end
-    local client = extract(archive, stage, id)
+
+    local client = scan_extracted_client(exported.client_dir, id)
+    assert(os.rename(exported.client_dir, stage), "移动客户端包暂存目录失败")
     keep_stage = true
-    return { image_id = image_id, client = client, deploy = deploy, stage = stage }
+    return { image_id = pinned_image, client = client, deploy = deploy, stage = stage }
 end
 
 return M

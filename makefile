@@ -36,7 +36,7 @@ help:
 		"  make format         格式化本次改动的共享源码，更新协议和令牌生成文件" \
 		"  make format SCOPE=all 格式化全部共享源码" \
 		"  make check          两端基础回归，Mac 默认含原生集成，Linux 默认含 Chromium 夹具" \
-		"  make check-full     基础回归、服务端集成及 Docker 跨应用验收" \
+		"  make check-full     基础回归、服务端集成及 K8s 跨应用验收" \
 		"  make client-check   客户端共享检查及所选平台的集成测试" \
 		"  make client-test    所选平台的原生运行时和生命周期集成测试" \
 		"  make macos-test-app 构建固定的 skynet agent test 客户端，供本机界面验收" \
@@ -47,7 +47,7 @@ help:
 		"  make client-core-test 独立验证共享 C++ 核心" \
 		"  make dev PLATFORM=web 启动回环 Chromium Web 客户端" \
 		"  make client-test PLATFORM=web 运行隔离的 Chromium 集成测试" \
-		"  make client-e2e     Docker 跨应用验收" \
+		"  make client-e2e     K8s 跨应用与强安全隔离验收" \
 		"  make test-live      核对日常 Agent，按平台构建测试 App 或验证 Web" \
 		"  make live-smoke     独立部署验收（SCENARIO=server 或 web）" \
 		"  make test-clean     列出测试项目；指定 PROJECT=<项目> 回收" \
@@ -75,7 +75,7 @@ build: client-preflight
 	@$(MAKE) client-build
 
 client-dev-image:
-	@docker buildx build --load -f client/Dockerfile --target check -t "$(CLIENT_DEV_IMAGE)" .
+	@sh deploy/docker-build.sh --load -f client/Dockerfile --target check -t "$(CLIENT_DEV_IMAGE)" .
 
 format: client-preflight client-dev-image
 	@$(MAKE) -C "$(SERVER_DIR)" format SCOPE="$(SCOPE)"
@@ -95,7 +95,7 @@ check-full: check
 	@$(MAKE) client-e2e
 
 client-e2e: client-dev-image
-	@sh client/tooling/run-docker-e2e.sh "$(CLIENT_DEV_IMAGE)"
+	@sh client/tooling/run-k8s-e2e.sh "$(CLIENT_DEV_IMAGE)"
 
 client-check: client-preflight client-dev-image
 	@$(CLIENT_RUN) "$(CLIENT_DEV_IMAGE)" pnpm run check

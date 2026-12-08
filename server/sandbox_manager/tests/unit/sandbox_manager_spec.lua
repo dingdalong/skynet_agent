@@ -48,7 +48,7 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
                 info = function() end,
                 failure = function() end,
             },
-            ["sandbox_manager.driver_docker"] = {
+            ["sandbox_manager.driver_k8s"] = {
                 new = function()
                     return {
                         cleanup_orphans = function() orphan_calls = orphan_calls + 1 end,

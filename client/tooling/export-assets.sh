@@ -15,7 +15,7 @@ case "${1:-assets}" in
     web) target=web-assets ;;
     *) echo '未知资产目标' >&2; exit 2 ;;
 esac
-docker buildx build -f client/Dockerfile --target "$target" --output "type=tar,dest=$archive" .
+sh deploy/docker-build.sh -f client/Dockerfile --target "$target" --output "type=tar,dest=$archive" .
 tar -xpf "$archive" --no-same-owner -C "$output"
 if [ "$target" = web-assets ]; then
     test -f "$output/web/host-version.json"

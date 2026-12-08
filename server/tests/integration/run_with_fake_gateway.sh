@@ -71,8 +71,8 @@ ln -s "$server_root/agent" "$temp_dir/server/agent"
 for entry in src etc luaclib tests VERSION appctl; do
     ln -s "$server_root/app_center/$entry" "$temp_dir/server/app_center/$entry"
 done
-cp "$server_root/tests/integration/native_container.sh" "$temp_dir/server/app_center/deploy/container.lua"
-chmod +x "$temp_dir/server/app_center/deploy/container.lua"
+cp "$server_root/tests/integration/native_container.sh" "$temp_dir/server/app_center/deploy/k8s_deployer.lua"
+chmod +x "$temp_dir/server/app_center/deploy/k8s_deployer.lua"
 
 if [ "$probe" = service_control_probe ]; then
     mkdir -p "$temp_dir/server/echo/etc/cfg" "$temp_dir/server/echo/tests/fixtures" \

@@ -44,13 +44,14 @@ COPY --from=web-package /opt/skynet/client/dist/web /web
 FROM nginx:1.27.5-alpine AS web
 COPY --from=web-package /opt/skynet/client/dist/web /usr/share/nginx/html
 COPY client/apps/host/web/nginx/default.conf.template /etc/nginx/templates/default.conf.template
+COPY client/apps/host/web/nginx/gateway.conf.stream-template /etc/nginx/templates/gateway.conf.stream-template
 
 FROM client-node AS web-test
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 COPY --from=deps /opt/skynet/client/node_modules/playwright-core ./node_modules/playwright-core
 RUN node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=docker:28.5.2-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=check /usr/local/bin/kubectl /usr/local/bin/kubectl
 # Web 夹具使用 ws 和 protobufjs；锁文件中的 protobufjs 依赖 long。
 COPY --from=deps /opt/skynet/client/node_modules/ws ./node_modules/ws
 COPY --from=deps /opt/skynet/client/node_modules/protobufjs ./node_modules/protobufjs
@@ -59,10 +60,20 @@ COPY client/tooling ./tooling
 COPY common/proto ../common/proto
 
 FROM deps AS check
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git cmake g++ make jq openssl \
-    && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+RUN set -eu \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git cmake g++ make jq openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH}" in \
+        arm64) kubectl_sha=232f6e517633fbb4696c9eb7a0431ee14b3fccbb47360b4843d451e0d8c9a3a2 ;; \
+        amd64) kubectl_sha=b8f24d467a8963354b028796a85904824d636132bef00988394cadacffe959c9 ;; \
+        *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://dl.k8s.io/release/v1.32.7/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
+    && printf '%s  /usr/local/bin/kubectl\n' "${kubectl_sha}" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/kubectl
 COPY --from=docker:28.5.2-cli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker:28.5.2-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/
+COPY --from=docker:28.5.2-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/
 COPY client ./
 COPY common/proto ../common/proto
 COPY --from=workspace-wasm /build/workspace.wasm /workspace.wasm

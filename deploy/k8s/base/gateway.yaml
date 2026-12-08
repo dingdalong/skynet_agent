@@ -1,0 +1,109 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: gateway
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    skynet.io/component: gateway
+  ports:
+    - name: http
+      port: 18787
+      targetPort: 18787
+    - name: cluster
+      port: 18082
+      targetPort: 18082
+---
+# Gateway 始终作为普通 Pod 运行（永不使用 hostNetwork），仅绑定 downward API 注入的 POD_IP。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      skynet.io/component: gateway
+  template:
+    metadata:
+      labels:
+        skynet.io/project: skynet-agent
+        skynet.io/component: gateway
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: gateway
+          image: registry.skynet-registry.svc:15000/skynet-platform-gateway:local
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 18787
+            - name: cluster
+              containerPort: 18082
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: GATEWAY_HOST
+              value: "$(POD_IP)"
+            - name: GATEWAY_PORT
+              value: "18787"
+            - name: CLUSTER_BIND_HOST
+              value: 0.0.0.0
+            - name: GATEWAY_CLUSTER_PORT
+              value: "18082"
+            - name: GATEWAY_CLUSTER_ADDR
+              value: gateway.skynet-agent-core.svc:18082
+            - name: APP_CENTER_ADDR
+              value: app-center.skynet-agent-core.svc:18081
+            - name: MONGO_HOST
+              value: mongodb.skynet-agent-core.svc
+            - name: MONGO_PORT
+              value: "27017"
+            - name: MONGO_ROOT_PASSWORD_FILE
+              value: /mongo-secret/root.password
+            - name: CLUSTER_KEY_FILE
+              value: /cluster/gateway.key
+          volumeMounts:
+            - name: cluster-key
+              mountPath: /cluster
+              readOnly: true
+            - name: mongo-secret
+              mountPath: /mongo-secret
+              readOnly: true
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "touch /tmp/skynet-stop && i=0; while [ $i -lt 30 ] && [ -f /tmp/skynet-ready ]; do sleep 0.5; i=$((i+1)); done"
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/skynet-ready"]
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: cluster-key
+          secret:
+            secretName: skynet-cluster-key
+            defaultMode: 0400
+        - name: mongo-secret
+          secret:
+            secretName: skynet-mongo-root
+            defaultMode: 0400

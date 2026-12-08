@@ -1,0 +1,69 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-client
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: web-client
+spec:
+  selector:
+    skynet.io/component: web-client
+  ports:
+    - name: http
+      port: 18788
+      targetPort: 18788
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-client
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: web-client
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      skynet.io/component: web-client
+  template:
+    metadata:
+      labels:
+        skynet.io/project: skynet-agent
+        skynet.io/component: web-client
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: web-client
+          image: registry.skynet-registry.svc:15000/skynet-platform-web-client:local
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 18788
+          env:
+            - name: WEB_LISTEN_HOST
+              value: 0.0.0.0
+            - name: WEB_CLIENT_PORT
+              value: "18788"
+            - name: GATEWAY_STREAM_LISTEN
+              value: 127.0.0.1:18787
+            - name: GATEWAY_UPSTREAM
+              value: gateway.skynet-agent-core.svc.cluster.local:18787
+            - name: DNS_RESOLVER
+              value: 10.43.0.10
+            - name: NGINX_ENVSUBST_FILTER
+              value: "^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER|GATEWAY_STREAM_LISTEN)$"
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "nc -z 127.0.0.1 \"${WEB_CLIENT_PORT}\""
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            limits:
+              memory: 256Mi

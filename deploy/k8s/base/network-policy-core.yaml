@@ -1,0 +1,125 @@
+# 控制面入站隔离：Gateway 明文口(18787)严禁业务应用直连，仅放行 web-client 与入口实测源 ipBlock；应用仅能访问集群口(18082)。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-ingress
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  podSelector:
+    matchLabels:
+      skynet.io/component: gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              skynet.io/component: web-client
+        - ipBlock:
+            cidr: 10.42.0.1/32
+      ports:
+        - protocol: TCP
+          port: 18787
+    - from:
+        - podSelector:
+            matchLabels:
+              skynet.io/component: app-center
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: skynet-agent-apps
+          podSelector:
+            matchLabels:
+              skynet.io/role: app
+      ports:
+        - protocol: TCP
+          port: 18082
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-center-ingress
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  podSelector:
+    matchLabels:
+      skynet.io/component: app-center
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: skynet.io/component
+                operator: In
+                values: ["gateway", "sandbox-manager"]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: skynet-agent-apps
+          podSelector:
+            matchLabels:
+              skynet.io/role: app
+      ports:
+        - protocol: TCP
+          port: 18081
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-manager-ingress
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  podSelector:
+    matchLabels:
+      skynet.io/component: sandbox-manager
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: skynet-agent-apps
+          podSelector:
+            matchLabels:
+              skynet.io/role: app
+      ports:
+        - protocol: TCP
+          port: 18091
+    - from:
+        - podSelector:
+            matchLabels:
+              skynet.io/component: app-center
+      ports:
+        - protocol: TCP
+          port: 18092
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mongodb-ingress
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  podSelector:
+    matchLabels:
+      skynet.io/component: mongodb
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: skynet.io/component
+                operator: In
+                values: ["gateway", "app-center"]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: skynet-agent-apps
+          podSelector:
+            matchLabels:
+              skynet.io/role: app
+      ports:
+        - protocol: TCP
+          port: 27017

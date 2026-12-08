@@ -56,14 +56,14 @@ function AppRouter:ctor(gateway)
     self.codec = Protocol:new()
 end
 
-function AppRouter:_resolve_proxy(id, endpoint)
+function AppRouter:_resolve_proxy(id, endpoint, generation)
     local cached = self.proxies[id]
-    if cached and cached.endpoint == endpoint then
+    if cached and cached.endpoint == endpoint and cached.generation == generation then
         return true, cached.address
     end
-    local ok, address = pcall(nodes.application, id, endpoint)
+    local ok, address = pcall(nodes.application, id, endpoint, true)
     if ok then
-        self.proxies[id] = { endpoint = endpoint, address = address }
+        self.proxies[id] = { endpoint = endpoint, generation = generation, address = address }
         return true, address
     end
     self.proxies[id] = nil
@@ -85,7 +85,7 @@ function AppRouter:_install(snapshot)
             app.key = self.key
             app.no_timeout = true
         elseif app.endpoint then
-            local ok, address = self:_resolve_proxy(id, app.endpoint)
+            local ok, address = self:_resolve_proxy(id, app.endpoint, app.generation)
             if ok then
                 app.address = address
             else
@@ -137,6 +137,8 @@ function AppRouter:_poll_directory()
     local result, next_snapshot = rpc.call(self.center, "directory", self.key, epoch, revision)
     if result == error_code.succ and next_snapshot and epoch == self.epoch then
         self:_apply(next_snapshot)
+    elseif result ~= error_code.succ and nodes.reconnect then
+        nodes.reconnect("center")
     end
 end
 

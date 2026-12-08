@@ -1,0 +1,93 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sandbox-manager
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: sandbox-manager
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    skynet.io/component: sandbox-manager
+  ports:
+    - name: tcp
+      port: 18091
+      targetPort: 18091
+    - name: cluster
+      port: 18092
+      targetPort: 18092
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-manager
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: sandbox-manager
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      skynet.io/component: sandbox-manager
+  template:
+    metadata:
+      labels:
+        skynet.io/project: skynet-agent
+        skynet.io/component: sandbox-manager
+    spec:
+      serviceAccountName: sandbox-manager
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: sandbox-manager
+          image: registry.skynet-registry.svc:15000/skynet-platform-sandbox-manager:local
+          imagePullPolicy: Always
+          ports:
+            - name: tcp
+              containerPort: 18091
+            - name: cluster
+              containerPort: 18092
+          env:
+            - name: APP_PROJECT
+              value: skynet-agent
+            - name: APPS_NAMESPACE
+              value: skynet-agent-apps
+            - name: CLUSTER_BIND_HOST
+              value: 0.0.0.0
+            - name: SANDBOX_MANAGER_LISTEN_HOST
+              value: 0.0.0.0
+            - name: SANDBOX_MANAGER_PORT
+              value: "18091"
+            - name: SANDBOX_MANAGER_CLUSTER_PORT
+              value: "18092"
+            - name: APP_CENTER_ADDR
+              value: app-center.skynet-agent-core.svc:18081
+            - name: CLUSTER_KEY_FILE
+              value: /cluster/gateway.key
+          volumeMounts:
+            - name: cluster-key
+              mountPath: /cluster
+              readOnly: true
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "touch /tmp/skynet-stop && i=0; while [ $i -lt 30 ] && [ -f /tmp/skynet-ready ]; do sleep 0.5; i=$((i+1)); done"
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/skynet-ready"]
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: cluster-key
+          secret:
+            secretName: skynet-cluster-key
+            defaultMode: 0400

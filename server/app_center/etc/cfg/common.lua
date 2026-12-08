@@ -3,6 +3,7 @@ local defaults = loader.defaults()
 
 defaults.database = loader.mongo_database("database")
 defaults.cluster = {
+    bind_host = "127.0.0.1",
     port = 18081,
     peers = {
         center = "127.0.0.1:18081",
@@ -27,7 +28,15 @@ defaults.app_center = {
     client_package_root = "/client-packages",
     client_package_timeout_ticks = 4500,
     project = "skynet-agent",
+    core_namespace = nil,
+    apps_namespace = nil,
     sandbox_manager_addr = "127.0.0.1:18091",
+    deployer = "./deploy/k8s_deployer.lua",
+    crane_insecure = false,
+    crane_platform = nil,
+    app_storage_class = nil,
+    app_volume_access_mode = "ReadWriteOnce",
+    app_volume_size = "10Gi",
 }
 
 return defaults

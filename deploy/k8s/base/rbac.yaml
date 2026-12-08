@@ -1,0 +1,82 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: app-center
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-manager
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+---
+# App Center 仅在 <project>-apps 命名空间内拥有应用编排权限，对控制面零权限。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: app-center-apps
+  namespace: skynet-agent-apps
+  labels:
+    skynet.io/project: skynet-agent
+rules:
+  - apiGroups: [""]
+    resources: ["services", "secrets", "persistentvolumeclaims", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: app-center-apps
+  namespace: skynet-agent-apps
+  labels:
+    skynet.io/project: skynet-agent
+subjects:
+  - kind: ServiceAccount
+    name: app-center
+    namespace: skynet-agent-core
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: app-center-apps
+---
+# Sandbox Manager 仅在 <project>-apps 命名空间内拥有沙盒 Pod 生命周期与 pods/exec 权限，严禁读写 Secret 或控制面。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-manager-apps
+  namespace: skynet-agent-apps
+  labels:
+    skynet.io/project: skynet-agent
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-manager-apps
+  namespace: skynet-agent-apps
+  labels:
+    skynet.io/project: skynet-agent
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-manager
+    namespace: skynet-agent-core
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sandbox-manager-apps

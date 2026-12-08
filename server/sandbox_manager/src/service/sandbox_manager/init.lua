@@ -13,7 +13,7 @@ local config = require("etc.cfg").sandbox_manager
 local Wire = require("wire")
 local Policy = require("policy")
 local LeasePool = require("sandbox_manager.lease_pool")
-local DockerDriver = require("sandbox_manager.driver_docker")
+local K8sDriver = require("sandbox_manager.driver_k8s")
 
 local CANCEL_KILL_GRACE_TICKS = 300
 
@@ -45,7 +45,8 @@ function SandboxManager:ctor(options)
     self.revision = 0
     self.policies = {}
     self.apply_queue = queue()
-    self.driver = opts.driver or DockerDriver:new(config.project, config.ctl_timeout_ticks)
+    local apps_namespace = config.apps_namespace or (tostring(config.project):gsub("_", "-") .. "-apps")
+    self.driver = opts.driver or K8sDriver:new(config.project, apps_namespace, config.ctl_timeout_ticks)
     self.lease_pool = LeasePool:new(self.driver, opts.clock)
     self.listen_id = nil
     self.handshakes = {}
@@ -89,6 +90,8 @@ function SandboxManager:_poll_policies()
     local code, snapshot = rpc.call(self.center, "sandbox_policies", self.key, epoch, revision)
     if code == error_code.succ and snapshot and epoch == self.epoch then
         self:_apply_policies(snapshot)
+    elseif code ~= error_code.succ and nodes.reconnect then
+        nodes.reconnect("center")
     end
 end
 
@@ -116,8 +119,11 @@ function SandboxManager:init()
     assert(snapshot, "沙盒策略目录未就绪")
     self:_apply_policies(snapshot)
 
-    assert(config.listen_host == "127.0.0.1" or config.listen_host == "::1",
-        "阶段 2 Sandbox Manager 只允许监听回环地址")
+    local allowed_host = config.listen_host == "127.0.0.1"
+        or config.listen_host == "::1"
+        or config.listen_host == "0.0.0.0"
+        or (type(config.pod_ip) == "string" and config.pod_ip ~= "" and config.listen_host == config.pod_ip)
+    assert(allowed_host, "Sandbox Manager 监听地址无效")
     self.listen_id = assert(socket.listen(config.listen_host, config.port))
     socket.start(self.listen_id, function(fd, addr)
         self:_accept(fd, addr)

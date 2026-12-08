@@ -67,7 +67,10 @@ function Gateway:init()
     self.version = require("helper.node_version").read()
     self.auth_store:init()
     self.app_router:init()
-    assert(config.socket.host == "127.0.0.1" or config.socket.host == "::1", "明文 Gateway 只允许监听回环地址")
+    local allowed_host = config.socket.host == "127.0.0.1"
+        or config.socket.host == "::1"
+        or (type(config.pod_ip) == "string" and config.pod_ip ~= "" and config.socket.host == config.pod_ip)
+    assert(allowed_host, "明文 Gateway 只允许监听回环地址或注入的 POD_IP")
     self.listen_id = assert(socket.listen(config.socket.host, config.socket.port))
     socket.start(self.listen_id, function(fd, addr)
         self:accept(fd, addr)

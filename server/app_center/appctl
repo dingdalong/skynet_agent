@@ -23,6 +23,15 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ "${app_id+x}${name+x}${image+x}" = xxx ] || invalid
-cd "$(dirname "$0")/../.."
+script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+project=$(sh "$script_dir/../deploy/project-name.sh")
+core_ns="${CORE_NAMESPACE:-${project}-core}"
+kubectl_cmd() {
+    if [ -n "${KUBE_CONTEXT:-}" ]; then
+        kubectl --context "$KUBE_CONTEXT" "$@"
+    else
+        kubectl "$@"
+    fi
+}
 printf '%s\0' "$app_id" "$name" "$image" |
-    docker compose exec -T app-center ../server_template/3rd/skynet/skynet etc/config.submit
+    kubectl_cmd -n "$core_ns" exec -i deploy/app-center -- ../server_template/3rd/skynet/skynet etc/config.submit

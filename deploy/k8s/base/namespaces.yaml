@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/plane: core
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: skynet-agent-apps
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/plane: apps

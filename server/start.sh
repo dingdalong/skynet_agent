@@ -1,14 +1,131 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compose() { docker compose "$@"; }
-compose up -d --wait mongodb
-# Agent 沙盒镜像按 App Center 实际使用的项目名打标签并同步写入 deploy.json；私有数据卷由 App Center 按 deploy.json 自动创建。
-project=$(sh server/deploy/compose-project.sh)
-make -C server/agent APP_PROJECT="$project" build
-compose up --build -d --wait gateway sandbox-manager
-# Web 单独启动：镜像或端口出错时，原生客户端使用的 Gateway 已经可用。
-if ! compose up --build -d --wait web-client; then
-    echo 'Web 客户端启动失败；Gateway 已运行，可用 compose logs web-client 排查' >&2
+
+project=$(sh server/deploy/project-name.sh)
+core_ns="${CORE_NAMESPACE:-${project}-core}"
+apps_ns="${APPS_NAMESPACE:-${project}-apps}"
+overlay="${K8S_OVERLAY:-local}"
+registry="${REGISTRY:-registry.skynet-registry.svc:15000}"
+push_registry="${LOCAL_REGISTRY_PUSH:-127.0.0.1:15000}"
+gateway_port="${GATEWAY_PORT:-18787}"
+web_port="${WEB_CLIENT_PORT:-18788}"
+entry_cidr="${LOCAL_ENTRY_CIDR:-10.42.0.1/32}"
+skip_build="${SKIP_BUILD:-0}"
+
+kctl() {
+    if [ -n "${KUBE_CONTEXT:-}" ]; then
+        kubectl --context "$KUBE_CONTEXT" "$@"
+    else
+        kubectl "$@"
+    fi
+}
+
+if [ "$skip_build" != "1" ]; then
+    make -C server template-images
+    sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center \
+        -t "${push_registry}/skynet-platform-app-center:local" .
+    sh deploy/docker-build.sh --load -f server/sandbox_manager/Dockerfile --target sandbox-manager \
+        -t "${push_registry}/skynet-platform-sandbox-manager:local" .
+    sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway \
+        -t "${push_registry}/skynet-platform-gateway:local" .
+    sh deploy/docker-build.sh --load -f client/Dockerfile --target web \
+        -t "${push_registry}/skynet-platform-web-client:local" .
+
+    ws_push="${push_registry}/${project}-agent-workspace:local"
+    br_push="${push_registry}/${project}-agent-browser:local"
+    ws_ref="${registry}/${project}-agent-workspace:local"
+    br_ref="${registry}/${project}-agent-browser:local"
+    agent_push="${AGENT_PUSH_IMAGE:-${push_registry}/${project}-agent:local}"
+
+    make -C server/agent \
+        AGENT_IMAGE="$agent_push" \
+        AGENT_WORKSPACE_IMAGE="$ws_ref" \
+        AGENT_BROWSER_IMAGE="$br_ref" \
+        build-agent
+    make -C server/agent AGENT_WORKSPACE_IMAGE="$ws_push" build-agent-workspace
+    make -C server/agent AGENT_BROWSER_IMAGE="$br_push" build-agent-browser
+
+    for img in \
+        "${push_registry}/skynet-platform-app-center:local" \
+        "${push_registry}/skynet-platform-sandbox-manager:local" \
+        "${push_registry}/skynet-platform-gateway:local" \
+        "${push_registry}/skynet-platform-web-client:local" \
+        "$ws_push" "$br_push" "$agent_push"; do
+        docker push "$img" >/dev/null
+    done
+fi
+
+dns_resolver="${DNS_RESOLVER:-$(kctl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}' 2>/dev/null || echo 10.43.0.10)}"
+
+# 先确保双 Namespace 存在，再按“已存在则不覆盖”初始化随机密钥 Secret。
+kctl apply -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${core_ns}
+  labels:
+    skynet.io/project: ${project}
+    skynet.io/plane: core
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${apps_ns}
+  labels:
+    skynet.io/project: ${project}
+    skynet.io/plane: apps
+EOF
+
+if ! kctl -n "$core_ns" get secret skynet-cluster-key >/dev/null 2>&1; then
+    cluster_key=$(openssl rand -hex 32)
+    kctl -n "$core_ns" create secret generic skynet-cluster-key \
+        --from-literal="gateway.key=${cluster_key}" >/dev/null
+fi
+if ! kctl -n "$core_ns" get secret skynet-mongo-root >/dev/null 2>&1; then
+    mongo_pass=$(openssl rand -hex 32)
+    kctl -n "$core_ns" create secret generic skynet-mongo-root \
+        --from-literal="root.password=${mongo_pass}" >/dev/null
+fi
+
+rendered=$(kubectl kustomize "deploy/k8s/overlays/${overlay}" | sed \
+    -e "s#registry\.skynet-registry\.svc:15000#${registry}#g" \
+    -e "s#skynet-agent-core#${core_ns}#g" \
+    -e "s#skynet-agent-apps#${apps_ns}#g" \
+    -e "s#skynet-agent#${project}#g" \
+    -e "s#127\.0\.0\.1:18787#127.0.0.1:${gateway_port}#g" \
+    -e "s#18788#${web_port}#g" \
+    -e "s#10\.43\.0\.10#${dns_resolver}#g" \
+    -e "s#10\.42\.0\.1/32#${entry_cidr}#g")
+
+printf '%s\n' "$rendered" | kctl apply -f - >/dev/null
+
+# 若此前通过 control.sh stop 缩容为 0，启动时恢复副本数；同时触发拉取最新本地镜像。
+kctl -n "$core_ns" scale statefulset/mongodb --replicas=1 >/dev/null
+kctl -n "$core_ns" rollout status statefulset/mongodb --timeout=120s >/dev/null
+
+# 按依赖顺序启动并就绪：先 App Center，再 Sandbox Manager 与 Gateway，避免启动期争抢未就绪集群端。
+kctl -n "$core_ns" scale deployment/app-center --replicas=1 >/dev/null
+if [ "$skip_build" != "1" ]; then
+    kctl -n "$core_ns" rollout restart deployment/app-center >/dev/null
+fi
+kctl -n "$core_ns" rollout status deployment/app-center --timeout=120s >/dev/null
+
+for dep in sandbox-manager gateway; do
+    kctl -n "$core_ns" scale "deployment/${dep}" --replicas=1 >/dev/null
+    if [ "$skip_build" != "1" ]; then
+        kctl -n "$core_ns" rollout restart "deployment/${dep}" >/dev/null
+    fi
+done
+kctl -n "$core_ns" rollout status deployment/sandbox-manager --timeout=120s >/dev/null
+kctl -n "$core_ns" rollout status deployment/gateway --timeout=120s >/dev/null
+
+# Web 单独就绪等待：入口出错时 Gateway 已运行。
+kctl -n "$core_ns" scale deployment/web-client --replicas=1 >/dev/null
+if [ "$skip_build" != "1" ]; then
+    kctl -n "$core_ns" rollout restart deployment/web-client >/dev/null
+fi
+if ! kctl -n "$core_ns" rollout status deployment/web-client --timeout=120s >/dev/null; then
+    echo "Web 客户端启动失败；Gateway 已运行，可用 kubectl -n ${core_ns} logs deploy/web-client 排查" >&2
     exit 1
 fi

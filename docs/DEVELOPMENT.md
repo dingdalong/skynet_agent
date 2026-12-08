@@ -8,7 +8,8 @@
 | 依赖 | 用途 |
 | --- | --- |
 | Git 与 GitHub SSH | 仓库及子模块 |
-| Make、Docker Engine、Buildx 与 Compose v2 | 构建、排版和检查两端共享代码。运行 Agent 或真实网关验收须使用支持 API 1.47 的 Docker Engine。Skynet 节点使用 host 网络，Docker Desktop 需启用 host networking。 |
+| Make、Docker Engine 与 Buildx | 构建服务端/客户端镜像、排版和运行离线单测与本地单节点集成测试。 |
+| 标准 Kubernetes（本地推荐标准 `k3s` + `kubectl` + 本机私有镜像仓库） | 平台与业务应用的日常运行、沙盒调度、NetworkPolicy 与 VAP 准入隔离以及跨应用端到端验收；节点 Linux 内核须支持 Landlock ABI 6（≥ 6.12）并启用 NetworkPolicy 执行器（`k3s` 默认 `kube-router`）。 |
 | 完整 Xcode、macOS/iOS SDK、Node.js 与 pnpm | Mac 上构建、签名和测试苹果宿主，用 Xcode 自带的 swift-format 排版和检查 Swift |
 | C 编译器与归档工具 | 可选，用于单独调试公共 C 核心。[构建说明](../common/native/agent_runtime/README.md) |
 
@@ -21,7 +22,7 @@
 Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装层不依赖项目源码，修改 Lua 或测试文件不需要重新下载工具。编辑器若要得到相同结果，使用相同的工具版本和项目的 `.editorconfig`。
 服务端工具版本见[服务端模板 Dockerfile](../server/server_template/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
 
-Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只读容器中，并由 `workspace-sandbox` 施加 Landlock 网络端口白名单与信号/抽象 socket 作用域隔离，要求 Docker 的 Linux 内核支持 Landlock ABI 6 或更高版本。
+Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只读容器中，并由 `workspace-sandbox` 施加 Landlock 网络端口白名单与信号/抽象 socket 作用域隔离，要求 Kubernetes 节点 Linux 内核支持 Landlock ABI 6 或更高版本。
 
 ## 目录与日常命令
 
@@ -35,7 +36,9 @@ Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只�
 | `server/server_template` | Skynet、第三方基础库、节点框架、`database.base`、应用宿主与基础镜像 |
 | `server/gateway` | 独立的 Gateway 项目（登录、账号管理、连接与路由） |
 | `server/app_center` | 独立的 App Center 项目（应用审批、容器编排、客户端包与专属库分配） |
-| `server/agent` | 独立的 Agent 项目（对话、工具沙盒、项目执行器与隔离浏览器） |
+| `server/sandbox_manager` | 独立的 Sandbox Manager 项目（平台沙盒 Pod 调度、策略对账与流式帧代理） |
+| `server/agent` | 独立的 Agent 项目（对话、工具运行时与隔离沙盒/浏览器镜像） |
+| `deploy/k8s` | Kubernetes Kustomize 部署清单（`base` 与 `overlays/{local,cluster}`） |
 | `server/tests` | 跨节点平台集成测试与测试镜像 |
 | `common` | 公共协议、测试向量及 C 工具核心 |
 
@@ -85,14 +88,13 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 } | rsync -ar --from0 --files-from=- ./ <目标目录>/
 ```
 
-启动源码副本前核对 Compose 项目名、端口及 MongoDB 口令。
+启动源码副本前核对 `SKYNET_PROJECT`、端口与 Kubernetes `kubectl` 当前上下文。
 macOS 复制工具可能在 Linux 上留下 `._*` 元数据文件，格式化和 Docker 构建会忽略它们，无需先清理。
 
-Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端集成测试由宿主启动独立的 MongoDB，结束时回收测试卷。
-同一个 Docker 主机上的服务端集成测试请串行运行，因为网关探针使用固定测试端口。
-运行 Agent 前可用 `docker version` 检查 Server 的 API 版本。如果发行版自带的 Docker 低于 1.47，可使用 [Docker 官方安装说明](https://docs.docker.com/engine/install/)。
+Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端单节点集成测试由 Docker 启动独立 MongoDB，结束时回收测试卷；跨应用与沙盒验收运行在 `k3s` 集群的独立项目双 Namespace 中。
+同一个宿主上的服务端集成测试请串行运行，因为网关探针使用固定测试端口。
 
-在 Linux 运行 `./server/start.sh` 后，可以在 Mac 执行 `ssh -N -L 127.0.0.1:28787:127.0.0.1:18787 user@linux-host`，再用 Mac 客户端连接 `127.0.0.1:28787`。Gateway 不需要改成对外监听。MongoDB 数据存放在 Docker 卷中，不会随项目目录复制。
+在 Linux 运行 `./server/start.sh` 后，可以在 Mac 执行 `ssh -N -L 127.0.0.1:28787:127.0.0.1:18787 user@linux-host`，再用 Mac 客户端连接 `127.0.0.1:28787`。Gateway 不需要改成对外监听。MongoDB 数据存放在 K8s PVC 中，不会随项目目录复制。
 
 ## 查看和发布版本
 
@@ -107,30 +109,30 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。接入已有部署时，先确认 Agent 已批准并运行。首次部署可从 Web [首次创建账号](#首次创建账号)，再按[首次部署 Agent](#首次部署-agent)通过 Web 应用中心批准 Agent。
 
-Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PROJECT_NAME`。从仓库根目录运行 `docker compose stop web-client` 只停止 Web；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。浏览器打开回环入口后会跳到该入口端口专属的 skynet-端口号.localhost 主机名，各部署分别保存登录 Cookie。
+Web 启动、状态检查、停止与真实验收沿用平台的 `SKYNET_PROJECT`。单独停止本地代理可执行 `kubectl -n <project>-core scale deploy/web-client --replicas=0`；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。浏览器打开回环入口后会跳到该入口端口专属的 skynet-端口号.localhost 主机名，各部署分别保存登录 Cookie。
 
 ```bash
 ./server/control.sh status
 ./server/control.sh stop
 ./server/control.sh force-stop
-./server/control.sh hotfix <gateway|app-center|应用ID> <源码文件>...
+./server/control.sh hotfix <gateway|app-center|sandbox-manager|应用ID> <源码文件>...
 ```
 
 `hotfix` 的用法见[不停服热修](#不停服热修)。
 
-`./server/start.sh` 构建 Agent 镜像，启动 MongoDB、App Center、Gateway 和回环 Web 服务。Web 在 Gateway 就绪后单独启动；Web 启动失败时脚本报错退出，Gateway 保持运行，原生客户端不受影响。每个 Skynet 节点启动本机的 `.database`。Gateway 的用户管理服务在平台库 `skynet_agent.user_accounts` 中保存账号和权限，在 `skynet_agent.user_sessions` 中持久化所有登录会话（仅存令牌 SHA-256 摘要，用 `persistent` 区分持久化与临时会话）。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。
+`./server/start.sh` 构建并推送平台与 Agent 镜像至私有镜像仓库，在 `<project>-core` / `<project>-apps` 双 Namespace 中按“已存在不覆盖”生成随机 `skynet-mongo-root` 与 `skynet-cluster-key` Secret，部署 MongoDB、App Center、Sandbox Manager、Gateway 和 `web-client` 本地入口代理并等待就绪。每个 Skynet 节点启动本机的 `.database`。Gateway 的用户管理服务在平台库 `skynet_agent.user_accounts` 中保存账号和权限，在 `skynet_agent.user_sessions` 中持久化所有登录会话（仅存令牌 SHA-256 摘要，用 `persistent` 区分持久化与临时会话）。App Center 从 `skynet_agent.app_center` 读取应用记录，按期望状态恢复应用。
 
-单独重启 Gateway 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连，运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
+单独重启或重建 Gateway Pod 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连（`web-client` 经 CoreDNS 动态解析无需重启），运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 
-`stop` 让 App Center 在 Gateway 在线期间排空应用，随后关闭 Gateway 并回收基础容器。应用数据和管理员设置保存在命名卷中。
-`force-stop` 强制结束本项目容器。使用自定义 `COMPOSE_PROJECT_NAME` 时，管理命令使用相同的项目名。
+`stop` 让 App Center 在 Gateway 在线期间排空并缩容全部应用，随后停服并将平台工作负载缩容至 0（保留 PVC 与 Secret 数据）。
+`force-stop` 强制缩容并删除本项目运行中的 Pod。使用自定义 `SKYNET_PROJECT` 时，管理命令使用相同的项目前缀。
 
 日志输出取决于各项目 `etc/config` 的 logger 配置；网关错误输出到 stdout/stderr。
 启动和关闭的内部机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)。
 
 ### 首次创建账号
 
-首次启动后，用 `docker compose logs gateway` 查看日志中的「首次超管注册 key」。客户端检测到 Gateway 尚未初始化时会显示「注册账号」。填写用户名、密码和「超级管理员 key」即可。密码长度须为 6–256 个 UTF-8 字节。第一个注册成功的账号是超级管理员。未完成注册就重启时，以最新启动日志为准。
+首次启动后，用 `kubectl -n skynet-agent-core logs deploy/gateway` 查看日志中的「首次超管注册 key」。客户端检测到 Gateway 尚未初始化时会显示「注册账号」。填写用户名、密码和「超级管理员 key」即可。密码长度须为 6–256 个 UTF-8 字节。第一个注册成功的账号是超级管理员。未完成注册就重启时，以最新启动日志为准。
 
 登录后在「设置 → 用户管理」管理账号。系统角色有普通用户、系统管理员和超级管理员。超级管理员可以调整系统角色、分配应用管理权限和开关公开注册。系统会保留至少一名超级管理员。系统管理员只能管理普通用户，可以创建普通账号并给这些账号授予应用管理权限。公开注册默认关闭。开启后，新用户可用用户名和密码自行注册。
 
@@ -138,20 +140,20 @@ Web 启动、状态检查、停止与真实验收沿用 Gateway 的 `COMPOSE_PRO
 
 ### 首次部署 Agent
 
-在部署机提交 Agent 镜像：
+在部署机提交已推送到私有仓库的 Agent 镜像：
 
 ```sh
-./server/app_center/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
+./server/app_center/appctl submit --app-id agent --name Agent --image registry.skynet-registry.svc:15000/skynet-agent-agent:local
 ```
 
-用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent 容器启动并注册后，网关开始转发请求。Agent 管理员首次在「Agent 设置 → 模型服务」保存配置后即可对话。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
+用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent Pod 启动并注册后，网关开始转发请求。Agent 管理员首次在「Agent 设置 → 模型服务」保存配置后即可对话。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
 
 ### 停用与下架
 
-- **停用后再启用**保留数据库账号、库数据、私有数据卷及运行参数（含密钥）。Agent 恢复已保存的会话历史，不续跑被中断的任务。
-- **下架**经管理员二次确认后彻底清理：排空并删除关联容器与孤儿沙盒、撤销账号并删除专属数据库、按标签删除私有外部卷并清空所有已保存运行参数（含密钥）。重新上架批准后会分配全新的空库与新卷。
+- **停用后再启用**将 Deployment 缩容为 0 并清空沙盒，保留数据库账号、库数据、PVC 及运行参数（含密钥）。Agent 恢复已保存的会话历史，不续跑被中断的任务。
+- **下架**经管理员二次确认后彻底清理：排空并删除关联 Deployment、Service、Secret、NetworkPolicy、沙盒 Pod 与 PVC、撤销账号并删除专属数据库、清空所有已保存运行参数（含密钥）。重新上架批准后会分配全新的空库与新 PVC。
 
-Agent 的项目执行服务和临时容器如何协作，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
 ### 验证日常 Agent 版本
 
@@ -167,20 +169,21 @@ Actor 提供 `handle_request`、`disconnect`、`drain`，通知通过本节点�
 
 ```sh
 make -C server/server_template images
-docker build -f server/server_template/Dockerfile --target echo-fixture -t skynet-echo:local .
-./server/app_center/appctl submit --app-id echo --name Echo --image skynet-echo:local
+docker buildx build --provenance=false --load -f server/server_template/Dockerfile --target echo-fixture -t 127.0.0.1:15000/skynet-echo:local .
+docker push 127.0.0.1:15000/skynet-echo:local
+./server/app_center/appctl submit --app-id echo --name Echo --image registry.skynet-registry.svc:15000/skynet-echo:local
 ```
 
-命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、镜像 ID、`deploy.json` 摘要和可选客户端包；若有必填运行参数需在审批页填齐后才能点击批准。首次获批时分配专属库和账号，默认启用；运行中修改参数会自动重启应用生效。更新审批期间原版本继续服务，批准后沿用原库、私有卷与既有参数。
+命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、仓库 `@sha256` 摘要、`deploy.json` 摘要和可选客户端包；若有必填运行参数需在审批页填齐后才能点击批准。首次获批时分配专属库和账号，默认启用；运行中修改参数会递增 Secret 版本注解并触发重建生效。更新审批期间原版本继续服务，批准后沿用原库、PVC 与既有参数。
 
 如需同时分发客户端，在构建应用镜像时把 `.skapp` 目录内容复制到 `/opt/skynet/client/`，确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载，前 12 位是界面显示的构建短码。
 提交时按 macOS 宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。
 
-分发链路的回归由 `make check-full` 覆盖：Docker 验收在独立项目中校验各类无效包被拒绝且不留暂存目录、临时容器和匿名卷，并覆盖目录分页、重启后的包保留、固定 192 KiB 分块下载完整文件、192 KiB 直发与最大 4 MiB 透明分片重组（含大包与小包并发保序、超 4 MiB 以 1009 拒绝以及超 256 KiB 单帧直接断开真实 Gateway 连接）。Mac 上的原生集成另外覆盖获取、更新、卸载重装、超时与中途退出不提交，以及跨分发来源被拒。界面验收用 `make macos-test-app` 连接日常 Gateway，在「应用中心」获取、更新和卸载测试应用，在「服务管理」核对审批记录，「设置 → 应用」只读查看。Web 与 iOS 只验证浏览和无法动态安装的说明。
+分发与安全边界的回归由 `make check-full` 覆盖：K8s 验收在独立双 Namespace 项目中校验各类无效包被拒绝且不留暂存目录，并覆盖目录分页、重启后的包保留、固定 192 KiB 分块下载完整文件、192 KiB 直发与最大 4 MiB 透明分片重组（含大包与小包并发保序、超 4 MiB 以 1009 拒绝以及超 256 KiB 单帧直接断开真实 Gateway 连接），以及 VAP 准入拦截、全出网 `NetworkPolicy`、Landlock ABI 6 和 Gateway 重建无重启恢复。Mac 上的原生集成另外覆盖获取、更新、卸载重装、超时与中途退出不提交，以及跨分发来源被拒。界面验收用 `make macos-test-app` 连接日常 Gateway，在「应用中心」获取、更新和卸载测试应用，在「服务管理」核对审批记录，「设置 → 应用」只读查看。Web 与 iOS 只验证浏览和无法动态安装的说明。
 
 停用、下架与数据保留规则见[停用与下架](#停用与下架)。
 
-App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册凭据。应用加载协议与 Actor 后在本机回环地址监听随机端口，向 App Center 的 Cluster 端口报到。握手通过后 Gateway 安装路由。已在运行的应用直接与 Gateway 通信。
+App Center 按已批准的仓库 `@sha256` 摘要在 `<project>-apps` Namespace 编排应用，并经专属 `Secret` 注入 `APP_ID`、固定集群端口 `APP_CLUSTER_PORT=18090`、`CLUSTER_BIND_HOST=0.0.0.0` 和注册凭据。应用加载协议与 Actor 后监听集群端口，向 App Center 报到。握手通过后 Gateway 按应用 Service DNS 与上报端口安装路由。已在运行的应用直接与 Gateway 通信。
 
 ## 热更新
 
@@ -191,18 +194,18 @@ App Center 按已批准的镜像 ID 启动容器，并注入 `APP_ID` 和注册�
 
 ### 不停服热修
 
-Compose 部署和 App Center 启动的应用都把源码打在镜像里。运行中的节点可用 `control.sh hotfix` 热修，不需要挂载源码目录：
+Kubernetes 平台节点和 App Center 启动的应用都把源码打在镜像里。运行中的 Pod 可用 `control.sh hotfix` 热修，不需要挂载源码目录：
 
 ```bash
 ./server/control.sh hotfix gateway server/gateway/src/service/gateway/app_router.lua
 ./server/control.sh hotfix agent server/agent/src/service/agent/handler.lua server/server_template/src/lualib/base/rpc.lua
 ```
 
-目标取 `gateway`、`app-center` 或应用 ID。文件写仓库内的相对路径，只能是模板或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份容器里的原文件，再用 `docker cp` 拷入容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
+目标取 `gateway`、`app-center`、`sandbox-manager` 或应用 ID。文件写仓库内的相对路径，只能是模板或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份 Pod 里的原文件，再用 `kubectl cp` 拷入目标容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
 
-没有全部生效时，命令打印原因并以非 0 退出，同时恢复容器里的原文件，坏文件不会留到下次重启。请求被节点拒绝时（文件不支持热修、语法预检查失败、节点正在关闭），各服务没有变化，只恢复文件；派发后出现运行错误或部分服务更新失败时，脚本再发一次热修，把已更新的服务换回原代码；这次也失败会提示查看节点日志，必要时重启该节点。等待结果超时不做恢复，需要按节点日志处理。
+没有全部生效时，命令打印原因并以非 0 退出，同时恢复容器里的原文件，坏文件不会留到下次重启。请求被节点拒绝时（文件不支持热修、语法预检查失败、节点正在关闭），各服务没有变化，只恢复文件；派发后出现运行错误或部分服务更新失败时，脚本再发一次热修，把已更新的服务换回原代码；这次也失败会提示查看节点日志，必要时重启该 Pod。等待结果超时不做恢复，需要按节点日志处理。
 
-拷入的文件保存在容器自己的文件层。重启容器后仍然生效。容器被重建后恢复镜像中的源码，例如 `control.sh stop` 后重新启动，或在应用中心重新启用、升级应用。所以同一修改要随后发布新镜像。「关于」中的构建短码仍是镜像的，热修记录见节点日志中的 `answer_hotfix_request`。
+拷入的文件保存在当前 Pod 容器的可写层。Pod 被重建后恢复镜像中的源码，例如 `control.sh stop` 后重新启动，或在应用中心重新启用、升级应用。所以同一修改要随后发布新镜像。「关于」中的构建短码仍是镜像的，热修记录见节点日志中的 `answer_hotfix_request`。
 
 在使用 Skynet `debug_console` 的测试容器中，也可对指定实例发送热修命令。
 

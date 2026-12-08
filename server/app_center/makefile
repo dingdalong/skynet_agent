@@ -12,4 +12,4 @@ help:
 		"  make test       运行 App Center 离线单元测试"
 
 build: template-images
-	@cd "$(REPOSITORY)" && docker buildx build --load -f server/app_center/Dockerfile --target app-center -t "$(IMAGE)" .
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center -t "$(IMAGE)" .

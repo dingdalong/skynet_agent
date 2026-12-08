@@ -28,11 +28,31 @@ describe("gateway 配置校验", function()
         assert.are.equal("/tmp", cfg.runtime.control_dir)
         assert.are.equal(18002, cfg.runtime.debug_console_port)
         assert.are.equal("database", cfg.database.service)
+        assert.are.equal("127.0.0.1", cfg.cluster.bind_host)
         assert.are.equal(18082, cfg.cluster.port)
         assert.are.equal(18787, cfg.agent_gateway.socket.port)
         assert.are.equal(1000, cfg.agent_gateway.handshake_timeout_ticks)
         assert.is_true(cfg.cluster.exposed[".gateway"].commands.update)
         assert.is_true(cfg.cluster.exposed[".gateway"].commands.publish_batch)
+    end)
+
+    it("支持通过 CLUSTER_BIND_HOST 与完整集群地址环境变量覆盖默认回环配置", function()
+        local saved_getenv = os.getenv
+        finally(function() os.getenv = saved_getenv end)
+        os.getenv = function(name)
+            if name == "CLUSTER_BIND_HOST" then return "0.0.0.0" end
+            if name == "APP_CENTER_ADDR" then return "app-center.demo-core.svc:18081" end
+            if name == "GATEWAY_CLUSTER_ADDR" then return "gateway.demo-core.svc:18082" end
+            if name == "POD_IP" then return "10.42.0.15" end
+            if name == "GATEWAY_HOST" then return "10.42.0.15" end
+            return nil
+        end
+        local cfg = loader.build(common, {}, schema, schema.env(loader))
+        assert.are.equal("0.0.0.0", cfg.cluster.bind_host)
+        assert.are.equal("app-center.demo-core.svc:18081", cfg.cluster.peers.center)
+        assert.are.equal("gateway.demo-core.svc:18082", cfg.cluster.peers.gateway)
+        assert.are.equal("10.42.0.15", cfg.agent_gateway.pod_ip)
+        assert.are.equal("10.42.0.15", cfg.agent_gateway.socket.host)
     end)
 
     it("拒绝无效的网关 socket 和握手超时配置", function()

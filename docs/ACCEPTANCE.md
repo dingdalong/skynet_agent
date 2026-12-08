@@ -23,7 +23,7 @@ flowchart TD
 | --- | --- |
 | 日常迭代 | `make check`。Mac 默认包含 Swift 和原生集成，Linux 默认包含 Chromium 夹具。 |
 | 任务收尾 | 基础回归通过，从实际入口验证本次改动的正常、边界和异常流程。修复缺陷时先复现，再用相同场景回归。 |
-| 公共协议、连接框架、跨子系统、阶段收尾或发布前 | `make check-full` 在基础回归之上增加服务端集成与 Docker 跨应用验收。界面改动另验实际操作。 |
+| 公共协议、连接框架、跨子系统、阶段收尾或发布前 | `make check-full` 在基础回归之上增加服务端集成与 K8s 跨应用（含 VAP、全出网 NetworkPolicy 与安全边界）验收。界面改动另验实际操作。 |
 | 发布前，或生产资源、打包、权限、签名变更 | `make build` 构建服务端镜像和所选客户端，并验证最新产物。 |
 | Agent 交付 | 按第 5 节执行 `make test-live` 并完成对应界面场景。 |
 
@@ -43,7 +43,7 @@ flowchart TD
 | `make client-test` | 所选平台集成。Mac 覆盖原生 JSC、权限、安装和连接生命周期。 |
 | `make client-test PLATFORM=ios` | iPhone/iPad 模拟器、独立 JSC VM、移动权限、前后台和 WebKit 触控布局。 |
 | `make client-test PLATFORM=web` | 隔离的 Chromium 与夹具 Gateway，验证面板重载和登录恢复。 |
-| `make client-e2e` | 独立 Compose 项目的应用登记、随机 MongoDB 密码文件、`deploy.json` 校验与参数管理、路由、包分发、停用保留与下架彻底清除。需要 Docker socket 与宿主网络。 |
+| `make client-e2e` | 独立双 Namespace（`<project>-core` / `<project>-apps`）K8s 跨应用验收：应用登记与仓库 `@sha256` 锁定、随机 MongoDB 密码 Secret、`deploy.json` 校验与 Secret 版本同步重建、VAP 准入拦截、全出网 NetworkPolicy 与 Gateway 入口隔离、Landlock ABI 6、ReplicaSet 自愈、包分发、热修、停用保留与下架彻底清除。需要标准 `k3s`（启用 NetworkPolicy）、`kubectl` 与私有镜像仓库。 |
 | `make check-full` | 依次执行基础回归、服务端集成、跨应用验收。 |
 | `make build` / `make -C server build` | 构建两端或单独构建服务端镜像。Linux 默认客户端为 Web，Mac 默认为原生 App。 |
 | `make test-live` / `make -C server test-live` | 完整日常交付入口，或单独核对运行镜像、登录与历史分页。 |
@@ -63,7 +63,7 @@ flowchart TD
 
 | 探针状态 | 处理 |
 | --- | --- |
-| 本次镜像尚未提交 | 执行 `./server/app_center/appctl submit --app-id agent --name Agent --image skynet-agent-app:local`，记录申请编号。自定义构建镜像时填写实际引用。 |
+| 本次镜像尚未提交 | 执行 `./server/app_center/appctl submit --app-id agent --name Agent --image registry.skynet-registry.svc:15000/skynet-agent-agent:local`，记录申请编号。自定义构建镜像时填写实际仓库引用。 |
 | 本次镜像待审 | 在应用中心的「服务管理」核对镜像 ID 并批准该申请。 |
 | 待审申请指向其他镜像 | 核实申请用途，再决定是否驳回并提交本次镜像。 |
 | 已批准但未运行 | 查看服务管理的启停状态，运行 `./server/control.sh status` 检查容器。 |
@@ -76,7 +76,7 @@ flowchart TD
 
 ## 6. 独立部署验收
 
-停服、重启、下架、空库、故障注入和卷清理在独立 Compose 项目执行。两种入口都分配独立端口，从日常 Agent 读取模型配置，经标准输入完成测试部署的首次保存。退出前扫描探针输出、容器日志，以及 Web 场景的浏览器产物，再回收本次资源。
+停服、重启、下架、空库、故障注入和 PVC/Namespace 清理在独立项目前缀的双 Namespace（`<project>-core` / `<project>-apps`）执行。两种入口都分配独立入口端口，从日常 Agent 读取模型配置，经标准输入完成测试部署的首次保存。退出前扫描探针输出、Pod 日志，以及 Web 场景的浏览器产物，再回收本次全部 Namespace、PVC 与集群级 VAP 资源。
 
 - `make live-smoke` 验证真实模型调用工具和重启后继续对话。清单中有第二个模型时，将它临时设为权限判断模型，按同一次运行的用量记录核对两个模型都实际收到了请求。
 - `make live-smoke SCENARIO=web` 从浏览器首次注册、审批、创建普通账号，并通过「Agent 设置 → 模型服务」保存配置，再验证真实任务和 Agent、Gateway 重启后的恢复。
@@ -85,12 +85,12 @@ flowchart TD
 
 `skynet-test-` 前缀保留给测试。日常服务保持运行。测试被强杀后按以下顺序操作。
 
-1. 运行 `make test-clean` 列出项目、资源数量及运行中的容器数。核对本次测试的宿主命令已经结束，保留其他仍在执行的测试。
-2. **先停止运行器。** 对 `client-e2e`，从本轮终端输出找到「跨应用验收运行器 R 测试项目 P」，用 `docker ps --filter "name=^/R$"` 核对名称。若仍运行，执行 `docker stop R`，必要时用 `docker kill R`。将示例中的 R、P、Q 换成本轮实际名称。其他探针和一次性运行容器也须核对镜像、命令与本轮身份，仍在运行时先停止；独立 Chromium 容器随所属项目回收。
-3. **先清 Q，再清 P。** 若同一运行器还打印了「测试项目 P 子项目 Q」，执行 `make test-clean PROJECT=Q`，成功后执行 `make test-clean PROJECT=P`。子项目的工作容器使用主项目的 Agent 镜像。只有主项目时直接回收 P。
+1. 运行 `make test-clean` 列出测试项目及其残留的 K8s Namespace、集群级 VAP、Docker 测试运行器容器与临时测试镜像引用。核对本次测试的宿主命令已经结束，保留其他仍在执行的测试。
+2. **先停止运行器。** 对 `client-e2e`，从本轮终端输出找到「跨应用验收运行器 R 测试项目 P」，用 `docker ps --filter "name=^/R$"` 核对名称。若仍运行，执行 `docker stop R`，必要时用 `docker kill R`。将示例中的 R、P 换成本轮实际名称。其他探针和一次性运行容器也须核对身份，仍在运行时先停止。
+3. **回收测试项目。** 执行 `make test-clean PROJECT=P` 删除 `<P>-apps`、`<P>-core` Namespace（连同其下全部 Pod、PVC、Secret 与 NetworkPolicy）、带 `<P>-` 前缀的集群级 `ValidatingAdmissionPolicy` / `ValidatingAdmissionPolicyBinding`，以及对应测试容器与镜像标签。
 4. 再次列出并核对结果；对同一项目重复回收应报告没有资源。回收入口使用 Make 命令行变量（包括通过 MAKEFLAGS 传递的命令行变量）。普通环境变量 `PROJECT` 仅用于环境传递，单独设置它时命令仍只列出。
 
-回收先移除能重建容器的平台服务和 Agent 栈，再移除已核对归属的工作、提取、占位和浏览器容器，连同匿名卷一起删除。随后复查容器，回收网络、命名卷、测试镜像引用，并复查全部资源。容器、Compose 网络和卷按项目标签识别；外部工作卷按完整名称识别。镜像只解除测试生成的仓库与标签组合，同一镜像上的保留引用继续有效。与日常部署或其 Agent 子项目名称重叠的项目拒绝回收。
+与日常部署项目前缀重叠的项目拒绝回收。
 
 ## 8. 交付报告
 

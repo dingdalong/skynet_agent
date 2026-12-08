@@ -76,11 +76,11 @@ Verified · Seen: 1× (2026-11-14)
 
 <a id="l-140"></a>
 
-### L-140 按镜像 ID 比对的构建要关闭构建证明
+### L-140 按仓库不可变摘要比对与锁定的镜像要关闭构建证明
 
-Docker 使用 containerd 镜像存储时，BuildKit 默认附带的构建证明含构建时间，同样的输入每次构建都得到新的镜像 ID，交付探针因此认为本次构建尚未提交。参与审批比对的镜像构建加 `--provenance=false`，用连续两次构建得到相同 ID 验证。 [agent/makefile](../../server/agent/makefile)
+BuildKit 默认附带的构建证明含构建时间，导致同一份源码每次推送的仓库 manifest digest（`@sha256:...`）都会变化，审批比对与交付探针因此认为本次构建尚未提交。App Center 通过 `crane digest` 将审批镜像与沙盒镜像统一锁定为仓库不可变 `@sha256` 摘要，参与审批比对的镜像构建加 `--provenance=false`，用连续两次构建推送得到相同摘要验证。 [agent/makefile](../../server/agent/makefile)、[client_package_extract.lua](../../server/app_center/deploy/client_package_extract.lua)
 
-Verified · Seen: 1× (2026-12-02)
+Verified · Seen: 2× (2026-12-02, 2026-12-08)
 
 <a id="l-141"></a>
 

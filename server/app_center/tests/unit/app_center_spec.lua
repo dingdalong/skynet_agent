@@ -135,9 +135,16 @@ describe("应用中心公开目录", function()
         assert.are.equal(error_code.succ, decoded.ret)
     end)
 
-    it("拒绝未知、停用和启动凭据不匹配的实例注册；合法注册返回 Gateway 集群地址并刷新心跳", function()
+    it("拒绝未知、停用和启动凭据不匹配的实例注册；合法注册按编排主机名拼接地址并刷新心跳", function()
         assert.is_false(center:register({}, "echo", "wrong", 21234, "g"))
-        center.apps.echo = { app_id = "echo", key = "owned", address = 55, endpoint = "127.0.0.1:21234", generation = "g" }
+        center.apps.echo = {
+            app_id = "echo",
+            key = "owned",
+            host = "127.0.0.1",
+            address = 55,
+            endpoint = "127.0.0.1:21234",
+            generation = "g",
+        }
         assert.is_false(center:register({}, "echo", "wrong", 21234, "g"))
         center.documents.echo = { approved = {}, desired = false }
         assert.is_false(center:register({}, "echo", "owned", 21234, "g"))
@@ -146,22 +153,39 @@ describe("应用中心公开目录", function()
         assert.is_true(ok)
         assert.are.equal("127.0.0.1:18082", gateway_endpoint)
         assert.are.equal(100, center.apps.echo.last_seen)
+
+        -- 跨机模式下应用只上报端口，由 App Center 强制拼接编排返回的 Headless Service 域名。
+        local called_endpoint
+        center.apps.echo = { app_id = "echo", key = "owned", host = "app-deadbeef1234.demo-apps.svc" }
+        package.loaded["network.nodes"].application = function(_, endpoint)
+            called_endpoint = endpoint
+            return 91
+        end
+        package.loaded.rpc.call = function(_, command)
+            if command == "hello" then return error_code.succ, "echo", "g2", 2, "1.0.0" end
+            return error_code.succ
+        end
+        local k8s_ok = center:register({}, "echo", "owned", 18090, "g2")
+        assert.is_true(k8s_ok)
+        assert.are.equal("app-deadbeef1234.demo-apps.svc:18090", called_endpoint)
+        assert.are.equal("app-deadbeef1234.demo-apps.svc:18090", center.apps.echo.endpoint)
     end)
 
-    it("心跳超时后 _reconcile 自动将应用标记不可用并重新拉起", function()
+    it("心跳超时后 _reconcile 仅撤除路由并标为 unavailable，不循环拉起；ReplicaSet 重建后 register 自动恢复路由", function()
         local now = 100
         package.loaded.skynet.now = function() return now end
         local started = 0
-        package.loaded["app_center.deployment"].start = function(_, app)
+        package.loaded["app_center.deployment"].start = function()
             started = started + 1
-            app.address, app.enabled, app.last_seen = 77, true, now
         end
         center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
         center.apps.echo = {
             app_id = "echo",
             image = "sha256:1",
+            key = "owned-key",
+            host = "app-deadbeef1234.demo-apps.svc",
             address = 55,
-            endpoint = "127.0.0.1:21234",
+            endpoint = "app-deadbeef1234.demo-apps.svc:18090",
             generation = "g1",
             count = 1,
             enabled = true,
@@ -170,8 +194,20 @@ describe("应用中心公开目录", function()
         }
         now = 600
         center:_reconcile("echo")
-        assert.are.equal(1, started)
+        assert.are.equal(0, started)
+        assert.is_false(center.apps.echo.enabled)
+        assert.are.equal("unavailable", center.apps.echo.transition)
+        assert.is_nil(center.apps.echo.address)
+
+        -- ReplicaSet 重建 Pod 后携带原 key 重新 register，自动恢复上线状态。
+        package.loaded["network.nodes"].application = function() return 77 end
+        package.loaded.rpc.call = function(_, command)
+            if command == "hello" then return error_code.succ, "echo", "g2", 2, "1.0.0" end
+            return error_code.succ
+        end
+        assert.is_true(center:register({}, "echo", "owned-key", 18090, "g2"))
         assert.is_true(center.apps.echo.enabled)
+        assert.is_nil(center.apps.echo.transition)
         assert.are.equal(77, center.apps.echo.address)
     end)
 
@@ -200,7 +236,7 @@ describe("应用中心公开目录", function()
 
     it("register 拒绝非字符串 version 或无效实例数，防止异常应用污染目录编码", function()
         center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
-        center.apps.echo = { app_id = "echo", key = "app-key", enabled = true }
+        center.apps.echo = { app_id = "echo", key = "app-key", host = "127.0.0.1", enabled = true }
         package.loaded["network.nodes"].application = function() return 99 end
         package.loaded.rpc.call = function(_, command)
             if command == "hello" then return error_code.succ, "echo", "g1", 1, 123 end
@@ -670,7 +706,8 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("ep-1", snap.epoch)
         assert.are.equal(0, snap.revision)
         assert.are.equal("tok-64", snap.apps.agent.token)
-        assert.are.equal("skynet-test_vol_agent", snap.apps.agent.volume_name)
+        local expected_pvc = require("k8s_compiler").pvc_name("agent")
+        assert.are.equal(expected_pvc, snap.apps.agent.volume_name)
         assert.is_nil(center:sandbox_policies({}, "k", "ep-1", 0))
 
         center.apps.agent = { app_id = "agent", enabled = true, address = 42 }

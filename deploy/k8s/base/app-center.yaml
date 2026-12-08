@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: client-packages
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: app-center
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app-center
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: app-center
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    skynet.io/component: app-center
+  ports:
+    - name: cluster
+      port: 18081
+      targetPort: 18081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-center
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: app-center
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      skynet.io/component: app-center
+  template:
+    metadata:
+      labels:
+        skynet.io/project: skynet-agent
+        skynet.io/component: app-center
+    spec:
+      serviceAccountName: app-center
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: app-center
+          image: registry.skynet-registry.svc:15000/skynet-platform-app-center:local
+          imagePullPolicy: Always
+          ports:
+            - name: cluster
+              containerPort: 18081
+          env:
+            - name: APP_PROJECT
+              value: skynet-agent
+            - name: CORE_NAMESPACE
+              value: skynet-agent-core
+            - name: APPS_NAMESPACE
+              value: skynet-agent-apps
+            - name: CLUSTER_BIND_HOST
+              value: 0.0.0.0
+            - name: APP_CENTER_PORT
+              value: "18081"
+            - name: APP_CENTER_ADDR
+              value: app-center.skynet-agent-core.svc:18081
+            - name: GATEWAY_CLUSTER_ADDR
+              value: gateway.skynet-agent-core.svc:18082
+            - name: SANDBOX_MANAGER_ADDR
+              value: sandbox-manager.skynet-agent-core.svc:18091
+            - name: SANDBOX_MANAGER_CLUSTER_ADDR
+              value: sandbox-manager.skynet-agent-core.svc:18092
+            - name: MONGO_HOST
+              value: mongodb.skynet-agent-core.svc
+            - name: MONGO_PORT
+              value: "27017"
+            - name: MONGO_ROOT_PASSWORD_FILE
+              value: /mongo-secret/root.password
+            - name: CLUSTER_KEY_FILE
+              value: /cluster/gateway.key
+            - name: CLIENT_PACKAGE_ROOT
+              value: /client-packages
+            - name: DOCKER_CONFIG
+              value: /registry-auth
+            - name: CRANE_INSECURE
+              value: "0"
+          volumeMounts:
+            - name: cluster-key
+              mountPath: /cluster
+              readOnly: true
+            - name: mongo-secret
+              mountPath: /mongo-secret
+              readOnly: true
+            - name: registry-auth
+              mountPath: /registry-auth
+              readOnly: true
+            - name: client-packages
+              mountPath: /client-packages
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "touch /tmp/skynet-stop && i=0; while [ $i -lt 30 ] && [ -f /tmp/skynet-ready ]; do sleep 0.5; i=$((i+1)); done"
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/skynet-ready"]
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: cluster-key
+          secret:
+            secretName: skynet-cluster-key
+            defaultMode: 0400
+        - name: mongo-secret
+          secret:
+            secretName: skynet-mongo-root
+            defaultMode: 0400
+        - name: registry-auth
+          secret:
+            secretName: skynet-registry-auth
+            defaultMode: 0400
+        - name: client-packages
+          persistentVolumeClaim:
+            claimName: client-packages

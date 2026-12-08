@@ -36,15 +36,49 @@ local function run_container(payload, timeout)
         __close = function(file) os.remove(file.path) end,
     })
     local center = config.app_center
+    local center_addr = (config.cluster.peers and config.cluster.peers.center)
+        or ("127.0.0.1:" .. tostring(config.cluster.port))
     local env = {
         "APP_PROJECT=" .. center.project,
         "APP_CENTER_PORT=" .. tostring(config.cluster.port),
+        "APP_CENTER_ADDR=" .. center_addr,
+        "CORE_NAMESPACE=" .. (center.core_namespace or (center.project:gsub("_", "-") .. "-core")),
+        "APPS_NAMESPACE=" .. (center.apps_namespace or (center.project:gsub("_", "-") .. "-apps")),
         "PATH=/usr/local/bin:/usr/bin:/bin",
-        "COMPOSE_ANSI=never",
-        "COMPOSE_MENU=false",
     }
+    if center.crane_insecure then
+        env[#env + 1] = "CRANE_INSECURE=1"
+    end
+    if center.crane_platform then
+        env[#env + 1] = "CRANE_PLATFORM=" .. center.crane_platform
+    end
+    if center.app_storage_class then
+        env[#env + 1] = "APP_STORAGE_CLASS=" .. center.app_storage_class
+    end
+    if center.app_volume_access_mode then
+        env[#env + 1] = "APP_VOLUME_ACCESS_MODE=" .. center.app_volume_access_mode
+    end
+    if center.app_volume_size then
+        env[#env + 1] = "APP_VOLUME_SIZE=" .. center.app_volume_size
+    end
+    for _, passthrough in ipairs({
+        "HOME",
+        "KUBECONFIG",
+        "KUBERNETES_SERVICE_HOST",
+        "KUBERNETES_SERVICE_PORT",
+        "KUBERNETES_SERVICE_PORT_HTTPS",
+        "DOCKER_CONFIG",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    }) do
+        local val = os.getenv(passthrough)
+        if val and val ~= "" then
+            env[#env + 1] = passthrough .. "=" .. val
+        end
+    end
+    local deployer = center.deployer or "./deploy/k8s_deployer.lua"
     local child = require("agent_process").spawn("../server_template/bin/process_launcher", ".",
-        { "./deploy/container.lua", request.path, result.path }, env)
+        { deployer, request.path, result.path }, env)
     local child_guard <close> = setmetatable({ child = child }, {
         __close = function(holder)
             if holder.child then
@@ -176,12 +210,15 @@ function Deployment.start(center, app)
         },
     })
     local key = assert(started.key, "启动应用容器未返回注册凭据")
-    if app.key ~= key then
+    local host = assert(type(started.host) == "string" and started.host ~= "" and started.host,
+        "启动应用容器未返回应用主机地址")
+    if app.key ~= key or app.host ~= host then
         app.address, app.endpoint, app.generation, app.last_seen = nil, nil, nil, nil
         app.count = 0
     end
     app.key = key
-    local deadline = skynet.now() + 1500
+    app.host = host
+    local deadline = skynet.now() + 6000
     while not app.address do
         assert(not center.freezing and skynet.now() < deadline, "等待应用注册超时")
         skynet.sleep(10)
@@ -206,7 +243,7 @@ function Deployment.stop(_, app)
         end
     end
     Deployment.manage(app, "stop", { wait_exit = wait_exit })
-    app.key, app.address, app.endpoint, app.generation, app.last_seen = nil, nil, nil, nil, nil
+    app.key, app.host, app.address, app.endpoint, app.generation, app.last_seen = nil, nil, nil, nil, nil, nil
     app.count, app.enabled = 0, false
 end
 

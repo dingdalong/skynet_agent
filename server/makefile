@@ -32,8 +32,10 @@ template-images:
 	@$(MAKE) -C server_template images
 
 build: template-images
-	@project="$$(sh deploy/compose-project.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" build
-	@cd "$(REPOSITORY)" && docker compose build gateway app-center sandbox-manager
+	@project="$$(sh deploy/project-name.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" build
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t skynet-platform-gateway:local .
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center -t skynet-platform-app-center:local .
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/sandbox_manager/Dockerfile --target sandbox-manager -t skynet-platform-sandbox-manager:local .
 
 dev-image:
 	@$(MAKE) -C server_template build-image
@@ -42,7 +44,7 @@ dev-image:
 	@$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image
 	@$(MAKE) -C sandbox_manager DEV_IMAGE_DEPS= dev-image
 	@$(MAKE) -C agent DEV_IMAGE_DEPS= dev-image
-	@cd "$(REPOSITORY)" && docker buildx build --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
 
 formatter-image:
 	@$(MAKE) -C server_template formatter-image

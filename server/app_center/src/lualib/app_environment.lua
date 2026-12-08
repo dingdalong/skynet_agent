@@ -14,8 +14,16 @@ M.RESERVED = {
     APP_MANIFEST_ROOT = true,
     APP_ENVIRONMENT = true,
     APP_SANDBOX_TOKEN = true,
+    APP_DEPLOYER = true,
     SANDBOX_MANAGER_ADDR = true,
+    SANDBOX_MANAGER_CLUSTER_ADDR = true,
+    GATEWAY_CLUSTER_ADDR = true,
     CLUSTER_BIND_HOST = true,
+    CORE_NAMESPACE = true,
+    APPS_NAMESPACE = true,
+    POD_IP = true,
+    CRANE_INSECURE = true,
+    CRANE_PLATFORM = true,
     NODE_CONTROL_DIR = true,
     SKYNET_CFG_OVERRIDE = true,
     SKYNET_DEBUG_CONSOLE_PORT = true,
@@ -26,12 +34,12 @@ M.RESERVED = {
     MONGO_INITDB_ROOT_PASSWORD = true,
     MONGO_INITDB_ROOT_PASSWORD_FILE = true,
     CLUSTER_KEY_FILE = true,
-    -- 阶段 1、2 仍由 App Center 调用 docker compose，禁止覆盖命令查找与 Docker/Compose 控制键。
     PATH = true,
     HOME = true,
 }
 
-M.RESERVED_PREFIXES = { "DOCKER_", "COMPOSE_", "LD_" }
+-- 阶段 3 Docker Compose 已退役，不再需要 DOCKER_/COMPOSE_ 保留前缀，仅保留动态链接器安全前缀。
+M.RESERVED_PREFIXES = { "LD_" }
 
 ---@param key string
 ---@return boolean
@@ -89,51 +97,55 @@ function M.apply_settings(deploy, current_values, current_secrets, inputs)
         end
     end
 
-    if inputs ~= nil then
-        assert(type(inputs) == "table", "运行参数列表无效")
-        local seen = {}
+    local seen_input = {}
+    if type(inputs) == "table" then
         for _, item in ipairs(inputs) do
-            assert(type(item) == "table", "运行参数条目无效")
+            assert(type(item) == "table", "参数项格式无效")
             local key = item.key
-            assert(M.valid_env_key(key) and not M.is_reserved(key), "运行参数名无效或属于平台保留键: " .. tostring(key))
-            assert(not seen[key], "运行参数包含重复键: " .. key)
-            seen[key] = true
+            assert(type(key) == "string" and defs[key], "参数键未在部署清单中声明: " .. tostring(key))
+            assert(not seen_input[key], "参数更新包含重复键: " .. key)
+            seen_input[key] = true
+
             local def = defs[key]
-            assert(def ~= nil, "运行参数未在部署清单中声明: " .. key)
-            if item.clear == true then
+            if item.clear then
                 next_values[key] = nil
                 next_secrets[key] = nil
             else
                 local value = item.value
-                if value == nil then value = "" end
-                assert(type(value) == "string" and #value <= M.MAX_SETTING_VALUE_BYTES and not value:find("%z"),
-                    "运行参数值无效: " .. key)
-                if def.secret then
-                    if value ~= "" then
-                        next_values[key] = value
-                        next_secrets[key] = true
-                    end
+                assert(type(value) == "string", "参数值必须是字符串: " .. key)
+                assert(not value:find("[%z\r\n]"), "参数值不能包含 NUL 或换行: " .. key)
+                assert(#value <= M.MAX_SETTING_VALUE_BYTES, "参数值超过 4 KiB 上限: " .. key)
+                if def.secret and value == "" then
+                    assert(next_values[key] ~= nil, "敏感参数不能为空字符串: " .. key)
                 else
                     next_values[key] = value
+                    if def.secret then
+                        next_secrets[key] = true
+                    else
+                        next_secrets[key] = nil
+                    end
                 end
             end
         end
     end
 
-    for _, def in ipairs(type(deploy) == "table" and deploy.settings or {}) do
-        if def.required then
-            local effective = next_values[def.key]
-            if effective == nil then
-                effective = def.default_value
+    if type(deploy) == "table" and type(deploy.settings) == "table" then
+        for _, def in ipairs(deploy.settings) do
+            if def.required then
+                local resolved = next_values[def.key]
+                if resolved == nil then
+                    resolved = def.default_value
+                end
+                assert(type(resolved) == "string" and resolved ~= "", "缺少必填参数: " .. def.key)
             end
-            assert(type(effective) == "string" and effective ~= "", "缺少必填参数: " .. def.key)
         end
     end
 
     local changed = false
     local old_values = type(current_values) == "table" and current_values or {}
+    local old_secrets = type(current_secrets) == "table" and current_secrets or {}
     for key, value in pairs(next_values) do
-        if old_values[key] ~= value then
+        if old_values[key] ~= value or (old_secrets[key] == true) ~= (next_secrets[key] == true) then
             changed = true
             break
         end
@@ -215,66 +227,6 @@ function M.mask_settings(approved_deploy, pending_deploy, saved_values, saved_se
         end
     end
     return masked
-end
-
----生成 Compose 主服务覆盖层。App Center 按容器名和标签识别应用，应用以回环地址向 App Center 注册，
----并由平台统一管理单私有卷挂载与内存上限。
----@param service string 与应用 ID 同名的主服务
----@param container_name string
----@param labels table<string, string>
----@param image string 已批准的镜像 ID
----@param environment table<string, string> 只交给主服务的环境变量
----@param options { memory_mib?: integer, volume?: { name: string, mount_path: string } }?
----@return table
-function M.main_service_overlay(service, container_name, labels, image, environment, options)
-    local escaped = {}
-    for key, value in pairs(environment) do
-        -- Compose 也会对覆盖层里的字符串做变量插值。
-        escaped[key] = value:gsub("%$", "$$")
-    end
-    local spec = {
-        image = image,
-        container_name = container_name,
-        labels = labels,
-        network_mode = "host",
-        environment = escaped,
-    }
-    local overlay = {
-        services = {
-            [service] = spec,
-        },
-    }
-    if type(options) == "table" then
-        if options.memory_mib ~= nil then
-            spec.mem_limit = tostring(options.memory_mib) .. "m"
-        end
-        if type(options.volume) == "table" then
-            local vol_name = assert(options.volume.name, "缺少私有卷名")
-            local mount_path = assert(options.volume.mount_path, "缺少私有卷挂载路径")
-            spec.volumes = { vol_name .. ":" .. mount_path }
-            overlay.volumes = {
-                [vol_name] = { external = true },
-            }
-        end
-    end
-    return overlay
-end
-
----为未挂载清单的单容器应用生成默认 Compose 定义，经 stdin 交由 docker compose 统一启停。
----@param service string 与应用 ID 同名的主服务
----@param container_name string
----@param labels table<string, string>
----@param image string 已批准的镜像 ID
----@param environment table<string, string>
----@param options { memory_mib?: integer, volume?: { name: string, mount_path: string } }?
----@return table
-function M.default_compose(service, container_name, labels, image, environment, options)
-    local overlay = M.main_service_overlay(service, container_name, labels, image, environment, options)
-    local spec = overlay.services[service]
-    spec.init = true
-    spec.cap_drop = { "ALL" }
-    spec.security_opt = { "no-new-privileges:true" }
-    return overlay
 end
 
 return M

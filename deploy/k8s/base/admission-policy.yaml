@@ -1,0 +1,85 @@
+# 集群级 ValidatingAdmissionPolicy：按项目前缀命名，约束 sandbox-manager ServiceAccount 在 <project>-apps 中的全部沙盒 Pod 创建与 exec。
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: skynet-agent-sandbox-guard
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: only-sandbox-manager-sa
+      expression: "request.userInfo.username == 'system:serviceaccount:skynet-agent-core:sandbox-manager'"
+  validations:
+    - expression: "has(object.metadata.labels) && 'skynet.io/app-hash' in object.metadata.labels && object.metadata.labels['skynet.io/app-hash'].matches('^[0-9a-f]{12}$') && object.metadata.name.startsWith('sb-' + object.metadata.labels['skynet.io/app-hash'] + '-')"
+      message: "沙盒 Pod 名称必须匹配 sb-<app-hash>- 前缀"
+    - expression: "(!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.secret) && !has(v.hostPath) && (!has(v.persistentVolumeClaim) || v.persistentVolumeClaim.claimName == 'vol-' + object.metadata.labels['skynet.io/app-hash'])))"
+      message: "沙盒 Pod 严禁挂载 Secret/hostPath，且 PVC 必须精确等于 vol-<app-hash>"
+    - expression: "(!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)"
+      message: "沙盒 Pod 严禁引用 imagePullSecrets"
+    - expression: "(!has(object.spec.hostNetwork) || !object.spec.hostNetwork) && (!has(object.spec.hostPID) || !object.spec.hostPID) && (!has(object.spec.hostIPC) || !object.spec.hostIPC)"
+      message: "沙盒 Pod 严禁启用 hostNetwork/hostPID/hostIPC"
+    - expression: "has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken"
+      message: "沙盒 Pod 必须禁用 automountServiceAccountToken"
+    - expression: "(!has(object.spec.initContainers) || size(object.spec.initContainers) == 0) && (!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0)"
+      message: "沙盒 Pod 严禁挂载 initContainers 或 ephemeralContainers"
+    - expression: "object.spec.containers.all(c, c.image.contains('@sha256:') && (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))))"
+      message: "沙盒容器镜像必须锁定 @sha256 摘要，且严禁引用任何 Secret"
+    - expression: "object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot && has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 65532 && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem && has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation && (!has(c.securityContext.privileged) || !c.securityContext.privileged) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(cap, cap == 'ALL'))"
+      message: "沙盒容器必须非 root(65532)、只读根文件系统、禁止提权、禁用 privileged 且 drop ALL"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: skynet-agent-sandbox-guard
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  policyName: skynet-agent-sandbox-guard
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: skynet-agent-apps
+---
+# 限制 sandbox-manager ServiceAccount 仅可对 sb- 前缀沙盒 Pod 发起 pods/exec，禁止触碰应用主 Pod。
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: skynet-agent-sandbox-exec-guard
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec"]
+  matchConditions:
+    - name: only-sandbox-manager-sa
+      expression: "request.userInfo.username == 'system:serviceaccount:skynet-agent-core:sandbox-manager'"
+  validations:
+    - expression: "request.name.startsWith('sb-')"
+      message: "sandbox-manager 仅允许对 sb- 前缀沙盒 Pod 发起 exec"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: skynet-agent-sandbox-exec-guard
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  policyName: skynet-agent-sandbox-exec-guard
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: skynet-agent-apps

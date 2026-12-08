@@ -13,6 +13,7 @@ local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
 local AppEnvironment = require("app_environment")
 local Packages = require("app_center.client_package_store")
+local K8sCompiler = require("k8s_compiler")
 
 local HEARTBEAT_TIMEOUT_TICKS = 500
 local CATALOG_PAGE_MAX_BYTES = 64 * 1024
@@ -111,8 +112,12 @@ function Center:_reconcile(id)
         app.request_id = doc.approved.request_id
         app.settings_revision = target_revision
     end
-    if app.enabled ~= doc.desired or not app.checked or app.transition then
+    if app.enabled ~= doc.desired or not app.checked or (app.transition and app.transition ~= "unavailable") then
         if self.freezing then return end
+        -- 容器原地重启由 Kubelet 负责、Pod 重建由 ReplicaSet 负责；心跳超时仅撤除路由等待重新注册，不再循环拉起。
+        if doc.desired and app.checked and app.transition == "unavailable" then
+            return
+        end
         return self:_change(app, doc.desired)
     end
 end
@@ -186,7 +191,6 @@ end
 
 function Center:_sandbox_policies_snapshot()
     local policies = {}
-    local project = config.app_center.project or "skynet-agent"
     for id, doc in pairs(self.documents) do
         local approved = doc and not doc.removed and doc.desired and doc.approved or nil
         local deploy = approved and approved.deploy or nil
@@ -195,7 +199,7 @@ function Center:_sandbox_policies_snapshot()
             policies[id] = {
                 app_id = id,
                 token = doc.sandbox_token,
-                volume_name = deploy.volume_mount_path and (project .. "_vol_" .. id) or nil,
+                volume_name = deploy.volume_mount_path and K8sCompiler.pvc_name(id) or nil,
                 sandboxes = deploy.sandboxes,
             }
         end
@@ -225,31 +229,37 @@ end
 function Center:_sync()
     self.revision = self.revision + 1
     if self.gateway then
-        rpc.call(self.gateway, "update", self.key, self:_snapshot())
+        local code = rpc.call(self.gateway, "update", self.key, self:_snapshot())
+        if code ~= error_code.succ and nodes.reconnect then
+            nodes.reconnect("gateway")
+        end
     end
     if self.sandbox_manager then
-        local ok, err = pcall(rpc.call, self.sandbox_manager, "update_policies", self.key,
+        local ok, code = pcall(rpc.call, self.sandbox_manager, "update_policies", self.key,
             self:_sandbox_policies_snapshot())
         if not ok then
-            log.failure("app_center", "push sandbox policies", err)
+            log.failure("app_center", "push sandbox policies", code)
+        elseif code ~= error_code.succ and nodes.reconnect then
+            nodes.reconnect("sandbox_manager")
         end
     end
 end
 
 function Center:register(_, id, key, port, generation)
     local app = self.apps[id]
-    if not app or not app.key or app.key ~= key or not self:_desired(app)
+    if not app or not app.key or app.key ~= key or not app.host or not self:_desired(app)
         or self.freezing or app.transition == "disabling" then
         return false
     end
     assert(math.type(port) == "integer" and port > 0 and port <= 65535 and type(generation) == "string")
-    local endpoint = "127.0.0.1:" .. port
+    local host = app.host:find(":", 1, true) and ("[" .. app.host .. "]") or app.host
+    local endpoint = host .. ":" .. port
     local gateway_endpoint = config.cluster and config.cluster.peers and config.cluster.peers.gateway or nil
     if app.address and app.generation == generation and app.endpoint == endpoint then
         app.last_seen = skynet.now()
         return true, gateway_endpoint
     end
-    local address = nodes.application(id, endpoint)
+    local address = nodes.application(id, endpoint, true)
     local code, actual, instance, count, version = rpc.call(address, "hello", key)
     if code ~= error_code.succ or actual ~= id or instance ~= generation
         or type(count) ~= "number" or count < 1
@@ -260,7 +270,13 @@ function Center:register(_, id, key, port, generation)
     app.version = version
     app.address, app.endpoint, app.generation, app.count = address, endpoint, generation, count
     app.last_seen = skynet.now()
-    if app.enabled then self:_sync() end
+    if app.transition == "unavailable" and app.checked then
+        app.transition = nil
+        app.enabled = true
+        self:_sync()
+    elseif app.enabled then
+        self:_sync()
+    end
     return true, gateway_endpoint
 end
 

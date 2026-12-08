@@ -28,14 +28,17 @@ map $uri $web_allow_origin {
     default "";
 }
 
-# 回环 Web 入口的频率保护（仅监听 127.0.0.1，本机或 SSH 隧道流量共享此限额；对外按客户端 IP 限流由外部反向代理承担）。
+# Web 入口的频率保护（本地覆盖层仅监听 127.0.0.1；对外按客户端 IP 限流由外部反向代理/Ingress 承担）。
 limit_req_zone $binary_remote_addr zone=skynet_auth:10m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=skynet_ws:10m rate=10r/s;
 
 server {
-    listen 127.0.0.1:${WEB_CLIENT_PORT};
+    listen ${WEB_LISTEN_HOST}:${WEB_CLIENT_PORT};
     server_name _;
     root /usr/share/nginx/html;
+
+    resolver ${DNS_RESOLVER} valid=10s ipv6=off;
+    set $gateway_upstream "${GATEWAY_UPSTREAM}";
 
     if ($loopback_host = 0) { return 403; }
 
@@ -59,7 +62,7 @@ server {
         if ($http_origin != "$scheme://$http_host") { return 403; }
         limit_req zone=skynet_auth burst=30 nodelay;
         limit_req_status 429;
-        proxy_pass http://127.0.0.1:${GATEWAY_PORT};
+        proxy_pass http://$gateway_upstream;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
@@ -71,7 +74,7 @@ server {
         if ($http_origin != "$scheme://$http_host") { return 403; }
         limit_req zone=skynet_ws burst=30 nodelay;
         limit_req_status 429;
-        proxy_pass http://127.0.0.1:${GATEWAY_PORT};
+        proxy_pass http://$gateway_upstream;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $agent_connection;

@@ -1,0 +1,8 @@
+server {
+    listen ${GATEWAY_STREAM_LISTEN};
+    resolver ${DNS_RESOLVER} valid=10s ipv6=off;
+    set $gateway_upstream "${GATEWAY_UPSTREAM}";
+    proxy_pass $gateway_upstream;
+    proxy_connect_timeout 5s;
+    proxy_timeout 86400s;
+}

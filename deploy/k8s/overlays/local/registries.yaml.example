@@ -1,0 +1,12 @@
+# 示例：复制到 k3s 节点的 /etc/rancher/k3s/registries.yaml 后重启 k3s / k3s-agent。
+# 多机集群里请把 <CONTROL_PLANE_IP> 替换为本地仓库可达地址（或换成带 TLS 的私仓域名）。
+mirrors:
+  "registry.skynet-registry.svc:15000":
+    endpoint:
+      - "http://<CONTROL_PLANE_IP>:15000"
+  "registry.skynet-registry.svc.cluster.local:15000":
+    endpoint:
+      - "http://<CONTROL_PLANE_IP>:15000"
+  "127.0.0.1:15000":
+    endpoint:
+      - "http://<CONTROL_PLANE_IP>:15000"

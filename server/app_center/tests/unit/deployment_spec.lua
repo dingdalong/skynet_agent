@@ -80,7 +80,7 @@ describe("应用容器操作", function()
                     end
                     local response
                     if req.action == "start" then
-                        response = { value = { key = "reg-key-1" } }
+                        response = { value = { key = "reg-key-1", host = "127.0.0.1" } }
                     elseif req.action == "stop" and req.wait_exit then
                         response = { value = { exit_code = 0 }, warning = "应用非正常退出 code=1" }
                     else
@@ -125,14 +125,18 @@ describe("应用容器操作", function()
         assert.same({ running = false }, Deployment.manage({ app_id = "plain", image = "sha256:abc" }, "stop"))
 
         assert.are.equal("../server_template/bin/process_launcher", spawned[1].launcher)
-        assert.are.equal("./deploy/container.lua", spawned[1].argv[1])
-        assert.same({
-            "APP_PROJECT=skynet-test",
-            "APP_CENTER_PORT=18081",
-            "PATH=/usr/local/bin:/usr/bin:/bin",
-            "COMPOSE_ANSI=never",
-            "COMPOSE_MENU=false",
-        }, spawned[1].env)
+        assert.are.equal("./deploy/k8s_deployer.lua", spawned[1].argv[1])
+        local env_map = {}
+        for _, entry in ipairs(spawned[1].env) do
+            local k, v = entry:match("^([^=]+)=(.*)$")
+            env_map[k] = v
+        end
+        assert.are.equal("skynet-test", env_map.APP_PROJECT)
+        assert.are.equal("18081", env_map.APP_CENTER_PORT)
+        assert.are.equal("127.0.0.1:18081", env_map.APP_CENTER_ADDR)
+        assert.are.equal("skynet-test-core", env_map.CORE_NAMESPACE)
+        assert.are.equal("skynet-test-apps", env_map.APPS_NAMESPACE)
+        assert.is_nil(env_map.COMPOSE_ANSI)
         assert.same({
             action = "inspect",
             app_id = "demo",
@@ -181,7 +185,7 @@ describe("应用容器操作", function()
                 },
             },
         }
-        local reused = { app_id = "demo", image = "sha256:abc", key = "reg-key-1", address = 99 }
+        local reused = { app_id = "demo", image = "sha256:abc", key = "reg-key-1", host = "127.0.0.1", address = 99 }
         Deployment.start(center, reused)
         assert.are.equal(1, #spawned)
         assert.are.equal("start", spawned[1].req.action)
@@ -190,6 +194,7 @@ describe("应用容器操作", function()
         assert.same({ addr = "127.0.0.1:18091", token = "sb-token-hex" }, spawned[1].req.sandbox)
         assert.are.equal("/work", spawned[1].req.deploy.volume_mount_path)
         assert.are.equal("reg-key-1", reused.key)
+        assert.are.equal("127.0.0.1", reused.host)
         assert.are.equal(99, reused.address)
         assert.is_true(reused.enabled)
 

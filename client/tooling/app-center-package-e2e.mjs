@@ -8,8 +8,12 @@ const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 export async function verifyClientPackages({
     project,
+    coreNs,
+    registry,
+    pushRegistry,
+    echoBasePush,
     docker,
-    compose,
+    kctl,
     mongo,
     submit,
     review,
@@ -19,15 +23,17 @@ export async function verifyClientPackages({
 }) {
     const chunkBytes = 192 * 1024;
     const dir = await mkdtemp(join(tmpdir(), "skynet-package-e2e-"));
-    const tags = [];
+    const pushedTags = [];
     const image = async (name, base, instructions, context = "-") => {
-        const tag = `${project}-echo:client-${name}`;
-        tags.push(tag);
+        const pushTag = `${pushRegistry}/${project}-echo:client-${name}`;
+        const pullRef = `${registry}/${project}-echo:client-${name}`;
+        pushedTags.push(pushTag);
         const args = context === "-" ? ["-"] : ["-f", "-", context];
-        const build = docker("build", "-t", tag, ...args);
+        const build = docker("build", "-t", pushTag, ...args);
         build.child.stdin.end(`FROM ${base}\n${instructions}\n`);
         await build;
-        return tag;
+        await docker("push", pushTag);
+        return pullRef;
     };
     const ask = async (name, fields) => (await request(name, fields)).body;
     const directory = async (send = ask) => {
@@ -56,70 +62,30 @@ export async function verifyClientPackages({
             offset,
             max_bytes: chunkBytes,
         });
-    const extractionContainers = async () => {
-        const result = await docker(
-            "ps",
-            "-aq",
-            "--filter",
-            `label=io.skynet.project=${project}`,
-            "--filter",
-            "label=io.skynet.extract-client=true",
-        );
-        return result.stdout.trim().split("\n").filter(Boolean);
-    };
-    // 提取失败后包目录与暂存目录中均不能残留暂存目录或归档文件。
+    // crane 导出失败后不能残留 .stage- 或 .export- 暂存目录。
     const leftovers = async () => {
-        const result = await compose(
+        const result = await kctl(
+            "-n",
+            coreNs,
             "exec",
-            "-T",
-            "app-center",
+            "deploy/app-center",
+            "--",
             "sh",
             "-c",
             'ls -A "$CLIENT_PACKAGE_ROOT/echo" "$CLIENT_PACKAGE_ROOT/.tmp" 2>/dev/null || true',
         );
         return result.stdout
             .split("\n")
-            .filter((name) => /^\.(stage|archive)-/.test(name));
+            .filter((name) => /^\.(stage|export|archive)-/.test(name));
     };
     try {
-        await compose(
-            "exec",
-            "-T",
-            "app-center",
-            "sh",
-            "-ec",
-            `work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-head -c 4096 /dev/zero > "$work/full"
-tar -C "$work" -cf "$work/full.tar" full
-head -c 700 "$work/full.tar" > "$work/truncated.tar"
-truncate -s 4194304 "$work/sparse"
-tar --format=gnu --sparse -C "$work" -cf "$work/sparse.tar" sparse
-../server_template/bin/lua - "$work" <<'LUA'
-package.cpath = "./luaclib/?.so;../server_template/luaclib/?.so;" .. package.cpath
-local open = require "package_archive"
-local path = arg[1]
-local function read(name)
-    local r <close> = open(path .. "/" .. name .. ".tar")
-    local _, directory, size = r:next()
-    assert(not directory and size > 0)
-    assert(#r:read(size) == size and r:next() == nil)
-end
-read("full")
-local ok, message = pcall(read, "truncated")
-assert(not ok and message:find("提前结束", 1, true), message)
-ok, message = pcall(read, "sparse")
-assert(not ok and message:find("稀疏文件", 1, true), message)
-LUA`,
-        );
         const files = {
             "ui/index.html": Buffer.from("<!doctype html><title>Echo</title>"),
             "runtime.js": Buffer.from("globalThis.SkynetApp = {};"),
             "sample.bin": Buffer.alloc(3 * chunkBytes + 11, 0xa7),
         };
-        // 合并批量 sha256sum 后小文件极快完成，用多份中等载荷确保真实提取过程可被并发观测。
-        for (let index = 0; index < 12; index++)
-            files["ui/file-" + index] = Buffer.alloc(2 * 1024 * 1024, 0x5a);
+        for (let index = 0; index < 8; index++)
+            files["ui/file-" + index] = Buffer.alloc(1024 * 1024, 0x5a);
         const manifest = {
             id: "echo",
             name: "Echo",
@@ -146,10 +112,11 @@ LUA`,
                 ([path, bytes]) => writeFile(join(dir, "client", path), bytes),
             ),
         );
+        const validPush = `${pushRegistry}/${project}-echo:client-valid`;
         const valid = await image(
             "valid",
-            `${project}-echo:test`,
-            'COPY client /opt/skynet/client\nVOLUME ["/package-extraction-fixture"]',
+            echoBasePush,
+            "COPY client /opt/skynet/client",
             dir,
         );
         for (const [name, invalid] of [
@@ -161,12 +128,10 @@ LUA`,
             ],
             ["undeclared", "RUN touch /opt/skynet/client/extra"],
         ]) {
-            const tag = await image(name, valid, invalid);
-            await assert.rejects(submit("echo", "Echo", tag));
-            assert.deepEqual(await extractionContainers(), []);
+            const ref = await image(name, validPush, invalid);
+            await assert.rejects(submit("echo", "Echo", ref), name);
             assert.deepEqual(await leftovers(), []);
         }
-        // 清单类缺陷在宿主侧写出变体包，确保服务端拒绝宿主必然拒绝的包。
         const declare = (pkg) => {
             pkg.manifest.files = Object.fromEntries(
                 Object.entries(pkg.files).map(([path, bytes]) => [
@@ -193,7 +158,7 @@ LUA`,
             }
             return image(
                 name,
-                `${project}-echo:test`,
+                echoBasePush,
                 "COPY client /opt/skynet/client\n" + instructions,
                 context,
             );
@@ -252,63 +217,26 @@ LUA`,
                 "RUN for index in 1 2 3 4 5; do head -c 15728640 /dev/zero > /opt/skynet/client/big-$index; done",
             ],
         ]) {
-            const tag = await variant(name, change, instructions);
-            await assert.rejects(submit("echo", "Echo", tag), name);
-            assert.deepEqual(await extractionContainers(), []);
+            const ref = await variant(name, change, instructions);
+            await assert.rejects(submit("echo", "Echo", ref), name);
             assert.deepEqual(await leftovers(), []);
         }
-        const volume = async (id) => {
-            const inspect = await docker(
-                "inspect",
-                "-f",
-                "{{range .Mounts}}{{.Name}}{{end}}",
-                id,
-            ).catch(() => null);
-            return inspect?.stdout.trim();
-        };
-        const submission = submit("echo", "Echo", valid);
-        // Keep the rejection handled while concurrently inspecting and querying.
-        submission.catch(() => {});
-        try {
-            const instance = await (async () => {
-                const end = Date.now() + 30_000;
-                while (Date.now() < end) {
-                    const [id] = await extractionContainers();
-                    const found = id && (await volume(id));
-                    if (found) return found;
-                    await new Promise((resolve) => setTimeout(resolve, 25));
-                }
-                throw Error("等待超时 提取容器与匿名卷存在");
-            })();
-            const page = await ask("AppCenterListReq");
-            assert.equal(page.ret, 1);
-            assert.notEqual(
-                page.services.find(({ app_id }) => app_id === "echo")?.pending
-                    ?.client?.digest,
-                digest,
-                "目录请求被阻塞至包提取完成",
-            );
-            await submission;
-            assert.deepEqual(await extractionContainers(), []);
-            await assert.rejects(docker("volume", "inspect", instance));
-        } finally {
-            await submission.catch(() => {});
-        }
-        const pending = await submission;
+
+        const pending = await submit("echo", "Echo", valid);
+        assert.deepEqual(await leftovers(), []);
         assert.equal(
             (await directory()).services.find((item) => item.app_id === "echo")
                 .pending.client.digest,
             digest,
         );
-        await withAccount("docker-reader", async (reader) => {
+        await withAccount("k8s-reader", async (reader) => {
             assert.notEqual(
                 (await read(reader, digest, "manifest.json")).ret,
                 1,
             );
         });
 
-        // Persist enough legitimate-sized version records to require a second
-        // directory frame. Restart while Echo is pending to exercise startup pruning.
+        // 写入足够多的分页记录后重建 app-center Pod，验证 PVC 持久化与 64 KiB 目录分页。
         await mongo(`
             const client = {version: "1.0.0", description: "目录分页".repeat(24),
                 permissions: Array.from({length: 50}, (_, i) => "apps.call:echo:a" + "b".repeat(130) + i)};
@@ -317,7 +245,15 @@ LUA`,
                 pending: {name: "分页测试", client}
             })));
         `);
-        await compose("restart", "app-center");
+        await kctl("-n", coreNs, "rollout", "restart", "deployment/app-center");
+        await kctl(
+            "-n",
+            coreNs,
+            "rollout",
+            "status",
+            "deployment/app-center",
+            "--timeout=90s",
+        );
         await until(
             async () => (await ask("AppCenterListReq")).ret === 1,
             "重启后的应用中心目录",
@@ -334,7 +270,7 @@ LUA`,
             ),
         );
         assert.equal((await review("echo", pending, true)).ret, 1);
-        await withAccount("docker-reader", async (reader) => {
+        await withAccount("k8s-reader", async (reader) => {
             const approved = await directory(reader);
             assert.deepEqual(approved.services, []);
             const client = approved.catalog.find(
@@ -370,11 +306,11 @@ LUA`,
             );
         });
         console.log(
-            "Docker 客户端包校验、重启保留、64 KiB 目录分页与分块下载通过",
+            "K8s crane 客户端包校验、重启保留、64 KiB 目录分页与分块下载通过",
         );
     } finally {
         await rm(dir, { recursive: true, force: true });
-        for (const tag of tags.reverse())
+        for (const tag of pushedTags.reverse())
             await docker("image", "rm", tag).catch(() => {});
     }
 }

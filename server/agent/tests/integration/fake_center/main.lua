@@ -13,7 +13,8 @@ skynet.start(function()
 
     skynet.register(".fake_center")
     cluster.register("center")
-    skynet.call(skynet.uniqueservice("clusterd"), "lua", "listen", "127.0.0.1", port)
+    local bind = os.getenv("FAKE_CENTER_BIND") or "127.0.0.1"
+    skynet.call(skynet.uniqueservice("clusterd"), "lua", "listen", bind, port)
 
     skynet.dispatch("lua", function(_, _, command, key, epoch, revision)
         if command == "sandbox_policies" then

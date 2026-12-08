@@ -10,7 +10,7 @@ start = "main"
 bootstrap = "snlua bootstrap"
 cpath = skynet_root .. "cservice/?.so"
 enablessl = true
-luaservice = "/fixture/fake_center/?.lua;" .. template_root .. "src/?.lua;" .. skynet_root .. "service/?.lua;" .. template_root .. "src/service/init.lua;"
+luaservice = "/fixture/fake_center/?.lua;" .. skynet_root .. "service/?.lua;" .. template_root .. "src/service/init.lua;"
 lualoader = skynet_root .. "lualib/loader.lua"
 lua_path = "/fixture/fake_center/?.lua;" .. skynet_root .. "lualib/?.lua;" .. skynet_root .. "lualib/?/init.lua;"
     .. common_root .. "enum/?.lua;" .. common_root .. "?.lua;"

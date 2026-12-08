@@ -1,7 +1,15 @@
 #!/bin/sh
 set -eu
-project=${1:?需要日常 Compose 项目名}
-docker compose -p "$project" exec -T mongodb mongosh --quiet --norc --eval '
+project=${1:-$(sh "$(dirname "$0")/../../deploy/project-name.sh")}
+core_ns="${CORE_NAMESPACE:-${project}-core}"
+kctl() {
+    if [ -n "${KUBE_CONTEXT:-}" ]; then
+        kubectl --context "$KUBE_CONTEXT" "$@"
+    else
+        kubectl "$@"
+    fi
+}
+kctl -n "$core_ns" exec statefulset/mongodb -- mongosh --quiet --norc --eval '
 const admin = db.getSiblingDB("admin");
 let authenticated = false;
 try {
@@ -9,7 +17,7 @@ try {
   authenticated = admin.auth("root", password).ok === 1;
 } catch (_) {}
 if (!authenticated) {
-  console.error("无法用日常 MongoDB 容器的密码文件 /mongo-secret/root.password 认证，请确认日常部署已完成随机密码初始化");
+  console.error("无法用日常 MongoDB Pod 的 Secret 密码文件 /mongo-secret/root.password 认证");
   quit(1);
 }
 const agent = db.getSiblingDB("skynet_agent").app_center.findOne({_id: "agent"}, { "database.name": 1 });

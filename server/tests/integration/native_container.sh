@@ -84,7 +84,7 @@ case "$action" in
             setsid sh -c '
                 cd "$1"
                 unset MONGO_ROOT_PASSWORD MONGO_ROOT_PASSWORD_FILE
-                export NODE_CONTROL_DIR="$2" SKYNET_CFG_OVERRIDE="${10}"
+                export NODE_CONTROL_DIR="$2" SKYNET_CFG_OVERRIDE="${10}" CLUSTER_BIND_HOST=127.0.0.1
                 export APP_DATABASE_CONFIG="$3" APP_ID="$4" APP_SCHEMA="$5" APP_REGISTRATION_KEY="$6"
                 status=0
                 ../server_template/3rd/skynet/skynet etc/config </dev/null >>"$7" 2>&1 &
@@ -103,7 +103,7 @@ case "$action" in
                 sleep 0.05
             done
         fi
-        printf '{"value":{"key":"%s"}}\n' "$key" > "$res_file"
+        printf '{"value":{"key":"%s","host":"127.0.0.1"}}\n' "$key" > "$res_file"
         exit 0 ;;
     stop|remove)
         if [ "$wait_exit" -eq 1 ]; then

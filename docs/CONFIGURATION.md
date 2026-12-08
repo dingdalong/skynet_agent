@@ -3,39 +3,43 @@
 服务端配置按项目拆分在 `server/<项目>/etc/cfg/`，共享加载与校验器位于 `server/server_template/src/lualib/config/loader.lua`。客户端在宿主登录页填写网关地址、用户名和密码。首次启动时可注册首个超级管理员。
 本文说明配置方式、可用值与生效条件；首次启动见[项目首页](../README.md#快速开始)。
 
-## 部署配置（compose.yaml）
+## 部署配置（deploy/k8s）
 
-数据库连接与服务端口由根目录的 Compose 清单配置。MongoDB 首次初始化时自动在 `mongo-secret` 卷中生成高熵随机 `root` 密码文件（`/mongo-secret/root.password`，权限 `0600`），App Center 与 Gateway 仅通过 `MONGO_ROOT_PASSWORD_FILE` 只读读取；带变量表达式的端口可以用同名 shell 变量覆盖。
+Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`、`overlays/cluster`）。首次通过 `./server/start.sh` 部署时，脚本在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动创建高熵随机 MongoDB `root` 密码 `Secret`（`skynet-mongo-root`）与集群共享密钥 `Secret`（`skynet-cluster-key`），MongoDB、App Center 与 Gateway 统一以只读挂载读取 `/mongo-secret/root.password`；以下部署变量可通过同名环境变量覆盖。
 
-| 变量                   | 用途与可用值                                                                             |
-| ---------------------- | ---------------------------------------------------------------------------------------- |
-| `COMPOSE_PROJECT_NAME` | 指定独立的 Compose 项目名，默认 `skynet-agent`；`skynet-test-` 前缀留给测试 |
-| `GATEWAY_PORT` | 主机回环端口，默认 18787 |
+| 变量 | 用途与可用值 |
+| --- | --- |
+| `SKYNET_PROJECT` | K8s 部署项目前缀，默认 `skynet-agent`（对应 `<project>-core` 与 `<project>-apps` 双 Namespace）；`skynet-test-` 前缀留给测试 |
+| `SKYNET_K8S_OVERLAY` | Kustomize overlay 名称，默认 `local`（本地回环入口），集群部署可选 `cluster` |
+| `SKYNET_REGISTRY` / `SKYNET_PUSH_REGISTRY` | 集群内拉取镜像使用的仓库地址（默认 `registry.skynet-registry.svc:15000`）与宿主机推送地址（默认 `127.0.0.1:15000`） |
+| `BUILD_PROXY` | 可选 Docker 镜像构建代理（[deploy/docker-build.sh](../deploy/docker-build.sh)）：默认 `auto`（优先读 `HTTP_PROXY`/`HTTPS_PROXY`，macOS 下自动读取已启用的系统代理并映射为 `host.docker.internal`），设为 `off` 禁用或填写显式代理 URL；本地私仓自动加入 `NO_PROXY` |
+| `GATEWAY_PORT` | 本地 `web-client` 代理转发到 Gateway 的主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
-| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | App Center 与 Gateway 的本机 Cluster 端口，默认分别为 18081、18082。每套部署须使用独立的可用端口。 |
-| `SANDBOX_MANAGER_PORT`、`SANDBOX_MANAGER_CLUSTER_PORT` | 平台 Sandbox Manager 的回环 TCP 服务端口（默认 18091）与 Cluster 端口（默认 18092）。 |
-| `MONGO_PORT` | MongoDB 在主机回环地址上的端口，默认 18083。Compose 部署中 Gateway 与 App Center 固定通过 `127.0.0.1` 连接。 |
+| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | App Center 与 Gateway 的集群端口，默认分别为 18081、18082 |
+| `SANDBOX_MANAGER_PORT`、`SANDBOX_MANAGER_CLUSTER_PORT` | 平台 Sandbox Manager 的 TCP 服务端口（默认 18091）与 Cluster 端口（默认 18092） |
+| `MONGO_PORT` | MongoDB 服务端口，默认 27017（集群内经 `mongodb.<project>-core.svc.cluster.local` 访问） |
 
 ### 进程和镜像环境变量
 
-以下变量由节点镜像或部署编排设置，在对应 Linux 容器内生效。
+以下变量由节点镜像或 Kubernetes 清单/编排器设置，在对应 Linux 容器内生效。
 
 | 变量 | 用途与生效范围 |
 | --- | --- |
-| `GATEWAY_HOST` | Gateway 的监听地址，未设置时为 `127.0.0.1`。日常 Compose 使用回环监听。 |
-| `MONGO_HOST` | 平台节点连接 MongoDB 的地址，默认 `127.0.0.1`。 |
-| `MONGO_ROOT_PASSWORD_FILE` | 平台节点（Gateway、App Center）读取 MongoDB `root` 密码的文件路径，默认在 `compose.yaml` 中指向 `/mongo-secret/root.password`（读取时去掉末尾换行）。 |
-| `CLUSTER_KEY_FILE` | Gateway 和 App Center 使用的共享密钥文件，默认 `/cluster/gateway.key`。 |
-| `APP_PROJECT` | App Center 归属的平台 Compose 项目名，由根 `compose.yaml` 从 `COMPOSE_PROJECT_NAME` 传入，默认 `skynet-agent`。 |
-| `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages`。 |
-| `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work`。部署自定义项目工作卷时传入其容器内挂载路径。 |
-| `SANDBOX_MANAGER_ADDR`、`APP_SANDBOX_TOKEN` | 由 App Center 自动注入给声明了 `sandboxes` 模板的应用主容器：分别指定平台 Sandbox Manager 的 TCP 地址（默认 `127.0.0.1:18091`）与应用专属 32 字节随机鉴权令牌。 |
-| `SKYNET_SANDBOX_TCP_PORTS` | 由 Sandbox Manager 按已批准模板的 `egressPorts` 自动注入沙盒容器，作为工作区 Landlock 与浏览器代理的唯一出网端口真源。 |
-| `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由部署脚本注入，`APP_SCHEMA` 在应用镜像中设置。 |
-| `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua`。 |
-| `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp`。同容器运行多节点时各自指定独立目录。 |
-| `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `debug_console`，仅供测试与排查使用。 |
-| `SSL_CERT_FILE`、`SSL_CERT_DIR` | OpenSSL 根证书文件或目录路径。Agent 发起 HTTPS 模型请求时默认校验系统根证书；对接自建私有 CA 模型网关时，可将私有根证书打入 Agent 镜像的系统信任库，或在镜像 `/opt/skynet/deploy.json` 的 `settings` 中声明后于应用中心配置。 |
+| `GATEWAY_HOST`、`POD_IP` | Gateway 明文监听地址仅允许回环地址或 K8s downward API 注入的 `POD_IP`（未设置时默认 `127.0.0.1`） |
+| `CLUSTER_BIND_HOST`、`APP_CLUSTER_PORT` | 节点 Skynet Cluster 绑定地址（默认 `127.0.0.1`，K8s 下注入 `0.0.0.0`）与应用集群端口（默认随机 `0`，K8s 下注入固定 `18090`） |
+| `APP_CENTER_ADDR`、`GATEWAY_CLUSTER_ADDR`、`SANDBOX_MANAGER_CLUSTER_ADDR` | 完整 `host:port` 集群地址（K8s 下指向 `<service>.<project>-core.svc.cluster.local:<port>`） |
+| `MONGO_HOST`、`MONGO_ROOT_PASSWORD_FILE` | 平台节点连接 MongoDB 的主机名与只读 `root` 密码文件路径（K8s 下挂载 `/mongo-secret/root.password`，读取时去掉末尾换行） |
+| `CLUSTER_KEY_FILE` | Gateway、App Center 与 Sandbox Manager 共享密钥文件，默认 `/cluster/gateway.key` |
+| `APP_PROJECT`、`APP_CORE_NAMESPACE`、`APP_APPS_NAMESPACE` | 平台项目前缀（默认 `skynet-agent`）及核心/应用双 Namespace 名（`<project>-core` / `<project>-apps`） |
+| `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages` |
+| `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work` |
+| `SANDBOX_MANAGER_ADDR`、`APP_SANDBOX_TOKEN` | 由 App Center 自动注入给声明了 `sandboxes` 模板的应用主容器：分别指定平台 Sandbox Manager 的完整 `host:port` 地址与应用专属 32 字节随机鉴权令牌 |
+| `SKYNET_SANDBOX_TCP_PORTS` | 由 Sandbox Manager 按已批准模板的 `egressPorts` 自动注入沙盒容器，作为工作区 Landlock 与浏览器代理的唯一出网端口真源 |
+| `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由编排器注入，`APP_SCHEMA` 在应用镜像中设置 |
+| `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua` |
+| `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp` |
+| `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `debug_console`，仅供测试与排查使用 |
+| `SSL_CERT_FILE`、`SSL_CERT_DIR` | OpenSSL 根证书文件或目录路径。Agent 发起 HTTPS 模型请求时默认校验系统根证书；对接自建私有 CA 模型网关时，可将私有根证书打入 Agent 镜像的系统信任库，或在镜像 `/opt/skynet/deploy.json` 的 `settings` 中声明后于应用中心配置 |
 
 ## 配置加载顺序
 
@@ -53,26 +57,26 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径
 | `runtime.control_dir`               | 安全绝对路径（非根目录），默认 `/tmp`，由 `NODE_CONTROL_DIR` 覆盖 |
 | `runtime.debug_console_port`        | 可选的 1–65535 整数，由 `SKYNET_DEBUG_CONSOLE_PORT` 覆盖；仅监听回环地址 |
 | `database.service`                  | 本节点启动的数据库服务名，默认 `database.base` |
-| `cluster.port`、`cluster.peers`、`cluster.key_file`、`cluster.exposed` | 节点集群监听端口、对端节点表、共享密钥路径及暴露命令白名单 |
+| `cluster.bind_host`、`cluster.port`、`cluster.peers`、`cluster.key_file`、`cluster.exposed` | 节点集群绑定地址、监听端口、对端完整地址表、共享密钥路径及暴露命令白名单 |
 | `protocol.agent_gateway_schema_dir` | 非空 schema 目录路径                 |
-| `agent_gateway.socket.host`         | 非空监听地址                         |
+| `agent_gateway.socket.host`         | 回环地址或 K8s 注入的 `POD_IP`        |
 | `agent_gateway.socket.port`         | 1–65535 的整数                       |
 | `agent_gateway.socket.path`         | 以 `/` 开头的 WebSocket 路径         |
-| `app_center.project`                | 平台 Compose 项目名，默认 `skynet-agent`，由 `APP_PROJECT` 提供 |
+| `app_center.project` / `core_namespace` / `apps_namespace` | 平台项目前缀（默认 `skynet-agent`）与核心/应用双 Namespace 名 |
 | `app_center.user_authdb`            | 业务应用专属账号的 MongoDB 认证库，默认 `app_credentials` |
 | `app_center.client_package_root`    | 客户端包存储的安全绝对路径，默认 `/client-packages`，由 `CLIENT_PACKAGE_ROOT` 提供 |
 | `app_center.client_package_timeout_ticks` | 100–12000 的整数；客户端包归档提取截止时间 |
-| `app_center.sandbox_manager_addr`   | 合法的 `host:port` 地址，默认 `127.0.0.1:18091`，由 `SANDBOX_MANAGER_PORT` 提供 |
-| `sandbox_manager.listen_host` / `port` | Sandbox Manager 回环监听地址（阶段 2 仅允许 `127.0.0.1` / `::1`）与端口（默认 `18091`） |
+| `app_center.sandbox_manager_addr`   | 合法的 `host:port` 地址，由 `SANDBOX_MANAGER_ADDR` 提供 |
+| `sandbox_manager.listen_host` / `port` / `apps_namespace` | Sandbox Manager 监听地址（回环或 `POD_IP`）、端口（默认 `18091`）与目标应用 Namespace |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。可在镜像 `/opt/skynet/deploy.json` 的 `settings` 声明 `APP_INSTANCES` 并在应用中心调整 |
 | `agent_gateway.handshake_timeout_ticks` | 正整数；HTTP 请求头读取超时时间 |
 
-平台 Compose 项目运行 MongoDB、App Center、Sandbox Manager 和 Gateway。MongoDB 使用 `mongo-data` 卷保存数据和账号，使用 `mongo-secret` 卷保存自动生成的随机 `root` 密码文件 `/mongo-secret/root.password`（若单删 `mongo-data` 会自动沿用已有密码文件重初始化；若保留 `mongo-data` 却删掉了密码文件，入口脚本会直接报错退出防止静默失配）。`cluster-key` 卷供 App Center、Sandbox Manager 和 Gateway 使用，`client-packages` 卷供 App Center 持久化待审和已批准的客户端包。
+平台 `<project>-core` Namespace 运行 MongoDB（StatefulSet）、App Center、Sandbox Manager、Gateway 与本地入口代理 `web-client`（`local` overlay）。MongoDB 数据与客户端包分别使用 PVC 持久化，`skynet-mongo-root` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载。
 WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
-应用能力、运行参数与沙盒模板统一由镜像内只读文件 `/opt/skynet/deploy.json` 声明（内存上限、是否出网、单私有卷挂载路径、纯字符串运行参数含 `secret` / `required`，以及 `sandboxes` 同生共死沙盒模板）：App Center 自动创建带标签的外部私有卷 `<平台项目名>_vol_<app_id>`，在「应用中心 → 服务管理」审批页填齐缺失必填项后才能批准，并锁定主镜像与全部沙盒镜像；修改运行参数后运行中的应用自动重启生效。停用立即清空该应用全部沙盒并保留数据库、私有卷与参数；下架经管理员二次确认后彻底删容器与沙盒、撤销账号、删库、按标签删私有卷并清空参数。所有业务应用（含 Agent）均不持有 `/var/run/docker.sock`，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+应用能力、运行参数与沙盒模板统一由镜像内只读文件 `/opt/skynet/deploy.json` 声明（内存上限、是否出网、单私有 PVC 挂载路径、纯字符串运行参数含 `secret` / `required`，以及 `sandboxes` 同生共死沙盒模板）：App Center 通过 `crane` 锁定主镜像与全部沙盒镜像的不可变 `@sha256` 摘要，在 `<project>-apps` Namespace 编译 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC `vol-<app-hash>`、专属 `Secret`（记录 `skynet.io/runtime-revision` 并同步到 Pod 模板触发重建）与全出网 `NetworkPolicy`。修改运行参数会自动递增版本号并触发平滑重建；停用按 `drain` → 缩容 0 并立即清空沙盒，保留库、PVC 与参数；下架经管理员二次确认后彻底删除全部 K8s 资源与沙盒、撤销账号、删库并清空参数。所有业务应用均零特权且不持有任何宿主机或集群编排权限，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
-业务容器的数据库连接由部署脚本经 `-f -` 主服务覆盖层通过 `APP_DATABASE_CONFIG` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和撤销专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
+业务应用的数据库连接、注册凭据与运行参数统一经 `<project>-apps` 专属 `Secret` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和撤销专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
 
 ### MongoDB 账号关系
 
@@ -90,7 +94,7 @@ flowchart LR
 ```
 
 账号可由首次超级管理员注册、系统管理员创建，或在开放公开注册后由用户自行注册。Gateway 重启后，已注册账号仍保有同一个 `user_id`。
-用 Compass 查看所有库时，填写本机实例地址、用户名 `root`、认证库 `admin`，密码通过 `docker compose exec mongodb cat /mongo-secret/root.password` 获取。
+用 Compass 查看所有库时，先通过 `kubectl -n skynet-agent-core port-forward statefulset/mongodb 27017:27017` 临时转发端口，再填写本机地址、用户名 `root`、认证库 `admin`，密码通过 `kubectl -n skynet-agent-core get secret skynet-mongo-root -o jsonpath='{.data.root\.password}' | base64 -d` 获取。
 
 ### 模型与会话
 
@@ -156,7 +160,7 @@ macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录�
 
 ## 部署边界
 
-Chromium Web 随 `server/start.sh` 启动，也可用 `make dev PLATFORM=web` 单独重建。沿用服务端的 `COMPOSE_PROJECT_NAME` 和 Gateway 端口。nginx 只监听 Web 回环端口，接入现有 Gateway，不接收数据库或模型凭据。远端开发只需转发 Web 页面端口的 SSH 隧道。
+Chromium Web 随 `server/start.sh` 在 `local` overlay 中启动，也可用 `make dev PLATFORM=web` 单独重建更新。沿用服务端的 `SKYNET_PROJECT` 和入口端口。`web-client` 代理 Pod 通过 `hostNetwork` 仅监听 `127.0.0.1` 的 Web 端口与原生 Gateway 流端口，按 CoreDNS 动态解析转发到普通 Pod `gateway.<project>-core.svc.cluster.local`，不接收数据库或模型凭据。远端开发只需转发对应回环端口的 SSH 隧道。
 
 本机回环连接允许明文（默认 `http`/`ws`），其他地址必须使用加密连接（`https`/`wss`），由反向代理终止 TLS 后转发到网关。
 模型密钥保存在 Agent 专属库中，管理员表单仅支持写入。

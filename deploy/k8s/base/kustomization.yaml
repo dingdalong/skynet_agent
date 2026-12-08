@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespaces.yaml
+  - rbac.yaml
+  - admission-policy.yaml
+  - network-policy-core.yaml
+  - secret-registry.yaml
+  - mongodb.yaml
+  - app-center.yaml
+  - sandbox-manager.yaml
+  - gateway.yaml
+  - web-client.yaml

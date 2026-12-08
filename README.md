@@ -14,7 +14,7 @@
 
 ### 1. 准备环境
 
-准备 Git、Make、Docker（含 Buildx 与 Compose v2）。在 macOS 上运行原生客户端还需 Node.js、pnpm 与完整 Xcode。
+准备 Git、Make、Docker（含 Buildx）以及标准 Kubernetes 运行环境（本地推荐标准 `k3s` + `kubectl` + 本机私有镜像仓库）。在 macOS 上运行原生客户端还需 Node.js、pnpm 与完整 Xcode。
 
 ### 2. 获取代码并初始化
 
@@ -26,12 +26,12 @@ make install
 
 ### 3. 启动服务端并提交 Agent
 
-首次部署时，MongoDB 会自动生成高熵随机 `root` 密码并保存在 `mongo-secret` 命名卷中（`/mongo-secret/root.password`），App Center 与 Gateway 以只读挂载自动读取，无需手动配置密码环境变量。
+首次部署时，`./server/start.sh` 会在 `<project>-core` Namespace 中自动生成高熵随机 MongoDB `root` 密码 Secret（`skynet-mongo-root`）与集群共享密钥 Secret（`skynet-cluster-key`，已存在时不覆盖），App Center、Gateway 与 MongoDB 统一经只读挂载读取，无需手动配置密码环境变量。
 
 ```bash
 ./server/start.sh
-# 首次部署 Agent 时提交应用镜像
-./server/app_center/appctl submit --app-id agent --name Agent --image skynet-agent-app:local
+# 首次部署 Agent 时提交已推送至镜像仓库的镜像
+./server/app_center/appctl submit --app-id agent --name Agent --image registry.skynet-registry.svc:15000/skynet-agent-agent:local
 ```
 
 ### 4. 打开客户端并完成首次配置
@@ -43,7 +43,7 @@ make dev
 ```
 
 - **打开方式**：macOS 会自动打开原生应用（默认本机地址 `127.0.0.1:18787`，远程直接填域名或 `https://` 地址）；Linux 会启动本机 Web 入口（默认 `http://127.0.0.1:18788`，无需填写服务器地址）。
-- **注册首个管理员**：运行 `docker compose logs gateway` 获取「首次超管注册 key」，在客户端完成注册。
+- **注册首个管理员**：运行 `kubectl -n skynet-agent-core logs deploy/gateway` 获取「首次超管注册 key」，在客户端完成注册。
 - **启用 Agent 与配置模型**：用管理员账号打开「应用中心 → 服务管理」批准 Agent 申请；状态变为「运行中」后，在「Agent 设置 → 模型服务」填写服务地址、API Key 和模型清单。其他用户点击「刷新模型」即可开始对话。
 
 ### 5. 日常服务管理

@@ -1,5 +1,5 @@
 PROJECT_NAME := agent
-APP_PROJECT ?= $(or $(COMPOSE_PROJECT_NAME),skynet-agent)
+APP_PROJECT ?= $(or $(SKYNET_PROJECT),skynet-agent)
 AGENT_IMAGE ?= skynet-agent-app:local
 AGENT_WORKSPACE_IMAGE ?= $(APP_PROJECT)-agent-workspace:local
 AGENT_BROWSER_IMAGE ?= $(APP_PROJECT)-agent-browser:local
@@ -21,17 +21,17 @@ help:
 		"  make test-tool-process        运行 Agent 工具执行集成测试"
 
 build-agent: template-images
-	@cd "$(REPOSITORY)" && docker buildx build --load --provenance=false \
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load --provenance=false \
 		--build-arg AGENT_WORKSPACE_IMAGE="$(AGENT_WORKSPACE_IMAGE)" \
 		--build-arg AGENT_BROWSER_IMAGE="$(AGENT_BROWSER_IMAGE)" \
 		-f server/agent/Dockerfile --target agent -t "$(AGENT_IMAGE)" .
 
 build-agent-workspace: template-images
-	@cd "$(REPOSITORY)" && docker buildx build --load \
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load --provenance=false \
 		-f server/agent/Dockerfile --target agent-workspace -t "$(AGENT_WORKSPACE_IMAGE)" .
 
 build-agent-browser:
-	@cd "$(REPOSITORY)" && docker buildx build --load \
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load --provenance=false \
 		-f server/agent/Dockerfile --target agent-browser -t "$(AGENT_BROWSER_IMAGE)" .
 
 build: build-agent build-agent-workspace build-agent-browser
