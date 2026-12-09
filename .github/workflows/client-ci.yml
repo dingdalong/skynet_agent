@@ -30,7 +30,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          submodules: false
+          # deploy/docker-build.sh 复用底座脚本；非递归仅拉顶层 skynet_base（不拉 3rd/* C 子模块）
+          submodules: true
           persist-credentials: false
       - name: Run shared checks and Chromium web fixture tests
         run: make client-check
