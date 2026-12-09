@@ -5,8 +5,8 @@ local function common_config()
         worker_thread = 4,
         runtime = {
             control_dir = "/tmp",
-            base_root = "../server_template/",
-            skynet_root = "../server_template/3rd/skynet/",
+            base_root = "../skynet_base/",
+            skynet_root = "../skynet_base/3rd/skynet/",
         },
         protocol = {
             agent_gateway_schema_dir = "../../common/proto",
@@ -43,11 +43,11 @@ describe("platform.config", function()
     end)
 
     it("平台 config.path 提供 common_root 与三层 layer_roots", function()
-        local export_path = dofile("../server_template/etc/export_path.lua")
+        local export_path = dofile("../skynet_base/etc/export_path.lua")
         local env = export_path.load("etc/config.path")
         assert.are.equal("../../common/", env.common_root)
-        assert.are.equal("../server_template/", env.base_root)
-        assert.are.equal("./;../platform_sdk/;../server_template/", env.layer_roots)
+        assert.are.equal("../skynet_base/", env.base_root)
+        assert.are.equal("./;../platform_sdk/;../skynet_base/", env.layer_roots)
         assert.is_truthy(env.lua_path:find("../../common/enum/?.lua", 1, true))
     end)
 

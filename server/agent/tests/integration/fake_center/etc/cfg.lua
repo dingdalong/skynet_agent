@@ -1,8 +1,8 @@
 return {
     runtime = {
         control_dir = "/tmp",
-        base_root = "../server_template/",
-        skynet_root = "../server_template/3rd/skynet/",
+        base_root = "../skynet_base/",
+        skynet_root = "../skynet_base/3rd/skynet/",
     },
     cluster = {
         auth = "allowlist",

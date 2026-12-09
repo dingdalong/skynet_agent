@@ -9,7 +9,7 @@ COPY server/agent/native ./native
 RUN mkdir -p luaclib \
     && cc -O2 -Wall -Wextra -Werror native/workspace_sandbox.c -o /tmp/workspace-sandbox \
     && cc -O2 -Wall -Wextra -Werror -shared -fPIC \
-        -I../server_template/3rd/skynet/3rd/lua \
+        -I../skynet_base/3rd/skynet/3rd/lua \
         -o luaclib/agent_tls.so native/agent_tls.c -lssl -lcrypto
 
 FROM ${PLATFORM_SDK_RUNTIME_IMAGE} AS platform-runtime
@@ -27,8 +27,8 @@ COPY server/agent/etc ./etc
 COPY server/agent/src ./src
 COPY server/agent/deploy/deploy.json /opt/skynet/deploy.json
 RUN AGENT_WORKSPACE_IMAGE="${AGENT_WORKSPACE_IMAGE}" AGENT_BROWSER_IMAGE="${AGENT_BROWSER_IMAGE}" \
-    ../server_template/bin/lua -e ' \
-    package.cpath = "../server_template/luaclib/?.so;" .. package.cpath; \
+    ../skynet_base/bin/lua -e ' \
+    package.cpath = "../skynet_base/luaclib/?.so;" .. package.cpath; \
     local json = require("cjson"); \
     json.encode_escape_forward_slash(false); \
     local ws = assert(os.getenv("AGENT_WORKSPACE_IMAGE")); \
@@ -43,9 +43,9 @@ RUN AGENT_WORKSPACE_IMAGE="${AGENT_WORKSPACE_IMAGE}" AGENT_BROWSER_IMAGE="${AGEN
     assert(out:write(json.encode(doc), "\n")); \
     out:close()'
 COPY server/agent/VERSION ./VERSION
-RUN ../server_template/bin/lua ../platform_sdk/deploy/check_protocol.lua agent agent/schema.proto \
-    && ../server_template/bin/lua ../server_template/deploy/check_modules.lua
-RUN sh ../server_template/deploy/stamp-version.sh VERSION
+RUN ../skynet_base/bin/lua ../platform_sdk/deploy/check_protocol.lua agent agent/schema.proto \
+    && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua
+RUN sh ../skynet_base/deploy/stamp-version.sh VERSION
 USER 65532:65532
 CMD ["etc/config"]
 
@@ -54,13 +54,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /workspace
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
-COPY --from=platform-runtime /opt/skynet/server/server_template/bin/lua /usr/local/libexec/skynet/lua
+COPY --from=platform-runtime /opt/skynet/server/skynet_base/bin/lua /usr/local/libexec/skynet/lua
 COPY --from=platform-runtime /opt/skynet/server/platform_sdk/bin/process_launcher /usr/local/libexec/skynet/process_launcher
-COPY --from=platform-runtime /opt/skynet/server/server_template/luaclib/cjson.so /usr/local/libexec/skynet/luaclib/
-COPY --from=platform-runtime /opt/skynet/server/server_template/luaclib/lfs.so /usr/local/libexec/skynet/luaclib/
+COPY --from=platform-runtime /opt/skynet/server/skynet_base/luaclib/cjson.so /usr/local/libexec/skynet/luaclib/
+COPY --from=platform-runtime /opt/skynet/server/skynet_base/luaclib/lfs.so /usr/local/libexec/skynet/luaclib/
 COPY --from=platform-runtime /opt/skynet/server/platform_sdk/luaclib/agent_filesystem.so /usr/local/libexec/skynet/luaclib/
 COPY --from=platform-runtime /opt/skynet/server/platform_sdk/luaclib/agent_process.so /usr/local/libexec/skynet/luaclib/
-COPY --from=platform-runtime /opt/skynet/server/server_template/luaclib/posix /usr/local/libexec/skynet/luaclib/posix
+COPY --from=platform-runtime /opt/skynet/server/skynet_base/luaclib/posix /usr/local/libexec/skynet/luaclib/posix
 COPY --from=platform-runtime /usr/share/doc/luaposix/copyright /usr/share/doc/luaposix/copyright
 COPY server/agent/deploy/project/task.lua server/agent/deploy/project/stream.lua server/agent/deploy/project/wire.lua \
     /usr/local/libexec/skynet/lua_lib/deploy/project/

@@ -11,7 +11,7 @@ local allowed_ports = arg[8] or "53,80,443"
 package.path = agent_dir .. "/?.lua;" .. agent_dir .. "/src/service/?.lua;" .. agent_dir .. "/src/service/?/init.lua;"
     .. package.path
 package.cpath = agent_dir .. "/../platform_sdk/luaclib/?.so;"
-    .. agent_dir .. "/../server_template/luaclib/?.so;" .. package.cpath
+    .. agent_dir .. "/../skynet_base/luaclib/?.so;" .. package.cpath
 
 local errno = require("posix.errno")
 local signal = require("posix.signal")
@@ -70,7 +70,7 @@ local function run_task(client, handshake)
         setenv("LUA_PATH", agent_dir .. "/?.lua;" .. agent_dir .. "/src/service/?.lua;"
             .. agent_dir .. "/src/service/?/init.lua;;", true)
         setenv("LUA_CPATH", agent_dir .. "/../platform_sdk/luaclib/?.so;"
-            .. agent_dir .. "/../server_template/luaclib/?.so;;", true)
+            .. agent_dir .. "/../skynet_base/luaclib/?.so;;", true)
         setenv("SKYNET_SANDBOX_TCP_PORTS", allowed_ports, true)
         unistd.exec(lua_bin, { task_script, dir, launcher, sandbox })
         unistd._exit(127)

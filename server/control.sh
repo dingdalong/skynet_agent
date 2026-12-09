@@ -23,7 +23,7 @@ hotfix_path() {
     file=${1#./}
     case "$file" in
         *..*) ;;
-        server/server_template/src/*.lua|server/platform_sdk/src/*.lua)
+        server/skynet_base/src/*.lua|server/platform_sdk/src/*.lua)
             relative="../${file#server/}"
             destination="${workdir%/*}/${file#server/}"
             return ;;
@@ -32,7 +32,7 @@ hotfix_path() {
             destination="$workdir/$relative"
             return ;;
     esac
-    echo "只能热修 server/server_template/src、server/platform_sdk/src 或 server/$node/src 下的 Lua 文件: $1" >&2
+    echo "只能热修 server/skynet_base/src、server/platform_sdk/src 或 server/$node/src 下的 Lua 文件: $1" >&2
     exit 1
 }
 

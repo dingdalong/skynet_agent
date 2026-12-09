@@ -6,7 +6,7 @@
 
 ### L-004 用同一组完整二进制帧验证两端编码
 
-向量同时固定类型名哈希、字节序、消息编号和消息体。让 Lua 和客户端读取同一份样本并覆盖非法方向与长度。 [protocol_vectors.json](../../common/proto/testdata/protocol_vectors.json)、[protobuf_spec.lua](../../server/server_template/tests/unit/protobuf_spec.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
+向量同时固定类型名哈希、字节序、消息编号和消息体。让 Lua 和客户端读取同一份样本并覆盖非法方向与长度。 [protocol_vectors.json](../../common/proto/testdata/protocol_vectors.json)、[platform_protocol_spec.lua](../../server/platform_sdk/tests/unit/platform_protocol_spec.lua)、[agent-client.test.ts](../../client/tooling/agent-client.test.ts)
 
 Verified · Seen: 1× (2026-11-04)
 

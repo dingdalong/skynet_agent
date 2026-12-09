@@ -5,12 +5,12 @@ FROM ${PLATFORM_SDK_RUNTIME_IMAGE} AS gateway
 WORKDIR /opt/skynet/server/gateway
 COPY common/proto/common.proto common/proto/gateway.proto ../../common/proto/
 COPY common/proto/user_management ../../common/proto/user_management
-RUN ../server_template/bin/lua ../platform_sdk/deploy/check_protocol.lua user-management user_management/schema.proto
+RUN ../skynet_base/bin/lua ../platform_sdk/deploy/check_protocol.lua user-management user_management/schema.proto
 COPY server/gateway/etc ./etc
 COPY server/gateway/src ./src
 COPY server/gateway/VERSION ./VERSION
-RUN ../server_template/bin/lua ../server_template/deploy/check_modules.lua \
-    && sh ../server_template/deploy/stamp-version.sh VERSION
+RUN ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua \
+    && sh ../skynet_base/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
 
 FROM ${PLATFORM_SDK_DEV_IMAGE} AS dev

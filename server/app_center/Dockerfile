@@ -31,13 +31,13 @@ COPY --from=k8s-tools /usr/local/bin/kubectl /usr/local/bin/crane /usr/local/bin
 WORKDIR /opt/skynet/server/app_center
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/app_center ../../common/proto/app_center
-RUN ../server_template/bin/lua ../platform_sdk/deploy/check_protocol.lua app-center app_center/schema.proto
+RUN ../skynet_base/bin/lua ../platform_sdk/deploy/check_protocol.lua app-center app_center/schema.proto
 COPY server/app_center/etc ./etc
 COPY server/app_center/src ./src
 COPY server/app_center/deploy ./deploy
 COPY server/app_center/VERSION ./VERSION
-RUN ../server_template/bin/lua ../server_template/deploy/check_modules.lua \
-    && sh ../server_template/deploy/stamp-version.sh VERSION
+RUN ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua \
+    && sh ../skynet_base/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
 
 FROM ${PLATFORM_SDK_DEV_IMAGE} AS dev

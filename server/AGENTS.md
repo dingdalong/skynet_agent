@@ -8,10 +8,10 @@
 
 ## 项目边界与架构
 
-- `server/` 下分为五个目录加跨节点测试目录：`server_template` 是共享底座，`gateway`、`app_center`、`sandbox_manager`、`agent` 是四个互不依赖的独立项目，`server/tests` 仅放跨节点平台测试；集群部署清单统一维护在仓库根目录的 `deploy/k8s/`（含 `base` 与 `overlays/local`）。
-- 业务项目只能依赖 `server_template` 与 `common`，禁止跨项目引用源码、配置、部署清单或协议。App Center 与 Sandbox Manager 均不包含任何具体应用的专属逻辑或清单；应用统一通过镜像内 `/opt/skynet/deploy.json` 声明受限主容器、运行参数与沙盒模板。
+- `server/` 下采用三层架构加跨节点测试目录：`skynet_base` 是跨项目通用的纯净 Skynet 底座，`platform_sdk` 是 `skynet_agent` 专属平台定制层，`gateway`、`app_center`、`sandbox_manager`、`agent` 是四个互不依赖的独立项目，`server/tests` 仅放跨节点平台测试；集群部署清单统一维护在仓库根目录的 `deploy/k8s/`（含 `base` 与 `overlays/local`）。
+- 业务项目只能依赖 `platform_sdk`、`skynet_base` 与 `common`，禁止跨项目引用源码、配置、部署清单或协议。App Center 与 Sandbox Manager 均不包含任何具体应用的专属逻辑或清单；应用统一通过镜像内 `/opt/skynet/deploy.json` 声明受限主容器、运行参数与沙盒模板。
 - 服务端基于 Skynet 框架，使用 Lua 5.5 开发，使用 Sumneko 风格为字段、函数、关键步骤补充中文注释。
-- Lua 底座编码模式、目录与配置红线、热更新约束及共享 SDK 能力地图统一维护在[模板使用与部署指南](server_template/README.md)与 `server/server_template/docs/`（热修约束见[热更新编码规范](server_template/docs/patterns.md#五热更新编码规范)，配合 `skynet-server-template` Skill 按需查阅）。
+- 通用底座编码模式、目录与配置红线、热更新约束及共享 SDK 能力地图统一维护在[通用底座使用指南](skynet_base/README.md)与 `server/skynet_base/docs/`（热修约束见[热更新编码规范](skynet_base/docs/patterns.md#五热更新编码规范)），本仓平台定制层能力见[平台扩展层说明](platform_sdk/README.md)（配合 `skynet-platform-sdk` 与 `skynet-base` Skill 按需查阅）。
 - 服务生命周期、连接、会话与工具执行的架构见[网关架构](../docs/architecture/AGENT_GATEWAY.md)，
   环境与配置入口见[配置说明](../docs/CONFIGURATION.md)。
 - 客户端接口开放和 handler 分发遵循本目录隐式约定，公共协议遵循仓库公共隐式约定。

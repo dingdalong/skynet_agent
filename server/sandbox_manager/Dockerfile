@@ -21,8 +21,8 @@ WORKDIR /opt/skynet/server/sandbox_manager
 COPY server/sandbox_manager/etc ./etc
 COPY server/sandbox_manager/src ./src
 COPY server/sandbox_manager/VERSION ./VERSION
-RUN ../server_template/bin/lua ../server_template/deploy/check_modules.lua \
-    && sh ../server_template/deploy/stamp-version.sh VERSION
+RUN ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua \
+    && sh ../skynet_base/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
 
 FROM ${PLATFORM_SDK_DEV_IMAGE} AS dev

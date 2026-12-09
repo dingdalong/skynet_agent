@@ -5,8 +5,8 @@ FIXTURE_DIR=$(CDPATH= cd -P "$(dirname "$0")/../../.." && pwd)
 req_file=$1
 res_file=$2
 
-parsed=$(../server_template/bin/lua - "$req_file" <<'LUA'
-package.cpath = "./luaclib/?.so;../server_template/luaclib/?.so;" .. package.cpath
+parsed=$(../skynet_base/bin/lua - "$req_file" <<'LUA'
+package.cpath = "./luaclib/?.so;../skynet_base/luaclib/?.so;" .. package.cpath
 local json = require("cjson")
 local path = arg[1]
 local cleanup <close> = setmetatable({}, { __close = function() os.remove(path) end })
@@ -87,7 +87,7 @@ case "$action" in
                 export NODE_CONTROL_DIR="$2" SKYNET_CFG_OVERRIDE="${10}" CLUSTER_BIND_HOST=127.0.0.1
                 export APP_DATABASE_CONFIG="$3" APP_ID="$4" APP_SCHEMA="$5" APP_REGISTRATION_KEY="$6"
                 status=0
-                ../server_template/3rd/skynet/skynet etc/config </dev/null >>"$7" 2>&1 &
+                ../skynet_base/3rd/skynet/skynet etc/config </dev/null >>"$7" 2>&1 &
                 child=$!
                 printf "%s\n" "$child" > "$8.tmp"
                 mv "$8.tmp" "$8"

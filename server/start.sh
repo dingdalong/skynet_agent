@@ -45,7 +45,7 @@ MSG
 check_node_pids_limit
 
 if [ "$skip_build" != "1" ]; then
-    make -C server template-images
+    make -C server platform-images
     sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center \
         -t "${push_registry}/skynet-platform-app-center:local" .
     sh deploy/docker-build.sh --load -f server/sandbox_manager/Dockerfile --target sandbox-manager \

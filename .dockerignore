@@ -25,10 +25,10 @@ server/*/luaclib/
 server/*/luaclib/**
 server/*/logs/
 server/*/logs/**
-server/server_template/3rd/skynet/skynet
-server/server_template/3rd/skynet/cservice
-server/server_template/3rd/skynet/luaclib
-server/server_template/3rd/skynet/3rd/lua/lua
-server/server_template/3rd/skynet/3rd/lua/luac
-server/server_template/3rd/skynet/3rd/jemalloc
+server/skynet_base/3rd/skynet/skynet
+server/skynet_base/3rd/skynet/cservice
+server/skynet_base/3rd/skynet/luaclib
+server/skynet_base/3rd/skynet/3rd/lua/lua
+server/skynet_base/3rd/skynet/3rd/lua/luac
+server/skynet_base/3rd/skynet/3rd/jemalloc
 **/__pycache__

@@ -3,7 +3,7 @@ set -eu
 
 project_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
 cd "$project_root"
-output=$(../server_template/3rd/skynet/skynet tests/integration/probe_support.config 2>&1) || {
+output=$(../skynet_base/3rd/skynet/skynet tests/integration/probe_support.config 2>&1) || {
     printf '%s\n' "$output" >&2
     exit 1
 }

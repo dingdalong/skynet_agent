@@ -73,9 +73,9 @@ App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校�
 
 ### 服务目录与模块加载
 
-服务端拆分为共享底座 `server/server_template` 与四个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/sandbox_manager`、`server/agent`；跨节点平台测试位于 `server/tests`。
+服务端采用三层结构：跨项目通用底座 `server/skynet_base`、`skynet_agent` 平台定制层 `server/platform_sdk` 与四个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/sandbox_manager`、`server/agent`；跨节点平台测试位于 `server/tests`。
 
-共享底座的目录分层、服务托管壳、预加载扩展与模块加载规则见 [服务端模板使用与部署指南](../../server/server_template/README.md) 及 [开发模式与目录归纳](../../server/server_template/docs/patterns.md)。各业务与平台节点职责如下：
+通用底座的目录分层、服务托管壳、预加载扩展与模块加载规则见 [通用底座使用指南](../../server/skynet_base/README.md) 及 [开发模式与目录归纳](../../server/skynet_base/docs/patterns.md)，本平台定制扩展见 [平台扩展层说明](../../server/platform_sdk/README.md)。各业务与平台节点职责如下：
 
 | 目录 / 服务                                     | 职责                                                        |
 | ----------------------------------------------- | ----------------------------------------------------------- |
@@ -115,7 +115,7 @@ App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校�
 
 ### 内部 RPC 与节点控制
 
-节点内 RPC 调用语义（`rpc.call` / `call_timeout` / `call_no_timeout` / `send`）与不重试约定见 [服务与 RPC 手册](../../server/server_template/docs/service-and-rpc.md)。
+节点内 RPC 调用语义（`rpc.call` / `call_timeout` / `call_no_timeout` / `send`）与不重试约定见 [服务与 RPC 手册](../../server/skynet_base/docs/service-and-rpc.md)。
 
 所有节点默认通过 `NODE_CONTROL_DIR` 下的控制文件就绪、停服和热修；仅在显式配置 `SKYNET_DEBUG_CONSOLE_PORT` 时启动回环调试控制台（不加入 `Node.services`），用于测试与排查。操作入口见[服务管理](../DEVELOPMENT.md#服务管理)。
 工作服务使用 `.agent_1` 等注册名，单实例服务使用 `.gateway`、`.scrypt`、`.database`。状态查询并行收集服务状态，失联服务显示 `unavailable`。
@@ -280,8 +280,8 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 
 `exec_command` 以非交互方式在隔离工作区容器中运行 bash（超时结束前台进程组并返回已有输出），`apply_patch` 在容器内直接处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页。
 `common/native/agent_runtime/` 是服务端与 macOS 宿主共用的 C 核心，统一补丁、文件访问与进程监督。
-模板的两个 Lua 绑定位于 `server/server_template/native/`，将文件和进程操作接入 Skynet。
-`process_launcher` 由 `server/server_template` 构建并监督进程组，在控制连接关闭时终止子进程。C 变更需重新构建和重启。
+平台层的两个 Lua 绑定位于 `server/platform_sdk/native/`，将文件和进程操作接入 Skynet。
+`process_launcher` 由 `server/platform_sdk` 构建并监督进程组，在控制连接关闭时终止子进程。C 变更需重新构建和重启。
 
 首条 `AgentChatReq` 通过 `cloud_project` 和 `project_id` 绑定已创建的云端项目及其代次。服务端校验身份并锁定会话项目，续聊和重试只需会话 ID。
 `AgentCloudProjectCreateReq` 按账号创建命名项目，重复请求复用目录。项目名通过响应和 `AgentCloudProjectCreatedNtf` 返回，重连通过快照同步。项目文件可跨会话使用，历史、任务和进程按会话隔离。项目规则从当前项目目录读取。

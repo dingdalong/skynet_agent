@@ -1,4 +1,4 @@
-LUA_DIR := $(abspath ../server_template/3rd/skynet/3rd/lua)
+LUA_DIR := $(abspath ../skynet_base/3rd/skynet/3rd/lua)
 NATIVE_DIR := ../../common/native/agent_runtime
 NATIVE_BUILD := $(abspath build/native)
 MODULE_FLAGS := -O2 -Wall -fPIC -shared -pthread -I"$(LUA_DIR)"

@@ -1,6 +1,6 @@
 root = "./"
 common_root = "../../common/"
-base_root = "../server_template/"
+base_root = "../skynet_base/"
 skynet_root = base_root .. "3rd/skynet/"
 preload = base_root .. "src/lualib/base/preload.lua"
 thread = 2

@@ -333,7 +333,7 @@ SM_HOST="sandbox-manager.${CORE_NS}.svc"
 SM_PORT=18091
 
 client_lua='
-package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
+package.cpath = "../skynet_base/luaclib/?.so;" .. package.cpath
 local sock = require("posix.sys.socket")
 local unistd = require("posix.unistd")
 local host = assert(os.getenv("SM_HOST"))
@@ -383,7 +383,7 @@ os.exit(code)
 sm_call() {
     hs_json=$1
     kctl -n "$APPS_NS" exec -i "pod/${APP_POD}" -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$hs_json" \
-        ../server_template/bin/lua -e "$client_lua"
+        ../skynet_base/bin/lua -e "$client_lua"
 }
 
 workers() {
@@ -460,7 +460,7 @@ kctl -n "$APPS_NS" exec "pod/${APP_POD}" -- env \
     SKYNET_TEST_PROJECT_ID="project/$key_aa" \
     "SANDBOX_MANAGER_ADDR=${SM_HOST}:${SM_PORT}" \
     "APP_SANDBOX_TOKEN=$token" \
-    ../server_template/3rd/skynet/skynet tests/integration/tool_process.config
+    ../skynet_base/3rd/skynet/skynet tests/integration/tool_process.config
 test "$(shell_task aa 'test ! -e late && cat marker')" = aa
 
 # 4. 核对干净工作区镜像不含 /opt/skynet、/work/aa、/var/run/docker.sock

@@ -320,7 +320,7 @@ SM_HOST="sandbox-manager.${CORE_NS}.svc"
 SM_PORT=18091
 
 client_script='
-package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
+package.cpath = "../skynet_base/luaclib/?.so;" .. package.cpath
 local sock = require("posix.sys.socket")
 local unistd = require("posix.unistd")
 local host = assert(os.getenv("SM_HOST"))
@@ -370,7 +370,7 @@ os.exit(code)
 sm_call() {
     hs_json=$1
     kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$hs_json" \
-        ../server_template/bin/lua -e "$client_script"
+        ../skynet_base/bin/lua -e "$client_script"
 }
 
 owned() {
@@ -585,7 +585,7 @@ cancel_hs=$(jq -cn --arg tok "$token" --arg lk "$dir_aa:project/$key_aa" --arg s
     '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,subpath:$sp,display_name:"demo",channel:"browser"}')
 printf '%s' '{"kind":"browser","session_id":"s-cancel","action":"click","selector":"#delayed-btn","timeout_ms":10000}' | kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c 'cat > /tmp/cancel.req'
 printf '%s\n' "$client_script" | kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c 'cat > /tmp/cancel_client.lua'
-cancel_pid=$(kctl -n "$APPS_NS" exec pod/${APP_POD} -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$cancel_hs" sh -c "../server_template/bin/lua /tmp/cancel_client.lua </tmp/cancel.req >/tmp/cancel.out 2>&1 & echo \$!")
+cancel_pid=$(kctl -n "$APPS_NS" exec pod/${APP_POD} -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$cancel_hs" sh -c "../skynet_base/bin/lua /tmp/cancel_client.lua </tmp/cancel.req >/tmp/cancel.out 2>&1 & echo \$!")
 test -n "$cancel_pid"
 sleep 1
 kctl -n "$APPS_NS" exec pod/${APP_POD} -- sh -c "kill $cancel_pid"

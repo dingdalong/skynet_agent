@@ -34,4 +34,4 @@ kubectl_cmd() {
     fi
 }
 printf '%s\0' "$app_id" "$name" "$image" |
-    kubectl_cmd -n "$core_ns" exec -i deploy/app-center -- ../server_template/3rd/skynet/skynet etc/config.submit
+    kubectl_cmd -n "$core_ns" exec -i deploy/app-center -- ../skynet_base/3rd/skynet/skynet etc/config.submit

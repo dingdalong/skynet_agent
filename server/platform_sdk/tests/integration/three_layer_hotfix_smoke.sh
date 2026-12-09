@@ -2,11 +2,11 @@
 set -eu
 
 platform_dir=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
-base_dir=$(CDPATH= cd -P "$platform_dir/../server_template" && pwd)
+base_dir=$(CDPATH= cd -P "$platform_dir/../skynet_base" && pwd)
 temp_dir=$(mktemp -d)
 project="$temp_dir/server/project"
 platform="$temp_dir/server/platform_sdk"
-base="$temp_dir/server/server_template"
+base="$temp_dir/server/skynet_base"
 node_pid=
 node_log="$temp_dir/node.log"
 port=${THREE_LAYER_HOTFIX_PORT:-18019}
@@ -74,7 +74,7 @@ package.loaded["etc.cfg"] = {
     runtime = {
         control_dir = os.getenv("NODE_CONTROL_DIR") or "/tmp",
         debug_console_port = tonumber(os.getenv("SKYNET_DEBUG_CONSOLE_PORT") or ""),
-        base_root = "../server_template/",
+        base_root = "../skynet_base/",
     },
 }
 require("node").init(function(node)
@@ -83,17 +83,17 @@ end)
 EOF
 
 # 验证构建期三层模块冲突检查包含 common/enum
-(cd "$project" && ../server_template/bin/lua ../server_template/deploy/check_modules.lua)
+(cd "$project" && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua)
 mkdir -p "$project/src/lualib"
 printf 'return {}\n' >"$project/src/lualib/error_code.lua"
-if (cd "$project" && ../server_template/bin/lua ../server_template/deploy/check_modules.lua) >/dev/null 2>&1; then
+if (cd "$project" && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua) >/dev/null 2>&1; then
     printf '%s\n' "common/enum 短名冲突时 check_modules.lua 必须报错" >&2
     exit 1
 fi
 rm -f "$project/src/lualib/error_code.lua"
 
 (cd "$project" && NODE_CONTROL_DIR="$temp_dir/ctrl" SKYNET_DEBUG_CONSOLE_PORT="$port" \
-    ../server_template/3rd/skynet/skynet etc/config) >"$node_log" 2>&1 &
+    ../skynet_base/3rd/skynet/skynet etc/config) >"$node_log" 2>&1 &
 node_pid=$!
 
 attempt=0
@@ -111,7 +111,7 @@ output=$(
     THREE_LAYER_PLATFORM_ROOT="$platform" \
     THREE_LAYER_CONTROL_DIR="$temp_dir/ctrl" \
     THREE_LAYER_CONTROL_PORT="$port" \
-        ../server_template/3rd/skynet/skynet tests/integration/three_layer_hotfix_probe.config 2>&1
+        ../skynet_base/3rd/skynet/skynet tests/integration/three_layer_hotfix_probe.config 2>&1
 ) || {
     printf '%s\n' "$output" >&2
     exit 1

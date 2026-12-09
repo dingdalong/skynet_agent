@@ -830,7 +830,7 @@ try {
 
     // 4.3 应用主 Pod 访问 Gateway 明文端口(18787)被阻断，仅集群端口(18082)可通
     const tcpProbeLua = `
-package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
+package.cpath = "../skynet_base/luaclib/?.so;" .. package.cpath
 local sock = require("posix.sys.socket")
 local poll = require("posix.poll")
 local fcntl = require("posix.fcntl")
@@ -866,7 +866,7 @@ os.exit(1)
                 "env",
                 `P_HOST=${host}`,
                 `P_PORT=${port}`,
-                "../server_template/bin/lua",
+                "../skynet_base/bin/lua",
                 "-e",
                 tcpProbeLua,
             );
@@ -956,7 +956,7 @@ os.exit(1)
                     "env",
                     `P_HOST=${host}`,
                     `P_PORT=${port}`,
-                    "../server_template/bin/lua",
+                    "../skynet_base/bin/lua",
                     "-e",
                     tcpProbeLua,
                 );
@@ -993,7 +993,7 @@ os.exit(1)
         "mkdir -p /work/netpol-audit/projects-by-id/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
     const openSbLua = `
-package.cpath = "../server_template/luaclib/?.so;" .. package.cpath
+package.cpath = "../skynet_base/luaclib/?.so;" .. package.cpath
 local sock = require("posix.sys.socket")
 local unistd = require("posix.unistd")
 local json = require("cjson")
@@ -1037,7 +1037,7 @@ unistd.close(fd)
         "exec",
         agentPod,
         "--",
-        "../server_template/bin/lua",
+        "../skynet_base/bin/lua",
         "-e",
         openSbLua,
     );
@@ -1266,7 +1266,7 @@ end)
 LUA
 cat > /tmp/oldpass.config <<'CFG'
 root = "./"
-base_root = "../server_template/"
+base_root = "../skynet_base/"
 skynet_root = base_root .. "3rd/skynet/"
 thread = 2
 harbor = 0
@@ -1278,7 +1278,7 @@ lualoader = skynet_root .. "lualib/loader.lua"
 lua_path = skynet_root .. "lualib/?.lua;" .. skynet_root .. "lualib/?/init.lua;"
 lua_cpath = skynet_root .. "luaclib/?.so;" .. base_root .. "luaclib/?.so"
 CFG
-timeout 15 ../server_template/3rd/skynet/skynet /tmp/oldpass.config 2>&1 || true
+timeout 15 ../skynet_base/3rd/skynet/skynet /tmp/oldpass.config 2>&1 || true
 rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
 `;
     const oldPassOut = (
@@ -1642,7 +1642,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         "exec",
         activeAgentPod,
         "--",
-        "../server_template/bin/lua",
+        "../skynet_base/bin/lua",
         "-e",
         openSbLua,
     );

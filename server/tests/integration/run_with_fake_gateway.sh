@@ -65,7 +65,7 @@ trap 'exit 143' TERM
 
 mkdir -p "$temp_dir/server/app_center/deploy" "$temp_dir/ctrl-center" "$temp_dir/ctrl-gateway"
 ln -s "$server_root/../common" "$temp_dir/common"
-ln -s "$server_root/server_template" "$temp_dir/server/server_template"
+ln -s "$server_root/skynet_base" "$temp_dir/server/skynet_base"
 ln -s "$server_root/platform_sdk" "$temp_dir/server/platform_sdk"
 ln -s "$server_root/gateway" "$temp_dir/server/gateway"
 ln -s "$server_root/agent" "$temp_dir/server/agent"
@@ -131,9 +131,9 @@ mkdir -p "$AGENT_WORKSPACE_ROOT"
 )
 export MONGO_ROOT_PASSWORD_FILE="$temp_dir/mongo-root.password"
 unset MONGO_ROOT_PASSWORD
-"$server_root/server_template/bin/lua" "$server_root/agent/tests/integration/fake_broker.lua" \
+"$server_root/skynet_base/bin/lua" "$server_root/agent/tests/integration/fake_broker.lua" \
     "$server_root/agent" "$fake_sm_port_file" "$AGENT_WORKSPACE_ROOT" \
-    "$server_root/server_template/bin/lua" "$server_root/platform_sdk/bin/process_launcher" \
+    "$server_root/skynet_base/bin/lua" "$server_root/platform_sdk/bin/process_launcher" \
     "/usr/local/libexec/workspace-sandbox" "$fake_sm_token" "53,80,443" >"$fake_broker_log" 2>&1 &
 fake_broker_pid=$!
 attempt=1
@@ -170,7 +170,7 @@ export FIXTURE_DIR="$temp_dir"
 start_center() {
     rm -f "$temp_dir/ctrl-center/skynet-ready"
     (cd "$temp_dir/server/app_center" && NODE_CONTROL_DIR="$temp_dir/ctrl-center" \
-        exec ../server_template/3rd/skynet/skynet etc/config) \
+        exec ../skynet_base/3rd/skynet/skynet etc/config) \
         >>"$temp_dir/center.log" 2>&1 &
     manager_pid=$!
     attempt=0
@@ -183,18 +183,18 @@ start_center() {
 start_center
 
 agent_request=$(printf '%s\0' agent Agent fixture |
-    (cd "$temp_dir/server/app_center" && ../server_template/3rd/skynet/skynet etc/config.submit))
+    (cd "$temp_dir/server/app_center" && ../skynet_base/3rd/skynet/skynet etc/config.submit))
 export AGENT_TEST_REQUEST_ID="$agent_request"
 
 if [ "$probe" = service_control_probe ]; then
     echo_request=$(printf '%s\0' echo Echo fixture |
-        (cd "$temp_dir/server/app_center" && ../server_template/3rd/skynet/skynet etc/config.submit))
+        (cd "$temp_dir/server/app_center" && ../skynet_base/3rd/skynet/skynet etc/config.submit))
     export ECHO_TEST_REQUEST_ID="$echo_request"
 fi
 
 start_gateway() {
     (cd "$temp_dir/server/gateway" && NODE_CONTROL_DIR="$temp_dir/ctrl-gateway" \
-        exec ../server_template/3rd/skynet/skynet etc/config) >"$server_log" 2>&1 &
+        exec ../skynet_base/3rd/skynet/skynet etc/config) >"$server_log" 2>&1 &
     server_pid=$!
 }
 start_gateway

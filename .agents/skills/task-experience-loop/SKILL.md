@@ -11,7 +11,7 @@ metadata:
 
 ## 开始时检索
 
-1. 先读 `LESSONS.md` 的「强制检查」，再按主题索引进入相关 `docs/lessons/*.md`，用组件名、错误文本或动作检索。
+1. 先读 `LESSONS.md` 的「强制检查」，再按主题索引进入相关 `docs/lessons/*.md`，用组件名、错误文本或动作检索；若涉及 Skynet 运行时、Cluster 或通用 K8s 网络层，同步检索 `server/skynet_base/LESSONS.md`（`SB-*`）。
 2. 查看 `.agents/experience/sessions/`，若存在 `In progress` 临时草稿，优先读取最近的相关临时草稿（最多三份）。
 
 ## 执行中按需写临时草稿
@@ -30,9 +30,10 @@ metadata:
    - 先按根因和预防动作检索已有条目，只有同一根因才合并，并同步合并不同本地日期。不同根因保持独立条目。
    - 只有同一问题在不同本地日期**实际再次踩坑**，才增加 `Seen` 日期；成功复用、引用、同日重试和事后核对不增加复现日期。
    - 已核实且跨三个不同日期复现时，在主题文件中标为 `Promoted`，并在 `LESSONS.md` 的「强制检查」登记 `LC-NNN` 并链接对应 `#l-nnn`。
-3. **编号分配（防撞号）**：
-   - 读取 `LESSONS.md` 顶部的「下一编号」，并核对全部 `docs/lessons/*.md` 确认未重复后使用；写入后同步递增 `LESSONS.md` 中的「下一编号」。
-   - 并行修改前重读目标文件与 `LESSONS.md`，保留他人的日期和证据。
+3. **归属路由与编号分配（防撞号）**：
+   - **底座通用坑（纯 Lua/Skynet 运行时、Cluster 通信、通用 K8s 网络/conntrack/管道等跨项目共性坑）**：记入 `server/skynet_base/LESSONS.md`，使用独立前缀 `SB-NNN`（读取其顶部「下一编号：SB-NNN」并同步递增），不混入本仓业务路径或专有名词。
+   - **本仓业务/平台坑（Gateway/App Center/Sandbox/Agent/客户端与业务协议）**：记入 `docs/lessons/*.md`，读取根目录 `LESSONS.md` 顶部的「下一编号：L-NNN」，核对全部 `docs/lessons/*.md` 确认未重复后使用并同步递增。
+   - 并行修改前重读目标文件与索引，保留他人的日期和证据。
 4. **清理与退役（不留历史表）**：
    - 条目过时、已被正式规范或自动门禁完全吸收、或对应功能/技术栈已移除时，**直接从主题文件删除**，并用 `git grep` 清理其他文档或条目里的残留引用（历史变更交由 Git 记录，不在 `LESSONS.md` 维护旧编号索引）。
    - 已删除的旧编号永不复用。若代码或测试注释仍引用了某个 `L-NNN`，删除条目时同步清理或更新注释。
@@ -41,10 +42,11 @@ metadata:
 
 ## 收尾必跑自检
 
-凡修改了 `LESSONS.md` 或 `docs/lessons/*.md`，收尾前必须执行自动校验脚本并核对内容质量：
+凡修改了 `LESSONS.md`、`docs/lessons/*.md` 或 `server/skynet_base/LESSONS.md`，收尾前必须执行对应自动校验脚本并核对内容质量：
 
 ```bash
 python3 .agents/skills/task-experience-loop/scripts/check_lessons.py
+python3 server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py
 ```
 
 脚本自动检查：全仓无重复 `L-NNN`、`下一编号` 严格大于最大编号、`Promoted` 与 `LC-NNN` 互相一致、所有文件链接与 `#l-nnn` 锚点有效、代码/文档中无悬空 `L-NNN` 引用、无已结束残留临时草稿及换行规范。通过后再人工确认新增或修改条目满足「一条一坑、短小精炼、不与正式规范重复」。

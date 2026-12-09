@@ -3,36 +3,36 @@ SHELL := /bin/sh
 
 REPOSITORY := $(abspath ..)
 DEV_IMAGE := skynet-agent-server-dev:local
-FORMAT_IMAGE := skynet-agent-server-formatter:local
+FORMAT_IMAGE := skynet-base-formatter:local
 DEV_RUN := docker run --rm --init
 SCOPE ?= changed
 FORMAT_READONLY :=
 FORMAT_RUN = $(DEV_RUN) --network none --user "$$(id -u):$$(id -g)" -e HOME=/tmp \
-	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=$(REPOSITORY)" \
+	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e 'GIT_CONFIG_VALUE_0=*' \
 	--mount "type=bind,src=$(REPOSITORY),dst=$(REPOSITORY)$(FORMAT_READONLY)" \
-	--workdir "$(REPOSITORY)/server/server_template" "$(FORMAT_IMAGE)"
+	--workdir "$(REPOSITORY)/server/skynet_base" "$(FORMAT_IMAGE)"
 FORMAT_TARGETS := format format-changed check-format
 
 .NOTPARALLEL:
-.PHONY: help template-images platform-images build dev-image formatter-image \
+.PHONY: help base-images platform-images build dev-image formatter-image \
 	test test-native test-protobuf-shared test-probe-support test-three-layer-hotfix test-hotfix-runtime test-service-runtime \
 	test-shutdown-runtime test-hotfix-watch test-tool-process test-agent-gateway test-service-control \
 	test-integration check-basic check test-live $(FORMAT_TARGETS)
 
 help:
 	@printf '%s\n' \
-		'  make build              构建模板及全部服务端运行镜像' \
-		'  make check-basic        格式检查、模板 SDK 自检和各项目容器内单元测试' \
+		'  make build              构建底座、平台层及全部服务端运行镜像' \
+		'  make check-basic        格式检查、底座与平台 SDK 自检及各项目容器内单元测试' \
 		'  make check              基础检查和容器内集成测试' \
-		'  make test-integration   容器内模板、项目与跨节点集成测试' \
+		'  make test-integration   容器内底座、平台层、项目与跨节点集成测试' \
 		'  make test-live          核对日常 Agent 版本并验证登录和历史分页' \
 		'  make format             格式化自有 Lua 和 proto 文件'
 
-template-images:
-	@$(MAKE) -C server_template images
-	@$(MAKE) -C platform_sdk BASE_IMAGE_DEP= images
+base-images:
+	@$(MAKE) -C skynet_base images
 
-platform-images: template-images
+platform-images: base-images
+	@$(MAKE) -C platform_sdk BASE_IMAGE_DEP= images
 
 build: platform-images
 	@project="$$(sh deploy/project-name.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" build
@@ -41,8 +41,8 @@ build: platform-images
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/sandbox_manager/Dockerfile --target sandbox-manager -t skynet-platform-sandbox-manager:local .
 
 dev-image:
-	@$(MAKE) -C server_template build-image
-	@$(MAKE) -C server_template dev-image
+	@$(MAKE) -C skynet_base build-image
+	@$(MAKE) -C skynet_base dev-image
 	@$(MAKE) -C platform_sdk BASE_IMAGE_DEP= build-image
 	@$(MAKE) -C platform_sdk BASE_DEV_DEP= dev-image
 	@$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image
@@ -52,13 +52,13 @@ dev-image:
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
 
 formatter-image:
-	@$(MAKE) -C server_template formatter-image
+	@$(MAKE) -C skynet_base formatter-image
 
 test-native:
 	@$(MAKE) -C platform_sdk test-native
 
 test: dev-image
-	@$(MAKE) -C server_template DEV_IMAGE_DEP= test
+	@$(MAKE) -C skynet_base DEV_IMAGE_DEP= test
 	@$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test
 	@$(MAKE) -C gateway TEST_DEV_IMAGE_DEP= test
 	@$(MAKE) -C app_center TEST_DEV_IMAGE_DEP= test
@@ -66,7 +66,7 @@ test: dev-image
 	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test
 
 test-protobuf-shared:
-	@$(MAKE) -C server_template test-protobuf-shared
+	@$(MAKE) -C skynet_base test-protobuf-shared
 
 test-probe-support:
 	@$(MAKE) -C platform_sdk test-probe-support
@@ -75,16 +75,16 @@ test-three-layer-hotfix:
 	@$(MAKE) -C platform_sdk test-three-layer-hotfix
 
 test-hotfix-runtime:
-	@$(MAKE) -C server_template test-hotfix-runtime
+	@$(MAKE) -C skynet_base test-hotfix-runtime
 
 test-service-runtime:
-	@$(MAKE) -C server_template test-service-runtime
+	@$(MAKE) -C skynet_base test-service-runtime
 
 test-shutdown-runtime:
-	@$(MAKE) -C server_template test-shutdown-runtime
+	@$(MAKE) -C skynet_base test-shutdown-runtime
 
 test-hotfix-watch:
-	@$(MAKE) -C server_template test-hotfix-watch
+	@$(MAKE) -C skynet_base test-hotfix-watch
 
 test-tool-process:
 	@$(MAKE) -C agent test-tool-process
@@ -105,12 +105,13 @@ test-service-control: $(DEV_IMAGE_DEP)
 
 test-integration: dev-image
 	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test-tool-process
-	@$(MAKE) -C server_template DEV_IMAGE_DEP= test-integration
+	@$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-integration
 	@$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-integration
 	@$(MAKE) DEV_IMAGE_DEP= test-agent-gateway test-service-control
 
 check-basic: format-changed check-format
-	@python3 "$(REPOSITORY)/.agents/skills/skynet-server-template/scripts/check_template_sdk.py"
+	@python3 "$(REPOSITORY)/server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py"
+	@python3 "$(REPOSITORY)/.agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py"
 	@$(MAKE) test
 check: check-basic test-integration
 
@@ -118,11 +119,14 @@ test-live:
 	@sh tests/integration/local_agent_smoke.sh
 
 format: formatter-image
-	@$(FORMAT_RUN) lua tools/format_sources.lua --scope "$(SCOPE)"
+	@$(FORMAT_RUN) lua tools/format_sources.lua --root "$(REPOSITORY)" --scope "$(SCOPE)"
+	@$(FORMAT_RUN) lua tools/format_sources.lua --root "$(REPOSITORY)/server/skynet_base" --scope "$(SCOPE)"
 
 format-changed: formatter-image
-	@$(FORMAT_RUN) lua tools/format_sources.lua --scope changed
+	@$(FORMAT_RUN) lua tools/format_sources.lua --root "$(REPOSITORY)" --scope changed
+	@$(FORMAT_RUN) lua tools/format_sources.lua --root "$(REPOSITORY)/server/skynet_base" --scope changed
 
 check-format: FORMAT_READONLY := ,readonly
 check-format: formatter-image
-	@$(FORMAT_RUN) bash tools/check_format.sh
+	@$(FORMAT_RUN) bash tools/check_format.sh --root "$(REPOSITORY)/server" --git-root "$(REPOSITORY)" --extra-dir "$(REPOSITORY)/common/proto"
+	@$(FORMAT_RUN) bash tools/check_format.sh --root "$(REPOSITORY)/server/skynet_base"

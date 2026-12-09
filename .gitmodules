@@ -1,15 +1,15 @@
 [submodule "3rd/skynet"]
-	path = server/server_template/3rd/skynet
-	url = git@github.com:cloudwu/skynet.git
+	path = server/skynet_base/3rd/skynet
+	url = https://github.com/cloudwu/skynet.git
 [submodule "3rd/lua-cjson"]
-	path = server/server_template/3rd/lua-cjson
+	path = server/skynet_base/3rd/lua-cjson
 	url = https://github.com/openresty/lua-cjson.git
 [submodule "3rd/lua-protobuf"]
-	path = server/server_template/3rd/lua-protobuf
+	path = server/skynet_base/3rd/lua-protobuf
 	url = https://github.com/starwing/lua-protobuf.git
 [submodule "3rd/lfs"]
-	path = server/server_template/3rd/lfs
+	path = server/skynet_base/3rd/lfs
 	url = https://github.com/lunarmodules/luafilesystem.git
 [submodule "3rd/luaposix"]
-	path = server/server_template/3rd/luaposix
+	path = server/skynet_base/3rd/luaposix
 	url = https://github.com/luaposix/luaposix.git

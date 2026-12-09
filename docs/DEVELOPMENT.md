@@ -17,10 +17,10 @@
 
 在 macOS 或 Linux 开发机上，运行 `make -C server build` 构建服务端镜像，`make -C server check` 运行服务端单元和集成测试，`./server/start.sh` 启动日常部署。编译器、OpenSSL 开发文件和 Lua 5.5 均由 Linux 镜像提供。
 
-模板和业务项目共用的 `luaposix` 子模块位于 `server/server_template/3rd/luaposix`。构建镜像用仓库的 Lua 头文件在禁网步骤中编译所需模块并验证加载。Busted 在测试镜像中使用同一套 Lua。
+模板和业务项目共用的 `luaposix` 子模块位于 `server/skynet_base/3rd/luaposix`。构建镜像用仓库的 Lua 头文件在禁网步骤中编译所需模块并验证加载。Busted 在测试镜像中使用同一套 Lua。
 
 Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装层不依赖项目源码，修改 Lua 或测试文件不需要重新下载工具。编辑器若要得到相同结果，使用相同的工具版本和项目的 `.editorconfig`。
-服务端工具版本见[服务端模板 Dockerfile](../server/server_template/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
+服务端工具版本见[服务端底座 Dockerfile](../server/skynet_base/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。
 
 Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只读容器中，并由 `workspace-sandbox` 施加 Landlock 网络端口白名单与信号/抽象 socket 作用域隔离，要求 Kubernetes 节点 Linux 内核支持 Landlock ABI 6 或更高版本。
 
@@ -33,7 +33,8 @@ Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只�
 | `client/builtins` | 设置、应用中心与 Agent 对话，各自包含清单、同步业务与 Web 表现 |
 | `client/packages` | 共享 Web 工作区、宿主桥、契约、SDK 与令牌 |
 | `client/tooling` | 构建、应用包模板、边界检查、原生和 Web 验收 |
-| `server/server_template` | Skynet、第三方基础库、节点框架、`database.base`、应用宿主与基础镜像 |
+| `server/skynet_base` | 跨项目通用的纯净 Skynet 底座（Lua 5.5、节点/服务/RPC/热修、`config.loader`、`database.base`、`skynet_crypto` 与基础镜像） |
+| `server/platform_sdk` | `skynet_agent` 平台定制层（`platform.config`、`platform.app_host`、`.app_endpoint`、`database.app`、协议帧/K8s 库与 `agent_runtime` 绑定） |
 | `server/gateway` | 独立的 Gateway 项目（登录、账号管理、连接与路由） |
 | `server/app_center` | 独立的 App Center 项目（应用审批、容器编排、客户端包与专属库分配） |
 | `server/sandbox_manager` | 独立的 Sandbox Manager 项目（平台沙盒 Pod 调度、策略对账与流式帧代理） |
@@ -102,7 +103,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 - 宿主发布号维护在 `client/apps/host/package.json`，macOS 和 iOS 共用。构建时根据宿主代码、工作区和网关协议生成短码。
 - 子应用客户端的发布号维护在各自的 `manifest.json`。宿主从已安装清单及其中的文件摘要识别具体构建。
-- 服务端各项目在根目录维护自己的 `VERSION`（如 `server/gateway/VERSION`、`server/app_center/VERSION`、`server/agent/VERSION`）。新应用镜像在复制完代码后调用 `../server_template/deploy/stamp-version.sh VERSION`，将本镜像中项目文件的摘要追加到发布号。
+- 服务端各项目在根目录维护自己的 `VERSION`（如 `server/gateway/VERSION`、`server/app_center/VERSION`、`server/agent/VERSION`）。新应用镜像在复制完代码后调用 `../skynet_base/deploy/stamp-version.sh VERSION`，将本镜像中项目文件的摘要追加到发布号。
 - 发布号 `x.y.z` 按产品变更的性质递增：大版本变化升 `x`，新功能升 `y`，现有功能的优化、调整和修复升 `z`。升高一位时将后面的位归零。只调整实际受影响的组件。服务更新仍走镜像审批流程，运维在应用中心的「服务管理」核对待审和已批准的镜像 ID。
 
 ## 服务管理
@@ -161,13 +162,13 @@ Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](ar
 
 ## 接入新应用
 
-新应用的镜像构建、目录布局、构建期三检（`check_protocol.lua` / `check_modules.lua` / `stamp-version.sh`）以及 `/opt/skynet/deploy.json` 字段说明统一见 [服务端模板使用与部署指南](../server/server_template/README.md)（各模块能力与 Actor 契约见 `server/server_template/docs/`）。
+新应用的镜像构建、目录布局、构建期三检（`check_protocol.lua` / `check_modules.lua` / `stamp-version.sh`）以及平台配置入口见 [通用底座使用指南](../server/skynet_base/README.md) 与 [平台扩展层说明](../server/platform_sdk/README.md)（`/opt/skynet/deploy.json` 字段规范见[配置说明](CONFIGURATION.md)）。
 
 以内置 `echo-fixture` 示例完整走一遍推镜与提交：
 
 ```sh
-make -C server/server_template images
-docker buildx build --provenance=false --load -f server/server_template/Dockerfile --target echo-fixture -t 127.0.0.1:15000/skynet-echo:local .
+make -C server/platform_sdk images
+sh deploy/docker-build.sh --provenance=false --load -f server/platform_sdk/Dockerfile --target echo-fixture -t 127.0.0.1:15000/skynet-echo:local .
 docker push 127.0.0.1:15000/skynet-echo:local
 ./server/app_center/appctl submit --app-id echo --name Echo --image registry.skynet-registry.svc:15000/skynet-echo:local
 ```
@@ -186,9 +187,9 @@ App Center 按已批准的仓库 `@sha256` 摘要在 `<project>-apps` Namespace 
 ## 热更新
 
 热更新仅用于兼容的缺陷修复。新增功能、公开接口、配置、schema、持久数据格式、
-第三方库与 C 模块变更通过重新构建或重启生效，完整编码约束见[模板热更新编码规范](../server/server_template/docs/patterns.md#五热更新编码规范)。
+第三方库与 C 模块变更通过重新构建或重启生效，完整编码约束见[底座热更新编码规范](../server/skynet_base/docs/patterns.md#五热更新编码规范)。
 
-热更新仅由 `./server/control.sh hotfix` 手动触发，容器内不定时扫盘。项目与模板之间的模块名冲突在镜像构建期由 `check_modules.lua` 检查，新增或删除源码文件通过重启生效。
+热更新仅由 `./server/control.sh hotfix` 手动触发，容器内不定时扫盘。项目、平台层与底座之间的模块名冲突在镜像构建期由 `check_modules.lua` 检查，新增或删除源码文件通过重启生效。
 
 ### 不停服热修
 
@@ -196,10 +197,10 @@ Kubernetes 平台节点和 App Center 启动的应用都把源码打在镜像里
 
 ```bash
 ./server/control.sh hotfix gateway server/gateway/src/service/gateway/app_router.lua
-./server/control.sh hotfix agent server/agent/src/service/agent/handler.lua server/server_template/src/lualib/base/rpc.lua
+./server/control.sh hotfix agent server/agent/src/service/agent/handler.lua server/platform_sdk/src/lualib/network/frame.lua server/skynet_base/src/lualib/base/rpc.lua
 ```
 
-目标取 `gateway`、`app-center`、`sandbox-manager` 或应用 ID。文件写仓库内的相对路径，只能是模板或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份 Pod 里的原文件，再用 `kubectl cp` 拷入目标容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
+目标取 `gateway`、`app-center`、`sandbox-manager` 或应用 ID。文件写仓库内的相对路径，只能是 `server/skynet_base/src`、`server/platform_sdk/src` 或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份 Pod 里的原文件，再用 `kubectl cp` 拷入目标容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
 
 没有全部生效时，命令打印原因并以非 0 退出，同时恢复容器里的原文件，坏文件不会留到下次重启。请求被节点拒绝时（文件不支持热修、语法预检查失败、节点正在关闭），各服务没有变化，只恢复文件；派发后出现运行错误或部分服务更新失败时，脚本再发一次热修，把已更新的服务换回原代码；这次也失败会提示查看节点日志，必要时重启该 Pod。等待结果超时不做恢复，需要按节点日志处理。
 

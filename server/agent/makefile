@@ -38,4 +38,4 @@ build: build-agent build-agent-workspace build-agent-browser
 
 test-tool-process: $(TEST_DEV_IMAGE_DEP)
 	@$(DEV_RUN) "$(DEV_IMAGE)" \
-		../server_template/3rd/skynet/skynet tests/integration/tool_process.config
+		../skynet_base/3rd/skynet/skynet tests/integration/tool_process.config

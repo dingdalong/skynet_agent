@@ -1,6 +1,6 @@
 # 配置说明
 
-服务端配置按项目拆分在 `server/<项目>/etc/cfg/`，共享加载与校验器位于 `server/server_template/src/lualib/config/loader.lua`。客户端在宿主登录页填写网关地址、用户名和密码。首次启动时可注册首个超级管理员。
+服务端配置按项目拆分在 `server/<项目>/etc/cfg/`，通用配置加载器位于 `server/skynet_base/src/lualib/config/loader.lua`，平台统一强制入口位于 `server/platform_sdk/src/lualib/platform/config.lua`。客户端在宿主登录页填写网关地址、用户名和密码。首次启动时可注册首个超级管理员。
 本文说明配置方式、可用值与生效条件；首次启动见[项目首页](../README.md#快速开始)。
 
 ## 部署配置（deploy/k8s）
@@ -59,7 +59,7 @@ kubelet-arg:
 配置在进程启动时加载，变更后重启。
 环境变量的读取仅在配置初始化层进行，业务代码通过配置模块获取值。
 
-Skynet 线程与启动配置位于各项目的 `etc/config`，共享搜索路径统一由 `server/server_template/etc/config.path` 提供。各工作池的实例数未指定时取工作线程数，
+Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径统一经 `server/platform_sdk/etc/config.path` 组合 `server/skynet_base/etc/config.path` 提供。各工作池的实例数未指定时取工作线程数，
 也可在覆盖配置文件中分别覆盖。
 
 ### 模板与平台配置

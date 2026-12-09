@@ -12,7 +12,8 @@
 - [仓库公共规范](../AGENTS.md)：项目协作、讨论规则与分层阅读入口。
 - [客户端规范](../client/AGENTS.md)：客户端架构、开发与验收要求。
 - [服务端规范](../server/AGENTS.md)：服务端架构、开发与热更新要求。
-- [服务端模板使用与部署指南](../server/server_template/README.md)：`server_template` 镜像分层、接入与部署运维，以及按主题拆分的开发模式与 SDK 能力手册（`server/server_template/docs/`）。
+- [Skynet 通用底座使用指南](../server/skynet_base/README.md)：`skynet_base` 镜像分层、独立接入与按主题拆分的开发模式与 SDK 手册（`server/skynet_base/docs/`）及底座经验库（`server/skynet_base/LESSONS.md`）。
+- [平台扩展层说明](../server/platform_sdk/README.md)：`platform_sdk` 平台配置入口、业务应用端点、公共二进制协议、K8s 控制面库与跨端原生扩展。
 - [项目经验](../LESSONS.md)：按主题查找已验证的经验和强制检查。
 
 ## 架构与接口

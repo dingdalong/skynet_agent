@@ -1,5 +1,5 @@
-#!../server_template/bin/lua
-local export_path = dofile("../server_template/etc/export_path.lua")
+#!../skynet_base/bin/lua
+local export_path = dofile("../skynet_base/etc/export_path.lua")
 local cfg = export_path.load("etc/config")
 package.cpath = cfg.lua_cpath .. ";" .. package.cpath
 package.path = cfg.lua_path .. ";" .. package.path

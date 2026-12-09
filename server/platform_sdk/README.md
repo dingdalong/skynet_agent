@@ -1,6 +1,6 @@
 # `skynet_agent` 平台扩展层（`platform_sdk`）
 
-`server/platform_sdk` 叠加在底座 `server/server_template` 之上，承载本仓库平台专属的配置入口、业务应用端点、公共二进制帧协议、K8s 控制面编排库以及跨客户端原生扩展。
+`server/platform_sdk` 叠加在通用底座 [server/skynet_base](../skynet_base/README.md) 之上，承载本仓库平台专属的配置入口、业务应用端点、公共二进制帧协议、K8s 控制面编排库以及跨客户端原生扩展。
 
 ## 能力与源码入口
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 统一路径入口（含 `common_root` 与三层 `layer_roots`） | `include "../../platform_sdk/etc/config.path"` | [config.path](etc/config.path) |
 | 平台配置统一加载与校验（继承 `config.loader`） | `require("platform.config").load(schema)` | [config.lua](src/lualib/platform/config.lua) |
-| 业务应用启动、`.app_endpoint` 端点与默认应用库子类 | `require("platform.app_host").start()` · `database.app` | [app_host.lua](src/lualib/platform/app_host.lua) · [app_endpoint/init.lua](src/service/app_endpoint/init.lua) · [database/app.lua](src/service/database/app.lua) |
+| 业务应用启动、`.app_endpoint` 端点与默认应用库子类 | `require("platform.app_host").start()` · `app_main` · `database.app` | [app_main.lua](src/app_main.lua) · [app_host.lua](src/lualib/platform/app_host.lua) · [app_endpoint/init.lua](src/service/app_endpoint/init.lua) · [database/app.lua](src/service/database/app.lua) |
 | 平台集群密钥与动态应用代理（继承 `network.nodes`） | `require("platform.nodes")` | [nodes.lua](src/lualib/platform/nodes.lua) |
 | 公共二进制帧、透明分片与协议命名校验 | `network.frame`、`network.fragments`、`network.protocol` | [frame.lua](src/lualib/network/frame.lua) · [fragments.lua](src/lualib/network/fragments.lua) · [protocol.lua](src/lualib/network/protocol.lua) |
 | 控制面 K8s 命名、`kubectl` 与 `crane` | `k8s.names`、`k8s.kubectl`、`k8s.crane` | [names.lua](src/lualib/k8s/names.lua) · [kubectl.lua](src/lualib/k8s/kubectl.lua) · [crane.lua](src/lualib/k8s/crane.lua) |
