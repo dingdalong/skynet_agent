@@ -13,7 +13,7 @@
 | 完整 Xcode、macOS/iOS SDK、Node.js 与 pnpm | Mac 上构建、签名和测试苹果宿主，用 Xcode 自带的 swift-format 排版和检查 Swift |
 | C 编译器与归档工具 | 可选，用于单独调试公共 C 核心。[构建说明](../common/native/agent_runtime/README.md) |
 
-已有仓库补齐或刷新嵌套子模块：`git submodule update --init --recursive`。`server/skynet_base` 为独立 Git Submodule（默认钉在稳定 tag，内含 5 个全 HTTPS `3rd/*` 子模块），在业务仓内就地修改底座代码前须先执行 `git -C server/skynet_base switch main`，推送顺序始终为先推 `skynet_base`（并打 tag）再推业务仓，建议配置 `git config push.recurseSubmodules check` 防止悬空提交。
+已有仓库补齐或刷新嵌套子模块：`git submodule update --init --recursive`。`server/skynet_base` 为独立 Git Submodule（统一采用 **SHA-1** 对象格式、默认钉在稳定 tag，内含 5 个全 HTTPS `3rd/*` 子模块）。建议本机一次性配置全局防呆规则（HTTPS 拉取自动转 SSH 推送，并拦截未推送的子模块提交）：`git config --global url."git@github.com:dingdalong/".pushInsteadOf "https://github.com/dingdalong/"` 与 `git config --global push.recurseSubmodules check`。就地修改底座时按四步执行：`git -C server/skynet_base switch main` 本地联调验证 → 推 `skynet_base` `main` 确认 CI 变绿 → 打新 tag 并推送 → 业务仓 `checkout` 该 tag 后提交业务仓（完整纪律见 [skynet_base 防分叉纪律](../server/skynet_base/README.md#六跨项目-submodule-协作与防分叉纪律)）。
 
 在 macOS 或 Linux 开发机上，运行 `make -C server build` 构建服务端镜像，`make -C server check` 运行服务端单元和集成测试，`./server/start.sh` 启动日常部署。编译器、OpenSSL 开发文件和 Lua 5.5 均由 Linux 镜像提供。
 

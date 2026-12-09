@@ -29,7 +29,7 @@ metadata:
 
 - **统一配置入口与安全边界**：本仓 4 个节点与 `etc/app` 的 `etc/cfg/init.lua` 一律调用 `require("platform.config").load(schema)`，强制 `cluster.auth == "allowlist"`（拒绝 `"none"`）。
 - **外部进程与管道红线**：外部命令统一走 `helper.process_runner`（Skynet 内必传 `skynet = skynet`），严禁在 Skynet 内对子进程管道调用 `skynet.socket.bind`（见底座 [SB-004](../../../server/skynet_base/LESSONS.md#sb-004)）。
-- **底座纯净度**：严禁在 `server/skynet_base/` 引入本仓专属路径、模块名或字面量。
+- **底座纯净度与 Submodule 纪律**：严禁在 `server/skynet_base/` 引入本仓专属路径、模块名或字面量，也严禁为其开设本仓定制分支；就地修改底座前先 `git -C server/skynet_base switch main`，遵循 [防分叉与四步联调纪律](../../../server/skynet_base/README.md#六跨项目-submodule-协作与防分叉纪律)。
 
 ## 4. 自检与定期跨节点整合巡检
 
