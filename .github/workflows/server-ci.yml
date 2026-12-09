@@ -7,7 +7,7 @@ on:
       - "common/**"
       - ".gitmodules"
       - "deploy/docker-build.sh"
-      - ".agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py"
+      - ".agents/skills/skynet-platform-sdk/**"
       - ".github/workflows/server-ci.yml"
   pull_request:
     paths:
@@ -15,7 +15,7 @@ on:
       - "common/**"
       - ".gitmodules"
       - "deploy/docker-build.sh"
-      - ".agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py"
+      - ".agents/skills/skynet-platform-sdk/**"
       - ".github/workflows/server-ci.yml"
   workflow_dispatch:
 

@@ -1,0 +1,15 @@
+**
+!server/sandbox_manager/**
+**/.git
+**/.git/**
+**/*.o
+**/*.a
+**/*.so
+**/*.d
+**/.DS_Store
+**/._*
+**/.env
+server/sandbox_manager/luaclib/
+server/sandbox_manager/luaclib/**
+server/sandbox_manager/logs/
+server/sandbox_manager/logs/**

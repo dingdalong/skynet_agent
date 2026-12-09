@@ -1,5 +1,6 @@
 local loader = require("platform.config")
 local defaults = loader.defaults()
+defaults.protocol = nil
 
 defaults.cluster = {
     auth = "allowlist",

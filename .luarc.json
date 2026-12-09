@@ -17,6 +17,8 @@
         "server/gateway/src/service",
         "server/app_center/src/lualib",
         "server/app_center/src/service",
+        "server/sandbox_manager/src/lualib",
+        "server/sandbox_manager/src/service",
         "server/agent/src/lualib",
         "server/agent/src/service",
         "${3rd}/skynet/library",
@@ -36,6 +38,7 @@
         "server/skynet_base/luaclib",
         "server/gateway/luaclib",
         "server/app_center/luaclib",
+        "server/sandbox_manager/luaclib",
         "server/agent/bin",
         "server/agent/luaclib"
     ],

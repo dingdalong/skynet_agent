@@ -117,11 +117,13 @@ function Platform.validate_application(config)
     Loader.integer_field(app.instances, "application.instances", 1, 32)
 end
 
----平台级硬校验：强制拒绝 cluster.auth == "none"，并校验 protocol 与 key_file。
+---平台级硬校验：强制拒绝 cluster.auth == "none"，并校验可选 protocol 与 key_file。
 ---@param config table
 function Platform.validate_platform(config)
-    local protocol = Loader.table_field(config.protocol, "protocol")
-    Loader.string_field(protocol.agent_gateway_schema_dir, "protocol.agent_gateway_schema_dir")
+    if config.protocol ~= nil then
+        local protocol = Loader.table_field(config.protocol, "protocol")
+        Loader.string_field(protocol.agent_gateway_schema_dir, "protocol.agent_gateway_schema_dir")
+    end
     if config.cluster ~= nil then
         assert(config.cluster.auth == "allowlist", "平台节点配置 cluster.auth 必须为 allowlist")
         if config.cluster.key_file ~= nil then

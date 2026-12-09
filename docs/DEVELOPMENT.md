@@ -17,7 +17,7 @@
 
 在 macOS 或 Linux 开发机上，运行 `make -C server build` 构建服务端镜像，`make -C server check` 运行服务端单元和集成测试，`./server/start.sh` 启动日常部署。编译器、OpenSSL 开发文件和 Lua 5.5 均由 Linux 镜像提供。
 
-模板和业务项目共用的 `luaposix` 子模块位于 `server/skynet_base/3rd/luaposix`。构建镜像用仓库的 Lua 头文件在禁网步骤中编译所需模块并验证加载。Busted 在测试镜像中使用同一套 Lua。
+底座和业务项目共用的 `luaposix` 子模块位于 `server/skynet_base/3rd/luaposix`。构建镜像用仓库的 Lua 头文件在禁网步骤中编译所需模块并验证加载。Busted 在测试镜像中使用同一套 Lua。
 
 Lua 和 proto 在容器内使用 LuaLS 与 clang-format 排版。工具的安装层不依赖项目源码，修改 Lua 或测试文件不需要重新下载工具。编辑器若要得到相同结果，使用相同的工具版本和项目的 `.editorconfig`。
 服务端工具版本见[服务端底座 Dockerfile](../server/skynet_base/Dockerfile)。客户端容器的 Node.js 版本见[客户端 Dockerfile](../client/Dockerfile)，pnpm 版本见[客户端 package.json](../client/package.json)，也可运行 `make client-doctor` 查询客户端锁定的工具版本。Swift 排版使用本机 Xcode 自带的 swift-format。

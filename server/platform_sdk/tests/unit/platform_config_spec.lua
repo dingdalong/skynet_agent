@@ -102,9 +102,13 @@ describe("platform.config", function()
         bad_key.cluster.key_file = ""
         assert.error_matches(function() platform.build(bad_key, {}) end, "cluster.key_file")
 
+        local no_proto = common_config()
+        no_proto.protocol = nil
+        assert.is_nil(platform.build(no_proto, {}).protocol)
+
         local bad_proto = common_config()
-        bad_proto.protocol = nil
-        assert.error_matches(function() platform.build(bad_proto, {}) end, "protocol")
+        bad_proto.protocol = { agent_gateway_schema_dir = "" }
+        assert.error_matches(function() platform.build(bad_proto, {}) end, "protocol.agent_gateway_schema_dir")
 
         local Scope = require("testkit.modules")
         local scope = Scope.new({
