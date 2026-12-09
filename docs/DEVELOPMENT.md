@@ -13,7 +13,7 @@
 | 完整 Xcode、macOS/iOS SDK、Node.js 与 pnpm | Mac 上构建、签名和测试苹果宿主，用 Xcode 自带的 swift-format 排版和检查 Swift |
 | C 编译器与归档工具 | 可选，用于单独调试公共 C 核心。[构建说明](../common/native/agent_runtime/README.md) |
 
-已有仓库补齐子模块：`git submodule update --init --recursive`。
+已有仓库补齐或刷新嵌套子模块：`git submodule update --init --recursive`。`server/skynet_base` 为独立 Git Submodule（默认钉在稳定 tag，内含 5 个全 HTTPS `3rd/*` 子模块），在业务仓内就地修改底座代码前须先执行 `git -C server/skynet_base switch main`，推送顺序始终为先推 `skynet_base`（并打 tag）再推业务仓，建议配置 `git config push.recurseSubmodules check` 防止悬空提交。
 
 在 macOS 或 Linux 开发机上，运行 `make -C server build` 构建服务端镜像，`make -C server check` 运行服务端单元和集成测试，`./server/start.sh` 启动日常部署。编译器、OpenSSL 开发文件和 Lua 5.5 均由 Linux 镜像提供。
 
@@ -91,6 +91,19 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 
 启动源码副本前核对 `SKYNET_PROJECT`、端口与 Kubernetes `kubectl` 当前上下文。
 macOS 复制工具可能在 Linux 上留下 `._*` 元数据文件，格式化和 Docker 构建会忽略它们，无需先清理。
+
+### 已有本地环境切换 `skynet_base` 单 Submodule
+
+若本机已有旧克隆或 worktree（此前目录内直接挂载 5 个 `3rd/*` 子模块），拉取切换提交时请一次性执行：
+
+- **已有主克隆（如 Mac 开发机）**：
+  ```sh
+  git submodule deinit -f server/skynet_base/3rd/skynet server/skynet_base/3rd/lua-cjson \
+      server/skynet_base/3rd/lua-protobuf server/skynet_base/3rd/lfs server/skynet_base/3rd/luaposix
+  rm -rf server/skynet_base .git/modules/3rd
+  git pull && git submodule update --init --recursive
+  ```
+- **已有 Linux worktree**：worktree 的嵌套子模块仓库存放在 `.git/worktrees/<名称>/modules/`，直接删除旧 worktree 并重建（若嵌套子模块走本地 `file://` 镜像，附加 `-c protocol.file.allow=always`）。
 
 Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端单节点集成测试由 Docker 启动独立 MongoDB，结束时回收测试卷；跨应用与沙盒验收运行在 `k3s` 集群的独立项目双 Namespace 中。
 同一个宿主上的服务端集成测试请串行运行，因为网关探针使用固定测试端口。
