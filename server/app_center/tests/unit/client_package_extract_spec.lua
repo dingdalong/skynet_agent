@@ -64,23 +64,16 @@ describe("客户端包提取与校验", function()
             minimumHostVersion = 1,
             permissions = { "storage", "network" },
             networkOrigins = { "wss://echo.example.test" },
-            actions = setmetatable({}, json.empty_array_mt and nil or nil),
+            actions = {},
             files = digests,
         }
-    end
-
-    local function encode_manifest(manifest)
-        local raw = json.encode(manifest)
-        -- cjson 默认将空表编成 {}；actions 为空对象时显式校正为 {}，数组用例可直接传字符串或非空数组。
-        raw = raw:gsub('"actions":%[%]', '"actions":{}')
-        return raw
     end
 
     local function run_package(opts)
         opts = opts or {}
         local files = opts.files or default_files()
         local manifest = opts.manifest or default_manifest(files)
-        local manifest_raw = opts.manifest_raw or encode_manifest(manifest)
+        local manifest_raw = opts.manifest_raw or json.encode(manifest)
         export_fn = function(_, out_dir)
             local client_dir = out_dir .. "/client"
             Store.ensure_directory(client_dir)
@@ -157,8 +150,7 @@ describe("客户端包提取与校验", function()
         assert.error_matches(function()
             run_package({
                 mutate = function(dir)
-                    assert(unistd.link)
-                    assert(os.execute(string.format("ln -s runtime.js '%s/link.js'", dir)))
+                    assert(unistd.link("runtime.js", dir .. "/link.js", true))
                 end,
             })
         end, "镜像内客户端包仅允许普通文件或目录")
@@ -183,23 +175,13 @@ describe("客户端包提取与校验", function()
         assert.same({}, temp_leftovers(root))
     end)
 
-    it("拒绝清单标识、名称不匹配、宿主权限、缺失入口与清单超限且无残留", function()
+    it("拒绝清单标识、宿主权限、缺失入口与清单超限且无残留", function()
         local files = default_files()
         local wrong_id = default_manifest(files)
         wrong_id.id = "other"
         assert.error_matches(function()
             run_package({ files = files, manifest = wrong_id })
         end, "应用清单标识或版本无效")
-        assert.same({}, temp_leftovers(root))
-
-        -- manifest.name 与上架申请名称不一致在 AppCatalog.submit 拒绝，且 cleanup 清理暂存目录。
-        local wrong_name = default_manifest(files)
-        wrong_name.name = "Other"
-        local packaged = run_package({ files = files, manifest = wrong_name, extract_id = "1111222233334444" })
-        assert.error_matches(function()
-            AppCatalog.submit({ documents = {} }, "echo", { name = "Echo", image = pinned_image }, packaged)
-        end, "应用包名称与上架申请不一致")
-        extract.cleanup("skynet-test", "echo", root, "1111222233334444")
         assert.same({}, temp_leftovers(root))
 
         local host_perm = default_manifest(files)
@@ -223,6 +205,16 @@ describe("客户端包提取与校验", function()
         assert.same({}, temp_leftovers(root))
     end)
 
+    it("应用包名称与上架申请不一致时由 AppCatalog.submit 拒绝", function()
+        local files = default_files()
+        local wrong_name = default_manifest(files)
+        wrong_name.name = "Other"
+        local packaged = run_package({ files = files, manifest = wrong_name, extract_id = "1111222233334444" })
+        assert.error_matches(function()
+            AppCatalog.submit({ documents = {} }, "echo", { name = "Echo", image = pinned_image }, packaged)
+        end, "应用包名称与上架申请不一致")
+    end)
+
     it("拒绝条目过多、非法 actions、大小写路径冲突与总包超限且无残留", function()
         local many_files = default_files()
         for i = 0, 519 do
@@ -234,7 +226,7 @@ describe("客户端包提取与校验", function()
         assert.same({}, temp_leftovers(root))
 
         local files = default_files()
-        local actions_array_raw = encode_manifest(default_manifest(files)):gsub('"actions":{}', '"actions":[]')
+        local actions_array_raw = json.encode(default_manifest(files)):gsub('"actions":{}', '"actions":[]')
         assert.error_matches(function()
             run_package({ files = files, manifest_raw = actions_array_raw })
         end, "应用动作声明必须是对象")

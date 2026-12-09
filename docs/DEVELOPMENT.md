@@ -92,8 +92,7 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 启动源码副本前核对 `SKYNET_PROJECT`、端口与 Kubernetes `kubectl` 当前上下文；若在独立 Git worktree 中经本地 `file://` 镜像初始化嵌套子模块，执行 `git -c protocol.file.allow=always submodule update --init --recursive`。
 macOS 复制工具可能在 Linux 上留下 `._*` 元数据文件，格式化和 Docker 构建会忽略它们，无需先清理。
 
-Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端单节点集成测试由 Docker 启动独立 MongoDB，结束时回收测试卷；跨应用与沙盒验收运行在 `k3s` 集群的独立项目双 Namespace 中。
-同一个宿主上的服务端集成测试请串行运行，因为网关探针使用固定测试端口。
+Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端单节点集成测试由 Docker 启动独立 MongoDB，带库集成通过共享该 MongoDB 容器回环隔离固定端口并支持并发运行，结束时回收测试容器与卷；跨应用与沙盒验收运行在 `k3s` 集群的独立项目双 Namespace 中。
 
 在 Linux 运行 `./server/start.sh` 后，可以在 Mac 执行 `ssh -N -L 127.0.0.1:28787:127.0.0.1:18787 user@linux-host`，再用 Mac 客户端连接 `127.0.0.1:28787`。Gateway 不需要改成对外监听。MongoDB 数据存放在 K8s PVC 中，不会随项目目录复制。
 
@@ -178,7 +177,7 @@ docker push 127.0.0.1:15000/skynet-echo:local
 如需同时分发客户端，在构建应用镜像时把 `.skapp` 目录内容复制到 `/opt/skynet/client/`，确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载，前 12 位是界面显示的构建短码。
 提交时按 macOS 宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。
 
-分发与安全边界的回归由 `make check-full` 覆盖：K8s 验收在独立双 Namespace 项目中校验各类无效包被拒绝且不留暂存目录，并覆盖目录分页、重启后的包保留、固定 192 KiB 分块下载完整文件、192 KiB 直发与最大 4 MiB 透明分片重组（含大包与小包并发保序、超 4 MiB 以 1009 拒绝以及超 256 KiB 单帧直接断开真实 Gateway 连接），以及 VAP 准入拦截、全出网 `NetworkPolicy`、Landlock ABI 6 和 Gateway 重建无重启恢复。Mac 上的原生集成另外覆盖获取、更新、卸载重装、超时与中途退出不提交，以及跨分发来源被拒。界面验收用 `make macos-test-app` 连接日常 Gateway，在「应用中心」获取、更新和卸载测试应用，在「服务管理」核对审批记录，「设置 → 应用」只读查看。Web 与 iOS 只验证浏览和无法动态安装的说明。
+分发与安全边界的回归由 `make check-full` 覆盖：服务端离线单元测试完整覆盖客户端包格式与大小校验规则，K8s 验收在独立双 Namespace 项目中以代表性无效包验证真实 `crane` 拒绝且不留暂存目录，并覆盖目录分页、重启后的包保留、固定 192 KiB 分块下载完整文件、192 KiB 直发与最大 4 MiB 透明分片重组（含大包与小包并发保序、超 4 MiB 以 1009 拒绝以及超 256 KiB 单帧直接断开真实 Gateway 连接），以及 VAP 准入拦截、全出网 `NetworkPolicy`、Landlock ABI 6 和 Gateway 重建无重启恢复。Mac 上的原生集成另外覆盖获取、更新、卸载重装、超时与中途退出不提交，以及跨分发来源被拒。界面验收用 `make macos-test-app` 连接日常 Gateway，在「应用中心」获取、更新和卸载测试应用，在「服务管理」核对审批记录，「设置 → 应用」只读查看。Web 与 iOS 只验证浏览和无法动态安装的说明。
 
 停用、下架与数据保留规则见[停用与下架](#停用与下架)。
 

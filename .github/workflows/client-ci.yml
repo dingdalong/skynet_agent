@@ -6,20 +6,24 @@ on:
       - "client/**"
       - "common/proto/**"
       - "common/native/**"
+      - "makefile"
       - "deploy/docker-build.sh"
+      - "server/deploy/project-name.sh"
       - ".github/workflows/client-ci.yml"
   pull_request:
     paths:
       - "client/**"
       - "common/proto/**"
       - "common/native/**"
+      - "makefile"
       - "deploy/docker-build.sh"
+      - "server/deploy/project-name.sh"
       - ".github/workflows/client-ci.yml"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
