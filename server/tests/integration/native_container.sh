@@ -19,6 +19,7 @@ end
 print("action=" .. quote(req.action or ""))
 print("app=" .. quote(req.app_id or ""))
 print("wait_exit=" .. (req.wait_exit and "1" or "0"))
+print("registration_key=" .. quote(req.registration_key or ""))
 if type(req.database) == "table" then
     print("database=" .. quote(json.encode(req.database)))
 else
@@ -53,15 +54,14 @@ esac
 state="$FIXTURE_DIR/native-container-$app"
 exit_file="$FIXTURE_DIR/exit-$app"
 pid=
-key=
-if [ -f "$state" ]; then read -r pid key < "$state"; fi
+if [ -f "$state" ]; then read -r pid _ < "$state"; fi
 running() { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
 warning=
 
 case "$action" in
     start)
         if ! running; then
-            key=$(openssl rand -hex 32)
+            key=$registration_key
             rm -f "$exit_file" "$state"
             if [ "$app" = agent ]; then
                 app_dir="$FIXTURE_DIR/server/agent"
@@ -89,7 +89,7 @@ case "$action" in
                 status=0
                 ../server_template/3rd/skynet/skynet etc/config </dev/null >>"$7" 2>&1 &
                 child=$!
-                printf "%s %s\n" "$child" "$6" > "$8.tmp"
+                printf "%s\n" "$child" > "$8.tmp"
                 mv "$8.tmp" "$8"
                 wait "$child" || status=$?
                 printf "%s\n" "$status" > "$9.tmp"
@@ -103,7 +103,7 @@ case "$action" in
                 sleep 0.05
             done
         fi
-        printf '{"value":{"key":"%s","host":"127.0.0.1"}}\n' "$key" > "$res_file"
+        printf '{"value":{"host":"127.0.0.1"}}\n' > "$res_file"
         exit 0 ;;
     stop|remove)
         if [ "$wait_exit" -eq 1 ]; then
@@ -147,7 +147,7 @@ case "$action" in
         exit 0 ;;
     inspect)
         if running; then
-            printf '{"value":{"running":true,"key":"%s"}}\n' "$key" > "$res_file"
+            printf '{"value":{"running":true}}\n' > "$res_file"
         else
             printf '{"value":{"running":false}}\n' > "$res_file"
         fi

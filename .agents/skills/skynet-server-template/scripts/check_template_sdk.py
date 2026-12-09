@@ -142,6 +142,31 @@ def discover_template_assets() -> tuple[list[Path], list[Path], list[Path]]:
     return lua_files, native_files, testkit_files
 
 
+SOCKET_BIND_RE = re.compile(r"\bsocket\.bind\b")
+
+
+def check_forbidden_socket_bind(errors: list[str]) -> int:
+    roots = [TEMPLATE_ROOT / "src", TEMPLATE_ROOT / "tests" / "testkit"]
+    for project in SERVER_PROJECTS:
+        roots.append(REPO_ROOT / "server" / project / "src")
+
+    scanned = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for lua_file in sorted(root.rglob("*.lua")):
+            scanned += 1
+            rel_repo = lua_file.relative_to(REPO_ROOT).as_posix()
+            for lineno, line in enumerate(lua_file.read_text(encoding="utf-8").splitlines(), start=1):
+                code_line = line.split("--", 1)[0]
+                if SOCKET_BIND_RE.search(code_line):
+                    errors.append(
+                        f"禁止在 Skynet 服务或测试工具中对管道使用 socket.bind (L-161): "
+                        f"{rel_repo}:{lineno}: {line.strip()}"
+                    )
+    return scanned
+
+
 def run_check() -> list[str]:
     errors: list[str] = []
     for doc in (README_DOC, SKILL_DOC):
@@ -180,11 +205,13 @@ def run_check() -> list[str]:
                 f"server_template/docs/*.md 未登记模板模块: {path.relative_to(TEMPLATE_ROOT)}"
             )
 
+    scanned_lua = check_forbidden_socket_bind(errors)
+
     if not errors:
         print(
             f"模板 SDK 自检通过：{len(topic_docs)} 份主题手册均已接入 README 与 Skill，"
             f"已覆盖 {len(lua_files)} 个 Lua 模块、{len(native_files)} 个原生 C 模块、"
-            f"{len(testkit_files)} 个测试工具模块，全部链接有效。"
+            f"{len(testkit_files)} 个测试工具模块，扫描 {scanned_lua} 个源码文件无 socket.bind 红线违规，全部链接有效。"
         )
     return errors
 
@@ -218,8 +245,6 @@ def run_audit() -> None:
                     if name and not name.startswith("_") and name not in IGNORED_FUNC_NAMES:
                         funcs_by_name[name].add(project)
                         func_locations[name].append(f"{rel_repo}:{lineno}")
-                if re.search(r"\bsocket\.bind\b", code_line):
-                    smells.append(f"[socket.bind 检查 (L-161)] {rel_repo}:{lineno}: {line.strip()}")
                 if re.search(r"\bio\.popen\s*\(", code_line):
                     smells.append(f"[阻塞 io.popen] {rel_repo}:{lineno}: {line.strip()}")
                 if re.search(r"\bos\.getenv\s*\(", code_line):

@@ -22,7 +22,7 @@ FORMAT_TARGETS := format format-changed check-format
 help:
 	@printf '%s\n' \
 		'  make build              构建模板及全部服务端运行镜像' \
-		'  make check-basic        格式检查和各项目容器内单元测试' \
+		'  make check-basic        格式检查、模板 SDK 自检和各项目容器内单元测试' \
 		'  make check              基础检查和容器内集成测试' \
 		'  make test-integration   容器内模板、项目与跨节点集成测试' \
 		'  make test-live          核对日常 Agent 版本并验证登录和历史分页' \
@@ -99,7 +99,9 @@ test-integration: dev-image
 	@$(MAKE) -C server_template DEV_IMAGE_DEP= test-integration
 	@$(MAKE) DEV_IMAGE_DEP= test-agent-gateway test-service-control
 
-check-basic: format-changed check-format test
+check-basic: format-changed check-format
+	@python3 "$(REPOSITORY)/.agents/skills/skynet-server-template/scripts/check_template_sdk.py"
+	@$(MAKE) test
 check: check-basic test-integration
 
 test-live:

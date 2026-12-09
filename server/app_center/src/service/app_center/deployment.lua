@@ -1,7 +1,7 @@
 local skynet = require("skynet")
 local crypt = require("skynet.crypt")
 local json = require("cjson")
-local unistd = require("posix.unistd")
+local process_runner = require("helper.process_runner")
 local config = require("etc.cfg")
 local Frame = require("network.frame")
 local rpc = require("rpc")
@@ -42,99 +42,37 @@ local function run_container(payload, timeout)
     local center_addr = (config.cluster.peers and config.cluster.peers.center)
         or ("127.0.0.1:" .. tostring(config.cluster.port))
     local env = {
-        "APP_PROJECT=" .. center.project,
-        "APP_CENTER_PORT=" .. tostring(config.cluster.port),
-        "APP_CENTER_ADDR=" .. center_addr,
-        "CORE_NAMESPACE=" .. (center.core_namespace or (center.project:gsub("_", "-") .. "-core")),
-        "APPS_NAMESPACE=" .. (center.apps_namespace or (center.project:gsub("_", "-") .. "-apps")),
-        "PATH=/usr/local/bin:/usr/bin:/bin",
+        APP_PROJECT = center.project,
+        APP_CENTER_PORT = tostring(config.cluster.port),
+        APP_CENTER_ADDR = center_addr,
+        CORE_NAMESPACE = center.core_namespace or (center.project:gsub("_", "-") .. "-core"),
+        APPS_NAMESPACE = center.apps_namespace or (center.project:gsub("_", "-") .. "-apps"),
+        PATH = "/usr/local/bin:/usr/bin:/bin",
     }
     if center.crane_insecure then
-        env[#env + 1] = "CRANE_INSECURE=1"
+        env.CRANE_INSECURE = "1"
     end
     if center.crane_platform then
-        env[#env + 1] = "CRANE_PLATFORM=" .. center.crane_platform
+        env.CRANE_PLATFORM = center.crane_platform
     end
     if center.app_storage_class then
-        env[#env + 1] = "APP_STORAGE_CLASS=" .. center.app_storage_class
+        env.APP_STORAGE_CLASS = center.app_storage_class
     end
     if center.app_volume_access_mode then
-        env[#env + 1] = "APP_VOLUME_ACCESS_MODE=" .. center.app_volume_access_mode
+        env.APP_VOLUME_ACCESS_MODE = center.app_volume_access_mode
     end
     if center.app_volume_size then
-        env[#env + 1] = "APP_VOLUME_SIZE=" .. center.app_volume_size
-    end
-    for _, passthrough in ipairs({
-        "HOME",
-        "KUBECONFIG",
-        "KUBERNETES_SERVICE_HOST",
-        "KUBERNETES_SERVICE_PORT",
-        "KUBERNETES_SERVICE_PORT_HTTPS",
-        "DOCKER_CONFIG",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-    }) do
-        local val = os.getenv(passthrough)
-        if val and val ~= "" then
-            env[#env + 1] = passthrough .. "=" .. val
-        end
+        env.APP_VOLUME_SIZE = center.app_volume_size
     end
     local deployer = center.deployer or "./deploy/k8s_deployer.lua"
-    local child = require("agent_process").spawn("../server_template/bin/process_launcher", ".",
-        { deployer, request.path, result.path }, env)
-    local child_guard <close> = setmetatable({ child = child }, {
-        __close = function(holder)
-            if holder.child then
-                if holder.child.terminate then pcall(holder.child.terminate, holder.child) end
-                pcall(holder.child.close, holder.child)
-                holder.child = nil
-            end
-        end,
+    local ok, _, _, status, timed_out = process_runner.exec_binary(deployer, { request.path, result.path }, {
+        skynet = skynet,
+        cwd = ".",
+        env = env,
+        timeout_ms = timeout * 10,
+        max_bytes = 64 * 1024,
     })
-    local readers = 0
-    if child.fds then
-        local socket = require("skynet.socket")
-        local out_fd, err_fd = child:fds()
-        local function drain(fd)
-            if not fd or fd < 0 then return end
-            local ok_bind, id = pcall(socket.bind, fd)
-            if not ok_bind or not id then
-                pcall(unistd.close, fd)
-                return
-            end
-            readers = readers + 1
-            skynet.fork(function()
-                pcall(function()
-                    while socket.read(id) do end
-                end)
-                pcall(socket.close, id)
-                pcall(unistd.close, fd)
-                readers = readers - 1
-            end)
-        end
-        drain(out_fd)
-        drain(err_fd)
-    end
-    local deadline, status = skynet.now() + timeout, child:poll()
-    while status == nil and skynet.now() < deadline do
-        skynet.sleep(1)
-        status = child:poll()
-    end
-    local timed_out = status == nil
-    if timed_out and child.terminate then
-        child:terminate()
-        -- 异步等待 launcher 走完 200ms 宽限期并退出，避免 child:close() 阻塞工作线程。
-        local reap_deadline = skynet.now() + 50
-        while status == nil and skynet.now() < reap_deadline do
-            skynet.sleep(1)
-            status = child:poll()
-        end
-    end
-    child_guard.child = nil
-    child:close()
-    local drain_deadline = skynet.now() + 20
-    while readers > 0 and skynet.now() < drain_deadline do skynet.sleep(1) end
-    assert(not timed_out and status == 0, timed_out and ("容器操作超时 " .. payload.action)
+    assert(ok, timed_out and ("容器操作超时 " .. payload.action)
         or ("容器进程异常退出 " .. payload.action .. " code=" .. tostring(status)))
     local raw = assert(fs.read_file(result.path, MAX_RESULT_BYTES))
     assert(#raw > 0, "容器操作无结果 " .. payload.action)
@@ -215,14 +153,13 @@ function Deployment.start(center, app)
             authdb = config.app_center.user_authdb,
         },
     })
-    local key = assert(started.key, "启动应用容器未返回注册凭据")
     local host = assert(type(started.host) == "string" and started.host ~= "" and started.host,
         "启动应用容器未返回应用主机地址")
-    if app.key ~= key or app.host ~= host then
+    if app.key ~= registration_key or app.host ~= host then
         app.address, app.endpoint, app.generation, app.last_seen = nil, nil, nil, nil
         app.count = 0
     end
-    app.key = key
+    app.key = registration_key
     app.host = host
     local deadline = skynet.now() + 6000
     while not app.address do

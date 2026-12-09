@@ -1,9 +1,6 @@
 local crypto = require("helper.crypto")
 local json = require("cjson")
 local names = require("k8s.names")
-if json.encode_escape_forward_slash then
-    json.encode_escape_forward_slash(false)
-end
 
 local M = {}
 
@@ -49,6 +46,16 @@ local function is_array(tbl)
     return count > 0 and count == max_idx
 end
 
+---按不转义斜杠的规则编码 JSON 字符串，避免在模块顶层修改 cjson 全局配置。
+---@param text string
+---@return string
+local function encode_json_string(text)
+    local encoded = json.encode(text):gsub("\\.", function(seq)
+        return seq == "\\/" and "/" or seq
+    end)
+    return encoded
+end
+
 ---生成键排序的确定性 JSON，确保同内容对象始终算出一致哈希。
 ---@param value any
 ---@return string
@@ -57,7 +64,10 @@ function M.canonical_json(value)
         return "null"
     end
     local tv = type(value)
-    if tv == "string" or tv == "number" or tv == "boolean" then
+    if tv == "string" then
+        return encode_json_string(value)
+    end
+    if tv == "number" or tv == "boolean" then
         return json.encode(value)
     end
     assert(tv == "table", "不支持的 canonical_json 值类型: " .. tv)
@@ -77,7 +87,7 @@ function M.canonical_json(value)
     local parts = {}
     for i = 1, #keys do
         local k = keys[i]
-        parts[i] = json.encode(k) .. ":" .. M.canonical_json(value[k])
+        parts[i] = encode_json_string(k) .. ":" .. M.canonical_json(value[k])
     end
     return "{" .. table.concat(parts, ",") .. "}"
 end

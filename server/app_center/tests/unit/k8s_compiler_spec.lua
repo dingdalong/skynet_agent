@@ -23,6 +23,7 @@ describe("k8s_compiler", function()
         }
         assert.are.equal(compiler.canonical_json(db_a), compiler.canonical_json(db_b))
         assert.is_truthy(compiler.canonical_json(db_a):find('"password":"p/w"', 1, true))
+        assert.are.equal('"a\\\\/b"', compiler.canonical_json("a\\/b"))
 
         local env_a = {
             APP_ID = "agent",
@@ -87,7 +88,6 @@ describe("k8s_compiler", function()
         assert.is_true(sec.immutable)
         assert.are.equal("app-" .. hash .. "-env-" .. env_hash, sec.metadata.name)
         assert.are.equal(env_hash, sec.metadata.labels["skynet.io/env-hash"])
-        assert.is_nil(sec.metadata.annotations)
 
         local pvc = compiler.pvc(opts)
         assert.are.equal("vol-" .. hash, pvc.metadata.name)
@@ -95,7 +95,6 @@ describe("k8s_compiler", function()
 
         local dep = compiler.deployment(opts)
         assert.are.equal("Recreate", dep.spec.strategy.type)
-        assert.is_nil(dep.spec.template.metadata.annotations)
         assert.are.equal(sec.metadata.name, dep.spec.template.spec.containers[1].envFrom[1].secretRef.name)
         assert.is_false(dep.spec.template.spec.automountServiceAccountToken)
         assert.are.equal(digest_img, dep.spec.template.spec.containers[1].image)

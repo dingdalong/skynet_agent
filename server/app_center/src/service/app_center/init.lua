@@ -277,7 +277,6 @@ function Center:_set(app, enabled)
     app.enabled = false
     self:_sync()
     if enabled then
-        AppCatalog.ensure_registration_key(self, app.app_id)
         Deployment.start(self, app)
     else
         Deployment.stop(self, app)

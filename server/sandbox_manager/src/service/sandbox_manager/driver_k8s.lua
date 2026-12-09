@@ -290,16 +290,7 @@ end
 ---@param spec table
 ---@return { pod_name: string, lease_hash: string, owner_uid: string, containers: table<string, string>, expected: table<string, boolean> }
 function K8sDriver:create_group(spec)
-    local owner = spec.owner
-    if not owner then
-        local resolved, state = self:resolve_app_owner(spec.app_id)
-        if state == "unknown" then
-            error("无法确认归属应用 Pod 状态，请重试", 0)
-        end
-        assert(resolved, "应用实例未就绪，无法创建沙盒")
-        owner = resolved
-        spec = setmetatable({ owner = owner }, { __index = spec })
-    end
+    local owner = assert(type(spec.owner) == "table" and spec.owner, "缺少归属应用 Pod 信息")
     local pod_name = names.sandbox_pod_name(spec.app_id, spec.lease_hash, crypto.random_hex(3))
     local manifest = K8sDriver.build_pod(self.project, self.apps_namespace, spec, pod_name)
 

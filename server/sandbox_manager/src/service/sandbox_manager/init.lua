@@ -17,6 +17,7 @@ local LeasePool = require("sandbox_manager.lease_pool")
 local K8sDriver = require("sandbox_manager.driver_k8s")
 
 local CANCEL_KILL_GRACE_TICKS = 300
+local PIPE_READ_BUDGET_BYTES = 1024 * 1024
 
 ---@class sandbox_manager.Service
 ---@field key string?
@@ -299,12 +300,14 @@ function SandboxManager:_run_exec(fd, auth)
 
     -- 非阻塞直读子进程管道并逐帧转发，避免 skynet.socket.bind 在 EOF 后将类型改为 HALFCLOSE_READ 引发 fd 双关。
     local function forward_pipe(pipe_fd, frame_kind)
-        while pipe_fd do
+        local read_bytes = 0
+        while pipe_fd and read_bytes < PIPE_READ_BUDGET_BYTES do
             local chunk, _, code = unistd.read(pipe_fd, 65536)
             if chunk == "" then
                 pcall(unistd.close, pipe_fd)
                 return nil
             elseif chunk then
+                read_bytes = read_bytes + #chunk
                 if not client_closed then
                     local pos = 1
                     while pos <= #chunk do
@@ -324,7 +327,7 @@ function SandboxManager:_run_exec(fd, auth)
                 return nil
             end
         end
-        return nil
+        return pipe_fd
     end
 
     -- 转发客户端发来的 kind=4 stdin 帧；若客户端提前断开则关闭 stdin 触发通道优雅取消。

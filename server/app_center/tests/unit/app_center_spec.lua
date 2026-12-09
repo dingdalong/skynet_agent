@@ -664,8 +664,8 @@ describe("应用中心审批与写入边界", function()
         assert.is_nil(persisted.registration_key)
     end)
 
-    it("沙盒策略按 epoch+revision 同步且停用仅推送撤回快照；老文档启动时自动补写 registration_key", function()
-        local calls, saved_docs = {}, {}
+    it("沙盒策略按 epoch+revision 同步，停用时推送撤回快照", function()
+        local calls = {}
         local scope = Scope.new({
             skynet = { now = function() return 100 end },
             ["app_center"] = false,
@@ -693,10 +693,6 @@ describe("应用中心审批与写入边界", function()
                     calls[#calls + 1] = { addr = addr, command = command, key = key, payload = payload }
                     return error_code.succ, true
                 end,
-                call_timeout = function(_, _, command, _, _, doc)
-                    if command == "replace_one" then saved_docs[#saved_docs + 1] = doc end
-                    return error_code.succ, 1
-                end,
             },
         })
         finally(function() scope:restore() end)
@@ -710,6 +706,7 @@ describe("应用中心审批与写入边界", function()
             _id = "agent",
             desired = true,
             sandbox_token = "tok-64",
+            registration_key = string.rep("a", 64),
             approved = {
                 name = "Agent",
                 image_id = "sha256:agent",
@@ -728,20 +725,15 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(expected_pvc, snap.apps.agent.volume_name)
         assert.is_nil(center:sandbox_policies({}, "k", "ep-1", 0))
 
-        -- 启动缺少 registration_key 的存量批准文档时自动补写并持久化
         center.apps.agent = { app_id = "agent", enabled = false }
         center:_set(center.apps.agent, true)
-        assert.are.equal(1, #saved_docs)
-        assert.is_string(center.documents.agent.registration_key)
-        assert.are.equal(64, #center.documents.agent.registration_key)
 
-        -- 停用仅推送撤回后的沙盒策略快照，不再发送 cleanup_app RPC（由 K8s ownerReferences GC 回收沙盒）
+        -- 停用时向 Sandbox Manager 推送撤回后的沙盒策略快照（沙盒 Pod 由 K8s ownerReferences GC 回收）。
         calls = {}
         center.documents.agent.desired = false
         center:_set(center.apps.agent, false)
         local saw_policy_push = false
         for _, item in ipairs(calls) do
-            assert.are_not.equal("cleanup_app", item.command)
             if item.addr == 88 and item.command == "update_policies" then
                 saw_policy_push = true
                 assert.is_nil(item.payload.apps.agent)

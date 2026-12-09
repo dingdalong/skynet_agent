@@ -253,19 +253,6 @@ function AppCatalog.remove(center, id)
     save(center, doc)
 end
 
-function AppCatalog.ensure_registration_key(center, id)
-    local doc = center.documents[id]
-    if not doc or doc.removed or not doc.approved then return nil end
-    if type(doc.registration_key) == "string" and #doc.registration_key == 64 then
-        return doc.registration_key
-    end
-    local updated = table.deep_copy(doc)
-    updated._id = updated._id or id
-    updated.registration_key = crypto.random_hex(32)
-    save(center, updated)
-    return updated.registration_key
-end
-
 function AppCatalog.can_set_enabled(doc)
     return doc.approved ~= nil and not doc.removed
 end

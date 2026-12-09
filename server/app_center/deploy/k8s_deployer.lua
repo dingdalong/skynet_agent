@@ -189,7 +189,6 @@ local function operate()
         assert(ok_sec_clean, "清理过期应用 Secret 失败: " .. tostring(err_sec_clean))
 
         return {
-            key = reg_key,
             host = compiler.app_host(app, apps_ns),
         }
     end

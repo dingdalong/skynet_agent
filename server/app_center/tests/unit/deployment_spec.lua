@@ -5,7 +5,7 @@ local Scope = require("testkit.modules")
 
 describe("应用容器操作", function()
     local root, files, spawned, warnings, scope, Deployment
-    local now_ticks, closed_sockets, closed_fds, next_fd, bind_fail_fd, spawn_override, sleep_hook
+    local now_ticks, exec_override, sleep_hook, fake_skynet
 
     before_each(function()
         root = os.tmpname()
@@ -13,32 +13,20 @@ describe("应用容器操作", function()
         assert(lfs.mkdir(root))
 
         files, spawned, warnings = {}, {}, {}
-        now_ticks, closed_sockets, closed_fds, next_fd = 100, {}, {}, 20
-        bind_fail_fd, spawn_override, sleep_hook = nil, nil, nil
+        now_ticks, exec_override, sleep_hook = 100, nil, nil
         local seq = 0
+        fake_skynet = {
+            now = function() return now_ticks end,
+            sleep = function(ticks)
+                now_ticks = now_ticks + (ticks or 1)
+                if sleep_hook then sleep_hook(ticks) end
+            end,
+        }
         scope = Scope.new({
-            skynet = {
-                now = function() return now_ticks end,
-                sleep = function(ticks)
-                    now_ticks = now_ticks + (ticks or 1)
-                    if sleep_hook then sleep_hook(ticks) end
-                end,
-                fork = function(fn) fn() end,
-            },
+            skynet = fake_skynet,
             ["skynet.crypt"] = {
                 randomkey = function() return "12345678" end,
                 hexencode = function() return "deadbeef01234567" end,
-            },
-            ["skynet.socket"] = {
-                bind = function(fd)
-                    if fd == bind_fail_fd then return nil, "bind failed" end
-                    return fd + 1000
-                end,
-                read = function() return nil end,
-                close = function(id) closed_sockets[#closed_sockets + 1] = id end,
-            },
-            ["posix.unistd"] = {
-                close = function(fd) closed_fds[#closed_fds + 1] = fd end,
             },
             rpc = {},
             log = {
@@ -61,26 +49,25 @@ describe("应用容器操作", function()
                     return file:read("a")
                 end,
             },
-            agent_process = {
-                spawn = function(launcher, cwd, argv, env)
-                    local req_file, res_file = argv[2], argv[3]
+            ["helper.process_runner"] = {
+                exec_binary = function(binary, args, opts)
+                    local req_file, res_file = args[1], args[2]
                     local req_handle <close> = assert(io.open(req_file, "rb"))
                     local raw = assert(req_handle:read("a"))
                     local req = json.decode(raw)
                     os.remove(req_file)
                     spawned[#spawned + 1] = {
-                        launcher = launcher,
-                        cwd = cwd,
-                        argv = argv,
-                        env = env,
+                        binary = binary,
+                        args = args,
+                        opts = opts,
                         req = req,
                     }
-                    if spawn_override then
-                        return spawn_override(req, res_file)
+                    if exec_override then
+                        return exec_override(req, res_file, opts)
                     end
                     local response
                     if req.action == "start" then
-                        response = { value = { key = req.registration_key or "reg-key-1", host = "127.0.0.1" } }
+                        response = { value = { host = "127.0.0.1" } }
                     elseif req.action == "stop" and req.wait_exit then
                         response = { value = { exit_code = 0 }, warning = "应用非正常退出 code=1" }
                     else
@@ -89,13 +76,7 @@ describe("应用容器操作", function()
                     local out <close> = assert(io.open(res_file, "wb"))
                     assert(out:write(json.encode(response)))
                     assert(out:flush())
-                    local out_fd, err_fd = next_fd, next_fd + 1
-                    next_fd = next_fd + 2
-                    return {
-                        fds = function() return out_fd, err_fd end,
-                        poll = function() return 0 end,
-                        close = function() end,
-                    }
+                    return true, "", "", 0, false
                 end,
             },
             ["etc.cfg"] = {
@@ -120,23 +101,21 @@ describe("应用容器操作", function()
         lfs.rmdir(root)
     end)
 
-    it("统一通过非阻塞子进程和临时请求文件传递容器操作，不再传递外挂清单路径", function()
+    it("统一通过 process_runner 和临时请求文件传递容器操作并透传 Skynet 上下文", function()
         assert.same({ running = false }, Deployment.manage({ app_id = "demo", image = "sha256:abc" }, "inspect"))
         assert.same({ running = false }, Deployment.manage({ app_id = "plain", image = "sha256:abc" }, "stop"))
 
-        assert.are.equal("../server_template/bin/process_launcher", spawned[1].launcher)
-        assert.are.equal("./deploy/k8s_deployer.lua", spawned[1].argv[1])
-        local env_map = {}
-        for _, entry in ipairs(spawned[1].env) do
-            local k, v = entry:match("^([^=]+)=(.*)$")
-            env_map[k] = v
-        end
-        assert.are.equal("skynet-test", env_map.APP_PROJECT)
-        assert.are.equal("18081", env_map.APP_CENTER_PORT)
-        assert.are.equal("127.0.0.1:18081", env_map.APP_CENTER_ADDR)
-        assert.are.equal("skynet-test-core", env_map.CORE_NAMESPACE)
-        assert.are.equal("skynet-test-apps", env_map.APPS_NAMESPACE)
-        assert.is_nil(env_map.COMPOSE_ANSI)
+        assert.are.equal("./deploy/k8s_deployer.lua", spawned[1].binary)
+        assert.are.equal(fake_skynet, spawned[1].opts.skynet)
+        assert.are.equal(".", spawned[1].opts.cwd)
+        assert.are.equal(45000, spawned[1].opts.timeout_ms)
+        assert.are.equal(64 * 1024, spawned[1].opts.max_bytes)
+        assert.are.equal("skynet-test", spawned[1].opts.env.APP_PROJECT)
+        assert.are.equal("18081", spawned[1].opts.env.APP_CENTER_PORT)
+        assert.are.equal("127.0.0.1:18081", spawned[1].opts.env.APP_CENTER_ADDR)
+        assert.are.equal("skynet-test-core", spawned[1].opts.env.CORE_NAMESPACE)
+        assert.are.equal("skynet-test-apps", spawned[1].opts.env.APPS_NAMESPACE)
+        assert.are.equal("/usr/local/bin:/usr/bin:/bin", spawned[1].opts.env.PATH)
         assert.same({
             action = "inspect",
             app_id = "demo",
@@ -148,15 +127,6 @@ describe("应用容器操作", function()
             image = "sha256:abc",
         }, spawned[2].req)
         for _, path in ipairs(files) do assert.is_nil(lfs.attributes(path)) end
-        assert.same({ 1020, 1021, 1022, 1023 }, closed_sockets)
-        assert.same({ 20, 21, 22, 23 }, closed_fds)
-    end)
-
-    it("socket.bind 失败时立即关闭底层 OS fd，不泄漏句柄", function()
-        bind_fail_fd = 20
-        assert.same({ running = false }, Deployment.manage({ app_id = "demo", image = "sha256:abc" }, "inspect"))
-        assert.same({ 1021 }, closed_sockets)
-        assert.same({ 20, 21 }, closed_fds)
     end)
 
     it("启动更换注册凭据时清空旧地址并等待新容器注册，同凭据直接复用并透传 deploy 与 settings", function()
@@ -227,51 +197,34 @@ describe("应用容器操作", function()
         assert.is_true(rotated.enabled)
     end)
 
-    it("包提取超时先异步回收子进程再按 extract_id 定向清理", function()
-        local terminated, reaped_before_close, closed = false, false, false
-        spawn_override = function(req, res_file)
-            local out_fd, err_fd = next_fd, next_fd + 1
-            next_fd = next_fd + 2
+    it("包提取超时按 extract_id 定向清理，非超时错误透出退出码", function()
+        exec_override = function(req, res_file)
             if req.action == "package" then
-                local polls_after_term = 0
-                return {
-                    fds = function() return out_fd, err_fd end,
-                    poll = function()
-                        if not terminated then return nil end
-                        polls_after_term = polls_after_term + 1
-                        if polls_after_term >= 2 then
-                            reaped_before_close = true
-                            return 143
-                        end
-                        return nil
-                    end,
-                    terminate = function() terminated = true end,
-                    close = function() closed = true end,
-                }
+                return false, "", "command timeout (200ms): ", 124, true
             end
             local out <close> = assert(io.open(res_file, "wb"))
             assert(out:write(json.encode({ value = {} })))
             assert(out:flush())
-            return {
-                fds = function() return out_fd, err_fd end,
-                poll = function() return 0 end,
-                close = function() end,
-            }
+            return true, "", "", 0, false
         end
 
         assert.has_error(function()
             Deployment.package({ app_id = "demo", image = "demo:v1" })
         end, "容器操作超时 package")
-        assert.is_true(terminated)
-        assert.is_true(reaped_before_close)
-        assert.is_true(closed)
         assert.are.equal(2, #spawned)
         assert.are.equal("package", spawned[1].req.action)
+        assert.are.equal(200, spawned[1].opts.timeout_ms)
         assert.are.equal("deadbeef01234567", spawned[1].req.extract_id)
         assert.are.equal("package-cleanup", spawned[2].req.action)
         assert.are.equal("demo", spawned[2].req.app_id)
         assert.are.equal("deadbeef01234567", spawned[2].req.extract_id)
-        assert.same({ 20, 21, 22, 23 }, closed_fds)
+
+        exec_override = function()
+            return false, "", "boom", 124, false
+        end
+        assert.has_error(function()
+            Deployment.manage({ app_id = "demo", image = "sha256:abc" }, "inspect")
+        end, "容器进程异常退出 inspect code=124")
     end)
 
     it("停用应用时传递 wait_exit，非 0 退出告警只记日志不抛错", function()
