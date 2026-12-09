@@ -21,6 +21,8 @@ spec:
       message: "沙盒 Pod 必须携带 skynet.io/role=sandbox 标签"
     - expression: "has(object.metadata.labels) && 'skynet.io/app-hash' in object.metadata.labels && object.metadata.labels['skynet.io/app-hash'].matches('^[0-9a-f]{12}$') && object.metadata.name.startsWith('sb-' + object.metadata.labels['skynet.io/app-hash'] + '-')"
       message: "沙盒 Pod 名称必须匹配 sb-<app-hash>- 前缀"
+    - expression: "has(object.metadata.labels) && 'skynet.io/app-hash' in object.metadata.labels && has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 && object.metadata.ownerReferences[0].apiVersion == 'v1' && object.metadata.ownerReferences[0].kind == 'Pod' && object.metadata.ownerReferences[0].name.startsWith('app-' + object.metadata.labels['skynet.io/app-hash'] + '-') && size(object.metadata.ownerReferences[0].uid) > 0"
+      message: "沙盒 Pod 必须且仅能绑定 1 个归属的 app-<app-hash>- 应用 Pod ownerReference"
     - expression: "(!has(object.spec.volumes) || object.spec.volumes.all(v, (has(v.emptyDir) && !has(v.persistentVolumeClaim)) || (has(v.persistentVolumeClaim) && !has(v.emptyDir) && v.persistentVolumeClaim.claimName == 'vol-' + object.metadata.labels['skynet.io/app-hash'])))"
       message: "沙盒 Pod 卷仅允许 emptyDir 或精确匹配 vol-<app-hash> 的 PVC"
     - expression: "(!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0)"

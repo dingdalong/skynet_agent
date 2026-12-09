@@ -190,6 +190,8 @@ function Deployment.start(center, app)
     local doc = center.documents[app.app_id]
     local database = doc and not doc.removed and doc.database
     assert(database, "应用专属数据库未就绪")
+    local registration_key = doc and not doc.removed and doc.registration_key
+    assert(type(registration_key) == "string" and #registration_key == 64, "应用注册凭据未就绪")
     local approved = doc and not doc.removed and doc.approved
     local deploy = approved and approved.deploy or nil
     local sandbox
@@ -202,6 +204,7 @@ function Deployment.start(center, app)
     local started = Deployment.manage(app, "start", {
         deploy = deploy,
         sandbox = sandbox,
+        registration_key = registration_key,
         app_env = AppEnvironment.resolve_env(deploy, doc and doc.settings),
         database = {
             host = config.database.host,

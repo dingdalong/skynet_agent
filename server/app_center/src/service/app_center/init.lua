@@ -83,7 +83,6 @@ function Center:_reconcile(id)
         local stopped = self:_change(app, false)
         if stopped.ret ~= error_code.succ then return stopped end
         if self.freezing then return end
-        self:_cleanup_sandboxes(id)
         Deployment.manage(app, "remove")
         if self.freezing then return end
         AppCatalog.purge_database(self, id)
@@ -218,14 +217,6 @@ function Center:sandbox_policies(_, key, epoch, revision)
     end
 end
 
-function Center:_cleanup_sandboxes(app_id)
-    if not self.sandbox_manager then return end
-    local ok, err = pcall(rpc.call_timeout, 3000, self.sandbox_manager, "cleanup_app", self.key, app_id)
-    if not ok then
-        log.failure("app_center", "cleanup_sandboxes app=" .. tostring(app_id), err)
-    end
-end
-
 function Center:_sync()
     self.revision = self.revision + 1
     if self.gateway then
@@ -286,10 +277,10 @@ function Center:_set(app, enabled)
     app.enabled = false
     self:_sync()
     if enabled then
+        AppCatalog.ensure_registration_key(self, app.app_id)
         Deployment.start(self, app)
     else
         Deployment.stop(self, app)
-        self:_cleanup_sandboxes(app.app_id)
     end
     app.transition, app.checked = nil, true
     self:_sync()

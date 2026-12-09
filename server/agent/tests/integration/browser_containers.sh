@@ -27,6 +27,7 @@ sha256_str() {
 }
 
 APP_HASH=$(sha256_str "agent" | cut -c1-12)
+APP_POD="app-${APP_HASH}-fake"
 PVC_NAME="vol-${APP_HASH}"
 tmp=$(mktemp -d)
 token=$(openssl rand -hex 32)
@@ -286,11 +287,12 @@ spec:
 apiVersion: v1
 kind: Pod
 metadata:
-  name: app-agent
+  name: ${APP_POD}
   namespace: ${APPS_NS}
   labels:
     skynet.io/role: app
     skynet.io/app: agent
+    skynet.io/app-hash: ${APP_HASH}
 spec:
   automountServiceAccountToken: false
   securityContext:
@@ -312,7 +314,7 @@ spec:
 YAML
 
 kctl -n "$CORE_NS" wait --for=condition=Ready pod/sandbox-manager --timeout=60s >/dev/null
-kctl -n "$APPS_NS" wait --for=condition=Ready pod/app-agent --timeout=60s >/dev/null
+kctl -n "$APPS_NS" wait --for=condition=Ready pod/${APP_POD} --timeout=60s >/dev/null
 
 SM_HOST="sandbox-manager.${CORE_NS}.svc"
 SM_PORT=18091
@@ -367,7 +369,7 @@ os.exit(code)
 
 sm_call() {
     hs_json=$1
-    kctl -n "$APPS_NS" exec -i pod/app-agent -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$hs_json" \
+    kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$hs_json" \
         ../server_template/bin/lua -e "$client_script"
 }
 
@@ -394,10 +396,10 @@ run_channel() {
 task() { run_channel "$1" "exec" "$2" false; }
 browser_task() { run_channel "$1" "browser" "$2" "${3:-false}"; }
 
-kctl -n "$APPS_NS" exec pod/app-agent -- sh -ec \
+kctl -n "$APPS_NS" exec pod/${APP_POD} -- sh -ec \
     "mkdir -p '/work/$dir_aa' '/work/$dir_bb'"
 
-kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c "cat > /work/$dir_aa/index.html" <<'HTML'
+kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c "cat > /work/$dir_aa/index.html" <<'HTML'
 <!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>子应用预览页</title></head>
@@ -418,7 +420,7 @@ kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c "cat > /work/$dir_aa/index.htm
 </html>
 HTML
 
-kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c "cat > /work/$dir_aa/big.html" <<'HTML'
+kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c "cat > /work/$dir_aa/big.html" <<'HTML'
 <!doctype html>
 <html>
 <body style="margin:0;overflow:hidden">
@@ -440,12 +442,12 @@ ctx.putImageData(img, 0, 0);
 </html>
 HTML
 
-kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c "cat > /work/$dir_aa/hang.html" <<'HTML'
+kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c "cat > /work/$dir_aa/hang.html" <<'HTML'
 <!doctype html>
 <html><body><script>setTimeout(() => { while (true) {} }, 50);</script></body></html>
 HTML
 
-kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c "cat > /work/$dir_aa/delayed.html" <<'HTML'
+kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c "cat > /work/$dir_aa/delayed.html" <<'HTML'
 <!doctype html>
 <html><body><script>
 setTimeout(() => {
@@ -458,7 +460,7 @@ setTimeout(() => {
 </script></body></html>
 HTML
 
-kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c "cat > /work/$dir_aa/preview_server.py" <<'PY'
+kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c "cat > /work/$dir_aa/preview_server.py" <<'PY'
 import http.server
 import socketserver
 
@@ -537,17 +539,22 @@ write_bin_hs=$(jq -cn --arg tok "$token" --arg lk "$dir_aa:project/$key_aa" --ar
 jq -c '{kind:"write_binary",path:"shots/noise.jpg",data_base64:.image_base64}' "$tmp/big_shot.json" \
     | sm_call "$write_bin_hs" \
     | jq -e --argjson expected "$big_bytes" '.ok == true and .path == "shots/noise.jpg" and .bytes == $expected' >/dev/null
-disk_bytes=$(kctl -n "$APPS_NS" exec pod/app-agent -- stat -c '%s' "/work/$dir_aa/shots/noise.jpg")
+disk_bytes=$(kctl -n "$APPS_NS" exec pod/${APP_POD} -- stat -c '%s' "/work/$dir_aa/shots/noise.jpg")
 test "$disk_bytes" = "$big_bytes"
 
 browser_task aa '{"kind":"browser","session_id":"s1","action":"screenshot","path":"shots/too-big.png"}' | jq -e '.ok == false and (.error | contains(".jpg"))' >/dev/null
 task aa '{"kind":"write_binary","path":"../escape.jpg","data_base64":"AQID"}' | jq -e '.ok == false' >/dev/null
-kctl -n "$APPS_NS" exec pod/app-agent -- ln -s /etc/passwd "/work/$dir_aa/shots/symlink.jpg"
+kctl -n "$APPS_NS" exec pod/${APP_POD} -- ln -s /etc/passwd "/work/$dir_aa/shots/symlink.jpg"
 task aa '{"kind":"write_binary","path":"shots/symlink.jpg","data_base64":"AQID"}' | jq -e '.ok == false and (.error | contains("符号链接"))' >/dev/null
 
-# 4. 校验同 Pod browser 容器安全加固、无 PVC 挂载与 daemon.sock
-kctl -n "$APPS_NS" get pod "$sb_pod" -o json | jq -e --arg hash "$APP_HASH" '
+# 4. 校验同 Pod browser 容器安全加固、ownerReferences 归属、无 PVC 挂载与 daemon.sock
+app_uid=$(kctl -n "$APPS_NS" get pod "$APP_POD" -o jsonpath='{.metadata.uid}')
+kctl -n "$APPS_NS" get pod "$sb_pod" -o json | jq -e --arg hash "$APP_HASH" --arg app_pod "$APP_POD" --arg app_uid "$app_uid" '
     (.metadata.name | startswith("sb-" + $hash + "-")) and
+    (.metadata.ownerReferences | length) == 1 and
+    .metadata.ownerReferences[0].kind == "Pod" and
+    .metadata.ownerReferences[0].name == $app_pod and
+    .metadata.ownerReferences[0].uid == $app_uid and
     .spec.automountServiceAccountToken == false and
     (.spec.containers | map(.name) | sort) == ["browser", "runner"] and
     (.spec.containers[] | select(.name == "browser") |
@@ -576,12 +583,12 @@ browser_task aa '{"kind":"browser","session_id":"s-hang","action":"navigate","ur
 browser_task aa '{"kind":"browser","session_id":"s-cancel","action":"navigate","url":"http://127.0.0.1:4173/delayed.html"}' | jq -e '.ok == true' >/dev/null
 cancel_hs=$(jq -cn --arg tok "$token" --arg lk "$dir_aa:project/$key_aa" --arg sp "$dir_aa" \
     '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,subpath:$sp,display_name:"demo",channel:"browser"}')
-printf '%s' '{"kind":"browser","session_id":"s-cancel","action":"click","selector":"#delayed-btn","timeout_ms":10000}' | kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c 'cat > /tmp/cancel.req'
-printf '%s\n' "$client_script" | kctl -n "$APPS_NS" exec -i pod/app-agent -- sh -c 'cat > /tmp/cancel_client.lua'
-cancel_pid=$(kctl -n "$APPS_NS" exec pod/app-agent -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$cancel_hs" sh -c "../server_template/bin/lua /tmp/cancel_client.lua </tmp/cancel.req >/tmp/cancel.out 2>&1 & echo \$!")
+printf '%s' '{"kind":"browser","session_id":"s-cancel","action":"click","selector":"#delayed-btn","timeout_ms":10000}' | kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c 'cat > /tmp/cancel.req'
+printf '%s\n' "$client_script" | kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c 'cat > /tmp/cancel_client.lua'
+cancel_pid=$(kctl -n "$APPS_NS" exec pod/${APP_POD} -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$cancel_hs" sh -c "../server_template/bin/lua /tmp/cancel_client.lua </tmp/cancel.req >/tmp/cancel.out 2>&1 & echo \$!")
 test -n "$cancel_pid"
 sleep 1
-kctl -n "$APPS_NS" exec pod/app-agent -- sh -c "kill $cancel_pid"
+kctl -n "$APPS_NS" exec pod/${APP_POD} -- sh -c "kill $cancel_pid"
 sleep 4
 hits=$(kctl -n "$APPS_NS" exec "$sb_pod" -c runner -- python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:4173/hit-count').read().decode())")
 test "$hits" = "0"

@@ -5,6 +5,7 @@ local socket = require("skynet.socket")
 local cluster = require("skynet.cluster")
 local errno = require("posix.errno")
 local unistd = require("posix.unistd")
+local process_runner = require("helper.process_runner")
 local nodes = require("network.nodes")
 local rpc = require("rpc")
 local error_code = require("error_code")
@@ -34,7 +35,6 @@ local SandboxManager = class()
 
 SandboxManager.commands = {
     update_policies = true,
-    cleanup_app = true,
 }
 
 function SandboxManager:ctor(options)
@@ -67,7 +67,6 @@ function SandboxManager:_install_policies(snapshot)
     self.policies = next_policies
     self.epoch = snapshot.epoch
     self.revision = snapshot.revision
-    self.lease_pool:reconcile_policies(next_policies)
     return true
 end
 
@@ -163,18 +162,6 @@ function SandboxManager:update_policies(_, key, snapshot)
     return self:_apply_policies(snapshot)
 end
 
----@param _ any
----@param key string
----@param app_id string
----@return boolean
-function SandboxManager:cleanup_app(_, key, app_id)
-    assert(key == self.key, "无效的集群凭据")
-    assert(type(app_id) == "string" and app_id ~= "", "应用 ID 无效")
-    self.policies[app_id] = nil
-    self.lease_pool:cleanup_app(app_id)
-    return true
-end
-
 ---@param fd integer
 ---@param addr string
 function SandboxManager:_accept(fd, addr)
@@ -254,6 +241,10 @@ function SandboxManager:_run_exec(fd, auth)
     )
 
     local out_fd, err_fd = child:fds()
+    local open_out = out_fd and out_fd >= 0 and out_fd or nil
+    local open_err = err_fd and err_fd >= 0 and err_fd or nil
+    if open_out then process_runner.set_nonblocking(open_out) end
+    if open_err then process_runner.set_nonblocking(open_err) end
     local in_fd = child:stdin_fd()
     local exec_done = false
     local client_closed = false
@@ -265,6 +256,19 @@ function SandboxManager:_run_exec(fd, auth)
             local target = in_fd
             in_fd = nil
             stdin_eof_sent = true
+            pcall(unistd.close, target)
+        end
+    end
+
+    local function close_outputs()
+        if open_out then
+            local target = open_out
+            open_out = nil
+            pcall(unistd.close, target)
+        end
+        if open_err then
+            local target = open_err
+            open_err = nil
             pcall(unistd.close, target)
         end
     end
@@ -281,6 +285,7 @@ function SandboxManager:_run_exec(fd, auth)
         __close = function()
             exec_done = true
             close_stdin()
+            close_outputs()
             pcall(child.close, child)
             finish_once()
         end,
@@ -292,42 +297,35 @@ function SandboxManager:_run_exec(fd, auth)
         pcall(socket.shutdown, fd)
     end)
 
-    local readers = 0
-    local function start_output_reader(os_fd, frame_kind)
-        if not os_fd or os_fd < 0 then return end
-        local ok_bind, sid = pcall(socket.bind, os_fd)
-        if not ok_bind or not sid then
-            pcall(unistd.close, os_fd)
-            return
-        end
-        readers = readers + 1
-        skynet.fork(function()
-            pcall(function()
-                while true do
-                    local chunk = socket.read(sid)
-                    if not chunk or chunk == "" then break end
-                    if not client_closed then
-                        local pos = 1
-                        while pos <= #chunk do
-                            local part = chunk:sub(pos, pos + 65535)
-                            local ok_w = pcall(socket.write, fd, Wire.encode_frame(frame_kind, part))
-                            if not ok_w then
-                                client_closed = true
-                                break
-                            end
-                            pos = pos + #part
+    -- 非阻塞直读子进程管道并逐帧转发，避免 skynet.socket.bind 在 EOF 后将类型改为 HALFCLOSE_READ 引发 fd 双关。
+    local function forward_pipe(pipe_fd, frame_kind)
+        while pipe_fd do
+            local chunk, _, code = unistd.read(pipe_fd, 65536)
+            if chunk == "" then
+                pcall(unistd.close, pipe_fd)
+                return nil
+            elseif chunk then
+                if not client_closed then
+                    local pos = 1
+                    while pos <= #chunk do
+                        local part = chunk:sub(pos, pos + 65535)
+                        local ok_w = pcall(socket.write, fd, Wire.encode_frame(frame_kind, part))
+                        if not ok_w then
+                            client_closed = true
+                            break
                         end
+                        pos = pos + #part
                     end
                 end
-            end)
-            pcall(socket.close, sid)
-            pcall(unistd.close, os_fd)
-            readers = readers - 1
-        end)
+            elseif code == errno.EAGAIN or code == errno.EWOULDBLOCK then
+                return pipe_fd
+            elseif code ~= errno.EINTR then
+                pcall(unistd.close, pipe_fd)
+                return nil
+            end
+        end
+        return nil
     end
-
-    start_output_reader(out_fd, Wire.KIND_STDOUT)
-    start_output_reader(err_fd, Wire.KIND_STDERR)
 
     -- 转发客户端发来的 kind=4 stdin 帧；若客户端提前断开则关闭 stdin 触发通道优雅取消。
     skynet.fork(function()
@@ -371,17 +369,24 @@ function SandboxManager:_run_exec(fd, auth)
 
     local exit_code = child:poll()
     while exit_code == nil do
+        open_out = forward_pipe(open_out, Wire.KIND_STDOUT)
+        open_err = forward_pipe(open_err, Wire.KIND_STDERR)
         skynet.sleep(1)
         exit_code = child:poll()
     end
 
     local drain_deadline = skynet.now() + 200
-    while readers > 0 and skynet.now() < drain_deadline do
-        skynet.sleep(1)
+    while (open_out or open_err) and skynet.now() < drain_deadline do
+        open_out = forward_pipe(open_out, Wire.KIND_STDOUT)
+        open_err = forward_pipe(open_err, Wire.KIND_STDERR)
+        if open_out or open_err then
+            skynet.sleep(1)
+        end
     end
 
     exec_done = true
     close_stdin()
+    close_outputs()
     pcall(child.close, child)
     finish_once()
 

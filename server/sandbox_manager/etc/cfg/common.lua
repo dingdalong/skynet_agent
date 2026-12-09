@@ -12,7 +12,6 @@ defaults.cluster = {
         [".sandbox_manager"] = {
             commands = {
                 update_policies = true,
-                cleanup_app = true,
             },
         },
     },

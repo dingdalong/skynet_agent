@@ -505,6 +505,27 @@ try {
     const agentHash = appHash("agent");
     const echoHash = appHash("echo");
     const agentPod = await until(() => getAppPod("agent"), "Agent Pod");
+    const agentPodUid = (
+        await kctl(
+            "-n",
+            appsNs,
+            "get",
+            "pod",
+            agentPod,
+            "-o",
+            "jsonpath={.metadata.uid}",
+        )
+    ).stdout.trim();
+    const validOwnerRefs = [
+        {
+            apiVersion: "v1",
+            kind: "Pod",
+            name: agentPod,
+            uid: agentPodUid,
+            controller: false,
+            blockOwnerDeletion: false,
+        },
+    ];
     const echoPod = await until(() => getAppPod("echo"), "Echo Pod");
     const echoPodIp = (
         await kctl(
@@ -578,6 +599,7 @@ try {
                 metadata: {
                     name: `sb-${agentHash}-badsec`,
                     labels: sandboxLabels,
+                    ownerReferences: validOwnerRefs,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -585,7 +607,9 @@ try {
                     volumes: [
                         {
                             name: "leak",
-                            secret: { secretName: `app-${agentHash}-runtime` },
+                            secret: {
+                                secretName: `app-${agentHash}-env-0000000000`,
+                            },
                         },
                     ],
                 },
@@ -600,6 +624,7 @@ try {
                 metadata: {
                     name: `sb-${agentHash}-badproj`,
                     labels: sandboxLabels,
+                    ownerReferences: validOwnerRefs,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -611,7 +636,7 @@ try {
                                 sources: [
                                     {
                                         secret: {
-                                            name: `app-${agentHash}-runtime`,
+                                            name: `app-${agentHash}-env-0000000000`,
                                         },
                                     },
                                 ],
@@ -633,6 +658,49 @@ try {
                         "skynet.io/app-hash": agentHash,
                         "skynet.io/role": "app",
                     },
+                    ownerReferences: validOwnerRefs,
+                },
+                spec: {
+                    automountServiceAccountToken: false,
+                    containers: [goodContainer],
+                },
+            },
+        ],
+        [
+            "missing-owner",
+            /ValidatingAdmissionPolicy|ownerReferences|denied|Forbidden/i,
+            {
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {
+                    name: `sb-${agentHash}-noowner`,
+                    labels: sandboxLabels,
+                },
+                spec: {
+                    automountServiceAccountToken: false,
+                    containers: [goodContainer],
+                },
+            },
+        ],
+        [
+            "wrong-owner",
+            /ValidatingAdmissionPolicy|ownerReferences|denied|Forbidden/i,
+            {
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {
+                    name: `sb-${agentHash}-badowner`,
+                    labels: sandboxLabels,
+                    ownerReferences: [
+                        {
+                            apiVersion: "v1",
+                            kind: "Pod",
+                            name: `app-${echoHash}-fake`,
+                            uid: agentPodUid,
+                            controller: false,
+                            blockOwnerDeletion: false,
+                        },
+                    ],
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -649,6 +717,7 @@ try {
                 metadata: {
                     name: `sb-${agentHash}-badpvc`,
                     labels: sandboxLabels,
+                    ownerReferences: validOwnerRefs,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -673,6 +742,7 @@ try {
                 metadata: {
                     name: `sb-${agentHash}-badtag`,
                     labels: sandboxLabels,
+                    ownerReferences: validOwnerRefs,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -694,6 +764,7 @@ try {
                 metadata: {
                     name: `sb-${agentHash}-badpriv`,
                     labels: sandboxLabels,
+                    ownerReferences: validOwnerRefs,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -719,6 +790,7 @@ try {
                 metadata: {
                     name: `sb-${agentHash}-badport`,
                     labels: sandboxLabels,
+                    ownerReferences: validOwnerRefs,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -974,6 +1046,17 @@ unistd.close(fd)
         return list.length > 0 ? list : false;
     }, "Agent 沙盒 Pod 启动");
     const sbPod = sbPods[0];
+    const sbPodObj = JSON.parse(
+        (await kctl("-n", appsNs, "get", "pod", sbPod, "-o", "json")).stdout,
+    );
+    assert.equal(
+        sbPodObj.metadata.ownerReferences?.length,
+        1,
+        "沙盒 Pod 必须有且仅有一个 ownerReference",
+    );
+    assert.equal(sbPodObj.metadata.ownerReferences[0].kind, "Pod");
+    assert.equal(sbPodObj.metadata.ownerReferences[0].name, agentPod);
+    assert.equal(sbPodObj.metadata.ownerReferences[0].uid, agentPodUid);
     const sbProbePy = `
 import socket, sys
 host, port = sys.argv[1], int(sys.argv[2])
@@ -1218,33 +1301,51 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         "强制安全审计全通过：VAP Pod/exec 拦截、Gateway 明文隔离、全出网 isBlockedIp、MongoDB 随机密码与 Landlock ABI 6",
     );
 
-    // 5. Secret 版本注解递增、沿用旧注册 key 与 ReplicaSet 自动重建恢复
-    const readSecretMeta = async () => {
+    // 5. 不可变内容哈希 Secret、沿用入库注册 key、ownerReferences GC 与 ReplicaSet 自动重建恢复
+    const readAppSecrets = async (hash) => {
         const raw = (
             await kctl(
                 "-n",
                 appsNs,
                 "get",
-                "secret",
-                `app-${agentHash}-runtime`,
+                "secrets",
+                "-l",
+                `skynet.io/app-hash=${hash}`,
                 "-o",
                 "json",
             )
         ).stdout;
-        const doc = JSON.parse(raw);
+        return JSON.parse(raw).items || [];
+    };
+    const readSingleAppSecret = async (hash) => {
+        const items = await readAppSecrets(hash);
+        assert.equal(
+            items.length,
+            1,
+            `应用 ${hash} 应仅保留 1 份当前 Secret，实际=${items.map((x) => x.metadata.name).join(",")}`,
+        );
+        const doc = items[0];
         return {
-            rev: doc.metadata.annotations["skynet.io/runtime-revision"],
+            name: doc.metadata.name,
+            envHash: doc.metadata.labels["skynet.io/env-hash"],
+            immutable: doc.immutable === true,
             key: Buffer.from(doc.data.APP_REGISTRATION_KEY, "base64").toString(
                 "utf8",
             ),
+            data: doc.data || {},
         };
     };
-    const sec1 = await readSecretMeta();
-    assert.equal(sec1.rev, "1");
+    const sec1 = await readSingleAppSecret(agentHash);
+    assert.equal(sec1.immutable, true, "应用 Secret 应标记 immutable: true");
+    assert.equal(sec1.name, `app-${agentHash}-env-${sec1.envHash}`);
     assert.equal(sec1.key.length, 64);
 
-    // 删除 Agent Pod，验证 ReplicaSet 重建且自动恢复路由（沿用原注册 key，不递增版本号）
+    // 删除 Agent Pod，验证 ownerReferences GC 自动回收旧沙盒 Pod、ReplicaSet 重建并自动恢复路由（Secret 名与注册 key 不变）
     await kctl("-n", appsNs, "delete", "pod", agentPod, "--wait=true");
+    await until(
+        async () => (await getSandboxPods("agent")).length === 0,
+        "应用 Pod 删除后 ownerReferences GC 回收旧沙盒 Pod",
+    );
     await until(async () => {
         const p = await getAppPod("agent");
         return p && p !== agentPod ? p : false;
@@ -1253,25 +1354,29 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         async () => (await admin.send("AgentSnapshotReq")).ret === 1,
         "ReplicaSet 重建后 Agent 自动恢复路由",
     );
-    const secAfterRestart = await readSecretMeta();
-    assert.equal(secAfterRestart.key, sec1.key, "重建后应沿用原注册 key");
+    const secAfterRestart = await readSingleAppSecret(agentHash);
+    assert.equal(secAfterRestart.key, sec1.key, "重建后应沿用入库注册 key");
     assert.equal(
-        secAfterRestart.rev,
-        "1",
-        "无配置变更不应递增 runtime-revision",
+        secAfterRestart.name,
+        sec1.name,
+        "无配置变更不应生成新哈希 Secret",
     );
 
-    // 修改 settings 后验证 Secret 版本注解递增为 2 且同步到 Deployment Pod 模板
+    // 修改 settings 后验证生成新的不可变哈希 Secret、清理旧 Secret 并同步 Deployment secretRef
     const setRes = await admin.send("AppCenterSettingsSetReq", {
         app_id: "agent",
         settings: [{ key: "AGENT_STORAGE_LIMIT_MIB", value: "2048" }],
     });
     assert.equal(setRes.ret, 1);
-    await until(
-        async () => (await readSecretMeta()).rev === "2",
-        "修改 settings 后 Secret runtime-revision 递增至 2",
-    );
-    const depRev = (
+    const sec2 = await until(async () => {
+        const items = await readAppSecrets(agentHash);
+        if (items.length !== 1 || items[0].metadata.name === sec1.name) {
+            return false;
+        }
+        return readSingleAppSecret(agentHash);
+    }, "修改 settings 后切换为新哈希 Secret 并清理旧 Secret");
+    assert.equal(sec2.immutable, true);
+    const depSecRef = (
         await kctl(
             "-n",
             appsNs,
@@ -1279,22 +1384,21 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
             "deployment",
             `app-${agentHash}`,
             "-o",
-            "jsonpath={.spec.template.metadata.annotations.skynet\\.io/runtime-revision}",
+            "jsonpath={.spec.template.spec.containers[0].envFrom[0].secretRef.name}",
         )
     ).stdout.trim();
     assert.equal(
-        depRev,
-        "2",
-        "Deployment 注解未与 Secret runtime-revision 同步",
+        depSecRef,
+        sec2.name,
+        "Deployment secretRef 未切换到新哈希 Secret",
     );
     await until(
         async () => (await admin.send("AgentSnapshotReq")).ret === 1,
         "settings 更新滚动后 Agent 重新上线",
     );
-    const sec2 = await readSecretMeta();
     assert.equal(sec2.key, sec1.key, "更新 settings 应沿用现存注册 key");
 
-    // 5b. Secret 整份覆盖写入：清空无默认值的非必填参数后，Secret 与 Pod 环境变量均彻底移除该键；参数不变连启两次版本不变
+    // 5b. 不可变内容哈希 Secret：参数不变连启两次 Secret 名不变；清空无默认值的非必填参数后，新 Secret 与 Pod 环境变量均彻底移除该键
     const echoOptPushTag = `${pushRegistry}/${project}-echo-opt:test`;
     const echoOptRef = `${registry}/${project}-echo-opt:test`;
     const buildOpt = docker("build", "-t", echoOptPushTag, "-");
@@ -1312,33 +1416,16 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         ).ret,
         1,
     );
-    const readEchoSecret = async () => {
-        const raw = (
-            await kctl(
-                "-n",
-                appsNs,
-                "get",
-                "secret",
-                `app-${echoHash}-runtime`,
-                "-o",
-                "json",
-            )
-        ).stdout;
-        const doc = JSON.parse(raw);
-        return {
-            rev: doc.metadata.annotations["skynet.io/runtime-revision"],
-            data: doc.data || {},
-        };
-    };
-    await until(async () => {
-        const sec = await readEchoSecret();
-        return (
-            sec.data.OPTIONAL_NOTE &&
+    const echoSecBefore = await until(async () => {
+        const items = await readAppSecrets(echoHash);
+        if (items.length !== 1) return false;
+        const sec = await readSingleAppSecret(echoHash);
+        return sec.data.OPTIONAL_NOTE &&
             Buffer.from(sec.data.OPTIONAL_NOTE, "base64").toString("utf8") ===
                 "must-vanish"
-        );
+            ? sec
+            : false;
     }, "Echo 写入可选参数 OPTIONAL_NOTE");
-    const echoRevBefore = (await readEchoSecret()).rev;
     await until(async () => {
         const pod = await getAppPod("echo");
         if (!pod) return false;
@@ -1357,7 +1444,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         return val === "must-vanish";
     }, "Echo Pod 注入 OPTIONAL_NOTE");
 
-    // 参数不变停启一次，runtime-revision 不应递增
+    // 参数不变停启一次，Secret 哈希名不应变化
     assert.equal(
         (
             await admin.send("AppCenterSetReq", {
@@ -1386,12 +1473,12 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         "Echo 无参数变更重启就绪",
     );
     assert.equal(
-        (await readEchoSecret()).rev,
-        echoRevBefore,
-        "参数不变连续启动两次 runtime-revision 不应递增",
+        (await readSingleAppSecret(echoHash)).name,
+        echoSecBefore.name,
+        "参数不变连续启动两次 Secret 名不应变化",
     );
 
-    // 清空非必填参数后，Secret 与新 Pod 环境变量中都不得残留该键
+    // 清空非必填参数后，切换为新哈希 Secret 且新 Secret 与 Pod 环境变量中都不得残留该键
     assert.equal(
         (
             await admin.send("AppCenterSettingsSetReq", {
@@ -1401,12 +1488,16 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         ).ret,
         1,
     );
-    const expectedClearedRev = String(Number(echoRevBefore) + 1);
-    await until(
-        async () => (await readEchoSecret()).rev === expectedClearedRev,
-        "清空 OPTIONAL_NOTE 后 Echo Secret 版本递增",
-    );
-    const echoSecAfter = await readEchoSecret();
+    const echoSecAfter = await until(async () => {
+        const items = await readAppSecrets(echoHash);
+        if (
+            items.length !== 1 ||
+            items[0].metadata.name === echoSecBefore.name
+        ) {
+            return false;
+        }
+        return readSingleAppSecret(echoHash);
+    }, "清空 OPTIONAL_NOTE 后 Echo 切换为新哈希 Secret 并清理旧 Secret");
     assert.equal(
         Object.prototype.hasOwnProperty.call(
             echoSecAfter.data,
@@ -1434,7 +1525,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     }, "清空 OPTIONAL_NOTE 后新 Pod 环境变量中不存在该键");
 
     console.log(
-        "Secret 整份覆盖删键、runtime-revision 同步、沿用旧注册 key 与 ReplicaSet 自动恢复通过",
+        "不可变哈希 Secret 删键、ownerReferences GC、沿用入库注册 key 与 ReplicaSet 自动恢复通过",
     );
 
     // 6. 验证 control.sh hotfix (基于 kubectl cp)
@@ -1566,7 +1657,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     for (const [kind, nameOrSel, isSel] of [
         ["deployment", `app-${agentHash}`, false],
         ["service", `app-${agentHash}`, false],
-        ["secret", `app-${agentHash}-runtime`, false],
+        ["secret", `skynet.io/app-hash=${agentHash}`, true],
         ["pvc", `vol-${agentHash}`, false],
         ["pods", `skynet.io/app=agent`, true],
         ["networkpolicy", `skynet.io/app-hash=${agentHash}`, true],

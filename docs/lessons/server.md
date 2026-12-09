@@ -156,9 +156,9 @@ Verified · Seen: 1× (2026-12-08)
 
 <a id="l-158"></a>
 
-### L-158 K8s `apply --server-side` 写 `Secret.stringData` 删不掉旧键，须整份 `replace`
+### L-158 K8s `apply --server-side` 写 `Secret.stringData` 删不掉旧键，宜用不可变内容哈希 Secret
 
-`kubectl apply --server-side` 传入 `stringData` 时，API Server 会将其转为 `data` 但不会自动清理此前写入而本次未声明的旧键，导致清空非必填运行参数后旧环境变量仍残留在 Secret 与 Pod 中。写 Secret 须改为不存在时 `create`、已存在时整份 `replace`，并在端到端验收清空参数后检查 Secret 与 Pod 环境变量。 [kubectl.lua](../../server/server_template/src/lualib/k8s/kubectl.lua)、[k8s_deployer.lua](../../server/app_center/deploy/k8s_deployer.lua)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+`kubectl apply --server-side` 传入 `stringData` 时，API Server 会将其转为 `data` 但不会自动清理此前写入而本次未声明的旧键，导致清空非必填运行参数后旧环境变量仍残留在 Secret 与 Pod 中。应采用按确定性排序内容哈希命名的 `immutable: true` Secret（`app-<hash>-env-<sha256_10>`），不存在时 `create`、变更时切换 Deployment `secretRef` 触发重建并按 `skynet.io/env-hash!=<当前值>` 清理旧 Secret，并在端到端验收清空参数后检查 Secret 与 Pod 环境变量。 [k8s_compiler.lua](../../server/app_center/src/lualib/k8s_compiler.lua)、[k8s_deployer.lua](../../server/app_center/deploy/k8s_deployer.lua)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
 
 Verified · Seen: 1× (2026-12-09)
 
@@ -166,6 +166,14 @@ Verified · Seen: 1× (2026-12-09)
 
 ### L-159 沙盒内存租约池须防锁提前删除、瞬时查询误杀与删除失败分叉
 
-在协程锁退出后无条件 `locks[hash] = nil` 会令排队中的请求与新请求分持两把锁并发建出重复 Pod，将 API 瞬时超时当成 Pod 死亡会误杀在途沙盒，删除失败直接清表则遗留孤儿 Pod。须采用锁引用计数、三态状态查询（`alive`/`dead`/`unknown`）、按租约标签删除并留表 `doomed` 重试以及应用代际号校验。 [lease_pool.lua](../../server/sandbox_manager/src/service/sandbox_manager/lease_pool.lua)、[driver_k8s.lua](../../server/sandbox_manager/src/service/sandbox_manager/driver_k8s.lua)、[lease_pool_spec.lua](../../server/sandbox_manager/tests/unit/lease_pool_spec.lua)
+在协程锁退出后无条件 `locks[hash] = nil` 会令排队中的请求与新请求分持两把锁并发建出重复 Pod，将 API 瞬时超时当成 Pod 死亡会误杀在途沙盒，删除失败直接清表则遗留孤儿 Pod。须采用锁引用计数、三态状态查询（`alive`/`dead`/`unknown`）、按租约标签删除并留表 `doomed` 重试，并用应用 Pod `ownerReferences`（配合 `skynet.io/owner-uid` 校验）将跨应用生命周期回收交给 K8s GC。 [lease_pool.lua](../../server/sandbox_manager/src/service/sandbox_manager/lease_pool.lua)、[driver_k8s.lua](../../server/sandbox_manager/src/service/sandbox_manager/driver_k8s.lua)、[lease_pool_spec.lua](../../server/sandbox_manager/tests/unit/lease_pool_spec.lua)
+
+Verified · Seen: 1× (2026-12-09)
+
+<a id="l-161"></a>
+
+### L-161 禁止在 Skynet 服务中对子进程管道调用 `skynet.socket.bind(fd)`
+
+Skynet `socket_server.c` 的 `bind_socket` 将 fd 标为 `SOCKET_TYPE_BIND` 以跳过 `force_close` 里的 `close(fd)`，但管道收到 EOF 时 `forward_message_tcp` 调用 `close_read` 会把类型改写为 `SOCKET_TYPE_HALFCLOSE_READ`，后续 `socket.close(sid)` 触发 `force_close` 仍会执行 `close(s->fd)`；此时若 Lua 再调用 `unistd.close(fd)` 就会双关并误杀并发连接（报 `close socket:: Bad file descriptor` / `invalid socket` / 对端 `SIGPIPE` 141），而不调用又会在纯 `EPOLLHUP` 路径泄漏 fd。Skynet 内读取外部子进程管道须设为 `O_NONBLOCK` 直接用 `unistd.read` 配合 `skynet.sleep(1)` 排空，并由 `<close>` 守卫单次关闭。 [process_runner.lua](../../server/server_template/src/lualib/helper/process_runner.lua)、[init.lua](../../server/sandbox_manager/src/service/sandbox_manager/init.lua)
 
 Verified · Seen: 1× (2026-12-09)

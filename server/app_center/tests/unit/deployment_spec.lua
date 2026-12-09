@@ -80,7 +80,7 @@ describe("应用容器操作", function()
                     end
                     local response
                     if req.action == "start" then
-                        response = { value = { key = "reg-key-1", host = "127.0.0.1" } }
+                        response = { value = { key = req.registration_key or "reg-key-1", host = "127.0.0.1" } }
                     elseif req.action == "stop" and req.wait_exit then
                         response = { value = { exit_code = 0 }, warning = "应用非正常退出 code=1" }
                     else
@@ -174,26 +174,29 @@ describe("应用容器操作", function()
                 templates = {},
             },
         }
+        local reg_key = string.rep("1", 64)
         local center = {
             freezing = false,
             documents = {
                 demo = {
                     approved = { deploy = deploy },
                     settings = { TOKEN = "s$1" },
+                    registration_key = reg_key,
                     sandbox_token = "sb-token-hex",
                     database = { name = "app_db", username = "app_db", password = "secret" },
                 },
             },
         }
-        local reused = { app_id = "demo", image = "sha256:abc", key = "reg-key-1", host = "127.0.0.1", address = 99 }
+        local reused = { app_id = "demo", image = "sha256:abc", key = reg_key, host = "127.0.0.1", address = 99 }
         Deployment.start(center, reused)
         assert.are.equal(1, #spawned)
         assert.are.equal("start", spawned[1].req.action)
+        assert.are.equal(reg_key, spawned[1].req.registration_key)
         assert.are.equal("secret", spawned[1].req.database.password)
         assert.same({ NOTE = "default-note", TOKEN = "s$1" }, spawned[1].req.app_env)
         assert.same({ addr = "127.0.0.1:18091", token = "sb-token-hex" }, spawned[1].req.sandbox)
         assert.are.equal("/work", spawned[1].req.deploy.volume_mount_path)
-        assert.are.equal("reg-key-1", reused.key)
+        assert.are.equal(reg_key, reused.key)
         assert.are.equal("127.0.0.1", reused.host)
         assert.are.equal(99, reused.address)
         assert.is_true(reused.enabled)
@@ -219,7 +222,7 @@ describe("应用容器操作", function()
         end
         Deployment.start(center, rotated)
         assert.are.equal(1, waited)
-        assert.are.equal("reg-key-1", rotated.key)
+        assert.are.equal(reg_key, rotated.key)
         assert.are.equal(123, rotated.address)
         assert.is_true(rotated.enabled)
     end)

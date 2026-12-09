@@ -5,7 +5,6 @@ package.path = "./?.lua;./src/lualib/?.lua;./src/lualib/?/init.lua;./src/service
     .. "../server_template/src/lualib/?.lua;../server_template/src/lualib/?/init.lua;"
     .. "../server_template/src/lualib/base/?.lua;" .. package.path
 
-local crypto = require("helper.crypto")
 local json = require("cjson")
 local time = require("posix.time")
 local Frame = require("network.frame")
@@ -36,12 +35,6 @@ local function apply_one(ns, obj)
         field_manager = "skynet-app-center",
     })
     assert(ok, string.format("下发 %s/%s 失败: %s", tostring(obj.kind), tostring(obj.metadata.name), tostring(stderr)))
-end
-
-local function write_secret(ns, obj, exists)
-    local fn = exists and kubectl.replace or kubectl.create
-    local ok, _, stderr = fn(ns, json.encode(obj), { timeout_ms = 15000 })
-    assert(ok, string.format("写入 Secret/%s 失败: %s", tostring(obj.metadata.name), tostring(stderr)))
 end
 
 local function wait_pods_gone(ns, selector, timeout_ms)
@@ -93,7 +86,6 @@ local function operate()
 
     local app_hash = compiler.app_hash(app)
     local app_name = compiler.app_name(app)
-    local secret_name = compiler.secret_name(app)
     local pvc_name = compiler.pvc_name(app)
 
     if action == "inspect" then
@@ -108,18 +100,11 @@ local function operate()
 
     if action == "start" then
         local database = assert(type(req.database) == "table" and req.database, "缺少应用数据库配置")
+        local reg_key = assert(type(req.registration_key) == "string" and #req.registration_key == 64
+            and req.registration_key, "缺少应用注册凭据")
         local deploy = type(req.deploy) == "table" and req.deploy or {}
         local center_addr = os.getenv("APP_CENTER_ADDR")
             or ("127.0.0.1:" .. assert(os.getenv("APP_CENTER_PORT"), "缺少 APP_CENTER_ADDR"))
-
-        -- 沿用现存 Secret 中的 APP_REGISTRATION_KEY 与 runtime-revision；内容变更时递增版本号并同步至 Deployment。
-        local existing_secret, sec_err = kubectl.get_json(apps_ns, "secret", secret_name, { timeout_ms = 15000 })
-        if not existing_secret and sec_err ~= "not_found" then
-            error("读取现存应用 Secret 失败: " .. tostring(sec_err))
-        end
-        local current_env, current_rev = compiler.decode_secret(existing_secret)
-        local reg_key = (type(current_env.APP_REGISTRATION_KEY) == "string" and #current_env.APP_REGISTRATION_KEY == 64)
-            and current_env.APP_REGISTRATION_KEY or crypto.random_hex(32)
 
         local desired_env = {
             APP_ID = app,
@@ -135,20 +120,10 @@ local function operate()
         for key, value in pairs(app_env) do
             desired_env[key] = value
         end
-        desired_env.APP_DATABASE_CONFIG = json.encode(database)
+        desired_env.APP_DATABASE_CONFIG = compiler.canonical_json(database)
 
-        local next_rev = current_rev
-        local secret_needs_write = existing_secret == nil or current_rev < 1
-            or compiler.secret_changed(current_env, desired_env, database)
-        if secret_needs_write then
-            next_rev = math.max(1, current_rev + 1)
-            if existing_secret == nil then
-                next_rev = 1
-            end
-        else
-            -- 保持现有数据库配置序列化一致，避免无意义变更。
-            desired_env.APP_DATABASE_CONFIG = current_env.APP_DATABASE_CONFIG
-        end
+        local env_hash = compiler.env_hash(desired_env)
+        local env_secret_name = compiler.env_secret_name(app, env_hash)
 
         local compile_opts = {
             project = project,
@@ -158,7 +133,8 @@ local function operate()
             apps_namespace = apps_ns,
             deploy = deploy,
             env = desired_env,
-            runtime_revision = next_rev,
+            env_hash = env_hash,
+            env_secret_name = env_secret_name,
             storage_class = os.getenv("APP_STORAGE_CLASS"),
             volume_access_mode = os.getenv("APP_VOLUME_ACCESS_MODE") or "ReadWriteOnce",
             volume_size = os.getenv("APP_VOLUME_SIZE") or "10Gi",
@@ -175,8 +151,14 @@ local function operate()
             end
         end
 
-        if secret_needs_write then
-            write_secret(apps_ns, compiler.runtime_secret(compile_opts), existing_secret ~= nil)
+        -- Secret 按内容哈希命名且声明 immutable: true，内容不变直接复用，变更则新建并由 Deployment 切换引用。
+        local existing_secret, sec_err = kubectl.get_json(apps_ns, "secret", env_secret_name, { timeout_ms = 15000 })
+        if not existing_secret then
+            assert(sec_err == "not_found", "查询应用 Secret 失败: " .. tostring(sec_err))
+            local ok_sec, _, err_sec = kubectl.create(apps_ns, json.encode(compiler.runtime_secret(compile_opts)), {
+                timeout_ms = 15000,
+            })
+            assert(ok_sec, string.format("创建 Secret/%s 失败: %s", env_secret_name, tostring(err_sec)))
         end
         apply_one(apps_ns, compiler.app_service(compile_opts))
         apply_one(apps_ns, compiler.app_network_policy(compile_opts))
@@ -200,6 +182,12 @@ local function operate()
 
         apply_one(apps_ns, compiler.deployment(compile_opts))
 
+        local ok_sec_clean, err_sec_clean = kubectl.delete(apps_ns, "secret", nil, {
+            selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/env-hash!=" .. env_hash,
+            timeout_ms = 15000,
+        })
+        assert(ok_sec_clean, "清理过期应用 Secret 失败: " .. tostring(err_sec_clean))
+
         return {
             key = reg_key,
             host = compiler.app_host(app, apps_ns),
@@ -220,33 +208,14 @@ local function operate()
     end
 
     if action == "remove" then
-        local ok_d, err_d = kubectl.delete(apps_ns, "deployment", app_name, { timeout_ms = 30000 })
-        assert(ok_d, "删除应用 Deployment 失败: " .. tostring(err_d))
-        assert(wait_pods_gone(apps_ns, "skynet.io/role=app,skynet.io/app=" .. app, 25000),
-            "等待应用 Pod 退出超时")
-
-        local ok_sb, err_sb = kubectl.delete(apps_ns, "pod", nil, {
-            selector = "skynet.io/role=sandbox,skynet.io/app=" .. app,
-            grace_period = 2,
-            timeout_ms = 30000,
-        })
-        assert(ok_sb, "删除应用沙盒 Pod 失败: " .. tostring(err_sb))
-        assert(wait_pods_gone(apps_ns, "skynet.io/role=sandbox,skynet.io/app=" .. app, 25000),
-            "等待应用沙盒 Pod 退出超时")
-
-        local ok_pvc, err_pvc = kubectl.delete(apps_ns, "pvc", pvc_name, { timeout_ms = 30000 })
-        assert(ok_pvc, "删除应用 PVC 失败: " .. tostring(err_pvc))
-
-        local ok_svc, err_svc = kubectl.delete(apps_ns, "service", app_name, { timeout_ms = 15000 })
-        assert(ok_svc, "删除应用 Service 失败: " .. tostring(err_svc))
-        local ok_sec, err_sec = kubectl.delete(apps_ns, "secret", secret_name, { timeout_ms = 15000 })
-        assert(ok_sec, "删除应用 Secret 失败: " .. tostring(err_sec))
-
-        local ok_np, err_np = kubectl.delete(apps_ns, "networkpolicy", nil, {
+        -- 沙盒 Pod 经 ownerReferences 随应用 Pod 回收，PVC 保护机制会等待所有挂载 Pod 退出后再释放卷。
+        local ok_del, err_del = kubectl.delete(apps_ns, "deployment,service,secret,networkpolicy,pvc", nil, {
             selector = "skynet.io/app-hash=" .. app_hash,
-            timeout_ms = 15000,
+            wait = true,
+            timeout = "90s",
+            timeout_ms = 95000,
         })
-        assert(ok_np, "删除应用网络策略失败: " .. tostring(err_np))
+        assert(ok_del, "删除应用 K8s 资源失败: " .. tostring(err_del))
         return { exit_code = 0 }
     end
 

@@ -62,6 +62,11 @@ end
 ---@return table manifest
 function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
     local app_id = assert(spec.app_id, "缺少 app_id")
+    local owner = assert(type(spec.owner) == "table" and spec.owner, "缺少归属应用 Pod 信息")
+    local owner_prefix = names.app_name(app_id) .. "-"
+    assert(type(owner.name) == "string" and owner.name:sub(1, #owner_prefix) == owner_prefix,
+        "沙盒归属应用 Pod 名称无效: " .. tostring(owner.name))
+    assert(type(owner.uid) == "string" and owner.uid ~= "", "沙盒归属应用 Pod UID 无效")
     local pvc_name = names.pvc_name(app_id)
     local ports_csv = format_egress_ports(spec)
 
@@ -150,6 +155,7 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
         ["skynet.io/sandbox-manager"] = project,
         ["skynet.io/sandbox-template"] = tostring(spec.template_name or "workspace"),
         ["skynet.io/sandbox-lease"] = tostring(spec.lease_hash or ""),
+        ["skynet.io/owner-uid"] = owner.uid,
     })
 
     return {
@@ -161,6 +167,16 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
             labels = labels,
             annotations = {
                 ["skynet.io/project-name"] = tostring(spec.display_name or ""),
+            },
+            ownerReferences = {
+                {
+                    apiVersion = "v1",
+                    kind = "Pod",
+                    name = owner.name,
+                    uid = owner.uid,
+                    controller = false,
+                    blockOwnerDeletion = false,
+                },
             },
         },
         spec = {
@@ -238,19 +254,52 @@ function K8sDriver:cleanup_orphans()
     }))
 end
 
+---查找应用当前运行中的主 Pod（作为沙盒 Pod 的 ownerReference 归属对象）。
 ---@param app_id string
-function K8sDriver:cleanup_app(app_id)
-    local selector = "skynet.io/sandbox-manager=" .. self.project .. ",skynet.io/app=" .. app_id
-    kubectl.delete(self.apps_namespace, "pod", nil, self:_kubectl_opts({
+---@return { name: string, uid: string }? owner, "ok" | "missing" | "unknown" state
+function K8sDriver:resolve_app_owner(app_id)
+    local selector = "skynet.io/role=app,skynet.io/app=" .. app_id
+    local list, err = kubectl.get_json(self.apps_namespace, "pods", nil, self:_kubectl_opts({
         selector = selector,
-        grace_period = 2,
-        wait = false,
+        timeout_ms = 10000,
     }))
+    if not list then
+        if err == "not_found" then
+            return nil, "missing"
+        end
+        return nil, "unknown"
+    end
+    local prefix = names.app_name(app_id) .. "-"
+    for _, pod in ipairs(list.items or {}) do
+        local meta = type(pod) == "table" and pod.metadata or nil
+        local status = type(pod) == "table" and pod.status or nil
+        if type(meta) == "table"
+            and not meta.deletionTimestamp
+            and type(meta.name) == "string"
+            and meta.name:sub(1, #prefix) == prefix
+            and type(meta.uid) == "string"
+            and meta.uid ~= ""
+            and type(status) == "table"
+            and status.phase == "Running" then
+            return { name = meta.name, uid = meta.uid }, "ok"
+        end
+    end
+    return nil, "missing"
 end
 
 ---@param spec table
----@return { pod_name: string, lease_hash: string, containers: table<string, string>, expected: table<string, boolean> }
+---@return { pod_name: string, lease_hash: string, owner_uid: string, containers: table<string, string>, expected: table<string, boolean> }
 function K8sDriver:create_group(spec)
+    local owner = spec.owner
+    if not owner then
+        local resolved, state = self:resolve_app_owner(spec.app_id)
+        if state == "unknown" then
+            error("无法确认归属应用 Pod 状态，请重试", 0)
+        end
+        assert(resolved, "应用实例未就绪，无法创建沙盒")
+        owner = resolved
+        spec = setmetatable({ owner = owner }, { __index = spec })
+    end
     local pod_name = names.sandbox_pod_name(spec.app_id, spec.lease_hash, crypto.random_hex(3))
     local manifest = K8sDriver.build_pod(self.project, self.apps_namespace, spec, pod_name)
 
@@ -274,6 +323,7 @@ function K8sDriver:create_group(spec)
                 return {
                     pod_name = pod_name,
                     lease_hash = spec.lease_hash,
+                    owner_uid = owner.uid,
                     containers = containers,
                     expected = expected,
                 }

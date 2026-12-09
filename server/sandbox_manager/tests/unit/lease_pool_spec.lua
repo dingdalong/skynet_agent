@@ -2,8 +2,9 @@ local Scope = require("testkit.modules")
 local Policy = require("policy")
 
 describe("sandbox_manager 租约池与同生共死回收", function()
-    local scope, LeasePool, driver, now, created, destroyed, cleaned_apps, alive_map
+    local scope, LeasePool, driver, now, created, destroyed, alive_map
     local check_override, destroy_result, on_create, on_destroy, queue_factory
+    local current_owner, owner_status
 
     local function make_policy(max_concurrent, image_id, extra_templates)
         local templates = {
@@ -65,8 +66,10 @@ describe("sandbox_manager 租约池与同生共死回收", function()
 
     before_each(function()
         now = 100
-        created, destroyed, cleaned_apps, alive_map = {}, {}, {}, {}
+        created, destroyed, alive_map = {}, {}, {}
         check_override, destroy_result, on_create, on_destroy = nil, true, nil, nil
+        current_owner = { name = "app-d4f0bc5a29de-pod1", uid = "uid-1" }
+        owner_status = "ok"
         queue_factory = function()
             return function(fn, ...) return fn(...) end
         end
@@ -86,11 +89,18 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         LeasePool = require("sandbox_manager.lease_pool")
         local seq = 0
         driver = {
+            resolve_app_owner = function()
+                if owner_status ~= "ok" then
+                    return nil, owner_status
+                end
+                return current_owner, "ok"
+            end,
             create_group = function(_, spec)
                 if on_create then on_create(spec) end
                 seq = seq + 1
                 local handle = {
                     lease_hash = spec.lease_hash,
+                    owner_uid = spec.owner and spec.owner.uid or nil,
                     containers = {
                         runner = "runner-" .. seq,
                         browser = "browser-" .. seq,
@@ -125,9 +135,6 @@ describe("sandbox_manager 租约池与同生共死回收", function()
                 end
                 return true
             end,
-            cleanup_app = function(_, app_id)
-                cleaned_apps[#cleaned_apps + 1] = app_id
-            end,
             cleanup_orphans = function() end,
         }
     end)
@@ -143,6 +150,7 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         local auth1 = make_auth(policies, "k1")
         local l1 = pool:acquire(auth1)
         assert.are.equal(1, #created)
+        assert.are.equal("uid-1", l1.owner_uid)
 
         -- 同一租约复用不增加并发租约数
         local l1_again = pool:acquire(auth1)
@@ -178,32 +186,73 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         assert.are.equal("runner-2", l2.handle.containers.runner)
     end)
 
-    it("统一空闲超时整组回收与策略撤回清理", function()
+    it("应用 Pod 替换导致 owner UID 变化时拒绝复用旧租约并重建；reap_idle 回收旧归属空闲租约", function()
+        local policies = make_policy(2)
+        local pool = LeasePool:new(driver, function() return now end)
+        local auth1 = make_auth(policies, "k1")
+        local auth2 = make_auth(policies, "k2", "workspace", { subpath = "u1/p2" })
+
+        local l1 = pool:acquire(auth1)
+        pool:finish_exec(l1)
+        local l2 = pool:acquire(auth2)
+        pool:finish_exec(l2)
+        assert.are.equal(2, #created)
+
+        -- 应用 Pod 被替换（发版/改参数/驱逐）产生新 UID
+        current_owner = { name = "app-d4f0bc5a29de-pod2", uid = "uid-2" }
+
+        -- existing_only 发现 owner 变化后不复用旧租约
+        assert.is_nil(pool:acquire(make_auth(policies, "k1", "workspace", { existing_only = true })))
+        assert.are.equal(1, #destroyed)
+        assert.is_nil(pool.leases[auth1.lease_hash])
+
+        -- 新建租约归属新 UID，且不会受已过期旧租约占用 max_concurrent 影响
+        local l1_new = pool:acquire(auth1)
+        assert.are.equal("uid-2", l1_new.owner_uid)
+        assert.are.equal(3, #created)
+
+        -- reap_idle 自动清理仍挂旧 owner_uid 的空闲租约 l2，同时保留新归属 l1_new
+        pool:finish_exec(l1_new)
+        pool:reap_idle()
+        assert.is_nil(pool.leases[auth2.lease_hash])
+        assert.are.equal(l1_new, pool.leases[auth1.lease_hash])
+
+        -- 应用 Pod 缺失时 acquire 拒绝建沙盒，reap_idle 回收空闲租约
+        owner_status = "missing"
+        assert.is_nil(pool:acquire(make_auth(policies, "k1", "workspace", { existing_only = true })))
+        assert.error_matches(function()
+            pool:acquire(auth1)
+        end, "应用实例未就绪")
+        pool:reap_idle()
+        assert.is_nil(pool.leases[auth1.lease_hash])
+    end)
+
+    it("统一空闲超时整组回收，且 owner 查询 unknown 时不误杀存量租约", function()
         local policies = make_policy(2)
         local pool = LeasePool:new(driver, function() return now end)
         local auth = make_auth(policies, "k1")
-        local cancelled = false
         local lease = pool:acquire(auth)
-        local eid = pool:register_exec(lease, function() cancelled = true end)
+        local eid = pool:register_exec(lease, function() end)
 
         now = 200
         pool:reap_idle()
         assert.are.equal(0, #destroyed)
 
         pool:finish_exec(lease, eid)
+        owner_status = "unknown"
+        assert.error_matches(function()
+            pool:acquire(auth)
+        end, "沙盒状态暂时无法确认，请重试")
         now = 259
         pool:reap_idle()
         assert.are.equal(0, #destroyed)
+        assert.are.equal(lease, pool.leases[auth.lease_hash])
+
+        owner_status = "ok"
         now = 260
         pool:reap_idle()
         assert.are.equal(1, #destroyed)
-
-        local lease2 = pool:acquire(auth)
-        pool:register_exec(lease2, function() cancelled = true end)
-        pool:reconcile_policies({})
-        assert.is_true(cancelled)
-        assert.are.equal(2, #destroyed)
-        assert.are.equal("agent", cleaned_apps[1])
+        assert.is_nil(pool.leases[auth.lease_hash])
     end)
 
     it("锁引用计数：空闲回收时有人排队，第三个请求不会建出第二个 Pod", function()
@@ -331,76 +380,5 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         local l2 = pool:acquire(auth)
         assert.are.equal(2, #created)
         assert.is_false(l2.doomed)
-    end)
-
-    it("创建过程中触发 cleanup_app 时立即销毁新 Pod 并报错", function()
-        local policies = make_policy(2)
-        local pool = LeasePool:new(driver, function() return now end)
-        local auth = make_auth(policies, "k1")
-
-        on_create = function()
-            pool:cleanup_app("agent")
-        end
-
-        assert.error_matches(function()
-            pool:acquire(auth)
-        end, "应用沙盒已撤销")
-        assert.is_nil(pool.leases[auth.lease_hash])
-        assert.are.equal(auth.lease_hash, destroyed[1])
-    end)
-
-    it("单个模板下线不影响同应用其他模板，活跃租约待命令结束后再销毁", function()
-        local helper_tpl = {
-            idle_timeout_seconds = 60,
-            egress = false,
-            egress_ports = {},
-            containers = {
-                {
-                    name = "worker",
-                    image = "helper:local",
-                    image_id = "sha256:ccc",
-                    user = "65532:65532",
-                },
-            },
-            channels = {
-                run = { container = "worker", argv = { "/bin/true" } },
-            },
-        }
-        local policies_both = make_policy(4, "sha256:aaa", { helper = helper_tpl })
-        local policies_ws_only = make_policy(4, "sha256:aaa")
-        local pool = LeasePool:new(driver, function() return now end)
-
-        local ws_lease = pool:acquire(make_auth(policies_both, "ws-1", "workspace"))
-        local ws_cancelled = false
-        pool:register_exec(ws_lease, function() ws_cancelled = true end)
-
-        local helper_idle = pool:acquire(make_auth(policies_both, "h-idle", "helper",
-            { channel = "run", subpath = false }))
-        pool:finish_exec(helper_idle)
-
-        local helper_busy = pool:acquire(make_auth(policies_both, "h-busy", "helper",
-            { channel = "run", subpath = false }))
-        local busy_cancelled = false
-        local busy_eid = pool:register_exec(helper_busy, function() busy_cancelled = true end)
-
-        -- 仅下线 helper 模板，保留 workspace
-        pool:reconcile_policies(policies_ws_only)
-        assert.are.equal(0, #cleaned_apps)
-        assert.is_false(ws_cancelled)
-        assert.are.equal(ws_lease, pool.leases[ws_lease.lease_hash])
-        assert.is_nil(pool.leases[helper_idle.lease_hash])
-        assert.are.equal(1, #destroyed)
-        assert.are.equal(helper_idle.lease_hash, destroyed[1])
-
-        -- 活跃中的 helper 租约未被强制中断，标记为 retired
-        assert.is_false(busy_cancelled)
-        assert.is_true(helper_busy.retired)
-        assert.are.equal(helper_busy, pool.leases[helper_busy.lease_hash])
-
-        -- 命令完成后自动销毁
-        pool:finish_exec(helper_busy, busy_eid)
-        assert.is_nil(pool.leases[helper_busy.lease_hash])
-        assert.are.equal(2, #destroyed)
-        assert.are.equal(helper_busy.lease_hash, destroyed[2])
     end)
 end)

@@ -178,7 +178,12 @@ describe("应用中心公开目录", function()
         package.loaded["app_center.deployment"].start = function()
             started = started + 1
         end
-        center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
+        center.documents.echo = {
+            _id = "echo",
+            approved = { name = "Echo", image_id = "sha256:1" },
+            desired = true,
+            registration_key = string.rep("f", 64),
+        }
         center.apps.echo = {
             app_id = "echo",
             image = "sha256:1",
@@ -235,7 +240,12 @@ describe("应用中心公开目录", function()
     end)
 
     it("register 拒绝非字符串 version 或无效实例数，防止异常应用污染目录编码", function()
-        center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
+        center.documents.echo = {
+            _id = "echo",
+            approved = { name = "Echo", image_id = "sha256:1" },
+            desired = true,
+            registration_key = string.rep("f", 64),
+        }
         center.apps.echo = { app_id = "echo", key = "app-key", host = "127.0.0.1", enabled = true }
         package.loaded["network.nodes"].application = function() return 99 end
         package.loaded.rpc.call = function(_, command)
@@ -323,7 +333,12 @@ describe("应用中心公开目录", function()
             stopped[#stopped + 1] = app.app_id
             app.enabled = false
         end
-        center.documents.echo = { approved = { name = "Echo", image_id = "sha256:1" }, desired = true }
+        center.documents.echo = {
+            _id = "echo",
+            approved = { name = "Echo", image_id = "sha256:1" },
+            desired = true,
+            registration_key = string.rep("f", 64),
+        }
 
         center:_reconcile_all()
         assert.is_true(center.reconciling.echo)
@@ -612,6 +627,8 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(error_code.succ, approved.ret)
         assert.same({ "manage:retain", "provision:" .. request_id }, calls)
         assert.are.equal("super-secret", persisted.settings.API_KEY)
+        assert.is_string(persisted.registration_key)
+        assert.are.equal(64, #persisted.registration_key)
 
         local listed = center:handle_request({ administrator = true }, "AppCenterListReq", {})
         assert.same({
@@ -644,10 +661,11 @@ describe("应用中心审批与写入边界", function()
         assert.is_nil(persisted.settings)
         assert.is_nil(persisted.secret_keys)
         assert.is_nil(persisted.sandbox_token)
+        assert.is_nil(persisted.registration_key)
     end)
 
-    it("沙盒策略按 epoch+revision 同步并在停用时通知 Sandbox Manager 清理", function()
-        local calls = {}
+    it("沙盒策略按 epoch+revision 同步且停用仅推送撤回快照；老文档启动时自动补写 registration_key", function()
+        local calls, saved_docs = {}, {}
         local scope = Scope.new({
             skynet = { now = function() return 100 end },
             ["app_center"] = false,
@@ -675,9 +693,9 @@ describe("应用中心审批与写入边界", function()
                     calls[#calls + 1] = { addr = addr, command = command, key = key, payload = payload }
                     return error_code.succ, true
                 end,
-                call_timeout = function(_, addr, command, key, app_id)
-                    calls[#calls + 1] = { addr = addr, command = command, key = key, app_id = app_id }
-                    return error_code.succ, true
+                call_timeout = function(_, _, command, _, _, doc)
+                    if command == "replace_one" then saved_docs[#saved_docs + 1] = doc end
+                    return error_code.succ, 1
                 end,
             },
         })
@@ -710,15 +728,25 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(expected_pvc, snap.apps.agent.volume_name)
         assert.is_nil(center:sandbox_policies({}, "k", "ep-1", 0))
 
-        center.apps.agent = { app_id = "agent", enabled = true, address = 42 }
+        -- 启动缺少 registration_key 的存量批准文档时自动补写并持久化
+        center.apps.agent = { app_id = "agent", enabled = false }
+        center:_set(center.apps.agent, true)
+        assert.are.equal(1, #saved_docs)
+        assert.is_string(center.documents.agent.registration_key)
+        assert.are.equal(64, #center.documents.agent.registration_key)
+
+        -- 停用仅推送撤回后的沙盒策略快照，不再发送 cleanup_app RPC（由 K8s ownerReferences GC 回收沙盒）
+        calls = {}
         center.documents.agent.desired = false
         center:_set(center.apps.agent, false)
-        local saw_cleanup = false
+        local saw_policy_push = false
         for _, item in ipairs(calls) do
-            if item.addr == 88 and item.command == "cleanup_app" and item.app_id == "agent" then
-                saw_cleanup = true
+            assert.are_not.equal("cleanup_app", item.command)
+            if item.addr == 88 and item.command == "update_policies" then
+                saw_policy_push = true
+                assert.is_nil(item.payload.apps.agent)
             end
         end
-        assert.is_true(saw_cleanup)
+        assert.is_true(saw_policy_push)
     end)
 end)

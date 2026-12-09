@@ -1,10 +1,9 @@
 local Scope = require("testkit.modules")
 
 describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
-    local scope, SandboxManager, cleaned_apps, orphan_calls
+    local scope, SandboxManager, orphan_calls
 
     before_each(function()
-        cleaned_apps = {}
         orphan_calls = 0
         scope = Scope.new({
             skynet = {
@@ -52,8 +51,8 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
                 new = function()
                     return {
                         cleanup_orphans = function() orphan_calls = orphan_calls + 1 end,
-                        cleanup_app = function(_, app_id) cleaned_apps[#cleaned_apps + 1] = app_id end,
-                        destroy_group = function() end,
+                        resolve_app_owner = function() return { name = "app-demo-1", uid = "uid-1" }, "ok" end,
+                        destroy_group = function() return true end,
                     }
                 end,
             },
@@ -67,7 +66,7 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
         scope:restore()
     end)
 
-    it("按 epoch + revision 拒绝乱序旧版本，接受新纪元并支持 cleanup_app", function()
+    it("按 epoch + revision 拒绝乱序旧版本，接受新纪元并拒绝错误密钥", function()
         local sm = SandboxManager:new()
         sm.key = string.rep("a", 64)
 
@@ -110,14 +109,9 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
         assert.are.equal("ep-2", sm.epoch)
         assert.are.equal("t2", sm.policies.agent.token)
 
-        -- cleanup_app 立即撤回策略并通知驱动清容器
-        assert.is_true(sm:cleanup_app(nil, sm.key, "agent"))
-        assert.is_nil(sm.policies.agent)
-        assert.are.equal("agent", cleaned_apps[1])
-
         -- 错误密钥直接拒绝
         assert.has_error(function()
-            sm:cleanup_app(nil, "wrong-key", "agent")
+            sm:update_policies(nil, "wrong-key", { epoch = "ep-2", revision = 2, apps = {} })
         end)
     end)
 
@@ -125,13 +119,19 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
         local closed_child = false
         local sm = SandboxManager:new({
             driver = {
+                resolve_app_owner = function()
+                    return { name = "app-d4f0bc5a29de-pod1", uid = "uid-1" }, "ok"
+                end,
                 create_group = function(_, spec)
-                    return { lease_hash = spec.lease_hash, pod_name = "sb-demo" }
+                    return {
+                        lease_hash = spec.lease_hash,
+                        pod_name = "sb-demo",
+                        owner_uid = spec.owner.uid,
+                    }
                 end,
                 check_group = function() return "alive" end,
                 destroy_group = function() return true end,
                 cleanup_orphans = function() end,
-                cleanup_app = function() end,
                 spawn_exec = function()
                     return {
                         fds = function() return -1, -1 end,
@@ -154,7 +154,6 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
             lease_hash = "1122334455667788",
             channel_name = "exec",
             channel = { container = "runner", argv = { "/bin/true" } },
-            fingerprint = "fp-1",
         }
 
         assert.error_matches(function()

@@ -1,5 +1,4 @@
 local crypto = require("helper.crypto")
-local json = require("cjson")
 local Frame = require("network.frame")
 
 local M = {}
@@ -83,44 +82,6 @@ function M.lease_hash(app_id, template_name, lease_key)
     return M.hash_hex(app_id .. "\0" .. template_name .. "\0" .. lease_key)
 end
 
----计算模板规范指纹，用于检测应用升级或镜像变更并回收旧沙盒。
----@param app_policy table
----@param template_name string
----@return string
-function M.template_fingerprint(app_policy, template_name)
-    local tpl = app_policy.sandboxes.templates[template_name]
-    local parts = {
-        "vol=" .. tostring(app_policy.volume_name or ""),
-        "idle=" .. tostring(tpl.idle_timeout_seconds or 300),
-        "egress=" .. tostring(tpl.egress == true),
-    }
-    local ports = {}
-    for _, port in ipairs(tpl.egress_ports or {}) do
-        ports[#ports + 1] = tostring(port)
-    end
-    table.sort(ports)
-    parts[#parts + 1] = "ports=" .. table.concat(ports, ",")
-    for _, c in ipairs(tpl.containers or {}) do
-        local cmd = c.command and json.encode(c.command) or ""
-        local mv = c.mount_app_volume
-            and (tostring(c.mount_app_volume.mount_path) .. ":" .. tostring(c.mount_app_volume.subpath_required))
-            or ""
-        parts[#parts + 1] = table.concat({
-            "c",
-            tostring(c.name),
-            tostring(c.image_id or c.image),
-            tostring(c.user),
-            tostring(c.workdir or ""),
-            cmd,
-            tostring(c.memory_mib or ""),
-            tostring(c.shm_mib or ""),
-            tostring(c.tmpfs_mib or ""),
-            mv,
-        }, "|")
-    end
-    return M.hash_hex(table.concat(parts, "\n"))
-end
-
 ---判断模板是否需要挂载应用私有卷子路径。
 ---@param template table
 ---@return boolean
@@ -199,7 +160,6 @@ function M.authorize(policies, req)
         subpath = subpath,
         display_name = display_name,
         existing_only = req.existing_only == true,
-        fingerprint = M.template_fingerprint(app_policy, template_name),
     }
 end
 

@@ -2,6 +2,7 @@ local rpc = require("rpc")
 local error_code = require("error_code")
 local queue = require("skynet.queue")
 local crypt = require("skynet.crypt")
+local crypto = require("helper.crypto")
 local Deployment = require("app_center.deployment")
 local Packages = require("app_center.client_package_store")
 local AppEnvironment = require("app_environment")
@@ -80,7 +81,7 @@ function AppCatalog.purge_database(center, id)
         if drop_code ~= error_code.succ then retryable_error("应用数据库删除未完成，请重试") end
         doc.database = nil
     end
-    doc.approved, doc.settings, doc.secret_keys, doc.sandbox_token = nil, nil, nil, nil
+    doc.approved, doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil, nil
     save(center, doc)
 end
 
@@ -198,6 +199,9 @@ function AppCatalog.review(center, id, args, reviewer)
             if code ~= error_code.succ then retryable_error("创建应用数据库未完成，请重试") end
             doc.database = account
         end
+        if doc.removed or type(doc.registration_key) ~= "string" or #doc.registration_key ~= 64 then
+            doc.registration_key = crypto.random_hex(32)
+        end
         if type(pending.deploy) == "table" and type(pending.deploy.sandboxes) == "table" then
             if doc.removed or not doc.sandbox_token then
                 doc.sandbox_token = crypt.hexencode(
@@ -245,8 +249,21 @@ function AppCatalog.remove(center, id)
     if doc.removed then return end
     assert(doc.approved, "应用尚未批准")
     doc.removed, doc.desired, doc.pending = true, false, nil
-    doc.settings, doc.secret_keys, doc.sandbox_token = nil, nil, nil
+    doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil
     save(center, doc)
+end
+
+function AppCatalog.ensure_registration_key(center, id)
+    local doc = center.documents[id]
+    if not doc or doc.removed or not doc.approved then return nil end
+    if type(doc.registration_key) == "string" and #doc.registration_key == 64 then
+        return doc.registration_key
+    end
+    local updated = table.deep_copy(doc)
+    updated._id = updated._id or id
+    updated.registration_key = crypto.random_hex(32)
+    save(center, updated)
+    return updated.registration_key
 end
 
 function AppCatalog.can_set_enabled(doc)

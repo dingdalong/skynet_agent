@@ -79,7 +79,6 @@ describe("sandbox_manager 鉴权与 subpath 校验", function()
         assert.are.equal("agent", auth.app_id)
         assert.are.equal("测试项目", auth.display_name)
         assert.is_string(auth.lease_hash)
-        assert.is_string(auth.fingerprint)
 
         assert.error_matches(function()
             Policy.authorize(policies, {
@@ -124,12 +123,5 @@ describe("sandbox_manager 鉴权与 subpath 校验", function()
                 channel = "exec",
             })
         end, "子路径非法")
-    end)
-
-    it("模板镜像变更导致 fingerprint 变化", function()
-        local before = Policy.template_fingerprint(policies.agent, "workspace")
-        policies.agent.sandboxes.templates.workspace.containers[2].image_id = "sha256:9999"
-        local after = Policy.template_fingerprint(policies.agent, "workspace")
-        assert.are_not.equal(before, after)
     end)
 end)

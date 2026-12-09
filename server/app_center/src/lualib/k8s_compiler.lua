@@ -1,6 +1,9 @@
 local crypto = require("helper.crypto")
 local json = require("cjson")
 local names = require("k8s.names")
+if json.encode_escape_forward_slash then
+    json.encode_escape_forward_slash(false)
+end
 
 local M = {}
 
@@ -24,71 +27,67 @@ M.BLOCKED_IPV4_CIDRS = {
     "240.0.0.0/4",
 }
 
-M.base64_decode = crypto.base64_decode
 M.app_hash = names.app_hash
 M.app_name = names.app_name
-M.secret_name = names.secret_name
+M.env_secret_name = names.env_secret_name
 M.pvc_name = names.pvc_name
 M.sandbox_policy_name = names.sandbox_policy_name
 M.app_host = names.app_host
 
----从现有 K8s Secret 解码所有环境变量与当前 runtime-revision 注解。
----@param existing table?
----@return table<string, string> env_map, integer revision
-function M.decode_secret(existing)
-    local env_map = {}
-    local revision = 0
-    if type(existing) ~= "table" then
-        return env_map, revision
-    end
-    local annotations = type(existing.metadata) == "table" and existing.metadata.annotations or nil
-    if type(annotations) == "table" and annotations["skynet.io/runtime-revision"] then
-        revision = math.tointeger(annotations["skynet.io/runtime-revision"]) or 0
-    end
-    if type(existing.data) == "table" then
-        for key, b64 in pairs(existing.data) do
-            if type(b64) == "string" then
-                env_map[key] = M.base64_decode(b64)
-            end
+local function is_array(tbl)
+    local count = 0
+    local max_idx = 0
+    for k in pairs(tbl) do
+        if math.type(k) ~= "integer" or k < 1 then
+            return false
+        end
+        count = count + 1
+        if k > max_idx then
+            max_idx = k
         end
     end
-    return env_map, revision
+    return count > 0 and count == max_idx
 end
 
-local function same_database_json(left_raw, right_table)
-    if type(left_raw) ~= "string" then return false end
-    local ok, decoded = pcall(json.decode, left_raw)
-    if not ok or type(decoded) ~= "table" then return false end
-    for k, v in pairs(right_table) do
-        if decoded[k] ~= v then return false end
+---生成键排序的确定性 JSON，确保同内容对象始终算出一致哈希。
+---@param value any
+---@return string
+function M.canonical_json(value)
+    if value == nil or value == json.null then
+        return "null"
     end
-    for k in pairs(decoded) do
-        if right_table[k] == nil then return false end
+    local tv = type(value)
+    if tv == "string" or tv == "number" or tv == "boolean" then
+        return json.encode(value)
     end
-    return true
+    assert(tv == "table", "不支持的 canonical_json 值类型: " .. tv)
+    if is_array(value) then
+        local parts = {}
+        for i = 1, #value do
+            parts[i] = M.canonical_json(value[i])
+        end
+        return "[" .. table.concat(parts, ",") .. "]"
+    end
+    local keys = {}
+    for k in pairs(value) do
+        assert(type(k) == "string", "canonical_json 对象键必须是字符串")
+        keys[#keys + 1] = k
+    end
+    table.sort(keys)
+    local parts = {}
+    for i = 1, #keys do
+        local k = keys[i]
+        parts[i] = json.encode(k) .. ":" .. M.canonical_json(value[k])
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
 end
 
----比对现有 Secret 内容与目标运行时变量（含结构化比对 APP_DATABASE_CONFIG）。
----@param current_env table<string, string>
----@param desired_env table<string, string>
----@param database table
----@return boolean changed
-function M.secret_changed(current_env, desired_env, database)
-    for key, value in pairs(desired_env) do
-        if key == "APP_DATABASE_CONFIG" then
-            if not same_database_json(current_env[key], database) then
-                return true
-            end
-        elseif current_env[key] ~= value then
-            return true
-        end
-    end
-    for key in pairs(current_env) do
-        if desired_env[key] == nil then
-            return true
-        end
-    end
-    return false
+---计算运行时环境变量表的内容哈希（SHA-256 前 10 位）。
+---@param env_map table<string, string>
+---@return string
+function M.env_hash(env_map)
+    assert(type(env_map) == "table", "运行时环境变量必须是表")
+    return crypto.sha256_hex(M.canonical_json(env_map)):sub(1, 10)
 end
 
 ---@param opts table
@@ -125,21 +124,22 @@ end
 ---@param opts table
 ---@return table
 function M.runtime_secret(opts)
-    local labels = names.base_labels(opts.project, opts.app_id, "app")
-    local revision = assert(math.tointeger(opts.runtime_revision), "缺少 runtime_revision")
+    local env = assert(type(opts.env) == "table" and opts.env, "缺少运行时环境变量")
+    local env_hash = opts.env_hash or M.env_hash(env)
+    local labels = names.base_labels(opts.project, opts.app_id, "app", {
+        ["skynet.io/env-hash"] = env_hash,
+    })
     return {
         apiVersion = "v1",
         kind = "Secret",
+        immutable = true,
         metadata = {
-            name = M.secret_name(opts.app_id),
+            name = M.env_secret_name(opts.app_id, env_hash),
             namespace = opts.apps_namespace,
             labels = labels,
-            annotations = {
-                ["skynet.io/runtime-revision"] = tostring(revision),
-            },
         },
         type = "Opaque",
-        stringData = opts.env,
+        stringData = env,
     }
 end
 
@@ -183,7 +183,11 @@ function M.deployment(opts)
     local deploy = type(opts.deploy) == "table" and opts.deploy or {}
     local labels = names.base_labels(opts.project, opts.app_id, "app")
     local name = M.app_name(opts.app_id)
-    local revision = assert(math.tointeger(opts.runtime_revision), "缺少 runtime_revision")
+    local env_secret_name = opts.env_secret_name
+    if not env_secret_name then
+        local env_hash = opts.env_hash or (type(opts.env) == "table" and M.env_hash(opts.env) or nil)
+        env_secret_name = M.env_secret_name(opts.app_id, assert(env_hash, "缺少 env_hash 或 env_secret_name"))
+    end
     local memory_mib = math.tointeger(deploy.memory_mib) or 512
 
     local container = {
@@ -193,7 +197,7 @@ function M.deployment(opts)
         envFrom = {
             {
                 secretRef = {
-                    name = M.secret_name(opts.app_id),
+                    name = env_secret_name,
                 },
             },
         },
@@ -283,9 +287,6 @@ function M.deployment(opts)
             template = {
                 metadata = {
                     labels = labels,
-                    annotations = {
-                        ["skynet.io/runtime-revision"] = tostring(revision),
-                    },
                 },
                 spec = pod_spec,
             },

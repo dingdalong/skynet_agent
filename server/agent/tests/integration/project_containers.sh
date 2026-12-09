@@ -26,6 +26,7 @@ sha256_str() {
 }
 
 APP_HASH=$(sha256_str "agent" | cut -c1-12)
+APP_POD="app-${APP_HASH}-fake"
 PVC_NAME="vol-${APP_HASH}"
 tmp=$(mktemp -d)
 token=$(openssl rand -hex 32)
@@ -287,15 +288,19 @@ spec:
     - name: cluster-key
       secret:
         secretName: skynet-cluster-key
----
+YAML
+
+apply_app_pod() {
+    kctl apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
 metadata:
-  name: app-agent
+  name: ${APP_POD}
   namespace: ${APPS_NS}
   labels:
     skynet.io/role: app
     skynet.io/app: agent
+    skynet.io/app-hash: ${APP_HASH}
 spec:
   automountServiceAccountToken: false
   containers:
@@ -317,9 +322,12 @@ spec:
       configMap:
         name: tool-probe-code
 YAML
+}
+
+apply_app_pod
 
 kctl -n "$CORE_NS" wait --for=condition=Ready pod/sandbox-manager --timeout=60s >/dev/null
-kctl -n "$APPS_NS" wait --for=condition=Ready pod/app-agent --timeout=60s >/dev/null
+kctl -n "$APPS_NS" wait --for=condition=Ready "pod/${APP_POD}" --timeout=60s >/dev/null
 
 SM_HOST="sandbox-manager.${CORE_NS}.svc"
 SM_PORT=18091
@@ -374,7 +382,7 @@ os.exit(code)
 
 sm_call() {
     hs_json=$1
-    kctl -n "$APPS_NS" exec -i pod/app-agent -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$hs_json" \
+    kctl -n "$APPS_NS" exec -i "pod/${APP_POD}" -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$hs_json" \
         ../server_template/bin/lua -e "$client_lua"
 }
 
@@ -412,7 +420,7 @@ shell_task() {
     task "$1" "$job"
 }
 
-kctl -n "$APPS_NS" exec pod/app-agent -- sh -ec \
+kctl -n "$APPS_NS" exec "pod/${APP_POD}" -- sh -ec \
     "mkdir -p '/work/$dir_aa' '/work/$dir_bb' '/work/$dir_cc'"
 
 # 1. 并发工作区隔离与同租约复用
@@ -446,7 +454,7 @@ fi
 grep -q '并发数量已达上限' "$tmp/err_max"
 
 # 3. 验证 Skynet Runtime TCP 直连 Sandbox Manager 与 stdin EOF 取消行为
-kctl -n "$APPS_NS" exec pod/app-agent -- env \
+kctl -n "$APPS_NS" exec "pod/${APP_POD}" -- env \
     SKYNET_TEST_PROJECT_CONTAINER=1 \
     SKYNET_TEST_PROJECT_DIR="$dir_aa" \
     SKYNET_TEST_PROJECT_ID="project/$key_aa" \
@@ -495,12 +503,19 @@ assert not z, f\"zombies={z}\"
 print(\"NO_ZOMBIES\")
 "')" = NO_ZOMBIES
 
-# 6. 校验 K8s 沙盒 Pod 安全加固、标签、无 Secret 挂载且 PVC 精确等于 vol-<app-hash>
+# 6. 校验 K8s 沙盒 Pod 安全加固、ownerReferences 归属、标签、无 Secret 挂载且 PVC 精确等于 vol-<app-hash>
+app_uid=$(kctl -n "$APPS_NS" get pod "$APP_POD" -o jsonpath='{.metadata.uid}')
 kctl -n "$APPS_NS" get pods -l "skynet.io/sandbox-manager=${APP_PROJECT},skynet.io/role=sandbox" -o json >"$tmp/pods.json"
-jq -e --arg proj "$APP_PROJECT" --arg hash "$APP_HASH" --arg pvc "$PVC_NAME" --arg dir_aa "$dir_aa" --arg dir_bb "$dir_bb" '
+jq -e --arg proj "$APP_PROJECT" --arg hash "$APP_HASH" --arg pvc "$PVC_NAME" \
+    --arg app_pod "$APP_POD" --arg app_uid "$app_uid" --arg dir_aa "$dir_aa" --arg dir_bb "$dir_bb" '
     (.items | length) == 2 and
     all(.items[];
         (.metadata.name | startswith("sb-" + $hash + "-")) and
+        (.metadata.ownerReferences | length) == 1 and
+        .metadata.ownerReferences[0].kind == "Pod" and
+        .metadata.ownerReferences[0].name == $app_pod and
+        .metadata.ownerReferences[0].uid == $app_uid and
+        .metadata.labels["skynet.io/owner-uid"] == $app_uid and
         .metadata.labels["skynet.io/sandbox-manager"] == $proj and
         .metadata.labels["skynet.io/app"] == "agent" and
         .metadata.labels["skynet.io/app-hash"] == $hash and
@@ -534,10 +549,18 @@ while [ "$(workers | wc -w | tr -d ' ')" -ne 1 ]; do
 done
 test "$(shell_task bb 'cat marker')" = bb
 
-# 8. 策略变更后（放行 14173 端口）Sandbox Manager 自动轮询同步并更新沙盒
+# 8. 策略变更后模拟应用 Pod 更替：K8s GC 经 ownerReferences 自动回收旧沙盒，重建应用 Pod 后生效新端口 14173
 write_policies 2 '[53,80,443,14173]' 6
 kctl -n "$CORE_NS" cp "$tmp/policies.json" fake-center:/tmp/policies.json >/dev/null
 sleep 2
+kctl -n "$APPS_NS" delete "pod/${APP_POD}" --grace-period=1 --wait=true >/dev/null
+end=$(( $(date +%s) + 30 ))
+while [ -n "$(workers)" ]; do
+    test "$(date +%s)" -lt "$end" || { echo '应用 Pod 删除后 ownerReferences GC 未回收沙盒 Pod' >&2; exit 1; }
+    sleep 1
+done
+apply_app_pod
+kctl -n "$APPS_NS" wait --for=condition=Ready "pod/${APP_POD}" --timeout=60s >/dev/null
 shell_task aa 'setsid nohup python3 -m http.server 14173 --bind 127.0.0.1 </dev/null >/tmp/srv2.log 2>&1 &' >/dev/null
 sleep 0.5
 test "$(shell_task aa 'python3 -c "import socket; s=socket.create_connection((\"127.0.0.1\", 14173), 2); s.close(); print(\"ok\")"')" = ok
