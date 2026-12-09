@@ -1,6 +1,6 @@
 local skynet = require("skynet")
 local cluster = require("skynet.cluster")
-local nodes = require("network.nodes")
+local nodes = require("platform.nodes")
 local error_code = require("error_code")
 local config = require("etc.cfg")
 

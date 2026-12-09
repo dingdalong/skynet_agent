@@ -46,9 +46,9 @@ end
 function M.resolve_launcher(override)
     if override then return override end
     for _, candidate in ipairs({
-        "../server_template/bin/process_launcher",
+        "../platform_sdk/bin/process_launcher",
         "./bin/process_launcher",
-        "/opt/skynet/server/server_template/bin/process_launcher",
+        "/opt/skynet/server/platform_sdk/bin/process_launcher",
     }) do
         if lfs.attributes(candidate, "mode") == "file" then
             return candidate

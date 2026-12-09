@@ -1,0 +1,10 @@
+root = root or "./"
+common_root = common_root or "../../common/"
+base_root = base_root or "../server_template/"
+if extra_layers == nil then
+    extra_layers = "../platform_sdk/"
+end
+extra_lua_path = common_root .. "enum/?.lua;" .. common_root .. "?.lua;" .. common_root .. "?/init.lua;"
+    .. (extra_lua_path or "")
+
+include "../../server_template/etc/config.path"

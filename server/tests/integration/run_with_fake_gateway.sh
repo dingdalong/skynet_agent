@@ -66,6 +66,7 @@ trap 'exit 143' TERM
 mkdir -p "$temp_dir/server/app_center/deploy" "$temp_dir/ctrl-center" "$temp_dir/ctrl-gateway"
 ln -s "$server_root/../common" "$temp_dir/common"
 ln -s "$server_root/server_template" "$temp_dir/server/server_template"
+ln -s "$server_root/platform_sdk" "$temp_dir/server/platform_sdk"
 ln -s "$server_root/gateway" "$temp_dir/server/gateway"
 ln -s "$server_root/agent" "$temp_dir/server/agent"
 for entry in src etc luaclib tests VERSION appctl; do
@@ -77,10 +78,10 @@ chmod +x "$temp_dir/server/app_center/deploy/k8s_deployer.lua"
 if [ "$probe" = service_control_probe ]; then
     mkdir -p "$temp_dir/server/echo/etc/cfg" "$temp_dir/server/echo/tests/fixtures" \
         "$temp_dir/server/echo/src/service/echo" "$temp_dir/server/echo/proto"
-    cp "$server_root/server_template/etc/app/config" "$temp_dir/server/echo/etc/config"
-    cp "$server_root/server_template/etc/app/cfg/init.lua" "$temp_dir/server/echo/etc/cfg/init.lua"
-    cp "$server_root/server_template/etc/app/cfg/common.lua" "$temp_dir/server/echo/etc/cfg/common.lua"
-    cp "$server_root/server_template/etc/app/cfg/schema.lua" "$temp_dir/server/echo/etc/cfg/schema.lua"
+    cp "$server_root/platform_sdk/etc/app/config" "$temp_dir/server/echo/etc/config"
+    cp "$server_root/platform_sdk/etc/app/cfg/init.lua" "$temp_dir/server/echo/etc/cfg/init.lua"
+    cp "$server_root/platform_sdk/etc/app/cfg/common.lua" "$temp_dir/server/echo/etc/cfg/common.lua"
+    cp "$server_root/platform_sdk/etc/app/cfg/schema.lua" "$temp_dir/server/echo/etc/cfg/schema.lua"
     cat >"$temp_dir/server/echo/tests/fixtures/config.lua" <<'EOF'
 return {
     runtime = { debug_console_port = 18005 },
@@ -89,9 +90,9 @@ return {
     echo = { drain_ticks = 550 },
 }
 EOF
-    cp "$server_root/server_template/tests/fixtures/echo/init.lua" "$temp_dir/server/echo/src/service/echo/init.lua"
-    cp "$server_root/server_template/tests/fixtures/echo/echo.proto" "$temp_dir/server/echo/proto/echo.proto"
-    cp "$server_root/server_template/tests/fixtures/echo/VERSION" "$temp_dir/server/echo/VERSION"
+    cp "$server_root/platform_sdk/tests/fixtures/echo/init.lua" "$temp_dir/server/echo/src/service/echo/init.lua"
+    cp "$server_root/platform_sdk/tests/fixtures/echo/echo.proto" "$temp_dir/server/echo/proto/echo.proto"
+    cp "$server_root/platform_sdk/tests/fixtures/echo/VERSION" "$temp_dir/server/echo/VERSION"
 fi
 
 FAKE_LLM_PORT="$fake_llm_port" "$server_root/tests/integration/run_probe.sh" fake_llm_server \
@@ -132,7 +133,7 @@ export MONGO_ROOT_PASSWORD_FILE="$temp_dir/mongo-root.password"
 unset MONGO_ROOT_PASSWORD
 "$server_root/server_template/bin/lua" "$server_root/agent/tests/integration/fake_broker.lua" \
     "$server_root/agent" "$fake_sm_port_file" "$AGENT_WORKSPACE_ROOT" \
-    "$server_root/server_template/bin/lua" "$server_root/server_template/bin/process_launcher" \
+    "$server_root/server_template/bin/lua" "$server_root/platform_sdk/bin/process_launcher" \
     "/usr/local/libexec/workspace-sandbox" "$fake_sm_token" "53,80,443" >"$fake_broker_log" 2>&1 &
 fake_broker_pid=$!
 attempt=1

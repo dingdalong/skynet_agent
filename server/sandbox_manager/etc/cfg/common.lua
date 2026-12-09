@@ -1,4 +1,4 @@
-local loader = require("config.loader")
+local loader = require("platform.config")
 local defaults = loader.defaults()
 
 defaults.cluster = {

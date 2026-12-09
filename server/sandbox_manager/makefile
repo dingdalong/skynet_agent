@@ -1,8 +1,8 @@
 PROJECT_NAME := sandbox_manager
 IMAGE ?= skynet-sandbox-manager:local
-DEV_IMAGE_DEPS := template-dev-image
+DEV_IMAGE_DEPS := platform-dev-image
 
-include ../server_template/project.mk
+include ../platform_sdk/project.mk
 
 .PHONY: help build
 
@@ -12,5 +12,5 @@ help:
 		"  make dev-image  构建 Sandbox Manager 开发测试镜像" \
 		"  make test       运行 Sandbox Manager 离线单元测试"
 
-build: template-images
+build: platform-images
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/sandbox_manager/Dockerfile --target sandbox-manager -t "$(IMAGE)" .

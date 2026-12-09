@@ -7,8 +7,8 @@ function Schema.env(loader)
     }
 end
 
-function Schema.normalize(config)
-    require("config.loader").normalize_application(config)
+function Schema.normalize(config, loader)
+    (loader or require("platform.config")).normalize_application(config)
 end
 
 function Schema.validate(config, loader)

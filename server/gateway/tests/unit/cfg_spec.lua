@@ -1,5 +1,5 @@
 local Scope = require("testkit.modules")
-local loader = require("config.loader")
+local loader = require("platform.config")
 local schema = require("etc.cfg.schema")
 
 describe("gateway 配置校验", function()

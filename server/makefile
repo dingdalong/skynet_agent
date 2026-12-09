@@ -14,8 +14,8 @@ FORMAT_RUN = $(DEV_RUN) --network none --user "$$(id -u):$$(id -g)" -e HOME=/tmp
 FORMAT_TARGETS := format format-changed check-format
 
 .NOTPARALLEL:
-.PHONY: help template-images build dev-image formatter-image \
-	test test-native test-protobuf-shared test-probe-support test-hotfix-runtime test-service-runtime \
+.PHONY: help template-images platform-images build dev-image formatter-image \
+	test test-native test-protobuf-shared test-probe-support test-three-layer-hotfix test-hotfix-runtime test-service-runtime \
 	test-shutdown-runtime test-hotfix-watch test-tool-process test-agent-gateway test-service-control \
 	test-integration check-basic check test-live $(FORMAT_TARGETS)
 
@@ -30,8 +30,11 @@ help:
 
 template-images:
 	@$(MAKE) -C server_template images
+	@$(MAKE) -C platform_sdk BASE_IMAGE_DEP= images
 
-build: template-images
+platform-images: template-images
+
+build: platform-images
 	@project="$$(sh deploy/project-name.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" build
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t skynet-platform-gateway:local .
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center -t skynet-platform-app-center:local .
@@ -40,6 +43,8 @@ build: template-images
 dev-image:
 	@$(MAKE) -C server_template build-image
 	@$(MAKE) -C server_template dev-image
+	@$(MAKE) -C platform_sdk BASE_IMAGE_DEP= build-image
+	@$(MAKE) -C platform_sdk BASE_DEV_DEP= dev-image
 	@$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image
 	@$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image
 	@$(MAKE) -C sandbox_manager DEV_IMAGE_DEPS= dev-image
@@ -50,10 +55,11 @@ formatter-image:
 	@$(MAKE) -C server_template formatter-image
 
 test-native:
-	@$(MAKE) -C server_template test-native
+	@$(MAKE) -C platform_sdk test-native
 
 test: dev-image
 	@$(MAKE) -C server_template DEV_IMAGE_DEP= test
+	@$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test
 	@$(MAKE) -C gateway TEST_DEV_IMAGE_DEP= test
 	@$(MAKE) -C app_center TEST_DEV_IMAGE_DEP= test
 	@$(MAKE) -C sandbox_manager TEST_DEV_IMAGE_DEP= test
@@ -63,7 +69,10 @@ test-protobuf-shared:
 	@$(MAKE) -C server_template test-protobuf-shared
 
 test-probe-support:
-	@$(MAKE) -C server_template test-probe-support
+	@$(MAKE) -C platform_sdk test-probe-support
+
+test-three-layer-hotfix:
+	@$(MAKE) -C platform_sdk test-three-layer-hotfix
 
 test-hotfix-runtime:
 	@$(MAKE) -C server_template test-hotfix-runtime
@@ -97,6 +106,7 @@ test-service-control: $(DEV_IMAGE_DEP)
 test-integration: dev-image
 	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test-tool-process
 	@$(MAKE) -C server_template DEV_IMAGE_DEP= test-integration
+	@$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-integration
 	@$(MAKE) DEV_IMAGE_DEP= test-agent-gateway test-service-control
 
 check-basic: format-changed check-format

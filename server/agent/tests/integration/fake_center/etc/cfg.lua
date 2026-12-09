@@ -1,7 +1,7 @@
 return {
     runtime = {
         control_dir = "/tmp",
-        template_root = "../server_template/",
+        base_root = "../server_template/",
         skynet_root = "../server_template/3rd/skynet/",
     },
     cluster = {

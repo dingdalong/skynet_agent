@@ -50,7 +50,7 @@ describe("gateway.app_router 应用目录与路由转发", function()
                     }
                 end,
             },
-            ["network.nodes"] = {
+            ["platform.nodes"] = {
                 key = function() return "cluster-key" end,
                 application = function(id, endpoint)
                     proxy_calls[#proxy_calls + 1] = { id = id, endpoint = endpoint }

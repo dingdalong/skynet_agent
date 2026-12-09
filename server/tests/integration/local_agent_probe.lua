@@ -1,6 +1,6 @@
 local enum = require("enum")
 local gateway = require("testkit.gateway_socket")
-local support = require("testkit.support")
+local support = require("testkit.platform_support")
 
 local function check_version(client)
     local expected = assert(os.getenv("AGENT_TEST_IMAGE"))

@@ -1,8 +1,8 @@
 PROJECT_NAME := gateway
 IMAGE ?= skynet-gateway:local
-DEV_IMAGE_DEPS := template-dev-image
+DEV_IMAGE_DEPS := platform-dev-image
 
-include ../server_template/project.mk
+include ../platform_sdk/project.mk
 
 .PHONY: help build bench-gateway
 
@@ -13,7 +13,7 @@ help:
 		"  make test           运行 Gateway 离线单元测试" \
 		"  make bench-gateway  运行单实例 .gateway 容量基线压测"
 
-build: template-images
+build: platform-images
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t "$(IMAGE)" .
 
 bench-gateway: dev-image

@@ -37,7 +37,7 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
                     ctl_timeout_ticks = 6000,
                 },
             },
-            ["network.nodes"] = {
+            ["platform.nodes"] = {
                 key = function() return string.rep("a", 64) end,
             },
             rpc = {

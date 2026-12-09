@@ -19,7 +19,7 @@ describe("应用中心公开目录", function()
             ["skynet.crypt"] = {},
             ["skynet.cluster"] = {},
             ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
-            ["network.nodes"] = {},
+            ["platform.nodes"] = {},
             ["app_center.deployment"] = {},
             ["etc.cfg"] = config,
             log = { info = function() end, failure = function() end },
@@ -157,7 +157,7 @@ describe("应用中心公开目录", function()
         -- 跨机模式下应用只上报端口，由 App Center 强制拼接编排返回的 Headless Service 域名。
         local called_endpoint
         center.apps.echo = { app_id = "echo", key = "owned", host = "app-deadbeef1234.demo-apps.svc" }
-        package.loaded["network.nodes"].application = function(_, endpoint)
+        package.loaded["platform.nodes"].application = function(_, endpoint)
             called_endpoint = endpoint
             return 91
         end
@@ -205,7 +205,7 @@ describe("应用中心公开目录", function()
         assert.is_nil(center.apps.echo.address)
 
         -- ReplicaSet 重建 Pod 后携带原 key 重新 register，自动恢复上线状态。
-        package.loaded["network.nodes"].application = function() return 77 end
+        package.loaded["platform.nodes"].application = function() return 77 end
         package.loaded.rpc.call = function(_, command)
             if command == "hello" then return error_code.succ, "echo", "g2", 2, "1.0.0" end
             return error_code.succ
@@ -247,7 +247,7 @@ describe("应用中心公开目录", function()
             registration_key = string.rep("f", 64),
         }
         center.apps.echo = { app_id = "echo", key = "app-key", host = "127.0.0.1", enabled = true }
-        package.loaded["network.nodes"].application = function() return 99 end
+        package.loaded["platform.nodes"].application = function() return 99 end
         package.loaded.rpc.call = function(_, command)
             if command == "hello" then return error_code.succ, "echo", "g1", 1, 123 end
             return error_code.succ
@@ -572,7 +572,7 @@ describe("应用中心审批与写入边界", function()
             ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
             ["skynet.crypt"] = {},
             ["skynet.cluster"] = {},
-            ["network.nodes"] = {},
+            ["platform.nodes"] = {},
             ["etc.cfg"] = config,
             log = { info = function() end, failure = function() end },
             rpc = {
@@ -682,7 +682,7 @@ describe("应用中心审批与写入边界", function()
                     return 81
                 end,
             },
-            ["network.nodes"] = {},
+            ["platform.nodes"] = {},
             ["etc.cfg"] = {
                 cluster = { peers = { gateway = "127.0.0.1:18082", sandbox_manager = "127.0.0.1:18092" } },
                 app_center = { project = "skynet-test", client_package_root = "/unused" },

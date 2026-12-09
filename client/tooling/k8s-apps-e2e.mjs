@@ -159,7 +159,7 @@ const namespace = "skynet.agent.v1";
 const platform = (await loadProtocol("platform.proto", protocolRoot)).toJSON();
 const echoSchema = (
     await new protobuf.Root().load(
-        `${root}server/server_template/tests/fixtures/echo/echo.proto`,
+        `${root}server/platform_sdk/tests/fixtures/echo/echo.proto`,
         { keepCase: true },
     )
 ).toJSON();
@@ -185,7 +185,7 @@ try {
     await docker(
         "build",
         "-f",
-        "server/server_template/Dockerfile",
+        "server/platform_sdk/Dockerfile",
         "--target",
         "echo-fixture",
         "-t",
@@ -1266,8 +1266,8 @@ end)
 LUA
 cat > /tmp/oldpass.config <<'CFG'
 root = "./"
-template_root = "../server_template/"
-skynet_root = template_root .. "3rd/skynet/"
+base_root = "../server_template/"
+skynet_root = base_root .. "3rd/skynet/"
 thread = 2
 harbor = 0
 start = "oldpass_probe"
@@ -1276,7 +1276,7 @@ cpath = skynet_root .. "cservice/?.so"
 luaservice = "/tmp/?.lua;" .. skynet_root .. "service/?.lua;"
 lualoader = skynet_root .. "lualib/loader.lua"
 lua_path = skynet_root .. "lualib/?.lua;" .. skynet_root .. "lualib/?/init.lua;"
-lua_cpath = skynet_root .. "luaclib/?.so;" .. template_root .. "luaclib/?.so"
+lua_cpath = skynet_root .. "luaclib/?.so;" .. base_root .. "luaclib/?.so"
 CFG
 timeout 15 ../server_template/3rd/skynet/skynet /tmp/oldpass.config 2>&1 || true
 rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config

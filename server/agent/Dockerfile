@@ -1,9 +1,9 @@
-ARG TEMPLATE_BUILD_IMAGE=skynet-server-template-build:local
-ARG TEMPLATE_RUNTIME_IMAGE=skynet-server-template-runtime:local
-ARG TEMPLATE_APP_IMAGE=skynet-server-template-app:local
-ARG TEMPLATE_DEV_IMAGE=skynet-server-template-dev:local
+ARG PLATFORM_SDK_BUILD_IMAGE=skynet-platform-sdk-build:local
+ARG PLATFORM_SDK_RUNTIME_IMAGE=skynet-platform-sdk-runtime:local
+ARG PLATFORM_SDK_APP_IMAGE=skynet-platform-sdk-app:local
+ARG PLATFORM_SDK_DEV_IMAGE=skynet-platform-sdk-dev:local
 
-FROM ${TEMPLATE_BUILD_IMAGE} AS build
+FROM ${PLATFORM_SDK_BUILD_IMAGE} AS build
 WORKDIR /opt/skynet/server/agent
 COPY server/agent/native ./native
 RUN mkdir -p luaclib \
@@ -12,9 +12,9 @@ RUN mkdir -p luaclib \
         -I../server_template/3rd/skynet/3rd/lua \
         -o luaclib/agent_tls.so native/agent_tls.c -lssl -lcrypto
 
-FROM ${TEMPLATE_RUNTIME_IMAGE} AS template-runtime
+FROM ${PLATFORM_SDK_RUNTIME_IMAGE} AS platform-runtime
 
-FROM ${TEMPLATE_APP_IMAGE} AS agent
+FROM ${PLATFORM_SDK_APP_IMAGE} AS agent
 ARG AGENT_WORKSPACE_IMAGE=skynet-agent-workspace:local
 ARG AGENT_BROWSER_IMAGE=skynet-agent-browser:local
 WORKDIR /opt/skynet/server/agent
@@ -43,7 +43,7 @@ RUN AGENT_WORKSPACE_IMAGE="${AGENT_WORKSPACE_IMAGE}" AGENT_BROWSER_IMAGE="${AGEN
     assert(out:write(json.encode(doc), "\n")); \
     out:close()'
 COPY server/agent/VERSION ./VERSION
-RUN ../server_template/bin/lua ../server_template/deploy/check_protocol.lua agent agent/schema.proto \
+RUN ../server_template/bin/lua ../platform_sdk/deploy/check_protocol.lua agent agent/schema.proto \
     && ../server_template/bin/lua ../server_template/deploy/check_modules.lua
 RUN sh ../server_template/deploy/stamp-version.sh VERSION
 USER 65532:65532
@@ -54,14 +54,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /workspace
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
-COPY --from=template-runtime /opt/skynet/server/server_template/bin/lua /usr/local/libexec/skynet/lua
-COPY --from=template-runtime /opt/skynet/server/server_template/bin/process_launcher /usr/local/libexec/skynet/process_launcher
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/cjson.so /usr/local/libexec/skynet/luaclib/
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/lfs.so /usr/local/libexec/skynet/luaclib/
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/agent_filesystem.so /usr/local/libexec/skynet/luaclib/
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/agent_process.so /usr/local/libexec/skynet/luaclib/
-COPY --from=template-runtime /opt/skynet/server/server_template/luaclib/posix /usr/local/libexec/skynet/luaclib/posix
-COPY --from=template-runtime /usr/share/doc/luaposix/copyright /usr/share/doc/luaposix/copyright
+COPY --from=platform-runtime /opt/skynet/server/server_template/bin/lua /usr/local/libexec/skynet/lua
+COPY --from=platform-runtime /opt/skynet/server/platform_sdk/bin/process_launcher /usr/local/libexec/skynet/process_launcher
+COPY --from=platform-runtime /opt/skynet/server/server_template/luaclib/cjson.so /usr/local/libexec/skynet/luaclib/
+COPY --from=platform-runtime /opt/skynet/server/server_template/luaclib/lfs.so /usr/local/libexec/skynet/luaclib/
+COPY --from=platform-runtime /opt/skynet/server/platform_sdk/luaclib/agent_filesystem.so /usr/local/libexec/skynet/luaclib/
+COPY --from=platform-runtime /opt/skynet/server/platform_sdk/luaclib/agent_process.so /usr/local/libexec/skynet/luaclib/
+COPY --from=platform-runtime /opt/skynet/server/server_template/luaclib/posix /usr/local/libexec/skynet/luaclib/posix
+COPY --from=platform-runtime /usr/share/doc/luaposix/copyright /usr/share/doc/luaposix/copyright
 COPY server/agent/deploy/project/task.lua server/agent/deploy/project/stream.lua server/agent/deploy/project/wire.lua \
     /usr/local/libexec/skynet/lua_lib/deploy/project/
 COPY server/agent/src/service/agent/workspace.lua server/agent/src/service/agent/base64.lua \
@@ -86,7 +86,7 @@ COPY server/agent/deploy/browser/*.mjs ./
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/tini", "--", "node", "/opt/skynet/browser/daemon.mjs"]
 
-FROM ${TEMPLATE_DEV_IMAGE} AS dev
+FROM ${PLATFORM_SDK_DEV_IMAGE} AS dev
 COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 WORKDIR /opt/skynet/server/agent
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox

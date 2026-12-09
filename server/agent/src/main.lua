@@ -1,1 +1,1 @@
-require("app_host").start()
+require("platform.app_host").start()

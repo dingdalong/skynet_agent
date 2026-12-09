@@ -5,7 +5,7 @@ local protoc = require("protoc")
 local Frame = require("network.frame")
 local hashing = require("helper.hash")
 local gateway = require("testkit.gateway_socket")
-local support = require("testkit.support")
+local support = require("testkit.platform_support")
 local filesystem = require("agent_filesystem")
 
 local M = {}
@@ -24,7 +24,7 @@ local function load_echo_state()
         protoc.reload()
         local compiler = protoc.new()
         compiler.include_imports = true
-        compiler.paths = { "../server_template/tests/fixtures/echo" }
+        compiler.paths = { "../platform_sdk/tests/fixtures/echo" }
         compiler:loadfile("echo.proto")
     end)
     local echo_state = pb.state(saved)
@@ -107,7 +107,7 @@ function M.run(config)
         support.equal(idle:request("AgentSnapshotReq").ret, 1)
         local saved = streaming:send_message(nil, "[e2e:history-set]")
         support.equal(saved.messages[#saved.messages].content, "E2E 历史已保存")
-        local script = assert(filesystem.realpath("../server_template/tests/fixtures/hotfix/client_runtime.lua"))
+        local script = assert(filesystem.realpath("../platform_sdk/tests/fixtures/hotfix/client_runtime.lua"))
         support.contains(support.console(config.control_port, "inject .main " .. script), "CLIENT_HOTFIX_OK")
         support.contains(support.console(18003, "inject .main " .. script), "CLIENT_HOTFIX_OK")
         local selected = streaming:request("AgentSessionHistoryReq", { session_id = saved.id })

@@ -1,5 +1,5 @@
-ARG TEMPLATE_RUNTIME_IMAGE=skynet-server-template-runtime:local
-ARG TEMPLATE_DEV_IMAGE=skynet-server-template-dev:local
+ARG PLATFORM_SDK_RUNTIME_IMAGE=skynet-platform-sdk-runtime:local
+ARG PLATFORM_SDK_DEV_IMAGE=skynet-platform-sdk-dev:local
 
 FROM debian:13 AS k8s-tools
 ARG TARGETARCH
@@ -15,7 +15,7 @@ RUN set -eu \
     && printf '%s  /usr/local/bin/kubectl\n' "${kubectl_sha}" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/kubectl
 
-FROM ${TEMPLATE_RUNTIME_IMAGE} AS sandbox-manager
+FROM ${PLATFORM_SDK_RUNTIME_IMAGE} AS sandbox-manager
 COPY --from=k8s-tools /usr/local/bin/kubectl /usr/local/bin/kubectl
 WORKDIR /opt/skynet/server/sandbox_manager
 COPY server/sandbox_manager/etc ./etc
@@ -25,7 +25,7 @@ RUN ../server_template/bin/lua ../server_template/deploy/check_modules.lua \
     && sh ../server_template/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
 
-FROM ${TEMPLATE_DEV_IMAGE} AS dev
+FROM ${PLATFORM_SDK_DEV_IMAGE} AS dev
 WORKDIR /opt/skynet/server/sandbox_manager
 COPY server/sandbox_manager/etc ./etc
 COPY server/sandbox_manager/src ./src

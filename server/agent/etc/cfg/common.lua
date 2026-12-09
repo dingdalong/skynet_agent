@@ -1,5 +1,5 @@
 local skynet = require("skynet")
-local loader = require("config.loader")
+local loader = require("platform.config")
 local defaults = loader.defaults()
 
 defaults.database = loader.app_database("database", skynet.getenv("start") == "main")

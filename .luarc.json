@@ -7,6 +7,8 @@
     ],
     "workspace.library": [
         "common/enum",
+        "server/platform_sdk/src/lualib",
+        "server/platform_sdk/src/service",
         "server/server_template/src/lualib",
         "server/server_template/src/lualib/base",
         "server/server_template/src/service",
@@ -26,6 +28,9 @@
     "workspace.ignoreDir": [
         ".vscode",
         "client",
+        "server/platform_sdk/bin",
+        "server/platform_sdk/build",
+        "server/platform_sdk/luaclib",
         "server/server_template/bin",
         "server/server_template/build",
         "server/server_template/luaclib",

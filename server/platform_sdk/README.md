@@ -1,0 +1,27 @@
+# `skynet_agent` 平台扩展层（`platform_sdk`）
+
+`server/platform_sdk` 叠加在底座 `server/server_template` 之上，承载本仓库平台专属的配置入口、业务应用端点、公共二进制帧协议、K8s 控制面编排库以及跨客户端原生扩展。
+
+## 能力与源码入口
+
+| 场景 | 用什么 | 源码 |
+| --- | --- | --- |
+| 统一路径入口（含 `common_root` 与三层 `layer_roots`） | `include "../../platform_sdk/etc/config.path"` | [config.path](etc/config.path) |
+| 平台配置统一加载与校验（继承 `config.loader`） | `require("platform.config").load(schema)` | [config.lua](src/lualib/platform/config.lua) |
+| 业务应用启动与 `.app_endpoint` 端点 | `require("platform.app_host").start()` · [app_main.lua](src/app_main.lua) | [app_host.lua](src/lualib/platform/app_host.lua) · [app_endpoint/init.lua](src/service/app_endpoint/init.lua) |
+| 平台集群密钥与动态应用代理（继承 `network.nodes`） | `require("platform.nodes")` | [nodes.lua](src/lualib/platform/nodes.lua) |
+| 公共二进制帧、透明分片与协议命名校验 | `network.frame`、`network.fragments`、`network.protocol` | [frame.lua](src/lualib/network/frame.lua) · [fragments.lua](src/lualib/network/fragments.lua) · [protocol.lua](src/lualib/network/protocol.lua) |
+| 控制面 K8s 命名、`kubectl` 与 `crane` | `k8s.names`、`k8s.kubectl`、`k8s.crane` | [names.lua](src/lualib/k8s/names.lua) · [kubectl.lua](src/lualib/k8s/kubectl.lua) · [crane.lua](src/lualib/k8s/crane.lua) |
+| 非阻塞子进程执行器（基于跨端 `agent_runtime`） | `require("helper.process_runner")` | [process_runner.lua](src/lualib/helper/process_runner.lua) |
+| 跨端原生 C 扩展与镜像归档解包 | `agent_process`、`agent_filesystem`、`agent_archive` | [process.c](native/process.c) · [filesystem.c](native/filesystem.c) · [archive.c](native/archive.c) |
+| 构建期协议前缀校验 | `deploy/check_protocol.lua` | [check_protocol.lua](deploy/check_protocol.lua) |
+| 平台集成测试脚手架 | `testkit.platform_support`、`testkit.gateway_socket`、`testkit.wire_protocol` | [platform_support.lua](tests/testkit/platform_support.lua) · [gateway_socket.lua](tests/testkit/gateway_socket.lua) · [wire_protocol.lua](tests/testkit/wire_protocol.lua) |
+
+## 构建与测试
+
+```bash
+make -C server/platform_sdk images           # 构建 skynet-platform-sdk-{build,runtime,app}:local
+make -C server/platform_sdk dev-image        # 构建 skynet-platform-sdk-dev:local
+make -C server/platform_sdk test             # 运行 agent_runtime C 测试与平台层单元测试
+make -C server/platform_sdk test-integration # 运行探针支持与三层热修集成测试
+```

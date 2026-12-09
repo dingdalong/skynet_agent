@@ -1,8 +1,8 @@
 PROJECT_NAME := app_center
 IMAGE ?= skynet-app-center:local
-DEV_IMAGE_DEPS := template-dev-image
+DEV_IMAGE_DEPS := platform-dev-image
 
-include ../server_template/project.mk
+include ../platform_sdk/project.mk
 
 .PHONY: help build
 
@@ -12,5 +12,5 @@ help:
 		"  make dev-image  构建 App Center 开发测试镜像" \
 		"  make test       运行 App Center 离线单元测试"
 
-build: template-images
+build: platform-images
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center -t "$(IMAGE)" .

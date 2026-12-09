@@ -1,9 +1,8 @@
 #!../server_template/bin/lua
-package.cpath = "./luaclib/?.so;../server_template/luaclib/?.so;../server_template/3rd/skynet/luaclib/?.so;"
-    .. package.cpath
-package.path = "./?.lua;./src/lualib/?.lua;./src/lualib/?/init.lua;./src/service/?.lua;./src/service/?/init.lua;"
-    .. "../server_template/src/lualib/?.lua;../server_template/src/lualib/?/init.lua;"
-    .. "../server_template/src/lualib/base/?.lua;" .. package.path
+local export_path = dofile("../server_template/etc/export_path.lua")
+local cfg = export_path.load("etc/config")
+package.cpath = cfg.lua_cpath .. ";" .. package.cpath
+package.path = cfg.lua_path .. ";" .. package.path
 
 local json = require("cjson")
 local time = require("posix.time")

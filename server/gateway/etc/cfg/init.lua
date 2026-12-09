@@ -1,1 +1,1 @@
-return require("config.loader").load(require("etc.cfg.schema"))
+return require("platform.config").load(require("etc.cfg.schema"))

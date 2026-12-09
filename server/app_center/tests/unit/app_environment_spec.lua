@@ -2,7 +2,7 @@ local lfs = require("lfs")
 local Scope = require("testkit.modules")
 local app_environment = require("app_environment")
 local deploy_manifest = require("deploy.deploy_manifest")
-local loader = require("config.loader")
+local loader = require("platform.config")
 local schema = require("etc.cfg.schema")
 
 describe("deploy_manifest、app_environment 与部署清单路由", function()

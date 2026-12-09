@@ -24,8 +24,8 @@ function Schema.env(loader)
     return env
 end
 
-function Schema.normalize(config)
-    require("config.loader").normalize_application(config)
+function Schema.normalize(config, loader)
+    (loader or require("platform.config")).normalize_application(config)
     if type(config.agent) == "table" and type(config.agent.tools) == "table" then
         config.agent.tools.app_id = (config.application and config.application.id) or "agent"
     end

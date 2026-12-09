@@ -1,6 +1,6 @@
 require("node").init(function(node)
     local config = require("etc.cfg")
-    local network = require("network.nodes")
+    local network = require("platform.nodes")
     node:launch((config.database and config.database.service) or "database", 1, nil, ".database")
     require("helper.protobuf").load(config.protocol.agent_gateway_schema_dir, "app_center/schema.proto")
     network.key(true)

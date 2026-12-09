@@ -3,10 +3,10 @@ APP_PROJECT ?= $(or $(SKYNET_PROJECT),skynet-agent)
 AGENT_IMAGE ?= skynet-agent-app:local
 AGENT_WORKSPACE_IMAGE ?= $(APP_PROJECT)-agent-workspace:local
 AGENT_BROWSER_IMAGE ?= $(APP_PROJECT)-agent-browser:local
-DEV_IMAGE_DEPS := template-build-image template-dev-image
+DEV_IMAGE_DEPS := platform-build-image platform-dev-image
 POST_TEST_CMD = @$(DEV_RUN) "$(DEV_IMAGE)" sh -eu -c 'node --test tests/unit/*_test.mjs'
 
-include ../server_template/project.mk
+include ../platform_sdk/project.mk
 
 .PHONY: help build-agent build-agent-workspace build-agent-browser build test-tool-process
 
@@ -20,13 +20,13 @@ help:
 		"  make test                     运行 Agent 离线单元测试（Lua + 浏览器 Node）" \
 		"  make test-tool-process        运行 Agent 工具执行集成测试"
 
-build-agent: template-images
+build-agent: platform-images
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load --provenance=false \
 		--build-arg AGENT_WORKSPACE_IMAGE="$(AGENT_WORKSPACE_IMAGE)" \
 		--build-arg AGENT_BROWSER_IMAGE="$(AGENT_BROWSER_IMAGE)" \
 		-f server/agent/Dockerfile --target agent -t "$(AGENT_IMAGE)" .
 
-build-agent-workspace: template-images
+build-agent-workspace: platform-images
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load --provenance=false \
 		-f server/agent/Dockerfile --target agent-workspace -t "$(AGENT_WORKSPACE_IMAGE)" .
 

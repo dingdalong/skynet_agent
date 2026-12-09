@@ -1,5 +1,5 @@
 local gateway = require("testkit.gateway_socket")
-local support = require("testkit.support")
+local support = require("testkit.platform_support")
 local enum = require("enum")
 local crypt = require("skynet.crypt")
 

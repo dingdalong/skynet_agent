@@ -118,7 +118,7 @@ skynet.start(function()
         })
         local cwd = assert(filesystem.realpath("."))
         local lua_bin = assert(filesystem.realpath("../server_template/bin/lua"))
-        local launcher = assert(filesystem.realpath("../server_template/bin/process_launcher"))
+        local launcher = assert(filesystem.realpath("../platform_sdk/bin/process_launcher"))
         local sandbox = "/usr/local/libexec/workspace-sandbox"
         local token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 

@@ -1,0 +1,3 @@
+start = "app_main"
+
+include "../../platform_sdk/etc/config.path"

@@ -1,5 +1,5 @@
 local Scope = require("testkit.modules")
-local loader = require("config.loader")
+local loader = require("platform.config")
 local schema = require("etc.cfg.schema")
 
 describe("sandbox_manager 配置校验", function()
@@ -11,7 +11,7 @@ describe("sandbox_manager 配置校验", function()
                 getenv = function(key)
                     if key == "thread" then return "8" end
                     if key == "common_root" then return "../../common/" end
-                    if key == "template_root" then return "../server_template/" end
+                    if key == "base_root" then return "../server_template/" end
                     if key == "skynet_root" then return "../server_template/3rd/skynet/" end
                 end,
             },
