@@ -105,7 +105,7 @@ App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校�
 服务主体也通过稳定模块表热修，例如 `dbgcmd .gateway HOTFIX gateway`。
 `node` 导出稳定的 `Node` 类表，公共运行期方法的缺陷修复可使用 `dbgcmd .main HOTFIX node`。
 节点启动回调只执行一次，不保存在节点实例中；业务编排与公共启动流程的调整通过重启生效。
-节点始终启用控制文件（目录由 `NODE_CONTROL_DIR` 指定，默认 `/tmp`），不定时扫盘；项目与模板的模块名冲突在镜像构建期由 `check_modules.lua` 检查。
+节点始终启用控制文件（目录由 `NODE_CONTROL_DIR` 指定，默认 `/tmp`），不定时扫盘；项目、平台层与底座的模块名冲突在镜像构建期由 `check_modules.lua` 检查。
 节点在控制文件轮询中检查热修请求文件 `skynet-hotfix`：首行是请求编号，其余每行一个相对节点工作目录的文件。
 `helper.hotfix_watch` 按显式文件列表执行单条串行流程：校验路径并映射到模块名（排除 `hotfix.lua` 中声明的不可热修模块）→ 仅编译校验全部候选源码（不执行代码）→ 统一清一次 `codecache` → 向 `.main` 及全部已就绪业务服务广播 `HOTFIX` → 汇总结果并原子写回 `skynet-hotfix-result`。
 状态 `ok` 表示请求文件全部生效；`rejected` 表示尚未向任何服务派发（文件不支持热修、语法预检失败或节点正在关闭）；`failed` 表示派发后存在失败或部分更新。`control.sh hotfix` 据此恢复原文件，`failed` 时再请求一次把已更新的服务换回原代码。
@@ -157,7 +157,7 @@ sequenceDiagram
 
 单实例 `.gateway` 的离线容量压测脚本位于 `server/gateway/tests/bench/`，可通过 `make -C server/gateway bench-gateway` 复现；如后续突破单节点上限，可通过前端多节点水平扩展承载。
 应用节点完成 Cluster 握手后进入路由表，并通过 1 秒 `register` 心跳维持在线状态及获取 Gateway 集群地址（原地重启由 Kubelet 负责、Pod 丢失重建由 ReplicaSet 控制器负责）。其 `app_endpoint` 解码消息并按 `FNV-1a32(用户名) % N + 1` 选择 Actor，N 为应用配置的实例数。
-应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程按最多 32 条且总载荷不超过 192 KiB 合批，经 `publish_batch` 直推 Gateway `.gateway`（校验 `app_id + generation + key`）；Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。Skynet Cluster 通过模板层的 `clusteragent.lua` / `clustersender.lua` 包装器统一将 `socket.lwrite` 指向 `socket.write`，保证大包与小包同优先级严格保序。
+应用通知写入 `app_endpoint` 的有界队列（满时丢弃最旧），由独立发送协程按最多 32 条且总载荷不超过 192 KiB 合批，经 `publish_batch` 直推 Gateway `.gateway`（校验 `app_id + generation + key`）；Gateway 不可达时客户端按 `revision` 缺口拉快照恢复。Skynet Cluster 通过底座层的 `clusteragent.lua` / `clustersender.lua` 包装器统一将 `socket.lwrite` 指向 `socket.write`，保证大包与小包同优先级严格保序。
 
 管理员停用应用时，主服先撤回新请求的路由，Agent 取消在途任务、等待发送协程带超时推完缓存通知后退出，App Center 随后将 Deployment 缩容为 0 并清空全部沙盒 Pod。再次启用时生成新的代次，沿用专属库和 PVC，Gateway 的登录会话不受影响。
 Agent 再次启用或重启后，在用户首次发出业务请求时读取已保存的会话，不续跑中断的任务。没有收到结果的工具调用会标为执行中断。下架经二次确认后彻底删除全部 K8s 资源与 PVC、撤销账号并删除专属库，重新批准时分配全新的空库与新 PVC。

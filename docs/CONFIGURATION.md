@@ -55,20 +55,21 @@ kubelet-arg:
 
 ## 配置加载顺序
 
-各项目的 `etc/cfg/init.lua` 调用模板的 `config.loader.load(schema)`，按 **默认值（`common.lua`）→ 可选覆盖文件（`SKYNET_CFG_OVERRIDE`）→ 环境变量** 的顺序深度合并，并按模板和项目 schema 统一校验。
+各项目的 `etc/cfg/init.lua` 调用平台层的 `platform.config.load(schema)`（内部包装底座 `config.loader`），按 **默认值（`common.lua`）→ 可选覆盖文件（`SKYNET_CFG_OVERRIDE`）→ 环境变量** 的顺序深度合并，并按底座、平台与项目 schema 统一校验。
 配置在进程启动时加载，变更后重启。
 环境变量的读取仅在配置初始化层进行，业务代码通过配置模块获取值。
 
 Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径统一经 `server/platform_sdk/etc/config.path` 组合 `server/skynet_base/etc/config.path` 提供。各工作池的实例数未指定时取工作线程数，
 也可在覆盖配置文件中分别覆盖。
 
-### 模板与平台配置
+### 底座与平台配置
 
 | 配置                                | 可用值与含义                         |
 | ----------------------------------- | ------------------------------------ |
 | `runtime.control_dir`               | 安全绝对路径（非根目录），默认 `/tmp`，由 `NODE_CONTROL_DIR` 覆盖 |
 | `runtime.debug_console_port`        | 可选的 1–65535 整数，由 `SKYNET_DEBUG_CONSOLE_PORT` 覆盖；仅监听回环地址 |
 | `database.service`                  | 本节点启动的数据库服务名，默认 `database.base` |
+| `cluster.auth`                      | 必填跨节点鉴权模式：底座支持 `"none"`（免鉴权直通，禁止同时配置 `cluster.exposed`）或 `"allowlist"`（按 `cluster.exposed` 白名单拦截）；本平台经 `platform.config.load` 强制要求 `"allowlist"` |
 | `cluster.bind_host`、`cluster.port`、`cluster.peers`、`cluster.key_file`、`cluster.exposed` | 节点集群绑定地址、监听端口、对端完整地址表、共享密钥路径及暴露命令白名单 |
 | `protocol.agent_gateway_schema_dir` | 非空 schema 目录路径                 |
 | `agent_gateway.socket.host`         | 回环地址或 K8s 注入的 `POD_IP`        |

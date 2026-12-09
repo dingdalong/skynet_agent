@@ -9,12 +9,15 @@ platform="$temp_dir/server/platform_sdk"
 base="$temp_dir/server/skynet_base"
 node_pid=
 node_log="$temp_dir/node.log"
+conflict_log="$temp_dir/conflict.log"
 port=${THREE_LAYER_HOTFIX_PORT:-18019}
 
 cleanup() {
     result=$?
-    if [ "$result" -ne 0 ] && [ -f "$node_log" ]; then
-        cat "$node_log" >&2
+    if [ "$result" -ne 0 ]; then
+        for log in "$conflict_log" "$node_log"; do
+            if [ -f "$log" ]; then cat "$log" >&2; fi
+        done
     fi
     if [ -n "$node_pid" ]; then
         kill -KILL "$node_pid" 2>/dev/null || true
@@ -24,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-mkdir -p "$project/etc" "$project/src/service/layer_worker" "$platform" "$base" "$temp_dir/ctrl"
+mkdir -p "$project/etc/cfg" "$project/src/service/layer_worker" "$platform" "$base" "$temp_dir/ctrl"
 ln -s "$platform_dir/../../common" "$temp_dir/common"
 cp -R "$platform_dir/src" "$platform/src"
 for entry in etc luaclib bin deploy; do
@@ -69,14 +72,15 @@ end
 return Worker
 EOF
 
+cat >"$project/etc/cfg/common.lua" <<'EOF'
+return require("platform.config").defaults()
+EOF
+
+cat >"$project/etc/cfg/init.lua" <<'EOF'
+return require("platform.config").load()
+EOF
+
 cat >"$project/src/main.lua" <<'EOF'
-package.loaded["etc.cfg"] = {
-    runtime = {
-        control_dir = os.getenv("NODE_CONTROL_DIR") or "/tmp",
-        debug_console_port = tonumber(os.getenv("SKYNET_DEBUG_CONSOLE_PORT") or ""),
-        base_root = "../skynet_base/",
-    },
-}
 require("node").init(function(node)
     node:launch("layer_worker", 1)
 end)
@@ -86,10 +90,17 @@ EOF
 (cd "$project" && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua)
 mkdir -p "$project/src/lualib"
 printf 'return {}\n' >"$project/src/lualib/error_code.lua"
-if (cd "$project" && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua) >/dev/null 2>&1; then
+conflict_status=0
+(cd "$project" && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua) \
+    >"$conflict_log" 2>&1 || conflict_status=$?
+if [ "$conflict_status" -eq 0 ]; then
     printf '%s\n' "common/enum 短名冲突时 check_modules.lua 必须报错" >&2
     exit 1
 fi
+grep -Fq "模块名冲突" "$conflict_log" || {
+    printf '%s\n' "common/enum 冲突报错缺少「模块名冲突」关键字" >&2
+    exit 1
+}
 rm -f "$project/src/lualib/error_code.lua"
 
 (cd "$project" && NODE_CONTROL_DIR="$temp_dir/ctrl" SKYNET_DEBUG_CONSOLE_PORT="$port" \
