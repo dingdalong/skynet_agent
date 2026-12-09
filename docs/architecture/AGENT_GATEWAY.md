@@ -75,35 +75,14 @@ App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校�
 
 服务端拆分为共享底座 `server/server_template` 与四个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/sandbox_manager`、`server/agent`；跨节点平台测试位于 `server/tests`。
 
+共享底座的目录分层、服务托管壳、预加载扩展与模块加载规则见 [服务端模板使用与部署指南](../../server/server_template/README.md) 及 [开发模式与目录归纳](../../server/server_template/docs/patterns.md)。各业务与平台节点职责如下：
+
 | 目录 / 服务                                     | 职责                                                        |
 | ----------------------------------------------- | ----------------------------------------------------------- |
-| `server_template/src/lualib/base/service.lua`   | 命令白名单（布尔集合）、上下文、初始化、状态、单阶段关闭、异常边界、热修注册 |
-| `server_template/src/service/init.lua`          | 根据 loader 提供的服务名加载业务主体                        |
-| `server_template/src/lualib/base/node.lua`      | 公共初始化、控制文件轮询、服务登记、启动失败回收、状态汇总、单阶段关服 |
-| `server_template/src/lualib/base/app_host.lua` / `app_main.lua` | 通用应用节点启动宿主（数据库、协议、业务池、集群监听与 `.app_endpoint`） |
-| `server_template/src/service/database/base.lua` | 通用 MongoDB 连接基类与基础读写命令；各项目 `database/init.lua` 通过元表继承扩展索引和专用命令 |
-| `server_template/src/lualib/base/rpc.lua`       | 固定 Lua 协议、有超时与无超时调用、状态码、完整多返回值     |
-| `server_template/src/lualib/helper/`            | Protobuf 加载与接入、服务池轮询与固定路由、节点版本读取、请求驱动热修协调器 |
-| `server_template/src/service/app_endpoint/`     | 应用节点 Cluster 握手（首参显式验 `key`）、消息编解码、有界队列直推通知和排空 |
-| `gateway/src/main.lua`                          | 加载用户管理协议，按依赖顺序启动 `.database`、`.scrypt`、`.gateway` 3 个单实例服务 |
-| `gateway/src/service/{database,scrypt,gateway}/` | 账号库命令、无状态密码派生服务、单 VM 网关服务（监听、HTTP `/auth/*`、WS Upgrade 鉴权、会话与权限管理、应用路由） |
-| `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用容器启停、心跳判活、路由发布与专属库分配/撤销 |
+| `gateway/src/main.lua`、`gateway/src/service/{database,scrypt,gateway}/` | 账号库命令、无状态密码派生服务、单 VM 网关服务（监听、HTTP `/auth/*`、WS Upgrade 鉴权、会话与权限管理、应用路由） |
+| `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用 K8s 编排启停、心跳判活、路由发布与专属库分配/撤销 |
+| `sandbox_manager/src/main.lua`、`sandbox_manager/src/service/sandbox_manager/` | 平台级沙盒策略对账、TCP 自有帧代理、租约池管理与受 VAP 约束的沙盒 Pod 生命周期 |
 | `agent/src/main.lua`、`agent/src/service/{agent,database}/` | 复用 `app_host` 启动 Agent 服务池，管理会话、模型、工具与本地存储上限策略 |
-
-`server_template/src/service/init.lua` 是公共业务入口，统一调用 `service.start(SERVICE_NAME)`。
-独立脚本和 Skynet 内置服务优先于公共入口。业务服务入口统一放在各项目 `src/service/<name>/init.lua`（`require("agent")` 直接命中 `src/service/agent/init.lua`）。节点内的实例仍使用 `.agent_1` 等地址。
-每个服务的私有模块和资源与入口同目录，按模块名加载，例如 `agent.session` 和 `agent.agent`。
-`server_template/src/lualib` 保存公共框架、配置加载器、Kubernetes (`kubectl` / `crane`) 封装与协议编解码，各项目 `src/lualib` 仅放本项目私有库（如 `gateway/src/lualib/username.lua`、`app_center/src/lualib/k8s_compiler.lua`）。各节点的 `main` 通过 `node.init(callback)` 定制业务启动，
-回调接收节点实例；`node` 先完成公共初始化，再执行回调，最后进入就绪状态。
-`node` 复用服务基础层的初始化与命令分发，统一管理进程生命周期，业务服务清单由 main 决定。
-节点实例的 `launch(name, count, params, registered_name)` 默认按服务名和编号注册；
-单实例可指定注册名，网关的 `.gateway` 由 main 显式传入。
-基础目录加入搜索路径后，以 `class`、`rpc`、`service` 等短名加载模块。
-Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaext.table` 的复制方法扩展到标准库，
-业务代码直接调用 `table.copy`、`table.deep_copy`。
-业务类的 `commands` 是布尔集合 `{ cmd = true }`，执行时动态查找同名方法；`ctor` 和私有方法不会直接暴露。
-方法第一参是 `{source, session}` 上下文，后面是业务参数。基础层只对同步调用发送返回值，
-返回格式为 `状态码, 业务结果...`；Lua 异常会被记录并转换为 `call_fail`。
 
 ### 启停边界与热更新
 
@@ -136,9 +115,7 @@ Skynet 每个服务 VM 和 Busted 都先执行统一预加载脚本，将 `luaex
 
 ### 内部 RPC 与节点控制
 
-内部调用使用 `rpc.call`、`call_no_timeout` 和 `send`。`call` 有默认超时，`call_no_timeout`
-用于无超时等待服务初始化和清理完成。RPC 不自动重试：超时表示调用方停止等待，远端仍可能完成。
-`send` 成功仅表示消息已交给 Skynet，不能当作远端执行确认。
+节点内 RPC 调用语义（`rpc.call` / `call_timeout` / `call_no_timeout` / `send`）与不重试约定见 [服务与 RPC 手册](../../server/server_template/docs/service-and-rpc.md)。
 
 所有节点默认通过 `NODE_CONTROL_DIR` 下的控制文件就绪、停服和热修；仅在显式配置 `SKYNET_DEBUG_CONSOLE_PORT` 时启动回环调试控制台（不加入 `Node.services`），用于测试与排查。操作入口见[服务管理](../DEVELOPMENT.md#服务管理)。
 工作服务使用 `.agent_1` 等注册名，单实例服务使用 `.gateway`、`.scrypt`、`.database`。状态查询并行收集服务状态，失联服务显示 `unavailable`。

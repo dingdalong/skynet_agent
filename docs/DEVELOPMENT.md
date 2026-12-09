@@ -161,11 +161,9 @@ Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](ar
 
 ## 接入新应用
 
-在新镜像中复用模板的 `app` 基础镜像（先运行 `make -C server/server_template images` 构建 `skynet-server-template-app:local`，再以 `FROM skynet-server-template-app:local` 构建自己的镜像）。
-沿用基础镜像的工作目录 `/opt/skynet/server/app`，其中已带默认启动配置。将 `.proto` 放在 `../../common/proto/`，将应用入口放在 `src/service/<模块>/init.lua`，发布号写在 `VERSION`。模块名取 `app_id` 并将连字符换成下划线。构建时运行 `../server_template/bin/lua ../server_template/deploy/check_protocol.lua <app_id> <协议入口>` 与 `../server_template/bin/lua ../server_template/deploy/check_modules.lua`。
-Actor 提供 `handle_request`、`disconnect`、`drain`，通知通过本节点的 `app_endpoint.publish` 发送。客户端应用用自己的描述建立编解码器。完整示例在 `server/server_template/tests/fixtures/echo/`。
+新应用的镜像构建、目录布局、构建期三检（`check_protocol.lua` / `check_modules.lua` / `stamp-version.sh`）以及 `/opt/skynet/deploy.json` 字段说明统一见 [服务端模板使用与部署指南](../server/server_template/README.md)（各模块能力与 Actor 契约见 `server/server_template/docs/`）。
 
-在镜像中通过 `ENV APP_SCHEMA` 指定协议入口，并通过可选的只读文件 `/opt/skynet/deploy.json`（白名单校验 `schemaVersion: 1`、`main.memoryMiB`、`main.egress`、`main.volume.mountPath` 及纯字符串 `settings`，支持 `title`、`default`、`secret`、`required`，禁止覆盖平台保留键）声明资源、单私有卷与运行参数；未携带 `deploy.json` 时按默认单容器（512 MiB、无卷、无参数）启停。在运行 App Center 的部署机执行：
+以内置 `echo-fixture` 示例完整走一遍推镜与提交：
 
 ```sh
 make -C server/server_template images
@@ -174,7 +172,7 @@ docker push 127.0.0.1:15000/skynet-echo:local
 ./server/app_center/appctl submit --app-id echo --name Echo --image registry.skynet-registry.svc:15000/skynet-echo:local
 ```
 
-命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、仓库 `@sha256` 摘要、`deploy.json` 摘要和可选客户端包；若有必填运行参数需在审批页填齐后才能点击批准。首次获批时分配专属库和账号，默认启用；运行中修改参数会递增 Secret 版本注解并触发重建生效。更新审批期间原版本继续服务，批准后沿用原库、PVC 与既有参数。
+命令返回申请编号。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、仓库 `@sha256` 摘要、`deploy.json` 摘要和可选客户端包；若有必填运行参数需在审批页填齐后才能点击批准。首次获批时分配专属库和账号，默认启用；运行中修改参数会自动生成新的不可变内容哈希 Secret、切换 Deployment 引用触发重建并清理旧 Secret。更新审批期间原版本继续服务，批准后沿用原库、PVC 与既有参数。
 
 如需同时分发客户端，在构建应用镜像时把 `.skapp` 目录内容复制到 `/opt/skynet/client/`，确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载，前 12 位是界面显示的构建短码。
 提交时按 macOS 宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。
@@ -183,12 +181,12 @@ docker push 127.0.0.1:15000/skynet-echo:local
 
 停用、下架与数据保留规则见[停用与下架](#停用与下架)。
 
-App Center 按已批准的仓库 `@sha256` 摘要在 `<project>-apps` Namespace 编排应用，并经专属 `Secret` 注入 `APP_ID`、固定集群端口 `APP_CLUSTER_PORT=18090`、`CLUSTER_BIND_HOST=0.0.0.0` 和注册凭据。应用加载协议与 Actor 后监听集群端口，向 App Center 报到。握手通过后 Gateway 按应用 Service DNS 与上报端口安装路由。已在运行的应用直接与 Gateway 通信。
+App Center 按已批准的仓库 `@sha256` 摘要在 `<project>-apps` Namespace 编排应用，并经不可变哈希 `Secret` 注入 `APP_ID`、固定集群端口 `APP_CLUSTER_PORT=18090`、`CLUSTER_BIND_HOST=0.0.0.0` 和注册凭据。应用加载协议与 Actor 后监听集群端口，向 App Center 报到。握手通过后 Gateway 按应用 Service DNS 与上报端口安装路由。已在运行的应用直接与 Gateway 通信。
 
 ## 热更新
 
 热更新仅用于兼容的缺陷修复。新增功能、公开接口、配置、schema、持久数据格式、
-第三方库与 C 模块变更通过重新构建或重启生效，完整编码约束见[服务端编码与协作规范](../server/编码与协作规范.md#热更新编码规范)。
+第三方库与 C 模块变更通过重新构建或重启生效，完整编码约束见[模板热更新编码规范](../server/server_template/docs/patterns.md#五热更新编码规范)。
 
 热更新仅由 `./server/control.sh hotfix` 手动触发，容器内不定时扫盘。项目与模板之间的模块名冲突在镜像构建期由 `check_modules.lua` 检查，新增或删除源码文件通过重启生效。
 
