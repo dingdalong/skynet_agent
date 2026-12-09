@@ -49,3 +49,19 @@ Verified · Seen: 1× (2026-11-10)
 `pods/exec` 的 `CONNECT` 准入上下文中 `object` 是 `PodExecOptions` 而非 `Pod`，若与 `CREATE/UPDATE` 合并进引用 `object.spec` 的策略会导致校验报错或失效。须将 `pods` 与 `pods/exec` 拆为两条独立 VAP（`exec` 按 `request.name.startsWith('sb-')` 校验）并在集群中分别实测拦截。 [admission-policy.yaml](../../deploy/k8s/base/admission-policy.yaml)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-156"></a>
+
+### L-156 K8s `NetworkPolicy` 命名空间必须配 `podSelector: {}` 默认拒绝兜底
+
+K8s 中未被任何 `NetworkPolicy` 选中的 Pod 默认全放行；若 Pod 标签错配或策略尚未下发，单靠正向放行规则会让隔离静默失效。须在目标命名空间放置 `podSelector: {}` 的 `Ingress+Egress` 默认拒绝策略，并用无标签探测 Pod 实测阻断元数据与公网端口。 [network-policy-apps.yaml](../../deploy/k8s/base/network-policy-apps.yaml)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-09)
+
+<a id="l-157"></a>
+
+### L-157 VAP 校验 Pod 卷须用白名单，黑名单会被 `projected` 卷绕过挂载 Secret
+
+仅在 CEL 中排除 `!has(v.secret) && !has(v.hostPath)` 会遗漏 `projected`、`csi`、`configMap` 等卷类型，攻击者仍可通过 `projected.sources[].secret` 挂载目标 Secret。须改为卷源白名单（仅允许 `emptyDir` 与精确匹配 `vol-<app-hash>` 的 PVC）并实测拒绝 `projected` Secret 卷。 [admission-policy.yaml](../../deploy/k8s/base/admission-policy.yaml)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-09)

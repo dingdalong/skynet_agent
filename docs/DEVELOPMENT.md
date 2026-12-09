@@ -38,7 +38,7 @@ Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只�
 | `server/app_center` | 独立的 App Center 项目（应用审批、容器编排、客户端包与专属库分配） |
 | `server/sandbox_manager` | 独立的 Sandbox Manager 项目（平台沙盒 Pod 调度、策略对账与流式帧代理） |
 | `server/agent` | 独立的 Agent 项目（对话、工具运行时与隔离沙盒/浏览器镜像） |
-| `deploy/k8s` | Kubernetes Kustomize 部署清单（`base` 与 `overlays/{local,cluster}`） |
+| `deploy/k8s` | Kubernetes Kustomize 部署清单（`base` 与 `overlays/local`） |
 | `server/tests` | 跨节点平台集成测试与测试镜像 |
 | `common` | 公共协议、测试向量及 C 工具核心 |
 

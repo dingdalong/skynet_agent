@@ -113,7 +113,6 @@ function M.template_fingerprint(app_policy, template_name)
             tostring(c.workdir or ""),
             cmd,
             tostring(c.memory_mib or ""),
-            tostring(c.pids_limit or ""),
             tostring(c.shm_mib or ""),
             tostring(c.tmpfs_mib or ""),
             mv,

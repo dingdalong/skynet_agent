@@ -38,8 +38,13 @@ local function apply_one(ns, obj)
     assert(ok, string.format("下发 %s/%s 失败: %s", tostring(obj.kind), tostring(obj.metadata.name), tostring(stderr)))
 end
 
-local function wait_pods_gone(ns, app_id, timeout_ms)
-    local selector = "skynet.io/role=app,skynet.io/app=" .. app_id
+local function write_secret(ns, obj, exists)
+    local fn = exists and kubectl.replace or kubectl.create
+    local ok, _, stderr = fn(ns, json.encode(obj), { timeout_ms = 15000 })
+    assert(ok, string.format("写入 Secret/%s 失败: %s", tostring(obj.metadata.name), tostring(stderr)))
+end
+
+local function wait_pods_gone(ns, selector, timeout_ms)
     local elapsed = 0
     while elapsed < timeout_ms do
         local list = kubectl.get_json(ns, "pods", nil, { selector = selector, timeout_ms = 10000 })
@@ -86,10 +91,10 @@ local function operate()
         return { exit_code = 0 }
     end
 
+    local app_hash = compiler.app_hash(app)
     local app_name = compiler.app_name(app)
     local secret_name = compiler.secret_name(app)
     local pvc_name = compiler.pvc_name(app)
-    local sb_policy_name = compiler.sandbox_policy_name(app)
 
     if action == "inspect" then
         local dep = kubectl.get_json(apps_ns, "deployment", app_name, { timeout_ms = 10000 })
@@ -171,17 +176,27 @@ local function operate()
         end
 
         if secret_needs_write then
-            apply_one(apps_ns, compiler.runtime_secret(compile_opts))
+            write_secret(apps_ns, compiler.runtime_secret(compile_opts), existing_secret ~= nil)
         end
         apply_one(apps_ns, compiler.app_service(compile_opts))
         apply_one(apps_ns, compiler.app_network_policy(compile_opts))
 
-        local sb_policy = compiler.sandbox_network_policy(compile_opts)
-        if sb_policy then
-            apply_one(apps_ns, sb_policy)
-        else
-            kubectl.delete(apps_ns, "networkpolicy", sb_policy_name)
+        local sb_policies = compiler.sandbox_network_policies(compile_opts)
+        local tpl_names = {}
+        for _, policy in ipairs(sb_policies) do
+            apply_one(apps_ns, policy)
+            tpl_names[#tpl_names + 1] = policy.metadata.labels["skynet.io/sandbox-template"]
         end
+        local stale_selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/role=sandbox"
+        if #tpl_names > 0 then
+            stale_selector = stale_selector ..
+                ",skynet.io/sandbox-template notin (" .. table.concat(tpl_names, ",") .. ")"
+        end
+        local ok_sb_clean, err_sb_clean = kubectl.delete(apps_ns, "networkpolicy", nil, {
+            selector = stale_selector,
+            timeout_ms = 15000,
+        })
+        assert(ok_sb_clean, "清理过期沙盒网络策略失败: " .. tostring(err_sb_clean))
 
         apply_one(apps_ns, compiler.deployment(compile_opts))
 
@@ -197,7 +212,7 @@ local function operate()
         if dep then
             local ok, stderr = kubectl.scale(apps_ns, "deployment/" .. app_name, 0, { timeout_ms = 20000 })
             assert(ok, "停用缩容应用 Deployment 失败: " .. tostring(stderr))
-            if not wait_pods_gone(apps_ns, app, 25000) then
+            if not wait_pods_gone(apps_ns, "skynet.io/role=app,skynet.io/app=" .. app, 25000) then
                 warning = "等待应用 Pod 退出超时"
             end
         end
@@ -207,19 +222,31 @@ local function operate()
     if action == "remove" then
         local ok_d, err_d = kubectl.delete(apps_ns, "deployment", app_name, { timeout_ms = 30000 })
         assert(ok_d, "删除应用 Deployment 失败: " .. tostring(err_d))
-        kubectl.delete(apps_ns, "service", app_name, { timeout_ms = 15000 })
-        kubectl.delete(apps_ns, "secret", secret_name, { timeout_ms = 15000 })
-        kubectl.delete(apps_ns, "networkpolicy", app_name, { timeout_ms = 15000 })
-        kubectl.delete(apps_ns, "networkpolicy", sb_policy_name, { timeout_ms = 15000 })
-        -- 先删尽所有挂载该 PVC 的沙盒 Pod，再删除应用私有 PVC。
-        kubectl.delete(apps_ns, "pod", nil, {
+        assert(wait_pods_gone(apps_ns, "skynet.io/role=app,skynet.io/app=" .. app, 25000),
+            "等待应用 Pod 退出超时")
+
+        local ok_sb, err_sb = kubectl.delete(apps_ns, "pod", nil, {
             selector = "skynet.io/role=sandbox,skynet.io/app=" .. app,
             grace_period = 2,
             timeout_ms = 30000,
         })
-        wait_pods_gone(apps_ns, app, 20000)
+        assert(ok_sb, "删除应用沙盒 Pod 失败: " .. tostring(err_sb))
+        assert(wait_pods_gone(apps_ns, "skynet.io/role=sandbox,skynet.io/app=" .. app, 25000),
+            "等待应用沙盒 Pod 退出超时")
+
         local ok_pvc, err_pvc = kubectl.delete(apps_ns, "pvc", pvc_name, { timeout_ms = 30000 })
         assert(ok_pvc, "删除应用 PVC 失败: " .. tostring(err_pvc))
+
+        local ok_svc, err_svc = kubectl.delete(apps_ns, "service", app_name, { timeout_ms = 15000 })
+        assert(ok_svc, "删除应用 Service 失败: " .. tostring(err_svc))
+        local ok_sec, err_sec = kubectl.delete(apps_ns, "secret", secret_name, { timeout_ms = 15000 })
+        assert(ok_sec, "删除应用 Secret 失败: " .. tostring(err_sec))
+
+        local ok_np, err_np = kubectl.delete(apps_ns, "networkpolicy", nil, {
+            selector = "skynet.io/app-hash=" .. app_hash,
+            timeout_ms = 15000,
+        })
+        assert(ok_np, "删除应用网络策略失败: " .. tostring(err_np))
         return { exit_code = 0 }
     end
 

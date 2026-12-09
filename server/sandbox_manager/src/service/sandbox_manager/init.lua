@@ -235,19 +235,23 @@ function SandboxManager:_run_exec(fd, auth)
         return
     end
 
-    local child = nil
-    local ok_spawn, spawn_res = pcall(
-        self.driver.spawn_exec,
-        self.driver,
+    local exec_id = nil
+    local finished = false
+    local function finish_once()
+        if not finished then
+            finished = true
+            self.lease_pool:finish_exec(lease, exec_id)
+        end
+    end
+    local lease_guard <close> = setmetatable({}, {
+        __close = finish_once,
+    })
+
+    local child = self.driver:spawn_exec(
         lease.handle,
         auth.channel.container,
         auth.channel.argv
     )
-    if not ok_spawn then
-        self.lease_pool:finish_exec(lease)
-        error(spawn_res, 0)
-    end
-    child = spawn_res
 
     local out_fd, err_fd = child:fds()
     local in_fd = child:stdin_fd()
@@ -273,7 +277,16 @@ function SandboxManager:_run_exec(fd, auth)
         end
     end
 
-    local exec_id = self.lease_pool:register_exec(lease, function()
+    local exec_guard <close> = setmetatable({}, {
+        __close = function()
+            exec_done = true
+            close_stdin()
+            pcall(child.close, child)
+            finish_once()
+        end,
+    })
+
+    exec_id = self.lease_pool:register_exec(lease, function()
         client_closed = true
         terminate_child()
         pcall(socket.shutdown, fd)
@@ -370,7 +383,7 @@ function SandboxManager:_run_exec(fd, auth)
     exec_done = true
     close_stdin()
     pcall(child.close, child)
-    self.lease_pool:finish_exec(lease, exec_id)
+    finish_once()
 
     if not client_closed then
         pcall(socket.write, fd, Wire.encode_exit(exit_code))
@@ -448,8 +461,8 @@ function SandboxManager:_serve(fd, addr)
 
     local ok_run, run_err = xpcall(function()
         if auth.op == "release" then
-            self.lease_pool:release_lease(auth.app_id, auth.template_name, auth.lease_key)
-            pcall(socket.write, fd, Wire.encode_exit(0))
+            local ok_rel = self.lease_pool:release_lease(auth.app_id, auth.template_name, auth.lease_key)
+            pcall(socket.write, fd, Wire.encode_exit(ok_rel and 0 or 1))
         else
             self:_run_exec(fd, auth)
         end

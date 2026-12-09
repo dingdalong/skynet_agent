@@ -97,9 +97,8 @@ write_policies() {
                                         image_id: $ws_img,
                                         user: "65532:65532",
                                         workdir: "/workspace",
-                                        command: ["/usr/bin/sleep", "infinity"],
+                                        command: ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"],
                                         memory_mib: 2048,
-                                        pids_limit: 512,
                                         tmpfs_mib: 512,
                                         mount_app_volume: {
                                             mount_path: "/workspace",
@@ -479,6 +478,22 @@ for op in prepare_patch patch; do
 done
 test "$(task aa '{"kind":"project","max_bytes":8192}' | jq -r .text)" = 'only project A'
 task bb '{"kind":"project","max_bytes":8192}' | jq -e '.text == null' >/dev/null
+
+# 5b. 反复制造孤儿进程后验证 tini 正常回收，容器内无僵尸进程
+shell_task aa 'for i in 1 2 3 4 5; do (sh -c "sleep 0.05 &" &); done; sleep 0.3' >/dev/null
+test "$(shell_task aa 'python3 -c "
+import glob
+z = []
+for p in glob.glob(\"/proc/[0-9]*/stat\"):
+    try:
+        s = open(p).read()
+        if s[s.rfind(\")\") + 2] == \"Z\":
+            z.append(p)
+    except OSError:
+        pass
+assert not z, f\"zombies={z}\"
+print(\"NO_ZOMBIES\")
+"')" = NO_ZOMBIES
 
 # 6. 校验 K8s 沙盒 Pod 安全加固、标签、无 Secret 挂载且 PVC 精确等于 vol-<app-hash>
 kctl -n "$APPS_NS" get pods -l "skynet.io/sandbox-manager=${APP_PROJECT},skynet.io/role=sandbox" -o json >"$tmp/pods.json"

@@ -71,6 +71,8 @@ describe("sandbox_manager.driver_k8s", function()
         assert.is_false(runner.securityContext.allowPrivilegeEscalation)
         assert.same({ "ALL" }, runner.securityContext.capabilities.drop)
         assert.are.equal("2048Mi", runner.resources.limits.memory)
+        assert.is_nil(runner.pidsLimit)
+        assert.is_nil(runner.resources.limits.pids)
 
         local saw_pvc = false
         for _, v in ipairs(pod.spec.volumes) do
@@ -100,5 +102,80 @@ describe("sandbox_manager.driver_k8s", function()
                 },
             }, "sb-123456789012-11223344-abcdef")
         end, "@sha256")
+    end)
+
+    it("check_group 返回 alive/dead/unknown 三态，destroy_group 按租约标签删除并透出结果", function()
+        local get_reply, get_err, del_calls, del_ok, del_err = nil, nil, {}, true, ""
+        local driver_scope = Scope.new({
+            skynet = { now = function() return 100 end, sleep = function() end },
+            ["k8s.kubectl"] = {
+                get_json = function() return get_reply, get_err end,
+                delete = function(ns, resource, target, opts)
+                    del_calls[#del_calls + 1] = { ns = ns, resource = resource, target = target, opts = opts }
+                    return del_ok, del_err
+                end,
+            },
+            ["sandbox_manager.driver_k8s"] = false,
+        })
+        local ok_test, test_err = pcall(function()
+            local Driver = require("sandbox_manager.driver_k8s")
+            local drv = Driver:new("skynet-agent", "skynet-agent-apps", 600)
+            local handle = {
+                pod_name = "sb-123456789012-11223344-abcdef",
+                lease_hash = "1122334455667788",
+                expected = { runner = true },
+            }
+
+            get_reply, get_err = {
+                metadata = {},
+                status = {
+                    phase = "Running",
+                    containerStatuses = {
+                        { name = "runner", ready = true, state = { running = {} } },
+                    },
+                },
+            }, nil
+            assert.are.equal("alive", drv:check_group(handle))
+
+            get_reply, get_err = nil, "not_found"
+            assert.are.equal("dead", drv:check_group(handle))
+
+            get_reply, get_err = {
+                metadata = {},
+                status = {
+                    phase = "Running",
+                    containerStatuses = {
+                        { name = "runner", ready = false, state = { terminated = { reason = "Error" } } },
+                    },
+                },
+            }, nil
+            assert.are.equal("dead", drv:check_group(handle))
+
+            get_reply, get_err = nil, "context deadline exceeded"
+            assert.are.equal("unknown", drv:check_group(handle))
+
+            get_reply, get_err = {
+                metadata = {},
+                status = { phase = "Unknown", containerStatuses = {} },
+            }, nil
+            assert.are.equal("unknown", drv:check_group(handle))
+
+            local ok1 = drv:destroy_group("1122334455667788")
+            assert.is_true(ok1)
+            assert.are.equal(1, #del_calls)
+            assert.are.equal("pod", del_calls[1].resource)
+            assert.is_nil(del_calls[1].target)
+            assert.are.equal(
+                "skynet.io/sandbox-manager=skynet-agent,skynet.io/sandbox-lease=1122334455667788",
+                del_calls[1].opts.selector
+            )
+
+            del_ok, del_err = false, "apiserver unavailable"
+            local ok2, err2 = drv:destroy_group("1122334455667788")
+            assert.is_false(ok2)
+            assert.are.equal("apiserver unavailable", err2)
+        end)
+        driver_scope:restore()
+        assert.is_true(ok_test, tostring(test_err))
     end)
 end)

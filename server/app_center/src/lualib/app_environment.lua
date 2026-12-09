@@ -11,8 +11,6 @@ M.RESERVED = {
     APP_CLUSTER_PORT = true,
     APP_PROJECT = true,
     APP_IMAGE = true,
-    APP_MANIFEST_ROOT = true,
-    APP_ENVIRONMENT = true,
     APP_SANDBOX_TOKEN = true,
     APP_DEPLOYER = true,
     SANDBOX_MANAGER_ADDR = true,
@@ -29,7 +27,6 @@ M.RESERVED = {
     SKYNET_DEBUG_CONSOLE_PORT = true,
     MONGO_HOST = true,
     MONGO_PORT = true,
-    MONGO_ROOT_PASSWORD = true,
     MONGO_ROOT_PASSWORD_FILE = true,
     MONGO_INITDB_ROOT_PASSWORD = true,
     MONGO_INITDB_ROOT_PASSWORD_FILE = true,
@@ -38,7 +35,7 @@ M.RESERVED = {
     HOME = true,
 }
 
--- 阶段 3 Docker Compose 已退役，不再需要 DOCKER_/COMPOSE_ 保留前缀，仅保留动态链接器安全前缀。
+-- 禁止应用参数注入动态链接器环境变量（如 LD_PRELOAD、LD_LIBRARY_PATH）。
 M.RESERVED_PREFIXES = { "LD_" }
 
 ---@param key string

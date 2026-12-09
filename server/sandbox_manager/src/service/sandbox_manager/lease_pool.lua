@@ -16,13 +16,16 @@ local Policy = require("policy")
 ---@field active integer
 ---@field last_used number
 ---@field execs table<integer, fun()>
+---@field doomed boolean
+---@field retired boolean
 
 ---@class sandbox_manager.LeasePool
 ---@field driver table
 ---@field now fun(): number
 ---@field leases table<string, sandbox_manager.Lease>
 ---@field pending_creates table<string, string> lease_hash -> app_id
----@field locks table<string, function>
+---@field locks table<string, { lock: function, refs: integer }>
+---@field app_generation table<string, integer>
 ---@field next_exec_id integer
 local LeasePool = class()
 
@@ -36,18 +39,30 @@ function LeasePool:ctor(driver, clock)
     self.leases = {}
     self.pending_creates = {}
     self.locks = {}
+    self.app_generation = {}
     self.next_exec_id = 0
 end
 
+---带引用计数的按租约串行锁：仅在最后一个等待者退出后才清理锁对象。
 ---@param lease_hash string
----@return function
-function LeasePool:_lock(lease_hash)
-    local lock = self.locks[lease_hash]
-    if not lock then
-        lock = queue()
-        self.locks[lease_hash] = lock
+---@param fn fun(): ...
+---@return ...
+function LeasePool:_with_lock(lease_hash, fn)
+    local entry = self.locks[lease_hash]
+    if not entry then
+        entry = { lock = queue(), refs = 0 }
+        self.locks[lease_hash] = entry
     end
-    return lock
+    entry.refs = entry.refs + 1
+    local results = table.pack(pcall(entry.lock, fn))
+    entry.refs = entry.refs - 1
+    if entry.refs <= 0 and self.locks[lease_hash] == entry then
+        self.locks[lease_hash] = nil
+    end
+    if not results[1] then
+        error(results[2], 0)
+    end
+    return table.unpack(results, 2, results.n)
 end
 
 ---@param app_id string
@@ -79,14 +94,22 @@ local function cancel_lease_execs(lease)
     end
 end
 
+---按租约标签销毁 Pod；失败时保留 doomed 标记供空闲回收周期重试。
 ---@param lease sandbox_manager.Lease
+---@return boolean ok, string? err
 function LeasePool:_destroy_lease(lease)
     cancel_lease_execs(lease)
-    self.leases[lease.lease_hash] = nil
-    local ok, err = pcall(self.driver.destroy_group, self.driver, lease.handle)
-    if not ok then
-        log.failure("sandbox_manager", "destroy_group lease=" .. lease.lease_hash, err)
+    lease.doomed = true
+    local ok_call, ok_del, err = pcall(self.driver.destroy_group, self.driver, lease.lease_hash)
+    if ok_call and ok_del ~= false then
+        if self.leases[lease.lease_hash] == lease then
+            self.leases[lease.lease_hash] = nil
+        end
+        return true, nil
     end
+    local reason = not ok_call and tostring(ok_del) or tostring(err or "destroy_group failed")
+    log.failure("sandbox_manager", "destroy_group lease=" .. lease.lease_hash, reason)
+    return false, reason
 end
 
 ---获取或整组创建沙盒租约；existing_only=true 且无存活租约时返回 nil。
@@ -94,26 +117,45 @@ end
 ---@return sandbox_manager.Lease?
 function LeasePool:acquire(auth)
     local lease_hash = auth.lease_hash
-    return self:_lock(lease_hash)(function()
+    return self:_with_lock(lease_hash, function()
         local existing = self.leases[lease_hash]
         if existing then
-            assert(existing.subpath == auth.subpath, "沙盒租约挂载子路径冲突")
-            local alive = self.driver:check_group(existing.handle)
-            if alive and existing.fingerprint == auth.fingerprint then
-                existing.active = existing.active + 1
-                existing.last_used = self.now()
-                return existing
-            end
-            if auth.existing_only then
-                if not alive and existing.active == 0 then
-                    self:_destroy_lease(existing)
+            if existing.doomed then
+                if auth.existing_only then
+                    return nil
                 end
-                return nil
+                error("沙盒正在清理中，请稍后重试", 0)
             end
-            if existing.fingerprint ~= auth.fingerprint and existing.active > 0 then
-                error("上一版本的沙盒操作正在结束，请稍后重试", 0)
+            assert(existing.subpath == auth.subpath, "沙盒租约挂载子路径冲突")
+            if existing.retired then
+                if auth.existing_only then
+                    return nil
+                end
+                if existing.active > 0 then
+                    error("上一版本的沙盒操作正在结束，请稍后重试", 0)
+                end
+                assert(self:_destroy_lease(existing), "清理旧沙盒失败，请稍后重试")
+            else
+                local state = self.driver:check_group(existing.handle)
+                if state == "unknown" then
+                    error("沙盒状态暂时无法确认，请重试", 0)
+                end
+                if state == "alive" and existing.fingerprint == auth.fingerprint then
+                    existing.active = existing.active + 1
+                    existing.last_used = self.now()
+                    return existing
+                end
+                if auth.existing_only then
+                    if state == "dead" and existing.active == 0 then
+                        self:_destroy_lease(existing)
+                    end
+                    return nil
+                end
+                if existing.fingerprint ~= auth.fingerprint and existing.active > 0 then
+                    error("上一版本的沙盒操作正在结束，请稍后重试", 0)
+                end
+                assert(self:_destroy_lease(existing), "清理旧沙盒失败，请稍后重试")
             end
-            self:_destroy_lease(existing)
         elseif auth.existing_only then
             return nil
         end
@@ -123,6 +165,7 @@ function LeasePool:acquire(auth)
             error("沙盒并发数量已达上限", 0)
         end
 
+        local gen = self.app_generation[auth.app_id] or 0
         self.pending_creates[lease_hash] = auth.app_id
         local ok, handle_or_err = pcall(self.driver.create_group, self.driver, {
             app_id = auth.app_id,
@@ -150,7 +193,18 @@ function LeasePool:acquire(auth)
             active = 1,
             last_used = self.now(),
             execs = {},
+            doomed = false,
+            retired = false,
         }
+
+        -- 创建期间若应用被撤销，立即销毁刚建好的 Pod；若删除失败则以 doomed 留表重试。
+        if (self.app_generation[auth.app_id] or 0) ~= gen then
+            lease.active = 0
+            self.leases[lease_hash] = lease
+            self:_destroy_lease(lease)
+            error("应用沙盒已撤销", 0)
+        end
+
         self.leases[lease_hash] = lease
         return lease
     end)
@@ -174,28 +228,43 @@ function LeasePool:finish_exec(lease, exec_id)
     end
     lease.active = math.max(0, lease.active - 1)
     lease.last_used = self.now()
+    if lease.active == 0 and lease.retired and not lease.doomed
+        and self.leases[lease.lease_hash] == lease then
+        self:_with_lock(lease.lease_hash, function()
+            local current = self.leases[lease.lease_hash]
+            if current == lease and current.active == 0 and current.retired and not current.doomed then
+                self:_destroy_lease(current)
+            end
+        end)
+    end
 end
 
----显式释放单个沙盒租约（如用户删除项目）。
+---显式释放单个沙盒租约（如用户删除项目）；删除失败返回 false 防止上层误删挂载目录。
 ---@param app_id string
 ---@param template_name string
 ---@param lease_key string
+---@return boolean ok, string? err
 function LeasePool:release_lease(app_id, template_name, lease_key)
     local lease_hash = Policy.lease_hash(app_id, template_name, lease_key)
-    self:_lock(lease_hash)(function()
+    return self:_with_lock(lease_hash, function()
         local existing = self.leases[lease_hash]
         if existing then
-            self:_destroy_lease(existing)
-        else
-            self.driver:destroy_group({ lease_hash = lease_hash })
+            return self:_destroy_lease(existing)
         end
+        local ok_call, ok_del, err = pcall(self.driver.destroy_group, self.driver, lease_hash)
+        if ok_call and ok_del ~= false then
+            return true, nil
+        end
+        local reason = not ok_call and tostring(ok_del) or tostring(err or "destroy_group failed")
+        log.failure("sandbox_manager", "release_lease lease=" .. lease_hash, reason)
+        return false, reason
     end)
-    self.locks[lease_hash] = nil
 end
 
 ---按应用整组销毁全部沙盒（应用停用、下架或策略撤回时调用）。
 ---@param app_id string
 function LeasePool:cleanup_app(app_id)
+    self.app_generation[app_id] = (self.app_generation[app_id] or 0) + 1
     local doomed = {}
     for hash, lease in pairs(self.leases) do
         if lease.app_id == app_id then
@@ -203,13 +272,12 @@ function LeasePool:cleanup_app(app_id)
         end
     end
     for _, hash in ipairs(doomed) do
-        self:_lock(hash)(function()
+        self:_with_lock(hash, function()
             local lease = self.leases[hash]
             if lease and lease.app_id == app_id then
                 self:_destroy_lease(lease)
             end
         end)
-        self.locks[hash] = nil
     end
     local ok, err = pcall(self.driver.cleanup_app, self.driver, app_id)
     if not ok then
@@ -217,55 +285,70 @@ function LeasePool:cleanup_app(app_id)
     end
 end
 
----根据最新策略快照清理已撤回应用或模板已变更的空闲沙盒。
+---根据最新策略快照清理已撤回应用、已下线模板或配置已变更的空闲沙盒。
 ---@param new_policies table<string, table>
 function LeasePool:reconcile_policies(new_policies)
     local removed_apps = {}
+    local retired_hashes = {}
     local stale_hashes = {}
     for hash, lease in pairs(self.leases) do
-        local app_policy = new_policies[lease.app_id]
-        if not app_policy or not app_policy.sandboxes
-            or not app_policy.sandboxes.templates[lease.template_name] then
-            removed_apps[lease.app_id] = true
-        else
-            local expected_fp = Policy.template_fingerprint(app_policy, lease.template_name)
-            if lease.fingerprint ~= expected_fp and lease.active == 0 then
-                stale_hashes[#stale_hashes + 1] = { hash = hash, expected_fp = expected_fp }
+        if not lease.doomed then
+            local app_policy = new_policies[lease.app_id]
+            if not app_policy or type(app_policy.sandboxes) ~= "table" then
+                removed_apps[lease.app_id] = true
+            elseif type(app_policy.sandboxes.templates) ~= "table"
+                or not app_policy.sandboxes.templates[lease.template_name] then
+                lease.retired = true
+                if lease.active == 0 then
+                    retired_hashes[#retired_hashes + 1] = hash
+                end
+            else
+                local expected_fp = Policy.template_fingerprint(app_policy, lease.template_name)
+                if lease.fingerprint ~= expected_fp and lease.active == 0 then
+                    stale_hashes[#stale_hashes + 1] = { hash = hash, expected_fp = expected_fp }
+                end
             end
         end
     end
     for app_id in pairs(removed_apps) do
         self:cleanup_app(app_id)
     end
+    for _, hash in ipairs(retired_hashes) do
+        self:_with_lock(hash, function()
+            local lease = self.leases[hash]
+            if lease and lease.retired and lease.active == 0 then
+                self:_destroy_lease(lease)
+            end
+        end)
+    end
     for _, item in ipairs(stale_hashes) do
-        self:_lock(item.hash)(function()
+        self:_with_lock(item.hash, function()
             local lease = self.leases[item.hash]
-            if lease and lease.active == 0 and lease.fingerprint ~= item.expected_fp then
+            if lease and not lease.doomed and lease.active == 0 and lease.fingerprint ~= item.expected_fp then
                 self:_destroy_lease(lease)
             end
         end)
     end
 end
 
----统一空闲回收：整个沙盒组共享一个 idleTimeoutSeconds，空闲超时后整组销毁。
+---统一空闲回收与失败删除重试：整个沙盒组共享一个 idleTimeoutSeconds，空闲超时或 doomed 时整组销毁。
 function LeasePool:reap_idle()
     local now = self.now()
-    local expired = {}
+    local candidates = {}
     for hash, lease in pairs(self.leases) do
-        if lease.active == 0 and now - lease.last_used >= lease.idle_timeout_seconds then
-            expired[#expired + 1] = hash
+        if lease.doomed
+            or (lease.active == 0 and (lease.retired or now - lease.last_used >= lease.idle_timeout_seconds)) then
+            candidates[#candidates + 1] = hash
         end
     end
-    for _, hash in ipairs(expired) do
-        self:_lock(hash)(function()
+    for _, hash in ipairs(candidates) do
+        self:_with_lock(hash, function()
             local lease = self.leases[hash]
-            if lease and lease.active == 0 and self.now() - lease.last_used >= lease.idle_timeout_seconds then
+            if lease and (lease.doomed
+                    or (lease.active == 0 and (lease.retired or self.now() - lease.last_used >= lease.idle_timeout_seconds))) then
                 self:_destroy_lease(lease)
             end
         end)
-        if not self.leases[hash] then
-            self.locks[hash] = nil
-        end
     end
 end
 

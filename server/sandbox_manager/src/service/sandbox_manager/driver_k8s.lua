@@ -279,14 +279,14 @@ function K8sDriver:create_group(spec)
                 }
             end
             if fatal then
-                self:destroy_group({ pod_name = pod_name })
+                self:destroy_group({ pod_name = pod_name, lease_hash = spec.lease_hash })
                 error("沙盒 Pod 启动失败: " .. fatal)
             end
         elseif err == "not_found" then
             error("沙盒 Pod 已消失: " .. pod_name)
         end
         if skynet.now() >= deadline then
-            self:destroy_group({ pod_name = pod_name })
+            self:destroy_group({ pod_name = pod_name, lease_hash = spec.lease_hash })
             error("等待沙盒 Pod 就绪超时: " .. pod_name)
         end
         skynet.sleep(READY_POLL_TICKS)
@@ -294,30 +294,54 @@ function K8sDriver:create_group(spec)
 end
 
 ---@param handle { pod_name: string, expected: table<string, boolean> }
----@return boolean
+---@return "alive" | "dead" | "unknown"
 function K8sDriver:check_group(handle)
     if type(handle) ~= "table" or type(handle.pod_name) ~= "string" then
-        return false
+        return "dead"
     end
-    local pod = kubectl.get_json(self.apps_namespace, "pod", handle.pod_name, self:_kubectl_opts({
+    local pod, err = kubectl.get_json(self.apps_namespace, "pod", handle.pod_name, self:_kubectl_opts({
         timeout_ms = 10000,
     }))
     if not pod then
-        return false
+        if err == "not_found" then
+            return "dead"
+        end
+        return "unknown"
     end
-    local alive = pod_status(pod, handle.expected or {})
-    return alive == true
+    local alive, fatal = pod_status(pod, handle.expected or {})
+    if alive then
+        return "alive"
+    end
+    if fatal then
+        return "dead"
+    end
+    if type(pod.status) == "table" and pod.status.phase == "Unknown" then
+        return "unknown"
+    end
+    return "dead"
 end
 
----@param handle { pod_name: string? }
+---@param handle { lease_hash: string?, pod_name: string? } | string
+---@return boolean ok, string? err
 function K8sDriver:destroy_group(handle)
-    if type(handle) ~= "table" or type(handle.pod_name) ~= "string" or handle.pod_name == "" then
-        return
+    local lease_hash = type(handle) == "string" and handle
+        or (type(handle) == "table" and handle.lease_hash or nil)
+    if type(lease_hash) == "string" and lease_hash ~= "" then
+        local selector = "skynet.io/sandbox-manager=" .. self.project
+            .. ",skynet.io/sandbox-lease=" .. lease_hash
+        return kubectl.delete(self.apps_namespace, "pod", nil, self:_kubectl_opts({
+            selector = selector,
+            grace_period = 2,
+            wait = false,
+        }))
     end
-    kubectl.delete(self.apps_namespace, "pod", handle.pod_name, self:_kubectl_opts({
-        grace_period = 2,
-        wait = false,
-    }))
+    if type(handle) == "table" and type(handle.pod_name) == "string" and handle.pod_name ~= "" then
+        return kubectl.delete(self.apps_namespace, "pod", handle.pod_name, self:_kubectl_opts({
+            grace_period = 2,
+            wait = false,
+        }))
+    end
+    return true, nil
 end
 
 ---@param handle { pod_name: string, containers: table<string, string> }

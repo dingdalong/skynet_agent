@@ -1,0 +1,13 @@
+# 应用命名空间默认拒绝兜底：未被任何放行策略选中的 Pod 禁止全部入站与出站。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: apps-default-deny
+  namespace: skynet-agent-apps
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress

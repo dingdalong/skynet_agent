@@ -120,4 +120,51 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
             sm:cleanup_app(nil, "wrong-key", "agent")
         end)
     end)
+
+    it("_run_exec 在 child:poll 抛错时经 <close> 守卫确保活跃计数归零", function()
+        local closed_child = false
+        local sm = SandboxManager:new({
+            driver = {
+                create_group = function(_, spec)
+                    return { lease_hash = spec.lease_hash, pod_name = "sb-demo" }
+                end,
+                check_group = function() return "alive" end,
+                destroy_group = function() return true end,
+                cleanup_orphans = function() end,
+                cleanup_app = function() end,
+                spawn_exec = function()
+                    return {
+                        fds = function() return -1, -1 end,
+                        stdin_fd = function() return -1 end,
+                        poll = function() error("simulated poll crash") end,
+                        terminate = function() end,
+                        close = function() closed_child = true end,
+                    }
+                end,
+            },
+        })
+
+        local auth = {
+            op = "exec",
+            app_id = "agent",
+            app_policy = { sandboxes = { max_concurrent = 2 } },
+            template_name = "workspace",
+            template = { idle_timeout_seconds = 60 },
+            lease_key = "k1",
+            lease_hash = "1122334455667788",
+            channel_name = "exec",
+            channel = { container = "runner", argv = { "/bin/true" } },
+            fingerprint = "fp-1",
+        }
+
+        assert.error_matches(function()
+            sm:_run_exec(99, auth)
+        end, "simulated poll crash")
+
+        local lease = sm.lease_pool.leases[auth.lease_hash]
+        assert.is_table(lease)
+        assert.are.equal(0, lease.active)
+        assert.is_nil(next(lease.execs))
+        assert.is_true(closed_child)
+    end)
 end)

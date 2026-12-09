@@ -50,7 +50,7 @@ USER 65532:65532
 CMD ["etc/config"]
 
 FROM debian:13-slim AS agent-workspace
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-certificates media-types \
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-certificates media-types tini \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /workspace
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
@@ -70,7 +70,7 @@ COPY server/agent/src/service/agent/prompts/project.lua \
     /usr/local/libexec/skynet/lua_lib/agent/prompts/
 USER 65532:65532
 WORKDIR /workspace
-ENTRYPOINT ["/usr/bin/sleep"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/sleep"]
 CMD ["infinity"]
 
 FROM node:26.7.0-trixie-slim AS agent-browser
@@ -79,12 +79,12 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
 WORKDIR /opt/skynet/browser
 RUN npm install --no-save --omit=dev playwright-core@1.64.1 \
     && node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
-    && apt-get update && apt-get install -y --no-install-recommends fonts-wqy-microhei \
+    && apt-get update && apt-get install -y --no-install-recommends fonts-wqy-microhei tini \
     && rm -rf /var/lib/apt/lists/* /root/.npm \
     && chmod -R a+rX /ms-playwright
 COPY server/agent/deploy/browser/*.mjs ./
 USER 65532:65532
-ENTRYPOINT ["node", "/opt/skynet/browser/daemon.mjs"]
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "/opt/skynet/browser/daemon.mjs"]
 
 FROM ${TEMPLATE_DEV_IMAGE} AS dev
 COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node

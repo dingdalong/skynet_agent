@@ -30,9 +30,8 @@
             "image": "skynet-agent-workspace:local",
             "user": "65532:65532",
             "workdir": "/workspace",
-            "command": ["/usr/bin/sleep", "infinity"],
+            "command": ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"],
             "memoryMiB": 2048,
-            "pidsLimit": 512,
             "tmpfsMiB": 512,
             "mountAppVolume": {
               "mountPath": "/workspace",
@@ -44,7 +43,6 @@
             "image": "skynet-agent-browser:local",
             "user": "65532:65532",
             "memoryMiB": 1024,
-            "pidsLimit": 256,
             "shmMiB": 256,
             "tmpfsMiB": 256
           }

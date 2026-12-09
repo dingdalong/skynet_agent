@@ -421,66 +421,74 @@ function M.app_network_policy(opts)
 end
 
 ---@param opts table
----@return table?
-function M.sandbox_network_policy(opts)
+---@return table[]
+function M.sandbox_network_policies(opts)
     local deploy = type(opts.deploy) == "table" and opts.deploy or nil
     if not deploy or type(deploy.sandboxes) ~= "table" or type(deploy.sandboxes.templates) ~= "table" then
-        return nil
+        return {}
     end
-    local labels = names.base_labels(opts.project, opts.app_id, "sandbox")
-    local port_set = {}
-    local any_egress = false
-    for _, tpl in pairs(deploy.sandboxes.templates) do
+    local tpl_names = {}
+    for tpl_name in pairs(deploy.sandboxes.templates) do
+        tpl_names[#tpl_names + 1] = tpl_name
+    end
+    table.sort(tpl_names)
+
+    local app_hash = M.app_hash(opts.app_id)
+    local policies = {}
+    for _, tpl_name in ipairs(tpl_names) do
+        local tpl = deploy.sandboxes.templates[tpl_name]
+        local labels = names.base_labels(opts.project, opts.app_id, "sandbox", {
+            ["skynet.io/sandbox-template"] = tpl_name,
+        })
+        local egress = { dns_egress_rule() }
         if type(tpl) == "table" and tpl.egress == true and type(tpl.egress_ports) == "table" then
-            any_egress = true
+            local port_set = {}
             for _, p in ipairs(tpl.egress_ports) do
                 if math.type(p) == "integer" and p >= 1 and p <= 65535 then
                     port_set[p] = true
                 end
             end
-        end
-    end
-
-    local egress = { dns_egress_rule() }
-    if any_egress then
-        local sorted_ports = {}
-        for p in pairs(port_set) do sorted_ports[#sorted_ports + 1] = p end
-        table.sort(sorted_ports)
-        if #sorted_ports > 0 then
-            local rules_ports = {}
-            for _, p in ipairs(sorted_ports) do
-                rules_ports[#rules_ports + 1] = { protocol = "TCP", port = p }
-                if p == 53 then
-                    rules_ports[#rules_ports + 1] = { protocol = "UDP", port = 53 }
+            local sorted_ports = {}
+            for p in pairs(port_set) do sorted_ports[#sorted_ports + 1] = p end
+            table.sort(sorted_ports)
+            if #sorted_ports > 0 then
+                local rules_ports = {}
+                for _, p in ipairs(sorted_ports) do
+                    rules_ports[#rules_ports + 1] = { protocol = "TCP", port = p }
+                    if p == 53 then
+                        rules_ports[#rules_ports + 1] = { protocol = "UDP", port = 53 }
+                    end
                 end
+                egress[#egress + 1] = {
+                    to = { public_internet_ipblock() },
+                    ports = rules_ports,
+                }
             end
-            egress[#egress + 1] = {
-                to = { public_internet_ipblock() },
-                ports = rules_ports,
-            }
         end
-    end
 
-    return {
-        apiVersion = "networking.k8s.io/v1",
-        kind = "NetworkPolicy",
-        metadata = {
-            name = M.sandbox_policy_name(opts.app_id),
-            namespace = opts.apps_namespace,
-            labels = labels,
-        },
-        spec = {
-            podSelector = {
-                matchLabels = {
-                    ["skynet.io/app"] = opts.app_id,
-                    ["skynet.io/role"] = "sandbox",
-                },
+        policies[#policies + 1] = {
+            apiVersion = "networking.k8s.io/v1",
+            kind = "NetworkPolicy",
+            metadata = {
+                name = M.sandbox_policy_name(opts.app_id, tpl_name),
+                namespace = opts.apps_namespace,
+                labels = labels,
             },
-            policyTypes = { "Ingress", "Egress" },
-            ingress = setmetatable({}, json.empty_array_mt),
-            egress = egress,
-        },
-    }
+            spec = {
+                podSelector = {
+                    matchLabels = {
+                        ["skynet.io/app-hash"] = app_hash,
+                        ["skynet.io/role"] = "sandbox",
+                        ["skynet.io/sandbox-template"] = tpl_name,
+                    },
+                },
+                policyTypes = { "Ingress", "Egress" },
+                ingress = setmetatable({}, json.empty_array_mt),
+                egress = egress,
+            },
+        }
+    end
+    return policies
 end
 
 return M

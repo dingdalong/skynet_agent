@@ -46,23 +46,10 @@ COPY --from=web-package /opt/skynet/client/dist/web /usr/share/nginx/html
 COPY client/apps/host/web/nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY client/apps/host/web/nginx/gateway.conf.stream-template /etc/nginx/templates/gateway.conf.stream-template
 
-FROM client-node AS web-test
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-COPY --from=deps /opt/skynet/client/node_modules/playwright-core ./node_modules/playwright-core
-RUN node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=check /usr/local/bin/kubectl /usr/local/bin/kubectl
-# Web 夹具使用 ws 和 protobufjs；锁文件中的 protobufjs 依赖 long。
-COPY --from=deps /opt/skynet/client/node_modules/ws ./node_modules/ws
-COPY --from=deps /opt/skynet/client/node_modules/protobufjs ./node_modules/protobufjs
-COPY --from=deps /opt/skynet/client/node_modules/long ./node_modules/long
-COPY client/tooling ./tooling
-COPY common/proto ../common/proto
-
-FROM deps AS check
+FROM client-node AS kubectl
 ARG TARGETARCH
 RUN set -eu \
-    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git cmake g++ make jq openssl \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && case "${TARGETARCH}" in \
         arm64) kubectl_sha=232f6e517633fbb4696c9eb7a0431ee14b3fccbb47360b4843d451e0d8c9a3a2 ;; \
@@ -72,6 +59,25 @@ RUN set -eu \
     && curl -fsSL "https://dl.k8s.io/release/v1.32.7/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
     && printf '%s  /usr/local/bin/kubectl\n' "${kubectl_sha}" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/kubectl
+
+FROM client-node AS web-test
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+COPY --from=deps /opt/skynet/client/node_modules/playwright-core ./node_modules/playwright-core
+RUN node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=kubectl /usr/local/bin/kubectl /usr/local/bin/kubectl
+# Web 夹具使用 ws 和 protobufjs；锁文件中的 protobufjs 依赖 long。
+COPY --from=deps /opt/skynet/client/node_modules/ws ./node_modules/ws
+COPY --from=deps /opt/skynet/client/node_modules/protobufjs ./node_modules/protobufjs
+COPY --from=deps /opt/skynet/client/node_modules/long ./node_modules/long
+COPY client/tooling ./tooling
+COPY common/proto ../common/proto
+
+FROM deps AS check
+RUN set -eu \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git cmake g++ make jq openssl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=kubectl /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY --from=docker:28.5.2-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:28.5.2-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/
 COPY client ./

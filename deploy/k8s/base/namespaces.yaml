@@ -13,3 +13,4 @@ metadata:
   labels:
     skynet.io/project: skynet-agent
     skynet.io/plane: apps
+    pod-security.kubernetes.io/enforce: baseline

@@ -38,9 +38,8 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                                 "image": "skynet-agent-workspace:local",
                                 "user": "65532:65532",
                                 "workdir": "/workspace",
-                                "command": ["/usr/bin/sleep", "infinity"],
+                                "command": ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"],
                                 "memoryMiB": 2048,
-                                "pidsLimit": 512,
                                 "tmpfsMiB": 512,
                                 "mountAppVolume": {
                                     "mountPath": "/workspace",
@@ -52,7 +51,6 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                                 "image": "skynet-agent-browser:local",
                                 "user": "65532:65532",
                                 "memoryMiB": 1024,
-                                "pidsLimit": 256,
                                 "shmMiB": 256,
                                 "tmpfsMiB": 256
                             }
@@ -133,6 +131,81 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
             }]])
         end, "不支持的字段")
 
+        -- 禁止 pidsLimit（进程限额由节点 kubelet pod-max-pids 统一控制）
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{"name":"r","image":"img:1","user":"65532:65532","pidsLimit":256}],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]])
+        end, "不支持的字段")
+
+        -- 模板、容器、通道名称按 RFC 1123 校验：拒绝下划线与首尾连字符，接受 ws-2
+        for _, bad_name in ipairs({ "my_runner", "ws-", "-ws" }) do
+            assert.error_matches(function()
+                deploy_manifest.parse(string.format([[{
+                    "schemaVersion": 1,
+                    "sandboxes": {
+                        "maxConcurrent": 2,
+                        "templates": {
+                            "%s": {
+                                "containers": [{"name":"r","image":"img:1","user":"65532:65532"}],
+                                "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                            }
+                        }
+                    }
+                }]], bad_name))
+            end, "模板名无效")
+            assert.error_matches(function()
+                deploy_manifest.parse(string.format([[{
+                    "schemaVersion": 1,
+                    "sandboxes": {
+                        "maxConcurrent": 2,
+                        "templates": {
+                            "ws-2": {
+                                "containers": [{"name":"%s","image":"img:1","user":"65532:65532"}],
+                                "channels": {"c":{"container":"%s","argv":["/bin/true"]}}
+                            }
+                        }
+                    }
+                }]], bad_name, bad_name))
+            end, "name 无效")
+            assert.error_matches(function()
+                deploy_manifest.parse(string.format([[{
+                    "schemaVersion": 1,
+                    "sandboxes": {
+                        "maxConcurrent": 2,
+                        "templates": {
+                            "ws-2": {
+                                "containers": [{"name":"r","image":"img:1","user":"65532:65532"}],
+                                "channels": {"%s":{"container":"r","argv":["/bin/true"]}}
+                            }
+                        }
+                    }
+                }]], bad_name))
+            end, "名称无效")
+        end
+        local ok_rfc = deploy_manifest.parse([[{
+            "schemaVersion": 1,
+            "sandboxes": {
+                "maxConcurrent": 2,
+                "templates": {
+                    "ws-2": {
+                        "containers": [{"name":"ws-2","image":"img:1","user":"65532:65532"}],
+                        "channels": {"ws-2":{"container":"ws-2","argv":["/bin/true"]}}
+                    }
+                }
+            }
+        }]])
+        assert.is_table(ok_rfc.sandboxes.templates["ws-2"])
+
         -- 通道必须指向已声明容器
         assert.error_matches(function()
             deploy_manifest.parse([[{
@@ -171,13 +244,6 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         assert.error_matches(function()
             deploy_manifest.parse('{"schemaVersion":1,"settings":{"LD_PRELOAD":{"title":"x"}}}')
         end, "不能覆盖平台保留键")
-        -- 阶段 3 Docker Compose 已退役，DOCKER_/COMPOSE_ 不再作为平台保留前缀。
-        assert.are.equal("DOCKER_TAG",
-            deploy_manifest.parse('{"schemaVersion":1,"settings":{"DOCKER_TAG":{"title":"x"}}}')
-            .settings[1].key)
-        assert.are.equal("COMPOSE_LABEL",
-            deploy_manifest.parse('{"schemaVersion":1,"settings":{"COMPOSE_LABEL":{"title":"x"}}}')
-            .settings[1].key)
         assert.error_matches(function()
             deploy_manifest.parse(
                 '{"schemaVersion":1,"settings":{"API_KEY":{"title":"密钥","secret":true,"default":"abc"}}}')
@@ -263,7 +329,7 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         end, "重复键")
     end)
 
-    it("app_center 配置已彻底移除 manifest_root 并校验 K8s 双 Namespace 与 sandbox_manager_addr", function()
+    it("app_center 配置加载并校验 K8s 编排与 sandbox_manager_addr", function()
         local scope = Scope.new({
             skynet = {
                 getenv = function(key)
@@ -279,9 +345,6 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         local cfg = loader.build(common, { runtime = { debug_console_port = 18004 } }, schema)
         assert.are.equal("database", cfg.database.service)
         assert.are.equal(18081, cfg.cluster.port)
-        assert.is_nil(cfg.app_center.manifest_root)
-        assert.is_nil(cfg.app_center.app_environment)
-        assert.is_nil(app_environment.manifest_path)
         assert.are.equal("127.0.0.1:18091", cfg.app_center.sandbox_manager_addr)
         assert.are.equal("127.0.0.1:18092", cfg.cluster.peers.sandbox_manager)
         assert.has_error(function()

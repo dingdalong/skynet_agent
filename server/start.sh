@@ -5,7 +5,6 @@ cd "$(dirname "$0")/.."
 project=$(sh server/deploy/project-name.sh)
 core_ns="${CORE_NAMESPACE:-${project}-core}"
 apps_ns="${APPS_NAMESPACE:-${project}-apps}"
-overlay="${K8S_OVERLAY:-local}"
 registry="${REGISTRY:-registry.skynet-registry.svc:15000}"
 push_registry="${LOCAL_REGISTRY_PUSH:-127.0.0.1:15000}"
 gateway_port="${GATEWAY_PORT:-18787}"
@@ -20,6 +19,30 @@ kctl() {
         kubectl "$@"
     fi
 }
+
+# 校验每个集群节点已启用 kubelet podPidsLimit，防止沙盒内 fork 炸弹拖垮节点。
+check_node_pids_limit() {
+    nodes=$(kctl get nodes -o jsonpath='{.items[*].metadata.name}')
+    if [ -z "$nodes" ]; then
+        echo "找不到可用的 Kubernetes 节点" >&2
+        exit 1
+    fi
+    for node in $nodes; do
+        limit=$(kctl get --raw "/api/v1/nodes/${node}/proxy/configz" \
+            | sed -n 's/.*"podPidsLimit":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+        if [ -z "$limit" ] || [ "$limit" -le 0 ] 2>/dev/null; then
+            cat >&2 <<MSG
+节点 ${node} 未启用 kubelet podPidsLimit（当前=${limit:-未知}）。
+请在节点 /etc/rancher/k3s/config.yaml 中添加：
+  kubelet-arg:
+    - "pod-max-pids=2048"
+然后重启 k3s 服务（例如 systemctl restart k3s）。
+MSG
+            exit 1
+        fi
+    done
+}
+check_node_pids_limit
 
 if [ "$skip_build" != "1" ]; then
     make -C server template-images
@@ -75,6 +98,7 @@ metadata:
   labels:
     skynet.io/project: ${project}
     skynet.io/plane: apps
+    pod-security.kubernetes.io/enforce: baseline
 EOF
 
 if ! kctl -n "$core_ns" get secret skynet-cluster-key >/dev/null 2>&1; then
@@ -88,7 +112,7 @@ if ! kctl -n "$core_ns" get secret skynet-mongo-root >/dev/null 2>&1; then
         --from-literal="root.password=${mongo_pass}" >/dev/null
 fi
 
-rendered=$(kubectl kustomize "deploy/k8s/overlays/${overlay}" | sed \
+rendered=$(kubectl kustomize deploy/k8s/overlays/local | sed \
     -e "s#registry\.skynet-registry\.svc:15000#${registry}#g" \
     -e "s#skynet-agent-core#${core_ns}#g" \
     -e "s#skynet-agent-apps#${apps_ns}#g" \

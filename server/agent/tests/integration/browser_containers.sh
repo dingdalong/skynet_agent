@@ -94,9 +94,8 @@ jq -n \
                                     image_id: $ws_img,
                                     user: "65532:65532",
                                     workdir: "/workspace",
-                                    command: ["/usr/bin/sleep", "infinity"],
+                                    command: ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"],
                                     memory_mib: 2048,
-                                    pids_limit: 512,
                                     tmpfs_mib: 512,
                                     mount_app_volume: { mount_path: "/workspace", subpath_required: true }
                                 },
@@ -106,7 +105,6 @@ jq -n \
                                     image_id: $br_img,
                                     user: "65532:65532",
                                     memory_mib: 1024,
-                                    pids_limit: 256,
                                     shm_mib: 256,
                                     tmpfs_mib: 256
                                 }

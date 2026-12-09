@@ -100,6 +100,7 @@ describe("k8s_compiler", function()
                     max_concurrent = 4,
                     templates = {
                         workspace = { egress = true, egress_ports = { 53, 80, 443 } },
+                        isolated = { egress = false, egress_ports = {} },
                     },
                 },
             },
@@ -129,11 +130,31 @@ describe("k8s_compiler", function()
         assert.is_false(saw_gw_ws)
         assert.is_true(saw_public_blocked)
 
-        local sb_np = compiler.sandbox_network_policy(opts)
-        assert.same({}, sb_np.spec.ingress)
-        assert.is_truthy(require("cjson").encode(sb_np):find('"ingress":[]', 1, true))
-        assert.are.equal(2, #sb_np.spec.egress)
-        assert.are.equal("0.0.0.0/0", sb_np.spec.egress[2].to[1].ipBlock.cidr)
-        assert.are.equal(4, #sb_np.spec.egress[2].ports) -- 53/TCP, 53/UDP, 80/TCP, 443/TCP
+        local sb_policies = compiler.sandbox_network_policies(opts)
+        assert.are.equal(2, #sb_policies)
+        local hash = compiler.app_hash("agent")
+        local iso_np, ws_np = sb_policies[1], sb_policies[2]
+
+        assert.are.equal("sb-" .. hash .. "-isolated", iso_np.metadata.name)
+        assert.are.equal("isolated", iso_np.metadata.labels["skynet.io/sandbox-template"])
+        assert.same({
+            ["skynet.io/app-hash"] = hash,
+            ["skynet.io/role"] = "sandbox",
+            ["skynet.io/sandbox-template"] = "isolated",
+        }, iso_np.spec.podSelector.matchLabels)
+        assert.same({}, iso_np.spec.ingress)
+        assert.is_truthy(require("cjson").encode(iso_np):find('"ingress":[]', 1, true))
+        assert.are.equal(1, #iso_np.spec.egress) -- 仅放行 DNS
+
+        assert.are.equal("sb-" .. hash .. "-workspace", ws_np.metadata.name)
+        assert.are.equal("workspace", ws_np.metadata.labels["skynet.io/sandbox-template"])
+        assert.same({
+            ["skynet.io/app-hash"] = hash,
+            ["skynet.io/role"] = "sandbox",
+            ["skynet.io/sandbox-template"] = "workspace",
+        }, ws_np.spec.podSelector.matchLabels)
+        assert.are.equal(2, #ws_np.spec.egress)
+        assert.are.equal("0.0.0.0/0", ws_np.spec.egress[2].to[1].ipBlock.cidr)
+        assert.are.equal(4, #ws_np.spec.egress[2].ports) -- 53/TCP, 53/UDP, 80/TCP, 443/TCP
     end)
 end)

@@ -153,3 +153,19 @@ Verified · Seen: 1× (2026-12-08)
 Lua 空表 `{}` 会被 `cjson.encode` 编码为 JSON 对象 `{}` 而非 `[]`，提交 `NetworkPolicy`（如 `ingress = {}`）时会被 K8s API 以 `expected list` 拒绝。对所有可能为空的清单数组字段显式挂载 `cjson.empty_array_mt` 并在单测断言 JSON 序列化结果。 [k8s_compiler.lua](../../server/app_center/src/lualib/k8s_compiler.lua)、[k8s_compiler_spec.lua](../../server/app_center/tests/unit/k8s_compiler_spec.lua)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-158"></a>
+
+### L-158 K8s `apply --server-side` 写 `Secret.stringData` 删不掉旧键，须整份 `replace`
+
+`kubectl apply --server-side` 传入 `stringData` 时，API Server 会将其转为 `data` 但不会自动清理此前写入而本次未声明的旧键，导致清空非必填运行参数后旧环境变量仍残留在 Secret 与 Pod 中。写 Secret 须改为不存在时 `create`、已存在时整份 `replace`，并在端到端验收清空参数后检查 Secret 与 Pod 环境变量。 [kubectl.lua](../../server/server_template/src/lualib/k8s/kubectl.lua)、[k8s_deployer.lua](../../server/app_center/deploy/k8s_deployer.lua)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-09)
+
+<a id="l-159"></a>
+
+### L-159 沙盒内存租约池须防锁提前删除、瞬时查询误杀与删除失败分叉
+
+在协程锁退出后无条件 `locks[hash] = nil` 会令排队中的请求与新请求分持两把锁并发建出重复 Pod，将 API 瞬时超时当成 Pod 死亡会误杀在途沙盒，删除失败直接清表则遗留孤儿 Pod。须采用锁引用计数、三态状态查询（`alive`/`dead`/`unknown`）、按租约标签删除并留表 `doomed` 重试以及应用代际号校验。 [lease_pool.lua](../../server/sandbox_manager/src/service/sandbox_manager/lease_pool.lua)、[driver_k8s.lua](../../server/sandbox_manager/src/service/sandbox_manager/driver_k8s.lua)、[lease_pool_spec.lua](../../server/sandbox_manager/tests/unit/lease_pool_spec.lua)
+
+Verified · Seen: 1× (2026-12-09)

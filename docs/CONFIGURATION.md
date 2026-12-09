@@ -5,19 +5,31 @@
 
 ## 部署配置（deploy/k8s）
 
-Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`、`overlays/cluster`）。首次通过 `./server/start.sh` 部署时，脚本在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动创建高熵随机 MongoDB `root` 密码 `Secret`（`skynet-mongo-root`）与集群共享密钥 `Secret`（`skynet-cluster-key`），MongoDB、App Center 与 Gateway 统一以只读挂载读取 `/mongo-secret/root.password`；以下部署变量可通过同名环境变量覆盖。
+Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`）。首次通过 `./server/start.sh` 部署时，脚本先校验所有节点已启用 kubelet `podPidsLimit`，再在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动创建高熵随机 MongoDB `root` 密码 `Secret`（`skynet-mongo-root`）与集群共享密钥 `Secret`（`skynet-cluster-key`），MongoDB、App Center 与 Gateway 统一以只读挂载读取 `/mongo-secret/root.password`；以下部署变量可通过同名环境变量覆盖。
 
 | 变量 | 用途与可用值 |
 | --- | --- |
-| `SKYNET_PROJECT` | K8s 部署项目前缀，默认 `skynet-agent`（对应 `<project>-core` 与 `<project>-apps` 双 Namespace）；`skynet-test-` 前缀留给测试 |
-| `SKYNET_K8S_OVERLAY` | Kustomize overlay 名称，默认 `local`（本地回环入口），集群部署可选 `cluster` |
-| `SKYNET_REGISTRY` / `SKYNET_PUSH_REGISTRY` | 集群内拉取镜像使用的仓库地址（默认 `registry.skynet-registry.svc:15000`）与宿主机推送地址（默认 `127.0.0.1:15000`） |
+| `APP_PROJECT` / `SKYNET_PROJECT` | K8s 部署项目前缀，默认 `skynet-agent`（对应 `<project>-core` 与 `<project>-apps` 双 Namespace）；`skynet-test-` 前缀留给测试 |
+| `CORE_NAMESPACE` / `APPS_NAMESPACE` | 可选覆写核心与应用双 Namespace 名，默认分别为 `<project>-core`、`<project>-apps` |
+| `REGISTRY` / `LOCAL_REGISTRY_PUSH` | 集群内拉取镜像使用的仓库地址（默认 `registry.skynet-registry.svc:15000`）与宿主机推送地址（默认 `127.0.0.1:15000`） |
 | `BUILD_PROXY` | 可选 Docker 镜像构建代理（[deploy/docker-build.sh](../deploy/docker-build.sh)）：默认 `auto`（优先读 `HTTP_PROXY`/`HTTPS_PROXY`，macOS 下自动读取已启用的系统代理并映射为 `host.docker.internal`），设为 `off` 禁用或填写显式代理 URL；本地私仓自动加入 `NO_PROXY` |
 | `GATEWAY_PORT` | 本地 `web-client` 代理转发到 Gateway 的主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | App Center 与 Gateway 的集群端口，默认分别为 18081、18082 |
 | `SANDBOX_MANAGER_PORT`、`SANDBOX_MANAGER_CLUSTER_PORT` | 平台 Sandbox Manager 的 TCP 服务端口（默认 18091）与 Cluster 端口（默认 18092） |
 | `MONGO_PORT` | MongoDB 服务端口，默认 27017（集群内经 `mongodb.<project>-core.svc.cluster.local` 访问） |
+| `APP_VOLUME_ACCESS_MODE` / `APP_STORAGE_CLASS` | 应用私有 PVC 访问模式（默认 `ReadWriteOnce`，多节点共享卷可选 `ReadWriteMany`）与可选 StorageClass 名（留空使用集群默认） |
+
+### k3s 节点进程数限额（pod-max-pids）
+
+Kubernetes Pod 规格不提供单容器进程数限制，单 Pod 进程数上限由集群节点 kubelet 统一约束。部署前须在每个 `k3s` 节点的 `/etc/rancher/k3s/config.yaml` 中加入以下配置并重启 `k3s`（如 `systemctl restart k3s`）：
+
+```yaml
+kubelet-arg:
+  - "pod-max-pids=2048"
+```
+
+`./server/start.sh` 启动前会自动检查每个节点的 `podPidsLimit`（`/api/v1/nodes/<node>/proxy/configz`），未配置或小于等于 `0` 时直接中止并给出提示。沙盒镜像统一以 `tini` 作 1 号进程回收孤儿进程。
 
 ### 进程和镜像环境变量
 
@@ -30,7 +42,7 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`、`ove
 | `APP_CENTER_ADDR`、`GATEWAY_CLUSTER_ADDR`、`SANDBOX_MANAGER_CLUSTER_ADDR` | 完整 `host:port` 集群地址（K8s 下指向 `<service>.<project>-core.svc.cluster.local:<port>`） |
 | `MONGO_HOST`、`MONGO_ROOT_PASSWORD_FILE` | 平台节点连接 MongoDB 的主机名与只读 `root` 密码文件路径（K8s 下挂载 `/mongo-secret/root.password`，读取时去掉末尾换行） |
 | `CLUSTER_KEY_FILE` | Gateway、App Center 与 Sandbox Manager 共享密钥文件，默认 `/cluster/gateway.key` |
-| `APP_PROJECT`、`APP_CORE_NAMESPACE`、`APP_APPS_NAMESPACE` | 平台项目前缀（默认 `skynet-agent`）及核心/应用双 Namespace 名（`<project>-core` / `<project>-apps`） |
+| `APP_PROJECT`、`CORE_NAMESPACE`、`APPS_NAMESPACE` | 平台项目前缀（默认 `skynet-agent`）及核心/应用双 Namespace 名（`<project>-core` / `<project>-apps`） |
 | `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages` |
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work` |
 | `SANDBOX_MANAGER_ADDR`、`APP_SANDBOX_TOKEN` | 由 App Center 自动注入给声明了 `sandboxes` 模板的应用主容器：分别指定平台 Sandbox Manager 的完整 `host:port` 地址与应用专属 32 字节随机鉴权令牌 |

@@ -130,10 +130,10 @@ const getAppPod = async (appId) => {
             `skynet.io/role=app,skynet.io/app=${appId}`,
             "--field-selector=status.phase=Running",
             "-o",
-            "jsonpath={.items[0].metadata.name}",
+            "jsonpath={.items[*].metadata.name}",
         )
     ).stdout.trim();
-    return out;
+    return out ? out.split(/\s+/).filter(Boolean)[0] || "" : "";
 };
 
 const getSandboxPods = async (appId) => {
@@ -551,7 +551,7 @@ try {
         return proc;
     };
 
-    // 4.1 VAP 拒绝沙盒 Pod 挂 Secret / 错 PVC / 非 @sha256 / privileged:true
+    // 4.1 VAP 与 Pod Security(baseline) 拒绝违规沙盒 Pod
     const goodContainer = {
         name: "runner",
         image: agentDepImg,
@@ -564,15 +564,20 @@ try {
             capabilities: { drop: ["ALL"] },
         },
     };
+    const sandboxLabels = {
+        "skynet.io/app-hash": agentHash,
+        "skynet.io/role": "sandbox",
+    };
     const badPods = [
         [
             "secret-volume",
+            /ValidatingAdmissionPolicy|denied|Forbidden/i,
             {
                 apiVersion: "v1",
                 kind: "Pod",
                 metadata: {
                     name: `sb-${agentHash}-badsec`,
-                    labels: { "skynet.io/app-hash": agentHash },
+                    labels: sandboxLabels,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -587,13 +592,63 @@ try {
             },
         ],
         [
+            "projected-secret",
+            /ValidatingAdmissionPolicy|denied|Forbidden/i,
+            {
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {
+                    name: `sb-${agentHash}-badproj`,
+                    labels: sandboxLabels,
+                },
+                spec: {
+                    automountServiceAccountToken: false,
+                    containers: [goodContainer],
+                    volumes: [
+                        {
+                            name: "proj",
+                            projected: {
+                                sources: [
+                                    {
+                                        secret: {
+                                            name: `app-${agentHash}-runtime`,
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    ],
+                },
+            },
+        ],
+        [
+            "wrong-role-app",
+            /ValidatingAdmissionPolicy|role=sandbox|denied|Forbidden/i,
+            {
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {
+                    name: `sb-${agentHash}-badrole`,
+                    labels: {
+                        "skynet.io/app-hash": agentHash,
+                        "skynet.io/role": "app",
+                    },
+                },
+                spec: {
+                    automountServiceAccountToken: false,
+                    containers: [goodContainer],
+                },
+            },
+        ],
+        [
             "wrong-pvc",
+            /ValidatingAdmissionPolicy|denied|Forbidden/i,
             {
                 apiVersion: "v1",
                 kind: "Pod",
                 metadata: {
                     name: `sb-${agentHash}-badpvc`,
-                    labels: { "skynet.io/app-hash": agentHash },
+                    labels: sandboxLabels,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -611,12 +666,13 @@ try {
         ],
         [
             "unpinned-image",
+            /ValidatingAdmissionPolicy|denied|Forbidden/i,
             {
                 apiVersion: "v1",
                 kind: "Pod",
                 metadata: {
                     name: `sb-${agentHash}-badtag`,
-                    labels: { "skynet.io/app-hash": agentHash },
+                    labels: sandboxLabels,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -631,12 +687,13 @@ try {
         ],
         [
             "privileged",
+            /PodSecurity|ValidatingAdmissionPolicy|denied|Forbidden/i,
             {
                 apiVersion: "v1",
                 kind: "Pod",
                 metadata: {
                     name: `sb-${agentHash}-badpriv`,
-                    labels: { "skynet.io/app-hash": agentHash },
+                    labels: sandboxLabels,
                 },
                 spec: {
                     automountServiceAccountToken: false,
@@ -653,12 +710,33 @@ try {
                 },
             },
         ],
+        [
+            "host-port",
+            /PodSecurity|hostPort|Forbidden/i,
+            {
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {
+                    name: `sb-${agentHash}-badport`,
+                    labels: sandboxLabels,
+                },
+                spec: {
+                    automountServiceAccountToken: false,
+                    containers: [
+                        {
+                            ...goodContainer,
+                            ports: [{ containerPort: 8080, hostPort: 18080 }],
+                        },
+                    ],
+                },
+            },
+        ],
     ];
-    for (const [label, podSpec] of badPods) {
+    for (const [label, pattern, podSpec] of badPods) {
         await assert.rejects(
             applyAsSm(podSpec),
-            /ValidatingAdmissionPolicy|denied|Forbidden/i,
-            `VAP 未拒绝违规沙盒 Pod: ${label}`,
+            pattern,
+            `准入策略未拒绝违规沙盒 Pod: ${label}`,
         );
     }
 
@@ -748,6 +826,85 @@ os.exit(1)
             "BLOCKED",
             `应用主 Pod NetworkPolicy 未阻断 ${desc}`,
         );
+    }
+
+    // 4.4b apps 命名空间默认拒绝：管理员创建无策略匹配的 Pod，访问 169.254.169.254 和公网 443 均被阻断
+    const denyProbePod = "unlabeled-deny-probe";
+    const createDenyProbe = kctl("-n", appsNs, "create", "-f", "-");
+    createDenyProbe.child.stdin.end(
+        JSON.stringify({
+            apiVersion: "v1",
+            kind: "Pod",
+            metadata: { name: denyProbePod },
+            spec: {
+                restartPolicy: "Never",
+                automountServiceAccountToken: false,
+                containers: [
+                    {
+                        name: "probe",
+                        image: agentDepImg,
+                        command: ["/bin/sleep", "120"],
+                        securityContext: {
+                            allowPrivilegeEscalation: false,
+                            capabilities: { drop: ["ALL"] },
+                        },
+                    },
+                ],
+            },
+        }),
+    );
+    await createDenyProbe;
+    try {
+        await until(async () => {
+            const phase = (
+                await kctl(
+                    "-n",
+                    appsNs,
+                    "get",
+                    "pod",
+                    denyProbePod,
+                    "-o",
+                    "jsonpath={.status.phase}",
+                )
+            ).stdout.trim();
+            return phase === "Running";
+        }, "默认拒绝探测 Pod 就绪");
+        for (const [host, port, desc] of [
+            ["169.254.169.254", 80, "无标签 Pod -> 云元数据"],
+            ["1.1.1.1", 443, "无标签 Pod -> 公网 443"],
+        ]) {
+            let result = "BLOCKED";
+            try {
+                const r = await kctl(
+                    "-n",
+                    appsNs,
+                    "exec",
+                    denyProbePod,
+                    "--",
+                    "env",
+                    `P_HOST=${host}`,
+                    `P_PORT=${port}`,
+                    "../server_template/bin/lua",
+                    "-e",
+                    tcpProbeLua,
+                );
+                result = r.stdout.trim();
+            } catch (err) {
+                result = (err.stdout || "").trim() || "BLOCKED";
+            }
+            assert.equal(result, "BLOCKED", `默认拒绝策略未阻断 ${desc}`);
+        }
+    } finally {
+        await kctl(
+            "-n",
+            appsNs,
+            "delete",
+            "pod",
+            denyProbePod,
+            "--ignore-not-found=true",
+            "--grace-period=0",
+            "--force",
+        ).catch(() => {});
     }
 
     // 4.5 触发 Agent 创建真实沙盒 Pod，从沙盒 Pod 内同样验证全出网 NetworkPolicy + DNS + Landlock ABI 6 信号/抽象套接字拦截
@@ -919,6 +1076,86 @@ print(out)
         `Landlock ABI 6 作用域隔离实测失败: ${landlockCheck}`,
     );
 
+    // 4.6b 沙盒 Pod 内实测 pod-max-pids 阻止 fork 炸弹，且 tini 回收孤儿进程无僵尸残留
+    const forkBombOut = (
+        await kctl(
+            "-n",
+            appsNs,
+            "exec",
+            sbPod,
+            "-c",
+            "runner",
+            "--",
+            "python3",
+            "-c",
+            `
+import errno, glob, os, signal, time
+pids = []
+hit_limit = False
+try:
+    for _ in range(2500):
+        try:
+            pid = os.fork()
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.ENOMEM):
+                hit_limit = True
+                break
+            raise
+        if pid == 0:
+            time.sleep(3)
+            os._exit(0)
+        pids.append(pid)
+finally:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for pid in pids:
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+assert hit_limit and 0 < len(pids) < 2200, f"hit_limit={hit_limit} spawned={len(pids)}"
+# 额外制造孤儿进程并等待 tini 回收，确认无僵尸进程
+for _ in range(5):
+    p = os.fork()
+    if p == 0:
+        gp = os.fork()
+        if gp == 0:
+            time.sleep(0.05)
+            os._exit(0)
+        os._exit(0)
+    os.waitpid(p, 0)
+time.sleep(0.3)
+zombies = []
+for stat_path in glob.glob("/proc/[0-9]*/stat"):
+    try:
+        s = open(stat_path).read()
+        if s[s.rfind(")") + 2] == "Z":
+            zombies.append(stat_path)
+    except OSError:
+        pass
+assert not zombies, f"zombies={zombies}"
+print(f"FORK_LIMIT_OK:{len(pids)}")
+`,
+        )
+    ).stdout.trim();
+    assert.ok(
+        forkBombOut.startsWith("FORK_LIMIT_OK:"),
+        `fork 炸弹限额或 tini 回收验证失败: ${forkBombOut}`,
+    );
+    // 确认节点与其他 Pod 未受 fork 炸弹影响
+    assert.equal(
+        (
+            await admin.send("EchoRepeatReq", {
+                item: { echo_value: "post-fork-ok" },
+            })
+        ).item?.echo_value,
+        "post-fork-ok",
+        "fork 炸弹测试后其他应用受损",
+    );
+
     // 4.7 应用主容器内用旧仓库默认密码直连 MongoDB root 必须认证失败
     const mongoOldPassScript = `
 cat > /tmp/oldpass_probe.lua <<'LUA'
@@ -1056,8 +1293,148 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     );
     const sec2 = await readSecretMeta();
     assert.equal(sec2.key, sec1.key, "更新 settings 应沿用现存注册 key");
+
+    // 5b. Secret 整份覆盖写入：清空无默认值的非必填参数后，Secret 与 Pod 环境变量均彻底移除该键；参数不变连启两次版本不变
+    const echoOptPushTag = `${pushRegistry}/${project}-echo-opt:test`;
+    const echoOptRef = `${registry}/${project}-echo-opt:test`;
+    const buildOpt = docker("build", "-t", echoOptPushTag, "-");
+    buildOpt.child.stdin.end(
+        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"settings":{"OPTIONAL_NOTE":{"title":"可选备注"}}}\\n' > /opt/skynet/deploy.json\n`,
+    );
+    await buildOpt;
+    await docker("push", echoOptPushTag);
+    const echoOptReqId = await submit("echo", "Echo", echoOptRef);
+    assert.equal(
+        (
+            await review("echo", echoOptReqId, true, [
+                { key: "OPTIONAL_NOTE", value: "must-vanish" },
+            ])
+        ).ret,
+        1,
+    );
+    const readEchoSecret = async () => {
+        const raw = (
+            await kctl(
+                "-n",
+                appsNs,
+                "get",
+                "secret",
+                `app-${echoHash}-runtime`,
+                "-o",
+                "json",
+            )
+        ).stdout;
+        const doc = JSON.parse(raw);
+        return {
+            rev: doc.metadata.annotations["skynet.io/runtime-revision"],
+            data: doc.data || {},
+        };
+    };
+    await until(async () => {
+        const sec = await readEchoSecret();
+        return (
+            sec.data.OPTIONAL_NOTE &&
+            Buffer.from(sec.data.OPTIONAL_NOTE, "base64").toString("utf8") ===
+                "must-vanish"
+        );
+    }, "Echo 写入可选参数 OPTIONAL_NOTE");
+    const echoRevBefore = (await readEchoSecret()).rev;
+    await until(async () => {
+        const pod = await getAppPod("echo");
+        if (!pod) return false;
+        const val = await kctl(
+            "-n",
+            appsNs,
+            "exec",
+            pod,
+            "--",
+            "sh",
+            "-c",
+            'printf "%s" "${OPTIONAL_NOTE:-}"',
+        )
+            .then((r) => r.stdout)
+            .catch(() => "");
+        return val === "must-vanish";
+    }, "Echo Pod 注入 OPTIONAL_NOTE");
+
+    // 参数不变停启一次，runtime-revision 不应递增
+    assert.equal(
+        (
+            await admin.send("AppCenterSetReq", {
+                app_id: "echo",
+                enabled: false,
+            })
+        ).ret,
+        1,
+    );
+    assert.equal(
+        (
+            await admin.send("AppCenterSetReq", {
+                app_id: "echo",
+                enabled: true,
+            })
+        ).ret,
+        1,
+    );
+    await until(
+        async () =>
+            (
+                await admin.send("EchoRepeatReq", {
+                    item: { echo_value: "still-same-rev" },
+                })
+            ).item?.echo_value === "still-same-rev",
+        "Echo 无参数变更重启就绪",
+    );
+    assert.equal(
+        (await readEchoSecret()).rev,
+        echoRevBefore,
+        "参数不变连续启动两次 runtime-revision 不应递增",
+    );
+
+    // 清空非必填参数后，Secret 与新 Pod 环境变量中都不得残留该键
+    assert.equal(
+        (
+            await admin.send("AppCenterSettingsSetReq", {
+                app_id: "echo",
+                settings: [{ key: "OPTIONAL_NOTE", clear: true }],
+            })
+        ).ret,
+        1,
+    );
+    const expectedClearedRev = String(Number(echoRevBefore) + 1);
+    await until(
+        async () => (await readEchoSecret()).rev === expectedClearedRev,
+        "清空 OPTIONAL_NOTE 后 Echo Secret 版本递增",
+    );
+    const echoSecAfter = await readEchoSecret();
+    assert.equal(
+        Object.prototype.hasOwnProperty.call(
+            echoSecAfter.data,
+            "OPTIONAL_NOTE",
+        ),
+        false,
+        "清空非必填参数后 Secret 仍残留 OPTIONAL_NOTE",
+    );
+    await until(async () => {
+        const pod = await getAppPod("echo");
+        if (!pod) return false;
+        const marker = await kctl(
+            "-n",
+            appsNs,
+            "exec",
+            pod,
+            "--",
+            "sh",
+            "-c",
+            'if [ "${OPTIONAL_NOTE+set}" = set ]; then echo PRESENT; else echo ABSENT; fi',
+        )
+            .then((r) => r.stdout.trim())
+            .catch(() => "");
+        return marker === "ABSENT";
+    }, "清空 OPTIONAL_NOTE 后新 Pod 环境变量中不存在该键");
+
     console.log(
-        "Secret runtime-revision 同步、沿用旧注册 key 与 ReplicaSet 自动恢复通过",
+        "Secret 整份覆盖删键、runtime-revision 同步、沿用旧注册 key 与 ReplicaSet 自动恢复通过",
     );
 
     // 6. 验证 control.sh hotfix (基于 kubectl cp)
@@ -1150,37 +1527,93 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         "重启 App Center 后已停用应用仍应保持 0 副本",
     );
 
-    // 9. 下架 agent 彻底删除 Deployment/Service/Secret/NetworkPolicy/PVC/数据库/参数
+    // 9. 重新启用 agent 并拉起一个活跃沙盒后直接下架，验证全部对象（含沙盒 Pod 与所有网络策略）彻底清空
+    assert.equal(
+        (
+            await admin.send("AppCenterSetReq", {
+                app_id: "agent",
+                enabled: true,
+            })
+        ).ret,
+        1,
+    );
+    await until(
+        async () => (await admin.send("AgentSnapshotReq")).ret === 1,
+        "下架前重新启用 Agent 就绪",
+    );
+    const activeAgentPod = await until(
+        () => getAppPod("agent"),
+        "下架前 Agent Pod",
+    );
+    await kctl(
+        "-n",
+        appsNs,
+        "exec",
+        activeAgentPod,
+        "--",
+        "../server_template/bin/lua",
+        "-e",
+        openSbLua,
+    );
+    await until(
+        async () => (await getSandboxPods("agent")).length > 0,
+        "下架前活跃沙盒 Pod 就绪",
+    );
     assert.equal(
         (await admin.send("AppCenterRemoveReq", { app_id: "agent" })).ret,
         1,
     );
-    await until(async () => {
-        const res = await kctl(
-            "-n",
-            appsNs,
-            "get",
-            "pvc",
-            `vol-${agentHash}`,
-            "--ignore-not-found",
-            "-o",
-            "name",
+    for (const [kind, nameOrSel, isSel] of [
+        ["deployment", `app-${agentHash}`, false],
+        ["service", `app-${agentHash}`, false],
+        ["secret", `app-${agentHash}-runtime`, false],
+        ["pvc", `vol-${agentHash}`, false],
+        ["pods", `skynet.io/app=agent`, true],
+        ["networkpolicy", `skynet.io/app-hash=${agentHash}`, true],
+    ]) {
+        const res = isSel
+            ? await kctl(
+                  "-n",
+                  appsNs,
+                  "get",
+                  kind,
+                  "-l",
+                  nameOrSel,
+                  "-o",
+                  "name",
+              )
+            : await kctl(
+                  "-n",
+                  appsNs,
+                  "get",
+                  kind,
+                  nameOrSel,
+                  "--ignore-not-found",
+                  "-o",
+                  "name",
+              );
+        assert.equal(
+            res.stdout.trim(),
+            "",
+            `下架后仍有残留 ${kind}: ${res.stdout.trim()}`,
         );
-        return res.stdout.trim() === "";
-    }, "下架 Agent 删除 PVC");
-    const remainDep = (
+    }
+    const defaultDenyRemain = (
         await kctl(
             "-n",
             appsNs,
             "get",
-            "deployment",
-            `app-${agentHash}`,
-            "--ignore-not-found",
+            "networkpolicy",
+            "apps-default-deny",
             "-o",
             "name",
         )
     ).stdout.trim();
-    assert.equal(remainDep, "", "下架后 Deployment 未删除");
+    assert.equal(
+        defaultDenyRemain,
+        "networkpolicy.networking.k8s.io/apps-default-deny",
+        "下架应用不应误删 apps-default-deny",
+    );
     const dbCheck = await mongo(
         'const d = apps.findOne({_id:"agent"}); print(JSON.stringify({removed:d.removed,db:d.database??null,settings:d.settings??null}))',
     );

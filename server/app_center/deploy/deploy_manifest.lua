@@ -61,7 +61,6 @@ local CONTAINER_KEYS = {
     workdir = true,
     command = true,
     memoryMiB = true,
-    pidsLimit = true,
     shmMiB = true,
     tmpfsMiB = true,
     mountAppVolume = true,
@@ -143,7 +142,13 @@ local function sorted_keys(tbl)
 end
 
 local function valid_identifier(name)
-    return type(name) == "string" and name:match("^[a-z][a-z0-9_-]*$") ~= nil and #name <= 32
+    if type(name) ~= "string" or #name < 1 or #name > 32 then
+        return false
+    end
+    if #name == 1 then
+        return name:match("^[a-z0-9]$") ~= nil
+    end
+    return name:match("^[a-z0-9][a-z0-9%-]*[a-z0-9]$") ~= nil
 end
 
 local function validate_mount_path(path, label)
@@ -247,7 +252,6 @@ local function parse_sandboxes(raw, has_app_volume)
             local command = c.command ~= nil and validate_argv(c.command, c_label .. ".command") or nil
             local memory_mib = opt_int(c.memoryMiB, M.DEFAULT_MEMORY_MIB, M.MIN_MEMORY_MIB, M.MAX_MEMORY_MIB,
                 c_label .. ".memoryMiB")
-            local pids_limit = opt_int(c.pidsLimit, 256, 32, 4096, c_label .. ".pidsLimit")
             local shm_mib = opt_int(c.shmMiB, nil, 16, 2048, c_label .. ".shmMiB")
             local tmpfs_mib = opt_int(c.tmpfsMiB, 256, 16, 4096, c_label .. ".tmpfsMiB")
             local mount_app_volume = nil
@@ -271,7 +275,6 @@ local function parse_sandboxes(raw, has_app_volume)
                 workdir = workdir,
                 command = command,
                 memory_mib = memory_mib,
-                pids_limit = pids_limit,
                 shm_mib = shm_mib,
                 tmpfs_mib = tmpfs_mib,
                 mount_app_volume = mount_app_volume,

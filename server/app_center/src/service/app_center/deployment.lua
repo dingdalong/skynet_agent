@@ -27,6 +27,9 @@ local function validate_app(app)
 end
 
 -- 全部容器与客户端包操作均走非阻塞子进程；请求与结果各用 0600 临时文件，子进程读后即删请求文件。
+-- 编排结果包含完整 deploy.json（上限 64 KiB）、客户端包元信息与镜像摘要，读取上限设为 256 KiB。
+local MAX_RESULT_BYTES = 256 * 1024
+
 local function run_container(payload, timeout)
     local fs = require("agent_filesystem")
     local request <close> = setmetatable({ path = assert(fs.temporary_file(json.encode(payload))) }, {
@@ -133,7 +136,7 @@ local function run_container(payload, timeout)
     while readers > 0 and skynet.now() < drain_deadline do skynet.sleep(1) end
     assert(not timed_out and status == 0, timed_out and ("容器操作超时 " .. payload.action)
         or ("容器进程异常退出 " .. payload.action .. " code=" .. tostring(status)))
-    local raw = assert(fs.read_file(result.path, 65536))
+    local raw = assert(fs.read_file(result.path, MAX_RESULT_BYTES))
     assert(#raw > 0, "容器操作无结果 " .. payload.action)
     local response = json.decode(raw)
     if type(response.warning) == "string" and response.warning ~= "" then

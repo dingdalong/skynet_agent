@@ -97,3 +97,11 @@ Verified · Seen: 1× (2026-12-03)
 `NetworkPolicy` 与浏览器代理按 `isBlockedIp` 统一封禁 RFC 2544 网段 `198.18.0.0/15`；本机若开启 Fake-IP 模式 TUN，容器内 DNS 会把外网与模型域名解析为 `198.18.x.x` 导致出网报 `Connection refused`。本地开发应关闭 TUN 并由 `deploy/docker-build.sh`（`BUILD_PROXY=auto`）透传系统代理加速构镜像，或将代理 DNS 切为真实 IP 模式。 [docker-build.sh](../../deploy/docker-build.sh)、[k8s_compiler.lua](../../server/app_center/src/lualib/k8s_compiler.lua)、[proxy.mjs](../../server/agent/deploy/browser/proxy.mjs)
 
 Verified · Seen: 1× (2026-12-08)
+
+<a id="l-160"></a>
+
+### L-160 BuildKit `Dockerfile` 中 `COPY --from=<stage>` 不允许引用后文定义的阶段
+
+新版 BuildKit（buildx 0.39+）严格禁止前向引用后面才声明的构建阶段，且仅构建靠后目标（如 Mac 默认只构 `check`）时不会触发前置目标（如 `web-test`）的校验，跨平台构建才会暴露失败。共用工具须抽成位于所有消费阶段之前的独立阶段，并用 `docker buildx build --check --target <stage>` 校验阶段图。 [client/Dockerfile](../../client/Dockerfile)
+
+Verified · Seen: 1× (2026-12-09)
