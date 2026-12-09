@@ -80,7 +80,7 @@ describe("应用容器操作", function()
                 end,
             },
             ["etc.cfg"] = {
-                cluster = { port = 18081 },
+                cluster = { auth = "allowlist", port = 18081 },
                 database = { host = "127.0.0.1", port = 27017 },
                 app_center = {
                     project = "skynet-test",

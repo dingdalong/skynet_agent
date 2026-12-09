@@ -7,7 +7,7 @@ local Frame = require("network.frame")
 local lfs = require("lfs")
 local Packages = require("app_center.client_package_store")
 local config = {
-    cluster = { peers = { gateway = "127.0.0.1:18082" } },
+    cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082" } },
     app_center = { client_package_root = "/unused" },
 }
 
@@ -684,7 +684,7 @@ describe("应用中心审批与写入边界", function()
             },
             ["platform.nodes"] = {},
             ["etc.cfg"] = {
-                cluster = { peers = { gateway = "127.0.0.1:18082", sandbox_manager = "127.0.0.1:18092" } },
+                cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082", sandbox_manager = "127.0.0.1:18092" } },
                 app_center = { project = "skynet-test", client_package_root = "/unused" },
             },
             log = { info = function() end, failure = function() end },

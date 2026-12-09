@@ -1,7 +1,7 @@
 local skynet = require("skynet")
 require("skynet.manager")
 local error_code = require("error_code")
-local credentials = require("agent_crypto")
+local credentials = require("helper.crypto")
 local crypt = require("skynet.crypt")
 
 local accounts = {}

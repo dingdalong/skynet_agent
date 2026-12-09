@@ -12,7 +12,7 @@ APP_IMAGE=${1:?需要 Agent 仓库锁定镜像或推送引用}
 WS_PUSH="${PUSH_REG}/${APP_PROJECT}-agent-workspace:local"
 BR_PUSH="${PUSH_REG}/${APP_PROJECT}-agent-browser:local"
 SM_PUSH="${PUSH_REG}/skynet-platform-sandbox-manager:local"
-TPL_PUSH="${PUSH_REG}/skynet-platform-server-template:local"
+TPL_PUSH="${PUSH_REG}/skynet-platform-sdk-runtime:local"
 
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then
@@ -57,7 +57,7 @@ printf 'K8s 同生共死浏览器沙盒验收子项目 %s (core=%s apps=%s)\n' "
 make -C server/sandbox_manager build >/dev/null
 make -C server/agent AGENT_WORKSPACE_IMAGE="$WS_PUSH" AGENT_BROWSER_IMAGE="$BR_PUSH" build-agent-workspace build-agent-browser >/dev/null
 docker tag skynet-sandbox-manager:local "$SM_PUSH"
-docker tag skynet-server-template-runtime:local "$TPL_PUSH"
+docker tag skynet-platform-sdk-runtime:local "$TPL_PUSH"
 docker push "$SM_PUSH" >/dev/null
 docker push "$TPL_PUSH" >/dev/null
 docker push "$WS_PUSH" >/dev/null
@@ -187,7 +187,7 @@ metadata:
 spec:
   containers:
     - name: fake-center
-      image: ${REGISTRY}/skynet-platform-server-template:local
+      image: ${REGISTRY}/skynet-platform-sdk-runtime:local
       imagePullPolicy: Always
       args: ["/fixture/fake_center/config"]
       env:

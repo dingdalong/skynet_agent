@@ -2,6 +2,7 @@ local loader = require("platform.config")
 local defaults = loader.defaults()
 
 defaults.cluster = {
+    auth = "allowlist",
     bind_host = "127.0.0.1",
     port = 18092,
     peers = {

@@ -3,6 +3,7 @@ local defaults = loader.defaults()
 
 defaults.database = loader.mongo_database("database")
 defaults.cluster = {
+    auth = "allowlist",
     bind_host = "127.0.0.1",
     port = 18082,
     peers = {

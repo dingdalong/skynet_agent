@@ -5,7 +5,7 @@ describe("main", function()
     before_each(function()
         startup, calls, events = nil, {}, {}
         config = {
-            cluster = { port = 18082 },
+            cluster = { auth = "allowlist", port = 18082 },
             database = { service = "database" },
             protocol = { agent_gateway_schema_dir = "schema" },
         }

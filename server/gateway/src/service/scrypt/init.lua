@@ -1,5 +1,5 @@
 local class = require("class")
-local credentials = require("agent_crypto")
+local credentials = require("helper.crypto")
 
 ---独立无状态密码派生服务，隔离同步 CPU 密集的 scrypt 运算以免阻塞 .gateway 网络协程。
 ---@class scrypt.Service

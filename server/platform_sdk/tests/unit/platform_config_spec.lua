@@ -92,4 +92,30 @@ describe("platform.config", function()
         local defaulted = platform.build(common, {}, schema)
         assert.are.equal(4, defaulted.application.instances)
     end)
+
+    it("强制拒绝 cluster.auth=none 并校验 key_file 与 protocol，database.app 持有默认应用集合", function()
+        local none_cfg = common_config()
+        none_cfg.cluster = { auth = "none", port = 18082 }
+        assert.error_matches(function() platform.build(none_cfg, {}) end, "cluster.auth 必须为 allowlist")
+
+        local bad_key = common_config()
+        bad_key.cluster.key_file = ""
+        assert.error_matches(function() platform.build(bad_key, {}) end, "cluster.key_file")
+
+        local bad_proto = common_config()
+        bad_proto.protocol = nil
+        assert.error_matches(function() platform.build(bad_proto, {}) end, "protocol")
+
+        local Scope = require("testkit.modules")
+        local scope = Scope.new({
+            ["skynet.db.mongo"] = {},
+            bson = {},
+            log = {},
+            ["database.base"] = false,
+            ["database.app"] = false,
+        })
+        finally(function() scope:restore() end)
+        assert.is_nil(require("database.base").initial_collection)
+        assert.are.equal("_app_center", require("database.app").initial_collection)
+    end)
 end)

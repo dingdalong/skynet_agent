@@ -2,6 +2,25 @@ local Loader = require("config.loader")
 
 local Platform = setmetatable({}, { __index = Loader })
 
+---读取平台级默认运行参数（在底座默认段之上补充 common_root 协议目录）。
+---@return table
+function Platform.defaults()
+    local skynet = require("skynet")
+    local defaults = Loader.defaults()
+    local common_root = assert(skynet.getenv("common_root"), "缺少平台配置 common_root")
+    defaults.protocol = {
+        agent_gateway_schema_dir = common_root .. "proto",
+    }
+    return defaults
+end
+
+---构造平台核心节点 MongoDB 默认配置。
+---@param service_name string?
+---@return server.DatabaseConfig
+function Platform.mongo_database(service_name)
+    return Loader.mongo_database("skynet_agent", service_name)
+end
+
 ---从 APP_DATABASE_CONFIG 环境变量构造应用节点专属数据库连接配置。
 ---@param service_name string?
 ---@param required boolean?
@@ -15,7 +34,7 @@ function Platform.app_database(service_name, required)
     local ok, assigned = pcall(require("cjson").decode, settings)
     assert(ok and type(assigned) == "table", "应用数据库连接配置无效")
     assigned.port = math.tointeger(assigned.port)
-    assigned.service = service_name or "database.base"
+    assigned.service = service_name or "database.app"
     return assigned
 end
 
@@ -47,6 +66,7 @@ end
 ---@return server.ClusterConfig
 function Platform.app_cluster()
     return {
+        auth = "allowlist",
         bind_host = "127.0.0.1",
         port = 0,
         peers = {
@@ -97,6 +117,19 @@ function Platform.validate_application(config)
     Loader.integer_field(app.instances, "application.instances", 1, 32)
 end
 
+---平台级硬校验：强制拒绝 cluster.auth == "none"，并校验 protocol 与 key_file。
+---@param config table
+function Platform.validate_platform(config)
+    local protocol = Loader.table_field(config.protocol, "protocol")
+    Loader.string_field(protocol.agent_gateway_schema_dir, "protocol.agent_gateway_schema_dir")
+    if config.cluster ~= nil then
+        assert(config.cluster.auth == "allowlist", "平台节点配置 cluster.auth 必须为 allowlist")
+        if config.cluster.key_file ~= nil then
+            Loader.string_field(config.cluster.key_file, "cluster.key_file")
+        end
+    end
+end
+
 ---@param schema table|function?
 ---@return table
 local function wrap_schema(schema)
@@ -113,6 +146,7 @@ local function wrap_schema(schema)
             end
         end,
         validate = function(config)
+            Platform.validate_platform(config)
             if type(schema) == "function" then
                 schema(config, Platform)
             elseif type(schema) == "table" and schema.validate then

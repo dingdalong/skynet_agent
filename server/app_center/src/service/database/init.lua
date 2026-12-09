@@ -4,6 +4,7 @@ local mongo = require("skynet.db.mongo")
 local crypto = require("helper.crypto")
 local config = require("etc.cfg")
 local Base = require("database.base")
+local AppDatabase = require("database.app")
 
 ---@class app_center.Database: database.Base
 local Database = setmetatable(class(), { __index = Base })
@@ -58,7 +59,7 @@ function Database:provision(context, request_id)
         password = account.password,
         authdb = config.app_center.user_authdb,
     })
-    local ok = pcall(self.ensure_collection, self, connection:getDB(account.name), Base.initial_collection)
+    local ok = pcall(self.ensure_collection, self, connection:getDB(account.name), AppDatabase.initial_collection)
     connection:disconnect()
     assert(ok, "未能创建应用数据库")
     return account

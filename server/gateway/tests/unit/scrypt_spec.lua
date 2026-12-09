@@ -1,5 +1,5 @@
 local Scope = require("testkit.modules")
-local credentials = require("agent_crypto")
+local credentials = require("helper.crypto")
 
 describe("scrypt 独立密码派生服务", function()
     local scope, service
