@@ -539,7 +539,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                               },
                     );
                 };
-                if (stalled) setTimeout(respond, 1500);
+                if (stalled) setTimeout(respond, 800);
                 else respond();
                 return;
             }

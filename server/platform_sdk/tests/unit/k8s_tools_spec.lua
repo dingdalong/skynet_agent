@@ -227,4 +227,34 @@ describe("k8s.kubectl 与 k8s.crane", function()
             crane.export_paths(pinned, root .. "/out-fail", { bin = fake_crane })
         end, "registry denied")
     end)
+
+    it("crane.export_paths 拒绝文件数或总大小超出上限", function()
+        local pinned = "registry.local:15000/demo@sha256:" .. string.rep("d", 64)
+        local fake_crane = root .. "/fake-crane-limit"
+
+        local many_tar = root .. "/many.tar"
+        do
+            local f <close> = assert(io.open(many_tar, "wb"))
+            assert(f:write(table.concat({
+                tar_entry("opt/skynet/client/a.txt", "a", "0"),
+                tar_entry("opt/skynet/client/b.txt", "b", "0"),
+                tar_entry("opt/skynet/client/c.txt", "c", "0"),
+                string.rep("\0", 1024),
+            })))
+        end
+        write_executable(fake_crane, "#!/bin/sh\ncat " .. many_tar .. "\n")
+        assert.error_matches(function()
+            crane.export_paths(pinned, root .. "/out-many", { bin = fake_crane, max_files = 2 })
+        end, "提取文件数量超出上限")
+
+        local big_tar = root .. "/big.tar"
+        do
+            local f <close> = assert(io.open(big_tar, "wb"))
+            assert(f:write(tar_entry("opt/skynet/client/big.bin", string.rep("x", 128), "0") .. string.rep("\0", 1024)))
+        end
+        write_executable(fake_crane, "#!/bin/sh\ncat " .. big_tar .. "\n")
+        assert.error_matches(function()
+            crane.export_paths(pinned, root .. "/out-big", { bin = fake_crane, max_bytes = 64 })
+        end, "提取文件总大小超出上限")
+    end)
 end)

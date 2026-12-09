@@ -1,0 +1,110 @@
+name: Client CI
+
+on:
+  push:
+    paths:
+      - "client/**"
+      - "common/proto/**"
+      - "common/native/**"
+      - "deploy/docker-build.sh"
+      - ".github/workflows/client-ci.yml"
+  pull_request:
+    paths:
+      - "client/**"
+      - "common/proto/**"
+      - "common/native/**"
+      - "deploy/docker-build.sh"
+      - ".github/workflows/client-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Run shared checks and Chromium web fixture tests
+        run: make client-check
+      - name: Export built client assets for Apple native jobs
+        run: sh client/tooling/export-assets.sh
+      - name: Upload client dist assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-dist-assets
+          path: |
+            client/dist/workspace
+            client/dist/builtins
+          retention-days: 1
+
+  macos-native:
+    needs: linux-check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Download client dist assets
+        uses: actions/download-artifact@v4
+        with:
+          name: client-dist-assets
+          path: client/dist
+      - name: Verify exported client assets
+        run: |
+          test -f client/dist/workspace/index.html
+          test -f client/dist/builtins/gateway.js
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - name: Install locked pnpm and client test dependencies
+        run: |
+          npm install --global "$(node -p 'require("./client/package.json").packageManager')"
+          CI=true pnpm --dir client install --frozen-lockfile
+      - name: Resolve Xcode developer directory
+        run: |
+          dev_dir="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$dev_dir" >> "$GITHUB_ENV"
+          echo "XCODE_DEVELOPER_DIR=$dev_dir" >> "$GITHUB_ENV"
+      - name: Run macOS C core, Swift runtime and WebKit tests
+        run: node client/tooling/build.mjs test --platform macos
+
+  ios-simulator:
+    needs: linux-check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Download client dist assets
+        uses: actions/download-artifact@v4
+        with:
+          name: client-dist-assets
+          path: client/dist
+      - name: Verify exported client assets
+        run: |
+          test -f client/dist/workspace/index.html
+          test -f client/dist/builtins/gateway.js
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - name: Install locked pnpm and client test dependencies
+        run: |
+          npm install --global "$(node -p 'require("./client/package.json").packageManager')"
+          CI=true pnpm --dir client install --frozen-lockfile
+      - name: Resolve Xcode developer directory
+        run: |
+          dev_dir="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$dev_dir" >> "$GITHUB_ENV"
+          echo "XCODE_DEVELOPER_DIR=$dev_dir" >> "$GITHUB_ENV"
+      - name: Run iOS Simulator tests
+        run: node client/tooling/build.mjs test --platform ios

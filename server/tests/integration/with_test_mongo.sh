@@ -2,19 +2,23 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 
-# 启动独立测试 MongoDB 容器并透传随机测试密码，测试容器不需要 Docker socket。
+# 启动独立测试 MongoDB 容器并让被测容器共享其网络命名空间（--network container:<mongo>），
+# 使每个集成测试拥有独立 127.0.0.1 回环，固定端口互不冲突，支持完全并行。
 random_hex() {
     od -An -N "$1" -tx1 /dev/urandom | tr -d ' \n'
 }
 project="skynet-test-mongo-$(random_hex 8)"
 container="${project}-mongodb"
+runner="${project}-runner"
 export MONGO_HOST=127.0.0.1
+export MONGO_PORT=27017
 MONGO_ROOT_PASSWORD=$(random_hex 24)
 export MONGO_ROOT_PASSWORD
 
 cleanup() {
     result=$?
     trap - EXIT
+    docker rm -fv "$runner" >/dev/null 2>&1 || true
     if [ "$result" -ne 0 ]; then docker logs --tail 20 "$container" >&2 || :; fi
     docker rm -fv "$container" >/dev/null 2>&1 || { [ "$result" -ne 0 ] || result=1; }
     exit "$result"
@@ -25,9 +29,9 @@ trap 'exit 143' TERM
 
 docker run -d \
     --name "$container" \
+    --network none \
     --label "io.skynet.project=$project" \
     --label "io.skynet.test-project=$project" \
-    -p 127.0.0.1::27017 \
     -e MONGO_INITDB_ROOT_USERNAME=root \
     -e "MONGO_INITDB_ROOT_PASSWORD=$MONGO_ROOT_PASSWORD" \
     mongo:8.0 >/dev/null
@@ -47,8 +51,10 @@ if [ "$ready" -ne 1 ]; then
     exit 1
 fi
 
-address=$(docker port "$container" 27017/tcp | head -n 1)
-MONGO_PORT=${address##*:}
-case "$MONGO_PORT" in ''|0|*[!0-9]*) echo "未取得测试 MongoDB 端口" >&2; exit 1 ;; esac
-export MONGO_PORT
-"$@"
+docker run --rm --init \
+    --name "$runner" \
+    --network "container:$container" \
+    --label "io.skynet.project=$project" \
+    --label "io.skynet.test-project=$project" \
+    -e MONGO_HOST -e MONGO_PORT -e MONGO_ROOT_PASSWORD \
+    "$@"

@@ -63,6 +63,12 @@ const agentPushTag = `${pushRegistry}/${project}-agent:test`;
 const agentRef = `${registry}/${project}-agent:test`;
 const echoPushTag = `${pushRegistry}/${project}-echo:test`;
 const echoRef = `${registry}/${project}-echo:test`;
+const smPushTag = `${pushRegistry}/${project}-sandbox-manager:test`;
+const smRef = `${registry}/${project}-sandbox-manager:test`;
+const sdkRuntimePushTag = `${pushRegistry}/${project}-sdk-runtime:test`;
+const sdkRuntimeRef = `${registry}/${project}-sdk-runtime:test`;
+const wsPushTag = `${pushRegistry}/${project}-agent-workspace:local`;
+const brPushTag = `${pushRegistry}/${project}-agent-browser:local`;
 
 const environment = {
     ...process.env,
@@ -180,7 +186,7 @@ const codec = createCodec([
 ]);
 
 try {
-    // 1. 构建并推送平台 + Agent + 沙盒 + Echo 镜像，先在独立 K8s 项目跑工作区与同生共死浏览器沙盒验收。
+    // 1. 构建并推送平台 + Agent + 沙盒 + Echo 镜像，按测试项目专属 tag 复用给工作区与浏览器沙盒验收。
     await run("./server/start.sh", [], options);
     await docker(
         "build",
@@ -194,11 +200,45 @@ try {
     );
     await docker("push", echoPushTag);
 
+    await docker(
+        "tag",
+        `${pushRegistry}/skynet-platform-sandbox-manager:local`,
+        smPushTag,
+    );
+    await docker("tag", "skynet-platform-sdk-runtime:local", sdkRuntimePushTag);
+    await docker("push", smPushTag);
+    await docker("push", sdkRuntimePushTag);
+
+    const inspectDigest = async (pushTag) => {
+        const raw = (
+            await docker(
+                "inspect",
+                "--format={{index .RepoDigests 0}}",
+                pushTag,
+            )
+        ).stdout.trim();
+        const at = raw.indexOf("@");
+        assert.ok(at > 0, `缺少镜像仓库摘要: ${pushTag}`);
+        return raw.slice(at + 1);
+    };
+    const wsPinned = `${registry}/${project}-agent-workspace@${await inspectDigest(wsPushTag)}`;
+    const brPinned = `${registry}/${project}-agent-browser@${await inspectDigest(brPushTag)}`;
+    const sandboxOptions = {
+        ...options,
+        env: {
+            ...environment,
+            SANDBOX_MANAGER_IMAGE: smRef,
+            SDK_RUNTIME_IMAGE: sdkRuntimeRef,
+            WORKSPACE_PINNED_IMAGE: wsPinned,
+            BROWSER_PINNED_IMAGE: brPinned,
+        },
+    };
+
     for (const script of [
         "./server/agent/tests/integration/project_containers.sh",
         "./server/agent/tests/integration/browser_containers.sh",
     ]) {
-        const child = run(script, [agentRef], options);
+        const child = run(script, [agentRef], sandboxOptions);
         createInterface({ input: child.child.stderr }).on("line", (line) => {
             if (line.startsWith("K8s ")) console.error(line);
         });

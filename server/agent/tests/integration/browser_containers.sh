@@ -6,13 +6,11 @@ cd "$(dirname "$0")/../../../.."
 APP_PROJECT="skynet-test-browser-$(openssl rand -hex 4)"
 CORE_NS="${APP_PROJECT}-core"
 APPS_NS="${APP_PROJECT}-apps"
-REGISTRY="${REGISTRY:-registry.skynet-registry.svc:15000}"
-PUSH_REG="${LOCAL_REGISTRY_PUSH:-127.0.0.1:15000}"
 APP_IMAGE=${1:?需要 Agent 仓库锁定镜像或推送引用}
-WS_PUSH="${PUSH_REG}/${APP_PROJECT}-agent-workspace:local"
-BR_PUSH="${PUSH_REG}/${APP_PROJECT}-agent-browser:local"
-SM_PUSH="${PUSH_REG}/skynet-platform-sandbox-manager:local"
-TPL_PUSH="${PUSH_REG}/skynet-platform-sdk-runtime:local"
+SANDBOX_MANAGER_IMAGE=${SANDBOX_MANAGER_IMAGE:?需要外部传入 Sandbox Manager 测试镜像引用}
+SDK_RUNTIME_IMAGE=${SDK_RUNTIME_IMAGE:?需要外部传入 platform_sdk runtime 测试镜像引用}
+WS_PINNED=${WORKSPACE_PINNED_IMAGE:?需要外部传入带摘要的工作区镜像引用}
+BR_PINNED=${BROWSER_PINNED_IMAGE:?需要外部传入带摘要的浏览器镜像引用}
 
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then
@@ -44,7 +42,6 @@ cleanup() {
     kctl delete validatingadmissionpolicybinding "${APP_PROJECT}-sandbox-guard" "${APP_PROJECT}-sandbox-exec-guard" --ignore-not-found >/dev/null 2>&1 || true
     kctl delete validatingadmissionpolicy "${APP_PROJECT}-sandbox-guard" "${APP_PROJECT}-sandbox-exec-guard" --ignore-not-found >/dev/null 2>&1 || true
     kctl delete namespace "$APPS_NS" "$CORE_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
-    docker image rm "$WS_PUSH" "$BR_PUSH" >/dev/null 2>&1 || true
     rm -rf "$tmp"
     exit "$result"
 }
@@ -53,20 +50,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 printf 'K8s 同生共死浏览器沙盒验收子项目 %s (core=%s apps=%s)\n' "$APP_PROJECT" "$CORE_NS" "$APPS_NS" >&2
-
-make -C server/sandbox_manager build >/dev/null
-make -C server/agent AGENT_WORKSPACE_IMAGE="$WS_PUSH" AGENT_BROWSER_IMAGE="$BR_PUSH" build-agent-workspace build-agent-browser >/dev/null
-docker tag skynet-sandbox-manager:local "$SM_PUSH"
-docker tag skynet-platform-sdk-runtime:local "$TPL_PUSH"
-docker push "$SM_PUSH" >/dev/null
-docker push "$TPL_PUSH" >/dev/null
-docker push "$WS_PUSH" >/dev/null
-docker push "$BR_PUSH" >/dev/null
-
-ws_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$WS_PUSH" | sed 's/^.*@//')
-br_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$BR_PUSH" | sed 's/^.*@//')
-WS_PINNED="${REGISTRY}/${APP_PROJECT}-agent-workspace@${ws_digest}"
-BR_PINNED="${REGISTRY}/${APP_PROJECT}-agent-browser@${br_digest}"
 
 jq -n \
     --arg tok "$token" \
@@ -187,7 +170,7 @@ metadata:
 spec:
   containers:
     - name: fake-center
-      image: ${REGISTRY}/skynet-platform-sdk-runtime:local
+      image: ${SDK_RUNTIME_IMAGE}
       imagePullPolicy: Always
       args: ["/fixture/fake_center/config"]
       env:
@@ -251,7 +234,7 @@ spec:
   serviceAccountName: sandbox-manager
   containers:
     - name: sandbox-manager
-      image: ${REGISTRY}/skynet-platform-sandbox-manager:local
+      image: ${SANDBOX_MANAGER_IMAGE}
       imagePullPolicy: Always
       env:
         - name: APP_PROJECT

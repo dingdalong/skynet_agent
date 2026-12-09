@@ -45,10 +45,11 @@ dev-image:
 	@$(MAKE) -C skynet_base dev-image
 	@$(MAKE) -C platform_sdk BASE_IMAGE_DEP= build-image
 	@$(MAKE) -C platform_sdk BASE_DEV_DEP= dev-image
-	@$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image
-	@$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image
-	@$(MAKE) -C sandbox_manager DEV_IMAGE_DEPS= dev-image
-	@$(MAKE) -C agent DEV_IMAGE_DEPS= dev-image
+	@sh tests/run_parallel.sh \
+		"gateway:dev-image=$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image" \
+		"app_center:dev-image=$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image" \
+		"sandbox_manager:dev-image=$(MAKE) -C sandbox_manager DEV_IMAGE_DEPS= dev-image" \
+		"agent:dev-image=$(MAKE) -C agent DEV_IMAGE_DEPS= dev-image"
 	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
 
 formatter-image:
@@ -58,12 +59,13 @@ test-native:
 	@$(MAKE) -C platform_sdk test-native
 
 test: dev-image
-	@$(MAKE) -C skynet_base DEV_IMAGE_DEP= test
-	@$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test
-	@$(MAKE) -C gateway TEST_DEV_IMAGE_DEP= test
-	@$(MAKE) -C app_center TEST_DEV_IMAGE_DEP= test
-	@$(MAKE) -C sandbox_manager TEST_DEV_IMAGE_DEP= test
-	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test
+	@sh tests/run_parallel.sh \
+		"skynet_base=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test" \
+		"platform_sdk=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test" \
+		"gateway=$(MAKE) -C gateway TEST_DEV_IMAGE_DEP= test" \
+		"app_center=$(MAKE) -C app_center TEST_DEV_IMAGE_DEP= test" \
+		"sandbox_manager=$(MAKE) -C sandbox_manager TEST_DEV_IMAGE_DEP= test" \
+		"agent=$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test"
 
 test-protobuf-shared:
 	@$(MAKE) -C skynet_base test-protobuf-shared
@@ -93,21 +95,24 @@ DEV_IMAGE_DEP ?= dev-image
 
 test-agent-gateway: $(DEV_IMAGE_DEP)
 	@sh tests/integration/with_test_mongo.sh \
-		$(DEV_RUN) --network host \
-		-e MONGO_HOST -e MONGO_PORT -e MONGO_ROOT_PASSWORD "$(DEV_IMAGE)" \
-		sh integration/agent_gateway_smoke.sh
+		"$(DEV_IMAGE)" sh integration/agent_gateway_smoke.sh
 
 test-service-control: $(DEV_IMAGE_DEP)
 	@sh tests/integration/with_test_mongo.sh \
-		$(DEV_RUN) --network host \
-		-e MONGO_HOST -e MONGO_PORT -e MONGO_ROOT_PASSWORD "$(DEV_IMAGE)" \
-		sh integration/run_with_fake_gateway.sh service_control_probe
+		"$(DEV_IMAGE)" sh integration/run_with_fake_gateway.sh service_control_probe
 
 test-integration: dev-image
-	@$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test-tool-process
-	@$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-integration
-	@$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-integration
-	@$(MAKE) DEV_IMAGE_DEP= test-agent-gateway test-service-control
+	@sh tests/run_parallel.sh \
+		"agent:tool-process=$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test-tool-process" \
+		"skynet_base:protobuf-shared=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-protobuf-shared" \
+		"skynet_base:hotfix-runtime=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-hotfix-runtime" \
+		"skynet_base:service-runtime=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-service-runtime" \
+		"skynet_base:shutdown-runtime=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-shutdown-runtime" \
+		"skynet_base:hotfix-watch=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-hotfix-watch" \
+		"platform_sdk:probe-support=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-probe-support" \
+		"platform_sdk:three-layer-hotfix=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-three-layer-hotfix" \
+		"agent-gateway=$(MAKE) DEV_IMAGE_DEP= test-agent-gateway" \
+		"service-control=$(MAKE) DEV_IMAGE_DEP= test-service-control"
 
 check-basic: format-changed check-format
 	@python3 "$(REPOSITORY)/server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py"

@@ -270,7 +270,7 @@ final class ProcessTests: XCTestCase {
         host = try HostCore(
             dataRoot: directory.appendingPathComponent("transactions"), builtins: builtins,
             launcher: launcher, executable: runtime,
-            installTimeouts: .init(idle: .milliseconds(800), total: .seconds(60)),
+            installTimeouts: .init(idle: .milliseconds(400), total: .seconds(60)),
             credentials: InMemoryCredentialStore())
         let primary = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         // A second loopback fixture gateway port represents a distinct distributor.
@@ -348,7 +348,7 @@ final class ProcessTests: XCTestCase {
 
         // No chunk arrives within the idle timeout: the update fails and late chunks never commit it.
         XCTAssertEqual(code(request("apps.install", try install(second, base: base))), "timeout")
-        Thread.sleep(forTimeInterval: 2)
+        Thread.sleep(forTimeInterval: 1)
         XCTAssertEqual(try installed()?["digest"] as? String, base)
         XCTAssertEqual(try downloads(), [])
 
@@ -364,7 +364,7 @@ final class ProcessTests: XCTestCase {
         try logout()
         wait(for: [interrupted], timeout: 5)
         XCTAssertNotNil(code(try XCTUnwrap(outcome)))
-        Thread.sleep(forTimeInterval: 2)
+        Thread.sleep(forTimeInterval: 1)
         try login(primary)
         XCTAssertEqual(try installed()?["digest"] as? String, base)
         XCTAssertEqual(try increment(), 2)

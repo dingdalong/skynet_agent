@@ -70,7 +70,7 @@ inventory() {
                 if (slash > 0) base = substr(base, slash + 1);
                 if (base ~ /^skynet-test-/) {
                     owner = base;
-                    sub(/-(agent|agent-workspace|agent-browser|echo):.*$/, "", owner);
+                    sub(/-(agent|agent-workspace|agent-browser|echo|echo-opt|sandbox-manager|sdk-runtime):.*$/, "", owner);
                     if (owner ~ /^skynet-test-[a-z0-9-]+$/) print owner "\tdocker-image\t" ref;
                 }
             }' >> "$tmp/raw" || true

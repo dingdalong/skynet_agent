@@ -43,7 +43,9 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
                     assert.are.equal(".scrypt", address)
                     assert.are.equal("derive", command)
                     local password, salt = ...
-                    return error_code.succ, crypto.derive(password, salt)
+                    assert.is_true(type(password) == "string" and #password <= 256)
+                    assert.is_true(type(salt) == "string" and #salt == 16)
+                    return error_code.succ, crypto.sha256(password .. "\0" .. salt)
                 end,
                 call = function(address, command, ...)
                     assert.are.equal(".database", address)

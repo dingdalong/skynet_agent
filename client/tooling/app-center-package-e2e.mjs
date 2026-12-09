@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -119,105 +119,13 @@ export async function verifyClientPackages({
             "COPY client /opt/skynet/client",
             dir,
         );
+        // 全部 14 项包校验规则已由 app_center/platform_sdk 单元测试覆全；
+        // K8s E2E 保留代表性非法包，分别验证真实 crane 拒绝（符号链接）与解包后校验拒绝（摘要篡改）及暂存目录零残留。
         for (const [name, invalid] of [
             ["digest", "RUN printf changed >> /opt/skynet/client/runtime.js"],
             ["link", "RUN ln -s runtime.js /opt/skynet/client/link.js"],
-            [
-                "oversize",
-                "RUN truncate -s 16777217 /opt/skynet/client/sample.bin",
-            ],
-            ["undeclared", "RUN touch /opt/skynet/client/extra"],
         ]) {
             const ref = await image(name, validPush, invalid);
-            await assert.rejects(submit("echo", "Echo", ref), name);
-            assert.deepEqual(await leftovers(), []);
-        }
-        const declare = (pkg) => {
-            pkg.manifest.files = Object.fromEntries(
-                Object.entries(pkg.files).map(([path, bytes]) => [
-                    path,
-                    sha(bytes),
-                ]),
-            );
-        };
-        const variant = async (name, change, instructions = "") => {
-            const pkg = {
-                manifest: structuredClone(manifest),
-                files: { ...files },
-            };
-            change(pkg);
-            const context = join(dir, "variant-" + name);
-            const entries = {
-                "manifest.json": Buffer.from(JSON.stringify(pkg.manifest)),
-                ...pkg.files,
-            };
-            for (const [path, bytes] of Object.entries(entries)) {
-                const target = join(context, "client", path);
-                await mkdir(dirname(target), { recursive: true });
-                await writeFile(target, bytes);
-            }
-            return image(
-                name,
-                echoBasePush,
-                "COPY client /opt/skynet/client\n" + instructions,
-                context,
-            );
-        };
-        for (const [name, change, instructions] of [
-            ["id", (pkg) => (pkg.manifest.id = "other")],
-            ["name", (pkg) => (pkg.manifest.name = "Other")],
-            [
-                "host-permission",
-                (pkg) => (pkg.manifest.permissions = ["storage", "host.apps"]),
-            ],
-            [
-                "missing-entry",
-                (pkg) => {
-                    delete pkg.files["runtime.js"];
-                    declare(pkg);
-                },
-            ],
-            [
-                "manifest-size",
-                (pkg) =>
-                    (pkg.manifest.sessionDefaults = {
-                        padding: "x".repeat(70 * 1024),
-                    }),
-            ],
-            [
-                "entries",
-                (pkg) => {
-                    for (let index = 0; index < 520; index++)
-                        pkg.files["ui/many-" + index] = Buffer.from("x");
-                    declare(pkg);
-                },
-            ],
-            ["actions-array", (pkg) => (pkg.manifest.actions = [])],
-            [
-                "action-schema",
-                (pkg) =>
-                    (pkg.manifest.actions = {
-                        run: {
-                            title: "运行",
-                            input: { type: "object" },
-                            output: { type: "null" },
-                        },
-                    }),
-            ],
-            [
-                "case",
-                (pkg) =>
-                    (pkg.manifest.files["RUNTIME.js"] =
-                        pkg.manifest.files["runtime.js"]),
-                "RUN cp /opt/skynet/client/runtime.js /opt/skynet/client/RUNTIME.js",
-            ],
-            [
-                "total",
-                () => {},
-                "RUN for index in 1 2 3 4 5; do head -c 15728640 /dev/zero > /opt/skynet/client/big-$index; done",
-            ],
-        ]) {
-            const ref = await variant(name, change, instructions);
             await assert.rejects(submit("echo", "Echo", ref), name);
             assert.deepEqual(await leftovers(), []);
         }

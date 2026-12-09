@@ -12,7 +12,7 @@ async function run(command, args) {
     if (code !== 0) throw new Error(`${command} exited ${code}`);
 }
 await run("cmake", ["-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release"]);
-await run("cmake", ["--build", build, "--config", "Release"]);
+await run("cmake", ["--build", build, "--config", "Release", "--parallel"]);
 await run("ctest", [
     "--test-dir",
     build,

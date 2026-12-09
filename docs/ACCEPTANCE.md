@@ -4,7 +4,8 @@
 
 ```mermaid
 flowchart TD
-    A[日常迭代 · make check] --> B[任务收尾 · 验证本次业务的正常、边界和异常]
+    A[日常迭代 · 改单端跑单端基础检查 / 跨端跑 make check] --> B[任务收尾 · make check 与本次业务的正常、边界和异常]
+    B --> CI[推送与 PR · GitHub Actions 自动跑服务端全套与跨平台客户端]
     B --> C[跨端或发布 · make check-full]
     C --> D[发布或打包配置变更 · make build 并验证产物]
     B --> E[Agent 交付 · make test-live]
@@ -21,8 +22,9 @@ flowchart TD
 
 | 时机 | 执行与通过条件 |
 | --- | --- |
-| 日常迭代 | `make check`。Mac 默认包含 Swift 和原生集成，Linux 默认包含 Chromium 夹具。 |
-| 任务收尾 | 基础回归通过，从实际入口验证本次改动的正常、边界和异常流程。修复缺陷时先复现，再用相同场景回归。 |
+| 日常迭代 | 按受影响端执行基础回归：仅改服务端跑 `make -C server check-basic`，仅改客户端跑 `make client-check`（Mac 默认含 Swift 和原生集成，Linux 默认含 Chromium 夹具）；改动 `common` 或跨端时跑 `make check`。 |
+| 任务收尾 | `make check` 两端基础回归通过，从实际入口验证本次改动的正常、边界和异常流程。修复缺陷时先复现，再用相同场景回归。 |
+| 推送与 PR（云端 CI） | GitHub Actions 按改动路径自动触发：`server-ci` 执行 `make -C server check`（格式、SDK 自检、单测及 10 项并行集成），`client-ci` 执行 Linux `make client-check`（含 Chromium）并向 macOS 原生与 iOS 模拟器任务传递前端构建产物，`client-core` 覆盖三端 C++ 核心。K8s 跨应用隔离、真实模型与实机界面留在本地验收。 |
 | 公共协议、连接框架、跨子系统、阶段收尾或发布前 | `make check-full` 在基础回归之上增加服务端集成与 K8s 跨应用（含 VAP、全出网 NetworkPolicy 与安全边界）验收。界面改动另验实际操作。 |
 | 发布前，或生产资源、打包、权限、签名变更 | `make build` 构建服务端镜像和所选客户端，并验证最新产物。 |
 | Agent 交付 | 按第 5 节执行 `make test-live` 并完成对应界面场景。 |
@@ -37,7 +39,7 @@ flowchart TD
 | `make -C server check-format` | 检查服务端与公共协议文件格式。 |
 | `make check` | 自动格式化本次共享改动并运行两端基础检查，检查生成文件与源码一致。 |
 | `make -C server check-basic` | 服务端格式和单元回归，包括公共协议、二进制向量和原生工具核心。 |
-| `make -C server check` / `make -C server test-integration` | 服务端全套检查或单独运行集成测试，覆盖生命周期、热修、工具进程及假模型网关。同一 Docker 主机的服务端集成串行运行，网关探针使用固定端口。 |
+| `make -C server check` / `make -C server test-integration` | 服务端全套检查或单独运行 10 项并发集成测试，覆盖生命周期、热修、工具进程及假模型网关。带库集成通过共享独立 MongoDB 容器回环隔离固定端口。 |
 | `make -C server test-probe-support` | 检查探针等待、超时、断线与消息编号边界。 |
 | `make client-check` | 共享客户端格式、类型、协议、令牌、导入边界、逻辑、C++ 核心及所选平台集成。 |
 | `make client-test` | 所选平台集成。Mac 覆盖原生 JSC、权限、安装和连接生命周期。 |
