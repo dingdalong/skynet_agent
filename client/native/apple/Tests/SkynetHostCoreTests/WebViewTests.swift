@@ -1284,6 +1284,7 @@ final class WebViewTests: XCTestCase {
         try await harness.click("取消")
         try await harness.until("document.querySelector('dialog[open]') === null")
         try await harness.click("获取")
+        try await harness.until("document.querySelector('[role=alertdialog]') !== null")
         _ = try await harness.web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('[role=alertdialog] button')).find(button => button.textContent.trim() === '获取').click()"
         )
@@ -1352,7 +1353,13 @@ final class WebViewTests: XCTestCase {
         _ = try await harness.web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('[role=alertdialog] button')).find(b => b.textContent.trim() === '停用').click()"
         )
-        try await harness.until("\(buttons)[1] === '启用,下架'")
+        try await harness.until(
+            """
+            \(buttons)[1] === '启用,下架' && (() => {
+                const button = Array.from(document.querySelectorAll('article')[1].querySelectorAll('button')).find(b => b.textContent.trim() === '启用');
+                return button != null && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
+            })()
+            """)
         _ = try await harness.web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('article')[1].querySelectorAll('button')).find(b => b.textContent.trim() === '启用')?.click()"
         )

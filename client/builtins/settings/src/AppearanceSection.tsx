@@ -37,14 +37,12 @@ const MODE_ICONS: Record<Appearance, typeof SunIcon> = {
 
 export function AppearanceSection({
     preferences,
-    busy,
     compact,
     onChangeAppearance,
     onChangeWallpaper,
     onChangeReduceMotion,
 }: {
     preferences: Preferences;
-    busy: boolean;
     compact: boolean;
     onChangeAppearance: (appearance: Appearance) => void;
     onChangeWallpaper: (wallpaper: Wallpaper) => void;
@@ -149,7 +147,6 @@ export function AppearanceSection({
                                     key={option.value}
                                     label={option.label}
                                     isSelected={selected}
-                                    isDisabled={busy}
                                     padding={0}
                                     elevation={selected ? "low" : "none"}
                                     onChange={() => {
@@ -239,7 +236,6 @@ export function AppearanceSection({
                         labelPosition="start"
                         labelSpacing="spread"
                         value={preferences.reduceMotion}
-                        isDisabled={busy}
                         onChange={onChangeReduceMotion}
                     />
                 </VStack>

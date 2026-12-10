@@ -61,7 +61,6 @@ function Settings() {
     const wide = useMediaQuery("(min-width: 720px)");
     const compact = useMediaQuery("(max-width: 480px)");
     const [error, setError] = useState("");
-    const [busy, setBusy] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -83,15 +82,12 @@ function Settings() {
 
     const run = useCallback(async (operation: () => Promise<unknown>) => {
         setError("");
-        setBusy(true);
         try {
             await operation();
         } catch (failure) {
             setError(
                 failure instanceof Error ? failure.message : String(failure),
             );
-        } finally {
-            setBusy(false);
         }
     }, []);
 
@@ -207,7 +203,6 @@ function Settings() {
                                         {section === "appearance" && (
                                             <AppearanceSection
                                                 preferences={preferences}
-                                                busy={busy}
                                                 compact={compact}
                                                 onChangeAppearance={(
                                                     appearance,
