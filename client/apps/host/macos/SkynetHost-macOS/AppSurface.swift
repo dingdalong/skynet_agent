@@ -184,7 +184,7 @@ final class AppSurface: NSView, WKNavigationDelegate {
             self.showFailure("应用界面载入超时，可以重新载入。")
         }
         readinessTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: timeout)
     }
 
     func receive(_ message: WKScriptMessage) {

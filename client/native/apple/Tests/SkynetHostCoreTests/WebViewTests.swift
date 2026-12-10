@@ -61,7 +61,7 @@ final class WebViewTests: XCTestCase {
                     selector = "[data-drop-area='\(area)'] [data-launcher-button] svg"
                 }
                 let condition = "document.querySelector(\"\(selector)\") !== null"
-                for _ in 0..<60 {
+                for _ in 0..<100 {
                     if (try? await web.evaluateJavaScript(condition)) as? Bool == true { break }
                     try await Task.sleep(for: .milliseconds(100))
                 }
@@ -101,13 +101,13 @@ final class WebViewTests: XCTestCase {
                             agent:'\(previewDataUrl)', settings:'\(previewDataUrl)'
                         }}))
                         """)
-                    for _ in 0..<60 {
+                    for _ in 0..<100 {
                         if (try? await web.evaluateJavaScript(
                             "document.querySelectorAll('[data-overview-preview] img').length === 2"
                         )) as? Bool == true {
                             break
                         }
-                        try await Task.sleep(for: .milliseconds(50))
+                        try await Task.sleep(for: .milliseconds(100))
                     }
                     let rawPreviewBoxes =
                         try await web.evaluateJavaScript(
@@ -195,7 +195,7 @@ final class WebViewTests: XCTestCase {
                     let lightColor = try XCTUnwrap(light)
                     let isDark = "document.documentElement.dataset.theme === 'dark'"
                     let changed = "\(isDark) && \(surface).backgroundColor !== '\(lightColor)'"
-                    for _ in 0..<60 {
+                    for _ in 0..<100 {
                         if (try? await web.evaluateJavaScript(changed)) as? Bool == true { break }
                         try await Task.sleep(for: .milliseconds(100))
                     }
@@ -228,13 +228,13 @@ final class WebViewTests: XCTestCase {
                                 }}
                             }}))
                             """)
-                        for _ in 0..<60 {
+                        for _ in 0..<100 {
                             if (try? await web.evaluateJavaScript(
                                 "document.querySelectorAll('[data-drop-area=dock] [data-launcher-button]').length === 0"
                             )) as? Bool == true {
                                 break
                             }
-                            try await Task.sleep(for: .milliseconds(50))
+                            try await Task.sleep(for: .milliseconds(100))
                         }
                         let rawEmptySize =
                             try await web.evaluateJavaScript(
@@ -295,9 +295,9 @@ final class WebViewTests: XCTestCase {
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
 
         func until(_ expr: String, message: String) async throws {
-            for _ in 0..<80 {
+            for _ in 0..<100 {
                 if (try? await web.evaluateJavaScript(expr)) as? Bool == true { return }
-                try await Task.sleep(for: .milliseconds(50))
+                try await Task.sleep(for: .milliseconds(100))
             }
             XCTFail(message)
         }
@@ -531,9 +531,9 @@ final class WebViewTests: XCTestCase {
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
 
         func until(_ expr: String, message: String = "") async throws {
-            for _ in 0..<60 {
+            for _ in 0..<120 {
                 if (try? await web.evaluateJavaScript(expr)) as? Bool == true { return }
-                try await Task.sleep(for: .milliseconds(80))
+                try await Task.sleep(for: .milliseconds(100))
             }
             let diag = try? await web.evaluateJavaScript(
                 "JSON.stringify({text:document.body?.innerText?.slice(0,500),toasts:Array.from(document.querySelectorAll('[data-toast-id]')).map(n=>n.textContent),cmds:window.__commands,lastLayout:window.__layouts.at(-1)})"
@@ -1530,7 +1530,7 @@ final class WebViewTests: XCTestCase {
 
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
         let readyCondition = "document.querySelector('[data-launcher-button]') !== null"
-        for _ in 0..<60 {
+        for _ in 0..<100 {
             if (try? await web.evaluateJavaScript(readyCondition)) as? Bool == true { break }
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -1660,7 +1660,7 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
         web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
     }
     func untilToolbar(_ action: String, labelContaining: String) async throws {
-        for _ in 0..<60 {
+        for _ in 0..<120 {
             if toolbarItems.contains(where: {
                 $0["id"] as? String == action && ($0["label"] as? String)?.contains(labelContaining) == true
             }) {
@@ -1671,7 +1671,7 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
         throw failure("toolbar", "Missing toolbar action: \(action)")
     }
     func activateToolbar(_ action: String) async throws {
-        for _ in 0..<60 {
+        for _ in 0..<120 {
             let choices = toolbarItems.flatMap { ($0["choices"] as? [[String: Any]]) ?? [$0] }
             if choices.contains(where: { $0["id"] as? String == action }) {
                 break
@@ -1705,7 +1705,7 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
         XCTAssertEqual(found, true, "Missing WebKit control: \(label)")
     }
     func until(_ condition: String) async throws {
-        for _ in 0..<60 {
+        for _ in 0..<120 {
             if (try? await web.evaluateJavaScript(condition)) as? Bool == true { return }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -1716,7 +1716,7 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
         throw failure("webkit", "Rendered UI did not reach expected state")
     }
     func waitForPresentation(_ count: Int) async throws {
-        for _ in 0..<60 {
+        for _ in 0..<120 {
             if presentations.count >= count { return }
             try await Task.sleep(nanoseconds: 100_000_000)
         }

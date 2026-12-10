@@ -83,6 +83,7 @@ function AppCenter() {
     const [confirmation, setConfirmation] = useState<Confirmation>();
     const [busyId, setBusyId] = useState<string>();
     const operation = useRef(false);
+    const loadingList = useRef(false);
     const administrator = directory?.administrator === true;
     const canInstall = snapshot?.capabilities?.installApplications === true;
     const distributor = snapshot?.apps.find(
@@ -110,6 +111,7 @@ function AppCenter() {
     useEffect(() => {
         if (!user) return;
         let active = true;
+        loadingList.current = true;
         setRefreshing(true);
         void request("app-center.list")
             .then(
@@ -128,17 +130,21 @@ function AppCenter() {
                 },
             )
             .finally(() => {
-                if (active) setRefreshing(false);
+                if (active) {
+                    loadingList.current = false;
+                    setRefreshing(false);
+                }
             });
         return () => {
             active = false;
+            loadingList.current = false;
         };
     }, [user?.userId, user?.url, snapshot?.state?.revision, reload]);
 
     useEffect(() => {
         if (currentPage !== "services") return;
         const timer = setInterval(() => {
-            if (!document.hidden && !operation.current)
+            if (!document.hidden && !operation.current && !loadingList.current)
                 setReload((value) => value + 1);
         }, 3000);
         return () => clearInterval(timer);

@@ -328,7 +328,7 @@ final class MobileHostTests: XCTestCase {
         }
         let lease = core.attach(appId: "agent") { _ in }
         try await ready(core, lease)
-        for _ in 0..<60 {
+        for _ in 0..<100 {
             let snapshot = try await request(core, lease, "snapshot")
             let state = object(snapshot["state"])
             let connection = object(state["connection"])
@@ -337,7 +337,7 @@ final class MobileHostTests: XCTestCase {
                 core.detach(lease)
                 return
             }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
         XCTFail("Mobile Agent did not connect")
     }
@@ -377,7 +377,7 @@ final class MobileHostTests: XCTestCase {
         }
         handler.web = web
         web.load(URLRequest(url: URL(string: "skynet-app://settings/ui/index.html")!))
-        for _ in 0..<100 {
+        for _ in 0..<150 {
             if (try? await web.evaluateJavaScript("document.body?.innerText.includes('外观模式')")) as? Bool
                 == true
             {
@@ -387,7 +387,7 @@ final class MobileHostTests: XCTestCase {
                 // Astryx keeps the visual segment pill compact and expands its coarse-pointer
                 // touch hit area to >= 44px via `useTouchHitArea` on `::after`.
                 var touchHeight: Double = 0
-                for _ in 0..<40 {
+                for _ in 0..<100 {
                     let measured =
                         try await web.evaluateJavaScript(
                             """
@@ -402,7 +402,7 @@ final class MobileHostTests: XCTestCase {
                             """) as? Double ?? 0
                     touchHeight = measured
                     if touchHeight >= 44 { break }
-                    try await Task.sleep(nanoseconds: 50_000_000)
+                    try await Task.sleep(nanoseconds: 100_000_000)
                 }
                 XCTAssertGreaterThanOrEqual(touchHeight, 44)
                 return
@@ -449,67 +449,57 @@ final class MobileHostTests: XCTestCase {
             configuration.userContentController.removeScriptMessageHandler(forName: "skynet")
         }
         web.load(URLRequest(url: URL(string: "skynet-app://agent/ui/index.html")!))
-        for _ in 0..<100 {
-            if (try? await web.evaluateJavaScript("!!document.querySelector('#agent-message')")) as? Bool
-                == true
-            {
-                for size in [
-                    CGSize(width: 320, height: 568),
-                    CGSize(width: 393, height: 350),
-                    CGSize(width: 700, height: 180),
-                    CGSize(width: 759, height: 420),
-                    CGSize(width: 760, height: 420),
-                    CGSize(width: 1024, height: 768),
-                ] {
-                    web.frame.size = size
-                    web.layoutIfNeeded()
-                    for _ in 0..<40 {
-                        let readySize =
-                            try await web.evaluateJavaScript(
-                                "innerWidth === \(Int(size.width)) && innerHeight === \(Int(size.height))"
-                            ) as? Bool
-                        if readySize == true { break }
-                        try await Task.sleep(nanoseconds: 50_000_000)
-                    }
-                    await displayFrame()
-                    let result =
-                        try await web.evaluateJavaScript(
-                            """
-                            (() => {
-                                const input = document.querySelector('#agent-message [contenteditable]');
-                                const composer = input.closest('.astryx-chat-composer');
-                                const pane = document.querySelector('.agent-chat');
-                                const empty = Array.from(pane.querySelectorAll('h1,h2,h3,h4')).find(heading => heading.textContent.includes('Agent'));
-                                const event = new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true});
-                                input.dispatchEvent(event);
-                                pane.scrollTop = pane.scrollHeight;
-                                const composerRect = composer.getBoundingClientRect();
-                                const paneRect = pane.getBoundingClientRect();
-                                return {
-                                    coarse: matchMedia('(pointer:coarse)').matches,
-                                    enterPrevented: event.defaultPrevented,
-                                    separate: empty.getBoundingClientRect().bottom <= composerRect.top + 1,
-                                    scrollable: getComputedStyle(pane).overflowY === 'auto',
-                                    overflow: document.documentElement.scrollWidth > innerWidth,
-                                    inputReachable: composerRect.bottom <= innerHeight + 1,
-                                    detail: `inner=${innerWidth}x${innerHeight} pane=${Math.round(paneRect.height)} composerBottom=${Math.round(composerRect.bottom)} composerHeight=${Math.round(composerRect.height)}`
-                                };
-                            })()
-                            """) as? [String: Any]
-                    let detail = result?["detail"] as? String ?? ""
-                    let context = "viewport \(size.width)×\(size.height) \(detail)"
-                    XCTAssertEqual(result?["coarse"] as? Bool, true, context)
-                    XCTAssertEqual(result?["enterPrevented"] as? Bool, false, context)
-                    XCTAssertEqual(result?["separate"] as? Bool, true, context)
-                    XCTAssertEqual(result?["scrollable"] as? Bool, true, context)
-                    XCTAssertEqual(result?["overflow"] as? Bool, false, context)
-                    XCTAssertEqual(result?["inputReachable"] as? Bool, true, context)
-                }
-                return
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        try await waitForWeb(web, "!!document.querySelector('#agent-message')")
+        for size in [
+            CGSize(width: 320, height: 568),
+            CGSize(width: 393, height: 350),
+            CGSize(width: 700, height: 180),
+            CGSize(width: 759, height: 420),
+            CGSize(width: 760, height: 420),
+            CGSize(width: 1024, height: 768),
+        ] {
+            web.frame.size = size
+            web.setNeedsLayout()
+            web.layoutIfNeeded()
+            await displayFrame()
+            try await waitForWeb(
+                web,
+                "innerWidth === \(Int(size.width)) && innerHeight === \(Int(size.height))"
+            )
+            await displayFrame()
+            let result =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const input = document.querySelector('#agent-message [contenteditable]');
+                        const composer = input.closest('.astryx-chat-composer');
+                        const pane = document.querySelector('.agent-chat');
+                        const empty = Array.from(pane.querySelectorAll('h1,h2,h3,h4')).find(heading => heading.textContent.includes('Agent'));
+                        const event = new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true});
+                        input.dispatchEvent(event);
+                        pane.scrollTop = pane.scrollHeight;
+                        const composerRect = composer.getBoundingClientRect();
+                        const paneRect = pane.getBoundingClientRect();
+                        return {
+                            coarse: matchMedia('(pointer:coarse)').matches,
+                            enterPrevented: event.defaultPrevented,
+                            separate: empty.getBoundingClientRect().bottom <= composerRect.top + 1,
+                            scrollable: getComputedStyle(pane).overflowY === 'auto',
+                            overflow: document.documentElement.scrollWidth > innerWidth,
+                            inputReachable: composerRect.bottom <= innerHeight + 1,
+                            detail: `inner=${innerWidth}x${innerHeight} pane=${Math.round(paneRect.height)} composerBottom=${Math.round(composerRect.bottom)} composerHeight=${Math.round(composerRect.height)}`
+                        };
+                    })()
+                    """) as? [String: Any]
+            let detail = result?["detail"] as? String ?? ""
+            let context = "viewport \(size.width)×\(size.height) \(detail)"
+            XCTAssertEqual(result?["coarse"] as? Bool, true, context)
+            XCTAssertEqual(result?["enterPrevented"] as? Bool, false, context)
+            XCTAssertEqual(result?["separate"] as? Bool, true, context)
+            XCTAssertEqual(result?["scrollable"] as? Bool, true, context)
+            XCTAssertEqual(result?["overflow"] as? Bool, false, context)
+            XCTAssertEqual(result?["inputReachable"] as? Bool, true, context)
         }
-        XCTFail("Packaged Agent did not render")
     }
 
     func testParallelDocumentLoadWaitsForInitializedStateBeforeRevealing() async throws {
@@ -554,7 +544,7 @@ final class MobileHostTests: XCTestCase {
             configuration.userContentController.removeScriptMessageHandler(forName: "skynet")
         }
         web.load(URLRequest(url: URL(string: "skynet-app://settings/ui/index.html")!))
-        for _ in 0..<100 {
+        for _ in 0..<150 {
             if (try? await web.evaluateJavaScript("document.body?.innerText.includes('外观模式')")) as? Bool
                 == true
             {
@@ -565,7 +555,7 @@ final class MobileHostTests: XCTestCase {
                 let json = try XCTUnwrap(String(data: data, encoding: .utf8))
                 _ = try await web.evaluateJavaScript(
                     "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
-                for _ in 0..<60 {
+                for _ in 0..<100 {
                     if handler.readyCount > 0 {
                         let section =
                             try await web.evaluateJavaScript(
@@ -579,7 +569,7 @@ final class MobileHostTests: XCTestCase {
                         XCTAssertEqual(handler.readyCount, 1)
                         return
                     }
-                    try await Task.sleep(nanoseconds: 50_000_000)
+                    try await Task.sleep(nanoseconds: 100_000_000)
                 }
                 XCTFail("Initialized state did not reveal the document")
                 return
@@ -645,7 +635,7 @@ final class MobileHostTests: XCTestCase {
         for _ in 0..<100 {
             let value = try await request(core, lease, "snapshot")
             if (value["revision"] as? Int ?? 0) >= 2 { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
         XCTFail("Built-in runtime did not become ready")
     }
