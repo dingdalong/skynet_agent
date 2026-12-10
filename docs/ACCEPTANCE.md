@@ -24,7 +24,7 @@ flowchart TD
 | --- | --- |
 | 日常迭代 | 按受影响端执行基础回归：仅改服务端跑 `make -C server check-basic`，仅改客户端跑 `make client-check`（Mac 默认含 Swift 和原生集成，Linux 默认含 Chromium 夹具）；改动 `common` 或跨端时跑 `make check`。 |
 | 任务收尾 | `make check` 两端基础回归通过，从实际入口验证本次改动的正常、边界和异常流程。修复缺陷时先复现，再用相同场景回归。 |
-| 推送与 PR（云端 CI） | GitHub Actions 按改动路径自动触发：`server-ci` 执行 `make -C server check`（格式、SDK 自检、单测及并行集成），`client-ci` 执行 Linux `make client-check`（含 Chromium）并向 macOS 原生与 iOS 模拟器任务传递前端构建产物，`client-core` 覆盖三端 C++ 核心。K8s 跨应用隔离、真实模型与实机界面留在本地验收。 |
+| 推送与 PR（云端 CI） | GitHub Actions 按改动路径自动触发：`server-ci` 执行 `make -C server check`（格式、SDK 自检、单测及并行集成），`client-ci` 并行执行 Linux `make client-check`（含 Chromium）、macOS 原生测试与 iOS 模拟器测试，`client-core` 覆盖三端 C++ 核心。K8s 跨应用隔离、真实模型与实机界面留在本地验收。 |
 | 公共协议、连接框架、跨子系统、阶段收尾或发布前 | `make check-full` 在基础回归之上增加服务端集成与 K8s 跨应用（含 VAP、全出网 NetworkPolicy 与安全边界）验收。界面改动另验实际操作。 |
 | 发布前，或生产资源、打包、权限、签名变更 | `make build` 构建服务端镜像和所选客户端，并验证最新产物。 |
 | Agent 交付 | 按第 5 节执行 `make test-live` 并完成对应界面场景。 |

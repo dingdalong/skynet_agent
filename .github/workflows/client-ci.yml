@@ -39,34 +39,14 @@ jobs:
           persist-credentials: false
       - name: Run shared checks and Chromium web fixture tests
         run: make client-check
-      - name: Export built client assets for Apple native jobs
-        run: sh client/tooling/export-assets.sh
-      - name: Upload client dist assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: client-dist-assets
-          path: |
-            client/dist/workspace
-            client/dist/builtins
-          retention-days: 1
 
   macos-native:
-    needs: linux-check
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: false
           persist-credentials: false
-      - name: Download client dist assets
-        uses: actions/download-artifact@v4
-        with:
-          name: client-dist-assets
-          path: client/dist
-      - name: Verify exported client assets
-        run: |
-          test -f client/dist/workspace/index.html
-          test -f client/dist/builtins/gateway.js
       - uses: actions/setup-node@v4
         with:
           node-version: "26"
@@ -74,6 +54,11 @@ jobs:
         run: |
           npm install --global "$(node -p 'require("./client/package.json").packageManager')"
           CI=true pnpm --dir client install --frozen-lockfile
+      - name: Build client workspace and builtin app assets
+        run: |
+          node client/tooling/build-apps.mjs
+          test -f client/dist/workspace/index.html
+          test -f client/dist/builtins/gateway.js
       - name: Resolve Xcode developer directory
         run: |
           dev_dir="$(xcode-select -p)"
@@ -83,22 +68,12 @@ jobs:
         run: node client/tooling/build.mjs test --platform macos
 
   ios-simulator:
-    needs: linux-check
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: false
           persist-credentials: false
-      - name: Download client dist assets
-        uses: actions/download-artifact@v4
-        with:
-          name: client-dist-assets
-          path: client/dist
-      - name: Verify exported client assets
-        run: |
-          test -f client/dist/workspace/index.html
-          test -f client/dist/builtins/gateway.js
       - uses: actions/setup-node@v4
         with:
           node-version: "26"
@@ -106,6 +81,11 @@ jobs:
         run: |
           npm install --global "$(node -p 'require("./client/package.json").packageManager')"
           CI=true pnpm --dir client install --frozen-lockfile
+      - name: Build client workspace and builtin app assets
+        run: |
+          node client/tooling/build-apps.mjs
+          test -f client/dist/workspace/index.html
+          test -f client/dist/builtins/gateway.js
       - name: Resolve Xcode developer directory
         run: |
           dev_dir="$(xcode-select -p)"
