@@ -1140,6 +1140,9 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('#agent-message [contenteditable]')?.textContent==='保留这份草稿'")
         try await harness.until("document.body.textContent.includes('binary✓')")
         harness.web.setFrameSize(NSSize(width: 420, height: 700))
+        try await harness.until(
+            "innerWidth === 420 && document.querySelector('dialog nav[aria-label=\"会话列表\"]') !== null"
+        )
         try await harness.activateToolbar("new")
         try await harness.until("document.body.innerText.includes('与 Agent 开始一个新任务')")
         try await harness.activateToolbar("sidebar")
@@ -1175,7 +1178,8 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.body.innerText.includes('已取消') && !document.body.innerText.includes('正在生成')")
         harness.web.setFrameSize(NSSize(width: 420, height: 300))
-        try await harness.until("document.querySelector('.agent-conversation-header') === null")
+        try await harness.until(
+            "innerHeight === 300 && document.querySelector('.agent-conversation-header') === null")
         _ = try await harness.web.evaluateJavaScript(
             "(()=>{ document.querySelector('#agent-message [contenteditable]')?.focus(); return true; })()")
         try await harness.until(
@@ -1400,7 +1404,7 @@ final class WebViewTests: XCTestCase {
         try await harness.capture(client.appendingPathComponent("test-artifacts/settings-webkit.png"))
         harness.web.setFrameSize(NSSize(width: 420, height: 700))
         try await harness.until(
-            "document.querySelector('[data-settings-content]').clientWidth <= innerWidth"
+            "innerWidth === 420 && document.querySelector('dialog nav[aria-label=\"设置导航\"]') !== null && document.querySelector('[data-settings-content]').clientWidth <= innerWidth"
         )
         let overflowing =
             try await harness.web.evaluateJavaScript("document.documentElement.scrollWidth > 420") as? Bool
@@ -1425,7 +1429,7 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('input[role=switch]').parentElement.getBoundingClientRect().width>=28")
         harness.web.setFrameSize(NSSize(width: 240, height: 700))
         try await harness.until(
-            "getComputedStyle(document.querySelector('[data-wallpaper-choices]')).gridTemplateColumns.split(' ').length===1"
+            "innerWidth === 240 && getComputedStyle(document.querySelector('[data-wallpaper-choices]')).gridTemplateColumns.split(' ').length===1"
         )
         try await harness.until(
             "document.querySelector('[data-settings-content]').scrollWidth <= document.querySelector('[data-settings-content]').clientWidth"
