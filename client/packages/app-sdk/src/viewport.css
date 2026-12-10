@@ -4,6 +4,15 @@ body,
     min-height: 100%;
 }
 
+/* Native iOS WKWebView is sized directly by UIKit (including keyboardLayoutGuide)
+   with no browser chrome; an explicit 100% height avoids iOS 18 WebKit keeping
+   100dvh at the initial frame height when the WebView shrinks. */
+:root[data-platform="ios"],
+:root[data-platform="ios"] body,
+:root[data-platform="ios"] #root {
+    height: 100%;
+}
+
 /* Native-app interaction baseline: keep UI chrome non-selectable and media non-draggable;
    inputs, code blocks, and explicit [data-selectable="true"] content remain selectable. */
 html,

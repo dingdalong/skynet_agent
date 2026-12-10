@@ -65,6 +65,7 @@ type Confirmation = {
 
 function AppCenter() {
     const snapshot = useAppSnapshot<{ revision: number }>();
+    const iosPlatform = snapshot?.capabilities?.platform === "ios";
     const user = snapshot?.user;
     const wide = useMediaQuery("(min-width: 720px)");
     const toast = useToast();
@@ -370,6 +371,7 @@ function AppCenter() {
             <AppShell
                 variant="section"
                 height="fill"
+                style={iosPlatform ? { height: "100%" } : undefined}
                 mobileNav={{ breakpoint: "none" }}
                 sideNav={
                     wide ? (

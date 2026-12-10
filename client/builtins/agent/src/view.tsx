@@ -52,6 +52,7 @@ import "./styles.css";
 
 function Agent() {
     const snapshot = useAppSnapshot<AgentState>();
+    const iosPlatform = snapshot?.capabilities?.platform === "ios";
     const [connectionOpen, setConnectionOpen] = useState(false);
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -176,7 +177,12 @@ function Agent() {
     );
     if (state?.version !== 1)
         return (
-            <VStack as="main" aria-label="Agent" height="100dvh" width="100%">
+            <VStack
+                as="main"
+                aria-label="Agent"
+                height={iosPlatform ? "100%" : "100dvh"}
+                width="100%"
+            >
                 <Center axis="both" height="100%" padding={6}>
                     {snapshot?.error ? (
                         <EmptyState
@@ -248,6 +254,7 @@ function Agent() {
             <AppShell
                 variant="section"
                 height="fill"
+                style={iosPlatform ? { height: "100%" } : undefined}
                 mobileNav={{ breakpoint: "none" }}
                 sideNav={
                     wide ? (

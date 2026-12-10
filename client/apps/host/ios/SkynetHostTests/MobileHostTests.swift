@@ -437,9 +437,15 @@ final class MobileHostTests: XCTestCase {
         configuration.userContentController.addUserScript(
             try AppPresentation.bootstrap(snapshot: snapshot, presentationId: UUID().uuidString))
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 393, height: 350), configuration: configuration)
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        web.scrollView.isScrollEnabled = false
+        let hostWindow = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows).first
+        hostWindow?.addSubview(web)
         handler.web = web
         defer {
             web.stopLoading()
+            web.removeFromSuperview()
             configuration.userContentController.removeScriptMessageHandler(forName: "skynet")
         }
         web.load(URLRequest(url: URL(string: "skynet-app://agent/ui/index.html")!))
@@ -456,11 +462,16 @@ final class MobileHostTests: XCTestCase {
                     CGSize(width: 1024, height: 768),
                 ] {
                     web.frame.size = size
+                    web.layoutIfNeeded()
                     for _ in 0..<40 {
-                        let width = try await web.evaluateJavaScript("innerWidth") as? Double
-                        if width == size.width { break }
+                        let readySize =
+                            try await web.evaluateJavaScript(
+                                "innerWidth === \(Int(size.width)) && innerHeight === \(Int(size.height))"
+                            ) as? Bool
+                        if readySize == true { break }
                         try await Task.sleep(nanoseconds: 50_000_000)
                     }
+                    await displayFrame()
                     let result =
                         try await web.evaluateJavaScript(
                             """
@@ -473,17 +484,20 @@ final class MobileHostTests: XCTestCase {
                                 input.dispatchEvent(event);
                                 pane.scrollTop = pane.scrollHeight;
                                 const composerRect = composer.getBoundingClientRect();
+                                const paneRect = pane.getBoundingClientRect();
                                 return {
                                     coarse: matchMedia('(pointer:coarse)').matches,
                                     enterPrevented: event.defaultPrevented,
                                     separate: empty.getBoundingClientRect().bottom <= composerRect.top + 1,
                                     scrollable: getComputedStyle(pane).overflowY === 'auto',
                                     overflow: document.documentElement.scrollWidth > innerWidth,
-                                    inputReachable: composerRect.bottom <= innerHeight + 1
+                                    inputReachable: composerRect.bottom <= innerHeight + 1,
+                                    detail: `inner=${innerWidth}x${innerHeight} pane=${Math.round(paneRect.height)} composerBottom=${Math.round(composerRect.bottom)} composerHeight=${Math.round(composerRect.height)}`
                                 };
                             })()
                             """) as? [String: Any]
-                    let context = "viewport \(size.width)×\(size.height)"
+                    let detail = result?["detail"] as? String ?? ""
+                    let context = "viewport \(size.width)×\(size.height) \(detail)"
                     XCTAssertEqual(result?["coarse"] as? Bool, true, context)
                     XCTAssertEqual(result?["enterPrevented"] as? Bool, false, context)
                     XCTAssertEqual(result?["separate"] as? Bool, true, context)

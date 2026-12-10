@@ -120,14 +120,16 @@ export function AppBoundary({ children }: { children: ReactNode }) {
             mode={snapshot?.preferences.appearance ?? "system"}
         >
             <InternationalizationProvider locale="zh-CN" messages={messages}>
-                <ViewBoundary>{children}</ViewBoundary>
+                <ViewBoundary ios={snapshot?.capabilities?.platform === "ios"}>
+                    {children}
+                </ViewBoundary>
             </InternationalizationProvider>
         </Theme>
     );
 }
 
 class ViewBoundary extends Component<
-    { children: ReactNode },
+    { children: ReactNode; ios?: boolean },
     { error?: string }
 > {
     state: { error?: string } = {};
@@ -146,7 +148,11 @@ class ViewBoundary extends Component<
     render() {
         if (!this.state.error) return this.props.children;
         return (
-            <VStack as="main" height="100dvh" width="100%">
+            <VStack
+                as="main"
+                height={this.props.ios ? "100%" : "100dvh"}
+                width="100%"
+            >
                 <Center axis="both" height="100%" padding={6}>
                     <EmptyState
                         icon={<Icon icon={ExclamationTriangleIcon} size="lg" />}

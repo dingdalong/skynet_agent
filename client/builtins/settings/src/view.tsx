@@ -57,6 +57,7 @@ function LoadingSkeleton() {
 
 function Settings() {
     const snapshot = useAppSnapshot<State>();
+    const iosPlatform = snapshot?.capabilities?.platform === "ios";
     const wide = useMediaQuery("(min-width: 720px)");
     const compact = useMediaQuery("(max-width: 480px)");
     const [error, setError] = useState("");
@@ -135,6 +136,7 @@ function Settings() {
             <AppShell
                 variant="section"
                 height="fill"
+                style={iosPlatform ? { height: "100%" } : undefined}
                 mobileNav={{ breakpoint: "none" }}
                 sideNav={
                     wide ? (
