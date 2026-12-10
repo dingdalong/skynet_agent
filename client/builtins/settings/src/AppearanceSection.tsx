@@ -55,6 +55,7 @@ export function AppearanceSection({
     );
     const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
     const systemReduced = useMediaQuery("(prefers-reduced-motion: reduce)");
+    const coarsePointer = useMediaQuery("(pointer: coarse)");
     const activeWallpaper = wallpaperMeta(preferences.wallpaper);
     const effectiveDark =
         preferences.appearance === "dark" ||
@@ -108,7 +109,7 @@ export function AppearanceSection({
                     <Heading level={2}>外观模式</Heading>
                     <SegmentedControl
                         label="外观模式"
-                        size={compact ? "sm" : "md"}
+                        size={coarsePointer ? "lg" : compact ? "sm" : "md"}
                         value={preferences.appearance}
                         onChange={(value) =>
                             onChangeAppearance(value as Appearance)

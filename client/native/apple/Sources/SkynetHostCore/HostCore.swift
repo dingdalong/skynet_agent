@@ -534,20 +534,56 @@ public final class HostCore {
                     completion?(.success(self.snapshot()))
                     return
                 }
-                if ["login", "register", "registration.status"].contains(command) {
+                if command == "registration.status" {
+                    guard !self.suspended, !self.stopped, let raw = input["url"] as? String
+                    else { throw failure("login", "无法开始登录") }
+                    let url = try ServerOrigin.parse(raw)
+                    let probe: Reply = { approval in
+                        self.queue.async {
+                            do {
+                                _ = try approval.get()
+                                guard !self.suspended, !self.stopped else {
+                                    throw failure("login", "登录已中断")
+                                }
+                                try self.gateway.registrationStatus(url: url) { result in
+                                    switch result {
+                                    case .success(let value):
+                                        guard !self.stopped, !self.suspended else {
+                                            completion?(.failure(failure("login", "登录已中断")))
+                                            return
+                                        }
+                                        completion?(.success(value))
+                                    case .failure(let error):
+                                        self.report(error)
+                                        completion?(.failure(error))
+                                    }
+                                }
+                            } catch {
+                                self.report(error)
+                                completion?(.failure(error))
+                            }
+                        }
+                    }
+                    if ServerOrigin.isSecure(url) {
+                        self.serverAuthorization.authorize(url, completion: probe)
+                    } else {
+                        probe(.success([:]))
+                    }
+                    return
+                }
+                if ["login", "register"].contains(command) {
                     guard !self.loggingIn, self.gateway.user == nil, !self.suspended, !self.stopped,
                         let raw = input["url"] as? String
                     else { throw failure("login", "无法开始登录") }
                     let url = try ServerOrigin.parse(raw)
                     let username = (input["username"] as? String ?? "").trimmingCharacters(
                         in: CharacterSet(charactersIn: " \t\r\n\u{0b}\u{0c}"))
-                    let status = command == "registration.status"
                     let password = input["password"] as? String ?? ""
                     let rememberMe = (input["rememberMe"] as? Bool) ?? true
-                    guard status || (1...32).contains(username.unicodeScalars.count) else {
+                    guard (1...32).contains(username.unicodeScalars.count) else {
                         throw failure("login", "用户名须为 1–32 个字符")
                     }
-                    guard status || (6...256).contains(password.utf8.count) else {
+                    guard (6...256).contains(password.utf8.count) else {
                         throw failure("login", "密码长度须为 6–256 字节")
                     }
                     self.restoreGeneration += 1
@@ -560,10 +596,6 @@ public final class HostCore {
                                     let user = try result.get()
                                     guard !self.stopped, !self.suspended else {
                                         throw failure("login", "登录已中断")
-                                    }
-                                    if status {
-                                        completion?(.success(user))
-                                        return
                                     }
                                     try self.beginAccount(user)
                                     self.rememberSession = rememberMe
@@ -585,9 +617,7 @@ public final class HostCore {
                             do {
                                 _ = try approval.get()
                                 guard !self.suspended, !self.stopped else { throw failure("login", "登录已中断") }
-                                if status {
-                                    try self.gateway.registrationStatus(url: url, completion: finished)
-                                } else if command == "register" {
+                                if command == "register" {
                                     try self.gateway.register(
                                         url: url, username: username, password: password,
                                         bootstrapKey: input["bootstrapKey"] as? String ?? "",

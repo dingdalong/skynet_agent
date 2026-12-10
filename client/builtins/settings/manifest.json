@@ -5,7 +5,7 @@
   "sessionDefaults": { "section": "appearance" },
   "id": "settings",
   "name": "设置",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "description": "查看应用信息，管理外观、工作区偏好和账号。",
   "permissions": ["host.preferences", "user.identity"],
   "networkOrigins": [],

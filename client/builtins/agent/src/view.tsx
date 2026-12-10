@@ -58,6 +58,7 @@ function Agent() {
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [bridgeError, setBridgeError] = useState("");
     const wide = useMediaQuery("(min-width: 720px)");
+    const shortViewport = useMediaQuery("(max-height: 240px)");
     const composerHandle = useRef<ComposerHandle>(null);
     const send = useCallback<Send>(async (name, payload = {}) => {
         try {
@@ -393,11 +394,15 @@ function Agent() {
                         className="agent-chat"
                         aria-label="消息记录"
                         density={wide ? "spacious" : "compact"}
+                        scrollButton={
+                            !session || shortViewport ? null : undefined
+                        }
                         composer={
                             <Composer
                                 state={state}
                                 send={send}
                                 wide={wide}
+                                shortViewport={shortViewport}
                                 handleRef={composerHandle}
                             />
                         }

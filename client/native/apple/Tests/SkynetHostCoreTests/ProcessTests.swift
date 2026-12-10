@@ -19,7 +19,7 @@ final class ProcessTests: XCTestCase {
         try FileManager.default.createDirectory(at: builtins, withIntermediateDirectories: true)
         let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        runtime = native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime")
+        runtime = testRuntimeExecutable(native: native)
         launcher = native.appendingPathComponent(".build/c-core/process_launcher")
         try FileManager.default.copyItem(
             at: native.deletingLastPathComponent().appendingPathComponent("dist/builtins/gateway.js"),
@@ -889,7 +889,7 @@ final class ProcessTests: XCTestCase {
             dataRoot: directory.appendingPathComponent("packaged-agent"),
             builtins: native.deletingLastPathComponent().appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            executable: testRuntimeExecutable(native: native),
             credentials: InMemoryCredentialStore())
         defer {
             let shutdown = expectation(description: "packaged Agent host shutdown")

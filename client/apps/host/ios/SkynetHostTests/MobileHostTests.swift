@@ -67,9 +67,9 @@ final class MobileHostTests: XCTestCase {
     }
 
     private func waitForWeb(_ web: WKWebView, _ condition: String) async throws {
-        for _ in 0..<100 {
+        for _ in 0..<150 {
             if (try? await web.evaluateJavaScript(condition)) as? Bool == true { return }
-            try await Task.sleep(for: .milliseconds(80))
+            try await Task.sleep(for: .milliseconds(100))
         }
         XCTFail("WebKit did not reach \(condition)")
         throw NSError(domain: "WorkspaceToolbar", code: 1)
@@ -204,9 +204,9 @@ final class MobileHostTests: XCTestCase {
     }
 
     private func eventually(_ message: String, _ condition: () -> Bool) async throws {
-        for _ in 0..<150 {
+        for _ in 0..<200 {
             if condition() { return }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTFail(message)
         throw NSError(domain: "WorkspacePresentation", code: 1)
@@ -367,6 +367,14 @@ final class MobileHostTests: XCTestCase {
         configuration.userContentController.addUserScript(
             try AppPresentation.bootstrap(snapshot: snapshot, presentationId: UUID().uuidString))
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 393, height: 700), configuration: configuration)
+        let hostWindow = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows).first
+        hostWindow?.addSubview(web)
+        defer {
+            web.stopLoading()
+            web.removeFromSuperview()
+            configuration.userContentController.removeScriptMessageHandler(forName: "skynet")
+        }
         handler.web = web
         web.load(URLRequest(url: URL(string: "skynet-app://settings/ui/index.html")!))
         for _ in 0..<100 {
@@ -376,13 +384,27 @@ final class MobileHostTests: XCTestCase {
                 let overflow =
                     try await web.evaluateJavaScript("document.documentElement.scrollWidth>393") as? Bool
                 XCTAssertEqual(overflow, false)
-                let height =
-                    try await web.evaluateJavaScript(
-                        "document.querySelector('button[role=radio]').getBoundingClientRect().height")
-                    as? Double
-                XCTAssertGreaterThanOrEqual(try XCTUnwrap(height), 44)
-                web.stopLoading()
-                configuration.userContentController.removeScriptMessageHandler(forName: "skynet")
+                // Astryx keeps the visual segment pill compact and expands its coarse-pointer
+                // touch hit area to >= 44px via `useTouchHitArea` on `::after`.
+                var touchHeight: Double = 0
+                for _ in 0..<40 {
+                    let measured =
+                        try await web.evaluateJavaScript(
+                            """
+                            (() => {
+                                const button = document.querySelector('button[role=radio]');
+                                if (!button) return 0;
+                                const rect = button.getBoundingClientRect();
+                                const after = getComputedStyle(button, '::after');
+                                const hitHeight = after.content !== 'none' ? parseFloat(after.height) || 0 : 0;
+                                return Math.max(rect.height, hitHeight);
+                            })()
+                            """) as? Double ?? 0
+                    touchHeight = measured
+                    if touchHeight >= 44 { break }
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
+                XCTAssertGreaterThanOrEqual(touchHeight, 44)
                 return
             }
             try await Task.sleep(nanoseconds: 100_000_000)

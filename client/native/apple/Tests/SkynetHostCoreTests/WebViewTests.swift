@@ -940,7 +940,7 @@ final class WebViewTests: XCTestCase {
         let core = try HostCore(
             dataRoot: data.appendingPathComponent("data"), builtins: builtins,
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            executable: testRuntimeExecutable(native: native),
             credentials: InMemoryCredentialStore())
         _ = try await login(core, url: gateway, username: "webkit-agent")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
@@ -1196,7 +1196,7 @@ final class WebViewTests: XCTestCase {
             dataRoot: data,
             builtins: native.deletingLastPathComponent().appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            executable: testRuntimeExecutable(native: native),
             credentials: InMemoryCredentialStore())
         defer {
             core.shutdown()
@@ -1243,7 +1243,7 @@ final class WebViewTests: XCTestCase {
             dataRoot: data,
             builtins: native.deletingLastPathComponent().appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            executable: testRuntimeExecutable(native: native),
             credentials: InMemoryCredentialStore())
         defer {
             core.shutdown()
@@ -1367,7 +1367,7 @@ final class WebViewTests: XCTestCase {
         let core = try HostCore(
             dataRoot: data, builtins: client.appendingPathComponent("dist/builtins"),
             launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
-            executable: native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime"),
+            executable: testRuntimeExecutable(native: native),
             credentials: InMemoryCredentialStore())
         _ = try await login(
             core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"]),

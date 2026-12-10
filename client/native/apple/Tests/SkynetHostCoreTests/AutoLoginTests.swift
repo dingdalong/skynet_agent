@@ -15,7 +15,7 @@ final class AutoLoginTests: XCTestCase {
         try FileManager.default.createDirectory(at: builtins, withIntermediateDirectories: true)
         let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        runtime = native.appendingPathComponent(".build/out/Products/Debug/SkynetAppRuntime")
+        runtime = testRuntimeExecutable(native: native)
         launcher = native.appendingPathComponent(".build/c-core/process_launcher")
         try FileManager.default.copyItem(
             at: native.deletingLastPathComponent().appendingPathComponent("dist/builtins/gateway.js"),
@@ -301,6 +301,42 @@ final class AutoLoginTests: XCTestCase {
         wait(for: [restoreDone], timeout: 5)
         XCTAssertNil(store.load(), "in-flight restore must not rewrite forgotten credentials")
         XCTAssertNil(latestSnapshot(host)["user"] as? [String: Any])
+    }
+
+    func testInFlightRegistrationStatusDoesNotBlockLogin() throws {
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
+        let body = "{\"ok\":true,\"status\":\"open\"}"
+        let slowStatusServer = try StubHTTPServer(
+            response:
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n"
+                + body,
+            delayMs: 300)
+        defer { slowStatusServer.stop() }
+        let host = try makeHost(credentials: InMemoryCredentialStore())
+        defer {
+            let done = expectation(description: "shutdown status race")
+            host.shutdown { done.fulfill() }
+            wait(for: [done], timeout: 5)
+        }
+        let statusDone = expectation(description: "registration status completed")
+        var statusValue: String?
+        host.workspace("registration.status", input: ["url": "127.0.0.1:\(slowStatusServer.port)"]) {
+            result in
+            if case .success(let payload) = result {
+                statusValue = payload["status"] as? String
+            }
+            statusDone.fulfill()
+        }
+        let loggedIn = try workspace(
+            host, "login",
+            [
+                "url": gateway, "username": "probe-race", "password": "native-fixture-password",
+                "rememberMe": false,
+            ])
+        XCTAssertEqual((loggedIn["user"] as? [String: Any])?["username"] as? String, "probe-race")
+        wait(for: [statusDone], timeout: 5)
+        XCTAssertEqual(statusValue, "open")
+        XCTAssertEqual((latestSnapshot(host)["user"] as? [String: Any])?["username"] as? String, "probe-race")
     }
 
     func testGatewayFragmentCodecRoundTripAndValidation() throws {

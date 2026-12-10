@@ -44,8 +44,13 @@ export function Composer({
     state,
     send,
     wide = true,
+    shortViewport = false,
     handleRef,
-}: Props & { wide?: boolean; handleRef?: Ref<ComposerHandle> }) {
+}: Props & {
+    wide?: boolean;
+    shortViewport?: boolean;
+    handleRef?: Ref<ComposerHandle>;
+}) {
     const saved = state.drafts[state.selectedId] ?? "";
     const previous = useRef({ id: state.selectedId, saved });
     const editorRoot = useRef<HTMLDivElement>(null);
@@ -252,6 +257,7 @@ export function Composer({
     );
     return (
         <ChatComposer
+            density={wide && !shortViewport ? "balanced" : "compact"}
             drawer={
                 !session ? (
                     <ChatComposerDrawer
