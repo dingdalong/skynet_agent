@@ -17,18 +17,20 @@ metadata:
 | --- | --- |
 | 通用 Skynet 节点/服务/RPC/`base_error`/热修/`config.loader`/`database.base`/`cluster.auth`/`helper/*` | [skynet-base Skill](../../../server/skynet_base/.agents/skills/skynet-base/SKILL.md) 与 `server/skynet_base/docs/` |
 | `platform.config.load`、`platform.app_host`、`.app_endpoint`、`database.app`、`network/{frame,fragments,protocol}`、`k8s/*`、`helper.process_runner`、跨端 `agent_runtime` 与测试脚手架 | [server/platform_sdk/README.md](../../../server/platform_sdk/README.md) |
+| 服务端第 2 层领域预制环境镜像（`libarchive`、`kubectl`/`crane`、工作区与浏览器基础镜像）及离线流（`export-env` / `import-env` / `OFFLINE=1` / `dev-shell`） | [server/env/Dockerfile](../../../server/env/Dockerfile) · [开发指南](../../../docs/DEVELOPMENT.md) · [配置说明](../../../docs/CONFIGURATION.md) |
 | 新业务应用接入、`/opt/skynet/deploy.json` 与上线运维 | [开发指南](../../../docs/DEVELOPMENT.md) · [配置说明](../../../docs/CONFIGURATION.md) |
 
 ## 2. 放业务节点、`platform_sdk` 还是 `skynet_base`？
 
 1. **纯 Lua/Skynet 通用能力**（不含平台协议、`common/`、`app_center` 等本仓专有语义，未来游戏服也能直接复用）：进入 `server/skynet_base/` 并跑 `check_base_sdk.py`。
-2. **本平台跨 ≥ 2 个节点共用**（含平台协议、应用宿主、K8s 编排、`agent_runtime` 跨端 C 能力）：放入 `server/platform_sdk/` 并同步更新 [server/platform_sdk/README.md](../../../server/platform_sdk/README.md)。
+2. **本平台跨 ≥ 2 个节点共用**（含平台协议、应用宿主、K8s 编排、`agent_runtime` 跨端 C 能力）：放入 `server/platform_sdk/` 并同步更新 [server/platform_sdk/README.md](../../../server/platform_sdk/README.md)；本仓服务端专属的系统包与外部下载依赖（`libarchive`、`kubectl`/`crane`、工作区系统包、Playwright/Chromium）统一冻结在 [server/env/Dockerfile](../../../server/env/Dockerfile)。
 3. **仅单节点用到或需求易变**：留在对应节点 `src/service/<name>/` 或 `src/lualib/`，切勿过早抽象。
 
 ## 3. 本平台强制红线
 
 - **统一配置入口与安全边界**：本仓 4 个节点与 `etc/app` 的 `etc/cfg/init.lua` 一律调用 `require("platform.config").load(schema)`，强制 `cluster.auth == "allowlist"`（拒绝 `"none"`）。
 - **外部进程与管道红线**：外部命令统一走 `helper.process_runner`（Skynet 内必传 `skynet = skynet`），严禁在 Skynet 内对子进程管道调用 `skynet.socket.bind`（见底座 [SB-004](../../../server/skynet_base/LESSONS.md#sb-004)）。
+- **分层预制环境与零联网构建红线**：所有 `apt-get`、`curl`、`npm`、`playwright` 等外网下载只允许出现在第 1 层 `server/skynet_base/Dockerfile` 或第 2 层 [server/env/Dockerfile](../../../server/env/Dockerfile)；`platform_sdk` 与全部业务节点 Dockerfile 严禁联网（构建期强制 `BUILD_NETWORK=none`）。无网内网开发走 `make -C server export-env` / `import-env` + `OFFLINE=1`。
 - **底座纯净度与 Submodule 纪律**：严禁在 `server/skynet_base/` 引入本仓专属路径、模块名或字面量，也严禁为其开设本仓定制分支；就地修改底座前先 `git -C server/skynet_base switch main`，遵循 [防分叉与四步联调纪律](../../../server/skynet_base/README.md#六跨项目-submodule-协作与防分叉纪律)。
 
 ## 4. 自检与定期跨节点整合巡检
