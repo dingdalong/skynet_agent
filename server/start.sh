@@ -45,12 +45,19 @@ MSG
 check_node_pids_limit
 
 if [ "$skip_build" != "1" ]; then
-    make -C server platform-images
-    sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center \
+    make -C server env-images
+    make -C server/platform_sdk ENV_IMAGE_DEP= images
+    k8s_tools_image=$(sh server/env/env-images.sh image k8s-tools)
+    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+        --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
+        -f server/app_center/Dockerfile --target app-center \
         -t "${push_registry}/skynet-platform-app-center:local" .
-    sh deploy/docker-build.sh --load -f server/sandbox_manager/Dockerfile --target sandbox-manager \
+    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+        --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
+        -f server/sandbox_manager/Dockerfile --target sandbox-manager \
         -t "${push_registry}/skynet-platform-sandbox-manager:local" .
-    sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway \
+    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+        -f server/gateway/Dockerfile --target gateway \
         -t "${push_registry}/skynet-platform-gateway:local" .
     sh deploy/docker-build.sh --load -f client/Dockerfile --target web \
         -t "${push_registry}/skynet-platform-web-client:local" .

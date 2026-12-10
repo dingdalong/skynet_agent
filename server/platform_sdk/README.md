@@ -19,9 +19,13 @@
 
 ## 构建与测试
 
+`platform_sdk` 与全部服务端业务节点继承自 [server/env/Dockerfile](../env/Dockerfile) 产出的第 2 层领域环境镜像（`libarchive`、`kubectl`/`crane`、`agent-workspace-base`、`agent-browser-base`），业务构建统一启用 `BUILD_NETWORK=none` 兜底零联网。
+
 ```bash
-make -C server/platform_sdk images           # 构建 skynet-platform-sdk-{build,runtime,app}:local
-make -C server/platform_sdk dev-image        # 构建 skynet-platform-sdk-dev:local
+make -C server/env images                    # 准备全部第 2 层领域预制环境镜像（按内容哈希缓存）
+make -C server/platform_sdk images           # 构建 skynet-platform-sdk-{build,runtime,app}:local（零联网）
+make -C server/platform_sdk echo-fixture     # 构建内置 echo-fixture 示例镜像（ECHO_IMAGE 可覆盖）
+make -C server/platform_sdk dev-image        # 构建 skynet-platform-sdk-dev:local（零联网）
 make -C server/platform_sdk test             # 运行 agent_runtime C 测试与平台层单元测试
 make -C server/platform_sdk test-integration # 运行探针支持与三层热修集成测试
 ```

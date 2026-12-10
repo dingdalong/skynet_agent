@@ -2,6 +2,8 @@ ARG PLATFORM_SDK_BUILD_IMAGE=skynet-platform-sdk-build:local
 ARG PLATFORM_SDK_RUNTIME_IMAGE=skynet-platform-sdk-runtime:local
 ARG PLATFORM_SDK_APP_IMAGE=skynet-platform-sdk-app:local
 ARG PLATFORM_SDK_DEV_IMAGE=skynet-platform-sdk-dev:local
+ARG AGENT_ENV_WORKSPACE_IMAGE=skynet-agent-env-agent-workspace-base:local
+ARG AGENT_ENV_BROWSER_IMAGE=skynet-agent-env-agent-browser-base:local
 
 FROM ${PLATFORM_SDK_BUILD_IMAGE} AS build
 WORKDIR /opt/skynet/server/agent
@@ -49,10 +51,7 @@ RUN sh ../skynet_base/deploy/stamp-version.sh VERSION
 USER 65532:65532
 CMD ["etc/config"]
 
-FROM debian:13-slim AS agent-workspace
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-certificates media-types tini \
-    && rm -rf /var/lib/apt/lists/* \
-    && install -d -o 65532 -g 65532 /workspace
+FROM ${AGENT_ENV_WORKSPACE_IMAGE} AS agent-workspace
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
 COPY --from=platform-runtime /opt/skynet/server/skynet_base/bin/lua /usr/local/libexec/skynet/lua
 COPY --from=platform-runtime /opt/skynet/server/platform_sdk/bin/process_launcher /usr/local/libexec/skynet/process_launcher
@@ -73,21 +72,12 @@ WORKDIR /workspace
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/sleep"]
 CMD ["infinity"]
 
-FROM node:26.7.0-trixie-slim AS agent-browser
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    SKYNET_BROWSER_SOCKET=/tmp/skynet-browser-daemon.sock
-WORKDIR /opt/skynet/browser
-RUN npm install --no-save --omit=dev playwright-core@1.64.1 \
-    && node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
-    && apt-get update && apt-get install -y --no-install-recommends fonts-wqy-microhei tini \
-    && rm -rf /var/lib/apt/lists/* /root/.npm \
-    && chmod -R a+rX /ms-playwright
+FROM ${AGENT_ENV_BROWSER_IMAGE} AS agent-browser
 COPY server/agent/deploy/browser/*.mjs ./
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/tini", "--", "node", "/opt/skynet/browser/daemon.mjs"]
 
 FROM ${PLATFORM_SDK_DEV_IMAGE} AS dev
-COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 WORKDIR /opt/skynet/server/agent
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
 COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/

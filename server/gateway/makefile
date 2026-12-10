@@ -14,7 +14,7 @@ help:
 		"  make bench-gateway  运行单实例 .gateway 容量基线压测"
 
 build: platform-images
-	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t "$(IMAGE)" .
+	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t "$(IMAGE)" .
 
 bench-gateway: dev-image
 	@$(DEV_RUN) --network none \

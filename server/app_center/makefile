@@ -13,4 +13,8 @@ help:
 		"  make test       运行 App Center 离线单元测试"
 
 build: platform-images
-	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load -f server/app_center/Dockerfile --target app-center -t "$(IMAGE)" .
+	@$(MAKE) -C "$(ENV_DIR)" k8s-tools
+	@k8s_tools="$$($(ENV_IMAGES) image k8s-tools)"; \
+	cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+		--build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$$k8s_tools" \
+		-f server/app_center/Dockerfile --target app-center -t "$(IMAGE)" .

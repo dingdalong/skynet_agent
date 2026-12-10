@@ -33,7 +33,8 @@ Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只�
 | `client/builtins` | 设置、应用中心与 Agent 对话，各自包含清单、同步业务与 Web 表现 |
 | `client/packages` | 共享 Web 工作区、宿主桥、契约、SDK 与令牌 |
 | `client/tooling` | 构建、应用包模板、边界检查、原生和 Web 验收 |
-| `server/skynet_base` | 跨项目通用的纯净 Skynet 底座（Lua 5.5、节点/服务/RPC/热修、`config.loader`、`database.base`、`skynet_crypto` 与基础镜像） |
+| `server/skynet_base` | 跨项目通用的纯净 Skynet 底座（Lua 5.5、节点/服务/RPC/热修、`config.loader`、`database.base`、`skynet_crypto` 与第 1 层预制基础镜像） |
+| `server/env` | `skynet_agent` 服务端第 2 层领域预制环境镜像（继承底座并冻结 `libarchive`、`kubectl`/`crane`、工作区系统包与 Playwright/Chromium，业务构建全零联网） |
 | `server/platform_sdk` | `skynet_agent` 平台定制层（`platform.config`、`platform.app_host`、`.app_endpoint`、`database.app`、协议帧/K8s 库与 `agent_runtime` 绑定） |
 | `server/gateway` | 独立的 Gateway 项目（登录、账号管理、连接与路由） |
 | `server/app_center` | 独立的 App Center 项目（应用审批、容器编排、客户端包与专属库分配） |
@@ -49,7 +50,7 @@ Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只�
 进入工作区前先在宿主登录可用网关。Agent 和应用中心复用本次登录的用户身份。
 业务接入边界和并发模型见[客户端运行时](architecture/CLIENT_RUNTIME.md)。
 
-服务端独立执行 `make -C server build` 与 `./server/start.sh`；Agent 上线后由管理员配置模型服务。
+服务端独立执行 `make -C server build` 与 `./server/start.sh`；Agent 上线后由管理员配置模型服务。第 1 层底座镜像按干净 Git tag 本机跨项目复用，第 2 层领域环境镜像位于 `server/env/` 按内容哈希缓存，所有服务端业务镜像构建统一强制 `--network=none`。进入无网内网开发前，在有网机执行 `make -C server export-env` 导出离线归档，拷入内网执行 `make -C server import-env` 后即可带 `OFFLINE=1` 全程断网运行 `make -C server build`、`make -C server check` 与 `make -C server dev-shell`。
 修改公共 C 核心后重新构建并重启；Lua 的兼容方法修复可使用下文热更新。
 
 `make client-build PLATFORM=macos` 构建 macOS App，`make build` 同时构建服务端镜像。
@@ -167,7 +168,7 @@ Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](ar
 
 ```sh
 make -C server/platform_sdk images
-sh deploy/docker-build.sh --provenance=false --load -f server/platform_sdk/Dockerfile --target echo-fixture -t 127.0.0.1:15000/skynet-echo:local .
+make -C server/platform_sdk echo-fixture ECHO_IMAGE=127.0.0.1:15000/skynet-echo:local
 docker push 127.0.0.1:15000/skynet-echo:local
 ./server/app_center/appctl submit --app-id echo --name Echo --image registry.skynet-registry.svc:15000/skynet-echo:local
 ```

@@ -188,15 +188,16 @@ const codec = createCodec([
 try {
     // 1. 构建并推送平台 + Agent + 沙盒 + Echo 镜像，按测试项目专属 tag 复用给工作区与浏览器沙盒验收。
     await run("./server/start.sh", [], options);
-    await docker(
-        "build",
-        "-f",
-        "server/platform_sdk/Dockerfile",
-        "--target",
-        "echo-fixture",
-        "-t",
-        echoPushTag,
-        ".",
+    await run(
+        "make",
+        [
+            "-C",
+            "server/platform_sdk",
+            "ENV_IMAGE_DEP=",
+            "echo-fixture",
+            `ECHO_IMAGE=${echoPushTag}`,
+        ],
+        options,
     );
     await docker("push", echoPushTag);
 

@@ -13,6 +13,9 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`）。�
 | `CORE_NAMESPACE` / `APPS_NAMESPACE` | 可选覆写核心与应用双 Namespace 名，默认分别为 `<project>-core`、`<project>-apps` |
 | `REGISTRY` / `LOCAL_REGISTRY_PUSH` | 集群内拉取镜像使用的仓库地址（默认 `registry.skynet-registry.svc:15000`）与宿主机推送地址（默认 `127.0.0.1:15000`） |
 | `BUILD_PROXY` | 可选 Docker 镜像构建代理（[deploy/docker-build.sh](../deploy/docker-build.sh)）：默认 `auto`（优先读 `HTTP_PROXY`/`HTTPS_PROXY`，macOS 下自动读取已启用的系统代理并映射为 `host.docker.internal`），设为 `off` 禁用或填写显式代理 URL；本地私仓自动加入 `NO_PROXY` |
+| `BASE_IMAGE_MODE` / `ENV_IMAGE_MODE` | 第 1 层底座与第 2 层领域环境镜像策略：默认 `auto`（优先本机按版本复用，缺失时有仓拉取、无仓本地编一次），可选 `local`、`pull`、`prebuilt` |
+| `BASE_IMAGE_REGISTRY` / `ENV_IMAGE_REGISTRY` | 可选预制环境镜像仓库前缀（默认留空仅走本机复用；接入内网私仓或远程仓时填写前缀） |
+| `OFFLINE` / `EXPORT_PLATFORM` | `OFFLINE=1` 启用纯离线构建与测试（强制 `prebuilt` + 关闭代理 + `--network=none`）；`EXPORT_PLATFORM` 可指定 `make -C server export-env` 导出的目标架构（如 `linux/amd64`） |
 | `GATEWAY_PORT` | 本地 `web-client` 代理转发到 Gateway 的主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
 | `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | App Center 与 Gateway 的集群端口，默认分别为 18081、18082 |

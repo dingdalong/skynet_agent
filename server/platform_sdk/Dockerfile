@@ -1,19 +1,15 @@
-ARG BASE_BUILD_IMAGE=skynet-base-build:local
-ARG BASE_RUNTIME_IMAGE=skynet-base-runtime:local
-ARG BASE_DEV_IMAGE=skynet-base-dev:local
+ARG PLATFORM_ENV_BUILD_IMAGE=skynet-agent-env-platform-build:local
+ARG PLATFORM_ENV_RUNTIME_IMAGE=skynet-agent-env-platform-runtime:local
+ARG PLATFORM_ENV_DEV_IMAGE=skynet-agent-env-platform-dev:local
 
-FROM ${BASE_BUILD_IMAGE} AS build
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev \
-    && rm -rf /var/lib/apt/lists/*
+FROM ${PLATFORM_ENV_BUILD_IMAGE} AS build
 WORKDIR /opt/skynet/server/platform_sdk
 COPY common/native ../../common/native
 COPY server/platform_sdk/toolchain.mk ./toolchain.mk
 COPY server/platform_sdk/native ./native
 RUN make -f toolchain.mk build
 
-FROM ${BASE_RUNTIME_IMAGE} AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive13t64 \
-    && rm -rf /var/lib/apt/lists/*
+FROM ${PLATFORM_ENV_RUNTIME_IMAGE} AS runtime
 WORKDIR /opt/skynet/server/platform_sdk
 COPY --from=build /opt/skynet/server/platform_sdk/luaclib ./luaclib
 COPY --from=build /opt/skynet/server/platform_sdk/bin ./bin
@@ -40,9 +36,7 @@ RUN ../skynet_base/bin/lua ../platform_sdk/deploy/check_protocol.lua echo echo.p
     && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua
 RUN sh ../skynet_base/deploy/stamp-version.sh VERSION
 
-FROM ${BASE_DEV_IMAGE} AS dev
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev \
-    && rm -rf /var/lib/apt/lists/*
+FROM ${PLATFORM_ENV_DEV_IMAGE} AS dev
 WORKDIR /opt/skynet/server/platform_sdk
 COPY --from=build /opt/skynet/server/platform_sdk/luaclib ./luaclib
 COPY --from=build /opt/skynet/server/platform_sdk/bin ./bin
