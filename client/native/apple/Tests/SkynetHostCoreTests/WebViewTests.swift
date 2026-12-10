@@ -955,6 +955,9 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.body.innerText.includes('与 Agent 开始一个新任务')")
         try await harness.until("document.body.innerText.includes('请先选择项目')")
         try await harness.click("选择项目")
+        try await harness.until(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).some(e=>e.textContent.includes('新建项目'))"
+        )
         _ = try await harness.web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('[role=menuitem]')).find(e=>e.textContent.includes('新建项目')).click()"
         )
@@ -982,19 +985,27 @@ final class WebViewTests: XCTestCase {
         try await harness.click("发送")
         let thoughtButton =
             "label => Array.from(document.querySelectorAll('button[aria-expanded]')).find(button => button.textContent.trim() === label)"
+        func advanceFixture() async throws {
+            var request = URLRequest(
+                url: try XCTUnwrap(URL(string: gateway)).appendingPathComponent("fixture/advance")
+            )
+            request.httpMethod = "POST"
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        }
         try await harness.until(
             """
             (() => {
                 const thought = (\(thoughtButton))('思考');
                 return thought?.getAttribute('aria-expanded') === 'false' &&
-                    thought.querySelector('[role="progressbar"][aria-label="思考进行中"]') !== null;
+                    thought.querySelector('[role="progressbar"][aria-label="思考进行中"]') !== null &&
+                    document.body.innerText.includes('检查权限 · pwd');
             })()
             """
         )
-        try await harness.until(
-            "document.body.innerText.includes('检查权限 · pwd')"
-        )
+        try await advanceFixture()
         try await harness.until("document.body.innerText.includes('执行中 · pwd')")
+        try await advanceFixture()
         try await harness.until("document.body.textContent.includes('binary✓')")
         try await harness.until("!document.body.textContent.includes('正在生成')")
         try await harness.until(

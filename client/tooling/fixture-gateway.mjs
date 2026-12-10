@@ -99,6 +99,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     const sessions = new Map();
     const savedChats = new Map();
     const requests = [];
+    const webkitSteps = [];
     let provider = {
         revision: "fixture",
         base_url: "http://localhost",
@@ -156,6 +157,16 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
 
     httpServer.on("request", async (req, res) => {
         const path = (req.url ?? "").split("?")[0];
+        if (path === "/fixture/advance" && req.method === "POST") {
+            const step = webkitSteps.shift();
+            if (!step) {
+                sendJson(res, 409, { ok: false, message: "No pending step" });
+                return;
+            }
+            step();
+            sendJson(res, 200, { ok: true });
+            return;
+        }
         if (
             ![
                 "/auth/status",
@@ -840,6 +851,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 });
             }
             if (webkit) {
+                webkitSteps.length = 0;
                 message.reasoning.push(reasoning);
                 reasoningDelta(reasoning, "先检查");
                 reasoningDelta(reasoning, "会话目录。");
@@ -852,41 +864,33 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     permission_reason: "没有本次操作的授权",
                 });
                 updateTool();
-                setTimeout(() => {
-                    if (socket.readyState !== socket.OPEN) return;
-                    tool.status = "running";
-                    tool.permission_allowed = true;
-                    tool.permission_reason = "符合当前工作目录的操作范围";
-                    updateTool();
-                    const verify = {
-                        ...reasoning,
-                        id: "verify",
-                        position: 3,
-                        status: "completed",
-                        text: "",
-                    };
-                    message.reasoning.push(verify);
-                    reasoningDelta(verify, "下一轮核对结果。");
-                    updateTool({
-                        ...tool,
-                        id: "verify-tool",
-                        position: 4,
-                        arguments: JSON.stringify({ cmd: "printf verify" }),
-                        status: "completed",
-                    });
-                    replyDelta();
-                }, 1000);
-            } else {
-                replyDelta();
-            }
-            send(socket, "AgentChatRes", requestId, {
-                ret: 1,
-                chat_session: accepted,
-            });
-            setTimeout(
-                () => {
-                    if (socket.readyState !== socket.OPEN) return;
-                    if (webkit) {
+                webkitSteps.push(
+                    () => {
+                        if (socket.readyState !== socket.OPEN) return;
+                        tool.status = "running";
+                        tool.permission_allowed = true;
+                        tool.permission_reason = "符合当前工作目录的操作范围";
+                        updateTool();
+                        const verify = {
+                            ...reasoning,
+                            id: "verify",
+                            position: 3,
+                            status: "completed",
+                            text: "",
+                        };
+                        message.reasoning.push(verify);
+                        reasoningDelta(verify, "下一轮核对结果。");
+                        updateTool({
+                            ...tool,
+                            id: "verify-tool",
+                            position: 4,
+                            arguments: JSON.stringify({ cmd: "printf verify" }),
+                            status: "completed",
+                        });
+                        replyDelta();
+                    },
+                    () => {
+                        if (socket.readyState !== socket.OPEN) return;
                         reasoning.status = "completed";
                         reasoningDelta(reasoning, "");
                         message.content +=
@@ -895,19 +899,40 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                                 70,
                             );
                         message.replies[0].text = message.content;
-                    }
-                    message.status = 2;
-                    session.session.run_id = "";
-                    session.session.revision++;
-                    send(socket, "AgentSessionUpdatedNtf", 0, {
-                        chat_session: session,
-                    });
-                    tool.status = "completed";
-                    tool.output = "background✓";
-                    updateTool();
-                },
-                webkit ? 2300 : 600,
-            );
+                        message.status = 2;
+                        session.session.run_id = "";
+                        session.session.revision++;
+                        send(socket, "AgentSessionUpdatedNtf", 0, {
+                            chat_session: session,
+                        });
+                        tool.status = "completed";
+                        tool.output = "background✓";
+                        updateTool();
+                    },
+                );
+                send(socket, "AgentChatRes", requestId, {
+                    ret: 1,
+                    chat_session: accepted,
+                });
+                return;
+            }
+            replyDelta();
+            send(socket, "AgentChatRes", requestId, {
+                ret: 1,
+                chat_session: accepted,
+            });
+            setTimeout(() => {
+                if (socket.readyState !== socket.OPEN) return;
+                message.status = 2;
+                session.session.run_id = "";
+                session.session.revision++;
+                send(socket, "AgentSessionUpdatedNtf", 0, {
+                    chat_session: session,
+                });
+                tool.status = "completed";
+                tool.output = "background✓";
+                updateTool();
+            }, 600);
         });
     });
     return {
