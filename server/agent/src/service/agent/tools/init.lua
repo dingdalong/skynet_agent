@@ -13,6 +13,9 @@ local builtin_modules = {
     "agent.tools.buildin.apply_patch",
     "agent.tools.buildin.browser",
     "agent.tools.buildin.exec_command",
+    "agent.tools.buildin.find_files",
+    "agent.tools.buildin.grep_search",
+    "agent.tools.buildin.read_file",
 }
 
 ---@class agent.ToolConfig
@@ -232,6 +235,8 @@ function Tools.discover(modules)
         assert(ok, "工具加载失败 " .. module .. ": " .. tostring(tool))
         assert(type(tool) == "table" and type(tool.prepare) == "function" and type(tool.execute) == "function",
             "工具缺少 prepare 或 execute 方法: " .. module)
+        assert(tool.supports_parallel == nil or type(tool.supports_parallel) == "boolean",
+            "工具 supports_parallel 声明无效: " .. module)
         Arguments.check_spec(tool.spec, module)
         local name = tool.spec.name
         assert(not registry.by_name[name], "工具名重复: " .. name .. " (" .. module .. ")")
@@ -240,6 +245,14 @@ function Tools.discover(modules)
     end
     log.info("agent.tools", "discover", "已注册静态内置工具数=%d", #list)
     return registry
+end
+
+---查询工具是否支持共享并发执行（未声明时默认独占串行）。
+---@param name string?
+---@return boolean
+function Tools:supports_parallel(name)
+    local tool = self.registry and self.registry.by_name and self.registry.by_name[name]
+    return type(tool) == "table" and tool.supports_parallel == true
 end
 
 function Tools:publish(run, record)

@@ -236,6 +236,70 @@ describe("agent.llm.base", function()
         assert.are.equal("exec_command", cjson.decode(fake.requests[1].body).tools[1].name)
     end)
 
+    it("已完成工具调用的空白参数归一化为空 JSON 对象，半截或非对象参数仍拒绝", function()
+        for _, raw_args in ipairs({ "", "   \t\n" }) do
+            local call = {
+                type = "function_call",
+                call_id = "c-empty",
+                name = "find_files",
+                arguments = raw_args,
+                status = "completed",
+            }
+            local fake = FakeHttp.new({
+                chunks = {
+                    event({ type = "response.completed", response = { output = { call }, status = "completed" } }),
+                },
+            })
+            local text, err, response = stream(new_model(fake), {}, function() end)
+            assert.is_nil(err)
+            assert.are.equal("", text)
+            assert.are.equal("{}", response.calls[1].arguments)
+            assert.are.equal("{}", response.output[1].arguments)
+        end
+
+        local incomplete = FakeHttp.new({
+            chunks = {
+                event({
+                    type = "response.completed",
+                    response = {
+                        output = { {
+                            type = "function_call",
+                            call_id = "c-inc",
+                            name = "find_files",
+                            arguments = "",
+                            status = "in_progress",
+                        } },
+                        status = "completed",
+                    },
+                }),
+            },
+        })
+        local _, inc_err = stream(new_model(incomplete), {}, function() end)
+        assert.are.equal("llm_invalid_tool_call", inc_err.code)
+
+        for _, bad_args in ipairs({ '{"path":', "[1,2]", "null" }) do
+            local bad = FakeHttp.new({
+                chunks = {
+                    event({
+                        type = "response.completed",
+                        response = {
+                            output = { {
+                                type = "function_call",
+                                call_id = "c-bad",
+                                name = "find_files",
+                                arguments = bad_args,
+                                status = "completed",
+                            } },
+                            status = "completed",
+                        },
+                    }),
+                },
+            })
+            local _, bad_err = stream(new_model(bad), {}, function() end)
+            assert.are.equal("llm_invalid_tool_arguments", bad_err.code)
+        end
+    end)
+
     it("只有完成事件的文本可以正常展示", function()
         local fake = FakeHttp.new({
             chunks = { event({

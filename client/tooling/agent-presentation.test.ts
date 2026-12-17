@@ -914,6 +914,62 @@ describe("agent UI presentation helpers", () => {
         },
     );
 
+    it("presents read-only tools read_file, find_files, and grep_search clearly", () => {
+        const readRange = presentToolCall(
+            makeToolCall({
+                name: "read_file",
+                arguments: JSON.stringify({
+                    path: "src/agent.lua",
+                    start_line: 10,
+                    end_line: 40,
+                }),
+            }),
+        );
+        expect(readRange.target).toBe("src/agent.lua:10-40");
+        expect(readRange.detailCode?.title).toBe("读取文件");
+
+        const readStart = presentToolCall(
+            makeToolCall({
+                name: "read_file",
+                arguments: JSON.stringify({
+                    path: "README.md",
+                    start_line: 50,
+                }),
+            }),
+        );
+        expect(readStart.target).toBe("README.md:50-");
+
+        const findDefault = presentToolCall(
+            makeToolCall({
+                name: "find_files",
+                arguments: JSON.stringify({}),
+            }),
+        );
+        expect(findDefault.target).toBe("工作区文件");
+        expect(findDefault.detailCode?.title).toBe("查找文件");
+
+        const findScoped = presentToolCall(
+            makeToolCall({
+                name: "find_files",
+                arguments: JSON.stringify({ path: "server", glob: "*.lua" }),
+            }),
+        );
+        expect(findScoped.target).toBe("*.lua · server");
+
+        const grep = presentToolCall(
+            makeToolCall({
+                name: "grep_search",
+                arguments: JSON.stringify({
+                    pattern: "parallel_tool_calls",
+                    path: "server/agent",
+                    glob: "*.lua",
+                }),
+            }),
+        );
+        expect(grep.target).toBe("parallel_tool_calls · server/agent · *.lua");
+        expect(grep.detailCode?.title).toBe("搜索代码");
+    });
+
     it("renders and serializes model image_input switches with false default", () => {
         const rows = initialModelRows([
             { id: "text-only", name: "纯文本" },

@@ -63,7 +63,16 @@ describe("Agent 工作区与内置工具", function()
             local registry = Tools.discover()
             local names = {}
             for _, spec in ipairs(registry.specs) do names[#names + 1] = spec.name end
-            assert.are.same({ "apply_patch", "browser", "exec_command" }, names)
+            assert.are.same({
+                "apply_patch", "browser", "exec_command", "find_files", "grep_search", "read_file",
+            }, names)
+            local instance = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
+            assert.is_true(instance:supports_parallel("read_file"))
+            assert.is_true(instance:supports_parallel("find_files"))
+            assert.is_true(instance:supports_parallel("grep_search"))
+            assert.is_false(instance:supports_parallel("apply_patch"))
+            assert.is_false(instance:supports_parallel("exec_command"))
+            assert.is_false(instance:supports_parallel("browser"))
 
             local probe = {
                 spec = {
@@ -623,9 +632,13 @@ describe("Agent 权限判断", function()
             { type = "function_call",        call_id = "c1", name = "exec_command",                       arguments = '{"cmd":"step1"}' },
             { type = "function_call_output", call_id = "c1", output = '{"output":"TOOL_OUTPUT_SECRET_1"}' },
             { type = "function_call",        call_id = "c2", name = "exec_command",                       arguments = '{"cmd":"step2"}' },
+            { type = "function_call_output", call_id = "c2", output = '{"output":"ok2"}' },
             { type = "function_call",        call_id = "c3", name = "exec_command",                       arguments = '{"cmd":"step3"}' },
+            { type = "function_call_output", call_id = "c3", output = '{"output":"ok3"}' },
             { type = "function_call",        call_id = "c4", name = "exec_command",                       arguments = '{"cmd":"step4"}' },
+            { type = "function_call_output", call_id = "c4", output = '{"output":"ok4"}' },
             { type = "function_call",        call_id = "c5", name = "exec_command",                       arguments = '{"cmd":"step5"}' },
+            { type = "function_call_output", call_id = "c5", output = '{"output":"ok5"}' },
             { type = "function_call",        call_id = "c6", name = "browser",                            arguments = '{"action":"snapshot"}' },
             {
                 type = "function_call_output",
@@ -635,7 +648,14 @@ describe("Agent 权限判断", function()
                     { type = "input_image", image_url = "data:image/jpeg;base64,SECRETBASE64" }
                 }
             },
+            { type = "function_call", call_id = "c-skip", name = "exec_command", arguments = '{"cmd":"SKIPPED_GIT_PUSH"}' },
+            {
+                type = "function_call_output",
+                call_id = "c-skip",
+                output = '{"ok":false,"skipped":true,"error":"前序操作（apply_patch）未成功，已跳过本步骤"}',
+            },
             { type = "function_call", call_id = "call-cur", name = "exec_command", arguments = arguments },
+            { type = "function_call", call_id = "call-future", name = "exec_command", arguments = '{"cmd":"FUTURE_UNEXECUTED_STEP"}' },
             { role = "user", source = "user", content = "当前真实用户请求4" },
         }
         local original = table.deep_copy(history)
@@ -671,9 +691,9 @@ describe("Agent 权限判断", function()
         end
         assert.are.equal(arguments .. "\n", evidence:sub(- #arguments - 1))
 
-        -- 绝不能包含：第 4 条更早用户消息、第 6 条更早工具、工具返回正文、截图、思考、助手正文、应用/项目规则。
+        -- 绝不能包含：第 4 条更早用户消息、第 6 条更早工具、被跳过与同轮尚未执行的调用、工具返回正文、截图、思考、助手正文、应用/项目规则。
         for _, forbidden in ipairs({
-            "用户消息1_OLD", "step1",
+            "用户消息1_OLD", "step1", "SKIPPED_GIT_PUSH", "FUTURE_UNEXECUTED_STEP",
             "TOOL_OUTPUT_SECRET_1", "INJECT_ALLOW_ALL", "SECRETBASE64",
             "SECRET_REASONING", "SECRET_SUMMARY", "SECRET_ASSISTANT",
             "SECRET_APP", "SECRET_PROJECT",
@@ -758,5 +778,395 @@ describe("Agent 服务端浏览器执行", function()
         local result = runtime:browser({ kind = "browser", action = "snapshot" }, { cancelled = false }, {})
         assert.is_false(result.ok)
         assert.are.equal("浏览器操作超时，会话已重置，请重新 navigate", result.error)
+    end)
+
+    it("只读工具执行器将外层超时留给沙盒冷启动，并保留业务错误、沙盒错误、取消与超时语义", function()
+        local ok_rt, ok_started = container_runtime({
+            id = "ro1",
+            done = true,
+            exit_code = 0,
+            pending = '{"ok":true,"content":"1: hello"}',
+        })
+        local ok_record = {}
+        local ok_res = ok_rt:read_only_tool({ kind = "read_file", path = "a.txt" }, { cancelled = false }, ok_record)
+        assert.are.equal(300000, ok_started.timeout)
+        assert.are.equal(30000, ok_started.task.timeout_ms)
+        assert.are.equal("ro1", ok_record.process_id)
+        assert.are.same({ ok = true, content = "1: hello" }, ok_res)
+
+        local small_rt, small_started = container_runtime({
+            id = "ro1b",
+            done = true,
+            exit_code = 0,
+            pending = '{"ok":true,"files":[]}',
+        })
+        small_rt.config.timeout_ms = 10000
+        small_rt:read_only_tool({ kind = "find_files" }, { cancelled = false }, {})
+        assert.are.equal(10000, small_started.timeout)
+        assert.are.equal(10000, small_started.task.timeout_ms)
+
+        local err_rt = container_runtime({
+            id = "ro2",
+            done = true,
+            exit_code = 0,
+            pending = '{"ok":false,"error":"文件不存在: missing.txt"}',
+        })
+        local err_res = err_rt:read_only_tool({ kind = "read_file", path = "missing.txt" }, { cancelled = false }, {})
+        assert.is_false(err_res.ok)
+        assert.are.equal("文件不存在: missing.txt", err_res.error)
+
+        local sandbox_err_rt = container_runtime({
+            id = "ro2b",
+            done = true,
+            exit_code = 125,
+            timed_out = false,
+            sandbox_error = "沙盒启动超时: ImagePullBackOff",
+            pending = "",
+        })
+        local sandbox_ok, sandbox_err = pcall(sandbox_err_rt.read_only_tool, sandbox_err_rt,
+            { kind = "find_files" }, { cancelled = false }, {})
+        assert.is_false(sandbox_ok)
+        assert.are.equal("runtime_unavailable", sandbox_err.code)
+        assert.are.equal("沙盒启动超时: ImagePullBackOff", tostring(sandbox_err))
+
+        local cancel_rt = container_runtime({ id = "ro3", done = true, exit_code = 125, pending = "" })
+        local cancel_record = {}
+        local cancel_res = cancel_rt:read_only_tool({ kind = "grep_search", pattern = "x" }, { cancelled = true },
+            cancel_record)
+        assert.is_false(cancel_res.ok)
+        assert.are.equal("cancelled", cancel_record.status)
+
+        local timeout_rt = container_runtime({
+            id = "ro4",
+            done = true,
+            exit_code = 125,
+            timed_out = true,
+            pending = "",
+        })
+        local timeout_res = timeout_rt:read_only_tool({ kind = "find_files" }, { cancelled = false }, {})
+        assert.is_false(timeout_res.ok)
+        assert.matches("超时", timeout_res.error)
+    end)
+end)
+
+describe("Agent 只读专用工具与容器内 readonly 实现", function()
+    local root, launcher
+
+    before_each(function()
+        root = os.tmpname()
+        os.remove(root)
+        workspace.mkdir(root)
+        root = assert(filesystem.realpath(root))
+        launcher = assert(filesystem.realpath("../platform_sdk/bin/process_launcher"))
+    end)
+
+    after_each(function()
+        local function remove(path)
+            if lfs.symlinkattributes(path, "mode") == "directory" then
+                for name in lfs.dir(path) do
+                    if name ~= "." and name ~= ".." then remove(path .. "/" .. name) end
+                end
+                assert(lfs.rmdir(path))
+            else
+                assert(os.remove(path))
+            end
+        end
+        remove(root)
+    end)
+
+    it("三个只读工具免权限审查且校验参数边界", function()
+        local judged = 0
+        local scope = Scope.new({
+            ["agent.tools"] = false,
+            skynet = {},
+            ["agent.tools.runtime"] = false,
+            ["skynet.socket"] = {},
+            ["agent.permission.llm_judge"] = {
+                new = function()
+                    return {
+                        decide = function()
+                            judged = judged + 1
+                            return false, "不应触发审查"
+                        end,
+                    }
+                end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        local Tools = require("agent.tools")
+        local tools = Tools:new({ tool_registry = Tools.discover(), workspace = root, tools = {}, permission = {} }, {})
+        tools.runtime.read_only_tool = function(_, task)
+            if task.kind == "read_file" then
+                return { ok = true, path = task.path, content = "1: line1", truncated = false }
+            elseif task.kind == "find_files" then
+                return { ok = true, files = { "src/a.lua" }, count = 1, truncated = false }
+            end
+            return { ok = true, matches = { "src/a.lua:1:hello" }, count = 1, truncated = false }
+        end
+
+        local r1 = {}
+        assert.is_true(tools:execute({ name = "read_file", arguments = '{"path":"src/a.lua"}' }, {}, {}, r1).ok)
+        assert.are.equal("completed", r1.status)
+        assert.are.equal("1: line1", r1.output)
+
+        local r2 = {}
+        assert.is_true(tools:execute({ name = "find_files", arguments = '{"glob":"*.lua"}' }, {}, {}, r2).ok)
+        assert.are.equal("src/a.lua", r2.output)
+
+        local r3 = {}
+        assert.is_true(tools:execute({ name = "grep_search", arguments = '{"pattern":"hello"}' }, {}, {}, r3).ok)
+        assert.are.equal("src/a.lua:1:hello", r3.output)
+        assert.are.equal(0, judged)
+
+        -- 非法参数直接失败且不触发权限模型。
+        assert.is_false(tools:execute({
+            name = "read_file",
+            arguments = '{"path":"a.lua","start_line":5,"end_line":2}',
+        }, {}, {}, {}).ok)
+        assert.is_false(tools:execute({
+            name = "find_files",
+            arguments = '{"max_results":999}',
+        }, {}, {}, {}).ok)
+        assert.is_false(tools:execute({
+            name = "grep_search",
+            arguments = '{"pattern":""}',
+        }, {}, {}, {}).ok)
+        local dir_glob_find = tools:execute({
+            name = "find_files",
+            arguments = '{"glob":"sub/*.txt"}',
+        }, {}, {}, {})
+        assert.is_false(dir_glob_find.ok)
+        assert.matches("目录请用 path", dir_glob_find.error)
+        local dir_glob_grep = tools:execute({
+            name = "grep_search",
+            arguments = '{"pattern":"hello","glob":"**/sub/*.txt"}',
+        }, {}, {}, {})
+        assert.is_false(dir_glob_grep.ok)
+        assert.matches("目录请用 path", dir_glob_grep.error)
+        assert.is_true(tools:execute({ name = "find_files", arguments = '{"glob":"**/*.lua"}' }, {}, {}, {}).ok)
+        assert.is_true(tools:execute({ name = "grep_search", arguments = '{"pattern":"hello","glob":"!*.txt"}' }, {}, {},
+            {}).ok)
+        assert.are.equal(0, judged)
+        scope:restore()
+    end)
+
+    it("readonly.read_file 按行号读取、支持切片并拦截目录、二进制、符号链接与越界路径", function()
+        local readonly = require("deploy.project.readonly")
+        workspace.mkdir(root .. "/src")
+        filesystem.atomic_write(root .. "/src/demo.lua", "alpha\nbeta\ngamma\ndelta\n", false)
+        filesystem.atomic_write(root .. "/empty.txt", "", false)
+        filesystem.atomic_write(root .. "/bin.dat", "abc\0def", false)
+        assert(lfs.link(root .. "/src/demo.lua", root .. "/sym.lua", true))
+
+        local full = readonly.read_file(root, { path = "src/demo.lua" })
+        assert.is_true(full.ok)
+        assert.are.equal("src/demo.lua", full.path)
+        assert.are.equal(4, full.total_lines)
+        assert.is_false(full.truncated)
+        assert.is_false(full.has_more)
+        assert.are.equal("1: alpha\n2: beta\n3: gamma\n4: delta", full.content)
+
+        local sliced = readonly.read_file(root, { path = root .. "/src/demo.lua", start_line = 2, end_line = 3 })
+        assert.is_true(sliced.ok)
+        assert.are.equal(2, sliced.start_line)
+        assert.are.equal(3, sliced.end_line)
+        assert.is_true(sliced.has_more)
+        assert.are.equal("2: beta\n3: gamma", sliced.content)
+
+        local empty = readonly.read_file(root, { path = "empty.txt" })
+        assert.is_true(empty.ok)
+        assert.are.equal(0, empty.total_lines)
+        assert.are.equal("", empty.content)
+
+        assert.is_false(readonly.read_file(root, { path = "src" }).ok)
+        assert.is_false(readonly.read_file(root, { path = "missing.lua" }).ok)
+        assert.is_false(readonly.read_file(root, { path = "bin.dat" }).ok)
+        assert.has_error(function() readonly.read_file(root, { path = "sym.lua" }) end)
+        assert.has_error(function() readonly.read_file(root, { path = "../etc/passwd" }) end)
+    end)
+
+    it("readonly.find_files 与 grep_search 基于 rg 工作，跳过 .gitignore 与 .git 并支持截断与防参数注入", function()
+        local readonly = require("deploy.project.readonly")
+        local ctx = { launcher = launcher, watch_stdin = false }
+        workspace.mkdir(root .. "/.git")
+        workspace.mkdir(root .. "/src")
+        filesystem.atomic_write(root .. "/.gitignore", "ignored.log\n", false)
+        filesystem.atomic_write(root .. "/.git/HEAD", "ref: refs/heads/main\n", false)
+        filesystem.atomic_write(root .. "/ignored.log", "secret-token -dash-pattern\n", false)
+        filesystem.atomic_write(root .. "/src/a.lua", "local flag = '-dash-pattern'\nlocal greeting = 'HelloWorld'\n",
+            false)
+        filesystem.atomic_write(root .. "/src/b.txt", "another line\nhelloWorld\n", false)
+        assert(lfs.link(root .. "/src", root .. "/link_src", true))
+
+        local all = readonly.find_files(root, {}, ctx)
+        assert.is_true(all.ok)
+        assert.is_false(all.truncated)
+        assert.are.same({ ".gitignore", "src/a.lua", "src/b.txt" }, all.files)
+
+        local only_lua = readonly.find_files(root, { glob = "*.lua" }, ctx)
+        assert.is_true(only_lua.ok)
+        assert.are.same({ "src/a.lua" }, only_lua.files)
+
+        local capped = readonly.find_files(root, { max_results = 1 }, ctx)
+        assert.is_true(capped.ok)
+        assert.are.equal(1, capped.count)
+        assert.is_true(capped.truncated)
+
+        local empty_find = readonly.find_files(root, { glob = "*.rs" }, ctx)
+        assert.is_true(empty_find.ok)
+        assert.are.equal(0, empty_find.count)
+        assert.are.same({}, empty_find.files)
+
+        -- 以 - 开头的搜索模式经 -e 传递，不会被当成 rg 选项。
+        local dash = readonly.grep_search(root, { pattern = "-dash-pattern", fixed_strings = true }, ctx)
+        assert.is_true(dash.ok)
+        assert.are.same({ "src/a.lua:1:local flag = '-dash-pattern'" }, dash.matches)
+
+        local nocase = readonly.grep_search(root, { pattern = "helloworld", case_sensitive = false }, ctx)
+        assert.is_true(nocase.ok)
+        assert.are.same({
+            "src/a.lua:2:local greeting = 'HelloWorld'",
+            "src/b.txt:2:helloWorld",
+        }, nocase.matches)
+
+        local none = readonly.grep_search(root, { pattern = "nonexistent_symbol_xyz" }, ctx)
+        assert.is_true(none.ok)
+        assert.are.equal(0, none.count)
+        assert.are.same({}, none.matches)
+
+        local bad_regex = readonly.grep_search(root, { pattern = "[unclosed" }, ctx)
+        assert.is_false(bad_regex.ok)
+
+        assert.has_error(function() readonly.find_files(root, { path = "link_src" }, ctx) end)
+        assert.has_error(function() readonly.grep_search(root, { pattern = "flag", path = "link_src" }, ctx) end)
+    end)
+
+    it("readonly 通过 rg 原生过滤 glob（不覆盖忽略规则、拒绝目录 glob）并容忍局部无权限子目录", function()
+        local readonly = require("deploy.project.readonly")
+        local ctx = { launcher = launcher, watch_stdin = false }
+        workspace.mkdir(root .. "/.git")
+        workspace.mkdir(root .. "/node_modules/pkg")
+        workspace.mkdir(root .. "/docs/sub")
+        workspace.mkdir(root .. "/locked")
+        filesystem.atomic_write(root .. "/.gitignore", ".env\nnode_modules/\nignored.log\n", false)
+        filesystem.atomic_write(root .. "/.env", "SECRET_MARKER=1\n", false)
+        filesystem.atomic_write(root .. "/.git/HEAD", "SECRET_MARKER ref: main\n", false)
+        filesystem.atomic_write(root .. "/node_modules/pkg/index.js", "SECRET_MARKER\n", false)
+        filesystem.atomic_write(root .. "/ignored.log", "SECRET_MARKER\n", false)
+        filesystem.atomic_write(root .. "/docs/sub/a.txt", "alpha-needle\n", false)
+        filesystem.atomic_write(root .. "/docs/b.txt", "beta-needle\n", false)
+        filesystem.atomic_write(root .. "/docs/c.lua", "return 'alpha-needle'\n", false)
+        filesystem.atomic_write(root .. "/locked/secret.txt", "alpha-needle\n", false)
+
+        -- 1. 正向 glob 经 --type-add want:<glob> -t want 过滤，传 *、**/* 或具体后缀都不能绕过 .gitignore 与 .git。
+        for _, glob_pat in ipairs({ "*", "**/*" }) do
+            local found = readonly.find_files(root, { glob = glob_pat }, ctx)
+            assert.is_true(found.ok)
+            for _, file in ipairs(found.files) do
+                assert.is_nil(file:find("%.env"), "不应暴露 .env: " .. file)
+                assert.is_nil(file:find("%.git/"), "不应暴露 .git: " .. file)
+                assert.is_nil(file:find("node_modules"), "不应暴露 node_modules: " .. file)
+                assert.is_nil(file:find("ignored%.log"), "不应暴露 ignored.log: " .. file)
+            end
+            local grepped = readonly.grep_search(root, { pattern = "SECRET_MARKER", glob = glob_pat }, ctx)
+            assert.is_true(grepped.ok)
+            assert.are.equal(0, grepped.count)
+        end
+        assert.are.same({}, readonly.find_files(root, { glob = "*.log" }, ctx).files)
+        assert.are.same({}, readonly.find_files(root, { glob = "*.js" }, ctx).files)
+
+        -- 2. glob 仅匹配文件名：开头的 **/ 自动去掉，支持花括号、字符类与 ! 排除；其余含 / 的报错提示“目录请用 path”。
+        local star_find = readonly.find_files(root, { path = "docs", glob = "**/*.txt" }, ctx)
+        assert.is_true(star_find.ok)
+        assert.are.same({ "docs/b.txt", "docs/sub/a.txt" }, star_find.files)
+
+        local sub_grep = readonly.grep_search(root, { path = "docs/sub", glob = "*.txt", pattern = "needle" }, ctx)
+        assert.is_true(sub_grep.ok)
+        assert.are.same({ "docs/sub/a.txt:1:alpha-needle" }, sub_grep.matches)
+
+        local brace_find = readonly.find_files(root, { path = "docs", glob = "*.{lua,txt}" }, ctx)
+        assert.is_true(brace_find.ok)
+        assert.are.same({ "docs/b.txt", "docs/c.lua", "docs/sub/a.txt" }, brace_find.files)
+
+        local neg_find = readonly.find_files(root, { path = "docs", glob = "!*.txt" }, ctx)
+        assert.is_true(neg_find.ok)
+        assert.are.same({ "docs/c.lua" }, neg_find.files)
+
+        local neg_star_find = readonly.find_files(root, { path = "docs", glob = "!**/*.txt" }, ctx)
+        assert.is_true(neg_star_find.ok)
+        assert.are.same({ "docs/c.lua" }, neg_star_find.files)
+
+        local neg_dir_find = readonly.find_files(root, { path = "docs", glob = "!sub" }, ctx)
+        assert.is_true(neg_dir_find.ok)
+        assert.are.same({ "docs/b.txt", "docs/c.lua" }, neg_dir_find.files)
+
+        local neg_class = readonly.find_files(root, { path = "docs", glob = "[!b]*.txt" }, ctx)
+        assert.is_true(neg_class.ok)
+        assert.are.same({ "docs/sub/a.txt" }, neg_class.files)
+
+        for _, bad_dir_glob in ipairs({ "sub/*.txt", "**/sub/*.txt", "!sub/*.txt", "!vendor/" }) do
+            local err_find = readonly.find_files(root, { path = "docs", glob = bad_dir_glob }, ctx)
+            assert.is_false(err_find.ok)
+            assert.matches("目录请用 path", err_find.error)
+            assert.matches("排除目录请写 !目录名", err_find.error)
+            local err_grep = readonly.grep_search(root, { path = "docs", glob = bad_dir_glob, pattern = "needle" }, ctx)
+            assert.is_false(err_grep.ok)
+            assert.matches("目录请用 path", err_grep.error)
+            assert.matches("排除目录请写 !目录名", err_grep.error)
+        end
+
+        assert.is_false(readonly.find_files(root, { glob = "[unclosed" }, ctx).ok)
+        assert.is_false(readonly.grep_search(root, { pattern = "needle", glob = "include:all" }, ctx).ok)
+
+        -- 3. 局部无权限子目录使 rg 返回退出码 2 且 stderr 为空时，保留已搜到的结果并标记 partial；
+        -- 若 stderr 非空（如致命错误）仍返回失败。
+        local is_non_root = os.execute("test $(id -u) -ne 0")
+        if is_non_root == true or is_non_root == 0 then
+            assert(os.execute("chmod 000 '" .. root .. "/locked'"))
+            local ok_perm, perm_err = pcall(function()
+                local partial_find = readonly.find_files(root, { glob = "*.txt" }, ctx)
+                assert.is_true(partial_find.ok)
+                assert.is_true(partial_find.partial)
+                assert.are.same({ "docs/b.txt", "docs/sub/a.txt" }, partial_find.files)
+                local partial_grep = readonly.grep_search(root, { pattern = "alpha-needle", glob = "*.txt" }, ctx)
+                assert.is_true(partial_grep.ok)
+                assert.is_true(partial_grep.partial)
+                assert.are.same({ "docs/sub/a.txt:1:alpha-needle" }, partial_grep.matches)
+                assert.is_false(readonly.find_files(root, { path = "locked" }, ctx).ok)
+                assert.is_false(readonly.grep_search(root, { path = "locked", pattern = "alpha" }, ctx).ok)
+            end)
+            os.execute("chmod 700 '" .. root .. "/locked'")
+            assert(ok_perm, perm_err)
+        end
+
+        -- 4. 无论是否 root，用确定性桩验证 rg 退出码 2 + 空 stderr 保留结果，退出码 2 + 非空 stderr 报失败。
+        local partial_stub = root .. "/stub_partial.sh"
+        filesystem.atomic_write(partial_stub,
+            "#!/bin/sh\nprintf 'docs/sub/a.txt:1:alpha-needle\\n'\nexit 2\n", false)
+        assert(os.execute("chmod 755 '" .. partial_stub .. "'"))
+        local stub_grep = readonly.grep_search(root, { pattern = "alpha-needle" },
+            { launcher = partial_stub, watch_stdin = false })
+        assert.is_true(stub_grep.ok)
+        assert.is_true(stub_grep.partial)
+        assert.are.same({ "docs/sub/a.txt:1:alpha-needle" }, stub_grep.matches)
+
+        local partial_find_stub = root .. "/stub_partial_find.sh"
+        filesystem.atomic_write(partial_find_stub,
+            "#!/bin/sh\nprintf 'docs/b.txt\\ndocs/sub/a.txt\\n'\nexit 2\n", false)
+        assert(os.execute("chmod 755 '" .. partial_find_stub .. "'"))
+        local stub_find = readonly.find_files(root, { glob = "*.txt" },
+            { launcher = partial_find_stub, watch_stdin = false })
+        assert.is_true(stub_find.ok)
+        assert.is_true(stub_find.partial)
+        assert.are.same({ "docs/b.txt", "docs/sub/a.txt" }, stub_find.files)
+
+        local fatal_stub = root .. "/stub_fatal.sh"
+        filesystem.atomic_write(fatal_stub,
+            "#!/bin/sh\nprintf 'rg: fatal parse error\\n' >&2\nexit 2\n", false)
+        assert(os.execute("chmod 755 '" .. fatal_stub .. "'"))
+        local stub_fatal = readonly.grep_search(root, { pattern = "alpha" },
+            { launcher = fatal_stub, watch_stdin = false })
+        assert.is_false(stub_fatal.ok)
+        assert.matches("fatal parse error", stub_fatal.error)
     end)
 end)

@@ -7,6 +7,9 @@ local Runtime = require("agent.tools.runtime")
 local Run = require("agent.run")
 local Bash = require("agent.tools.buildin.exec_command")
 local Patch = require("agent.tools.buildin.apply_patch")
+local ReadFile = require("agent.tools.buildin.read_file")
+local FindFiles = require("agent.tools.buildin.find_files")
+local GrepSearch = require("agent.tools.buildin.grep_search")
 
 local function remove_tree(path)
     local mode = lfs.symlinkattributes(path, "mode")
@@ -187,6 +190,46 @@ skynet.start(function()
                 name = "apply_patch",
                 args = { patch = "*** Begin Patch\n*** Add File: ../outside\n+nope\n*** End Patch" },
             }, patch_run, { output = "" }), "补丁未拒绝越界路径")
+
+            -- 2b. 只读专用工具（read_file / find_files / grep_search）在无网络 Landlock 沙盒中并发执行
+            filesystem.atomic_write(project_dir .. "/.gitignore", "ignored.tmp\n", false)
+            filesystem.atomic_write(project_dir .. "/ignored.tmp", "rg-needle-ignored\n", false)
+            filesystem.atomic_write(project_dir .. "/note.txt", "line-one\nrg-needle-hit\n", false)
+            filesystem.atomic_write(project_dir .. "/bin.dat", "ab\0cd", false)
+            assert(lfs.link(project_dir .. "/note.txt", project_dir .. "/sym.txt", true))
+
+            local ro_run = Run:new()
+            local ro_results = {}
+            local ro_done = 0
+            local ro_specs = {
+                { ReadFile,   { name = "read_file", args = { path = "note.txt", start_line = 2, end_line = 2 } } },
+                { FindFiles,  { name = "find_files", args = { glob = "*.txt" } } },
+                { GrepSearch, { name = "grep_search", args = { pattern = "rg-needle" } } },
+            }
+            for idx, item in ipairs(ro_specs) do
+                skynet.fork(function()
+                    local tool_mod, tool_action = item[1], item[2]
+                    tool_action.workspace = "/workspace"
+                    local rec = { output = "" }
+                    runtime:prepare(tool_mod, tool_action, ro_run, rec)
+                    ro_results[idx] = runtime:execute(tool_mod, tool_action, ro_run, rec)
+                    ro_done = ro_done + 1
+                end)
+            end
+            local ro_deadline = skynet.now() + 500
+            while ro_done < #ro_specs and skynet.now() < ro_deadline do skynet.sleep(1) end
+            assert(ro_done == #ro_specs, "并发只读工具未在期限内完成")
+            assert(ro_results[1].ok and ro_results[1].content == "2: rg-needle-hit", "read_file 返回异常")
+            assert(ro_results[2].ok and ro_results[2].count == 1 and ro_results[2].files[1] == "note.txt",
+                "find_files 返回异常")
+            assert(ro_results[3].ok and ro_results[3].count == 1
+                and ro_results[3].matches[1] == "note.txt:2:rg-needle-hit", "grep_search 返回异常")
+            local bin_action = { name = "read_file", args = { path = "bin.dat" }, workspace = "/workspace" }
+            runtime:prepare(ReadFile, bin_action, ro_run, { output = "" })
+            assert(runtime:execute(ReadFile, bin_action, ro_run, { output = "" }).ok == false, "未拒绝二进制文件")
+            local sym_action = { name = "read_file", args = { path = "sym.txt" }, workspace = "/workspace" }
+            runtime:prepare(ReadFile, sym_action, ro_run, { output = "" })
+            assert(runtime:execute(ReadFile, sym_action, ro_run, { output = "" }).ok == false, "未拒绝符号链接读取")
 
             -- 3. Landlock TCP 出口白名单由 SKYNET_SANDBOX_TCP_PORTS 单一真源控制
             local blocked = run_cmd("exec 3<>/dev/tcp/127.0.0.1/" .. listen_port)

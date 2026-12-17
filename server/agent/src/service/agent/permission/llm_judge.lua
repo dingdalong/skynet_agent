@@ -92,10 +92,33 @@ local function collect_recent_users(context)
     return recent
 end
 
+local function is_skipped_output(output)
+    if type(output) ~= "string" or not output:find('"skipped":true', 1, true) then
+        return false
+    end
+    local ok, decoded = pcall(cjson.decode, output)
+    return ok and type(decoded) == "table" and decoded.skipped == true and decoded.ok == false
+end
+
 local function collect_recent_tools(context, current_call_id)
+    local history = context.history or {}
+    -- 同轮并发响应会先把本轮所有 function_call 写入历史，只有已有 function_call_output 且未被跳过的调用才是已执行过的事实；
+    -- 避免把尚未执行或因前序失败被跳过的调用误当成“最近做过的事”喂给权限审查模型。
+    local completed = {}
+    for _, item in ipairs(history) do
+        if item.type == "function_call_output"
+            and type(item.call_id) == "string"
+            and item.call_id ~= ""
+            and not is_skipped_output(item.output) then
+            completed[item.call_id] = true
+        end
+    end
     local all = {}
-    for _, item in ipairs(context.history or {}) do
-        if item.type == "function_call" and (current_call_id == nil or item.call_id ~= current_call_id) then
+    for _, item in ipairs(history) do
+        if item.type == "function_call"
+            and type(item.call_id) == "string"
+            and completed[item.call_id]
+            and (current_call_id == nil or item.call_id ~= current_call_id) then
             all[#all + 1] = item
         end
     end

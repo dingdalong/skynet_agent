@@ -813,6 +813,75 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         };
     }
 
+    if (tool.name === "read_file" && typeof parsed?.path === "string") {
+        const startLine =
+            typeof parsed.start_line === "number" ? parsed.start_line : null;
+        const endLine =
+            typeof parsed.end_line === "number" ? parsed.end_line : null;
+        const range =
+            startLine !== null && endLine !== null
+                ? `:${startLine}-${endLine}`
+                : startLine !== null && startLine > 1
+                  ? `:${startLine}-`
+                  : endLine !== null
+                    ? `:1-${endLine}`
+                    : "";
+        return {
+            ...presentation,
+            target: `${parsed.path}${range}`,
+            detailCode: {
+                title: "读取文件",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "find_files" && parsed) {
+        const parts = [
+            typeof parsed.glob === "string" && parsed.glob.trim()
+                ? parsed.glob.trim()
+                : undefined,
+            typeof parsed.path === "string" &&
+            parsed.path.trim() &&
+            parsed.path.trim() !== "."
+                ? parsed.path.trim()
+                : undefined,
+        ].filter(Boolean);
+        return {
+            ...presentation,
+            target: parts.length > 0 ? parts.join(" · ") : "工作区文件",
+            detailCode: {
+                title: "查找文件",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "grep_search" && typeof parsed?.pattern === "string") {
+        const parts = [
+            truncateLine(parsed.pattern, 48),
+            typeof parsed.path === "string" &&
+            parsed.path.trim() &&
+            parsed.path.trim() !== "."
+                ? parsed.path.trim()
+                : undefined,
+            typeof parsed.glob === "string" && parsed.glob.trim()
+                ? parsed.glob.trim()
+                : undefined,
+        ].filter(Boolean);
+        return {
+            ...presentation,
+            target: parts.join(" · "),
+            detailCode: {
+                title: "搜索代码",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
     const fallbackTarget =
         (typeof parsed?.cmd === "string" && truncateLine(parsed.cmd)) ||
         (typeof parsed?.path === "string" && parsed.path) ||

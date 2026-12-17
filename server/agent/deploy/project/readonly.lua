@@ -1,0 +1,639 @@
+-- 沙盒容器内只读工具实现：安全按行读文件、基于 rg 查找文件与搜索代码。
+local fs = require("agent_filesystem")
+local lfs = require("lfs")
+local json = require("cjson")
+local process = require("agent_process")
+local stream = require("deploy.project.stream")
+
+local Readonly = {}
+
+local MAX_FILE_BYTES = 2 * 1024 * 1024
+local DEFAULT_READ_LINES = 250
+local MAX_READ_LINES = 500
+local MAX_OUTPUT_BYTES = 32 * 1024
+local MAX_LINE_BYTES = 4096
+local MAX_STDERR_BYTES = 4096
+local DEFAULT_FIND_LIMIT = 100
+local MAX_FIND_LIMIT = 500
+local DEFAULT_GREP_LIMIT = 50
+local MAX_GREP_LIMIT = 200
+local DEFAULT_RG_TIMEOUT_MS = 30000
+local MAX_RG_TIMEOUT_MS = 60000
+
+---将只匹配文件名的 glob 转换为 rg 过滤参数（不覆盖 .gitignore 与 !.git）：
+---普通写法用 `--type-add want:<glob> -t want`，`!` 开头用 `--glob=!<glob>`；
+---自动剥离前导 `**/`，其余包含 `/` 的拒绝并提示目录请用 path。
+---@param rg_args string[]
+---@param raw_glob string?
+---@return boolean, string?
+local function append_glob_args(rg_args, raw_glob)
+    if type(raw_glob) ~= "string" or raw_glob == "" then return true, nil end
+    if raw_glob:find("%z") or raw_glob:find("\\", 1, true) then
+        return false, "glob 过滤模式无效"
+    end
+    local negated = false
+    local pattern = raw_glob
+    if pattern:sub(1, 1) == "!" then
+        negated = true
+        pattern = pattern:sub(2)
+    end
+    while pattern:sub(1, 3) == "**/" do
+        pattern = pattern:sub(4)
+    end
+    if pattern == "" then
+        return false, "glob 过滤模式无效"
+    end
+    if pattern:find("/", 1, true) then
+        return false, "glob 仅支持匹配文件名，目录请用 path，排除目录请写 !目录名: " .. raw_glob
+    end
+    if negated then
+        if pattern:sub(1, 1) == "!" then
+            return false, "glob 过滤模式无效: " .. raw_glob
+        end
+        rg_args[#rg_args + 1] = "--glob=!" .. pattern
+    else
+        if pattern:find(":", 1, true) then
+            return false, "glob 过滤模式不能包含冒号: " .. raw_glob
+        end
+        rg_args[#rg_args + 1] = "--type-add"
+        rg_args[#rg_args + 1] = "want:" .. pattern
+        rg_args[#rg_args + 1] = "-t"
+        rg_args[#rg_args + 1] = "want"
+    end
+    return true, nil
+end
+
+local function json_array(list)
+    return setmetatable(list, json.array_mt)
+end
+
+---将文本中非法 UTF-8 字节替换为 U+FFFD，避免后续 JSON/Protobuf 编码失败。
+---@param value string
+---@return string
+local function sanitize_utf8(value)
+    if type(value) ~= "string" or value == "" then return "" end
+    if utf8.len(value) then return value end
+    local out, index, len = {}, 1, #value
+    while index <= len do
+        local b = value:byte(index)
+        local step = b < 128 and 1 or b >= 194 and b <= 223 and 2
+            or b >= 224 and b <= 239 and 3 or b >= 240 and b <= 244 and 4 or 1
+        local slice = value:sub(index, index + step - 1)
+        if #slice == step and utf8.len(slice) then
+            out[#out + 1] = slice
+            index = index + step
+        else
+            out[#out + 1] = "\u{FFFD}"
+            index = index + 1
+        end
+    end
+    return table.concat(out)
+end
+
+---按 UTF-8 边界截断超长单行。
+---@param line string
+---@param max_bytes integer
+---@return string, boolean
+local function cap_line(line, max_bytes)
+    local clean = sanitize_utf8(line)
+    if #clean <= max_bytes then return clean, false end
+    local cut = max_bytes
+    while cut > 0 do
+        local b = clean:byte(cut)
+        if b < 128 then
+            break
+        elseif b >= 192 then
+            local width = b < 224 and 2 or b < 240 and 3 or 4
+            if cut + width - 1 <= max_bytes then
+                cut = cut + width - 1
+            else
+                cut = cut - 1
+            end
+            break
+        end
+        cut = cut - 1
+    end
+    return clean:sub(1, cut) .. "…", true
+end
+
+---在项目根目录内做词法归一化并逐级拒绝符号链接，防止目录逃逸。
+---@param root string
+---@param raw_path string?
+---@param allow_root boolean
+---@return string, string, string?
+local function resolve_inside_root(root, raw_path, allow_root)
+    local canonical_root = assert(fs.realpath(root), "项目工作目录不可用")
+    assert(lfs.attributes(canonical_root, "mode") == "directory", "项目工作目录必须是目录")
+    local input = raw_path == nil and "." or raw_path
+    assert(type(input) == "string" and input ~= "" and not input:find("%z") and not input:find("\\", 1, true),
+        "路径参数无效")
+
+    local relative
+    if input:sub(1, 1) == "/" then
+        -- 允许传入 /workspace/... 形式的绝对路径，但严格限制在项目根目录内。
+        local abs_parts = {}
+        for part in input:gmatch("[^/]+") do
+            if part == ".." then
+                table.remove(abs_parts)
+            elseif part ~= "." then
+                abs_parts[#abs_parts + 1] = part
+            end
+        end
+        local normalized = "/" .. table.concat(abs_parts, "/")
+        if normalized == canonical_root then
+            relative = ""
+        elseif normalized:sub(1, #canonical_root + 1) == canonical_root .. "/" then
+            relative = normalized:sub(#canonical_root + 2)
+        else
+            error("路径超出当前项目: " .. input, 0)
+        end
+    else
+        local parts = {}
+        for part in input:gmatch("[^/]+") do
+            if part == ".." then
+                if #parts == 0 then
+                    error("路径超出当前项目: " .. input, 0)
+                end
+                parts[#parts] = nil
+            elseif part ~= "." then
+                parts[#parts + 1] = part
+            end
+        end
+        relative = table.concat(parts, "/")
+    end
+
+    if relative == "" then
+        assert(allow_root, "路径必须指向文件: " .. input)
+        return canonical_root, ".", "directory"
+    end
+
+    local current = canonical_root
+    for segment in relative:gmatch("[^/]+") do
+        current = current .. "/" .. segment
+        local mode = lfs.symlinkattributes(current, "mode")
+        if mode == "link" then
+            error("路径不能包含符号链接: " .. relative, 0)
+        end
+    end
+    local final_mode = lfs.symlinkattributes(current, "mode")
+    return current, relative, final_mode
+end
+
+---查找镜像内的 ripgrep 可执行文件。
+---@return string
+local function find_rg_binary()
+    for _, candidate in ipairs({ "/usr/bin/rg", "/usr/local/bin/rg" }) do
+        if lfs.attributes(candidate, "mode") == "file" then
+            return candidate
+        end
+    end
+    error("工作区镜像未安装 ripgrep (rg)", 0)
+end
+
+---在只读、无网络的沙盒环境中以 argv 数组直接执行 rg，流式按行数与字节上限提前收口。
+---@param canonical_root string
+---@param rg_args string[]
+---@param opts table
+---@return table
+local function run_rg(canonical_root, rg_args, opts)
+    local launcher = assert(opts.launcher, "缺少 process_launcher 路径")
+    local argv = {}
+    if opts.sandbox then
+        -- --tcp= 为空表示禁止一切出站 TCP 连接。
+        argv[#argv + 1] = opts.sandbox
+        argv[#argv + 1] = "--tcp="
+        argv[#argv + 1] = "--"
+    end
+    for _, arg_item in ipairs(rg_args) do
+        argv[#argv + 1] = arg_item
+    end
+
+    local home = "/tmp/agent-home"
+    if lfs.attributes(home, "mode") ~= "directory" then lfs.mkdir(home) end
+    local env = {
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "HOME=" .. home,
+        "TMPDIR=/tmp",
+        "LANG=C.UTF-8",
+    }
+
+    local child = process.spawn(launcher, canonical_root, argv, env)
+    local out_fd, err_fd = child:fds()
+    local watch_stdin = opts.watch_stdin == true
+    local fds = watch_stdin and { 0, out_fd, err_fd } or { out_fd, err_fd }
+
+    local max_lines = opts.max_lines or DEFAULT_FIND_LIMIT
+    local max_bytes = opts.max_bytes or MAX_OUTPUT_BYTES
+    local timeout_ms = math.min(opts.timeout_ms or DEFAULT_RG_TIMEOUT_MS, MAX_RG_TIMEOUT_MS)
+    local deadline = stream.now() + timeout_ms / 1000
+
+    local lines = {}
+    local total_bytes = 0
+    local pending = ""
+    local stderr_chunks = {}
+    local stderr_bytes = 0
+    local truncated = false
+    local cancelled = false
+    local timed_out = false
+    local exited_code, drain_deadline
+
+    local function close_remaining_fds()
+        for _, fd in ipairs(fds) do
+            if fd ~= 0 then
+                stream.close(fd)
+            end
+        end
+        fds = {}
+    end
+
+    local function remove_fd(target)
+        for i, fd in ipairs(fds) do
+            if fd == target then
+                table.remove(fds, i)
+                return
+            end
+        end
+    end
+
+    local function push_line(raw_line)
+        local text = raw_line:gsub("\r$", "")
+        if text:sub(1, 2) == "./" then
+            text = text:sub(3)
+        end
+        if text == "" then return false end
+        if #lines >= max_lines then
+            truncated = true
+            return true
+        end
+        local clean = cap_line(text, MAX_LINE_BYTES)
+        if #lines > 0 and total_bytes + #clean + 1 > max_bytes then
+            truncated = true
+            return true
+        end
+        lines[#lines + 1] = clean
+        total_bytes = total_bytes + #clean + 1
+        return false
+    end
+
+    local function consume_stdout(chunk)
+        pending = pending .. chunk
+        while true do
+            local nl = pending:find("\n", 1, true)
+            if not nl then break end
+            local line = pending:sub(1, nl - 1)
+            pending = pending:sub(nl + 1)
+            if push_line(line) then
+                return true
+            end
+        end
+        if #pending > MAX_LINE_BYTES * 2 then
+            local cut_line = pending
+            pending = ""
+            if push_line(cut_line) then
+                return true
+            end
+        end
+        return false
+    end
+
+    while stream.now() < deadline do
+        local wait_ms = #fds == 0 and 5 or 50
+        for _, fd in ipairs(stream.poll(fds, wait_ms)) do
+            local data = stream.read(fd)
+            if data == "" then
+                if watch_stdin and fd == 0 then
+                    cancelled = true
+                    break
+                end
+                remove_fd(fd)
+                stream.close(fd)
+            elseif data then
+                if fd == out_fd then
+                    if consume_stdout(data) then
+                        break
+                    end
+                elseif fd == err_fd and stderr_bytes < MAX_STDERR_BYTES then
+                    local take = data:sub(1, MAX_STDERR_BYTES - stderr_bytes)
+                    stderr_chunks[#stderr_chunks + 1] = take
+                    stderr_bytes = stderr_bytes + #take
+                end
+            end
+        end
+        if cancelled or truncated then
+            break
+        end
+        if not exited_code then
+            exited_code = child:poll()
+            if exited_code ~= nil then
+                drain_deadline = stream.now() + 0.2
+            end
+        end
+        local open_pipes = 0
+        for _, fd in ipairs(fds) do
+            if fd ~= 0 then open_pipes = open_pipes + 1 end
+        end
+        if exited_code ~= nil and (open_pipes == 0 or stream.now() >= drain_deadline) then
+            break
+        end
+    end
+
+    if not cancelled and not truncated and exited_code == nil then
+        timed_out = true
+    end
+
+    close_remaining_fds()
+    child:close()
+
+    if cancelled then
+        return { _cancelled = true }
+    end
+    if timed_out then
+        return { ok = false, error = "搜索超时，请缩小搜索目录或添加文件过滤条件" }
+    end
+    if not truncated and pending ~= "" then
+        push_line(pending)
+    end
+    return {
+        ok = true,
+        exit_code = exited_code,
+        lines = lines,
+        truncated = truncated,
+        stderr = sanitize_utf8(table.concat(stderr_chunks)):match("^%s*(.-)%s*$") or "",
+    }
+end
+
+---在沙盒容器内按行安全读取普通文本文件。
+---@param root string
+---@param task table
+---@return table
+function Readonly.read_file(root, task)
+    local resolved, display_rel, mode = resolve_inside_root(root, task.path, false)
+    if not mode then
+        return { ok = false, error = "文件不存在: " .. display_rel }
+    end
+    if mode == "directory" then
+        return { ok = false, error = "路径是目录而非文件，请改用 find_files 查看目录内容: " .. display_rel }
+    end
+    if mode ~= "file" then
+        return { ok = false, error = "目标不是普通文件: " .. display_rel }
+    end
+
+    local start_line = task.start_line == nil and 1 or task.start_line
+    assert(type(start_line) == "number" and start_line % 1 == 0 and start_line >= 1, "start_line 必须为正整数")
+    local end_line = task.end_line
+    if end_line ~= nil then
+        assert(type(end_line) == "number" and end_line % 1 == 0 and end_line >= start_line,
+            "end_line 必须大于等于 start_line")
+    end
+
+    -- 底层 C read_file 逐级使用 O_NOFOLLOW 打开并用 fstat 校验普通文件，覆盖 FIFO 阻塞与替换竞态。
+    local ok, raw = pcall(fs.read_file, resolved, MAX_FILE_BYTES)
+    if not ok then
+        return { ok = false, error = "无法读取文件 " .. display_rel .. ": " .. tostring(raw) }
+    end
+    if #raw > MAX_FILE_BYTES then
+        return {
+            ok = false,
+            error = "文件超过 2 MiB，请先用 grep_search 定位或用 exec_command 分段读取: " .. display_rel,
+        }
+    end
+    if raw:find("%z", 1) then
+        return { ok = false, error = "文件为二进制内容，无法按文本读取: " .. display_rel }
+    end
+    if raw == "" then
+        return {
+            ok = true,
+            path = display_rel,
+            start_line = 1,
+            end_line = 0,
+            total_lines = 0,
+            truncated = false,
+            has_more = false,
+            content = "",
+        }
+    end
+
+    local all_lines = {}
+    local pos, len = 1, #raw
+    while pos <= len do
+        local nl = raw:find("\n", pos, true)
+        if nl then
+            local line = raw:sub(pos, nl - 1):gsub("\r$", "")
+            all_lines[#all_lines + 1] = line
+            pos = nl + 1
+        else
+            all_lines[#all_lines + 1] = raw:sub(pos):gsub("\r$", "")
+            break
+        end
+    end
+
+    local total_lines = #all_lines
+    if start_line > total_lines then
+        return {
+            ok = true,
+            path = display_rel,
+            start_line = start_line,
+            end_line = start_line - 1,
+            total_lines = total_lines,
+            truncated = false,
+            has_more = false,
+            content = "",
+        }
+    end
+
+    local line_limit = end_line ~= nil and math.min(end_line, start_line + MAX_READ_LINES - 1)
+        or (start_line + DEFAULT_READ_LINES - 1)
+    local target_end = math.min(total_lines, line_limit)
+    local truncated = (end_line ~= nil and end_line > start_line + MAX_READ_LINES - 1 and target_end < math.min(end_line, total_lines))
+        or (end_line == nil and target_end < total_lines)
+
+    local formatted = {}
+    local used_bytes = 0
+    local last_line = start_line - 1
+    for line_no = start_line, target_end do
+        local capped, line_cut = cap_line(all_lines[line_no], MAX_LINE_BYTES)
+        if line_cut then truncated = true end
+        local entry = string.format("%d: %s", line_no, capped)
+        if #formatted > 0 and used_bytes + #entry + 1 > MAX_OUTPUT_BYTES then
+            truncated = true
+            break
+        end
+        formatted[#formatted + 1] = entry
+        used_bytes = used_bytes + #entry + 1
+        last_line = line_no
+    end
+
+    return {
+        ok = true,
+        path = display_rel,
+        start_line = start_line,
+        end_line = last_line,
+        total_lines = total_lines,
+        truncated = truncated,
+        has_more = last_line < total_lines,
+        content = table.concat(formatted, "\n"),
+    }
+end
+
+---在沙盒容器内使用 rg --files 查找工作区文件。
+---@param root string
+---@param task table
+---@param ctx table
+---@return table
+function Readonly.find_files(root, task, ctx)
+    local canonical_root = assert(fs.realpath(root), "项目工作目录不可用")
+    local resolved, display_rel, mode = resolve_inside_root(canonical_root, task.path, true)
+    if not mode then
+        return { ok = false, error = "目录不存在: " .. display_rel }
+    end
+    if mode ~= "directory" then
+        return { ok = false, error = "路径不是目录: " .. display_rel }
+    end
+    if not pcall(lfs.dir, resolved) then
+        return { ok = false, error = "目录无法读取: " .. display_rel }
+    end
+
+    local max_results = task.max_results == nil and DEFAULT_FIND_LIMIT or task.max_results
+    assert(type(max_results) == "number" and max_results % 1 == 0
+        and max_results >= 1 and max_results <= MAX_FIND_LIMIT,
+        "max_results 必须为 1 到 " .. MAX_FIND_LIMIT .. " 的整数")
+
+    local rg_args = {
+        find_rg_binary(),
+        "--files",
+        "--sort=path",
+        "--color=never",
+        "--no-messages",
+        "--no-require-git",
+        "--hidden",
+        "--glob=!.git",
+    }
+    local glob_ok, glob_err = append_glob_args(rg_args, task.glob)
+    if not glob_ok then
+        return { ok = false, error = glob_err }
+    end
+    rg_args[#rg_args + 1] = "--"
+    rg_args[#rg_args + 1] = display_rel
+
+    local run_res = run_rg(canonical_root, rg_args, {
+        launcher = ctx.launcher,
+        sandbox = ctx.sandbox,
+        watch_stdin = ctx.watch_stdin,
+        max_lines = max_results,
+        max_bytes = MAX_OUTPUT_BYTES,
+        timeout_ms = task.timeout_ms or task.timeout,
+    })
+    if run_res._cancelled or run_res.ok == false then return run_res end
+    local partial = false
+    if not run_res.truncated then
+        if run_res.exit_code == 2 and run_res.stderr == "" then
+            -- --no-messages 仅抑制遍历过程中的无权限目录等 I/O 报错，但 rg 仍返回退出码 2；
+            -- 保留已收集结果并标记 partial，避免单个不可读子目录导致整次查找报失败。
+            partial = true
+        elseif run_res.exit_code ~= 0 and run_res.exit_code ~= 1 then
+            return { ok = false, error = run_res.stderr ~= "" and run_res.stderr or "文件查找失败" }
+        end
+    end
+    return {
+        ok = true,
+        path = display_rel,
+        files = json_array(run_res.lines),
+        count = #run_res.lines,
+        truncated = run_res.truncated,
+        partial = partial or nil,
+    }
+end
+
+---在沙盒容器内使用 rg 搜索代码内容。
+---@param root string
+---@param task table
+---@param ctx table
+---@return table
+function Readonly.grep_search(root, task, ctx)
+    assert(type(task.pattern) == "string" and task.pattern ~= "" and not task.pattern:find("%z"),
+        "pattern 不能为空")
+    local canonical_root = assert(fs.realpath(root), "项目工作目录不可用")
+    local resolved, display_rel, mode = resolve_inside_root(canonical_root, task.path, true)
+    if not mode then
+        return { ok = false, error = "搜索路径不存在: " .. display_rel }
+    end
+    if mode ~= "directory" and mode ~= "file" then
+        return { ok = false, error = "搜索路径必须是文件或目录: " .. display_rel }
+    end
+    if mode == "directory" then
+        if not pcall(lfs.dir, resolved) then
+            return { ok = false, error = "搜索目录无法读取: " .. display_rel }
+        end
+    else
+        local fh = io.open(resolved, "rb")
+        if not fh then
+            return { ok = false, error = "搜索文件无法读取: " .. display_rel }
+        end
+        fh:close()
+    end
+
+    local max_results = task.max_results == nil and DEFAULT_GREP_LIMIT or task.max_results
+    assert(type(max_results) == "number" and max_results % 1 == 0
+        and max_results >= 1 and max_results <= MAX_GREP_LIMIT,
+        "max_results 必须为 1 到 " .. MAX_GREP_LIMIT .. " 的整数")
+
+    local rg_args = {
+        find_rg_binary(),
+        "--line-number",
+        "--no-heading",
+        "--with-filename",
+        "--sort=path",
+        "--color=never",
+        "--no-messages",
+        "--no-require-git",
+        "--max-columns=300",
+        "--max-columns-preview",
+        "--hidden",
+        "--glob=!.git",
+    }
+    if task.fixed_strings == true then
+        rg_args[#rg_args + 1] = "-F"
+    end
+    if task.case_sensitive == false then
+        rg_args[#rg_args + 1] = "-i"
+    end
+    local glob_ok, glob_err = append_glob_args(rg_args, task.glob)
+    if not glob_ok then
+        return { ok = false, error = glob_err }
+    end
+    -- 使用 -e 与 -- 明确隔离模式和路径，避免以 - 开头的值被解析为命令行参数。
+    rg_args[#rg_args + 1] = "-e"
+    rg_args[#rg_args + 1] = task.pattern
+    rg_args[#rg_args + 1] = "--"
+    rg_args[#rg_args + 1] = display_rel
+
+    local run_res = run_rg(canonical_root, rg_args, {
+        launcher = ctx.launcher,
+        sandbox = ctx.sandbox,
+        watch_stdin = ctx.watch_stdin,
+        max_lines = max_results,
+        max_bytes = MAX_OUTPUT_BYTES,
+        timeout_ms = task.timeout_ms or task.timeout,
+    })
+    if run_res._cancelled or run_res.ok == false then return run_res end
+    local partial = false
+    if not run_res.truncated then
+        if run_res.exit_code == 2 and run_res.stderr == "" then
+            -- --no-messages 仅抑制遍历过程中的无权限目录等 I/O 报错，但 rg 仍返回退出码 2；
+            -- 保留已收集结果并标记 partial，避免单个不可读子目录导致整次搜索报失败。
+            partial = true
+        elseif run_res.exit_code ~= 0 and run_res.exit_code ~= 1 then
+            return { ok = false, error = run_res.stderr ~= "" and run_res.stderr or "代码搜索失败" }
+        end
+    end
+    return {
+        ok = true,
+        path = display_rel,
+        matches = json_array(run_res.lines),
+        count = #run_res.lines,
+        truncated = run_res.truncated,
+        partial = partial or nil,
+    }
+end
+
+return Readonly

@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libarchive13t64
     && rm -rf /var/lib/apt/lists/*
 
 FROM ${BASE_DEV_IMAGE} AS platform-dev
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev ripgrep \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 
@@ -44,7 +44,7 @@ FROM scratch AS k8s-tools
 COPY --from=k8s-tools-builder /usr/local/bin/kubectl /usr/local/bin/crane /usr/local/bin/
 
 FROM debian:13-slim AS agent-workspace-base
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-certificates media-types tini \
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 ripgrep ca-certificates media-types tini \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /workspace
 

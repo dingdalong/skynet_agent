@@ -473,6 +473,20 @@ done
 test "$(task aa '{"kind":"project","max_bytes":8192}' | jq -r .text)" = 'only project A'
 task bb '{"kind":"project","max_bytes":8192}' | jq -e '.text == null' >/dev/null
 
+# 5a. 验证容器内 rg 与只读工具（read_file / find_files / grep_search），以及 .gitignore、glob、局部无权限目录、二进制与符号链接拦截
+shell_task aa 'mkdir -p .git node_modules/pkg docs/sub locked; printf "ignored.tmp\n.env\nnode_modules/\n" > .gitignore; printf "needle-ignored\n" > ignored.tmp; printf "needle-env\n" > .env; printf "needle-git\n" > .git/HEAD; printf "needle-mod\n" > node_modules/pkg/index.js; printf "alpha\nneedle-hit\n" > sample.txt; printf "needle-sub\n" > docs/sub/a.txt; printf "needle-locked\n" > locked/x.txt; printf "a\0b" > bin.dat; ln -s /etc/passwd escape.link; chmod 000 locked' >/dev/null
+task aa '{"kind":"read_file","path":"sample.txt","start_line":2,"end_line":2}' | jq -e '.ok == true and .content == "2: needle-hit" and .total_lines == 2' >/dev/null
+task aa '{"kind":"find_files","glob":"*.txt"}' | jq -e '.ok == true and .partial == true and .files == ["docs/sub/a.txt","sample.txt"]' >/dev/null
+task aa '{"kind":"find_files","glob":"*"}' | jq -e '.ok == true and .partial == true and (.files | index(".env") == null and index(".git/HEAD") == null and index("node_modules/pkg/index.js") == null and index("ignored.tmp") == null)' >/dev/null
+task aa '{"kind":"find_files","path":"docs","glob":"**/*.txt"}' | jq -e '.ok == true and .files == ["docs/sub/a.txt"]' >/dev/null
+task aa '{"kind":"find_files","path":"docs/sub","glob":"*.txt"}' | jq -e '.ok == true and .files == ["docs/sub/a.txt"]' >/dev/null
+task aa '{"kind":"find_files","path":"docs","glob":"sub/*.txt"}' | jq -e '.ok == false and (.error | contains("目录请用 path"))' >/dev/null
+task aa '{"kind":"grep_search","pattern":"needle","glob":"**/*"}' | jq -e '.ok == true and .partial == true and .matches == ["docs/sub/a.txt:1:needle-sub","sample.txt:2:needle-hit"]' >/dev/null
+task aa '{"kind":"find_files","path":"locked"}' | jq -e '.ok == false' >/dev/null
+task aa '{"kind":"read_file","path":"bin.dat"}' | jq -e '.ok == false' >/dev/null
+task aa '{"kind":"read_file","path":"escape.link"}' | jq -e '.ok == false' >/dev/null
+shell_task aa 'chmod 700 locked' >/dev/null
+
 # 5b. 反复制造孤儿进程后验证 tini 正常回收，容器内无僵尸进程
 shell_task aa 'for i in 1 2 3 4 5; do (sh -c "sleep 0.05 &" &); done; sleep 0.3' >/dev/null
 test "$(shell_task aa 'python3 -c "

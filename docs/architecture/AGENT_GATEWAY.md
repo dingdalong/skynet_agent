@@ -278,7 +278,7 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 内置工具在 `tools/buildin/` 中实现并返回模型可见的 `spec`、准备动作的 `prepare` 和执行动作的 `execute`，由 `agent.tools` 静态注册并校验；新增工具修改注册列表后随服务重启生效。
 会话共享工具注册表，各自持有工作目录、权限模型和服务端工具运行时（`agent.tools.runtime`），所有调用都经 `agent.tools` 检查权限。
 
-`exec_command` 以非交互方式在隔离工作区容器中运行 bash（超时结束前台进程组并返回已有输出），`apply_patch` 在容器内直接处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页。
+`read_file` 在工作区容器进程内逐级校验符号链接并按行读取普通文本文件，`find_files` 与 `grep_search` 在无网络 Landlock 沙盒中以参数数组直接调用 `rg`（ripgrep）完成工作区文件查找与代码搜索（`glob` 仅匹配文件名并交由 `rg` 原生过滤：正向用 `--type-add want:<glob> -t want`、`!` 开头用 `--glob=!<glob>`，自动去掉开头 `**/`，其余含 `/` 报错提示目录请用 `path`，始终遵守 `.git` 与 `.gitignore`；遍历期局部无权限子目录保留已获结果并标记 `partial`）；三者均免权限审查并声明 `supports_parallel`，同轮连续只读调用受并发上限节流后并发执行并按原始顺序落盘。`exec_command` 以非交互方式在隔离工作区容器中运行 bash（超时结束前台进程组并返回已有输出），`apply_patch` 在容器内直接处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页；写与执行类工具继续独占串行执行，若任一独占步骤失败或被拒绝，则跳过同轮剩余工具调用并将结果交回模型决策。
 `common/native/agent_runtime/` 是服务端与 macOS 宿主共用的 C 核心，统一补丁、文件访问与进程监督。
 平台层的两个 Lua 绑定位于 `server/platform_sdk/native/`，将文件和进程操作接入 Skynet。
 `process_launcher` 由 `server/platform_sdk` 构建并监督进程组，在控制连接关闭时终止子进程。C 变更需重新构建和重启。

@@ -20,6 +20,10 @@ describe("Agent 工具循环检查点", function()
             }
         end
 
+        function Tools:supports_parallel()
+            return false
+        end
+
         function Tools:execute()
             effects = effects + 1
             return { ok = true, output = "已写入" }
@@ -256,6 +260,331 @@ describe("Agent 工具循环检查点", function()
         assert.is_false(request:cancel())
         assert.is_true(permission_closed)
         assert.are.equal("主请求关闭失败", request.close_error)
+    end)
+
+    it("模型请求开启 parallel_tool_calls，按 supports_parallel 共享并发与独占串行分批执行并严格保序", function()
+        -- 构造支持真正协程挂起与交替唤醒的 Skynet 调度桩，验证并发与独占顺序。
+        local pending_tasks = {}
+        local waiter_co
+        local scheduler = {
+            fork = function(fn)
+                local co = coroutine.create(fn)
+                pending_tasks[#pending_tasks + 1] = co
+            end,
+            wait = function(co)
+                waiter_co = co
+                coroutine.yield("wait")
+            end,
+            wakeup = function(co)
+                if co == waiter_co then
+                    waiter_co = nil
+                    pending_tasks[#pending_tasks + 1] = co
+                end
+            end,
+        }
+
+        local events, active, peak_active = {}, 0, 0
+        local parked = {}
+        local parallel_tools = { read_file = true, grep_search = true }
+        local ConcurrentTools = require("class")()
+        ConcurrentTools.format_model_output = require("cjson").encode
+        ConcurrentTools.cap_tool_display = function(record) return record end
+        function ConcurrentTools:ctor()
+            self.runtime = { project = function() return { workspace = "/test" } end }
+        end
+
+        function ConcurrentTools:supports_parallel(name)
+            return parallel_tools[name] == true
+        end
+
+        function ConcurrentTools:execute(call, _, _, record)
+            active = active + 1
+            if active > peak_active then peak_active = active end
+            events[#events + 1] = "start:" .. call.call_id
+            if parallel_tools[call.name] then
+                parked[call.call_id] = coroutine.running()
+                coroutine.yield("io")
+            end
+            events[#events + 1] = "end:" .. call.call_id
+            active = active - 1
+            record.status = "completed"
+            return { ok = true, id = call.call_id }
+        end
+
+        local custom_llm, custom_scope = FakeLlm.new({
+            ["agent.agent"] = false,
+            ["agent.tools"] = ConcurrentTools,
+            skynet = scheduler,
+        })
+        local seen_options
+        local round = 0
+        custom_llm.response_handler = function(_, input, _, options)
+            round = round + 1
+            if round == 1 then
+                seen_options = options
+                local batch = {
+                    { type = "function_call", call_id = "r1", name = "read_file",   arguments = '{"path":"a"}' },
+                    { type = "function_call", call_id = "r2", name = "grep_search", arguments = '{"pattern":"x"}' },
+                    { type = "function_call", call_id = "w1", name = "apply_patch", arguments = '{"patch":"p"}' },
+                    { type = "function_call", call_id = "r3", name = "read_file",   arguments = '{"path":"b"}' },
+                    { type = "function_call", call_id = "r4", name = "read_file",   arguments = '{"path":"c"}' },
+                }
+                return "", nil, { output = batch, calls = batch }
+            end
+            local ids = {}
+            for i = #input - 4, #input do
+                assert.are.equal("function_call_output", input[i].type)
+                ids[#ids + 1] = input[i].call_id
+            end
+            assert.are.same({ "r1", "r2", "w1", "r3", "r4" }, ids)
+            return "全部完成"
+        end
+
+        local recorded_ids = {}
+        local run = require("agent.run"):new()
+        run.id = "r-parallel"
+        run.owner = {
+            record = function(_, kind, data)
+                if kind == "result" then recorded_ids[#recorded_ids + 1] = data.id end
+            end,
+        }
+        local parallel_agent = require("agent.agent"):new({}, templates, {
+            workspace = "/test",
+            tools = { max_processes = 8 },
+            tool_registry = { specs = { { name = "read_file" } } },
+        })
+
+        local reply, err
+        local main_co = coroutine.create(function()
+            reply, err = parallel_agent:chat("并发读取", function() end, run)
+        end)
+        local function drain()
+            while #pending_tasks > 0 do
+                local co = table.remove(pending_tasks, 1)
+                local ok, msg = coroutine.resume(co)
+                assert(ok, msg)
+            end
+        end
+
+        assert(coroutine.resume(main_co))
+        drain()
+        -- 第一批 r1 与 r2 必须已经并发启动，且独占写工具 w1 尚未启动。
+        assert.is_not_nil(parked.r1)
+        assert.is_not_nil(parked.r2)
+        assert.are.equal(2, peak_active)
+        assert.are.same({ "start:r1", "start:r2" }, events)
+        -- 刻意逆序完成 r2 -> r1，确认结果提交顺序依然严格保持 r1, r2。
+        assert(coroutine.resume(parked.r2))
+        assert(coroutine.resume(parked.r1))
+        drain()
+        -- w1 必须在第一批结束后独占完成，随后第二批 r3 与 r4 并发启动。
+        assert.is_not_nil(parked.r3)
+        assert.is_not_nil(parked.r4)
+        assert.are.same({
+            "start:r1", "start:r2", "end:r2", "end:r1",
+            "start:w1", "end:w1",
+            "start:r3", "start:r4",
+        }, events)
+        assert(coroutine.resume(parked.r4))
+        assert(coroutine.resume(parked.r3))
+        drain()
+
+        custom_scope:restore()
+        assert.is_nil(err)
+        assert.are.equal("全部完成", reply)
+        assert.is_true(seen_options.parallel_tool_calls)
+        assert.are.same({ "r1", "r2", "w1", "r3", "r4" }, recorded_ids)
+        local display_ids = {}
+        for _, item in ipairs(run.assistant.tool_calls) do display_ids[#display_ids + 1] = item.id end
+        assert.are.same({ "r1", "r2", "w1", "r3", "r4" }, display_ids)
+    end)
+
+    it("并发只读调用受并发上限节流，且取消后不再启动排队中的调用", function()
+        local pending_tasks, waiter_co = {}, nil
+        local scheduler = {
+            fork = function(fn) pending_tasks[#pending_tasks + 1] = coroutine.create(fn) end,
+            wait = function(co)
+                waiter_co = co
+                coroutine.yield("wait")
+            end,
+            wakeup = function(co)
+                if co == waiter_co then
+                    waiter_co = nil
+                    pending_tasks[#pending_tasks + 1] = co
+                end
+            end,
+        }
+
+        local active, peak_active, started_ids = 0, 0, {}
+        local parked = {}
+        local ThrottleTools = require("class")()
+        ThrottleTools.format_model_output = require("cjson").encode
+        ThrottleTools.cap_tool_display = function(record) return record end
+        function ThrottleTools:ctor()
+            self.runtime = { project = function() return { workspace = "/test" } end }
+        end
+
+        function ThrottleTools:supports_parallel() return true end
+
+        function ThrottleTools:execute(call, _, run, record)
+            active = active + 1
+            if active > peak_active then peak_active = active end
+            started_ids[#started_ids + 1] = call.call_id
+            parked[call.call_id] = coroutine.running()
+            coroutine.yield("io")
+            active = active - 1
+            if run.cancelled then
+                record.status = "cancelled"
+                return { ok = false, error = "任务已停止" }
+            end
+            record.status = "completed"
+            return { ok = true, id = call.call_id }
+        end
+
+        local custom_llm, custom_scope = FakeLlm.new({
+            ["agent.agent"] = false,
+            ["agent.tools"] = ThrottleTools,
+            skynet = scheduler,
+        })
+        custom_llm.response_handler = function()
+            local batch = {}
+            for i = 1, 6 do
+                batch[i] = { type = "function_call", call_id = "c" .. i, name = "read_file", arguments = "{}" }
+            end
+            return "", nil, { output = batch, calls = batch }
+        end
+
+        local run = require("agent.run"):new()
+        run.id = "r-throttle"
+        local throttled_agent = require("agent.agent"):new({}, templates, {
+            workspace = "/test",
+            tools = { max_processes = 2 },
+            tool_registry = { specs = { { name = "read_file" } } },
+        })
+
+        local reply, err
+        local main_co = coroutine.create(function()
+            reply, err = throttled_agent:chat("并发节流", function() end, run)
+        end)
+        local function drain()
+            while #pending_tasks > 0 do
+                local co = table.remove(pending_tasks, 1)
+                local ok, msg = coroutine.resume(co)
+                assert(ok, msg)
+            end
+        end
+
+        assert(coroutine.resume(main_co))
+        drain()
+        -- max_processes = 2 时最多只启动 2 个并发协程。
+        assert.are.equal(2, peak_active)
+        assert.are.same({ "c1", "c2" }, started_ids)
+        -- 取消任务并结束在途协程后，排队中的 c3..c6 不再启动。
+        run.cancelled = true
+        assert(coroutine.resume(parked.c1))
+        assert(coroutine.resume(parked.c2))
+        drain()
+
+        custom_scope:restore()
+        assert.is_nil(reply)
+        assert.are.equal("llm_cancelled", err.code)
+        assert.are.equal(2, peak_active)
+        assert.are.same({ "c1", "c2" }, started_ids)
+        assert.are.equal(6, #run.assistant.tool_calls)
+        for i = 3, 6 do
+            assert.are.equal("cancelled", run.assistant.tool_calls[i].status)
+        end
+    end)
+
+    it("独占工具失败或被拒绝后跳过同轮剩余工具调用并把完整结果交回模型", function()
+        local executed = {}
+        local parallel_tools = { read_file = true }
+        local StopTools = require("class")()
+        StopTools.format_model_output = require("cjson").encode
+        StopTools.cap_tool_display = function(record) return record end
+        function StopTools:ctor()
+            self.runtime = { project = function() return { workspace = "/test" } end }
+        end
+
+        function StopTools:supports_parallel(name)
+            return parallel_tools[name] == true
+        end
+
+        function StopTools:execute(call, _, _, record)
+            executed[#executed + 1] = call.call_id
+            if call.call_id == "patch-fail" then
+                record.status = "failed"
+                record.error = "补丁上下文不匹配"
+                return { ok = false, error = "补丁上下文不匹配" }
+            end
+            if call.call_id == "exec-deny" then
+                record.status = "denied"
+                record.error = "权限模型拒绝"
+                return { ok = false, error = "权限模型拒绝" }
+            end
+            record.status = "completed"
+            return { ok = true, id = call.call_id }
+        end
+
+        local custom_llm, custom_scope = FakeLlm.new({
+            ["agent.agent"] = false,
+            ["agent.tools"] = StopTools,
+        })
+        local round = 0
+        local seen_outputs = {}
+        custom_llm.response_handler = function(_, input)
+            round = round + 1
+            if round == 1 then
+                local turn1 = {
+                    { type = "function_call", call_id = "patch-fail", name = "apply_patch",  arguments = '{"patch":"bad"}' },
+                    { type = "function_call", call_id = "git-commit", name = "exec_command", arguments = '{"cmd":"git commit"}' },
+                    { type = "function_call", call_id = "after-read", name = "read_file",    arguments = '{"path":"a.txt"}' },
+                }
+                return "", nil, { output = turn1, calls = turn1 }
+            elseif round == 2 then
+                for _, item in ipairs(input) do
+                    if item.type == "function_call_output" then
+                        seen_outputs[item.call_id] = require("cjson").decode(item.output)
+                    end
+                end
+                local turn2 = {
+                    { type = "function_call", call_id = "exec-deny",  name = "exec_command", arguments = '{"cmd":"rm -rf x"}' },
+                    { type = "function_call", call_id = "after-deny", name = "exec_command", arguments = '{"cmd":"echo done"}' },
+                }
+                return "", nil, { output = turn2, calls = turn2 }
+            end
+            for _, item in ipairs(input) do
+                if item.type == "function_call_output" then
+                    seen_outputs[item.call_id] = require("cjson").decode(item.output)
+                end
+            end
+            return "已停止后续步骤"
+        end
+
+        local run = require("agent.run"):new()
+        run.id = "r-fail-stop"
+        local guarded_agent = require("agent.agent"):new({}, templates, {
+            workspace = "/test",
+            tools = {},
+            tool_registry = { specs = { { name = "apply_patch" }, { name = "exec_command" }, { name = "read_file" } } },
+        })
+        local reply, err = guarded_agent:chat("打补丁并提交", function() end, run)
+        custom_scope:restore()
+
+        assert.is_nil(err)
+        assert.are.equal("已停止后续步骤", reply)
+        assert.are.same({ "patch-fail", "exec-deny" }, executed)
+        assert.is_false(seen_outputs["patch-fail"].ok)
+        assert.is_true(seen_outputs["git-commit"].skipped)
+        assert.matches("apply_patch", seen_outputs["git-commit"].error)
+        assert.is_true(seen_outputs["after-read"].skipped)
+        assert.is_true(seen_outputs["after-deny"].skipped)
+        assert.matches("exec_command", seen_outputs["after-deny"].error)
+        assert.are.equal("failed", run.assistant.tool_calls[1].status)
+        assert.are.equal("cancelled", run.assistant.tool_calls[2].status)
+        assert.are.equal("cancelled", run.assistant.tool_calls[3].status)
+        assert.are.equal("denied", run.assistant.tool_calls[4].status)
+        assert.are.equal("cancelled", run.assistant.tool_calls[5].status)
     end)
 
     it("Run.is_error 动态读取模块 Error 元表以兼容热更新", function()

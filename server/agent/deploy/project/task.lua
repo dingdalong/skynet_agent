@@ -7,6 +7,7 @@ local fs = require("agent_filesystem")
 local lfs = require("lfs")
 local json = require("cjson")
 local wire = require("deploy.project.wire")
+local readonly = require("deploy.project.readonly")
 local workspace = require("agent.workspace")
 
 local root = arg[1] or "/workspace"
@@ -26,6 +27,15 @@ local function run_tool(task)
     end
     if kind == "write_binary" then
         return workspace.write_binary(root, task.path, task.data_base64)
+    end
+    if kind == "read_file" then
+        return readonly.read_file(root, task)
+    end
+    if kind == "find_files" then
+        return readonly.find_files(root, task, { launcher = launcher, sandbox = sandbox, watch_stdin = true })
+    end
+    if kind == "grep_search" then
+        return readonly.grep_search(root, task, { launcher = launcher, sandbox = sandbox, watch_stdin = true })
     end
     assert(kind == "prepare_patch" or kind == "patch", "未知项目工具")
     local patch = kind == "prepare_patch" and fs.prepare_patch or fs.apply_patch
@@ -109,6 +119,9 @@ if task.kind == "shell" then
     os.exit(run_shell(task))
 else
     local ok, result = pcall(run_tool, task)
+    if ok and type(result) == "table" and result._cancelled then
+        os.exit(125)
+    end
     io.write(json.encode(ok and result or { ok = false, error = tostring(result) }))
     io.flush()
     os.exit(0)

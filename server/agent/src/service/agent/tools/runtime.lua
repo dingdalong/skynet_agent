@@ -373,6 +373,43 @@ function Runtime:write_workspace_binary(relative, base64_data, run)
     return self:project_result({ kind = "write_binary", path = relative, data_base64 = base64_data }, run)
 end
 
+---执行容器内只读工具任务（不流式透传原始 JSON，保留取消、超时与结构化业务错误）。
+---@param task table
+---@param run agent.Run
+---@param record agent.ToolCall?
+---@return table
+function Runtime:read_only_tool(task, run, record)
+    local internal = { output = "", internal = true }
+    -- 外层连接超时覆盖沙盒冷启动与容器内执行，避免冷启动慢时截断 Sandbox Manager 的真实错误；
+    -- 容器内 rg 实际搜索由 task.timeout_ms（默认 30 秒，上限 60 秒）独立收口。
+    local outer_timeout = self.config.timeout_ms or 300000
+    local request = table.copy(task)
+    request.timeout_ms = math.min(outer_timeout, task.timeout_ms or 30000)
+    local process = self:start(request, outer_timeout, run, internal)
+    if record then record.process_id = process.id end
+    while not process.done do skynet.sleep(1) end
+    local raw = process.pending
+    process.pending, process.record.output = "", ""
+    if run.cancelled then
+        if record then record.status = "cancelled" end
+        return { ok = false, error = "任务已停止" }
+    end
+    if process.sandbox_error then
+        error(Run.error("runtime_unavailable", process.sandbox_error), 0)
+    end
+    if process.timed_out then
+        return { ok = false, error = "只读工具执行超时" }
+    end
+    if process.exit_code ~= 0 or process.truncated then
+        error(Run.error("runtime_unavailable", "项目执行环境不可用"), 0)
+    end
+    local ok, result = pcall(json.decode, raw)
+    if not ok or type(result) ~= "table" then
+        error(Run.error("runtime_unavailable", "项目执行环境不可用"), 0)
+    end
+    return result
+end
+
 function Runtime:run_shell(action, run, record)
     local task = {
         kind = "shell",

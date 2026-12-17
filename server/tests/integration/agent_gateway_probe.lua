@@ -561,11 +561,17 @@ function M.run(config)
             local session = client:send_message(nil, prompt, 16000)
             local result = last(session)
             support.equal(result.status, enum.message_status.completed)
+            local exempt_tools = {
+                apply_patch = true,
+                read_file = true,
+                find_files = true,
+                grep_search = true,
+            }
             local calls, exempt_count, judged_count = {}, 0, 0
             for _, call in ipairs(result.tool_calls) do
                 assert(call.status == "completed", call.name .. " " .. call.status .. " " .. (call.error or ""))
-                if call.name == "apply_patch" then
-                    assert(call.permission_allowed == nil, "工作区内不含删除的 apply_patch 应直接免检放行")
+                if exempt_tools[call.name] then
+                    assert(call.permission_allowed == nil, call.name .. " 在工作区内应直接免检放行")
                     exempt_count = exempt_count + 1
                 else
                     assert(call.permission_allowed == true, "受审工具缺少权限允许结果")
@@ -593,7 +599,36 @@ function M.run(config)
             assert(command.output:find("dispatch-ok", 1, true), "未读到补丁内容")
             assert(command.output:find("got-done", 1, true), "未收到命令输出")
             support.equal(command.exit_code, 0)
-            print("真实模型已通过网关完成补丁与非交互命令执行")
+
+            -- 第二轮：验证只读专用工具（find_files / grep_search / read_file）在真实沙盒中免审并发工作。
+            local ro_prompt =
+                "不要使用 exec_command。先用 apply_patch 一次性创建 docs/a.txt（正文 alpha-needle）与 docs/b.txt（正文 beta-marker）；"
+                .. "完成后，在同一轮里同时并发调用 find_files（path 为 docs）、grep_search（搜索 alpha-needle）和 read_file（分别读取 docs/a.txt 与 docs/b.txt），"
+                .. "最后把读到的两个标记原样回复给我。"
+            local ro_session = client:send_message(session.id, ro_prompt, 16000)
+            local ro_result = last(ro_session)
+            support.equal(ro_result.status, enum.message_status.completed)
+            local ro_counts, ro_positions = {}, {}
+            local max_shared_group = 0
+            for _, call in ipairs(ro_result.tool_calls) do
+                assert(call.status == "completed", call.name .. " " .. call.status .. " " .. (call.error or ""))
+                assert(call.name ~= "exec_command", "只读探查不应回退到 exec_command")
+                assert(call.permission_allowed == nil, call.name .. " 只读或无删补丁应直接免检放行")
+                ro_counts[call.name] = (ro_counts[call.name] or 0) + 1
+                if call.name == "read_file" or call.name == "find_files" or call.name == "grep_search" then
+                    local pos = call.position or 0
+                    ro_positions[pos] = (ro_positions[pos] or 0) + 1
+                    if ro_positions[pos] > max_shared_group then max_shared_group = ro_positions[pos] end
+                end
+            end
+            assert((ro_counts.find_files or 0) >= 1, "缺少 find_files 调用记录")
+            assert((ro_counts.grep_search or 0) >= 1, "缺少 grep_search 调用记录")
+            assert((ro_counts.read_file or 0) >= 2, "缺少多次 read_file 调用记录")
+            assert(max_shared_group >= 2, "未观察到同轮并发只读工具调用")
+            assert(ro_result.content:find("alpha-needle", 1, true), "回复缺少 alpha-needle")
+            assert(ro_result.content:find("beta-marker", 1, true), "回复缺少 beta-marker")
+            print(string.format("真实模型已通过网关完成补丁、命令与并发只读工具执行 (max_parallel_group=%d)",
+                max_shared_group))
             return
         end
         if config.mode == "live" then

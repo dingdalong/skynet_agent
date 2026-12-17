@@ -9,6 +9,13 @@ function FakeLlm.new(overrides)
     overrides = table.copy(overrides or {})
     overrides["agent.llm.base"] = false
     overrides.log = { info = function() end, failure = function() end }
+    if overrides.skynet == nil then
+        overrides.skynet = {
+            fork = function(fn) fn() end,
+            wait = function() end,
+            wakeup = function() end,
+        }
+    end
 
     local fake = { new_configs = {}, requests = {}, new_error = nil, response_handler = nil }
     local MockClient = class()

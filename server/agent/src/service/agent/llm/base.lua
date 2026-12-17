@@ -315,6 +315,11 @@ local function stream_responses(client, input, on_text_delta, request, options, 
             if #item.arguments > 262144 then
                 return nil, Run.error("llm_tool_arguments_too_long", "模型工具参数过长")
             end
+            -- 无必填参数工具（如 find_files）在部分供应商上可能返回空串而非 "{}"，
+            -- 在响应已正常完成的前提下归一化为空 JSON 对象；半截 JSON 仍由下方校验拒绝。
+            if item.arguments:match("^%s*$") then
+                item.arguments = "{}"
+            end
             if not item.arguments:match("^%s*{") or not pcall(require("cjson").decode, item.arguments) then
                 return nil, Run.error("llm_invalid_tool_arguments", "模型工具参数不完整")
             end
