@@ -1380,7 +1380,7 @@ describe("Agent actor", () => {
             },
         ]);
 
-        const completed = session(3, 2);
+        const completed = session(3, 1);
         completed.session.messages[0].compactions = [
             {
                 position: 1,
@@ -1390,6 +1390,88 @@ describe("Agent actor", () => {
             },
         ];
         client.resource("AgentSessionUpdatedNtf", { chat_session: completed });
+        expect(
+            client.state.sessions.s1.session.messages[0].compactions,
+        ).toEqual([
+            {
+                position: 1,
+                status: "completed",
+                before_tokens: 105000,
+                after_tokens: 28000,
+            },
+        ]);
+
+        // 轮中压缩后继续收到增量文本、思考块与工具更新，compactions 须保持完好。
+        client.resource("AgentMessageDeltaNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            run_id: "r1",
+            position: 2,
+            delta: "继续回复",
+            revision: 4,
+        });
+        client.resource("AgentReasoningDeltaNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 5,
+            block: {
+                id: "think-1",
+                run_id: "r1",
+                model_id: "model1",
+                text: "分析中",
+                status: "completed",
+                position: 3,
+            },
+        });
+        client.resource("AgentToolUpdatedNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 6,
+            tool: {
+                id: "call-1",
+                name: "read_file",
+                arguments: "{}",
+                status: "completed",
+                permission_reason: "",
+                output: "ok",
+                truncated: false,
+                changed_files: [],
+                error: "",
+                process_id: "",
+                run_id: "r1",
+                working_directory: "/workspace",
+                position: 4,
+            },
+        });
+        const liveMsg = client.state.sessions.s1.session.messages[0];
+        expect(liveMsg.content).toBe("继续回复");
+        expect(liveMsg.compactions).toEqual([
+            {
+                position: 1,
+                status: "completed",
+                before_tokens: 105000,
+                after_tokens: 28000,
+            },
+        ]);
+
+        // 历史翻页响应同样保留 compactions。
+        const page = session(6, 2);
+        page.session.message_start = 0;
+        page.session.messages[0].compactions = [
+            {
+                position: 1,
+                status: "completed",
+                before_tokens: 105000,
+                after_tokens: 28000,
+            },
+        ];
+        client.command("session.history", { id: "s1", before: 0 });
+        const histId = client.pending("AgentSessionHistoryReq")!;
+        client.resource(
+            "AgentSessionHistoryRes",
+            { ret: 1, chat_session: page },
+            histId,
+        );
         expect(
             client.state.sessions.s1.session.messages[0].compactions,
         ).toEqual([

@@ -314,19 +314,19 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     end
 
     -- 检查点 1（轮开始）：追加新问题前连同新问题大小一起估算，超线则先压旧历史再追加新问题。
+    local step_attempted_compaction = false
     local step_compacted_ok = false
-    if not auto_compact_disabled and consecutive_compactions < Compaction.MAX_CONSECUTIVE then
-        local estimated = Compaction.estimate_context(
-            messages, tools_specs, self.last_input_tokens, self.last_usage_count, user_input
-        )
-        if estimated >= current_trigger_tokens() then
-            local outcome = try_compact("proactive", user_input)
-            if outcome.status == "cancelled" then
-                return nil, outcome.err or Run.error("llm_cancelled", "用户已取消生成")
-            end
-            if outcome.status == "completed" then
-                step_compacted_ok = true
-            end
+    local initial_estimated = Compaction.estimate_context(
+        messages, tools_specs, self.last_input_tokens, self.last_usage_count, user_input
+    )
+    if initial_estimated >= current_trigger_tokens() then
+        local outcome = try_compact("proactive", user_input)
+        if outcome.status == "cancelled" then
+            return nil, outcome.err or Run.error("llm_cancelled", "用户已取消生成")
+        end
+        if outcome.status == "completed" or outcome.status == "failed" then
+            step_attempted_compaction = true
+            step_compacted_ok = outcome.status == "completed"
         end
     end
 
@@ -338,8 +338,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     while true do
         -- 检查点 2（轮中）：工具结果写完后、下一次主模型请求之前检查阈值。
         if turn_has_response then
+            step_attempted_compaction = false
             step_compacted_ok = false
-            if not auto_compact_disabled and consecutive_compactions < Compaction.MAX_CONSECUTIVE then
+            if not auto_compact_disabled then
                 local estimated = Compaction.estimate_context(
                     messages, tools_specs, self.last_input_tokens, self.last_usage_count
                 )
@@ -348,8 +349,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
                     if outcome.status == "cancelled" then
                         return nil, outcome.err or Run.error("llm_cancelled", "用户已取消生成")
                     end
-                    if outcome.status == "completed" then
-                        step_compacted_ok = true
+                    if outcome.status == "completed" or outcome.status == "failed" then
+                        step_attempted_compaction = true
+                        step_compacted_ok = outcome.status == "completed"
                     end
                 end
             end
@@ -359,6 +361,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
         while true do
             run.stage = "request_model"
             local input_count = #messages
+            local req_config = self.llm.config
             local ok, value, err, resp = pcall(self.llm.stream, self.llm,
                 table.copy(messages), callbacks, run, request_options)
             local call_err = nil
@@ -371,13 +374,14 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
 
             if call_err then
                 if not run.cancelled and Compaction.is_context_overflow(call_err) then
-                    if not step_compacted_ok then
-                        step_compacted_ok = true
+                    if not step_attempted_compaction then
+                        step_attempted_compaction = true
                         local outcome = try_compact("emergency")
                         if outcome.status == "cancelled" then
                             return nil, outcome.err or Run.error("llm_cancelled", "用户已取消生成")
                         end
                         if outcome.status == "completed" then
+                            step_compacted_ok = true
                             goto retry_model_request
                         end
                     end
@@ -390,7 +394,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
                 return nil, call_err
             end
 
-            if resp and type(resp.usage) == "table" and type(resp.usage.input_tokens) == "number" then
+            -- 若流式等待期间用户切换了模型，避免旧模型的 usage 覆盖新模型的清空基线。
+            if self.llm.config == req_config and not (run and run.cancelled)
+                and resp and type(resp.usage) == "table" and type(resp.usage.input_tokens) == "number" then
                 self.last_input_tokens = resp.usage.input_tokens
                 self.last_usage_count = input_count
             end

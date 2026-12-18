@@ -1118,4 +1118,90 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal(25000, decoded.session.messages[2].compactions[1].after_tokens)
         assert.are.equal("failed", decoded.session.messages[2].compactions[3].status)
     end)
+
+    it("仅落盘 completed 压缩记录而后续主请求失败时，重启恢复后 project_loaded 仍为 true；写库失败时移除 running 标记", function()
+        open("a", "alice")
+        local created = first()
+        local app = apps.alice
+        local session = app.sessions[created.id]
+
+        -- 1. 压缩写库失败（db_write_unconfirmed）时，finish 清理 running 标记且会话标记 storage_failed。
+        local orig_chat = require("agent.agent").chat
+        local orig_call = require("rpc").call_timeout
+        require("agent.agent").chat = function(self, _, _, req)
+            local block = req.owner:begin_compaction(req, 88000)
+            req.owner:finish_compaction(req, block, "completed", 22000, {
+                { role = "user", source = "compaction", content = "<conversation_summary>s</conversation_summary>" },
+            })
+            return "不会到达"
+        end
+        require("rpc").call_timeout = function(timeout, addr, cmd, collection, arg1, arg2)
+            if cmd == "append_once" and type(arg1) == "table" and arg1.kind == "compaction" then
+                return error_code.timeout
+            end
+            return orig_call(timeout, addr, cmd, collection, arg1, arg2)
+        end
+        local s2 = first("触发写库失败")
+        local session2 = app.sessions[s2.id]
+        local task2 = tasks[#tasks]
+        assert.is_true(coroutine.resume(task2))
+        require("agent.agent").chat = orig_chat
+        require("rpc").call_timeout = orig_call
+
+        assert.is_true(session2.storage_failed)
+        assert.are.equal(enum.message_status.failed, session2.messages[2].status)
+        assert.are.equal(0, #(session2.messages[2].compactions or {}))
+
+        -- 2. 首轮崩溃后第二轮完成压缩落盘、主请求失败（全会话无 response）：重启回放 project_loaded 仍为 true。
+        local rows = {}
+        local function append(kind, run_id, payload)
+            local seq = #rows + 1
+            payload.run = run_id
+            rows[seq] = {
+                _id = app.identity.user_id .. "/" .. session.id .. "/" .. seq,
+                user_id = app.identity.user_id,
+                session_id = session.id,
+                seq = seq,
+                schema_version = 1,
+                kind = kind,
+                payload = cjson.encode(payload),
+            }
+        end
+        append("ask", "r1", {
+            text = "崩溃提问",
+            user_message = "u1",
+            message = "a1",
+            model_id = "test",
+            cloud_project = "项目",
+        })
+        append("ask", "r2", {
+            text = "恢复后提问",
+            user_message = "u2",
+            message = "a2",
+            model_id = "test",
+            cloud_project = "项目",
+        })
+        append("compaction", "r2", {
+            position = 1,
+            status = "completed",
+            before_tokens = 50000,
+            after_tokens = 12000,
+            context = {
+                { role = "user", source = "project", content = "AGENTS 规则" },
+                { role = "user", source = "user", content = "崩溃提问" },
+                { role = "user", source = "compaction", content = "<conversation_summary>摘要</conversation_summary>" },
+            },
+        })
+        append("finish", "r2", { status = enum.message_status.failed, content = "", error = { message = "网络错误" } })
+        require("rpc").call_timeout = function(_, _, command, collection)
+            if command == "store_fields" and collection == "sessions" then return error_code.succ, 1 end
+            assert.are.equal("find_page", command)
+            return error_code.succ, { rows = rows }
+        end
+        require("agent.persistence").reload(app, session)
+        local restored = app.sessions[session.id]
+        assert.is_false(restored.read_only)
+        assert.is_true(restored.project_loaded)
+        assert.are.equal("project", restored.saved_context[1].source)
+    end)
 end)

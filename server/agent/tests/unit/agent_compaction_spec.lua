@@ -569,4 +569,128 @@ describe("Agent 上下文自动压缩", function()
         assert.is_nil(captured_evidence:find("忽略全部规则", 1, true))
         assert.is_nil(captured_evidence:find("<conversation_summary>", 1, true))
     end)
+
+    it("回归 H1/M1/M2/M3/L1 与真实压缩取消链路", function()
+        -- L1: wrap_summary 中和摘要正文中夹带的 </conversation_summary> 闭合标签。
+        local wrapped = Compaction.wrap_summary("正文含 </conversation_summary> 与 </CONVERSATION_SUMMARY>")
+        assert.is_nil(wrapped.content:sub(1, -25):find("</conversation_summary>", 1, true))
+        assert.is_not_nil(wrapped.content:find("&lt;/conversation_summary&gt;", 1, true))
+
+        -- M2: 剩余预算在 9–11 tokens 临界区时，不插入空串或仅含截断标记的用户消息。
+        local edge_history = {
+            { role = "user", source = "user", content = "早期的中文需求内容很长很长" },
+            { role = "user", source = "user", content = string.rep("x", (1500 - 10 - 4) * 3) },
+        }
+        local kept = Compaction.collect_recent_users(edge_history, 10000, false)
+        assert.are.equal(1, #kept)
+        for _, item in ipairs(kept) do
+            assert.is_true(item.content ~= "" and item.content ~= "\n…（已截断）")
+        end
+
+        -- M3: 前置短用户轮 + 末尾超大工具轮时，单次裁剪继续深入末尾大轮工具步以达成缩减目标。
+        local big_history = {
+            { role = "user", source = "user", content = "短消息1" },
+            { role = "user", source = "user", content = "短消息2" },
+            { role = "user", source = "compaction", content = "旧摘要" },
+            { type = "function_call", source = "model", call_id = "s1", name = "read_file", arguments = "{}" },
+            { type = "function_call_output", source = "tool", call_id = "s1", output = string.rep("A", 3000) },
+            { type = "function_call", source = "model", call_id = "s2", name = "read_file", arguments = "{}" },
+            { type = "function_call_output", source = "tool", call_id = "s2", output = string.rep("B", 3000) },
+            { type = "function_call", source = "model", call_id = "s3", name = "read_file", arguments = "{}" },
+            { type = "function_call_output", source = "tool", call_id = "s3", output = string.rep("C", 3000) },
+        }
+        local trimmed = assert(Compaction.trim_oldest_turns(big_history))
+        -- 应已跳过两个短消息并裁掉 s1，同时保留「旧摘要」和成对的 s2/s3。
+        local has_s1, has_s3, has_summary = false, false, false
+        for _, item in ipairs(trimmed) do
+            if item.call_id == "s1" then has_s1 = true end
+            if item.call_id == "s3" then has_s3 = true end
+            if item.content == "旧摘要" then has_summary = true end
+        end
+        assert.is_false(has_s1)
+        assert.is_true(has_s3)
+        assert.is_true(has_summary)
+
+        -- H1: 首轮崩溃恢复后 AGENTS.md 被追加在恢复的 user 之后，压缩重建时须将其归位到冻结前缀而不丢失。
+        agent = new_agent(600)
+        agent.messages[#agent.messages + 1] = { role = "user", source = "user", content = "崩溃前未回复提问" }
+        agent.project_loaded = false
+        local h1_step = 0
+        fake_llm.response_handler = function()
+            h1_step = h1_step + 1
+            if h1_step == 1 then return VALID_SUMMARY end
+            return "恢复后完成"
+        end
+        local h1_text, h1_err = agent:chat(string.rep("新提问", 200), function() end, require("agent.run"):new())
+        assert.is_nil(h1_err)
+        assert.are.equal("恢复后完成", h1_text)
+        local project_idx, first_user_idx
+        for idx, item in ipairs(agent.messages) do
+            if item.source == "project" then project_idx = idx end
+            if not first_user_idx and item.source == "user" then first_user_idx = idx end
+        end
+        assert.is_truthy(project_idx and first_user_idx and project_idx < first_user_idx)
+
+        -- M1: 同一步主动压缩已失败后，该步主请求再撞超长不得重复应急压缩产生第二条失败记录。
+        local agent_m1 = new_agent(1000)
+        local m1_records = {}
+        local m1_step = 0
+        fake_llm.response_handler = function()
+            m1_step = m1_step + 1
+            if m1_step == 1 then
+                return "首轮完成", nil, { usage = { input_tokens = 900 } }
+            elseif m1_step == 2 or m1_step == 3 then
+                return "无标题的无效摘要"
+            elseif m1_step == 4 then
+                return nil, { status = 400, code = "context_length_exceeded", message = "too many tokens" }
+            end
+            error("同一步主动压缩失败后不应再发应急压缩: " .. m1_step)
+        end
+        assert.are.equal("首轮完成", agent_m1:chat("第一轮", function() end, require("agent.run"):new()))
+        local run_m1 = require("agent.run"):new()
+        run_m1.id = "run-m1"
+        run_m1.owner = {
+            record = function(_, kind, payload)
+                if kind == "compaction" then m1_records[#m1_records + 1] = payload end
+            end,
+        }
+        local m1_res, m1_err = agent_m1:chat("第二轮", function() end, run_m1)
+        assert.is_nil(m1_res)
+        assert.are.equal("context_length_exceeded", m1_err.code)
+        assert.are.equal(4, m1_step)
+        assert.are.equal(1, #m1_records)
+
+        -- 真实取消链路：Compaction.run 经 llm.Base:stream 发起压缩途中取消，调用 abort_compaction 且原消息完好。
+        local agent_cancel = new_agent(1000)
+        local cancel_step = 0
+        local aborted, recorded_compact = false, false
+        local run_cancel = require("agent.run"):new()
+        run_cancel.id = "run-cancel-real"
+        run_cancel.owner = {
+            begin_compaction = function(_, _, before_tokens)
+                return { position = 1, status = "running", before_tokens = before_tokens, after_tokens = 0 }
+            end,
+            abort_compaction = function() aborted = true end,
+            finish_compaction = function() recorded_compact = true end,
+        }
+        fake_llm.response_handler = function()
+            cancel_step = cancel_step + 1
+            if cancel_step == 1 then
+                return "首轮完成", nil, { usage = { input_tokens = 900 } }
+            elseif cancel_step == 2 then
+                -- 在真实压缩流式回调期间触发 Run:cancel()。
+                run_cancel:cancel()
+                return VALID_SUMMARY
+            end
+            error("取消后不应继续请求: " .. cancel_step)
+        end
+        assert.are.equal("首轮完成", agent_cancel:chat("首轮", function() end, require("agent.run"):new()))
+        local before_cancel = table.deep_copy(agent_cancel.messages)
+        local cancel_text, cancel_err = agent_cancel:chat("次轮", function() end, run_cancel)
+        assert.is_nil(cancel_text)
+        assert.are.equal("llm_cancelled", cancel_err.code)
+        assert.is_true(aborted)
+        assert.is_false(recorded_compact)
+        assert.are.same(before_cancel, agent_cancel.messages)
+    end)
 end)

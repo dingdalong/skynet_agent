@@ -318,6 +318,7 @@ local function apply(s, state, kind, d)
                         "压缩上下文条目无效")
                 end
                 s.saved_context = d.context
+                state.had_compaction = true
             end
             msg.compactions = msg.compactions or {}
             msg.compactions[#msg.compactions + 1] = {
@@ -420,7 +421,7 @@ local function restore_session(app, id, rows)
     end
     settle(s, state)
     close_question(s, state)
-    s.project_loaded = state.had_response == true
+    s.project_loaded = (state.had_response == true) or (state.had_compaction == true)
     if not state.message then warn(s, "当前版本无法完整读取", true) end
     if s.cloud_project then
         s.needs_workspace = not pcall(require("agent.projects").cloud, app, s.cloud_project, s.project_id)

@@ -110,8 +110,13 @@ describe("Agent 工具循环检查点", function()
                 agent:set_llm({ model = "new" })
                 assert.is_nil(agent.last_input_tokens)
                 assert.is_nil(agent.last_usage_count)
-                return tool_response()
+                local text, err, resp = tool_response()
+                resp.usage = { input_tokens = 9999 }
+                return text, err, resp
             end
+            -- 流式途中已切模型：旧模型返回的 usage 不得回写污染新模型基线。
+            assert.is_nil(agent.last_input_tokens)
+            assert.is_nil(agent.last_usage_count)
             return "切换完成"
         end
         local Tools = require("agent.tools")

@@ -25,7 +25,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field tool_calls agent.ToolCall[]?
 ---@field reasoning llm.ReasoningBlock[]?
 ---@field replies table[]?
----@field compactions table[]?
+---@field compactions agent.CompactionBlock[]?
 
 ---@class agent.session.AgentSession
 ---@field new fun(self: agent.session.AgentSession, owner: agent.App, model_id: string, existing_id: string?, cloud_project: string?): agent.session.AgentSession
@@ -451,7 +451,7 @@ end
 
 ---@param run agent.Run
 ---@param before_tokens integer
----@return table
+---@return agent.CompactionBlock
 function AgentSession:begin_compaction(run, before_tokens)
     local block = {
         position = run:next_position(),
@@ -466,7 +466,7 @@ function AgentSession:begin_compaction(run, before_tokens)
 end
 
 ---@param run agent.Run
----@param block table
+---@param block agent.CompactionBlock
 ---@param status "completed"|"failed"
 ---@param after_tokens integer
 ---@param saved_context llm.Message[]?
@@ -486,7 +486,7 @@ function AgentSession:finish_compaction(run, block, status, after_tokens, saved_
 end
 
 ---@param run agent.Run
----@param block table
+---@param block agent.CompactionBlock
 function AgentSession:abort_compaction(run, block)
     local list = run.assistant and run.assistant.compactions
     if type(list) ~= "table" then return end
