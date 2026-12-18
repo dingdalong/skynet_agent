@@ -30,6 +30,14 @@ message ChatMessage {
   repeated ToolCall tool_calls = 9;
   repeated ReasoningBlock reasoning = 10;
   repeated ReplyBlock replies = 11;
+  repeated CompactionBlock compactions = 12;
+}
+
+message CompactionBlock {
+  uint32 position = 1;
+  string status = 2;
+  uint32 before_tokens = 3;
+  uint32 after_tokens = 4;
 }
 
 message ReplyBlock {

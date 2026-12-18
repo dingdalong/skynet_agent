@@ -4,6 +4,7 @@ import type {
     AgentState,
     ChatMessage,
     ChatSession,
+    CompactionBlock,
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
@@ -477,7 +478,24 @@ export type AssistantPart =
           block: ChatMessage["reasoning"][number];
       }
     | { kind: "tools"; position: number; tools: ToolCall[] }
-    | { kind: "reply"; position: number; text: string };
+    | { kind: "reply"; position: number; text: string }
+    | { kind: "compaction"; position: number; block: CompactionBlock };
+
+export function formatCompactTokens(tokens: number): string {
+    const safe = Math.max(0, Math.round(tokens));
+    if (safe >= 10000) return `${Math.round(safe / 1000)}k`;
+    if (safe >= 1000) return `${Number((safe / 1000).toFixed(1))}k`;
+    return String(safe);
+}
+
+export function formatCompactionLabel(block: CompactionBlock): string {
+    if (block.status === "running") return "正在压缩上下文…";
+    if (block.status === "failed") return "上下文压缩失败";
+    if (block.before_tokens > 0 && block.after_tokens > 0) {
+        return `已压缩上下文（约 ${formatCompactTokens(block.before_tokens)} → ${formatCompactTokens(block.after_tokens)}）`;
+    }
+    return "已压缩上下文";
+}
 
 export function assistantParts(message: ChatMessage): AssistantPart[] {
     const parts: AssistantPart[] = message.reasoning
@@ -503,6 +521,13 @@ export function assistantParts(message: ChatMessage): AssistantPart[] {
     for (const reply of message.replies ?? []) {
         if (reply.text) parts.push({ kind: "reply", ...reply });
     }
+    for (const block of message.compactions ?? []) {
+        parts.push({
+            kind: "compaction",
+            position: block.position || 0,
+            block,
+        });
+    }
     if (!message.replies?.length && message.content) {
         parts.push({
             kind: "reply",
@@ -513,14 +538,17 @@ export function assistantParts(message: ChatMessage): AssistantPart[] {
     return parts.sort((left, right) => left.position - right.position);
 }
 
-const STEP_PART_ORDER: Record<AssistantPart["kind"], number> = {
+const STEP_PART_ORDER: Record<
+    Exclude<AssistantPart["kind"], "compaction">,
+    number
+> = {
     reasoning: 0,
     reply: 1,
     tools: 2,
 };
 
 // 模型每一步按「思考 → 说明 → 调用工具」推进；某部分不晚于上一部分时，说明已开始下一步。
-// 同一步的内容排得紧凑、步与步之间留白，读者才能看出哪段说明对应哪次工具调用。
+// 上下文压缩分隔线始终独占一步，保证上下留白清晰。
 export function assistantSteps(parts: AssistantPart[]): AssistantPart[][] {
     const steps: AssistantPart[][] = [];
     for (const part of parts) {
@@ -529,6 +557,8 @@ export function assistantSteps(parts: AssistantPart[]): AssistantPart[][] {
         if (
             step &&
             previous &&
+            part.kind !== "compaction" &&
+            previous.kind !== "compaction" &&
             STEP_PART_ORDER[part.kind] > STEP_PART_ORDER[previous.kind]
         ) {
             step.push(part);

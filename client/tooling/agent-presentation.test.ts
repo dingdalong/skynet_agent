@@ -18,6 +18,7 @@ import {
     assistantSteps,
     connectionStatusMeta,
     directoryBasename,
+    formatCompactionLabel,
     formatStorageBytes,
     groupSessionsByProject,
     isValidTimestampMs,
@@ -1176,5 +1177,125 @@ describe("agent UI presentation helpers", () => {
         expect(html).toContain("折叠补丁内容");
         expect(html).toContain('aria-expanded="true"');
         expect(html).toContain("LongPatchExample.ts");
+    });
+
+    it("orders compaction blocks as standalone steps and renders running, completed, and failed dividers", () => {
+        expect(
+            formatCompactionLabel({
+                position: 1,
+                status: "running",
+                before_tokens: 90000,
+                after_tokens: 0,
+            }),
+        ).toBe("正在压缩上下文…");
+        expect(
+            formatCompactionLabel({
+                position: 2,
+                status: "completed",
+                before_tokens: 120000,
+                after_tokens: 30000,
+            }),
+        ).toBe("已压缩上下文（约 120k → 30k）");
+        expect(
+            formatCompactionLabel({
+                position: 3,
+                status: "completed",
+                before_tokens: 2500,
+                after_tokens: 800,
+            }),
+        ).toBe("已压缩上下文（约 2.5k → 800）");
+        expect(
+            formatCompactionLabel({
+                position: 4,
+                status: "failed",
+                before_tokens: 100000,
+                after_tokens: 0,
+            }),
+        ).toBe("上下文压缩失败");
+
+        const message: ChatMessage = {
+            id: "msg-compact",
+            role: 2,
+            content: "第一步说明最终答复",
+            created_at: 1700000000000,
+            status: 2,
+            run_id: "r1",
+            error: null,
+            ret: 0,
+            reasoning: [
+                {
+                    id: "r1",
+                    run_id: "r1",
+                    model_id: "m",
+                    text: "先思考",
+                    status: "completed",
+                    position: 1,
+                },
+            ],
+            tool_calls: [makeToolCall({ id: "t1", position: 3 })],
+            replies: [
+                { position: 2, text: "第一步说明" },
+                { position: 6, text: "最终答复" },
+            ],
+            compactions: [
+                {
+                    position: 4,
+                    status: "completed",
+                    before_tokens: 120000,
+                    after_tokens: 30000,
+                },
+                {
+                    position: 5,
+                    status: "failed",
+                    before_tokens: 118000,
+                    after_tokens: 0,
+                },
+            ],
+        };
+
+        const parts = assistantParts(message);
+        expect(parts.map((part) => `${part.kind}:${part.position}`)).toEqual([
+            "reasoning:1",
+            "reply:2",
+            "tools:3",
+            "compaction:4",
+            "compaction:5",
+            "reply:6",
+        ]);
+        const steps = assistantSteps(parts);
+        expect(steps.map((step) => step.map((part) => part.kind))).toEqual([
+            ["reasoning", "reply", "tools"],
+            ["compaction"],
+            ["compaction"],
+            ["reply"],
+        ]);
+
+        const completedHtml = renderToStaticMarkup(
+            createElement(MessageRow, { message }),
+        );
+        expect(completedHtml).toContain("已压缩上下文（约 120k → 30k）");
+        expect(completedHtml).toContain("上下文压缩失败");
+
+        const runningHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: {
+                    ...message,
+                    status: 1,
+                    content: "",
+                    reasoning: [],
+                    tool_calls: [],
+                    replies: [],
+                    compactions: [
+                        {
+                            position: 1,
+                            status: "running",
+                            before_tokens: 95000,
+                            after_tokens: 0,
+                        },
+                    ],
+                },
+            }),
+        );
+        expect(runningHtml).toContain("正在压缩上下文…");
     });
 });

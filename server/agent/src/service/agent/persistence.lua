@@ -215,6 +215,7 @@ local function apply(s, state, kind, d)
             tool_calls = {},
             reasoning = {},
             replies = {},
+            compactions = {},
             error = { message = "服务中断，可发送消息继续" },
         }
         table.insert(s.messages, state.message)
@@ -303,6 +304,28 @@ local function apply(s, state, kind, d)
                 output = require("agent.tools").format_model_output(d.result),
                 source = "tool",
             })
+        elseif kind == "compaction" then
+            settle(s, state)
+            assert(d.status == "completed" or d.status == "failed", "无效的压缩状态")
+            local position = message_position(state, math.tointeger(d.position))
+            local before_tokens = math.tointeger(d.before_tokens) or 0
+            local after_tokens = math.tointeger(d.after_tokens) or 0
+            assert(before_tokens >= 0 and after_tokens >= 0, "无效的压缩 token 计数")
+            if d.status == "completed" then
+                assert(type(d.context) == "table" and #d.context > 0, "缺少压缩后上下文")
+                for _, item in ipairs(d.context) do
+                    assert(type(item) == "table" and (type(item.role) == "string" or type(item.type) == "string"),
+                        "压缩上下文条目无效")
+                end
+                s.saved_context = d.context
+            end
+            msg.compactions = msg.compactions or {}
+            msg.compactions[#msg.compactions + 1] = {
+                position = position,
+                status = d.status,
+                before_tokens = before_tokens,
+                after_tokens = after_tokens,
+            }
         elseif kind == "finish" then
             assert(d.status == enum.message_status.completed or d.status == enum.message_status.cancelled or
                 d.status == enum.message_status.failed)

@@ -11,6 +11,7 @@ import {
     ChatToolCalls,
     CodeBlock,
     Collapsible,
+    Divider,
     HStack,
     Icon,
     IconButton,
@@ -32,12 +33,14 @@ import {
 } from "@heroicons/react/24/outline";
 import type {
     ChatMessage as Message,
+    CompactionBlock,
     ReasoningBlock,
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
     assistantParts,
     assistantSteps,
+    formatCompactionLabel,
     isValidTimestampMs,
     presentToolCall,
     type AssistantPart,
@@ -57,6 +60,28 @@ const safeContent: Partial<MarkdownComponents> = {
     ),
     image: ({ alt }) => <Text>{alt || "图片"}</Text>,
 };
+
+function CompactionDivider({ block }: { block: CompactionBlock }) {
+    const running = block.status === "running";
+    const failed = block.status === "failed";
+    const label = formatCompactionLabel(block);
+    return (
+        <Divider
+            variant="subtle"
+            label={
+                <HStack gap={1.5} vAlign="center">
+                    {running && (
+                        <Spinner size="sm" aria-label="正在压缩上下文" />
+                    )}
+                    {failed && <Icon icon={XCircleIcon} size="sm" />}
+                    <Text type="supporting" color="secondary">
+                        {label}
+                    </Text>
+                </HStack>
+            }
+        />
+    );
+}
 
 function Reasoning({ block }: { block: ReasoningBlock }) {
     const [open, setOpen] = useState(false);
@@ -496,6 +521,13 @@ export function MessageRow({
                                                 <ToolCalls
                                                     key={partKey(part)}
                                                     tools={part.tools}
+                                                />
+                                            );
+                                        case "compaction":
+                                            return (
+                                                <CompactionDivider
+                                                    key={partKey(part)}
+                                                    block={part.block}
                                                 />
                                             );
                                         case "reply":

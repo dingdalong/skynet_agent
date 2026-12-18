@@ -179,6 +179,61 @@ describe("agent", function()
         }, agent.messages)
     end)
 
+    it("轮开始压缩落盘后后续主请求失败，保留压缩结果不回滚并允许原样重试", function()
+        local full_templates = {
+            base = "保持简洁",
+            compaction = "请总结对话历史。",
+        }
+        local valid_summary = table.concat({
+            "## 用户目标与要求",
+            "完成配置迁移",
+            "## 进度（已完成／进行中／卡住）",
+            "已完成第一轮检查",
+            "## 下一步",
+            "执行后续验证",
+        }, "\n")
+        local call_index = 0
+        fake_llm.response_handler = function()
+            call_index = call_index + 1
+            if call_index == 1 then
+                return "第一轮回答"
+            elseif call_index == 2 then
+                return valid_summary
+            elseif call_index == 3 then
+                return nil, "网络错误"
+            end
+            return "重试成功"
+        end
+        local agent = Agent:new({
+            api_key = "secret",
+            base_url = "https://api.deepseek.com",
+            model = "deepseek-flash",
+            context_window = 200,
+        }, full_templates)
+
+        luassert.are.equal("第一轮回答", agent:chat(string.rep("历史上下文", 60), no_text_delta))
+        local text, err = agent:chat("第二问", no_text_delta)
+        luassert.is_nil(text)
+        luassert.matches("网络错误", tostring(assert(err)))
+
+        local has_summary, has_second = false, false
+        for _, item in ipairs(agent.messages) do
+            if item.source == "compaction" then has_summary = true end
+            if item.source == "user" and item.content == "第二问" then has_second = true end
+        end
+        luassert.is_true(has_summary)
+        luassert.is_false(has_second)
+
+        text, err = agent:chat("第二问", no_text_delta)
+        luassert.is_nil(err)
+        luassert.are.equal("重试成功", text)
+        local second_count = 0
+        for _, item in ipairs(agent.messages) do
+            if item.source == "user" and item.content == "第二问" then second_count = second_count + 1 end
+        end
+        luassert.are.equal(1, second_count)
+    end)
+
     it("最后一个增量后取消也不会提交模型历史，并允许下一轮发送", function()
         local request = require("agent.run"):new()
         fake_llm.response_handler = function(_, _, on_text_delta)

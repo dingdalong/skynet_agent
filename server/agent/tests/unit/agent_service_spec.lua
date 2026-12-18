@@ -928,4 +928,194 @@ describe("Agent 应用服务、会话与持久化", function()
         local bad = request("AgentSnapshotReq", { cursor = "invalid-cursor" })
         assert.are.equal(error_code.invalid_param, bad.ret)
     end)
+
+    it("压缩中途取消移除未落盘的 running 标记，不残留压缩状态且内存与回放一致", function()
+        open("a", "alice")
+        model.yield = true
+        local orig_chat = require("agent.agent").chat
+        require("agent.agent").chat = function(self, _, _, req)
+            local block = req.owner:begin_compaction(req, 90000)
+            assert.are.equal("running", block.status)
+            assert.are.equal(1, #req.assistant.compactions)
+            coroutine.yield("compacting")
+            if req.cancelled then
+                req.owner:abort_compaction(req, block)
+                return nil, require("agent.run").error("llm_cancelled", "用户已取消生成")
+            end
+            return "不会到达"
+        end
+        local created = first()
+        local app = apps.alice
+        local session = app.sessions[created.id]
+        local run_id = session.run.id
+        -- 推进协程进入压缩阶段并停在 yield。
+        local task = tasks[#tasks]
+        local ok_step, tag = coroutine.resume(task)
+        assert.is_true(ok_step)
+        assert.are.equal("compacting", tag)
+
+        -- 压缩开始时已通过 AgentSessionUpdatedNtf 推送 running 状态。
+        local running_ntf = events[#events].args.chat_session.session.messages[2]
+        assert.are.equal(1, #running_ntf.compactions)
+        assert.are.equal("running", running_ntf.compactions[1].status)
+        assert.are.equal(90000, running_ntf.compactions[1].before_tokens)
+
+        assert.are.equal(error_code.succ,
+            request("AgentMessageCancelReq", { session_id = created.id, run_id = run_id }).ret)
+        local ok_done = coroutine.resume(task)
+        assert.is_true(ok_done)
+        require("agent.agent").chat = orig_chat
+
+        local final_msg = session.messages[2]
+        assert.are.equal(enum.message_status.cancelled, final_msg.status)
+        assert.are.equal(0, #final_msg.compactions)
+        for _, write in ipairs(db_writes) do
+            if write.cmd == "append_once" and type(write.arg1) == "table" then
+                assert.are_not.equal("compaction", write.arg1.kind)
+            end
+        end
+    end)
+
+    it("从轮开始、首步应急与一轮两次压缩记录恢复会话，不变只读且上下文逐字节一致", function()
+        open("a", "alice")
+        local created = first()
+        local app = apps.alice
+        local session = app.sessions[created.id]
+        local run1 = "run-1"
+        local run2 = "run-2"
+        local call = { type = "function_call", call_id = "tool-c", name = "read_file", arguments = "{}" }
+        local rows = {}
+        local function append(kind, run_id, payload)
+            local seq = #rows + 1
+            payload.run = run_id
+            rows[seq] = {
+                _id = app.identity.user_id .. "/" .. session.id .. "/" .. seq,
+                user_id = app.identity.user_id,
+                session_id = session.id,
+                seq = seq,
+                schema_version = 1,
+                kind = kind,
+                payload = cjson.encode(payload),
+            }
+        end
+
+        local project_rule = { role = "user", source = "project", content = "AGENTS 规则" }
+        local summary_1 = {
+            role = "user",
+            source = "compaction",
+            content =
+            "<conversation_summary>摘要1</conversation_summary>"
+        }
+        local summary_2 = {
+            role = "user",
+            source = "compaction",
+            content =
+            "<conversation_summary>摘要2</conversation_summary>"
+        }
+        local tool_output_json = cjson.encode({ ok = true, output = "文件内容" })
+
+        -- 第 1 轮完成建立基础上下文。
+        append("ask", run1, {
+            text = "问题一",
+            user_message = "u1",
+            message = "a1",
+            model_id = "test",
+            cloud_project = "项目",
+        })
+        append("response", run1, {
+            items = { project_rule, { role = "user", source = "user", content = "问题一" }, { role = "assistant", source = "model", content = "答复一" } },
+            calls = {},
+            text = "答复一",
+        })
+        append("finish", run1, { status = enum.message_status.completed, content = "答复一" })
+
+        -- 第 2 轮：先经历首步/轮开始压缩（不含「问题二」），再调工具，再经历轮中第二次压缩，最后完成。
+        append("ask", run2, {
+            text = "问题二",
+            user_message = "u2",
+            message = "a2",
+            model_id = "test",
+            cloud_project = "项目",
+        })
+        append("compaction", run2, {
+            position = 1,
+            status = "completed",
+            before_tokens = 120000,
+            after_tokens = 25000,
+            context = { project_rule, { role = "user", source = "user", content = "问题一" }, summary_1, { role = "assistant", source = "model", content = "答复一" } },
+        })
+        append("response", run2, {
+            items = { { role = "user", source = "user", content = "问题二" }, call },
+            calls = { call },
+            tool_position = 2,
+            text = "",
+        })
+        append("result", run2, {
+            id = call.call_id,
+            result = { ok = true, output = "文件内容" },
+            tool = { id = call.call_id, name = call.name, arguments = call.arguments, status = "completed", run_id = run2 },
+        })
+        local mid_context = {
+            project_rule,
+            { role = "user", source = "user", content = "问题二" },
+            summary_2,
+            call,
+            { type = "function_call_output", call_id = call.call_id, output = tool_output_json, source = "tool" },
+        }
+        append("compaction", run2, {
+            position = 3,
+            status = "completed",
+            before_tokens = 115000,
+            after_tokens = 30000,
+            context = mid_context,
+        })
+        append("compaction", run2, {
+            position = 4,
+            status = "failed",
+            before_tokens = 118000,
+            after_tokens = 0,
+        })
+        local final_reply = { role = "assistant", source = "model", content = "问题二完成" }
+        append("response", run2, {
+            items = { final_reply },
+            calls = {},
+            text = "问题二完成",
+        })
+        append("finish", run2, {
+            status = enum.message_status.completed,
+            content = "问题二完成",
+            replies = { { position = 5, text = "问题二完成" } },
+        })
+
+        require("rpc").call_timeout = function(_, _, command, collection)
+            if command == "store_fields" and collection == "sessions" then return error_code.succ, 1 end
+            assert.are.equal("find_page", command)
+            return error_code.succ, { rows = rows }
+        end
+        require("agent.persistence").reload(app, session)
+
+        local restored = app.sessions[session.id]
+        assert.is_false(restored.read_only)
+        assert.is_true(restored.project_loaded)
+        local answer2 = restored.messages[4]
+        assert.are.equal(enum.message_status.completed, answer2.status)
+        assert.are.same({
+            { position = 1, status = "completed", before_tokens = 120000, after_tokens = 25000 },
+            { position = 3, status = "completed", before_tokens = 115000, after_tokens = 30000 },
+            { position = 4, status = "failed",    before_tokens = 118000, after_tokens = 0 },
+        }, answer2.compactions)
+
+        local expected_context = table.deep_copy(mid_context)
+        expected_context[#expected_context + 1] = final_reply
+        assert.are.same(expected_context, restored.saved_context)
+
+        -- 验证 protobuf 编码包含 compactions 且可被快照正常序列化。
+        local snap = restored:snapshot()
+        local encoded = protobuf.encode("skynet.agent.v1.ChatSession", snap)
+        local decoded = protobuf.decode("skynet.agent.v1.ChatSession", encoded)
+        assert.are.equal(3, #decoded.session.messages[2].compactions)
+        assert.are.equal(120000, decoded.session.messages[2].compactions[1].before_tokens)
+        assert.are.equal(25000, decoded.session.messages[2].compactions[1].after_tokens)
+        assert.are.equal("failed", decoded.session.messages[2].compactions[3].status)
+    end)
 end)

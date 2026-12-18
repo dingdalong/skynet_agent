@@ -25,6 +25,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field tool_calls agent.ToolCall[]?
 ---@field reasoning llm.ReasoningBlock[]?
 ---@field replies table[]?
+---@field compactions table[]?
 
 ---@class agent.session.AgentSession
 ---@field new fun(self: agent.session.AgentSession, owner: agent.App, model_id: string, existing_id: string?, cloud_project: string?): agent.session.AgentSession
@@ -448,6 +449,55 @@ function AgentSession:_on_reasoning(run, block, delta)
     self:_queue_delta(run, block.position, delta, block)
 end
 
+---@param run agent.Run
+---@param before_tokens integer
+---@return table
+function AgentSession:begin_compaction(run, before_tokens)
+    local block = {
+        position = run:next_position(),
+        status = "running",
+        before_tokens = math.max(0, math.floor(before_tokens or 0)),
+        after_tokens = 0,
+    }
+    run.assistant.compactions = run.assistant.compactions or {}
+    run.assistant.compactions[#run.assistant.compactions + 1] = block
+    self:_publish()
+    return block
+end
+
+---@param run agent.Run
+---@param block table
+---@param status "completed"|"failed"
+---@param after_tokens integer
+---@param saved_context llm.Message[]?
+function AgentSession:finish_compaction(run, block, status, after_tokens, saved_context)
+    local normalized_after = math.max(0, math.floor(after_tokens or 0))
+    self:record("compaction", {
+        run = run.id,
+        position = block.position,
+        status = status,
+        before_tokens = block.before_tokens,
+        after_tokens = normalized_after,
+        context = status == "completed" and saved_context or nil,
+    })
+    block.status = status
+    block.after_tokens = normalized_after
+    self:_publish()
+end
+
+---@param run agent.Run
+---@param block table
+function AgentSession:abort_compaction(run, block)
+    local list = run.assistant and run.assistant.compactions
+    if type(list) ~= "table" then return end
+    for index = #list, 1, -1 do
+        if list[index] == block then
+            table.remove(list, index)
+            break
+        end
+    end
+end
+
 ---@param args table
 ---@return table
 function AgentSession:send_message(args)
@@ -487,7 +537,13 @@ function AgentSession:send_message(args)
         status = enum.message_status.completed,
     }
     run.assistant = {
-        id = make_id("message"), role = 2, created_at = now_ms(), reasoning = {}, tool_calls = {}, replies = {}
+        id = make_id("message"),
+        role = 2,
+        created_at = now_ms(),
+        reasoning = {},
+        tool_calls = {},
+        replies = {},
+        compactions = {},
     }
     self.messages[#self.messages + 1] = run.assistant
     run.message_id = run.assistant.id
@@ -602,15 +658,27 @@ function AgentSession:_run_request(run, text)
         assistant.status = enum.message_status.cancelled
         terminal_block_status = "cancelled"
     elseif not ok or not result then
-        run:log_failure(run.stage, ok and err or result)
+        local failure_err = ok and err or result
+        run:log_failure(run.stage, failure_err)
         assistant.status = enum.message_status.failed
         assistant.ret = error_code.call_fail
-        assistant.error = { message = "对话请求失败，请稍后重试", retryable = true }
+        local is_overflow = Run.is_error(failure_err) and failure_err.code == "context_length_exceeded"
+        assistant.error = is_overflow
+            and { message = "上下文已超出当前模型窗口，请新开会话或切换到更大窗口的模型", retryable = true }
+            or { message = "对话请求失败，请稍后重试", retryable = true }
         terminal_block_status = "failed"
     else
         assistant.status = enum.message_status.completed
         terminal_block_status = "completed"
         if not assistant.replies or #assistant.replies == 0 then assistant.content = result end
+    end
+    -- 移除未落盘的进行中压缩标记，保持内存展示与重启回放一致。
+    if type(assistant.compactions) == "table" then
+        for index = #assistant.compactions, 1, -1 do
+            if assistant.compactions[index].status == "running" then
+                table.remove(assistant.compactions, index)
+            end
+        end
     end
     for _, block in ipairs(assistant.reasoning or {}) do
         if block.status == "streaming" then

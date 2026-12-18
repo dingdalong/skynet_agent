@@ -106,7 +106,10 @@ describe("Agent 工具循环检查点", function()
             created = #fake_llm.new_configs
             seen[#seen + 1] = client.config.model or "old"
             if #seen == 1 then
+                agent.last_input_tokens, agent.last_usage_count = 8000, 3
                 agent:set_llm({ model = "new" })
+                assert.is_nil(agent.last_input_tokens)
+                assert.is_nil(agent.last_usage_count)
                 return tool_response()
             end
             return "切换完成"

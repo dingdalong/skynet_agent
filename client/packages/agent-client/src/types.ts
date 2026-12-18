@@ -39,6 +39,12 @@ export interface ReplyBlock {
     position: number;
     text: string;
 }
+export interface CompactionBlock {
+    position: number;
+    status: string;
+    before_tokens: number;
+    after_tokens: number;
+}
 export interface ChatMessage {
     id: string;
     role: number;
@@ -51,6 +57,7 @@ export interface ChatMessage {
     tool_calls: ToolCall[];
     reasoning: ReasoningBlock[];
     replies: ReplyBlock[];
+    compactions?: CompactionBlock[];
 }
 export interface ChatSession {
     cloud_project?: string;

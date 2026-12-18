@@ -1352,4 +1352,53 @@ describe("Agent actor", () => {
         });
         expect(resolveMaxMessageBytes(client.state)).toBe(20_000);
     });
+
+    it("preserves ChatMessage.compactions across AgentSessionUpdatedNtf updates", () => {
+        const s1 = session(1, 2);
+        const client = new Client();
+        client.login([s1]);
+        client.open(s1);
+
+        const running = session(2, 1);
+        running.session.messages[0].compactions = [
+            {
+                position: 1,
+                status: "running",
+                before_tokens: 105000,
+                after_tokens: 0,
+            },
+        ];
+        client.resource("AgentSessionUpdatedNtf", { chat_session: running });
+        expect(
+            client.state.sessions.s1.session.messages[0].compactions,
+        ).toEqual([
+            {
+                position: 1,
+                status: "running",
+                before_tokens: 105000,
+                after_tokens: 0,
+            },
+        ]);
+
+        const completed = session(3, 2);
+        completed.session.messages[0].compactions = [
+            {
+                position: 1,
+                status: "completed",
+                before_tokens: 105000,
+                after_tokens: 28000,
+            },
+        ];
+        client.resource("AgentSessionUpdatedNtf", { chat_session: completed });
+        expect(
+            client.state.sessions.s1.session.messages[0].compactions,
+        ).toEqual([
+            {
+                position: 1,
+                status: "completed",
+                before_tokens: 105000,
+                after_tokens: 28000,
+            },
+        ]);
+    });
 });

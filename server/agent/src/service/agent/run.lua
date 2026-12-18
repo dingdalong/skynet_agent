@@ -104,7 +104,7 @@ function Run:ctor()
     self.id = nil
     self.session_id = nil
     self.message_id = nil
-    self.assistant = { reasoning = {}, tool_calls = {}, replies = {} }
+    self.assistant = { reasoning = {}, tool_calls = {}, replies = {}, compactions = {} }
     self.owner = nil
     self.message_position = 0
     self.context_count = nil

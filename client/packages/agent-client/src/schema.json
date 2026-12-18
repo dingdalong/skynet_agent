@@ -296,6 +296,11 @@
                 },
                 "ChatMessage": {
                   "fields": {
+                    "compactions": {
+                      "id": 12,
+                      "rule": "repeated",
+                      "type": "CompactionBlock"
+                    },
                     "content": { "id": 3, "type": "string" },
                     "created_at": { "id": 4, "type": "uint64" },
                     "error": { "id": 7, "type": "ErrorInfo" },
@@ -330,6 +335,14 @@
                     "read_only": { "id": 6, "type": "bool" },
                     "recovery_notice": { "id": 5, "type": "string" },
                     "session": { "id": 1, "type": "SessionState" }
+                  }
+                },
+                "CompactionBlock": {
+                  "fields": {
+                    "after_tokens": { "id": 4, "type": "uint32" },
+                    "before_tokens": { "id": 3, "type": "uint32" },
+                    "position": { "id": 1, "type": "uint32" },
+                    "status": { "id": 2, "type": "string" }
                   }
                 },
                 "ErrorInfo": {

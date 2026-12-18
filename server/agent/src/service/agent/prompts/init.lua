@@ -5,6 +5,7 @@ local Prompts = {}
 ---@field tools string
 ---@field permissions string
 ---@field permission_judge string
+---@field compaction string?
 
 ---@class agent.PromptFacts
 ---@field workspace string
@@ -25,7 +26,7 @@ end
 ---@return agent.PromptTemplates
 function Prompts.load_templates()
     local templates = {}
-    for _, name in ipairs({ "base", "tools", "permissions", "permission_judge" }) do
+    for _, name in ipairs({ "base", "tools", "permissions", "permission_judge", "compaction" }) do
         local path = "src/service/agent/prompts/templates/" .. name .. ".md"
         local file, open_error = io.open(path, "rb")
         assert(file, "无法读取提示词模板 " .. path .. ": " .. tostring(open_error))
@@ -85,6 +86,12 @@ function Prompts.permission_messages(templates, evidence)
         { role = "system", source = "app", content = template(templates, "permission_judge") },
         { role = "user",   source = "app", content = evidence },
     }
+end
+
+---@param templates agent.PromptTemplates
+---@return string
+function Prompts.compaction_prompt(templates)
+    return template(templates, "compaction")
 end
 
 return Prompts
