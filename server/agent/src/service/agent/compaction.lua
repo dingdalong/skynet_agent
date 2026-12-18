@@ -504,7 +504,7 @@ function Compaction.run(agent, messages, opts)
                 break
             elseif kind == "overflow" then
                 final_err = value
-                if attempt.options ~= nil and trim_attempt < MAX_OVERFLOW_TRIM_RETRIES then
+                if not attempt.only_if_reason and trim_attempt < MAX_OVERFLOW_TRIM_RETRIES then
                     local trimmed = Compaction.trim_oldest_steps(working_history)
                     if trimmed then
                         working_history = trimmed
