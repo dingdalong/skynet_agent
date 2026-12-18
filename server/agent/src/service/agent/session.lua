@@ -485,19 +485,6 @@ function AgentSession:finish_compaction(run, block, status, after_tokens, saved_
     self:_publish()
 end
 
----@param run agent.Run
----@param block agent.CompactionBlock
-function AgentSession:abort_compaction(run, block)
-    local list = run.assistant and run.assistant.compactions
-    if type(list) ~= "table" then return end
-    for index = #list, 1, -1 do
-        if list[index] == block then
-            table.remove(list, index)
-            break
-        end
-    end
-end
-
 ---@param args table
 ---@return table
 function AgentSession:send_message(args)

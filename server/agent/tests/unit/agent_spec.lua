@@ -30,6 +30,7 @@ describe("agent", function()
             api_key = "secret",
             base_url = "https://api.deepseek.com",
             model = "deepseek-flash",
+            context_window = 128000,
         }
         local agent = Agent:new(llm_config, templates)
 
@@ -64,6 +65,7 @@ describe("agent", function()
             api_key = "secret",
             base_url = "https://api.deepseek.com",
             model = "deepseek-flash",
+            context_window = 128000,
         }, templates)
 
         local first_text, first_error = agent:chat("第一问", no_text_delta)
@@ -91,6 +93,7 @@ describe("agent", function()
             api_key = "first-secret",
             base_url = "https://first.example.com",
             model = "first-model",
+            context_window = 128000,
         }, templates)
         local first_text, first_error = agent:chat("第一问", no_text_delta)
         luassert.is_nil(first_error)
@@ -100,6 +103,7 @@ describe("agent", function()
             api_key = "second-secret",
             base_url = "https://second.example.com",
             model = "second-model",
+            context_window = 128000,
         }
         agent:set_llm(next_config)
         next_config.model = "mutated-model"
@@ -128,6 +132,7 @@ describe("agent", function()
             api_key = "secret",
             base_url = "https://api.deepseek.com",
             model = "deepseek-flash",
+            context_window = 128000,
         }, templates)
 
         local text, err = agent:chat("第一问", no_text_delta)
@@ -157,6 +162,7 @@ describe("agent", function()
             api_key = "secret",
             base_url = "https://api.deepseek.com",
             model = "deepseek-flash",
+            context_window = 128000,
         }, templates)
 
         local text, err = agent:chat("第一问", no_text_delta)
@@ -241,7 +247,7 @@ describe("agent", function()
             request.cancelled = true
             return "完整但已取消的回答"
         end
-        local agent = Agent:new({}, templates)
+        local agent = Agent:new({ context_window = 128000 }, templates)
         local text, err = agent:chat("取消这一轮", no_text_delta, request)
         luassert.is_nil(text)
         luassert.are.equal("llm_cancelled", err.code)
@@ -260,7 +266,11 @@ describe("agent", function()
         luassert.is_false(ok)
         luassert.matches("LLM 配置必须是 table", tostring(err))
 
-        ok, err = pcall(Agent.new, Agent, {}, "")
+        ok, err = pcall(Agent.new, Agent, {}, templates)
+        luassert.is_false(ok)
+        luassert.matches("context_window", tostring(err))
+
+        ok, err = pcall(Agent.new, Agent, { context_window = 128000 }, "")
         luassert.is_false(ok)
         luassert.matches("提示词", tostring(err))
 
@@ -268,10 +278,15 @@ describe("agent", function()
             api_key = "secret",
             base_url = "https://api.deepseek.com",
             model = "deepseek-flash",
+            context_window = 128000,
         }, templates)
         ok, err = pcall(agent.set_llm, agent, "invalid")
         luassert.is_false(ok)
         luassert.matches("LLM 配置必须是 table", tostring(err))
+
+        ok, err = pcall(agent.set_llm, agent, { model = "missing-window" })
+        luassert.is_false(ok)
+        luassert.matches("context_window", tostring(err))
 
         ok, err = pcall(agent.chat, agent, "", no_text_delta)
         luassert.is_false(ok)

@@ -37,7 +37,7 @@ describe("Agent 工具循环检查点", function()
             calls = calls + 1
             return model(calls, input)
         end
-        agent = require("agent.agent"):new({}, templates,
+        agent = require("agent.agent"):new({ context_window = 128000 }, templates,
             { workspace = "/test", tools = {}, tool_registry = { specs = {} } })
         request = require("agent.run"):new()
         request.id = "r1"
@@ -107,7 +107,7 @@ describe("Agent 工具循环检查点", function()
             seen[#seen + 1] = client.config.model or "old"
             if #seen == 1 then
                 agent.last_input_tokens, agent.last_usage_count = 8000, 3
-                agent:set_llm({ model = "new" })
+                agent:set_llm({ model = "new", context_window = 128000 })
                 assert.is_nil(agent.last_input_tokens)
                 assert.is_nil(agent.last_usage_count)
                 local text, err, resp = tool_response()
@@ -179,7 +179,7 @@ describe("Agent 工具循环检查点", function()
         assert.are.equal("次轮完成", agent:chat("次轮任务", function() end))
         assert.are.equal(1, loads)
 
-        local next_agent = require("agent.agent"):new({}, templates,
+        local next_agent = require("agent.agent"):new({ context_window = 128000 }, templates,
             { workspace = "/test", tools = {}, tool_registry = { specs = {} } })
         model = function(_, input)
             assert.is_true(has_text(input, "修改后规则"))
@@ -356,7 +356,7 @@ describe("Agent 工具循环检查点", function()
                 if kind == "result" then recorded_ids[#recorded_ids + 1] = data.id end
             end,
         }
-        local parallel_agent = require("agent.agent"):new({}, templates, {
+        local parallel_agent = require("agent.agent"):new({ context_window = 128000 }, templates, {
             workspace = "/test",
             tools = { max_processes = 8 },
             tool_registry = { specs = { { name = "read_file" } } },
@@ -464,7 +464,7 @@ describe("Agent 工具循环检查点", function()
 
         local run = require("agent.run"):new()
         run.id = "r-throttle"
-        local throttled_agent = require("agent.agent"):new({}, templates, {
+        local throttled_agent = require("agent.agent"):new({ context_window = 128000 }, templates, {
             workspace = "/test",
             tools = { max_processes = 2 },
             tool_registry = { specs = { { name = "read_file" } } },
@@ -571,7 +571,7 @@ describe("Agent 工具循环检查点", function()
 
         local run = require("agent.run"):new()
         run.id = "r-fail-stop"
-        local guarded_agent = require("agent.agent"):new({}, templates, {
+        local guarded_agent = require("agent.agent"):new({ context_window = 128000 }, templates, {
             workspace = "/test",
             tools = {},
             tool_registry = { specs = { { name = "apply_patch" }, { name = "exec_command" }, { name = "read_file" } } },

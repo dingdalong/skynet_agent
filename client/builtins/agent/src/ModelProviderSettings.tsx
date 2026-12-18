@@ -276,7 +276,7 @@ export function ModelProviderSettings({
                         <TextInput
                             label={`上下文窗口（tokens） ${i + 1}`}
                             isOptional
-                            placeholder="默认 128000"
+                            placeholder="留空使用默认值"
                             inputMode="numeric"
                             autoCapitalize="none"
                             hasAutoCorrect={false}

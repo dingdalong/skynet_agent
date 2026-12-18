@@ -4,7 +4,6 @@ local Prompts = require("agent.prompts")
 local Run = require("agent.run")
 local Tools = require("agent.tools")
 
-local DEFAULT_CONTEXT_WINDOW = 128000
 local IMAGE_TOKEN_ESTIMATE = 1500
 local USER_MESSAGE_MAX_TOKENS = 20000
 local USER_MESSAGE_WINDOW_RATIO = 0.15
@@ -23,24 +22,13 @@ local STRONGER_RETRY_NOTE = "\n\n【重要提醒】上一次回复未满足要�
     .. "请直接以纯文本按上述小节标题（至少包含「用户目标与要求」「进度」「下一步」）输出完整摘要。"
 
 local Compaction = {
-    DEFAULT_CONTEXT_WINDOW = DEFAULT_CONTEXT_WINDOW,
     IMAGE_TOKEN_ESTIMATE = IMAGE_TOKEN_ESTIMATE,
     MAX_CONSECUTIVE = MAX_CONSECUTIVE_COMPACTIONS,
 }
 
----@param context_window integer?
+---@param window integer
 ---@return integer
-function Compaction.effective_window(context_window)
-    if math.type(context_window) == "integer" and context_window > 0 then
-        return context_window
-    end
-    return DEFAULT_CONTEXT_WINDOW
-end
-
----@param context_window integer?
----@return integer
-function Compaction.trigger_tokens(context_window)
-    local window = Compaction.effective_window(context_window)
+function Compaction.trigger_tokens(window)
     local reserve = math.min(24000, math.floor(window * 0.30))
     return math.max(1, math.min(math.floor(window * 0.85), window - reserve))
 end
@@ -111,8 +99,7 @@ end
 ---@return integer
 function Compaction.estimate_tools(tools_specs)
     if type(tools_specs) ~= "table" or #tools_specs == 0 then return 0 end
-    local ok, encoded = pcall(cjson.encode, tools_specs)
-    return ok and estimate_string(encoded) or 0
+    return estimate_string(cjson.encode(tools_specs))
 end
 
 ---@param messages llm.Message[]
@@ -157,7 +144,6 @@ function Compaction.is_context_overflow(err)
     if type(err.message) ~= "string" then return false end
     local lower = err.message:lower()
     return lower:find("context_length_exceeded", 1, true) ~= nil
-        or lower:find("maximum context length", 1, true) ~= nil
         or lower:find("context length", 1, true) ~= nil
         or lower:find("prompt is too long", 1, true) ~= nil
         or lower:find("too many tokens", 1, true) ~= nil
@@ -235,11 +221,10 @@ end
 
 ---从未删减的原始可压缩历史中收集近期真实用户原话（按窗口预算从新往旧保留）。
 ---@param compactable_history llm.Message[]
----@param context_window integer?
+---@param window integer
 ---@param keep_latest_full boolean
 ---@return llm.Message[]
-function Compaction.collect_recent_users(compactable_history, context_window, keep_latest_full)
-    local window = Compaction.effective_window(context_window)
+function Compaction.collect_recent_users(compactable_history, window, keep_latest_full)
     local budget = math.min(USER_MESSAGE_MAX_TOKENS, math.floor(window * USER_MESSAGE_WINDOW_RATIO))
     local remaining = budget
     local reversed = {}
@@ -282,16 +267,15 @@ function Compaction.collect_recent_users(compactable_history, context_window, ke
     return ordered
 end
 
----将单轮拆成保持 function_call 与 function_call_output 成对的原子步骤块。
+---将历史切分为保持 function_call 与 function_call_output 成对的原子步骤单元。
 ---@param items llm.Message[]
 ---@return llm.Message[][]
-local function split_single_turn_steps(items)
+local function split_steps(items)
     local steps = {}
     local index = 1
     local count = #items
     while index <= count do
-        local current = items[index]
-        if is_model_output(current) then
+        if is_model_output(items[index]) then
             local unit = {}
             while index <= count and is_model_output(items[index]) do
                 unit[#unit + 1] = items[index]
@@ -307,7 +291,7 @@ local function split_single_turn_steps(items)
             end
             steps[#steps + 1] = unit
         else
-            steps[#steps + 1] = { current }
+            steps[#steps + 1] = { items[index] }
             index = index + 1
         end
     end
@@ -324,116 +308,54 @@ local function estimate_unit(unit)
     return total
 end
 
----在单个轮次内保留开头用户消息，按完整工具步从最旧往新裁剪至少 needed_drop tokens。
----@param turn llm.Message[]
----@param needed_drop integer
----@return llm.Message[]?
-local function trim_turn_steps(turn, needed_drop)
-    local steps = split_single_turn_steps(turn)
-    local start_drop = (steps[1] and steps[1][1] and steps[1][1].role == "user") and 2 or 1
-    if #steps - start_drop + 1 <= 1 then return nil end
-
-    local dropped = 0
-    local first_keep = start_drop
-    while first_keep < #steps and (first_keep == start_drop or dropped < needed_drop) do
-        dropped = dropped + estimate_unit(steps[first_keep])
-        first_keep = first_keep + 1
-    end
-
-    local result = {}
-    for index = 1, start_drop - 1 do
-        for _, item in ipairs(steps[index]) do
-            result[#result + 1] = item
-        end
-    end
-    for index = first_keep, #steps do
-        for _, item in ipairs(steps[index]) do
-            result[#result + 1] = item
-        end
-    end
-    return #result > 0 and #result < #turn and result or nil
+---@param unit llm.Message[]
+---@return boolean
+local function is_protected_unit(unit)
+    local src = unit[1] and unit[1].source
+    return src == "compaction" or src == "project"
 end
 
----压缩请求自身超长时，从最旧的完整轮次（或单轮内最旧完整工具步）开始成对裁剪，避免拆散工具调用对。
+---压缩请求自身超长时，按原子步骤单元从旧往新裁剪约 25%，跳过上一份摘要与项目规则。
 ---@param history llm.Message[]
 ---@return llm.Message[]?
-function Compaction.trim_oldest_turns(history)
-    if #history <= 1 then return nil end
+function Compaction.trim_oldest_steps(history)
+    local steps = split_steps(history)
+    if #steps <= 1 then return nil end
 
-    local turns = {}
-    local current = nil
-    for _, item in ipairs(history) do
-        if item.role == "user" or not current then
-            current = { item }
-            turns[#turns + 1] = current
-        else
-            current[#current + 1] = item
+    local target_drop = math.max(1, math.floor(estimate_slice(history, 1, #history) * 0.25))
+    local dropped = 0
+    local remaining = #steps
+    local removed = {}
+
+    for index, unit in ipairs(steps) do
+        if remaining <= 1 or dropped >= target_drop then break end
+        if not is_protected_unit(unit) then
+            removed[index] = true
+            remaining = remaining - 1
+            dropped = dropped + estimate_unit(unit)
         end
     end
 
-    local total_tokens = estimate_slice(history, 1, #history)
-    local target_drop = math.max(1, math.floor(total_tokens * 0.25))
-
-    if #turns > 1 then
-        local dropped = 0
-        local first_keep = 1
-        while first_keep < #turns and (first_keep == 1 or dropped < target_drop) do
-            dropped = dropped + estimate_unit(turns[first_keep])
-            first_keep = first_keep + 1
-        end
-        -- 若删完前置短轮仍远未达到缩减比例，继续裁入最后一大轮的最旧工具步，避免白耗重试次数。
-        if first_keep == #turns and dropped < target_drop then
-            local trimmed_last = trim_turn_steps(turns[#turns], target_drop - dropped)
-            if trimmed_last then return trimmed_last end
-        end
-        local result = {}
-        for index = first_keep, #turns do
-            for _, item in ipairs(turns[index]) do
+    if dropped == 0 then return nil end
+    local result = {}
+    for index, unit in ipairs(steps) do
+        if not removed[index] then
+            for _, item in ipairs(unit) do
                 result[#result + 1] = item
             end
         end
-        return #result > 0 and #result < #history and result or nil
     end
-
-    return trim_turn_steps(turns[1], target_drop)
+    return #result > 0 and #result < #history and result or nil
 end
 
----剥离行首 Markdown 标记、编号与括号，便于宽松匹配摘要核心小节标题。
----@param line string
----@return string
-local function strip_heading_prefix(line)
-    local text = line:match("^%s*(.-)%s*$") or ""
-    while true do
-        local next_text = text:gsub("^[#%*%-%+%d%.%)%[%s]+", "")
-        next_text = next_text:gsub("^、", ""):gsub("^）", ""):gsub("^【", ""):gsub("^（", "")
-        if next_text == text then break end
-        text = next_text
-    end
-    return text
-end
-
----宽松校验摘要：禁止工具调用、正文非空，且命中「目标」「进度」「下一步」三类核心小节。
+---宽松校验摘要：禁止工具调用、正文非空，且包含「目标」「进度」「下一步」三类核心词。
 ---@param text string?
 ---@param calls llm.Message[]?
 ---@return boolean, string?
 function Compaction.validate_summary(text, calls)
-    if type(calls) == "table" and #calls > 0 then
-        return false, "tool_calls"
-    end
-    if type(text) ~= "string" or not text:match("%S") then
-        return false, "empty"
-    end
-
-    local has_goal, has_progress, has_next = false, false, false
-    for line in (text .. "\n"):gmatch("([^\r\n]*)\r?\n") do
-        local head = strip_heading_prefix(line):sub(1, 48)
-        if head ~= "" then
-            if head:find("目标", 1, true) then has_goal = true end
-            if head:find("进度", 1, true) then has_progress = true end
-            if head:find("下一步", 1, true) then has_next = true end
-        end
-    end
-    if not (has_goal and has_progress and has_next) then
+    if type(calls) == "table" and #calls > 0 then return false, "tool_calls" end
+    if type(text) ~= "string" or not text:match("%S") then return false, "empty" end
+    if not (text:find("目标", 1, true) and text:find("进度", 1, true) and text:find("下一步", 1, true)) then
         return false, "missing_sections"
     end
     return true, nil
@@ -474,50 +396,6 @@ function Compaction.saved_context(messages)
         out[#out + 1] = table.deep_copy(messages[index])
     end
     return out
-end
-
----@param run agent.Run
----@param before_tokens integer
----@return agent.CompactionBlock?
-local function notify_begin(run, before_tokens)
-    local owner = run and run.owner
-    if owner and owner.begin_compaction then
-        return owner:begin_compaction(run, before_tokens)
-    end
-    return nil
-end
-
----@param run agent.Run
----@param block agent.CompactionBlock?
-local function notify_abort(run, block)
-    local owner = run and run.owner
-    if owner and owner.abort_compaction and block then
-        owner:abort_compaction(run, block)
-    end
-end
-
----@param run agent.Run
----@param block agent.CompactionBlock?
----@param status "completed"|"failed"
----@param before_tokens integer
----@param after_tokens integer
----@param new_messages llm.Message[]?
-local function persist_result(run, block, status, before_tokens, after_tokens, new_messages)
-    local owner = run and run.owner
-    if not owner then return end
-    local context = status == "completed" and new_messages and Compaction.saved_context(new_messages) or nil
-    if owner.finish_compaction and block then
-        owner:finish_compaction(run, block, status, after_tokens, context)
-    elseif owner.record then
-        owner:record("compaction", {
-            run = run.id,
-            position = block and block.position or (run.next_position and run:next_position()) or 1,
-            status = status,
-            before_tokens = before_tokens,
-            after_tokens = after_tokens,
-            context = context,
-        })
-    end
 end
 
 ---@param frozen_prefix llm.Message[]
@@ -563,7 +441,7 @@ function Compaction.run(agent, messages, opts)
         return { status = "skipped" }
     end
 
-    local window = Compaction.effective_window(agent.llm.config and agent.llm.config.context_window)
+    local window = agent.llm.config.context_window
     local before_tokens = Compaction.estimate_context(
         messages, opts.tools_specs, agent.last_input_tokens, agent.last_usage_count, opts.extra_user_input
     )
@@ -572,44 +450,37 @@ function Compaction.run(agent, messages, opts)
     local base_prompt = Prompts.compaction_prompt(agent.templates)
     local stronger_prompt = base_prompt .. STRONGER_RETRY_NOTE
 
-    local block = notify_begin(run, before_tokens)
+    local owner = run.owner
+    local block = owner and owner:begin_compaction(run, before_tokens) or nil
     local working_history = compactable_history
     local final_summary, final_response, final_err, final_reason
 
-    local function call_model(prompt_text, req_options)
-        run.stage = "compaction_request"
-        local req_input = build_request_input(frozen_prefix, working_history, prompt_text)
-        local ok, reply, err, response = pcall(agent.llm.stream, agent.llm,
-            req_input, SILENT_CALLBACKS, run, req_options)
-        if not ok then
-            local call_err = Run.is_error(reply) and reply
-                or Run.error("llm_call_failed", "压缩调用 LLM 失败: " .. tostring(reply))
-            return nil, call_err, nil
-        end
-        return reply, err, response
+    local attempts = {
+        { prompt = base_prompt,     options = opts.request_options },
+        { prompt = stronger_prompt, options = opts.request_options },
+    }
+    if opts.mode == "emergency" and opts.request_options ~= nil then
+        attempts[#attempts + 1] = { prompt = stronger_prompt, options = nil, only_if_reason = "tool_calls" }
     end
 
-    local function is_empty_error(err)
-        return Run.is_error(err) and err.code == "llm_empty_response"
-    end
-
-    ---发起单次压缩请求并统一归类结果：ok / invalid / overflow / cancelled / error。
     ---@param prompt_text string
     ---@param req_options table?
     ---@return "ok"|"invalid"|"overflow"|"cancelled"|"error", any, any
     local function run_attempt(prompt_text, req_options)
-        local reply, err, response = call_model(prompt_text, req_options)
-        if run.cancelled or (Run.is_error(err) and err.code == "llm_cancelled") then
-            return "cancelled", Run.error("llm_cancelled", "用户已取消生成"), nil
+        run.stage = "compaction_request"
+        local req_input = build_request_input(frozen_prefix, working_history, prompt_text)
+        local reply, err, response = agent.llm:stream(req_input, SILENT_CALLBACKS, run, req_options)
+        if Run.is_error(err) and err.code == "llm_cancelled" then
+            return "cancelled", err, nil
         end
         if err and Compaction.is_context_overflow(err) then
             return "overflow", err, nil
         end
-        if err and not is_empty_error(err) then
-            return "error", err, nil
-        end
-        if is_empty_error(err) then
+        if Run.is_error(err) and err.code == "llm_empty_response" then
             return "invalid", "empty", nil
+        end
+        if err then
+            return "error", err, nil
         end
         local valid, reason = Compaction.validate_summary(reply, response and response.calls)
         if valid then
@@ -618,73 +489,38 @@ function Compaction.run(agent, messages, opts)
         return "invalid", reason, nil
     end
 
-    local function try_trim(trim_attempt)
-        if trim_attempt < MAX_OVERFLOW_TRIM_RETRIES then
-            local trimmed = Compaction.trim_oldest_turns(working_history)
-            if trimmed then
-                working_history = trimmed
-                return true
-            end
-        end
-        return false
-    end
-
     for trim_attempt = 0, MAX_OVERFLOW_TRIM_RETRIES do
-        local kind, value, response = run_attempt(base_prompt, opts.request_options)
-        if kind == "cancelled" then
-            notify_abort(run, block)
-            return { status = "cancelled", err = value }
-        elseif kind == "overflow" then
-            final_err = value
-            if try_trim(trim_attempt) then goto continue_trim end
-            break
-        elseif kind == "error" then
-            final_err = value
-            break
-        elseif kind == "ok" then
-            final_summary, final_response = value, response
-            break
-        end
-
-        -- 首次不合格：保持前缀与 tools 逐字节不变，仅换加强版指令重发一次。
-        local retry_kind, retry_value, retry_response = run_attempt(stronger_prompt, opts.request_options)
-        if retry_kind == "cancelled" then
-            notify_abort(run, block)
-            return { status = "cancelled", err = retry_value }
-        elseif retry_kind == "overflow" then
-            final_err = retry_value
-            if try_trim(trim_attempt) then goto continue_trim end
-            break
-        elseif retry_kind == "error" then
-            final_err = retry_value
-            break
-        elseif retry_kind == "ok" then
-            final_summary, final_response = retry_value, retry_response
-            break
-        end
-
-        -- 仅在应急超长路径且加强版仍执意调工具时，允许最后一次临时去掉 tools 救场。
-        if opts.mode == "emergency" and retry_value == "tool_calls" and opts.request_options ~= nil then
-            local rescue_kind, rescue_value, rescue_response = run_attempt(stronger_prompt, nil)
-            if rescue_kind == "cancelled" then
-                notify_abort(run, block)
-                return { status = "cancelled", err = rescue_value }
-            elseif rescue_kind == "ok" then
-                final_summary, final_response = rescue_value, rescue_response
+        local retry_trimmed = false
+        local last_reason = nil
+        for _, attempt in ipairs(attempts) do
+            if attempt.only_if_reason and last_reason ~= attempt.only_if_reason then
                 break
-            elseif rescue_kind == "error" or rescue_kind == "overflow" then
-                final_err = rescue_value
+            end
+            local kind, value, response = run_attempt(attempt.prompt, attempt.options)
+            if kind == "cancelled" then
+                return { status = "cancelled", err = value }
+            elseif kind == "ok" then
+                final_summary, final_response = value, response
+                break
+            elseif kind == "overflow" then
+                final_err = value
+                if attempt.options ~= nil and trim_attempt < MAX_OVERFLOW_TRIM_RETRIES then
+                    local trimmed = Compaction.trim_oldest_steps(working_history)
+                    if trimmed then
+                        working_history = trimmed
+                        retry_trimmed = true
+                    end
+                end
+                break
+            elseif kind == "error" then
+                final_err = value
                 break
             else
-                final_reason = rescue_value
-                break
+                last_reason = value
+                final_reason = value
             end
         end
-
-        final_reason = retry_value
-        break
-
-        ::continue_trim::
+        if not retry_trimmed then break end
     end
 
     if not final_summary then
@@ -693,7 +529,7 @@ function Compaction.run(agent, messages, opts)
             "session=%s run=%s mode=%s before_tokens=%d reason=%s",
             tostring(run.session_id or ""), tostring(run.id or ""), opts.mode, before_tokens, reason_text)
         run.stage = "save_compaction"
-        persist_result(run, block, "failed", before_tokens, 0, nil)
+        if owner then owner:finish_compaction(run, block, "failed", 0, nil) end
         return {
             status = "failed",
             before_tokens = before_tokens,
@@ -721,7 +557,9 @@ function Compaction.run(agent, messages, opts)
         before_tokens, after_tokens, tostring(input_tokens), tostring(cached_tokens))
 
     run.stage = "save_compaction"
-    persist_result(run, block, "completed", before_tokens, after_tokens, new_messages)
+    if owner then
+        owner:finish_compaction(run, block, "completed", after_tokens, Compaction.saved_context(new_messages))
+    end
     return {
         status = "completed",
         messages = new_messages,

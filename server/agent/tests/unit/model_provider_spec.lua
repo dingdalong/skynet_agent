@@ -41,14 +41,18 @@ describe("Agent 模型服务", function()
         assert.is_true(view.api_key_configured)
         assert.is_false(Provider.admin_view(nil).api_key_configured)
         assert.has_error(function() Provider.resolve(first, "missing") end)
-        scope = Scope.new({ ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000 } } } })
+        scope = Scope.new({
+            ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000, default_context_window = 128000 } } }
+        })
         local resolved = Provider.resolve(first, "fast")
         assert.is_false(resolved.image_input)
         assert.equal(128000, resolved.context_window)
     end)
 
     it("支持校验与透传模型的 image_input 开关，缺省为 false 且拒绝非布尔值", function()
-        scope = Scope.new({ ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000 } } } })
+        scope = Scope.new({
+            ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000, default_context_window = 128000 } } }
+        })
         local args = form()
         args.models = {
             { id = "fast", name = "快速" },

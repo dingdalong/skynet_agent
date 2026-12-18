@@ -1,6 +1,5 @@
 local url = require("agent.llm.openai.url")
 local MAX_CONTEXT_WINDOW = 4000000
-local DEFAULT_CONTEXT_WINDOW = 128000
 
 ---@class agent.ModelProvider
 ---@field base_url string
@@ -10,13 +9,6 @@ local DEFAULT_CONTEXT_WINDOW = 128000
 ---@field permission_model_id string
 ---@field revision string
 local Provider = {}
-
-local function normalized_context_window(value)
-    if math.type(value) == "integer" and value > 0 and value <= MAX_CONTEXT_WINDOW then
-        return value
-    end
-    return 0
-end
 
 local function find_model(provider, id)
     for _, item in ipairs(provider and provider.models or {}) do
@@ -107,7 +99,7 @@ function Provider.public(provider)
             id = model.id,
             name = model.name,
             image_input = model.image_input == true,
-            context_window = normalized_context_window(model.context_window),
+            context_window = model.context_window or 0,
         }
     end
     return models
@@ -128,15 +120,13 @@ end
 function Provider.resolve(provider, id)
     local model = assert(find_model(provider, id), "模型不在可选清单中")
     local llm_cfg = require("etc.cfg").agent.llm
-    local configured_window = normalized_context_window(model.context_window)
-    local default_window = normalized_context_window(llm_cfg.default_context_window)
-    if default_window == 0 then default_window = DEFAULT_CONTEXT_WINDOW end
     return {
         model = id,
         base_url = provider.base_url,
         api_key = provider.api_key,
         image_input = model.image_input == true,
-        context_window = configured_window > 0 and configured_window or default_window,
+        context_window = (model.context_window and model.context_window > 0)
+            and model.context_window or llm_cfg.default_context_window,
         request_timeout_ticks = llm_cfg.request_timeout_ticks
     }
 end

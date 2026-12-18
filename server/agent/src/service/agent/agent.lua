@@ -38,11 +38,18 @@ local DEFAULT_MAX_PARALLEL_TOOLS = 4
 
 local Agent = class()
 
+---@param llm_config any
+local function assert_llm_config(llm_config)
+    assert(type(llm_config) == "table", "Agent 的 LLM 配置必须是 table")
+    assert(math.type(llm_config.context_window) == "integer" and llm_config.context_window > 0,
+        "Agent 的 LLM 配置必须提供有效的正整数 context_window")
+end
+
 ---@param llm_config llm.Config
 ---@param templates agent.PromptTemplates
 ---@param options agent.Options?
 function Agent:ctor(llm_config, templates, options)
-    assert(type(llm_config) == "table", "Agent 的 LLM 配置必须是 table")
+    assert_llm_config(llm_config)
 
     self.project_loaded = false
     self.project_label = nil
@@ -71,7 +78,7 @@ end
 ---@param llm_config llm.Config
 ---@param permission_config llm.Config?
 function Agent:set_llm(llm_config, permission_config)
-    assert(type(llm_config) == "table", "Agent 的 LLM 配置必须是 table")
+    assert_llm_config(llm_config)
     self.permission_llm_config = table.deep_copy(permission_config or llm_config)
     self.llm:set_config(llm_config)
     self.last_input_tokens = nil
@@ -267,16 +274,17 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     local consecutive_compactions = 0
 
     local function current_trigger_tokens()
-        return Compaction.trigger_tokens(self.llm.config and self.llm.config.context_window)
+        return Compaction.trigger_tokens(self.llm.config.context_window)
     end
 
     local function try_compact(mode, extra_user_input)
         local at_turn_start = not turn_has_response
         local detached_user = nil
         -- 首步尚未收到模型回复时撞上超长：先抽离新问题，按轮开始压缩旧历史后再加回，保住 has_question 校验。
-        if mode == "emergency" and at_turn_start
-            and messages[#messages] and messages[#messages].role == "user"
-            and messages[#messages].source == "user" and messages[#messages].content == user_input then
+        if mode == "emergency" and at_turn_start then
+            local tail = messages[#messages]
+            assert(tail and tail.role == "user" and tail.source == "user" and tail.content == user_input,
+                "首步应急压缩时末尾消息必须是当前用户提问")
             detached_user = table.remove(messages)
             extra_user_input = user_input
         end
@@ -299,7 +307,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
             self.last_input_tokens = nil
             self.last_usage_count = nil
             consecutive_compactions = consecutive_compactions + 1
-            if (outcome.after_tokens or 0) >= current_trigger_tokens()
+            if outcome.after_tokens >= current_trigger_tokens()
                 or consecutive_compactions >= Compaction.MAX_CONSECUTIVE then
                 auto_compact_disabled = true
             end
@@ -313,22 +321,28 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
         return outcome
     end
 
-    -- 检查点 1（轮开始）：追加新问题前连同新问题大小一起估算，超线则先压旧历史再追加新问题。
-    local step_attempted_compaction = false
-    local step_compacted_ok = false
-    local initial_estimated = Compaction.estimate_context(
-        messages, tools_specs, self.last_input_tokens, self.last_usage_count, user_input
-    )
-    if initial_estimated >= current_trigger_tokens() then
-        local outcome = try_compact("proactive", user_input)
+    ---检查点统一入口（轮开始连同新问题一起估算；轮中在工具结果写完后估算）。
+    ---@param extra_user_input string?
+    ---@return "completed"|"failed"|nil, agent.Error?
+    local function check_proactive_compaction(extra_user_input)
+        if auto_compact_disabled then return nil, nil end
+        local estimated = Compaction.estimate_context(
+            messages, tools_specs, self.last_input_tokens, self.last_usage_count, extra_user_input
+        )
+        if estimated < current_trigger_tokens() then return nil, nil end
+        local outcome = try_compact("proactive", extra_user_input)
         if outcome.status == "cancelled" then
-            return nil, outcome.err or Run.error("llm_cancelled", "用户已取消生成")
+            return nil, outcome.err
         end
         if outcome.status == "completed" or outcome.status == "failed" then
-            step_attempted_compaction = true
-            step_compacted_ok = outcome.status == "completed"
+            return outcome.status, nil
         end
+        return nil, nil
     end
+
+    -- 检查点 1（轮开始）：追加新问题前连同新问题大小一起估算，超线则先压旧历史再追加新问题。
+    local step_compaction, cancel_err = check_proactive_compaction(user_input)
+    if cancel_err then return nil, cancel_err end
 
     messages[#messages + 1] = { role = "user", content = user_input, source = "user" }
     local callbacks = {
@@ -338,23 +352,8 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     while true do
         -- 检查点 2（轮中）：工具结果写完后、下一次主模型请求之前检查阈值。
         if turn_has_response then
-            step_attempted_compaction = false
-            step_compacted_ok = false
-            if not auto_compact_disabled then
-                local estimated = Compaction.estimate_context(
-                    messages, tools_specs, self.last_input_tokens, self.last_usage_count
-                )
-                if estimated >= current_trigger_tokens() then
-                    local outcome = try_compact("proactive")
-                    if outcome.status == "cancelled" then
-                        return nil, outcome.err or Run.error("llm_cancelled", "用户已取消生成")
-                    end
-                    if outcome.status == "completed" or outcome.status == "failed" then
-                        step_attempted_compaction = true
-                        step_compacted_ok = outcome.status == "completed"
-                    end
-                end
-            end
+            step_compaction, cancel_err = check_proactive_compaction(nil)
+            if cancel_err then return nil, cancel_err end
         end
 
         local reply, response
@@ -362,26 +361,17 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
             run.stage = "request_model"
             local input_count = #messages
             local req_config = self.llm.config
-            local ok, value, err, resp = pcall(self.llm.stream, self.llm,
-                table.copy(messages), callbacks, run, request_options)
-            local call_err = nil
-            if not ok then
-                call_err = Run.is_error(value) and value
-                    or Run.error("llm_call_failed", "调用 LLM 失败: " .. tostring(value))
-            elseif value == nil then
-                call_err = err or Run.error("llm_request_failed", "LLM 请求失败")
-            end
-
-            if call_err then
+            local value, err, resp = self.llm:stream(table.copy(messages), callbacks, run, request_options)
+            if value == nil then
+                local call_err = err or Run.error("llm_request_failed", "LLM 请求失败")
                 if not run.cancelled and Compaction.is_context_overflow(call_err) then
-                    if not step_attempted_compaction then
-                        step_attempted_compaction = true
+                    if not step_compaction then
                         local outcome = try_compact("emergency")
                         if outcome.status == "cancelled" then
-                            return nil, outcome.err or Run.error("llm_cancelled", "用户已取消生成")
+                            return nil, outcome.err
                         end
-                        if outcome.status == "completed" then
-                            step_compacted_ok = true
+                        step_compaction = outcome.status == "completed" and "completed" or "failed"
+                        if step_compaction == "completed" then
                             goto retry_model_request
                         end
                     end
@@ -395,7 +385,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
             end
 
             -- 若流式等待期间用户切换了模型，避免旧模型的 usage 覆盖新模型的清空基线。
-            if self.llm.config == req_config and not (run and run.cancelled)
+            if self.llm.config == req_config and not run.cancelled
                 and resp and type(resp.usage) == "table" and type(resp.usage.input_tokens) == "number" then
                 self.last_input_tokens = resp.usage.input_tokens
                 self.last_usage_count = input_count
@@ -404,10 +394,10 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
             break
             ::retry_model_request::
         end
-        if run and run.cancelled then
+        if run.cancelled then
             return nil, Run.error("llm_cancelled", "用户已取消生成")
         end
-        if not step_compacted_ok then
+        if step_compaction ~= "completed" then
             consecutive_compactions = 0
         end
         run.stage = "process_response"

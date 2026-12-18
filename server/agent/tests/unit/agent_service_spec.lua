@@ -110,7 +110,7 @@ describe("Agent 应用服务、会话与持久化", function()
             ["etc.cfg"] = {
                 agent = {
                     storage_limit_mib = 5120,
-                    llm = { request_timeout_ticks = 100 },
+                    llm = { request_timeout_ticks = 100, default_context_window = 128000 },
                     project_instructions_max_bytes = 32768,
                     tools = { workspace_root = "/test" },
                     permission = {},
@@ -939,7 +939,6 @@ describe("Agent 应用服务、会话与持久化", function()
             assert.are.equal(1, #req.assistant.compactions)
             coroutine.yield("compacting")
             if req.cancelled then
-                req.owner:abort_compaction(req, block)
                 return nil, require("agent.run").error("llm_cancelled", "用户已取消生成")
             end
             return "不会到达"

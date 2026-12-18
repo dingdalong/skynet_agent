@@ -90,6 +90,35 @@ describe("Agent 上下文自动压缩", function()
         scope:restore()
     end)
 
+    local function make_owner(recorded)
+        return {
+            record = function(_, kind, payload)
+                recorded[#recorded + 1] = { kind = kind, payload = payload }
+            end,
+            begin_compaction = function(_, run_obj, before_tokens)
+                return {
+                    position = run_obj:next_position(),
+                    status = "running",
+                    before_tokens = before_tokens,
+                    after_tokens = 0,
+                }
+            end,
+            finish_compaction = function(_, run_obj, block, status, after_tokens, saved_context)
+                recorded[#recorded + 1] = {
+                    kind = "compaction",
+                    payload = {
+                        run = run_obj.id,
+                        position = block.position,
+                        status = status,
+                        before_tokens = block.before_tokens,
+                        after_tokens = after_tokens,
+                        context = saved_context,
+                    },
+                }
+            end,
+        }
+    end
+
     local function new_agent(context_window)
         return require("agent.agent"):new({
             api_key = "secret",
@@ -335,11 +364,7 @@ describe("Agent 上下文自动压缩", function()
         assert.are.equal("第一轮", agent2:chat("问题一", function() end, require("agent.run"):new()))
         local run_fail = require("agent.run"):new()
         run_fail.id = "run-fail-compact"
-        run_fail.owner = {
-            record = function(_, kind, payload)
-                recorded[#recorded + 1] = { kind = kind, payload = payload }
-            end,
-        }
+        run_fail.owner = make_owner(recorded)
         assert.are.equal("照常回答完成", agent2:chat("问题二", function() end, run_fail))
         assert.are.equal(5, step2)
         local fail_compaction
@@ -391,11 +416,7 @@ describe("Agent 上下文自动压缩", function()
         assert.are.equal("首轮回复", agent:chat("第一轮提问", function() end, require("agent.run"):new()))
         local run2 = require("agent.run"):new()
         run2.id = "run-emergency"
-        run2.owner = {
-            record = function(_, kind, payload)
-                recorded[#recorded + 1] = { kind = kind, payload = payload }
-            end,
-        }
+        run2.owner = make_owner(recorded)
         assert.are.equal("应急救场成功", agent:chat("第二轮提问", function() end, run2))
         assert.are.equal(6, step)
         assert.are.same({}, executed_calls)
@@ -414,24 +435,25 @@ describe("Agent 上下文自动压缩", function()
         assert.is_true(has_question)
     end)
 
-    it("压缩请求自身超长时先收集原始近期用户原话，再按最旧整轮成对删除最多重试 2 次", function()
+    it("压缩请求自身超长时先收集原始近期用户原话，再按步骤单元裁剪并保护上一份摘要", function()
         agent = new_agent(200000)
-        -- 预先注入多轮历史（含成对工具调用），确保原始最早需求被提前收集。
+        -- 预先注入带上一份摘要的跨轮历史（含成对工具调用），确保超长裁剪跳过旧摘要并保住原始最早需求。
         agent.messages[#agent.messages + 1] = { role = "user", source = "user", content = "最早需求A" }
+        agent.messages[#agent.messages + 1] = Compaction.wrap_summary(
+            "## 用户目标与要求\n保留关键决定X\n## 进度\n已完成A\n## 下一步\n推进B"
+        )
         agent.messages[#agent.messages + 1] = {
             type = "function_call",
             source = "model",
             call_id = "t1",
-            name =
-            "read_file",
+            name = "read_file",
             arguments = "{}"
         }
         agent.messages[#agent.messages + 1] = {
             type = "function_call_output",
             source = "tool",
             call_id = "t1",
-            output =
-                string.rep("x", 300)
+            output = string.rep("x", 600)
         }
         agent.messages[#agent.messages + 1] = { role = "assistant", source = "model", content = "完成A" }
         agent.messages[#agent.messages + 1] = { role = "user", source = "user", content = "中期需求B" }
@@ -449,11 +471,16 @@ describe("Agent 上下文自动压缩", function()
                 -- 第一次压缩请求报超长。
                 return nil, { status = 400, code = "context_length_exceeded", message = "too many tokens" }
             elseif step == 3 then
-                -- 裁剪最旧整轮（含 t1 与其输出成对删去）后重试成功。
+                -- 裁剪最旧步骤（含 t1 与其输出成对删去），同时跳过保护上一份摘要！
+                local saw_prev_summary = false
                 for _, item in ipairs(input) do
                     assert.is_not.equal("最早需求A", item.content)
                     assert.is_not.equal("t1", item.call_id)
+                    if type(item.content) == "string" and item.content:find("保留关键决定X", 1, true) then
+                        saw_prev_summary = true
+                    end
                 end
+                assert.is_true(saw_prev_summary)
                 return VALID_SUMMARY
             elseif step == 4 then
                 -- 重建上下文时应保留裁剪前收集的「最早需求A」「中期需求B」「最新需求C」。
@@ -587,29 +614,31 @@ describe("Agent 上下文自动压缩", function()
             assert.is_true(item.content ~= "" and item.content ~= "\n…（已截断）")
         end
 
-        -- M3: 前置短用户轮 + 末尾超大工具轮时，单次裁剪继续深入末尾大轮工具步以达成缩减目标。
-        local big_history = {
-            { role = "user", source = "user", content = "短消息1" },
-            { role = "user", source = "user", content = "短消息2" },
-            { role = "user", source = "compaction", content = "旧摘要" },
+        -- M3 + 跨轮保摘要：压缩请求超长裁剪时，即使上一份摘要夹在多轮历史中，也必须跳过保护、不删旧摘要。
+        local multi_turn_history = {
+            { role = "user", source = "user", content = "早期用户原话1" },
+            { role = "user", source = "compaction", content = "<conversation_summary>上一份关键摘要</conversation_summary>" },
             { type = "function_call", source = "model", call_id = "s1", name = "read_file", arguments = "{}" },
             { type = "function_call_output", source = "tool", call_id = "s1", output = string.rep("A", 3000) },
+            { role = "user", source = "user", content = "中段提问2" },
+            { role = "assistant", source = "model", content = string.rep("M", 1200) },
+            { role = "user", source = "user", content = "最新提问3" },
             { type = "function_call", source = "model", call_id = "s2", name = "read_file", arguments = "{}" },
             { type = "function_call_output", source = "tool", call_id = "s2", output = string.rep("B", 3000) },
-            { type = "function_call", source = "model", call_id = "s3", name = "read_file", arguments = "{}" },
-            { type = "function_call_output", source = "tool", call_id = "s3", output = string.rep("C", 3000) },
         }
-        local trimmed = assert(Compaction.trim_oldest_turns(big_history))
-        -- 应已跳过两个短消息并裁掉 s1，同时保留「旧摘要」和成对的 s2/s3。
-        local has_s1, has_s3, has_summary = false, false, false
+        local trimmed = assert(Compaction.trim_oldest_steps(multi_turn_history))
+        -- 应已删掉早期用户消息与最旧工具步 s1，同时跨轮完整保留「上一份关键摘要」和后续步骤 s2。
+        local has_s1, has_s2, has_prev_summary = false, false, false
         for _, item in ipairs(trimmed) do
             if item.call_id == "s1" then has_s1 = true end
-            if item.call_id == "s3" then has_s3 = true end
-            if item.content == "旧摘要" then has_summary = true end
+            if item.call_id == "s2" then has_s2 = true end
+            if item.source == "compaction" and item.content:find("上一份关键摘要", 1, true) then
+                has_prev_summary = true
+            end
         end
         assert.is_false(has_s1)
-        assert.is_true(has_s3)
-        assert.is_true(has_summary)
+        assert.is_true(has_s2)
+        assert.is_true(has_prev_summary)
 
         -- H1: 首轮崩溃恢复后 AGENTS.md 被追加在恢复的 user 之后，压缩重建时须将其归位到冻结前缀而不丢失。
         agent = new_agent(600)
@@ -649,28 +678,28 @@ describe("Agent 上下文自动压缩", function()
         assert.are.equal("首轮完成", agent_m1:chat("第一轮", function() end, require("agent.run"):new()))
         local run_m1 = require("agent.run"):new()
         run_m1.id = "run-m1"
-        run_m1.owner = {
-            record = function(_, kind, payload)
-                if kind == "compaction" then m1_records[#m1_records + 1] = payload end
-            end,
-        }
+        run_m1.owner = make_owner(m1_records)
         local m1_res, m1_err = agent_m1:chat("第二轮", function() end, run_m1)
         assert.is_nil(m1_res)
         assert.are.equal("context_length_exceeded", m1_err.code)
         assert.are.equal(4, m1_step)
-        assert.are.equal(1, #m1_records)
+        local m1_compactions = 0
+        for _, entry in ipairs(m1_records) do
+            if entry.kind == "compaction" then m1_compactions = m1_compactions + 1 end
+        end
+        assert.are.equal(1, m1_compactions)
 
-        -- 真实取消链路：Compaction.run 经 llm.Base:stream 发起压缩途中取消，调用 abort_compaction 且原消息完好。
+        -- 真实取消链路：Compaction.run 经 llm.Base:stream 发起压缩途中取消，不调用 finish_compaction 且原消息完好。
         local agent_cancel = new_agent(1000)
         local cancel_step = 0
-        local aborted, recorded_compact = false, false
+        local began_compact, recorded_compact = false, false
         local run_cancel = require("agent.run"):new()
         run_cancel.id = "run-cancel-real"
         run_cancel.owner = {
             begin_compaction = function(_, _, before_tokens)
+                began_compact = true
                 return { position = 1, status = "running", before_tokens = before_tokens, after_tokens = 0 }
             end,
-            abort_compaction = function() aborted = true end,
             finish_compaction = function() recorded_compact = true end,
         }
         fake_llm.response_handler = function()
@@ -678,7 +707,6 @@ describe("Agent 上下文自动压缩", function()
             if cancel_step == 1 then
                 return "首轮完成", nil, { usage = { input_tokens = 900 } }
             elseif cancel_step == 2 then
-                -- 在真实压缩流式回调期间触发 Run:cancel()。
                 run_cancel:cancel()
                 return VALID_SUMMARY
             end
@@ -689,7 +717,7 @@ describe("Agent 上下文自动压缩", function()
         local cancel_text, cancel_err = agent_cancel:chat("次轮", function() end, run_cancel)
         assert.is_nil(cancel_text)
         assert.are.equal("llm_cancelled", cancel_err.code)
-        assert.is_true(aborted)
+        assert.is_true(began_compact)
         assert.is_false(recorded_compact)
         assert.are.same(before_cancel, agent_cancel.messages)
     end)
