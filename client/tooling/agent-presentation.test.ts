@@ -4,6 +4,7 @@ import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
 import {
     initialModelRows,
     ModelProviderSettings,
+    parseContextWindow,
     serializeModelOptions,
 } from "../builtins/agent/src/ModelProviderSettings";
 import { describe, expect, it } from "vitest";
@@ -970,26 +971,71 @@ describe("agent UI presentation helpers", () => {
         expect(grep.detailCode?.title).toBe("搜索代码");
     });
 
-    it("renders and serializes model image_input switches with false default", () => {
+    it("renders and serializes model image_input switches and context_window values", () => {
         const rows = initialModelRows([
             { id: "text-only", name: "纯文本" },
-            { id: "vision", name: "视觉模型", image_input: true },
+            {
+                id: "vision",
+                name: "视觉模型",
+                image_input: true,
+                context_window: 200000,
+            },
         ]);
         expect(rows).toEqual([
-            { id: "text-only", name: "纯文本", image_input: false, row: 0 },
-            { id: "vision", name: "视觉模型", image_input: true, row: 1 },
+            {
+                id: "text-only",
+                name: "纯文本",
+                image_input: false,
+                context_window: "",
+                row: 0,
+            },
+            {
+                id: "vision",
+                name: "视觉模型",
+                image_input: true,
+                context_window: "200000",
+                row: 1,
+            },
         ]);
         expect(initialModelRows([])).toEqual([
-            { id: "", name: "", image_input: false, row: 0 },
+            {
+                id: "",
+                name: "",
+                image_input: false,
+                context_window: "",
+                row: 0,
+            },
         ]);
 
         const toggled = rows.map((row) =>
-            row.row === 0 ? { ...row, image_input: true } : row,
+            row.row === 0
+                ? { ...row, image_input: true, context_window: "400000" }
+                : row,
         );
         expect(serializeModelOptions(toggled)).toEqual([
-            { id: "text-only", name: "纯文本", image_input: true },
-            { id: "vision", name: "视觉模型", image_input: true },
+            {
+                id: "text-only",
+                name: "纯文本",
+                image_input: true,
+                context_window: 400000,
+            },
+            {
+                id: "vision",
+                name: "视觉模型",
+                image_input: true,
+                context_window: 200000,
+            },
         ]);
+
+        expect(parseContextWindow("")).toBe(0);
+        expect(parseContextWindow("  ")).toBe(0);
+        expect(parseContextWindow("128000")).toBe(128000);
+        expect(parseContextWindow("4000000")).toBe(4000000);
+        expect(parseContextWindow("0")).toBeNull();
+        expect(parseContextWindow("-10")).toBeNull();
+        expect(parseContextWindow("12.5")).toBeNull();
+        expect(parseContextWindow("4000001")).toBeNull();
+        expect(parseContextWindow("abc")).toBeNull();
 
         const html = renderToStaticMarkup(
             createElement(ModelProviderSettings, {
@@ -998,8 +1044,18 @@ describe("agent UI presentation helpers", () => {
                     base_url: "https://example.org/v1",
                     api_key_configured: true,
                     models: [
-                        { id: "text-only", name: "纯文本", image_input: false },
-                        { id: "vision", name: "视觉模型", image_input: true },
+                        {
+                            id: "text-only",
+                            name: "纯文本",
+                            image_input: false,
+                            context_window: 0,
+                        },
+                        {
+                            id: "vision",
+                            name: "视觉模型",
+                            image_input: true,
+                            context_window: 200000,
+                        },
                     ],
                     default_model_id: "text-only",
                     permission_model_id: "",
@@ -1009,6 +1065,8 @@ describe("agent UI presentation helpers", () => {
             }),
         );
         expect(html).toContain("支持图片输入");
+        expect(html).toContain("上下文窗口（tokens）");
+        expect(html).toContain('value="200000"');
         const checkedMatches = html.match(/type="checkbox"[^>]*checked/g) ?? [];
         expect(checkedMatches).toHaveLength(1);
     });

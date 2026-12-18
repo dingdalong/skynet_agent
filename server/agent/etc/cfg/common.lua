@@ -22,6 +22,7 @@ defaults.agent = {
     session_title_length = 24,
     llm = {
         request_timeout_ticks = 12000,
+        default_context_window = 128000,
     },
 }
 

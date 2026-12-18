@@ -31,8 +31,8 @@ describe("Agent 模型服务", function()
         assert.is_nil(Provider.validate(args, first))
         first.models[1].internal = "private metadata"
         assert.same({
-            { id = "fast", name = "快速", image_input = false },
-            { id = "review", name = "复核", image_input = false },
+            { id = "fast", name = "快速", image_input = false, context_window = 0 },
+            { id = "review", name = "复核", image_input = false, context_window = 0 },
         }, Provider.public(first))
         assert.same({}, Provider.public(nil))
         local view = Provider.admin_view(first)
@@ -42,7 +42,9 @@ describe("Agent 模型服务", function()
         assert.is_false(Provider.admin_view(nil).api_key_configured)
         assert.has_error(function() Provider.resolve(first, "missing") end)
         scope = Scope.new({ ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000 } } } })
-        assert.is_false(Provider.resolve(first, "fast").image_input)
+        local resolved = Provider.resolve(first, "fast")
+        assert.is_false(resolved.image_input)
+        assert.equal(128000, resolved.context_window)
     end)
 
     it("支持校验与透传模型的 image_input 开关，缺省为 false 且拒绝非布尔值", function()
@@ -54,8 +56,8 @@ describe("Agent 模型服务", function()
         }
         local validated = assert(Provider.validate(args))
         assert.same({
-            { id = "fast", name = "快速", image_input = false },
-            { id = "review", name = "复核", image_input = true },
+            { id = "fast", name = "快速", image_input = false, context_window = 0 },
+            { id = "review", name = "复核", image_input = true, context_window = 0 },
         }, validated.models)
         assert.same(validated.models, Provider.public(validated))
         assert.same(validated.models, Provider.admin_view(validated).models)
@@ -65,6 +67,49 @@ describe("Agent 模型服务", function()
         for _, bad in ipairs({ "true", 1, 0, {} }) do
             local invalid = form()
             invalid.models[1].image_input = bad
+            assert.is_nil(Provider.validate(invalid))
+        end
+    end)
+
+    it("支持校验与透传模型的 context_window，兼容存量无该字段记录并回退默认窗口", function()
+        scope = Scope.new({
+            ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000, default_context_window = 200000 } } }
+        })
+        local args = form()
+        args.permission_model_id = ""
+        args.models = {
+            { id = "fast", name = "快速" },
+            { id = "zero", name = "默认", context_window = 0 },
+            { id = "large", name = "大窗口", context_window = 400000 },
+        }
+        local validated = assert(Provider.validate(args))
+        assert.same({
+            { id = "fast", name = "快速", image_input = false, context_window = 0 },
+            { id = "zero", name = "默认", image_input = false, context_window = 0 },
+            { id = "large", name = "大窗口", image_input = false, context_window = 400000 },
+        }, validated.models)
+        assert.same(validated.models, Provider.public(validated))
+        assert.equal(200000, Provider.resolve(validated, "fast").context_window)
+        assert.equal(200000, Provider.resolve(validated, "zero").context_window)
+        assert.equal(400000, Provider.resolve(validated, "large").context_window)
+
+        -- 兼容存量 MongoDB 中无 context_window 字段的记录。
+        local legacy = {
+            base_url = "https://model.example/v1",
+            api_key = "fixture-key",
+            models = { { id = "fast", name = "快速", image_input = false } },
+            default_model_id = "fast",
+            permission_model_id = "",
+            revision = "rev-legacy",
+        }
+        assert.same({
+            { id = "fast", name = "快速", image_input = false, context_window = 0 },
+        }, Provider.public(legacy))
+        assert.equal(200000, Provider.resolve(legacy, "fast").context_window)
+
+        for _, bad in ipairs({ -1, 1.5, 4000001, "128000", true, {} }) do
+            local invalid = form()
+            invalid.models[1].context_window = bad
             assert.is_nil(Provider.validate(invalid))
         end
     end)

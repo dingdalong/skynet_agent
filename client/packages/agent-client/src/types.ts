@@ -74,6 +74,7 @@ export interface ModelOption {
     id: string;
     name: string;
     image_input?: boolean;
+    context_window?: number;
 }
 export interface AgentModelProvider {
     revision: string;

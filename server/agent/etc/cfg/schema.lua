@@ -52,6 +52,7 @@ function Schema.validate(config, loader)
     loader.integer_field(permission.timeout_ticks, "agent.permission.timeout_ticks", 1, 12000)
     local llm = loader.table_field(agent.llm, "agent.llm")
     loader.integer_field(llm.request_timeout_ticks, "agent.llm.request_timeout_ticks", 1)
+    loader.integer_field(llm.default_context_window, "agent.llm.default_context_window", 1, 4000000)
 end
 
 return Schema

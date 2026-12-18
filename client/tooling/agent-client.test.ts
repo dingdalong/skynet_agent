@@ -178,8 +178,18 @@ describe("Agent client lifecycle and projects", () => {
             base_url: "https://example.org",
             api_key: "test-only-key",
             models: [
-                { id: "fast", name: "快速", image_input: false },
-                { id: "vision", name: "视觉", image_input: true },
+                {
+                    id: "fast",
+                    name: "快速",
+                    image_input: false,
+                    context_window: 0,
+                },
+                {
+                    id: "vision",
+                    name: "视觉",
+                    image_input: true,
+                    context_window: 200000,
+                },
             ],
             default_model_id: "fast",
             permission_model_id: "",
@@ -187,8 +197,18 @@ describe("Agent client lifecycle and projects", () => {
         load();
         get({ ...request, api_key: undefined });
         expect(client.state.modelProvider.settings?.models).toEqual([
-            { id: "fast", name: "快速", image_input: false },
-            { id: "vision", name: "视觉", image_input: true },
+            {
+                id: "fast",
+                name: "快速",
+                image_input: false,
+                context_window: 0,
+            },
+            {
+                id: "vision",
+                name: "视觉",
+                image_input: true,
+                context_window: 200000,
+            },
         ]);
         load();
         expect(client.state.modelProvider.settings).toBeNull();
@@ -1073,7 +1093,12 @@ describe("Agent actor", () => {
         expect(Object.keys(client.state.sessions).sort()).toEqual(["s1", "s2"]);
         expect(client.state.sessions.s2.session.title).toBe("页间更新");
         expect(client.state.models).toEqual([
-            { id: "model1", name: "模型一", image_input: false },
+            {
+                id: "model1",
+                name: "模型一",
+                image_input: false,
+                context_window: 0,
+            },
         ]);
     });
 
@@ -1189,7 +1214,12 @@ describe("Agent actor", () => {
         expect(Object.keys(client.state.sessions).sort()).toEqual(["s1", "s2"]);
         expect(activeCloudProjects(client.state)).toEqual(["演示"]);
         expect(client.state.models).toEqual([
-            { id: "model1", name: "模型一", image_input: false },
+            {
+                id: "model1",
+                name: "模型一",
+                image_input: false,
+                context_window: 0,
+            },
         ]);
         expect(client.state.selectedId).toBe("s1");
         expect(client.state.drafts.s1).toBe("未发送草稿");

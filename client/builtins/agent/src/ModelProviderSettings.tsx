@@ -19,30 +19,55 @@ import type {
 } from "@skynet/agent-client/types";
 import type { Send } from "./Composer";
 
+const MAX_CONTEXT_WINDOW = 4000000;
+
 export interface ModelRow {
     id: string;
     name: string;
     image_input: boolean;
+    context_window: string;
     row: number;
+}
+
+export function parseContextWindow(value: string): number | null {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < 1 ||
+        parsed > MAX_CONTEXT_WINDOW
+    ) {
+        return null;
+    }
+    return parsed;
 }
 
 export function initialModelRows(models: ModelOption[]): ModelRow[] {
     const source = models.length
         ? models
-        : [{ id: "", name: "", image_input: false }];
+        : [{ id: "", name: "", image_input: false, context_window: 0 }];
     return source.map((item, index) => ({
         id: item.id,
         name: item.name,
         image_input: Boolean(item.image_input),
+        context_window:
+            typeof item.context_window === "number" &&
+            Number.isInteger(item.context_window) &&
+            item.context_window > 0
+                ? String(item.context_window)
+                : "",
         row: index,
     }));
 }
 
 export function serializeModelOptions(rows: ModelRow[]) {
-    return rows.map(({ id, name, image_input }) => ({
+    return rows.map(({ id, name, image_input, context_window }) => ({
         id,
         name,
         image_input: Boolean(image_input),
+        context_window: parseContextWindow(context_window) ?? 0,
     }));
 }
 
@@ -115,7 +140,11 @@ export function ModelProviderSettings({
         return list;
     })();
 
-    function edit(row: number, field: "id" | "name", value: string) {
+    function edit(
+        row: number,
+        field: "id" | "name" | "context_window",
+        value: string,
+    ) {
         const old = models.find((item) => item.row === row)!;
         setModels(
             models.map((item) =>
@@ -165,6 +194,14 @@ export function ModelProviderSettings({
         )
             return setError(
                 "模型 ID 和显示名称最多为 256 和 128 字节，首尾不能有空格",
+            );
+        if (
+            models.some(
+                (item) => parseContextWindow(item.context_window) === null,
+            )
+        )
+            return setError(
+                "上下文窗口请留空（使用默认值）或输入 1–4000000 的整数",
             );
         if (ids.size !== models.length) return setError("模型 ID 不能重复");
         if (!ids.has(defaultId) || (permission && !ids.has(permission)))
@@ -236,6 +273,19 @@ export function ModelProviderSettings({
                             value={item.name}
                             onChange={(v) => edit(item.row, "name", v)}
                         />
+                        <TextInput
+                            label={`上下文窗口（tokens） ${i + 1}`}
+                            isOptional
+                            placeholder="默认 128000"
+                            inputMode="numeric"
+                            autoCapitalize="none"
+                            hasAutoCorrect={false}
+                            hasSpellCheck={false}
+                            value={item.context_window}
+                            onChange={(v) =>
+                                edit(item.row, "context_window", v)
+                            }
+                        />
                         <CheckboxInput
                             label="支持图片输入"
                             value={item.image_input}
@@ -265,6 +315,7 @@ export function ModelProviderSettings({
                                 id: "",
                                 name: "",
                                 image_input: false,
+                                context_window: "",
                                 row: sequence.current++,
                             },
                         ])

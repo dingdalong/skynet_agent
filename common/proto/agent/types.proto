@@ -51,6 +51,7 @@ message ModelOption {
   string name = 2;
   reserved 3;
   bool image_input = 4;
+  uint32 context_window = 5;
 }
 
 message PatchFileDiff {

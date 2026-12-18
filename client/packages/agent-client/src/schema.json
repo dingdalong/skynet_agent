@@ -357,6 +357,7 @@
                 },
                 "ModelOption": {
                   "fields": {
+                    "context_window": { "id": 5, "type": "uint32" },
                     "id": { "id": 1, "type": "string" },
                     "image_input": { "id": 4, "type": "bool" },
                     "name": { "id": 2, "type": "string" }
