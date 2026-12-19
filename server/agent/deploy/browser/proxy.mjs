@@ -5,6 +5,24 @@ import { connect, isIP } from "node:net";
 
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
 const UPSTREAM_TIMEOUT_MS = 30_000;
+const TEST_SUBDOMAIN_PATTERN = /^skynet-test-[0-9a-f]{12}-([0-9]+)\.localhost$/;
+
+export function parsePlatformWebTarget(raw = process.env.SKYNET_BROWSER_PLATFORM_WEB_TARGET) {
+    const value = String(raw ?? "").trim();
+    if (!value) return null;
+    const match = value.match(/^([a-zA-Z0-9.-]+):([0-9]+)$/);
+    if (!match) return null;
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host: match[1], port };
+}
+
+export function isPlatformTestSubdomain(hostname, port) {
+    const cleanHost = String(hostname ?? "").replace(/^\[|\]$/g, "").trim().toLowerCase();
+    const match = cleanHost.match(TEST_SUBDOMAIN_PATTERN);
+    if (!match) return false;
+    return Number(match[1]) === port;
+}
 
 function ipv4ToInt(ip) {
     const parts = ip.split(".");
@@ -137,6 +155,16 @@ export function validateNavigationUrl(rawUrl, options = {}) {
         throw new Error("网址端口无效");
     }
     const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (isPlatformTestSubdomain(cleanHost, port)) {
+        const platformWebTarget = options.platformWebTarget ?? parsePlatformWebTarget();
+        if (!platformWebTarget) {
+            throw new Error("未配置平台测试 Web 入口，无法访问测试子域");
+        }
+        return parsed.toString();
+    }
+    if (cleanHost.endsWith(".localhost")) {
+        throw new Error("禁止访问非测试子域的 localhost 地址");
+    }
     if (isLoopbackHostname(cleanHost)) {
         return parsed.toString();
     }
@@ -155,6 +183,21 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
     if (!cleanHost) throw new Error("缺少目标主机名");
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error("目标端口无效");
+    }
+    if (isPlatformTestSubdomain(cleanHost, port)) {
+        const platformWebTarget = options.platformWebTarget ?? parsePlatformWebTarget();
+        if (!platformWebTarget) {
+            throw new Error("未配置平台测试 Web 入口，无法转发测试子域");
+        }
+        return {
+            mode: "tcp",
+            host: platformWebTarget.host,
+            port: platformWebTarget.port,
+            label: "platform-web-test",
+        };
+    }
+    if (cleanHost.endsWith(".localhost")) {
+        throw new Error("禁止访问非测试子域的 localhost 地址");
     }
     if (isLoopbackHostname(cleanHost)) {
         if (options.proxyPort && port === options.proxyPort) {
@@ -240,6 +283,7 @@ export async function startBrowserProxy(options = {}) {
     const password = randomBytes(24).toString("hex");
     const expectedAuth = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
     const allowedPorts = options.allowedPorts ?? parseAllowedPorts(process.env.SKYNET_SANDBOX_TCP_PORTS);
+    const platformWebTarget = options.platformWebTarget ?? parsePlatformWebTarget();
     const customLookup = options.lookup;
 
     let proxyPort = 0;
@@ -266,6 +310,7 @@ export async function startBrowserProxy(options = {}) {
         resolveProxyTarget(parsed.hostname, port, {
             proxyPort,
             allowedPorts,
+            platformWebTarget,
             lookup: customLookup,
         })
             .then((target) => {
@@ -346,6 +391,7 @@ export async function startBrowserProxy(options = {}) {
         resolveProxyTarget(authority.host, authority.port, {
             proxyPort,
             allowedPorts,
+            platformWebTarget,
             lookup: customLookup,
         })
             .then((target) => {
@@ -397,6 +443,7 @@ export async function startBrowserProxy(options = {}) {
         password,
         serverUrl: `http://127.0.0.1:${proxyPort}`,
         allowedPorts,
+        platformWebTarget,
         close: () =>
             new Promise((resolve) => {
                 server.close(() => resolve());

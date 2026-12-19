@@ -290,11 +290,12 @@ export async function verifyWorkspace(page) {
             : null;
     });
     assert.equal(appDetailSelectable, "text");
+    // 阶段三b 后所有已登录用户均可见「服务管理」入口（用于「新建应用」立项与管理本人拥有的应用），非管理员不会看到平台服务审批条目。
     assert.equal(
         await center
             .getByRole("button", { name: "服务管理", exact: true })
             .count(),
-        0,
+        1,
     );
     assert(
         await center

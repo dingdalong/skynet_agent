@@ -7,6 +7,7 @@ import {
 } from "react";
 import {
     Center,
+    EmptyState,
     LayerProvider,
     Spinner,
     Theme,
@@ -416,6 +417,17 @@ export function WorkspaceShell({
                                 snapshot ? "正在恢复登录…" : "正在载入工作区"
                             }
                         />
+                    ) : !snapshot.user &&
+                      snapshot.auth?.status === "test_expired" ? (
+                        <Center height="100dvh" padding={6}>
+                            <EmptyState
+                                title="测试会话已失效"
+                                description={
+                                    snapshot.auth.message ||
+                                    "请回应用中心重新打开测试版。"
+                                }
+                            />
+                        </Center>
                     ) : !snapshot.user ? (
                         <Login
                             gateway={gateway}
@@ -450,6 +462,9 @@ export function WorkspaceShell({
                             }
                             registrationStatus={registrationStatus}
                         />
+                    ) : snapshot.testScope &&
+                      snapshot.workspace.mode !== "apps" ? (
+                        <ShellFrame label="正在载入测试版应用…" />
                     ) : (
                         <Workspace
                             snapshot={snapshot}

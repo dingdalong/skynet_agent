@@ -2,6 +2,10 @@ import CoreFoundation
 import Foundation
 import OSLog
 
+#if os(macOS)
+    import AppKit
+#endif
+
 /// Native ownership survives React trees and WebView leases. All mutable state
 /// is confined to one serial queue; external effects return through that queue.
 public final class HostCore {
@@ -14,6 +18,7 @@ public final class HostCore {
     private let makeRuntime: (DispatchQueue, Int, Int) throws -> BusinessRuntime
     private let serverAuthorization: ServerAuthorization
     private let credentials: CredentialStore
+    var openExternalURL: ((URL) -> Bool)?
     private var suspended = false
     private var suspendedApps: [String] = []
     private var suspendedUser: [String: Any]?
@@ -165,10 +170,12 @@ public final class HostCore {
     public init(
         dataRoot: URL, builtins: URL, launcher: URL? = nil, executable: URL? = nil,
         installTimeouts: InstallTimeouts = InstallTimeouts(),
-        credentials: CredentialStore = KeychainCredentialStore()
+        credentials: CredentialStore = KeychainCredentialStore(),
+        openExternalURL: ((URL) -> Bool)? = nil
     ) throws {
         self.installTimeouts = installTimeouts
         self.credentials = credentials
+        self.openExternalURL = openExternalURL
         self.dataRoot = dataRoot
         self.builtins = builtins
         try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
@@ -322,7 +329,8 @@ public final class HostCore {
                         "user-management.setRegistration": "UserManagementSetRegistrationReq",
                     ]
                     self.gateway.request(messages[kind]!, input: input, completion: reply)
-                case "app-center.list", "app-center.set", "app-center.review",
+                case "app-center.list", "app-center.createApp", "app-center.reviewCreate",
+                    "app-center.removeTest", "app-center.set", "app-center.review",
                     "app-center.remove", "app-center.settingsSet":
                     guard appId == "app-center", self.appCatalog.entries[appId]?.builtin == true,
                         self.gateway.user != nil
@@ -332,6 +340,9 @@ public final class HostCore {
                         return
                     }
                     let messages = [
+                        "app-center.createApp": "AppCenterCreateAppReq",
+                        "app-center.reviewCreate": "AppCenterReviewCreateReq",
+                        "app-center.removeTest": "AppCenterRemoveTestReq",
                         "app-center.set": "AppCenterSetReq", "app-center.review": "AppCenterReviewReq",
                         "app-center.remove": "AppCenterRemoveReq",
                         "app-center.settingsSet": "AppCenterSettingsSetReq",
@@ -382,6 +393,59 @@ public final class HostCore {
                     try self.require(appId, "host.apps")
                     guard let target = input["appId"] as? String else { throw failure("app", "App required") }
                     self.workspace("open", input: ["appId": target]) { reply($0.map { _ in [:] }) }
+                case "apps.openTest":
+                    try self.require(appId, "host.apps")
+                    #if os(iOS)
+                        throw failure("capability", "iOS 暂不支持打开独立测试版，请在 Web 或 macOS 客户端打开")
+                    #else
+                        guard let target = input["appId"] as? String, AppCatalog.validID(target) else {
+                            throw failure("app", "应用 ID 无效")
+                        }
+                        let asAdmin = (input["asAdmin"] as? Bool) ?? true
+                        self.gateway.request(
+                            "AppCenterOpenTestReq",
+                            input: ["app_id": target, "as_admin": asAdmin]
+                        ) { [weak self] result in
+                            guard let self else { return }
+                            switch result {
+                            case .failure(let error):
+                                reply(.failure(error))
+                            case .success(let body):
+                                guard let rawURL = body["test_url"] as? String,
+                                    let url = URL(string: rawURL),
+                                    let scheme = url.scheme?.lowercased(),
+                                    scheme == "http" || scheme == "https",
+                                    let host = url.host?.lowercased(),
+                                    host.range(
+                                        of: "^skynet-test-[0-9a-f]{12}-[0-9]+\\.localhost$",
+                                        options: .regularExpression
+                                    ) != nil
+                                else {
+                                    reply(.failure(failure("app", "服务端返回的测试链接无效")))
+                                    return
+                                }
+                                if let opener = self.openExternalURL {
+                                    if opener(url) {
+                                        reply(.success([:]))
+                                    } else {
+                                        reply(.failure(failure("app", "无法在系统浏览器中打开测试链接")))
+                                    }
+                                    return
+                                }
+                                #if os(macOS)
+                                    DispatchQueue.main.async {
+                                        if NSWorkspace.shared.open(url) {
+                                            reply(.success([:]))
+                                        } else {
+                                            reply(.failure(failure("app", "无法在系统浏览器中打开测试链接")))
+                                        }
+                                    }
+                                #else
+                                    reply(.failure(failure("capability", "当前平台不支持打开测试链接")))
+                                #endif
+                            }
+                        }
+                    #endif
                 default: throw failure("bridge", "Unsupported bridge operation")
                 }
             } catch {

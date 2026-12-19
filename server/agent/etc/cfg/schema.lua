@@ -8,15 +8,17 @@ function Schema.env(loader)
     local storage_limit = loader.env_number("AGENT_STORAGE_LIMIT_MIB")
     local sandbox_addr = loader.env("SANDBOX_MANAGER_ADDR")
     local sandbox_token = loader.env("APP_SANDBOX_TOKEN")
+    local app_builder_addr = loader.env("APP_BUILDER_ADDR")
     local workspace_root = loader.env("AGENT_WORKSPACE_ROOT")
-    if storage_limit ~= nil or sandbox_addr or sandbox_token or workspace_root then
+    if storage_limit ~= nil or sandbox_addr or sandbox_token or app_builder_addr or workspace_root then
         env.agent = {
             storage_limit_mib = storage_limit,
         }
-        if sandbox_addr or sandbox_token or workspace_root then
+        if sandbox_addr or sandbox_token or app_builder_addr or workspace_root then
             env.agent.tools = {
                 sandbox_addr = sandbox_addr,
                 sandbox_token = sandbox_token,
+                app_builder_addr = app_builder_addr,
                 workspace_root = workspace_root,
             }
         end
@@ -42,6 +44,9 @@ function Schema.validate(config, loader)
     loader.endpoint_field(tools.sandbox_addr, "agent.tools.sandbox_addr")
     if tools.sandbox_token ~= nil then
         loader.string_field(tools.sandbox_token, "agent.tools.sandbox_token")
+    end
+    if tools.app_builder_addr ~= nil then
+        loader.endpoint_field(tools.app_builder_addr, "agent.tools.app_builder_addr")
     end
     loader.string_field(tools.sandbox_template, "agent.tools.sandbox_template")
     loader.string_field(tools.workspace_root, "agent.tools.workspace_root")

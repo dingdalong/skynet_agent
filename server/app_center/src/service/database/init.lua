@@ -30,13 +30,16 @@ end
 
 local function app_users(self, context, name)
     assert(context.source == skynet.localname(".app_center"), "仅本机应用中心可管理数据库账号")
-    assert(type(name) == "string" and name:match("^app_%x+$") and #name == 36, "应用数据库标识无效")
+    local valid_prod = type(name) == "string" and #name == 36 and name:match("^app_%x+$") ~= nil
+    local valid_test = type(name) == "string" and #name == 41 and name:match("^app_test_%x+$") ~= nil
+    assert(valid_prod or valid_test, "应用数据库标识无效")
     return self.client:getDB(config.app_center.user_authdb)
 end
 
-function Database:provision(context, request_id)
+function Database:provision(context, request_id, slot)
     assert(type(request_id) == "string" and request_id:match("^%x+$") and #request_id == 32, "审批请求标识无效")
-    local name = "app_" .. request_id
+    local prefix = slot == "test" and "app_test_" or "app_"
+    local name = prefix .. request_id
     local account = { name = name, username = name, password = crypto.random_hex(32) }
     local users = app_users(self, context, name)
     local user = user_info(users, account.username)

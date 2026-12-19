@@ -25,6 +25,7 @@
         "idleTimeoutSeconds": 300,
         "egress": true,
         "egressPorts": [53, 80, 443],
+        "internalTargets": ["platform_web"],
         "containers": [
           {
             "name": "runner",

@@ -13,6 +13,7 @@ client/
 ├── index.html          # 页面入口（UTF-8 + viewport-fit=cover + color-scheme）
 ├── tsconfig.json       # 由 skynet-app init 自动生成，含 @skynet/* 路径别名
 └── src/
+    ├── protocol.json   # 由 skynet-app init/check/pack 按 server/proto 自动同步生成（勿手写）
     ├── runtime.ts      # 同步 Actor 业务状态机（运行在宿主隔离运行时中）
     ├── view.tsx        # React 表现层（仅使用 Astryx 组件）
     └── styles.css      # 可选，仅补充布局/排版微调，不覆写 Astryx 令牌
@@ -48,34 +49,45 @@ client/
 
 - `runtime.ts` 使用 `defineApp`（`@skynet/app-runtime`）导出默认应用定义：
   - `initialState()`：返回可 JSON 序列化的初始状态（禁止函数、类实例、Map/Set）。
-  - `start?(state)`：仅在业务实例首次启动时执行一次，可发出初始 `gateway.request` 加载数据。
+  - `start?(state)`：仅在业务实例首次启动时执行一次。注意此时网关通道可能尚未就绪，首次加载数据建议在收到 `$gateway` 在线状态后触发。
   - `reduce(state, command)`：**必须是纯同步函数**（严禁 `async`/Promise/DOM/fetch），返回 `{ state, result?, effects? }`。
-- 通过 `gateway.request` 效果调用本应用服务端协议：
+- **Protobuf 编解码与静态编译（严格 CSP 安全）**：
+  - `skynet-app init` / `check` / `pack` 会自动从 `server/proto/<main.schema>` 同步生成 `client/src/protocol.json`，并在打包 `runtime.js` 时静态预编译无 `eval` 编解码器（兼容 Web Worker 严格 CSP 与 Apple JSC）。
+  - 在 `runtime.ts` 中通过 `@skynet/app-sdk/protocol` 创建编解码器：
+    ```ts
+    import { createCodec, gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
+    import schema from "./protocol.json";
+
+    const APP_ID = "demo-notes";
+    const { encodeBody, decodeBody } = createCodec([
+        { id: APP_ID, schema, namespace: "skynet.agent.v1" },
+    ]);
+    ```
+- **通过 `gateway.request` 效果发请求**：`input` 必须只传 `{ data }`（由 `encodeBody` 返回的 Base64 编码体）：
   ```ts
+  const data = encodeBody("DemoNotesListReq", {}, APP_ID, gatewayMaxMessageBytes);
   effects: [
       {
-          id: "list-notes",
+          id: "list-notes:1",
           kind: "gateway.request",
-          input: {
-              name: "DemoNotesListReq",
-              payload: {},
-          },
+          input: { data },
       },
   ]
   ```
-- 宿主执行完效果后会把结果作为内部命令回调给 `reduce`：
-  - 请求回调：`command.type === "$effect"`，其中 `payload` 含 `{ id, value?, error? }`。
-  - 服务端主动推送：`command.type === "$gateway"`，其中 `payload` 含 `{ name, value }`（例如 `name === "DemoNotesChangedNtf"`）。
-  - 宿主会在重连或初始化后自动通知 `$gateway` 通道状态变化，注意在 `start` 或收到重连事件后刷新列表，保持前后端一致。
+- **处理宿主回调命令**：
+  - 网关状态与主动推送：`command.type === "$gateway"`，其中 `payload` 为：
+    - 状态变化：`{ kind: "status", status: "online" | "offline", message?: string }` — 变为 `"online"` 时拉取或刷新列表；
+    - 服务端推送：`{ kind: "notification", app: string, data: string }` — 调用 `decodeBody(APP_ID, 3, payload.data)` 解码 `*Ntf`（`kind = 3`）。
+  - 请求响应回调：`command.type === "$effect"`，其中 `payload` 为 `{ id: string, value?: { data?: string }, error?: string }` — 调用 `decodeBody(APP_ID, 2, payload.value.data)` 解码 `*Res`（`kind = 2`）。
 
 ## 4. Astryx UI 与交互规范（`src/view.tsx`）
 
-- 视图层通过 `@skynet/app-sdk` 的 `app.command(type, payload)` 向 `runtime.ts` 发指令，通过 `@skynet/app-sdk/react` 的 `useAppSnapshot<State>()` 订阅状态，并用 `<AppBoundary>` 包裹根组件。
+- 视图层通过 `@skynet/app-sdk` 的 `app.command(type, payload)` 向 `runtime.ts` 发指令，通过 `@skynet/app-sdk/react` 的 `useAppSnapshot<State>()` 订阅状态，并用 `<AppBoundary>` 包裹根组件（`AppBoundary` 已自动注入 Astryx 样式、中文语言包与深浅色主题）。
 - **严禁**在视图层直接建立 WebSocket/fetch、创建 Worker 或跨应用读写数据。
 - **只使用 Astryx 组件（`@astryxdesign/core`）**：
-  - 布局与容器：`Layout` / `LayoutHeader` / `LayoutContent` / `VStack` / `HStack` / `StackItem` / `Card` / `Drawer` / `Dialog` / `Surface`。
-  - 排版与控件：`Heading` / `Text` / `Button` / `IconButton` / `TextField` / `TextArea` / `Select` / `Checkbox` / `Switch` / `Badge` / `Banner` / `EmptyState` / `List` / `Spinner`。
+  - 布局与容器：`Layout` / `LayoutHeader` / `LayoutContent` / `LayoutFooter` / `VStack` / `HStack` / `StackItem` / `Card` / `Section` / `Drawer` / `Dialog` / `AlertDialog` / `Divider`。
+  - 排版与控件：`Heading` / `Text` / `Button`（禁用属性为 `isDisabled`）/ `IconButton` / `TextInput` / `TextArea` / `Field` / `Selector` / `CheckboxInput` / `Switch` / `Badge` / `Banner`（错误提示用 `<Banner status="error" title={...} />`）/ `EmptyState` / `List` / `Spinner` / `Skeleton`。
   - **禁止手写原生 `<div>`、`<span>`、`<button>`、`<input>`**，也不要硬编码亮/暗色值（使用 Astryx 语义令牌以自动适配浅色与深色模式）。
   - 所有用户可见提示、占位符、按钮和报错信息必须使用清晰简洁的中文。
 - 窄屏与宽屏自适应：使用响应容器宽度布局，长文本设置 `overflowWrap: "anywhere"` 或合理 `maxLines`，避免溢出或遮挡。
-- 运行 `skynet-app check` 会自动执行 `tsc --noEmit` 与 `astryx doctor --built`，必须确保零错误、零原生 DOM 违规。
+- 运行 `skynet-app check` 会自动同步 `protocol.json` 并执行 `tsc --noEmit` 与 `astryx doctor --built`，必须确保零错误、零原生 DOM 违规。

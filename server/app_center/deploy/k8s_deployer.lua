@@ -85,9 +85,11 @@ local function operate()
         return { exit_code = 0 }
     end
 
+    local slot = compiler.normalize_slot(req.slot)
+    local role = compiler.slot_role(slot)
     local app_hash = compiler.app_hash(app)
-    local app_name = compiler.app_name(app)
-    local pvc_name = compiler.pvc_name(app)
+    local app_name = compiler.slot_app_name(app, slot)
+    local pvc_name = compiler.pvc_name(app, slot)
 
     if action == "inspect" then
         local dep = kubectl.get_json(apps_ns, "deployment", app_name, { timeout_ms = 10000 })
@@ -97,6 +99,49 @@ local function operate()
         local desired = dep.spec and dep.spec.replicas or 0
         local ready = dep.status and dep.status.readyReplicas or 0
         return { running = desired > 0 and ready > 0 }
+    end
+
+    if action == "logs" then
+        assert(slot == "test", "仅允许读取测试槽 Pod 日志")
+        local tail_lines = math.tointeger(req.tail_lines) or 100
+        if tail_lines < 1 then tail_lines = 1 end
+        if tail_lines > 500 then tail_lines = 500 end
+        local list = kubectl.get_json(apps_ns, "pods", nil, {
+            selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/role=app-test",
+            timeout_ms = 10000,
+        })
+        local expected_prefix = compiler.test_app_name(app) .. "-"
+        local chosen
+        for _, item in ipairs(list and type(list.items) == "table" and list.items or {}) do
+            local meta = type(item.metadata) == "table" and item.metadata or nil
+            local labels = meta and type(meta.labels) == "table" and meta.labels or nil
+            local pod_name = meta and meta.name or ""
+            if type(pod_name) == "string" and pod_name:sub(1, #expected_prefix) == expected_prefix
+                and labels and labels["skynet.io/role"] == "app-test" and labels["skynet.io/app"] == app then
+                if not chosen then
+                    chosen = item
+                else
+                    local cur_ts = (item.metadata and item.metadata.creationTimestamp) or ""
+                    local prev_ts = (chosen.metadata and chosen.metadata.creationTimestamp) or ""
+                    if cur_ts > prev_ts then
+                        chosen = item
+                    end
+                end
+            end
+        end
+        if not chosen then
+            return { found = false, pod = "", logs = "" }
+        end
+        local pod_name = chosen.metadata.name
+        local ok_logs, stdout, stderr = kubectl.logs(apps_ns, pod_name, {
+            container = "app",
+            tail = tail_lines,
+            limit_bytes = 65536,
+            timestamps = true,
+            timeout_ms = 15000,
+        })
+        assert(ok_logs, "读取测试槽日志失败: " .. tostring(stderr))
+        return { found = true, pod = pod_name, logs = stdout or "" }
     end
 
     if action == "start" then
@@ -109,20 +154,23 @@ local function operate()
 
         local desired_env = compiler.runtime_env({
             app_id = app,
+            slot = slot,
             deploy = deploy,
             database = database,
             registration_key = reg_key,
             center_addr = center_addr,
-            sandbox = req.sandbox,
+            sandbox = slot == "prod" and req.sandbox or nil,
+            app_builder_addr = slot == "prod" and req.app_builder_addr or nil,
             app_env = app_env,
         })
 
         local env_hash = compiler.env_hash(desired_env)
-        local env_secret_name = compiler.env_secret_name(app, env_hash)
+        local env_secret_name = compiler.env_secret_name(app, env_hash, slot)
 
         local compile_opts = {
             project = project,
             app_id = app,
+            slot = slot,
             image = image,
             core_namespace = core_ns,
             apps_namespace = apps_ns,
@@ -130,6 +178,8 @@ local function operate()
             env = desired_env,
             env_hash = env_hash,
             env_secret_name = env_secret_name,
+            app_builder_addr = slot == "prod" and req.app_builder_addr or nil,
+            internal_targets = slot == "prod" and req.internal_targets or nil,
             storage_class = os.getenv("APP_STORAGE_CLASS"),
             volume_access_mode = os.getenv("APP_VOLUME_ACCESS_MODE") or "ReadWriteOnce",
             volume_size = os.getenv("APP_VOLUME_SIZE") or "10Gi",
@@ -158,33 +208,36 @@ local function operate()
         apply_one(apps_ns, compiler.app_service(compile_opts))
         apply_one(apps_ns, compiler.app_network_policy(compile_opts))
 
-        local sb_policies = compiler.sandbox_network_policies(compile_opts)
-        local tpl_names = {}
-        for _, policy in ipairs(sb_policies) do
-            apply_one(apps_ns, policy)
-            tpl_names[#tpl_names + 1] = policy.metadata.labels["skynet.io/sandbox-template"]
+        if slot == "prod" then
+            local sb_policies = compiler.sandbox_network_policies(compile_opts)
+            local tpl_names = {}
+            for _, policy in ipairs(sb_policies) do
+                apply_one(apps_ns, policy)
+                tpl_names[#tpl_names + 1] = policy.metadata.labels["skynet.io/sandbox-template"]
+            end
+            local stale_selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/role=sandbox"
+            if #tpl_names > 0 then
+                stale_selector = stale_selector ..
+                    ",skynet.io/sandbox-template notin (" .. table.concat(tpl_names, ",") .. ")"
+            end
+            local ok_sb_clean, err_sb_clean = kubectl.delete(apps_ns, "networkpolicy", nil, {
+                selector = stale_selector,
+                timeout_ms = 15000,
+            })
+            assert(ok_sb_clean, "清理过期沙盒网络策略失败: " .. tostring(err_sb_clean))
         end
-        local stale_selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/role=sandbox"
-        if #tpl_names > 0 then
-            stale_selector = stale_selector ..
-                ",skynet.io/sandbox-template notin (" .. table.concat(tpl_names, ",") .. ")"
-        end
-        local ok_sb_clean, err_sb_clean = kubectl.delete(apps_ns, "networkpolicy", nil, {
-            selector = stale_selector,
-            timeout_ms = 15000,
-        })
-        assert(ok_sb_clean, "清理过期沙盒网络策略失败: " .. tostring(err_sb_clean))
 
         apply_one(apps_ns, compiler.deployment(compile_opts))
 
         local ok_sec_clean, err_sec_clean = kubectl.delete(apps_ns, "secret", nil, {
-            selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/env-hash!=" .. env_hash,
+            selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/role=" .. role .. ",skynet.io/env-hash!=" ..
+                env_hash,
             timeout_ms = 15000,
         })
         assert(ok_sec_clean, "清理过期应用 Secret 失败: " .. tostring(err_sec_clean))
 
         return {
-            host = compiler.app_host(app, apps_ns),
+            host = compiler.app_host(app, apps_ns, slot),
         }
     end
 
@@ -194,7 +247,7 @@ local function operate()
         if dep then
             local ok, stderr = kubectl.scale(apps_ns, "deployment/" .. app_name, 0, { timeout_ms = 20000 })
             assert(ok, "停用缩容应用 Deployment 失败: " .. tostring(stderr))
-            if not wait_pods_gone(apps_ns, "skynet.io/role=app,skynet.io/app=" .. app, 25000) then
+            if not wait_pods_gone(apps_ns, "skynet.io/role=" .. role .. ",skynet.io/app=" .. app, 25000) then
                 warning = "等待应用 Pod 退出超时"
             end
         end
@@ -202,9 +255,12 @@ local function operate()
     end
 
     if action == "remove" then
-        -- 沙盒 Pod 经 ownerReferences 随应用 Pod 回收，PVC 保护机制会等待所有挂载 Pod 退出后再释放卷。
+        -- 严格按槽位标签删除资源：测试槽只删 role=app-test，绝不影响正式槽；正式槽删 role in (app,sandbox)。
+        local del_selector = slot == "test"
+            and ("skynet.io/app-hash=" .. app_hash .. ",skynet.io/role=app-test")
+            or ("skynet.io/app-hash=" .. app_hash .. ",skynet.io/role in (app,sandbox)")
         local ok_del, err_del = kubectl.delete(apps_ns, "deployment,service,secret,networkpolicy,pvc", nil, {
-            selector = "skynet.io/app-hash=" .. app_hash,
+            selector = del_selector,
             wait = true,
             timeout = "90s",
             timeout_ms = 95000,

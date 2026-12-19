@@ -16,8 +16,20 @@ local ACTION_TIMEOUT_TICKS = {
     start = 12000,
     stop = 12000,
     remove = 12000,
+    logs = 3000,
     ["package-cleanup"] = 1500,
 }
+
+local function is_platform_app(id)
+    local list = config.app_center and config.app_center.platform_apps
+    if type(list) ~= "table" then return false end
+    for _, item in ipairs(list) do
+        if type(item) == "table" and item.app_id == id then
+            return true
+        end
+    end
+    return false
+end
 local DRAIN_TIMEOUT_TICKS = 6000
 
 local function validate_app(app)
@@ -121,6 +133,7 @@ function Deployment.manage(app, action, extra)
         action = action,
         app_id = app.app_id,
         image = app.image,
+        slot = app.slot == "test" and "test" or "prod",
     }
     if extra then
         for key, value in pairs(extra) do payload[key] = value end
@@ -128,26 +141,61 @@ function Deployment.manage(app, action, extra)
     return run_container(payload, ACTION_TIMEOUT_TICKS[action] or 12000)
 end
 
+function Deployment.logs(app_id, tail_lines)
+    assert(Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id), "应用 ID 无效")
+    local lines = math.tointeger(tail_lines) or 100
+    if lines < 1 then lines = 1 end
+    if lines > 500 then lines = 500 end
+    return run_container({
+        action = "logs",
+        app_id = app_id,
+        slot = "test",
+        tail_lines = lines,
+    }, ACTION_TIMEOUT_TICKS.logs)
+end
+
 function Deployment.start(center, app)
     local doc = center.documents[app.app_id]
-    local database = doc and not doc.removed and doc.database
-    assert(database, "应用专属数据库未就绪")
-    local registration_key = doc and not doc.removed and doc.registration_key
-    assert(type(registration_key) == "string" and #registration_key == 64, "应用注册凭据未就绪")
-    local approved = doc and not doc.removed and doc.approved
-    local deploy = approved and approved.deploy or nil
-    local sandbox
-    if type(deploy) == "table" and type(deploy.sandboxes) == "table" then
-        sandbox = {
-            addr = assert(config.app_center.sandbox_manager_addr, "缺少沙盒管理器地址"),
-            token = assert(doc.sandbox_token, "应用缺少沙盒鉴权令牌"),
-        }
+    local is_test = app.slot == "test"
+    local database, registration_key, deploy, sandbox, app_builder_addr, internal_targets, saved_settings
+    if is_test then
+        database = doc and doc.test_database
+        assert(database, "测试槽专属数据库未就绪")
+        registration_key = doc and doc.test_registration_key
+        assert(type(registration_key) == "string" and #registration_key == 64, "测试槽注册凭据未就绪")
+        local test_slot = doc and doc.test_slot
+        deploy = test_slot and test_slot.deploy or nil
+        saved_settings = doc and doc.settings
+    else
+        database = doc and not doc.removed and doc.database
+        assert(database, "应用专属数据库未就绪")
+        registration_key = doc and not doc.removed and doc.registration_key
+        assert(type(registration_key) == "string" and #registration_key == 64, "应用注册凭据未就绪")
+        local approved = doc and not doc.removed and doc.approved
+        deploy = approved and approved.deploy or nil
+        saved_settings = doc and doc.settings
+        if type(deploy) == "table" and type(deploy.sandboxes) == "table" then
+            sandbox = {
+                addr = assert(config.app_center.sandbox_manager_addr, "缺少沙盒管理器地址"),
+                token = assert(doc.sandbox_token, "应用缺少沙盒鉴权令牌"),
+            }
+            if config.app_center.platform_web_target then
+                internal_targets = {
+                    platform_web = config.app_center.platform_web_target,
+                }
+            end
+        end
+        if is_platform_app(app.app_id) and config.app_center.app_builder_addr then
+            app_builder_addr = config.app_center.app_builder_addr
+        end
     end
     local started = Deployment.manage(app, "start", {
         deploy = deploy,
         sandbox = sandbox,
+        app_builder_addr = app_builder_addr,
+        internal_targets = internal_targets,
         registration_key = registration_key,
-        app_env = AppEnvironment.resolve_env(deploy, doc and doc.settings),
+        app_env = AppEnvironment.resolve_env(deploy, saved_settings),
         database = {
             host = config.database.host,
             port = config.database.port,

@@ -5,7 +5,7 @@ const { SKYNET_TEST_USERNAME: username, SKYNET_TEST_PASSWORD: password } =
     process.env;
 if (!username || !password) throw Error("缺少 K8s Web 验收账号");
 
-await browserTest(async ({ url, page }) => {
+await browserTest(async ({ url, context, page }) => {
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (msg) => {
@@ -172,8 +172,90 @@ await browserTest(async ({ url, page }) => {
         .waitFor({ timeout: 20_000 });
     await echo.getByText("计数 2", { exact: true }).waitFor();
 
+    // 6. 在应用中心服务详情通过 apps.openTest（「打开测试版」）打开独立测试子域（1.0.4），
+    //    校验哈希票据即时擦除、测试槽独立往返、F5 刷新不断连、不顶掉主站登录与正式版存储，并清理测试槽。
+    await page.getByRole("button", { name: "返回桌面", exact: true }).click();
+    await openAppCenter();
+    await servicesNav.click();
+    await echoService
+        .getByRole("button", { name: "查看 Echo 详情", exact: true })
+        .click();
+    const openTestBtn = ac.getByRole("button", {
+        name: "打开测试版",
+        exact: true,
+    });
+    await openTestBtn.waitFor({ timeout: 20_000 });
+    const [testPage] = await Promise.all([
+        context.waitForEvent("page", { timeout: 20_000 }),
+        openTestBtn.click(),
+    ]);
+    const testErrors = [];
+    testPage.on("pageerror", (error) => testErrors.push(error.message));
+    testPage.on("console", (msg) => {
+        if (msg.type() === "error") testErrors.push(msg.text());
+    });
+    await testPage.waitForLoadState("domcontentloaded");
+    const testEcho = testPage.frameLocator('iframe[title="Echo"]');
+    await testEcho
+        .getByRole("heading", { name: "Echo 1.0.4", exact: true })
+        .waitFor({ timeout: 30_000 });
+    assert.match(
+        new URL(testPage.url()).hostname,
+        /^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$/,
+        `测试标签页域名不符合预期: ${testPage.url()}`,
+    );
+    assert.equal(
+        new URL(testPage.url()).hash,
+        "",
+        `测试票据哈希未被即时擦除: ${testPage.url()}`,
+    );
+    await testEcho
+        .getByRole("button", { name: "发送 Echo", exact: true })
+        .click();
+    await testEcho.getByText("reply:echo-web-1", { exact: true }).waitFor({
+        timeout: 20_000,
+    });
+    await testEcho.getByText("ntf:echo-web-1", { exact: true }).waitFor({
+        timeout: 20_000,
+    });
+    await testEcho.getByText("计数 1", { exact: true }).waitFor();
+
+    // 测试子域刷新（F5）经 /auth/status + /auth/resume 存活，状态保持为测试版计数 1。
+    await testPage.reload();
+    await testEcho
+        .getByRole("heading", { name: "Echo 1.0.4", exact: true })
+        .waitFor({ timeout: 30_000 });
+    await testEcho.getByText("计数 1", { exact: true }).waitFor();
+    await testPage.close();
+    assert.deepEqual(testErrors, [], "测试子域不应产生控制台或页面错误");
+
+    // 切回主站并刷新，主登录态与正式版 Echo 1.0.3（计数 2）毫发无损。
+    await page.reload();
+    await page
+        .getByRole("button", { name: "Echo", exact: true })
+        .first()
+        .click();
+    await echo
+        .getByRole("heading", { name: "Echo 1.0.3", exact: true })
+        .waitFor({ timeout: 20_000 });
+    await echo.getByText("计数 2", { exact: true }).waitFor();
+
+    // 在应用中心清理测试槽。
+    await page.getByRole("button", { name: "返回桌面", exact: true }).click();
+    await openAppCenter();
+    await servicesNav.click();
+    await echoService
+        .getByRole("button", { name: "查看 Echo 详情", exact: true })
+        .click();
+    await ac.getByRole("button", { name: "清理测试槽", exact: true }).click();
+    await ac
+        .getByRole("alertdialog")
+        .getByRole("button", { name: "清理测试槽", exact: true })
+        .click();
+    await openTestBtn.waitFor({ state: "hidden", timeout: 30_000 });
+
     assert.deepEqual(errors, [], "Web 动态 Echo 验收不应产生控制台或页面错误");
     console.log(
-        "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、卸载与重装全部通过",
+        "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、测试子域隔离、卸载与重装全部通过",
     );
 });

@@ -15,6 +15,7 @@ const names = [
     "AppCenterListReq",
     "AppCenterClientPackageFileReq",
     "AppCenterReviewReq",
+    "AppCenterOpenTestReq",
     "UserManagementSelfReq",
     "AppCenterSetReq",
     "AgentSnapshotReq",
@@ -599,6 +600,24 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 if (allowed) agentEnabled = request.enabled;
                 send(socket, "AppCenterSetRes", requestId, {
                     ret: allowed ? 1 : 0,
+                });
+                return;
+            }
+            if (name === "AppCenterOpenTestReq") {
+                const appId = request.app_id || "";
+                const asAdmin = request.as_admin !== false;
+                if (appId === "invalid-url") {
+                    send(socket, "AppCenterOpenTestRes", requestId, {
+                        ret: 1,
+                        test_url: "https://evil.example.com/#test-ticket=bad",
+                    });
+                    return;
+                }
+                const hash = sha(Buffer.from(appId, "utf8")).slice(0, 12);
+                const role = asAdmin ? "admin" : "user";
+                send(socket, "AppCenterOpenTestRes", requestId, {
+                    ret: 1,
+                    test_url: `http://skynet-test-${hash}-18788.localhost:18788/#test-ticket=fixture-${role}`,
                 });
                 return;
             }

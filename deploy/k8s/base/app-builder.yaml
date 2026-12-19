@@ -1,0 +1,104 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: app-builder
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: app-builder
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    skynet.io/component: app-builder
+  ports:
+    - name: upload
+      port: 18095
+      targetPort: 18095
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-builder
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: app-builder
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      skynet.io/component: app-builder
+  template:
+    metadata:
+      labels:
+        skynet.io/project: skynet-agent
+        skynet.io/component: app-builder
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: app-builder
+          image: registry.skynet-registry.svc:15000/skynet-platform-app-builder:local
+          imagePullPolicy: Always
+          ports:
+            - name: upload
+              containerPort: 18095
+          env:
+            - name: APP_PROJECT
+              value: skynet-agent
+            - name: CLUSTER_BIND_HOST
+              value: 0.0.0.0
+            - name: APP_BUILDER_LISTEN_HOST
+              value: 0.0.0.0
+            - name: APP_BUILDER_PORT
+              value: "18095"
+            - name: APP_BUILDER_BASE_IMAGE
+              value: registry.skynet-registry.svc:15000/skynet-platform-sdk-app:local
+            - name: APP_BUILDER_TARGET_REGISTRY
+              value: registry.skynet-registry.svc:15000
+            - name: APP_CENTER_ADDR
+              value: app-center.skynet-agent-core.svc:18081
+            - name: CLUSTER_KEY_FILE
+              value: /cluster/gateway.key
+            - name: DOCKER_CONFIG
+              value: /registry-auth
+            - name: CRANE_INSECURE
+              value: "0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: cluster-key
+              mountPath: /cluster
+              readOnly: true
+            - name: registry-auth
+              mountPath: /registry-auth
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/skynet-ready"]
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            requests:
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: cluster-key
+          secret:
+            secretName: skynet-cluster-key
+            defaultMode: 0400
+        - name: registry-auth
+          secret:
+            secretName: skynet-registry-auth
+            defaultMode: 0400
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi

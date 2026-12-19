@@ -21,6 +21,7 @@ local KIND_ERROR = 6
 ---@field root string
 ---@field config agent.ToolConfig
 ---@field skill_registry agent.SkillRegistry?
+---@field app_release table
 ---@field app_id string
 ---@field binding table?
 ---@field owner agent.session.AgentSession?
@@ -157,6 +158,7 @@ function Runtime:ctor(options)
     self.root = options.workspace
     self.config = options.tools
     self.skill_registry = options.skill_registry
+    self.app_release = options.app_release
     self.app_id = options.app_id or (self.config and self.config.app_id) or "agent"
     self.binding = options.project
     self.owner = options.owner
@@ -418,6 +420,43 @@ function Runtime:read_only_tool(task, run, record)
         error(Run.error("runtime_unavailable", "项目执行环境不可用"), 0)
     end
     return result
+end
+
+function Runtime:release_client()
+    if not self.app_release then
+        self.app_release = require("agent.tools.app_release_client")
+    end
+    return self.app_release
+end
+
+function Runtime:actor()
+    local app = self.owner and self.owner.owner or nil
+    local identity = app and app.identity or nil
+    if type(identity) == "table" and type(identity.user_id) == "string" and type(identity.username) == "string" then
+        return { user_id = identity.user_id, username = identity.username }
+    end
+    return nil
+end
+
+function Runtime:run_argv(argv, cwd, timeout, run)
+    local internal = { output = "", internal = true }
+    local process = self:start({
+        kind = "shell",
+        argv = argv,
+        cwd = cwd,
+    }, timeout or self.config.timeout_ms or 300000, run, internal)
+    while not process.done do skynet.sleep(1) end
+    local output = process.pending
+    process.pending = ""
+    if #output > 32768 then
+        output = output:sub(1, 16384) .. "\n… 输出已截断 …\n" .. output:sub(-16384)
+    end
+    output = text_bytes(output, true)
+    return {
+        output = output,
+        exit_code = process.exit_code,
+        error = process.record.error,
+    }
 end
 
 function Runtime:run_shell(action, run, record)

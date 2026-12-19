@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -63,8 +63,6 @@ await Promise.all(
 
 const agentPushTag = `${pushRegistry}/${project}-agent:test`;
 const agentRef = `${registry}/${project}-agent:test`;
-const echoPushTag = `${pushRegistry}/${project}-echo:test`;
-const echoRef = `${registry}/${project}-echo:test`;
 const smPushTag = `${pushRegistry}/${project}-sandbox-manager:test`;
 const smRef = `${registry}/${project}-sandbox-manager:test`;
 const sdkRuntimePushTag = `${pushRegistry}/${project}-sdk-runtime:test`;
@@ -127,7 +125,7 @@ async function until(check, label, timeoutMs = 90_000) {
     throw Error(`等待超时 ${label}`);
 }
 
-const getAppPod = async (appId) => {
+const getAppPod = async (appId, role = "app") => {
     const out = (
         await kctl(
             "-n",
@@ -135,7 +133,7 @@ const getAppPod = async (appId) => {
             "get",
             "pods",
             "-l",
-            `skynet.io/role=app,skynet.io/app=${appId}`,
+            `skynet.io/role=${role},skynet.io/app=${appId}`,
             "--field-selector=status.phase=Running",
             "-o",
             "jsonpath={.items[*].metadata.name}",
@@ -188,20 +186,8 @@ const codec = createCodec([
 ]);
 
 try {
-    // 1. 构建并推送平台 + Agent + 沙盒 + Echo 镜像，按测试项目专属 tag 复用给工作区与浏览器沙盒验收。
+    // 1. 构建并推送平台 + Agent + 沙盒镜像，按测试项目专属 tag 复用给工作区与浏览器沙盒验收。
     await run("./server/start.sh", [], options);
-    await run(
-        "make",
-        [
-            "-C",
-            "server/platform_sdk",
-            "ENV_IMAGE_DEP=",
-            "echo-fixture",
-            `ECHO_IMAGE=${echoPushTag}`,
-        ],
-        options,
-    );
-    await docker("push", echoPushTag);
 
     await docker(
         "tag",
@@ -282,46 +268,99 @@ try {
         );
         return await response.json();
     };
-    const webStatusCheck = () =>
-        new Promise((resolve) => {
+    const webHttpRequest = (hostHeader, path, method = "POST", body) =>
+        new Promise((resolve, reject) => {
+            const payload =
+                body === undefined ? undefined : JSON.stringify(body);
+            const headers = {
+                Host: hostHeader,
+                Origin: `http://${hostHeader}`,
+                "X-Skynet-Auth": "1",
+            };
+            if (payload !== undefined) {
+                headers["Content-Type"] = "application/json";
+                headers["Content-Length"] = String(Buffer.byteLength(payload));
+            }
             const req = httpRequest(
                 {
                     hostname: "127.0.0.1",
                     port: webPort,
-                    path: "/auth/status",
-                    method: "POST",
-                    headers: {
-                        Host: `skynet-${webPort}.localhost:${webPort}`,
-                        Origin: `http://skynet-${webPort}.localhost:${webPort}`,
-                        "X-Skynet-Auth": "1",
-                    },
+                    path,
+                    method,
+                    headers,
                 },
                 (res) => {
-                    let body = "";
+                    let text = "";
                     res.setEncoding("utf8");
                     res.on("data", (chunk) => {
-                        body += chunk;
+                        text += chunk;
                     });
                     res.on("end", () => {
+                        let parsed = null;
                         try {
-                            resolve(
-                                res.statusCode === 200 &&
-                                    JSON.parse(body).ok === true,
-                            );
+                            parsed = JSON.parse(text);
                         } catch {
-                            resolve(false);
+                            parsed = null;
                         }
+                        resolve({
+                            statusCode: res.statusCode ?? 0,
+                            body: text,
+                            json: parsed,
+                        });
                     });
                 },
             );
-            req.on("error", () => resolve(false));
+            req.on("error", reject);
+            if (payload !== undefined) req.write(payload);
             req.end();
         });
+    const webStatusCheck = async () => {
+        try {
+            const res = await webHttpRequest(
+                `skynet-${webPort}.localhost:${webPort}`,
+                "/auth/status",
+            );
+            return res.statusCode === 200 && res.json?.ok === true;
+        } catch {
+            return false;
+        }
+    };
     await until(
         async () => (await authPost("status")).ok === true,
         "原生入口 Gateway /auth/status",
     );
     await until(webStatusCheck, "Web 入口代理 /auth/status");
+
+    // 校验 Nginx 主域与测试子域端点放行边界：主域禁用 /auth/test-ticket，测试子域禁用 /auth/login 与 /auth/register，放行 status/resume。
+    const mainHost = `skynet-${webPort}.localhost:${webPort}`;
+    const testProbeHost = `skynet-test-${appHash("echo")}-${webPort}.localhost:${webPort}`;
+    assert.equal(
+        (
+            await webHttpRequest(mainHost, "/auth/test-ticket", "POST", {
+                ticket: "x",
+            })
+        ).statusCode,
+        403,
+        "主域不应放行 /auth/test-ticket",
+    );
+    assert.equal(
+        (await webHttpRequest(testProbeHost, "/auth/login", "POST", {}))
+            .statusCode,
+        403,
+        "测试子域不应放行 /auth/login",
+    );
+    assert.equal(
+        (await webHttpRequest(testProbeHost, "/auth/register", "POST", {}))
+            .statusCode,
+        403,
+        "测试子域不应放行 /auth/register",
+    );
+    const testStatusRes = await webHttpRequest(testProbeHost, "/auth/status");
+    assert.equal(testStatusRes.statusCode, 200);
+    assert.equal(testStatusRes.json?.ok, true);
+    const testResumeRes = await webHttpRequest(testProbeHost, "/auth/resume");
+    assert.equal(testResumeRes.statusCode, 200);
+    assert.equal(testResumeRes.json?.state, "none");
 
     const gwIpBefore = (
         await kctl(
@@ -467,6 +506,7 @@ try {
             { bearerMode: true },
         );
         let token = reg.ok ? reg.token : null;
+        let userId = reg.ok ? reg.user_id : "";
         if (!token) {
             const login = await authPost(
                 "login",
@@ -479,12 +519,13 @@ try {
             );
             assert.equal(login.ok, true, JSON.stringify(login));
             token = login.token;
+            userId = login.user_id;
         }
         const ws = await connect({ Authorization: `Bearer ${token}` });
         let seq = 1;
         const send = async (name, fields = {}) =>
             (await exchange(ws, name, seq++, fields)).body;
-        return { ws, token, send };
+        return { ws, token, username, userId, send };
     };
 
     const admin = await openAccount("k8s-admin", {
@@ -510,14 +551,6 @@ try {
         }
     };
 
-    const submit = async (appId, name, image) =>
-        (
-            await run(
-                "./server/app_center/appctl",
-                ["submit", "--app-id", appId, "--name", name, "--image", image],
-                options,
-            )
-        ).stdout.trim();
     const review = async (appId, requestId, approve, settings) =>
         admin.send("AppCenterReviewReq", {
             app_id: appId,
@@ -526,7 +559,7 @@ try {
             ...(settings ? { settings } : {}),
         });
 
-    // Agent 通过 App Center 的 platform_apps 配置在启动时自动登记并批准，无需手工 appctl submit。
+    // Agent 通过 App Center 的 platform_apps 配置在启动时自动登记并批准，无需任何外部导入命令。
     await until(async () => {
         const list = await admin.send("AppCenterListReq");
         const svc = (list.services ?? []).find((s) => s.app_id === "agent");
@@ -538,50 +571,9 @@ try {
         );
     }, "Agent 经 platform_apps 启动自动批准");
 
-    // 校验 deploy_manifest 强制要求必填 main.schema，且非平台应用严禁声明 sandboxes。
-    const badSchemaPushTag = `${pushRegistry}/${project}-echo-bad-schema:test`;
-    const badSchemaRef = `${registry}/${project}-echo-bad-schema:test`;
-    const buildBadSchema = docker("build", "-t", badSchemaPushTag, "-");
-    buildBadSchema.child.stdin.end(
-        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"main":{}}\\n' > /opt/skynet/deploy.json\n`,
-    );
-    await buildBadSchema;
-    await docker("push", badSchemaPushTag);
-    await assert.rejects(
-        () => submit("echo", "Echo", badSchemaRef),
-        /main\.schema/,
-        "缺少 main.schema 的部署清单必须被拒绝",
-    );
-
-    const badSandboxPushTag = `${pushRegistry}/${project}-echo-bad-sb:test`;
-    const badSandboxRef = `${registry}/${project}-echo-bad-sb:test`;
-    const buildBadSandbox = docker("build", "-t", badSandboxPushTag, "-");
-    buildBadSandbox.child.stdin.end(
-        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"main":{"schema":"echo.proto"},"sandboxes":{"maxConcurrent":1,"templates":{"t":{"containers":[{"name":"r","image":"img:1","user":"65532:65532"}],"channels":{"c":{"container":"r","argv":["/bin/true"]}}}}}}\\n' > /opt/skynet/deploy.json\n`,
-    );
-    await buildBadSandbox;
-    await docker("push", badSandboxPushTag);
-    await assert.rejects(
-        () => submit("echo", "Echo", badSandboxRef),
-        /仅平台应用允许声明 sandboxes/,
-        "非平台应用声明 sandboxes 必须被拒绝",
-    );
-
-    const echoReqId = await submit("echo", "Echo", echoRef);
-    assert.equal((await review("echo", echoReqId, true)).ret, 1);
-
     await until(
         async () => (await admin.send("AgentSnapshotReq")).ret === 1,
         "Agent K8s 上线就绪",
-    );
-    await until(
-        async () =>
-            (
-                await admin.send("EchoRepeatReq", {
-                    item: { echo_value: "hello-k8s" },
-                })
-            ).item?.echo_value === "hello-k8s",
-        "Echo K8s 上线就绪",
     );
 
     const agentHash = appHash("agent");
@@ -608,7 +600,405 @@ try {
             blockOwnerDeletion: false,
         },
     ];
+
+    // 3b. 真实阶段三b 构建/测试槽/晋升发布工具链辅助函数（零外部镜像导入，完全走平台构建器与控制面 RPC）。
+    const echoFixtureDir = `${root}server/platform_sdk/tests/fixtures/echo`;
+    const packEchoBundle = async ({
+        version = "1.0.0",
+        deployJson,
+        clientDir,
+        mutateBundleDir,
+    } = {}) => {
+        const tmp = await mkdtemp(join(tmpdir(), "skynet-echo-bundle-"));
+        const stage = join(tmp, "bundle");
+        const archive = join(tmp, "bundle.tar.gz");
+        try {
+            await mkdir(join(stage, "proto"), { recursive: true });
+            await mkdir(join(stage, "src/service/echo"), { recursive: true });
+            const deployContent =
+                deployJson ??
+                (await readFile(join(echoFixtureDir, "deploy.json"), "utf8"));
+            await writeFile(join(stage, "deploy.json"), deployContent, "utf8");
+            await writeFile(join(stage, "VERSION"), `${version}\n`, "utf8");
+            await cp(
+                join(echoFixtureDir, "echo.proto"),
+                join(stage, "proto/echo.proto"),
+            );
+            await cp(
+                join(echoFixtureDir, "init.lua"),
+                join(stage, "src/service/echo/init.lua"),
+            );
+            if (clientDir) {
+                await cp(clientDir, join(stage, "client"), { recursive: true });
+            }
+            if (mutateBundleDir) {
+                await mutateBundleDir(stage);
+            }
+            await run("tar", ["-czf", archive, "-C", stage, "."], options);
+            return await readFile(archive);
+        } finally {
+            await rm(tmp, { recursive: true, force: true });
+        }
+    };
+
+    const relProbeLua = `
+local skynet = require("skynet.manager")
+local cluster = require("skynet.cluster")
+local json = require("cjson")
+local rpc = require("rpc")
+local error_code = require("error_code")
+
+skynet.start(function()
+    local ok, res = xpcall(function()
+        local f = assert(io.open("/tmp/rel_op.json", "rb"))
+        local spec = json.decode(assert(f:read("a")))
+        f:close()
+        cluster.reload({ center = assert(os.getenv("APP_CENTER_ADDR")) })
+        local center = assert(cluster.proxy("center", "@center"))
+        local app_id = assert(os.getenv("APP_ID"))
+        local reg_key = assert(os.getenv("APP_REGISTRATION_KEY"))
+        if spec.op == "center_rpc" then
+            local code, out = rpc.call_timeout(6000, center, spec.command, app_id, reg_key, spec.args or {})
+            assert(code == error_code.succ, "center rpc failed: " .. tostring(code))
+            return out
+        elseif spec.op == "upload" then
+            local client = require("agent.tools.app_release_client")
+            return client.upload_to_builder(
+                assert(os.getenv("APP_BUILDER_ADDR")),
+                spec.build_ticket,
+                spec.app_id,
+                "/tmp/rel_bundle.tar.gz"
+            )
+        end
+        error("unknown op: " .. tostring(spec.op))
+    end, function(err)
+        return tostring(err)
+    end)
+    if ok then
+        print("REL_RESULT:" .. json.encode({ ok = true, value = res }))
+    else
+        print("REL_RESULT:" .. json.encode({ ok = false, error = tostring(res) }))
+    end
+    skynet.abort()
+end)
+`;
+    const relProbeConfig = `
+thread = 2
+start = "rel_probe"
+include "/opt/skynet/server/platform_sdk/etc/config.path"
+luaservice = "/tmp/?.lua;" .. luaservice
+`;
+    const runReleaseOp = async (spec, { pod, bundle } = {}) => {
+        const targetPod =
+            pod || (await until(() => getAppPod("agent"), "Agent Pod"));
+        if (bundle) {
+            const uploadProc = kctl(
+                "-n",
+                appsNs,
+                "exec",
+                "-i",
+                targetPod,
+                "--",
+                "sh",
+                "-c",
+                "cat > /tmp/rel_bundle.tar.gz",
+            );
+            uploadProc.child.stdin.end(bundle);
+            await uploadProc;
+        }
+        const writeSpec = kctl(
+            "-n",
+            appsNs,
+            "exec",
+            "-i",
+            targetPod,
+            "--",
+            "sh",
+            "-c",
+            "cat > /tmp/rel_op.json",
+        );
+        writeSpec.child.stdin.end(JSON.stringify(spec));
+        await writeSpec;
+        const script = `
+cat > /tmp/rel_probe.lua <<'LUA'
+${relProbeLua}
+LUA
+cat > /tmp/rel_probe.config <<'CFG'
+${relProbeConfig}
+CFG
+timeout 120 ../skynet_base/3rd/skynet/skynet /tmp/rel_probe.config 2>&1 || true
+rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
+`;
+        const out = (
+            await kctl(
+                "-n",
+                appsNs,
+                "exec",
+                targetPod,
+                "--",
+                "sh",
+                "-ec",
+                script,
+            )
+        ).stdout;
+        const line = out.split("\n").find((row) => row.includes("REL_RESULT:"));
+        assert.ok(line, `发布探针未返回结果: ${out}`);
+        const parsed = JSON.parse(
+            line.slice(line.indexOf("REL_RESULT:") + "REL_RESULT:".length),
+        );
+        if (!parsed.ok) {
+            throw Error(parsed.error || "发布探针执行失败");
+        }
+        return parsed.value;
+    };
+
+    const devAlice = await openAccount("dev-alice");
+    const devBob = await openAccount("dev-bob");
+
+    // 3c. 双入口新建应用立项审批、幂等防重复、应用管理员自动授予与越权拦截
+    const createRes = await devAlice.send("AppCenterCreateAppReq", {
+        app_id: "echo",
+        name: "Echo",
+        description: "阶段三b 独立业务验收应用",
+    });
+    assert.equal(createRes.ret, 1, JSON.stringify(createRes));
+    assert.ok(createRes.request_id, "普通用户新建应用应进入待审立项");
+
+    // Agent 侧在立项审批中再次触发 deploy_test_app 必须幂等返回同一 request_id，不重复建单。
+    const pendingTicketRes = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_issue_build_ticket",
+        args: {
+            app_id: "echo",
+            name: "Echo",
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(pendingTicketRes.ok, true);
+    assert.equal(pendingTicketRes.status, "pending_create");
+    assert.equal(
+        pendingTicketRes.request_id,
+        createRes.request_id,
+        "重复立项申请必须幂等返回同一条申请编号",
+    );
+
+    // 非应用中心管理员不可批准立项。
+    assert.notEqual(
+        (
+            await devBob.send("AppCenterReviewCreateReq", {
+                app_id: "echo",
+                request_id: createRes.request_id,
+                approve: true,
+            })
+        ).ret,
+        1,
+        "普通用户不应能批准立项申请",
+    );
+
+    // 应用中心管理员批准立项 -> 经内部通道授予 dev-alice 该应用管理员权限。
+    assert.equal(
+        (
+            await admin.send("AppCenterReviewCreateReq", {
+                app_id: "echo",
+                request_id: createRes.request_id,
+                approve: true,
+            })
+        ).ret,
+        1,
+        "管理员批准 Echo 立项失败",
+    );
+
+    // dev-bob 不是 echo 管理员，调用签发 build_ticket 与查测试槽日志必须全部被拒。
+    const bobDeniedTicket = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_issue_build_ticket",
+        args: {
+            app_id: "echo",
+            name: "Echo",
+            user_id: devBob.userId,
+            username: devBob.username,
+        },
+    });
+    assert.equal(bobDeniedTicket.ok, false);
+    assert.match(bobDeniedTicket.error || "", /管理员/);
+
+    const deployTestBundle = async (
+        appId,
+        name,
+        bundle,
+        { actor = devAlice, reset = false, asAdmin = true } = {},
+    ) => {
+        const ticketRes = await runReleaseOp({
+            op: "center_rpc",
+            command: "platform_issue_build_ticket",
+            args: {
+                app_id: appId,
+                name,
+                reset,
+                as_admin: asAdmin,
+                user_id: actor.userId,
+                username: actor.username,
+            },
+        });
+        assert.equal(
+            ticketRes.ok,
+            true,
+            `签发 build_ticket 失败: ${JSON.stringify(ticketRes)}`,
+        );
+        assert.equal(ticketRes.status, "ticket_issued");
+        const uploaded = await runReleaseOp(
+            {
+                op: "upload",
+                build_ticket: ticketRes.build_ticket,
+                app_id: appId,
+            },
+            { bundle },
+        );
+        return { ...uploaded, build_ticket: ticketRes.build_ticket };
+    };
+    const submitRelease = async (appId, name, { actor = devAlice } = {}) => {
+        const res = await runReleaseOp({
+            op: "center_rpc",
+            command: "platform_submit_release",
+            args: {
+                app_id: appId,
+                name,
+                user_id: actor.userId,
+                username: actor.username,
+            },
+        });
+        assert.equal(res.ok, true, `提交正式发布失败: ${JSON.stringify(res)}`);
+        return res.request_id;
+    };
+
+    // 3d. 校验 App Builder 拒绝伪造票据、缺失 main.schema 与非法 sandboxes 声明
+    const baseEchoBundle = await packEchoBundle({ version: "1.0.0" });
+    await assert.rejects(
+        () =>
+            runReleaseOp(
+                {
+                    op: "upload",
+                    build_ticket: "0".repeat(64),
+                    app_id: "echo",
+                },
+                { bundle: baseEchoBundle },
+            ),
+        /构建票据不存在|无效/,
+        "App Builder 必须拒绝伪造的 build_ticket",
+    );
+
+    const badSchemaBundle = await packEchoBundle({
+        version: "1.0.0",
+        deployJson: '{"schemaVersion":1,"main":{}}\n',
+    });
+    await assert.rejects(
+        () => deployTestBundle("echo", "Echo", badSchemaBundle),
+        /main\.schema/,
+        "缺少 main.schema 的部署清单必须被构建器拒绝",
+    );
+
+    const badSandboxBundle = await packEchoBundle({
+        version: "1.0.0",
+        deployJson:
+            '{"schemaVersion":1,"main":{"schema":"echo.proto"},"sandboxes":{"maxConcurrent":1,"templates":{"t":{"containers":[{"name":"r","image":"img:1","user":"65532:65532"}],"channels":{"c":{"container":"r","argv":["/bin/true"]}}}}}}\n',
+    });
+    await assert.rejects(
+        () => deployTestBundle("echo", "Echo", badSandboxBundle),
+        /sandboxes/,
+        "独立业务应用声明 sandboxes 必须被构建器拒绝",
+    );
+
+    // 3e. 真实经 app-builder（crane append 叠层）构建 Echo 1.0.0 并部署到测试槽，验证票据一次性核销、测试槽日志与晋升正式槽
+    const firstTestDeploy = await deployTestBundle(
+        "echo",
+        "Echo",
+        baseEchoBundle,
+    );
+    assert.equal(firstTestDeploy.status, "running");
+    assert.ok(
+        firstTestDeploy.image_id?.includes("@sha256:"),
+        `测试槽镜像未锁定摘要: ${firstTestDeploy.image_id}`,
+    );
+    assert.match(
+        firstTestDeploy.test_url || "",
+        new RegExp(
+            `^http://skynet-test-${echoHash}-${webPort}\\.localhost:${webPort}/#test-ticket=[0-9a-f]+$`,
+        ),
+        `测试链接不符合预期格式: ${firstTestDeploy.test_url}`,
+    );
+
+    // 重放同一张已核销 build_ticket 必须被 App Builder 拒绝。
+    await assert.rejects(
+        () =>
+            runReleaseOp(
+                {
+                    op: "upload",
+                    build_ticket: firstTestDeploy.build_ticket,
+                    app_id: "echo",
+                },
+                { bundle: baseEchoBundle },
+            ),
+        /不存在或已核销|重复/,
+        "已核销的 build_ticket 不得重放",
+    );
+
+    // 验证代码层把关的测试槽日志读取：应用管理员可读 app-test-<hash>-* 日志，非管理员被拒。
+    const testLogsRes = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_get_test_logs",
+        args: {
+            app_id: "echo",
+            tail_lines: 50,
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(testLogsRes.ok, true);
+    assert.equal(testLogsRes.found, true);
+    assert.ok(
+        testLogsRes.pod.startsWith(`app-test-${echoHash}-`),
+        `测试槽日志 Pod 前缀不符: ${testLogsRes.pod}`,
+    );
+    const bobDeniedLogs = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_get_test_logs",
+        args: {
+            app_id: "echo",
+            tail_lines: 20,
+            user_id: devBob.userId,
+            username: devBob.username,
+        },
+    });
+    assert.equal(bobDeniedLogs.ok, false);
+    assert.match(bobDeniedLogs.error || "", /管理员/);
+
+    // 从测试槽不可变摘要晋升正式发布并批准上线正式槽。
+    const echoReqId = await submitRelease("echo", "Echo");
+    assert.equal((await review("echo", echoReqId, true)).ret, 1);
+
+    await until(
+        async () =>
+            (
+                await admin.send("EchoRepeatReq", {
+                    item: { echo_value: "hello-k8s" },
+                })
+            ).item?.echo_value === "hello-k8s",
+        "Echo K8s 正式槽上线就绪",
+    );
+
     const echoPod = await until(() => getAppPod("echo"), "Echo Pod");
+    const echoPodUidBeforeReset = (
+        await kctl(
+            "-n",
+            appsNs,
+            "get",
+            "pod",
+            echoPod,
+            "-o",
+            "jsonpath={.metadata.uid}",
+        )
+    ).stdout.trim();
     const echoPodIp = (
         await kctl(
             "-n",
@@ -620,6 +1010,68 @@ try {
             "jsonpath={.status.podIP}",
         )
     ).stdout.trim();
+
+    // 验证非平台业务应用（echo Pod）直接向 App Center 18081 发起 platform_issue_build_ticket 被硬拒。
+    const echoCallerDenied = await runReleaseOp(
+        {
+            op: "center_rpc",
+            command: "platform_issue_build_ticket",
+            args: {
+                app_id: "echo",
+                name: "Echo",
+                user_id: devAlice.userId,
+                username: devAlice.username,
+            },
+        },
+        { pod: echoPod },
+    );
+    assert.equal(echoCallerDenied.ok, false);
+    assert.match(echoCallerDenied.error || "", /平台应用|无权/);
+
+    // 验证双槽完全隔离：带 reset=true 重置并重部署 Echo 测试槽，正式槽 Pod UID 与在线请求完全不受影响。
+    const resetTestDeploy = await deployTestBundle(
+        "echo",
+        "Echo",
+        baseEchoBundle,
+        { reset: true },
+    );
+    assert.equal(resetTestDeploy.status, "running");
+    assert.equal(
+        (
+            await kctl(
+                "-n",
+                appsNs,
+                "get",
+                "pod",
+                echoPod,
+                "-o",
+                "jsonpath={.metadata.uid}",
+            )
+        ).stdout.trim(),
+        echoPodUidBeforeReset,
+        "重置测试槽不应影响正式槽 Pod",
+    );
+    assert.equal(
+        (
+            await admin.send("EchoRepeatReq", {
+                item: { echo_value: "prod-untouched" },
+            })
+        ).item?.echo_value,
+        "prod-untouched",
+        "重置测试槽期间正式槽应持续可用",
+    );
+
+    // 验证 63 字符极限长度 app_id 的测试子域命名不超 DNS 单段 63 字符上限。
+    const maxLenAppId = `a${"b".repeat(61)}c`;
+    const maxLenSubdomain = `skynet-test-${appHash(maxLenAppId)}-${webPort}`;
+    assert.equal(maxLenAppId.length, 63);
+    assert.ok(
+        maxLenSubdomain.length <= 63,
+        `测试子域单段超长: ${maxLenSubdomain}`,
+    );
+    console.log(
+        "阶段三b 立项双入口审批、App Builder 票据防重放、非平台应用拒访与双槽隔离验证通过",
+    );
     const nodeIp = (
         await kctl(
             "get",
@@ -1193,6 +1645,94 @@ finally:
     ).stdout.trim();
     assert.ok(dnsCheck.length > 0, "沙盒 Pod DNS 解析失败");
 
+    // 4.5b 校验浏览器沙盒经 internalTargets=["platform_web"] 仅放行 skynet-test-* 测试子域，拒绝主域 skynet-<port>.localhost
+    const sbOpenTest = await admin.send("AppCenterOpenTestReq", {
+        app_id: "echo",
+        as_admin: true,
+    });
+    assert.equal(sbOpenTest.ret, 1, JSON.stringify(sbOpenTest));
+    const browserCallLua = `
+package.cpath = "../skynet_base/luaclib/?.so;" .. package.cpath
+local sock = require("posix.sys.socket")
+local unistd = require("posix.unistd")
+local json = require("cjson")
+local addr = assert(os.getenv("SANDBOX_MANAGER_ADDR"))
+local host, port = assert(addr:match("^([^:]+):(%d+)$"))
+local res = assert(sock.getaddrinfo(host, port, { family = sock.AF_INET, socktype = sock.SOCK_STREAM }))
+local fd = assert(sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0))
+assert(sock.connect(fd, res[1]))
+local hs = json.encode({
+    op = "exec",
+    app_id = "agent",
+    token = assert(os.getenv("APP_SANDBOX_TOKEN")),
+    template = "workspace",
+    lease_key = "${sbLeaseKey}:project/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    subpath = "${sbLeaseKey}",
+    display_name = "audit",
+    channel = "browser",
+})
+local payload = json.encode({
+    kind = "browser",
+    session_id = "p3b-netpol",
+    action = "navigate",
+    url = assert(os.getenv("TARGET_URL")),
+    timeout_ms = 15000,
+})
+local inner = string.pack(">I4", #payload) .. payload
+local buf = string.pack(">I4", #hs) .. hs .. string.pack(">BI4", 4, #inner) .. inner
+local off = 0
+while off < #buf do off = off + assert(unistd.write(fd, buf, #buf - off, off)) end
+local function exact(n)
+    local p = {}
+    while n > 0 do local c = assert(unistd.read(fd, n)); if c == "" then return nil end; p[#p+1] = c; n = n - #c end
+    return table.concat(p)
+end
+local out = {}
+while true do
+    local head = exact(5)
+    if not head then break end
+    local kind, len = string.unpack(">BI4", head)
+    local body = len > 0 and assert(exact(len)) or ""
+    if kind == 1 then out[#out+1] = body
+    elseif kind == 3 or kind == 6 then break end
+end
+unistd.close(fd)
+io.write(table.concat(out))
+`;
+    const runSandboxBrowserNav = async (targetUrl) => {
+        const res = await kctl(
+            "-n",
+            appsNs,
+            "exec",
+            agentPod,
+            "--",
+            "env",
+            `TARGET_URL=${targetUrl}`,
+            "../skynet_base/bin/lua",
+            "-e",
+            browserCallLua,
+        );
+        return JSON.parse(res.stdout.trim());
+    };
+    const sbTestNav = await runSandboxBrowserNav(sbOpenTest.test_url);
+    assert.equal(
+        sbTestNav.ok,
+        true,
+        `浏览器沙盒应能经 internalTargets 访问测试子域: ${JSON.stringify(sbTestNav)}`,
+    );
+    assert.equal(sbTestNav.status, 200);
+    const sbMainNav = await runSandboxBrowserNav(
+        `http://skynet-${webPort}.localhost:${webPort}/`,
+    );
+    assert.equal(
+        sbMainNav.ok,
+        false,
+        `浏览器沙盒不应能访问主域: ${JSON.stringify(sbMainNav)}`,
+    );
+    console.log(
+        "浏览器沙盒 internalTargets=platform_web 单源下发、放行测试子域并阻断主域验证通过",
+    );
+
     // 4.6 沙盒同 Pod 内实测 Landlock ABI 6 拦截信号与抽象 Unix Socket
     const landlockCheck = (
         await kctl(
@@ -1384,7 +1924,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     );
 
     // 5. 不可变内容哈希 Secret、沿用入库注册 key、ownerReferences GC 与 ReplicaSet 自动重建恢复
-    const readAppSecrets = async (hash) => {
+    const readAppSecrets = async (hash, role = "app") => {
         const raw = (
             await kctl(
                 "-n",
@@ -1392,7 +1932,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 "get",
                 "secrets",
                 "-l",
-                `skynet.io/app-hash=${hash}`,
+                `skynet.io/app-hash=${hash},skynet.io/role=${role}`,
                 "-o",
                 "json",
             )
@@ -1481,15 +2021,14 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     assert.equal(sec2.key, sec1.key, "更新 settings 应沿用现存注册 key");
 
     // 5b. 不可变内容哈希 Secret：参数不变连启两次 Secret 名不变；清空无默认值的非必填参数后，新 Secret 与 Pod 环境变量均彻底移除该键
-    const echoOptPushTag = `${pushRegistry}/${project}-echo-opt:test`;
-    const echoOptRef = `${registry}/${project}-echo-opt:test`;
-    const buildOpt = docker("build", "-t", echoOptPushTag, "-");
-    buildOpt.child.stdin.end(
-        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"OPTIONAL_NOTE":{"title":"可选备注"}}}\\n' > /opt/skynet/deploy.json\n`,
-    );
-    await buildOpt;
-    await docker("push", echoOptPushTag);
-    const echoOptReqId = await submit("echo", "Echo", echoOptRef);
+    const echoOptBundle = await packEchoBundle({
+        version: "1.0.0",
+        deployJson:
+            '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"OPTIONAL_NOTE":{"title":"可选备注"}}}\n',
+    });
+    const echoOptTest = await deployTestBundle("echo", "Echo", echoOptBundle);
+    assert.equal(echoOptTest.status, "running");
+    const echoOptReqId = await submitRelease("echo", "Echo");
     assert.equal(
         (
             await review("echo", echoOptReqId, true, [
@@ -1626,28 +2165,25 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     );
     console.log("control.sh hotfix (kubectl cp) 验证通过");
 
-    // 7. 验证 crane 客户端包提取、14 项非法包拒绝、重启 PVC 保留、64 KiB 分页与分块下载
+    // 7. 验证 App Builder + crane 客户端包提取、非法包拒绝、重启 PVC 保留、64 KiB 分页与分块下载
     await verifyClientPackages({
-        project,
         coreNs,
-        registry,
-        pushRegistry,
-        echoBasePush: echoPushTag,
-        docker,
         kctl,
         mongo,
-        submit,
+        packEchoBundle,
+        deployTestBundle,
+        submitRelease,
         review,
         request,
         withAccount,
         until,
     });
 
-    // 7b. 在真实 K8s + Web 宿主（Chromium）中验证目录 Echo 应用的获取、真实网关往返、刷新恢复、升级、卸载与重装
+    // 7b. 在真实 K8s + Web 宿主（Chromium）中验证目录 Echo 应用的获取、真实网关往返、刷新恢复、升级、测试子域 apps.openTest 隔离、卸载与重装
     {
         const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
         const webEchoDir = await mkdtemp(join(tmpdir(), "skynet-web-echo-"));
-        const buildEchoClientImage = async (version, tagSuffix) => {
+        const buildEchoClientBundle = async (version, tagSuffix) => {
             const clientDir = join(webEchoDir, tagSuffix, "client");
             await mkdir(join(clientDir, "ui"), { recursive: true });
             const runtimeJs = `(() => {
@@ -1790,27 +2326,28 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                     ...files,
                 }).map(([p, b]) => writeFile(join(clientDir, p), b)),
             );
-            const pushTag = `${pushRegistry}/${project}-echo:${tagSuffix}`;
-            const pullRef = `${registry}/${project}-echo:${tagSuffix}`;
-            const build = docker(
-                "build",
-                "-t",
-                pushTag,
-                "-f",
-                "-",
-                join(webEchoDir, tagSuffix),
-            );
-            build.child.stdin.end(
-                `FROM ${echoPushTag}\nCOPY client /opt/skynet/client\n`,
-            );
-            await build;
-            await docker("push", pushTag);
-            return pullRef;
+            return packEchoBundle({ version, clientDir });
         };
         try {
-            const echoWebV1Ref = await buildEchoClientImage("1.0.2", "web-v1");
-            const echoWebV2Ref = await buildEchoClientImage("1.0.3", "web-v2");
-            const reqV1 = await submit("echo", "Echo", echoWebV1Ref);
+            const echoWebV1Bundle = await buildEchoClientBundle(
+                "1.0.2",
+                "web-v1",
+            );
+            const echoWebV2Bundle = await buildEchoClientBundle(
+                "1.0.3",
+                "web-v2",
+            );
+            const echoWebTestBundle = await buildEchoClientBundle(
+                "1.0.4",
+                "web-test",
+            );
+            const depV1 = await deployTestBundle(
+                "echo",
+                "Echo",
+                echoWebV1Bundle,
+            );
+            assert.equal(depV1.status, "running");
+            const reqV1 = await submitRelease("echo", "Echo");
             assert.equal((await review("echo", reqV1, true)).ret, 1);
             await until(
                 async () =>
@@ -1821,7 +2358,20 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                     ).item?.echo_value === "web-ready",
                 "Echo web-v1 上线就绪",
             );
-            await submit("echo", "Echo", echoWebV2Ref);
+            const depV2 = await deployTestBundle(
+                "echo",
+                "Echo",
+                echoWebV2Bundle,
+            );
+            assert.equal(depV2.status, "running");
+            await submitRelease("echo", "Echo");
+            // 再将 1.0.4 部署到独立测试槽（不覆盖 1.0.3 的 pending 发布申请），供 Chromium 验证 apps.openTest 独立子域隔离。
+            const depTest = await deployTestBundle(
+                "echo",
+                "Echo",
+                echoWebTestBundle,
+            );
+            assert.equal(depTest.status, "running");
             const browserRun = await docker(
                 "run",
                 "--rm",
@@ -1844,12 +2394,12 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
             );
             assert.ok(
                 browserRun.stdout.includes(
-                    "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、卸载与重装全部通过",
+                    "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、测试子域隔离、卸载与重装全部通过",
                 ),
                 browserRun.stdout,
             );
             console.log(
-                "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、卸载与重装全部通过",
+                "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、测试子域隔离、卸载与重装全部通过",
             );
         } finally {
             await rm(webEchoDir, { recursive: true, force: true });
@@ -2009,9 +2559,11 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         settings: null,
     });
 
+    devAlice.ws.close();
+    devBob.ws.close();
     admin.ws.close();
     console.log(
-        "K8s 跨应用部署、VAP、全出网 NetworkPolicy、crane 包提取、热修与下架彻底清除均已通过",
+        "K8s 跨应用部署、App Builder、双槽隔离、测试子域、VAP、全出网 NetworkPolicy、crane 包提取、热修与下架彻底清除均已通过",
     );
 } catch (err) {
     for (const args of [
@@ -2019,6 +2571,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         ["-n", appsNs, "get", "pods,svc,pvc,networkpolicy", "-o", "wide"],
         ["-n", appsNs, "get", "events", "--sort-by=.lastTimestamp"],
         ["-n", coreNs, "logs", "deployment/app-center", "--tail=60"],
+        ["-n", coreNs, "logs", "deployment/app-builder", "--tail=60"],
         ["-n", coreNs, "logs", "deployment/gateway", "--tail=40"],
         ["-n", appsNs, "logs", "-l", "skynet.io/role=app", "--tail=60"],
     ]) {

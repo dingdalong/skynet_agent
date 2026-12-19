@@ -10,6 +10,7 @@ resources:
   - secret-registry.yaml
   - mongodb.yaml
   - app-center.yaml
+  - app-builder.yaml
   - sandbox-manager.yaml
   - gateway.yaml
   - web-client.yaml

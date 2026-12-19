@@ -73,4 +73,14 @@ describe("客户端包存储", function()
         assert.is_nil(lfs.attributes(stage_two))
         assert.are.equal("file", lfs.attributes(root .. "/echo/" .. target_digest .. "/manifest.json", "mode"))
     end)
+
+    it("keep_set 同时保留正式槽、待审槽与测试槽的客户端包摘要", function()
+        local test_digest = string.rep("d", 64)
+        local keep = Store.keep_set({
+            approved = { client = { digest = digest } },
+            test_slot = { client = { digest = test_digest } },
+        })
+        assert.is_true(keep[digest])
+        assert.is_true(keep[test_digest])
+    end)
 end)

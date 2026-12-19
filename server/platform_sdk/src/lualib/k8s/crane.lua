@@ -73,6 +73,36 @@ function M.digest(image, opts)
     return repo .. "@" .. digest, digest
 end
 
+---无特权将单个 tar 层叠加至基础镜像并直接推送至新标签，返回 repo@sha256:... 不可变引用与摘要。
+---@param base_image string
+---@param layer_tar string
+---@param new_tag string
+---@param opts table?
+---@return string pinned_ref, string digest
+function M.append(base_image, layer_tar, new_tag, opts)
+    opts = opts or {}
+    assert(type(base_image) == "string" and base_image ~= "" and not base_image:find("%s"), "基础镜像名称无效")
+    assert(type(layer_tar) == "string" and layer_tar ~= "", "缺少待叠加的 tar 层文件")
+    local repo = M.normalize_repo(new_tag)
+    local args = base_args("append", opts)
+    args[#args + 1] = "--base"
+    args[#args + 1] = base_image
+    args[#args + 1] = "--new_layer"
+    args[#args + 1] = layer_tar
+    args[#args + 1] = "--new_tag"
+    args[#args + 1] = new_tag
+    local ok, stdout, stderr = process_runner.exec_binary(opts.bin or M.CRANE_BIN, args, {
+        launcher = opts.launcher,
+        env = opts.env,
+        timeout_ms = opts.timeout_ms or M.DEFAULT_TIMEOUT_MS,
+        skynet = opts.skynet,
+    })
+    assert(ok, "叠加推送镜像失败: " .. (stderr ~= "" and stderr or new_tag))
+    local digest = stdout:match("(sha256:[0-9a-f]+)")
+    assert(digest and #digest == 71, "crane append 未返回合法镜像摘要: " .. stdout)
+    return repo .. "@" .. digest, digest
+end
+
 local function normalize_tar_path(raw)
     local path = raw:gsub("^%./+", ""):gsub("^/+", "")
     while path:find("//", 1, true) do

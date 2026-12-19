@@ -1,4 +1,4 @@
-import type { HostUser } from "@skynet/contracts";
+import type { HostTestScope, HostUser } from "@skynet/contracts";
 import {
     decodeBody,
     encodePacket,
@@ -11,7 +11,13 @@ import { GatewaySocket, type SocketFactory } from "./gateway-transport";
 import { deferred, HostError, object } from "./support";
 
 export type AuthResult =
-    | { ok: true; username: string; userId: string; gatewayVersion: string }
+    | {
+          ok: true;
+          username: string;
+          userId: string;
+          gatewayVersion: string;
+          testScope?: HostTestScope;
+      }
     | {
           ok: false;
           state: "none" | "rejected" | "unavailable";
@@ -32,6 +38,7 @@ export interface AuthClient {
         rememberMe: boolean,
     ): Promise<AuthResult>;
     resume(): Promise<AuthResult>;
+    redeemTestTicket?(ticket: string): Promise<AuthResult>;
     logout(): Promise<void>;
 }
 
@@ -56,7 +63,13 @@ export function createCookieAuthClient(
 ): AuthClient {
     const origin = new URL(gatewayUrl).origin;
     async function postRaw(
-        action: "status" | "login" | "register" | "resume" | "logout",
+        action:
+            | "status"
+            | "login"
+            | "register"
+            | "resume"
+            | "test-ticket"
+            | "logout",
         payload?: Record<string, unknown>,
     ): Promise<{
         status: number;
@@ -104,7 +117,7 @@ export function createCookieAuthClient(
     }
 
     async function post(
-        action: "login" | "register" | "resume" | "logout",
+        action: "login" | "register" | "resume" | "test-ticket" | "logout",
         payload?: Record<string, unknown>,
     ): Promise<AuthResult> {
         const { status, body, parsed } = await postRaw(action, payload);
@@ -163,6 +176,21 @@ export function createCookieAuthClient(
                     body.username &&
                     body.user_id)
             ) {
+                const rawScope =
+                    body.test_scope &&
+                    typeof body.test_scope === "object" &&
+                    !Array.isArray(body.test_scope)
+                        ? (body.test_scope as Record<string, unknown>)
+                        : null;
+                const testScope: HostTestScope | undefined =
+                    rawScope &&
+                    typeof rawScope.app_id === "string" &&
+                    rawScope.app_id
+                        ? {
+                              appId: rawScope.app_id,
+                              asAdmin: rawScope.as_admin !== false,
+                          }
+                        : undefined;
                 return {
                     ok: true,
                     username:
@@ -173,6 +201,7 @@ export function createCookieAuthClient(
                         typeof body.gateway_version === "string"
                             ? body.gateway_version
                             : "",
+                    ...(testScope ? { testScope } : {}),
                 };
             }
             return {
@@ -247,6 +276,7 @@ export function createCookieAuthClient(
                 remember_me: rememberMe,
             }),
         resume: () => post("resume"),
+        redeemTestTicket: (ticket) => post("test-ticket", { ticket }),
         logout: async () => {
             const result = await post("logout");
             if (!result.ok)
@@ -526,6 +556,7 @@ export class GatewaySession {
         const managed = [
             "AppCenterSetReq",
             "AppCenterRemoveReq",
+            "AppCenterRemoveTestReq",
             "AppCenterSettingsSetReq",
         ].includes(name);
         const timer = managed

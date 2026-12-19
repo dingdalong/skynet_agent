@@ -21,6 +21,7 @@ local MAX_WRITE_BUFFER_KB = 16 * 1024
 ---@field fd integer 底层 socket 描述符
 ---@field username string 所属用户名
 ---@field session_id string 所属会话 ID
+---@field test_scope { app_id: string, as_admin: boolean }? 限时测试会话作用域
 ---@field last_message_id integer 最近一次收到的请求编号
 ---@field in_flight integer 当前在途请求数
 ---@field targets table<string, string> 已访问应用的代次绑定
@@ -48,6 +49,9 @@ local Gateway = class()
 Gateway.commands = {
     update = true,
     publish_batch = true,
+    grant_app_admin = true,
+    check_app_admin = true,
+    issue_test_ticket = true,
 }
 
 function Gateway:ctor()
@@ -356,7 +360,7 @@ function Gateway:_serve(fd, addr)
         socket.close(fd)
         return
     end
-    local auth_ok, token_or_status, auth_msg = HttpAuth.authenticate_upgrade(header)
+    local auth_ok, token_or_status, auth_msg, test_app_hash = HttpAuth.authenticate_upgrade(header)
     if not auth_ok then
         log.info("gateway", "upgrade", "拒绝未鉴权连接 status=%s addr=%s", tostring(token_or_status), addr)
         pcall(HttpAuth.write_json, fd, token_or_status, {
@@ -367,7 +371,7 @@ function Gateway:_serve(fd, addr)
         socket.close(fd)
         return
     end
-    local opened = self.auth_store:open_connection(token_or_status)
+    local opened = self.auth_store:open_connection(token_or_status, test_app_hash)
     if opened.ret ~= error_code.succ then
         local retryable = opened.error and opened.error.retryable == true
         pcall(HttpAuth.write_json, fd, retryable and 503 or 401, {
@@ -390,6 +394,7 @@ function Gateway:_serve(fd, addr)
         fd = fd,
         username = opened.identity.username,
         session_id = opened.session.id,
+        test_scope = opened.session.test_scope,
         last_message_id = 0,
         in_flight = 0,
         targets = {},
@@ -448,8 +453,23 @@ function Gateway:update(_, key, snapshot)
     return self.app_router:update(key, snapshot)
 end
 
-function Gateway:publish_batch(_, app_id, generation, key, items)
-    return self.app_router:publish_batch(app_id, generation, key, items)
+function Gateway:publish_batch(_, app_id, generation, key, items, slot)
+    return self.app_router:publish_batch(app_id, generation, key, items, slot)
+end
+
+function Gateway:grant_app_admin(_, key, user_id, app_id)
+    assert(key == self.app_router.key, "无效的集群凭据")
+    return self.auth_store:grant_app_admin(user_id, app_id)
+end
+
+function Gateway:check_app_admin(_, key, user_id, app_id)
+    assert(key == self.app_router.key, "无效的集群凭据")
+    return self.auth_store:check_app_admin(user_id, app_id)
+end
+
+function Gateway:issue_test_ticket(_, key, opts)
+    assert(key == self.app_router.key, "无效的集群凭据")
+    return self.auth_store:issue_test_ticket(opts)
 end
 
 function Gateway:close()

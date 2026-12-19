@@ -95,8 +95,12 @@ end
 
 function M.keep_set(doc)
     local keep = {}
-    for _, version in pairs({ doc and doc.pending, doc and not doc.removed and doc.approved }) do
-        if version and version.client then keep[version.client.digest] = true end
+    if doc then
+        for _, version in pairs({ doc.pending, not doc.removed and doc.approved or nil, doc.test_slot }) do
+            if type(version) == "table" and version.client and version.client.digest then
+                keep[version.client.digest] = true
+            end
+        end
     end
     return keep
 end

@@ -73,6 +73,39 @@ function M.sanitize_display_name(display_name)
     return cleaned
 end
 
+local ALLOWED_INTERNAL_TARGETS = {
+    platform_web = true,
+}
+
+---校验 App Center 下发的解析后内部目标地址（host:port）。
+---@param endpoint any
+---@return boolean
+function M.valid_internal_target(endpoint)
+    if type(endpoint) ~= "string" or #endpoint < 3 or #endpoint > 255 or endpoint:find("[%s%c]") then
+        return false
+    end
+    local host, raw_port = endpoint:match("^([a-zA-Z0-9%.%-]+):(%d+)$")
+    local port = raw_port and math.tointeger(raw_port) or nil
+    return host ~= nil and port ~= nil and port >= 1 and port <= 65535
+end
+
+---校验并复制解析后的内部目标映射表。
+---@param targets any
+---@return table<string, string>?
+function M.validate_internal_targets(targets)
+    if targets == nil then
+        return nil
+    end
+    assert(type(targets) == "table", "沙盒内部目标配置无效")
+    local out = {}
+    for key, value in pairs(targets) do
+        assert(ALLOWED_INTERNAL_TARGETS[key], "不支持的沙盒内部目标: " .. tostring(key))
+        assert(M.valid_internal_target(value), "沙盒内部目标地址无效: " .. tostring(value))
+        out[key] = value
+    end
+    return next(out) and out or nil
+end
+
 ---计算租约唯一哈希。
 ---@param app_id string
 ---@param template_name string
@@ -147,12 +180,15 @@ function M.authorize(policies, req)
         subpath = req.subpath
     end
 
+    local resolved_internal_targets = M.validate_internal_targets(template.resolved_internal_targets)
+
     return {
         op = "exec",
         app_id = app_id,
         app_policy = app_policy,
         template_name = template_name,
         template = template,
+        resolved_internal_targets = resolved_internal_targets,
         lease_key = req.lease_key,
         lease_hash = lease_hash,
         channel_name = channel_name,

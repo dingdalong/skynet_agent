@@ -16,7 +16,7 @@ function runHostWorker() {
     const leases = new Map<string, { appId: string; generation: number }>();
     let starting: Promise<HostCore> | undefined;
 
-    async function start() {
+    async function start(testTicket?: string) {
         const url = new URL(scope.location.origin);
         const [builtins, wasm, dispatcher, version] = await Promise.all([
             loadCatalog(),
@@ -56,7 +56,7 @@ function runHostWorker() {
             undefined,
             { installed },
         );
-        await core.restore();
+        await core.restore(testTicket);
         return core;
     }
 
@@ -73,7 +73,11 @@ function runHostWorker() {
         void (async () => {
             const body = object(input);
             if (kind === "start") {
-                starting ??= start();
+                const testTicket =
+                    typeof body.testTicket === "string"
+                        ? body.testTicket
+                        : undefined;
+                starting ??= start(testTicket);
                 return (await starting).snapshot();
             }
             if (!starting) throw new HostError("host", "宿主未初始化");

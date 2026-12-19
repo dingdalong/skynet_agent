@@ -61,6 +61,9 @@ function Schema.env(loader)
     local core_namespace = loader.env("CORE_NAMESPACE")
     local apps_namespace = loader.env("APPS_NAMESPACE")
     local sandbox_addr = loader.cluster_peer("SANDBOX_MANAGER_ADDR", "SANDBOX_MANAGER_PORT")
+    local builder_addr = loader.cluster_peer("APP_BUILDER_ADDR", "APP_BUILDER_PORT")
+    local platform_web_target = loader.env("PLATFORM_WEB_TARGET")
+    local web_entry_port = loader.env("WEB_ENTRY_PORT")
     local deployer = loader.env("APP_DEPLOYER")
     local crane_insecure = env_bool(loader, "CRANE_INSECURE")
     local crane_platform = loader.env("CRANE_PLATFORM")
@@ -68,7 +71,8 @@ function Schema.env(loader)
     local volume_access_mode = loader.env("APP_VOLUME_ACCESS_MODE")
     local volume_size = loader.env("APP_VOLUME_SIZE")
     local platform_apps = env_json_array(loader, "APP_CENTER_PLATFORM_APPS")
-    if package_root or project or core_namespace or apps_namespace or sandbox_addr or deployer
+    if package_root or project or core_namespace or apps_namespace or sandbox_addr or builder_addr
+        or platform_web_target or web_entry_port or deployer
         or crane_insecure ~= nil or crane_platform or storage_class or volume_access_mode or volume_size
         or platform_apps ~= nil then
         env.app_center = {
@@ -77,6 +81,9 @@ function Schema.env(loader)
             core_namespace = core_namespace,
             apps_namespace = apps_namespace,
             sandbox_manager_addr = sandbox_addr,
+            app_builder_addr = builder_addr,
+            platform_web_target = platform_web_target,
+            web_entry_port = web_entry_port and (tonumber(web_entry_port) or web_entry_port) or nil,
             deployer = deployer,
             crane_insecure = crane_insecure,
             crane_platform = crane_platform,
@@ -99,6 +106,13 @@ function Schema.normalize(config)
         if center.apps_namespace == nil or center.apps_namespace == "" then
             center.apps_namespace = prefix .. "-apps"
         end
+        local port = math.type(center.web_entry_port) == "integer" and center.web_entry_port or 18788
+        if center.platform_web_target == nil or center.platform_web_target == "" then
+            center.platform_web_target = "web-client." .. center.core_namespace .. ".svc.cluster.local:" .. port
+        end
+        if center.app_builder_addr == nil or center.app_builder_addr == "" then
+            center.app_builder_addr = "app-builder." .. center.core_namespace .. ".svc.cluster.local:18095"
+        end
     end
 end
 
@@ -119,6 +133,9 @@ function Schema.validate(config, loader)
     valid_namespace(center.core_namespace, "app_center.core_namespace", loader)
     valid_namespace(center.apps_namespace, "app_center.apps_namespace", loader)
     loader.endpoint_field(center.sandbox_manager_addr, "app_center.sandbox_manager_addr")
+    loader.endpoint_field(center.app_builder_addr, "app_center.app_builder_addr")
+    loader.endpoint_field(center.platform_web_target, "app_center.platform_web_target")
+    loader.integer_field(center.web_entry_port, "app_center.web_entry_port", 1, 65535)
     loader.string_field(center.deployer, "app_center.deployer")
     loader.boolean_field(center.crane_insecure, "app_center.crane_insecure")
     if center.crane_platform ~= nil then

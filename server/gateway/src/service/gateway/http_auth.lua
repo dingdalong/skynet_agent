@@ -11,11 +11,25 @@ local AUTH_ROUTES = {
     ["/auth/register"] = "register",
     ["/auth/resume"] = "resume",
     ["/auth/logout"] = "logout",
+    ["/auth/test-ticket"] = "test_ticket",
 }
 
 local HttpAuth = {
     max_body_bytes = 8192,
 }
+
+---解析独立测试子域（skynet-test-<12位app-hash>-<端口>.localhost），返回 12 位应用哈希；非测试子域返回 nil。
+---@param host any
+---@return string?
+function HttpAuth.parse_test_app_hash(host)
+    if type(host) ~= "string" or host == "" then return nil end
+    local clean = host:lower():gsub(":%d+$", "")
+    local hash, raw_port = clean:match("^skynet%-test%-([0-9a-f]+)%-(%d+)%.localhost$")
+    if not hash or #hash ~= 12 then return nil end
+    local port = math.tointeger(raw_port)
+    if not port or port < 1 or port > 65535 then return nil end
+    return hash
+end
 
 ---@param path string?
 ---@return boolean
@@ -124,21 +138,23 @@ end
 ---@return boolean ok
 ---@return string|integer token_or_status
 ---@return string? message
+---@return string? test_app_hash
 function HttpAuth.authenticate_upgrade(header)
     header = type(header) == "table" and header or {}
     local same_origin, origin_err, is_browser = check_same_origin(header)
     if not same_origin then
         return false, 403, origin_err
     end
+    local test_app_hash = HttpAuth.parse_test_app_hash(header["host"])
     local bearer_token = extract_bearer(header["authorization"])
-    if bearer_token ~= nil and is_browser then
-        return false, 403, "浏览器请求必须使用 Cookie 认证"
+    if bearer_token ~= nil and (is_browser or test_app_hash ~= nil) then
+        return false, 403, "浏览器及测试子域请求必须使用 Cookie 认证"
     end
     local token = bearer_token or extract_cookie(header["cookie"], COOKIE_NAME)
     if type(token) ~= "string" or token == "" then
         return false, 401, "缺少登录凭证"
     end
-    return true, token
+    return true, token, nil, test_app_hash
 end
 
 ---@param gateway gateway.Gateway
@@ -179,15 +195,28 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
         HttpAuth.write_json(fd, 403, { ok = false, state = "rejected", message = origin_err })
         return
     end
+    local test_app_hash = HttpAuth.parse_test_app_hash(header["host"])
     local bearer_header = header["x-skynet-auth-mode"] == "bearer"
     local bearer_token = extract_bearer(header["authorization"])
     local is_bearer = bearer_header or bearer_token ~= nil
-    if is_bearer and is_browser then
-        HttpAuth.write_json(fd, 403, { ok = false, state = "rejected", message = "浏览器请求必须使用 Cookie 认证" })
+    if is_bearer and (is_browser or test_app_hash ~= nil) then
+        HttpAuth.write_json(fd, 403, { ok = false, state = "rejected", message = "浏览器及测试子域请求必须使用 Cookie 认证" })
+        return
+    end
+    if test_app_hash and (action == "login" or action == "register") then
+        HttpAuth.write_json(fd, 403, { ok = false, state = "rejected", message = "测试子域禁止常规登录或注册" })
+        return
+    end
+    if not test_app_hash and action == "test_ticket" then
+        HttpAuth.write_json(fd, 403, { ok = false, state = "rejected", message = "测试票据仅限在测试子域兑换" })
         return
     end
     local auth_store = gateway.auth_store
     if action == "status" then
+        if test_app_hash then
+            HttpAuth.write_json(fd, 200, { ok = true, status = "closed", test_mode = true })
+            return
+        end
         local ok, result = pcall(auth_store.http_auth, auth_store, "status")
         if not ok or not result or result.ret ~= error_code.succ then
             HttpAuth.write_json(fd, 200, {
@@ -208,7 +237,10 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
             HttpAuth.write_json(fd, 200, { ok = false, state = "none" })
             return
         end
-        local ok, result = pcall(auth_store.http_auth, auth_store, "resume", { token = token })
+        local ok, result = pcall(auth_store.http_auth, auth_store, "resume", {
+            token = token,
+            test_app_hash = test_app_hash,
+        })
         if not ok or not result then
             HttpAuth.write_json(fd, 200, {
                 ok = false,
@@ -229,16 +261,23 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
             }, clear_cookie)
             return
         end
-        HttpAuth.write_json(fd, 200, {
+        local response = {
             ok = true,
             username = result.identity.username,
             user_id = result.identity.user_id,
             gateway_version = gateway.version,
-        })
+        }
+        if result.test_scope then
+            response.test_scope = result.test_scope
+        end
+        HttpAuth.write_json(fd, 200, response)
         return
     end
     if action == "logout" then
-        local ok, result = pcall(auth_store.http_auth, auth_store, "logout", { token = token })
+        local ok, result = pcall(auth_store.http_auth, auth_store, "logout", {
+            token = token,
+            test_app_hash = test_app_hash,
+        })
         if not ok or not result or result.ret ~= error_code.succ then
             HttpAuth.write_json(fd, 503,
                 { ok = false, state = "unavailable", retryable = true, message = "退出未确认，请重试" })
@@ -251,6 +290,9 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
     if not parsed_ok or type(parsed) ~= "table" then
         HttpAuth.write_json(fd, 400, { ok = false, state = "rejected", message = "请求格式无效" })
         return
+    end
+    if action == "test_ticket" then
+        parsed.test_app_hash = test_app_hash
     end
     local ok, result = pcall(auth_store.http_auth, auth_store, action, parsed)
     if not ok or not result then
@@ -278,11 +320,15 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
         user_id = result.identity.user_id,
         gateway_version = gateway.version,
     }
+    if result.test_scope then
+        response.test_scope = result.test_scope
+    end
     local set_cookie
     if is_bearer then
         response.token = result.token
     else
-        set_cookie = build_cookie(result.token, result.persistent and result.max_age or nil, secure)
+        set_cookie = build_cookie(result.token, (result.persistent or result.test_scope) and result.max_age or nil,
+            secure)
     end
     HttpAuth.write_json(fd, 200, response, set_cookie)
 end

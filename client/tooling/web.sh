@@ -33,8 +33,8 @@ run_browser() {
 }
 
 running_addresses() {
-    WEB_CLIENT_PORT_ACTUAL=$(kctl -n "$core_ns" exec deploy/web-client -- printenv WEB_CLIENT_PORT)
-    GATEWAY_PORT_ACTUAL=$(kctl -n "$core_ns" exec deploy/web-client -- sh -c 'printf "%s" "${GATEWAY_STREAM_LISTEN##*:}"')
+    WEB_CLIENT_PORT_ACTUAL=$(kctl -n "$core_ns" exec deploy/local-entry -- sh -c 'printf "%s" "${LOCAL_WEB_LISTEN##*:}"')
+    GATEWAY_PORT_ACTUAL=$(kctl -n "$core_ns" exec deploy/local-entry -- sh -c 'printf "%s" "${LOCAL_GATEWAY_LISTEN##*:}"')
     export SKYNET_WEB_ADDRESS="http://127.0.0.1:$WEB_CLIENT_PORT_ACTUAL"
     export SKYNET_WEB_GATEWAY_PORT="$GATEWAY_PORT_ACTUAL"
 }
@@ -51,7 +51,7 @@ update_web() {
 }
 
 verify_web_version() {
-    online=$(kctl -n "$core_ns" exec deploy/web-client -- wget -qO- "$SKYNET_WEB_ADDRESS/host-version.json") || return
+    online=$(kctl -n "$core_ns" exec deploy/web-client -- sh -c 'wget -qO- "http://127.0.0.1:${WEB_CLIENT_PORT}/host-version.json"') || return
     expected=$(cat client/dist/web/host-version.json) || return
     if [ "$online" != "$expected" ]; then
         echo '在线 Web 版本与本次构建不一致' >&2
@@ -88,19 +88,18 @@ case "${1:-}" in
         sh deploy/docker-build.sh --load -f client/Dockerfile --target web -t "$web_image" . >/dev/null
         ports=$(docker run --rm --label "io.skynet.test-project=$test_project" --network host "$test_image" node -e '
           const {createServer}=require("node:net");
-          const servers=[createServer(),createServer(),createServer()];
+          const servers=[createServer(),createServer()];
           Promise.all(servers.map(s=>new Promise(resolve=>s.listen(0,"127.0.0.1",()=>resolve(s.address().port)))))
             .then(ports=>{console.log(ports.join(" "));servers.forEach(s=>s.close());});
         ')
         set -- $ports
-        web_port=$1; gw_port=$2; stream_port=$3
+        web_port=$1; gw_port=$2
         docker run -d --name "$ctr" --label "io.skynet.test-project=$test_project" --network host \
             -e "WEB_LISTEN_HOST=127.0.0.1" \
             -e "WEB_CLIENT_PORT=$web_port" \
-            -e "GATEWAY_STREAM_LISTEN=127.0.0.1:$stream_port" \
             -e "GATEWAY_UPSTREAM=127.0.0.1:$gw_port" \
             -e "DNS_RESOLVER=127.0.0.11" \
-            -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER|GATEWAY_STREAM_LISTEN)$' \
+            -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
             "$web_image" >/dev/null
         for _ in $(seq 1 40); do
             if docker exec "$ctr" nc -z 127.0.0.1 "$web_port" 2>/dev/null; then break; fi

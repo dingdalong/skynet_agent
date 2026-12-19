@@ -118,13 +118,26 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
             }
         end
 
+        local container_env = {
+            { name = "SKYNET_SANDBOX_TCP_PORTS", value = ports_csv },
+        }
+        local internal_targets = spec.resolved_internal_targets
+            or (type(spec.template) == "table" and spec.template.resolved_internal_targets or nil)
+        if type(internal_targets) == "table" and type(internal_targets.platform_web) == "string"
+            and internal_targets.platform_web ~= "" then
+            container_env[#container_env + 1] = {
+                name = "SKYNET_BROWSER_PLATFORM_WEB_TARGET",
+                value = internal_targets.platform_web,
+            }
+        end
+
+        local mem_limit = c.memory_mib or 512
+        local mem_request = math.min(mem_limit, 128)
         local container_spec = {
             name = c.name,
             image = image,
             imagePullPolicy = "IfNotPresent",
-            env = {
-                { name = "SKYNET_SANDBOX_TCP_PORTS", value = ports_csv },
-            },
+            env = container_env,
             securityContext = {
                 allowPrivilegeEscalation = false,
                 readOnlyRootFilesystem = true,
@@ -136,8 +149,11 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
                 },
             },
             resources = {
+                requests = {
+                    memory = tostring(mem_request) .. "Mi",
+                },
                 limits = {
-                    memory = tostring(c.memory_mib or 512) .. "Mi",
+                    memory = tostring(mem_limit) .. "Mi",
                 },
             },
             volumeMounts = mounts,

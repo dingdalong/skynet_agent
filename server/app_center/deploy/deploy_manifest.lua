@@ -51,8 +51,13 @@ local TEMPLATE_KEYS = {
     idleTimeoutSeconds = true,
     egress = true,
     egressPorts = true,
+    internalTargets = true,
     containers = true,
     channels = true,
+}
+
+local ALLOWED_INTERNAL_TARGETS = {
+    platform_web = true,
 }
 
 local CONTAINER_KEYS = {
@@ -242,6 +247,25 @@ local function parse_sandboxes(raw, has_app_volume)
             assert(count == #tpl.egressPorts, tpl_label .. ".egressPorts 不能包含空洞")
         end
 
+        local internal_targets = {}
+        if tpl.internalTargets ~= nil then
+            assert(is_array(tpl.internalTargets) and #tpl.internalTargets <= 8,
+                tpl_label .. ".internalTargets 必须是字符串数组")
+            local seen_targets = {}
+            local count = 0
+            for index, target in pairs(tpl.internalTargets) do
+                assert(math.type(index) == "integer" and index >= 1 and index <= #tpl.internalTargets,
+                    tpl_label .. ".internalTargets 索引无效")
+                assert(type(target) == "string" and ALLOWED_INTERNAL_TARGETS[target],
+                    tpl_label .. ".internalTargets 包含不支持的内部目标: " .. tostring(target))
+                assert(not seen_targets[target], tpl_label .. ".internalTargets 包含重复项: " .. target)
+                seen_targets[target] = true
+                count = count + 1
+                internal_targets[index] = target
+            end
+            assert(count == #tpl.internalTargets, tpl_label .. ".internalTargets 不能包含空洞")
+        end
+
         assert(is_array(tpl.containers) and #tpl.containers >= 1 and #tpl.containers <= M.MAX_SANDBOX_CONTAINERS,
             tpl_label .. ".containers 必须包含 1 到 " .. M.MAX_SANDBOX_CONTAINERS .. " 个容器")
         local containers = {}
@@ -319,6 +343,7 @@ local function parse_sandboxes(raw, has_app_volume)
             idle_timeout_seconds = idle_timeout,
             egress = egress,
             egress_ports = egress_ports,
+            internal_targets = #internal_targets > 0 and internal_targets or nil,
             containers = containers,
             channels = channels,
         }

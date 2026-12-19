@@ -482,30 +482,6 @@ function M.run(config)
             print(enabled and "Agent 已启用，Gateway 可读取快照" or "Agent 已停用，Gateway 已撤下路由")
             return
         end
-        if config.mode == "approve_agent" then
-            local status_code, status_body = gateway.auth_post(config.gateway_url, "status")
-            support.equal(status_code, 200)
-            assert(status_body and status_body.ok == true)
-            local admin
-            if status_body.status == "setup_required" then
-                local key = os.getenv("AGENT_TEST_BOOTSTRAP_KEY")
-                if not key and config.server_log then
-                    local file <close> = assert(io.open(config.server_log))
-                    key = file:read("a"):match("首次超管注册 key=(%x+)")
-                end
-                admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password, true,
-                    { bootstrap_key = assert(key) })
-                clients[#clients + 1] = admin
-                support.equal(admin:request("UserManagementSetRegistrationReq", { enabled = true }).ret, 1)
-            else
-                admin = fixture_admin()
-            end
-            local request_id = assert(os.getenv("AGENT_TEST_REQUEST_ID"))
-            support.equal(admin:request("AppCenterReviewReq", {
-                app_id = "agent", request_id = request_id, approve = true,
-            }).ret, 1)
-            return
-        end
         if config.mode == "bootstrap_admin" then
             local status_code, status_body = gateway.auth_post(config.gateway_url, "status")
             support.equal(status_code, 200)

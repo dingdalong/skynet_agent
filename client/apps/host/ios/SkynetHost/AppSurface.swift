@@ -191,6 +191,10 @@ final class AppSurface: UIView, WKNavigationDelegate {
             reply(.success([:]))
             return
         }
+        if kind == "apps.openTest" {
+            reply(.failure(HostError("capability", "iOS 暂不支持打开独立测试版，请在 Web 或 macOS 客户端打开")))
+            return
+        }
         if kind == "view.ready" {
             guard body["presentationId"] as? String == presentationId else { return }
             timeout?.cancel()

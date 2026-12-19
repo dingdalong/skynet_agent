@@ -176,7 +176,8 @@ end)
 write_text(target_dir .. "/server/tests/unit/" .. service_name .. "_spec.lua", spec_content)
 LUA
 
-    "$CLIENT_TOOLCHAIN_BIN" init "$app_id" "$app_name" "$target_dir/client"
+    "$CLIENT_TOOLCHAIN_BIN" init "$app_id" "$app_name" "$target_dir/client" \
+        --proto "$target_dir/server/proto" "${app_id}/schema.proto"
     printf '已初始化独立应用 %s（%s）于 %s\n' "$app_id" "$app_name" "$target_dir"
     printf '下一步: 运行 skynet-app check 进行自检，运行 skynet-app pack 离线打包\n'
 }
@@ -299,9 +300,10 @@ if deploy.main.volume ~= nil then
 end
 
 local RESERVED_ENV = {
-    APP_ID = true, APP_SCHEMA = true, APP_REGISTRATION_KEY = true, APP_DATABASE_CONFIG = true,
+    APP_ID = true, APP_SCHEMA = true, APP_SLOT = true, APP_REGISTRATION_KEY = true, APP_DATABASE_CONFIG = true,
     APP_CENTER_PORT = true, APP_CENTER_ADDR = true, APP_CLUSTER_PORT = true, APP_PROJECT = true,
-    APP_IMAGE = true, APP_SANDBOX_TOKEN = true, APP_DEPLOYER = true, SANDBOX_MANAGER_ADDR = true,
+    APP_IMAGE = true, APP_SANDBOX_TOKEN = true, APP_DEPLOYER = true, APP_BUILDER_ADDR = true,
+    PLATFORM_WEB_TARGET = true, WEB_ENTRY_PORT = true, SANDBOX_MANAGER_ADDR = true,
     SANDBOX_MANAGER_CLUSTER_ADDR = true, GATEWAY_CLUSTER_ADDR = true, CLUSTER_BIND_HOST = true,
     CORE_NAMESPACE = true, APPS_NAMESPACE = true, POD_IP = true, CRANE_INSECURE = true,
     CRANE_PLATFORM = true, NODE_CONTROL_DIR = true, SKYNET_CFG_OVERRIDE = true,
@@ -406,7 +408,7 @@ cmd_check() {
     run_server_checks "$tmp_root" "$app_id" "$main_schema" 1
 
     echo "[2/3] 校验客户端 TypeScript、打包与 Astryx 规范..."
-    "$CLIENT_TOOLCHAIN_BIN" check "$app_dir/client"
+    "$CLIENT_TOOLCHAIN_BIN" check "$app_dir/client" --proto "$app_dir/server/proto" "$main_schema"
 
     echo "[3/3] 全部离线自检通过: app_id=${app_id} schema=${main_schema}"
 }
@@ -459,7 +461,7 @@ cmd_pack() {
     cp -R "$app_dir/server/proto/." "$bundle/proto/"
     cp -R "$app_dir/server/src/." "$bundle/src/"
 
-    "$CLIENT_TOOLCHAIN_BIN" build "$app_dir/client" "$bundle/client"
+    "$CLIENT_TOOLCHAIN_BIN" build "$app_dir/client" "$bundle/client" --proto "$app_dir/server/proto" "$main_schema"
 
     mkdir -p "$(dirname "$out_path")"
     tar -czf "$out_path" -C "$bundle" .

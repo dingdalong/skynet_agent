@@ -35,6 +35,31 @@ const schemas = {
     platformSchema: "packages/app-sdk/src/platform.json",
 };
 
+export async function staticAppProtocol(schemaFile) {
+    const resolved = path.resolve(schemaFile);
+    const code = generate(JSON.parse(await readFile(resolved, "utf8")));
+    return {
+        name: "skynet-app-static-protocol",
+        setup(build) {
+            build.onLoad(
+                { filter: /\/app-sdk\/src\/static-protocol\.ts$/ },
+                (file) => ({
+                    resolveDir: path.dirname(file.path),
+                    loader: "js",
+                    contents: `import protobuf from "protobufjs/light.js";
+                import appSchema from ${JSON.stringify(resolved)};
+                const {Reader,Writer,util} = protobuf;
+                export function prepareStaticProtocol(root,schema) {
+                    root.resolveAll();
+                    if (schema === appSchema) { ${code} return; }
+                    throw Error("独立应用构建缺少该协议的静态编解码器");
+                }`,
+                }),
+            );
+        },
+    };
+}
+
 export async function staticWebProtocol(root) {
     const entries = await Promise.all(
         Object.entries(schemas).map(async ([name, file]) => {

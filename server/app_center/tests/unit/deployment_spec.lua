@@ -120,11 +120,13 @@ describe("应用容器操作", function()
             action = "inspect",
             app_id = "demo",
             image = "sha256:abc",
+            slot = "prod",
         }, spawned[1].req)
         assert.same({
             action = "stop",
             app_id = "plain",
             image = "sha256:abc",
+            slot = "prod",
         }, spawned[2].req)
         for _, path in ipairs(files) do assert.is_nil(lfs.attributes(path)) end
     end)

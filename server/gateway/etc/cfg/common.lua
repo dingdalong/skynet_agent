@@ -13,7 +13,13 @@ defaults.cluster = {
     key_file = "/cluster/gateway.key",
     exposed = {
         [".gateway"] = {
-            commands = { update = true, publish_batch = true },
+            commands = {
+                update = true,
+                publish_batch = true,
+                grant_app_admin = true,
+                check_app_admin = true,
+                issue_test_ticket = true,
+            },
         },
     },
 }

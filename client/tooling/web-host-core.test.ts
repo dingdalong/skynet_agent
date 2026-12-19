@@ -891,3 +891,322 @@ describe("browser Gateway transport rules", () => {
         }
     });
 });
+
+describe("browser host apps.openTest and test_scope", () => {
+    it("enforces host.apps permission and validates returned test subdomain URL", async () => {
+        const openTestRequests: Array<{ app_id: string; as_admin: boolean }> =
+            [];
+        let returnedUrl =
+            "http://skynet-test-0123456789ab-18788.localhost:18788/#test-ticket=abc123";
+        const factoryOverride = () => {
+            const socket: FakeSocket = {
+                readyState: WebSocket.OPEN,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null,
+                onmessage: null,
+                onclose: null,
+                onerror: null,
+                send(bytes) {
+                    const frame = readFrame(toBase64(bytes));
+                    if (frame.app === "user-management") {
+                        queueMicrotask(() =>
+                            deliver(
+                                socket,
+                                encodePacket(
+                                    "UserManagementSelfRes",
+                                    frame.id,
+                                    {
+                                        ret: 1,
+                                        system_role: "admin",
+                                    },
+                                ),
+                            ),
+                        );
+                        return;
+                    }
+                    if (frame.app === "app-center") {
+                        openTestRequests.push({
+                            app_id: "notes",
+                            as_admin: true,
+                        });
+                        queueMicrotask(() =>
+                            deliver(
+                                socket,
+                                encodePacket("AppCenterOpenTestRes", frame.id, {
+                                    ret: 1,
+                                    test_url: returnedUrl,
+                                }),
+                            ),
+                        );
+                    }
+                },
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            queueMicrotask(() => socket.onopen?.());
+            return socket as unknown as WebSocket;
+        };
+
+        const granted = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            {
+                entry: {
+                    id: "app-center",
+                    name: "应用中心",
+                    permissions: ["host.apps", "gateway"],
+                },
+                factoryOverride,
+            },
+        );
+        await granted.open();
+        const opened = await granted.host.appRequest(
+            "app-center",
+            "apps.openTest",
+            { appId: "notes", asAdmin: false },
+        );
+        expect(opened).toEqual({ __hostOpenUrl: returnedUrl });
+        expect(openTestRequests).toHaveLength(1);
+
+        returnedUrl = "https://evil.example.com/#test-ticket=leak";
+        await expect(
+            granted.host.appRequest("app-center", "apps.openTest", {
+                appId: "notes",
+                asAdmin: true,
+            }),
+        ).rejects.toThrow("测试链接无效");
+        granted.host.gateway.close();
+
+        const denied = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            {
+                entry: { id: "echo", name: "Echo", permissions: [] },
+                factoryOverride,
+            },
+        );
+        await denied.open();
+        await expect(
+            denied.host.appRequest("echo", "apps.openTest", {
+                appId: "notes",
+                asAdmin: true,
+            }),
+        ).rejects.toThrow("没有该宿主权限");
+        denied.host.gateway.close();
+    });
+
+    it("redeems test ticket, skips role fetch, auto-installs target test app, and enters test_expired on rejection", async () => {
+        const testUrl = "http://skynet-test-0123456789ab-18788.localhost:18788";
+        const files: Record<string, Uint8Array> = {
+            "ui/index.html": new TextEncoder().encode(
+                "<!doctype html><html><body>Notes Test</body></html>",
+            ),
+            "runtime.js": new TextEncoder().encode(
+                "globalThis.SkynetApp = { initialState: () => ({}), reduce: (s) => ({ state: s }) };",
+            ),
+        };
+        const shaHex = (data: Uint8Array) =>
+            createHash("sha256").update(data).digest("hex");
+        const manifestBytes = new TextEncoder().encode(
+            JSON.stringify({
+                schemaVersion: 1,
+                minimumHostVersion: 1,
+                stateVersion: 1,
+                id: "notes",
+                name: "Notes",
+                version: "0.1.0",
+                permissions: ["gateway"],
+                networkOrigins: [],
+                actions: {},
+                files: {
+                    "ui/index.html": shaHex(files["ui/index.html"]),
+                    "runtime.js": shaHex(files["runtime.js"]),
+                },
+            }),
+        );
+        const pkgDigest = shaHex(manifestBytes);
+        const allFiles: Record<string, Uint8Array> = {
+            "manifest.json": manifestBytes,
+            ...files,
+        };
+        let roleRequests = 0;
+        const factoryOverride = () => {
+            const socket: FakeSocket = {
+                readyState: WebSocket.OPEN,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null,
+                onmessage: null,
+                onclose: null,
+                onerror: null,
+                send(bytes) {
+                    const frame = readFrame(toBase64(bytes));
+                    if (frame.app === "user-management") {
+                        roleRequests += 1;
+                        return;
+                    }
+                    if (frame.app === "app-center") {
+                        // First call is AppCenterListReq, subsequent calls are AppCenterClientPackageFileReq
+                        const raw = frame.payload;
+                        const hash = new DataView(
+                            raw.buffer,
+                            raw.byteOffset,
+                            raw.byteLength,
+                        ).getUint32(0, false);
+                        // Compute FNV-1a hash for AppCenterListReq
+                        let listHash = 0x811c9dc5;
+                        for (const ch of "skynet.agent.v1.AppCenterListReq") {
+                            listHash =
+                                Math.imul(
+                                    listHash ^ ch.charCodeAt(0),
+                                    0x01000193,
+                                ) >>> 0;
+                        }
+                        if (hash === listHash) {
+                            queueMicrotask(() =>
+                                deliver(
+                                    socket,
+                                    encodePacket("AppCenterListRes", frame.id, {
+                                        ret: 1,
+                                        administrator: false,
+                                        catalog: [
+                                            {
+                                                app_id: "notes",
+                                                name: "Notes",
+                                                online: true,
+                                                version: "0.1.0",
+                                                is_test: true,
+                                                client: {
+                                                    version: "0.1.0",
+                                                    build: pkgDigest.slice(
+                                                        0,
+                                                        12,
+                                                    ),
+                                                    digest: pkgDigest,
+                                                    size: manifestBytes.length,
+                                                    permissions: ["gateway"],
+                                                    network_origins: [],
+                                                },
+                                            },
+                                        ],
+                                    }),
+                                ),
+                            );
+                        } else {
+                            // Extract path string from protobuf payload (simple substring match against known files)
+                            const text = new TextDecoder().decode(
+                                raw.subarray(4),
+                            );
+                            const matched =
+                                Object.keys(allFiles).find((name) =>
+                                    text.includes(name),
+                                ) ?? "manifest.json";
+                            const data = allFiles[matched];
+                            queueMicrotask(() =>
+                                deliver(
+                                    socket,
+                                    encodePacket(
+                                        "AppCenterClientPackageFileRes",
+                                        frame.id,
+                                        {
+                                            ret: 1,
+                                            size: data.byteLength,
+                                            data: toBase64(data),
+                                        },
+                                    ),
+                                ),
+                            );
+                        }
+                    }
+                },
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            queueMicrotask(() => socket.onopen?.());
+            return socket as unknown as WebSocket;
+        };
+
+        const path = process.env.SKYNET_WORKSPACE_WASM;
+        if (!path) throw Error("SKYNET_WORKSPACE_WASM is required");
+        const engine = new WorkspaceEngine(
+            await WebAssembly.compile(await readFile(path)),
+        );
+        const records = new Map<string, unknown>();
+        const store: DocumentStore = {
+            async read<T>(key: string) {
+                return structuredClone(records.get(key)) as T | undefined;
+            },
+            async write(key, value) {
+                records.set(key, structuredClone(value));
+            },
+            close() {},
+        };
+        const redeemTestTicket = vi.fn(async (ticket: string) =>
+            ticket === "valid-ticket"
+                ? {
+                      ok: true as const,
+                      username: "dev",
+                      userId: "u-dev",
+                      gatewayVersion: "1.7.0",
+                      testScope: { appId: "notes", asAdmin: true },
+                  }
+                : {
+                      ok: false as const,
+                      state: "rejected" as const,
+                      message: "测试链接已失效",
+                  },
+        );
+        const host = new HostCore(
+            testUrl,
+            new Map(),
+            store,
+            engine,
+            () => ({
+                async request(input) {
+                    return { state: (input as Input).state ?? {} };
+                },
+                stop() {},
+            }),
+            factoryOverride,
+            () => {},
+            { version: "test", build: "fixture" },
+            { ...defaultAuth(), redeemTestTicket },
+        );
+        await host.restore("valid-ticket");
+        expect(redeemTestTicket).toHaveBeenCalledWith("valid-ticket");
+        await vi.waitFor(() => {
+            const snap = host.snapshot();
+            expect(snap.testScope).toEqual({ appId: "notes", asAdmin: true });
+            expect(snap.workspace.panes).toEqual(["notes"]);
+            expect(snap.apps.find((a) => a.id === "notes")?.status).toBe(
+                "running",
+            );
+        });
+        expect(roleRequests).toBe(0);
+        host.gateway.close();
+
+        const expiredHost = new HostCore(
+            testUrl,
+            new Map(),
+            store,
+            engine,
+            () => ({
+                async request() {
+                    return { state: {} };
+                },
+                stop() {},
+            }),
+            factoryOverride,
+            () => {},
+            { version: "test", build: "fixture" },
+            { ...defaultAuth(), redeemTestTicket },
+        );
+        await expiredHost.restore("expired-ticket");
+        expect(expiredHost.snapshot().user).toBeNull();
+        expect(expiredHost.snapshot().auth).toMatchObject({
+            status: "test_expired",
+            message: "测试链接已失效",
+        });
+    });
+});

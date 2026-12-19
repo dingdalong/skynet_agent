@@ -36,26 +36,32 @@ const filters: { id: ServiceFilter; label: string }[] = [
 
 export function ServicesPage({
     services,
+    administrator,
     query,
     loading,
     filter,
     onFilter,
     busyId,
+    onCreateApp,
     onInspect,
     onToggle,
     onReview,
+    onReviewCreate,
     onRemove,
     onClear,
 }: {
     services: Service[];
+    administrator: boolean;
     query: string;
     loading: boolean;
     filter: ServiceFilter;
     onFilter: (value: ServiceFilter) => void;
     busyId?: string;
+    onCreateApp: () => void;
     onInspect: (service: Service) => void;
     onToggle: (service: Service, enable: boolean) => void;
     onReview: (service: Service, accept: boolean) => void;
+    onReviewCreate: (service: Service, accept: boolean) => void;
     onRemove: (service: Service) => void;
     onClear: () => void;
 }) {
@@ -71,11 +77,11 @@ export function ServicesPage({
     return (
         <VStack gap={4} width="100%">
             <ServiceSummaryStrip summary={summary} />
-            {summary.pending > 0 && filter !== "pending" && (
+            {administrator && summary.pending > 0 && filter !== "pending" && (
                 <Banner
                     status="warning"
-                    title={`${summary.pending.toLocaleString("zh-CN")} 项上架申请待处理`}
-                    description="审核镜像与客户端包后再批准。"
+                    title={`${summary.pending.toLocaleString("zh-CN")} 项待审申请`}
+                    description="包含新建应用立项或正式发布审批，请审核后批准。"
                     endContent={
                         <Button
                             label="查看待审"
@@ -86,58 +92,74 @@ export function ServicesPage({
                     }
                 />
             )}
-            <ToggleButtonGroup
-                label="按状态筛选服务"
-                value={filter}
-                onChange={(value) =>
-                    onFilter((value ?? "all") as ServiceFilter)
-                }
+            <HStack
+                hAlign="between"
+                vAlign="center"
+                gap={2}
+                wrap="wrap"
+                width="100%"
             >
-                <OverflowList
-                    gap={1.5}
-                    behavior="observeParent"
-                    overflowRenderer={(items) => {
-                        const activeOverflow = items.find(
-                            ({ index }) => filters[index].id === filter,
-                        );
-                        return (
-                            <DropdownMenu
-                                button={{
-                                    label: activeOverflow
-                                        ? `筛选：${filters[activeOverflow.index].label}`
-                                        : "更多筛选",
-                                    variant: activeOverflow
-                                        ? "secondary"
-                                        : "ghost",
-                                    size: "sm",
-                                }}
-                                items={items.map(({ index }) => ({
-                                    id: filters[index].id,
-                                    label: filters[index].label,
-                                    endContent:
-                                        filters[index].id === filter ? (
-                                            <Icon
-                                                icon="check"
-                                                size="sm"
-                                                color="accent"
-                                            />
-                                        ) : undefined,
-                                    onClick: () => onFilter(filters[index].id),
-                                }))}
-                            />
-                        );
-                    }}
+                <ToggleButtonGroup
+                    label="按状态筛选服务"
+                    value={filter}
+                    onChange={(value) =>
+                        onFilter((value ?? "all") as ServiceFilter)
+                    }
                 >
-                    {filters.map((item) => (
-                        <ToggleButton
-                            key={item.id}
-                            value={item.id}
-                            label={item.label}
-                            size="sm"
-                        />
-                    ))}
-                </OverflowList>
-            </ToggleButtonGroup>
+                    <OverflowList
+                        gap={1.5}
+                        behavior="observeParent"
+                        overflowRenderer={(items) => {
+                            const activeOverflow = items.find(
+                                ({ index }) => filters[index].id === filter,
+                            );
+                            return (
+                                <DropdownMenu
+                                    button={{
+                                        label: activeOverflow
+                                            ? `筛选：${filters[activeOverflow.index].label}`
+                                            : "更多筛选",
+                                        variant: activeOverflow
+                                            ? "secondary"
+                                            : "ghost",
+                                        size: "sm",
+                                    }}
+                                    items={items.map(({ index }) => ({
+                                        id: filters[index].id,
+                                        label: filters[index].label,
+                                        endContent:
+                                            filters[index].id === filter ? (
+                                                <Icon
+                                                    icon="check"
+                                                    size="sm"
+                                                    color="accent"
+                                                />
+                                            ) : undefined,
+                                        onClick: () =>
+                                            onFilter(filters[index].id),
+                                    }))}
+                                />
+                            );
+                        }}
+                    >
+                        {filters.map((item) => (
+                            <ToggleButton
+                                key={item.id}
+                                value={item.id}
+                                label={item.label}
+                                size="sm"
+                            />
+                        ))}
+                    </OverflowList>
+                </ToggleButtonGroup>
+                <Button
+                    label="新建应用"
+                    size="sm"
+                    variant="primary"
+                    isDisabled={!!busyId}
+                    onClick={onCreateApp}
+                />
+            </HStack>
             {loading ? (
                 <ServiceSkeletonList />
             ) : visible.length ? (
@@ -146,11 +168,15 @@ export function ServicesPage({
                         <ServiceCard
                             key={service.app_id}
                             service={service}
+                            administrator={administrator}
                             busy={!!busyId}
                             rowBusy={busyId === service.app_id}
                             onInspect={() => onInspect(service)}
                             onChange={(enable) => onToggle(service, enable)}
                             onReview={(accept) => onReview(service, accept)}
+                            onReviewCreate={(accept) =>
+                                onReviewCreate(service, accept)
+                            }
                             onRemove={() => onRemove(service)}
                         />
                     ))}

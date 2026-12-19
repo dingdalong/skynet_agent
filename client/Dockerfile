@@ -30,6 +30,7 @@ FROM deps AS app-toolchain
 COPY client/tooling/app-aliases.mjs client/tooling/build-apps.mjs client/tooling/client-toolchain.mjs \
     client/tooling/create-app.mjs client/tooling/file-hashes.mjs client/tooling/generated-file.mjs \
     client/tooling/generate-protocol.mjs client/tooling/generate-tokens.mjs client/tooling/load-protocol.mjs \
+    client/tooling/static-web-protocol.mjs \
     ./tooling/
 COPY client/tooling/fixtures/echo ./tooling/fixtures/echo
 COPY client/packages/contracts ./packages/contracts
@@ -62,7 +63,6 @@ COPY --from=web-package /opt/skynet/client/dist/web /web
 FROM nginx:1.27.5-alpine AS web
 COPY --from=web-package /opt/skynet/client/dist/web /usr/share/nginx/html
 COPY client/apps/host/web/nginx/default.conf.template /etc/nginx/templates/default.conf.template
-COPY client/apps/host/web/nginx/gateway.conf.stream-template /etc/nginx/templates/gateway.conf.stream-template
 
 FROM client-node AS kubectl
 ARG TARGETARCH

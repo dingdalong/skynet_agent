@@ -45,7 +45,7 @@ flowchart TD
 | `make client-test` | 所选平台集成。Mac 覆盖原生 JSC、权限、安装和连接生命周期。 |
 | `make client-test PLATFORM=ios` | iPhone/iPad 模拟器、独立 JSC VM、移动权限、前后台和 WebKit 触控布局。 |
 | `make client-test PLATFORM=web` | 隔离的 Chromium 与夹具 Gateway，验证面板重载和登录恢复。 |
-| `make client-e2e` | 独立双 Namespace（`<project>-core` / `<project>-apps`）K8s 跨应用验收：应用登记与仓库 `@sha256` 锁定、随机 MongoDB 密码 Secret、`deploy.json` 校验与 Secret 版本同步重建、VAP 准入拦截、全出网 NetworkPolicy 与 Gateway 入口隔离、Landlock ABI 6、ReplicaSet 自愈、包分发、热修、停用保留与下架彻底清除。需要标准 `k3s`（启用 NetworkPolicy）、`kubectl` 与私有镜像仓库。 |
+| `make client-e2e` | 独立双 Namespace（`<project>-core` / `<project>-apps`）K8s 跨应用验收：平台应用自动批准、双入口立项审批、`App Builder` 票据防重放与 `crane append` 无特权叠层构建、双槽隔离与测试槽日志、测试子域 `apps.openTest` 与浏览器沙盒 `internalTargets` 边界、随机 MongoDB 密码 Secret、`deploy.json` 校验与 Secret 版本同步重建、VAP 准入拦截、全出网 NetworkPolicy 与 Gateway 入口隔离、Landlock ABI 6、ReplicaSet 自愈、包分发、热修、停用保留与下架彻底清除。需要标准 `k3s`（启用 NetworkPolicy）、`kubectl` 与私有镜像仓库。 |
 | `make check-full` | 依次执行基础回归、服务端集成、跨应用验收。 |
 | `make build` / `make -C server build` | 构建两端或单独构建服务端镜像。Linux 默认客户端为 Web，Mac 默认为原生 App。 |
 | `make test-live` / `make -C server test-live` | 完整日常交付入口，或单独核对运行镜像、登录与历史分页。 |
@@ -65,7 +65,7 @@ flowchart TD
 
 | 探针状态 | 处理 |
 | --- | --- |
-| 本次镜像尚未提交 | 执行 `./server/app_center/appctl submit --app-id agent --name Agent --image registry.skynet-registry.svc:15000/skynet-agent-agent:local`，记录申请编号。自定义构建镜像时填写实际仓库引用。 |
+| 本次镜像未同步或版本落后 | 重新执行 `./server/start.sh` 推送最新平台与 Agent 镜像，由 App Center 按 `APP_CENTER_PLATFORM_APPS` 启动自动对账批准并滚动更新。 |
 | 本次镜像待审 | 在应用中心的「服务管理」核对镜像 ID 并批准该申请。 |
 | 待审申请指向其他镜像 | 核实申请用途，再决定是否驳回并提交本次镜像。 |
 | 已批准但未运行 | 查看服务管理的启停状态，运行 `./server/control.sh status` 检查容器。 |

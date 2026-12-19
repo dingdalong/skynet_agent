@@ -1339,7 +1339,7 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.querySelector('dialog[open]') === null")
         try await harness.until("document.querySelectorAll('article').length === 6")
         try await harness.until(
-            "document.body.innerText.includes('2 项上架申请待处理')")
+            "document.body.innerText.includes('2 项待审申请')")
 
         // Status filter narrows to pending items and resets back to all.
         try await harness.click("查看待审")

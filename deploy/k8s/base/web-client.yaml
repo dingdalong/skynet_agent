@@ -48,14 +48,12 @@ spec:
               value: 0.0.0.0
             - name: WEB_CLIENT_PORT
               value: "18788"
-            - name: GATEWAY_STREAM_LISTEN
-              value: 127.0.0.1:18787
             - name: GATEWAY_UPSTREAM
               value: gateway.skynet-agent-core.svc.cluster.local:18787
             - name: DNS_RESOLVER
               value: 10.43.0.10
             - name: NGINX_ENVSUBST_FILTER
-              value: "^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER|GATEWAY_STREAM_LISTEN)$"
+              value: "^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$"
           readinessProbe:
             exec:
               command:

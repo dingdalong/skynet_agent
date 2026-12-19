@@ -244,14 +244,19 @@ describe("客户端包提取与校验", function()
         assert.same({}, temp_leftovers(root))
     end)
 
-    it("应用包名称与上架申请不一致时由 AppCatalog.submit 拒绝", function()
+    it("应用包名称与测试构建声明不一致时由 AppCatalog.apply_test_build 拒绝", function()
         local files = default_files()
         local wrong_name = default_manifest(files)
         wrong_name.name = "Other"
         local packaged = run_package({ files = files, manifest = wrong_name, extract_id = "1111222233334444" })
         assert.error_matches(function()
-            AppCatalog.submit({ documents = {} }, "echo", { name = "Echo", image = pinned_image }, packaged)
-        end, "应用包名称与上架申请不一致")
+            AppCatalog.apply_test_build(
+                { documents = { echo = { _id = "echo", created = true, name = "Echo" } } },
+                "echo",
+                { build_id = string.rep("1", 32), name = "Echo", image = pinned_image, image_id = pinned_image },
+                packaged
+            )
+        end, "应用包名称与应用名称不一致")
     end)
 
     it("拒绝条目过多、非法 actions、大小写路径冲突与总包超限且无残留", function()

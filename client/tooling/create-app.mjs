@@ -19,6 +19,13 @@ export function validateAppId(id) {
     }
 }
 
+function appProtoPrefix(id) {
+    return id
+        .split("-")
+        .map((part) => part[0].toUpperCase() + part.slice(1))
+        .join("");
+}
+
 export async function createAppScaffold({
     id,
     name = id,
@@ -26,12 +33,14 @@ export async function createAppScaffold({
     version = "0.1.0",
     description = `${name}独立应用。`,
     permissions = ["gateway", "user.identity"],
+    withProtocol = false,
 }) {
     validateAppId(id);
     if (typeof name !== "string" || !name.trim() || [...name].length > 64) {
         throw new Error("应用名称无效（长度 1–64 个字符）");
     }
     const displayName = name.trim();
+    const prefix = appProtoPrefix(id);
     await mkdir(path.join(destination, "src"), { recursive: true });
     const manifest = {
         schemaVersion: 1,
@@ -45,9 +54,87 @@ export async function createAppScaffold({
         networkOrigins: [],
         actions: {},
     };
-    const sources = {
-        "manifest.json": `${JSON.stringify(manifest, null, 2)}\n`,
-        "src/runtime.ts": `import { defineApp } from "@skynet/app-runtime";
+    const runtimeSource = withProtocol
+        ? `import { defineApp } from "@skynet/app-runtime";
+import { createCodec, gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
+import schema from "./protocol.json";
+
+const APP_ID = ${JSON.stringify(id)};
+const { encodeBody, decodeBody } = createCodec([
+    { id: APP_ID, schema, namespace: "skynet.agent.v1" },
+]);
+
+export interface AppState {
+    online: boolean;
+    seq: number;
+    lastReply: string;
+    error: string;
+}
+
+export default defineApp<AppState>({
+    initialState: () => ({ online: false, seq: 0, lastReply: "", error: "" }),
+    reduce: (state, command) => {
+        if (command.type === "$gateway") {
+            const payload = command.payload as Record<string, unknown> | null;
+            if (payload?.kind === "status") {
+                return {
+                    state: {
+                        ...state,
+                        online: payload.status === "online",
+                    },
+                };
+            }
+            return { state };
+        }
+        if (command.type === "ping") {
+            const seq = state.seq + 1;
+            const text =
+                typeof command.payload === "string" && command.payload.trim()
+                    ? command.payload.trim()
+                    : "hello";
+            const data = encodeBody(
+                "${prefix}PingReq",
+                { text },
+                APP_ID,
+                gatewayMaxMessageBytes,
+            );
+            return {
+                state: { ...state, seq, error: "" },
+                effects: [
+                    {
+                        id: \`ping:\${seq}\`,
+                        kind: "gateway.request",
+                        input: { data },
+                    },
+                ],
+            };
+        }
+        if (command.type === "$effect") {
+            const payload = command.payload as Record<string, unknown> | null;
+            if (payload?.error) {
+                return {
+                    state: { ...state, error: String(payload.error) },
+                };
+            }
+            const value = payload?.value as Record<string, unknown> | null;
+            if (typeof value?.data === "string") {
+                const decoded = decodeBody(APP_ID, 2, value.data);
+                if (decoded.name === "${prefix}PingRes") {
+                    return {
+                        state: {
+                            ...state,
+                            lastReply: String(decoded.body.text ?? ""),
+                            error: "",
+                        },
+                    };
+                }
+            }
+        }
+        return { state };
+    },
+});
+`
+        : `import { defineApp } from "@skynet/app-runtime";
 
 export interface AppState {
     count: number;
@@ -62,8 +149,44 @@ export default defineApp<AppState>({
         return { state };
     },
 });
-`,
-        "src/view.tsx": `import { createRoot } from "react-dom/client";
+`;
+    const viewSource = withProtocol
+        ? `import { createRoot } from "react-dom/client";
+import { Banner, Button, Heading, Text, VStack } from "@astryxdesign/core";
+import { app } from "@skynet/app-sdk";
+import { AppBoundary, useAppSnapshot } from "@skynet/app-sdk/react";
+import type { AppState } from "./runtime";
+
+function App() {
+    const snapshot = useAppSnapshot<AppState>();
+    const state = snapshot?.state;
+    return (
+        <VStack as="main" gap={4} padding={4}>
+            <Heading level={1}>${displayName}</Heading>
+            {state?.error ? (
+                <Banner status="error" title={state.error} />
+            ) : null}
+            <Text>
+                {state?.lastReply
+                    ? \`服务端响应：\${state.lastReply}\`
+                    : "点击按钮验证前后端通道"}
+            </Text>
+            <Button
+                label="发送 Ping"
+                isDisabled={!state?.online}
+                onClick={() => void app.command("ping", "hello")}
+            />
+        </VStack>
+    );
+}
+
+createRoot(document.getElementById("root")!).render(
+    <AppBoundary>
+        <App />
+    </AppBoundary>,
+);
+`
+        : `import { createRoot } from "react-dom/client";
 import { Button, Heading, VStack } from "@astryxdesign/core";
 import { app } from "@skynet/app-sdk";
 import { AppBoundary, useAppSnapshot } from "@skynet/app-sdk/react";
@@ -88,7 +211,11 @@ createRoot(document.getElementById("root")!).render(
         <App />
     </AppBoundary>,
 );
-`,
+`;
+    const sources = {
+        "manifest.json": `${JSON.stringify(manifest, null, 2)}\n`,
+        "src/runtime.ts": runtimeSource,
+        "src/view.tsx": viewSource,
         "index.html": `<!doctype html>
 <html lang="zh-CN">
 <head>

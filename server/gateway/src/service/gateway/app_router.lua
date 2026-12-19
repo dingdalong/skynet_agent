@@ -8,8 +8,13 @@ local log = require("log")
 local error_code = require("error_code")
 local Frame = require("network.frame")
 local Protocol = require("network.protocol")
+local hashing = require("helper.hash")
 
 local APP_REQUEST_TIMEOUT_TICKS = 1500
+local ALLOWED_TEST_APP_CENTER_HASHES = {
+    [hashing.fnv1a32("skynet.agent.v1.AppCenterListReq")] = true,
+    [hashing.fnv1a32("skynet.agent.v1.AppCenterClientPackageFileReq")] = true,
+}
 local PLATFORM_REQUESTS = {
     UserManagementSelfReq = true,
     UserManagementListReq = true,
@@ -23,8 +28,10 @@ local PLATFORM_REQUESTS = {
 ---@class gateway.AppRouter
 ---@field new fun(self: gateway.AppRouter, gateway: gateway.Gateway): gateway.AppRouter
 ---@field gateway gateway.Gateway
----@field apps table<string, table> 应用路由表
----@field proxies table<string, { endpoint: string, address: integer }> 按 (app_id, endpoint) 缓存的集群代理
+---@field apps table<string, table> 正式槽应用路由表
+---@field test_apps table<string, table> 测试槽应用路由表
+---@field proxies table<string, { endpoint: string, address: integer, generation: string }> 正式槽集群代理缓存
+---@field test_proxies table<string, { endpoint: string, address: integer, generation: string }> 测试槽集群代理缓存
 ---@field center integer? App Center 集群代理
 ---@field key string? 集群共享密钥
 ---@field epoch string? App Center 当前纪元
@@ -46,7 +53,9 @@ end
 function AppRouter:ctor(gateway)
     self.gateway = gateway
     self.apps = {}
+    self.test_apps = {}
     self.proxies = {}
+    self.test_proxies = {}
     self.center = nil
     self.key = nil
     self.epoch = nil
@@ -56,18 +65,57 @@ function AppRouter:ctor(gateway)
     self.codec = Protocol:new()
 end
 
-function AppRouter:_resolve_proxy(id, endpoint, generation)
-    local cached = self.proxies[id]
+function AppRouter:_resolve_proxy(id, endpoint, generation, slot)
+    local cache = slot == "test" and self.test_proxies or self.proxies
+    local cached = cache[id]
     if cached and cached.endpoint == endpoint and cached.generation == generation then
         return true, cached.address
     end
-    local ok, address = pcall(nodes.application, id, endpoint, true)
+    local ok, address = pcall(nodes.application, id, endpoint, true, slot)
     if ok then
-        self.proxies[id] = { endpoint = endpoint, generation = generation, address = address }
+        cache[id] = { endpoint = endpoint, generation = generation, address = address }
         return true, address
     end
-    self.proxies[id] = nil
+    cache[id] = nil
     return false
+end
+
+function AppRouter:_install_slot(definitions, prev_map, slot)
+    local apps, changes, refresh = {}, {}, false
+    for _, definition in ipairs(definitions or {}) do
+        local id = definition.app_id
+        assert(not apps[id] and Frame.valid_app(id), "应用目录无效")
+        local app = table.copy(definition)
+        if slot ~= "test" and id == "app-center" then
+            app.address = self.center
+            app.key = self.key
+            app.no_timeout = true
+        elseif app.endpoint then
+            local ok, address = self:_resolve_proxy(id, app.endpoint, app.generation, slot)
+            if ok then
+                app.address = address
+            else
+                app.enabled, app.notification, refresh = false, app.offline_notification, true
+            end
+        else
+            local cache = slot == "test" and self.test_proxies or self.proxies
+            cache[id] = nil
+        end
+        apps[id] = app
+        local previous = prev_map[id]
+        if not previous or previous.enabled ~= app.enabled or previous.transition ~= app.transition
+            or previous.generation ~= app.generation then
+            changes[#changes + 1] = { app_id = id, notification = app.notification }
+        end
+    end
+    local cache = slot == "test" and self.test_proxies or self.proxies
+    for id, previous in pairs(prev_map) do
+        if not apps[id] then
+            cache[id] = nil
+            changes[#changes + 1] = { app_id = id, notification = previous.offline_notification }
+        end
+    end
+    return apps, changes, refresh
 end
 
 function AppRouter:_install(snapshot)
@@ -75,52 +123,37 @@ function AppRouter:_install(snapshot)
             or self.version == snapshot.revision and not self.refresh) then
         return true
     end
-    local apps, changes, refresh = {}, {}, false
-    for _, definition in ipairs(snapshot.apps) do
-        local id = definition.app_id
-        assert(not apps[id] and Frame.valid_app(id), "应用目录无效")
-        local app = table.copy(definition)
-        if id == "app-center" then
-            app.address = self.center
-            app.key = self.key
-            app.no_timeout = true
-        elseif app.endpoint then
-            local ok, address = self:_resolve_proxy(id, app.endpoint, app.generation)
-            if ok then
-                app.address = address
-            else
-                app.enabled, app.notification, refresh = false, app.offline_notification, true
-            end
-        else
-            self.proxies[id] = nil
-        end
-        apps[id] = app
-        local previous = self.apps[id]
-        if not previous or previous.enabled ~= app.enabled or previous.transition ~= app.transition
-            or previous.generation ~= app.generation then
-            changes[#changes + 1] = app.notification
-        end
-    end
-    for id, previous in pairs(self.apps) do
-        if not apps[id] then
-            self.proxies[id] = nil
-            changes[#changes + 1] = previous.offline_notification
-        end
-    end
-    self.apps, self.epoch, self.version, self.refresh = apps, snapshot.epoch, snapshot.revision, refresh
-    local targets = {}
+    local apps, changes, refresh = self:_install_slot(snapshot.apps, self.apps, "prod")
+    local test_apps, test_changes, test_refresh = self:_install_slot(snapshot.test_apps, self.test_apps, "test")
+    self.apps, self.test_apps = apps, test_apps
+    self.epoch, self.version, self.refresh = snapshot.epoch, snapshot.revision, refresh or test_refresh
+    local prod_targets, test_targets = {}, {}
     for _, user in pairs(self.gateway.users) do
         for _, connection in pairs(user.connections) do
+            local scope = connection.test_scope
+            local table_for_conn = scope and test_apps or apps
             for app_id, generation in pairs(connection.targets) do
-                local current = apps[app_id] and apps[app_id].generation
+                local current = table_for_conn[app_id] and table_for_conn[app_id].generation
                 if current and current ~= generation then connection.targets[app_id] = nil end
             end
-            targets[#targets + 1] = connection
+            if scope then
+                test_targets[#test_targets + 1] = connection
+            else
+                prod_targets[#prod_targets + 1] = connection
+            end
         end
     end
-    for _, connection in ipairs(targets) do
-        for _, notification in ipairs(changes) do
-            self.gateway:write_frame(connection, 0, "app-center", Frame.notification, notification)
+    for _, connection in ipairs(prod_targets) do
+        for _, change in ipairs(changes) do
+            self.gateway:write_frame(connection, 0, "app-center", Frame.notification, change.notification)
+        end
+    end
+    for _, connection in ipairs(test_targets) do
+        local scope_app = connection.test_scope.app_id
+        for _, change in ipairs(test_changes) do
+            if change.app_id == scope_app then
+                self.gateway:write_frame(connection, 0, "app-center", Frame.notification, change.notification)
+            end
         end
     end
     return true
@@ -207,10 +240,29 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
     local function failed(code, reason)
         self.gateway:write_frame(connection, message_id, app_id, Frame.routing_error, string.char(code) .. reason)
     end
-    if app_id == "user-management" then
+    local test_scope = connection.test_scope
+    if test_scope then
+        -- 测试会话严格只放行 3 类请求：目标应用测试槽、目录列表(AppCenterListReq)、测试包下载(AppCenterClientPackageFileReq)。
+        if app_id == "user-management" then
+            return failed(error_code.invalid_param, "测试会话无权访问用户管理")
+        end
+        if app_id == "app-center" then
+            if type(body) ~= "string" or #body < 4 then
+                return failed(error_code.invalid_param, "无效的应用中心请求")
+            end
+            local type_hash = string.unpack(">I4", body)
+            if not ALLOWED_TEST_APP_CENTER_HASHES[type_hash] then
+                return failed(error_code.invalid_param, "测试会话无权执行应用中心管理操作")
+            end
+        elseif app_id ~= test_scope.app_id then
+            return failed(error_code.invalid_param, "测试会话仅允许访问目标测试应用")
+        end
+    elseif app_id == "user-management" then
         return self:_handle_user_management(connection, message_id, body)
     end
-    local app = self.apps[app_id]
+    local use_test_slot = test_scope ~= nil and app_id == test_scope.app_id
+    local route_table = use_test_slot and self.test_apps or self.apps
+    local app = route_table[app_id]
     if not app then return failed(error_code.invalid_param, "未知应用") end
     if not app.address or not app.enabled then
         return failed(error_code.server_busy, "应用服务已下线")
@@ -224,8 +276,17 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
     local request_identity = {
         username = user.identity.username,
         user_id = user.identity.user_id,
-        administrator = is_app_admin(user.permissions, app_id),
+        administrator = use_test_slot and (test_scope.as_admin == true)
+            or (not test_scope and is_app_admin(user.permissions, app_id)),
     }
+    if app_id == "app-center" then
+        if test_scope then
+            request_identity.test_scope = test_scope
+        elseif user.permissions then
+            request_identity.system_role = user.permissions.system_role
+            request_identity.app_admin_ids = user.permissions.app_admin_ids
+        end
+    end
     connection.targets[app_id] = app.generation
     local code, result, app_err
     if app.no_timeout then
@@ -236,7 +297,8 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
             app.key, app.generation, request_identity, body)
     end
     if self.gateway.connections[connection.id] ~= connection then return end
-    local current = self.apps[app_id]
+    local current_table = use_test_slot and self.test_apps or self.apps
+    local current = current_table[app_id]
     if connection.targets[app_id] ~= app.generation or not current or current.generation ~= app.generation then
         return failed(error_code.server_busy, "应用服务已下线")
     end
@@ -253,9 +315,11 @@ end
 ---@param generation string
 ---@param key string
 ---@param items table
+---@param slot string?
 ---@return boolean
-function AppRouter:publish_batch(app_id, generation, key, items)
-    local app = self.apps[app_id]
+function AppRouter:publish_batch(app_id, generation, key, items, slot)
+    local is_test = slot == "test"
+    local app = is_test and self.test_apps[app_id] or self.apps[app_id]
     if not app or app_id == "app-center" or app.generation ~= generation
         or not app.key or app.key ~= key or type(items) ~= "table" then
         return false
@@ -266,7 +330,10 @@ function AppRouter:publish_batch(app_id, generation, key, items)
             if user then
                 local targets = {}
                 for _, connection in pairs(user.connections) do
-                    if connection.targets[app_id] == generation then
+                    local scope = connection.test_scope
+                    local slot_match = is_test and (scope ~= nil and scope.app_id == app_id) or
+                        (not is_test and scope == nil)
+                    if slot_match and connection.targets[app_id] == generation then
                         targets[#targets + 1] = connection
                     end
                 end

@@ -14,7 +14,7 @@ PLATFORM_ROOT = REPO_ROOT / "server" / "platform_sdk"
 README_DOC = PLATFORM_ROOT / "README.md"
 DOCS_DIR = PLATFORM_ROOT / "docs"
 SKILL_DOC = Path(__file__).resolve().parents[1] / "SKILL.md"
-SERVER_PROJECTS = ("gateway", "app_center", "sandbox_manager", "agent")
+SERVER_PROJECTS = ("gateway", "app_center", "app_builder", "sandbox_manager", "agent")
 
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")

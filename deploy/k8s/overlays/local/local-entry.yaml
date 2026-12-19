@@ -1,0 +1,92 @@
+# 本地覆盖层极薄本机回环入口转发（hostNetwork 严格仅绑宿主机 127.0.0.1）：
+# - 127.0.0.1:18788 -> 普通 Pod web-client（集群内沙盒亦可稳定直连 web-client Service）
+# - 127.0.0.1:18787 -> 普通 Pod gateway（供本地原生客户端直连）
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: local-entry-nginx
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: local-entry
+data:
+  nginx.conf: |
+    worker_processes 1;
+    error_log /dev/stderr notice;
+    pid /tmp/nginx.pid;
+    events {
+        worker_connections 1024;
+    }
+    stream {
+        resolver 10.43.0.10 valid=10s ipv6=off;
+        server {
+            listen 127.0.0.1:18788;
+            set $web_upstream "web-client.skynet-agent-core.svc.cluster.local:18788";
+            proxy_pass $web_upstream;
+            proxy_connect_timeout 5s;
+            proxy_timeout 86400s;
+        }
+        server {
+            listen 127.0.0.1:18787;
+            set $gateway_upstream "gateway.skynet-agent-core.svc.cluster.local:18787";
+            proxy_pass $gateway_upstream;
+            proxy_connect_timeout 5s;
+            proxy_timeout 86400s;
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: local-entry
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: local-entry
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      skynet.io/component: local-entry
+  template:
+    metadata:
+      labels:
+        skynet.io/project: skynet-agent
+        skynet.io/component: local-entry
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: local-entry
+          image: registry.skynet-registry.svc:15000/skynet-platform-web-client:local
+          imagePullPolicy: Always
+          command: ["nginx", "-g", "daemon off;", "-c", "/etc/local-entry/nginx.conf"]
+          env:
+            - name: LOCAL_WEB_LISTEN
+              value: 127.0.0.1:18788
+            - name: LOCAL_GATEWAY_LISTEN
+              value: 127.0.0.1:18787
+          volumeMounts:
+            - name: config
+              mountPath: /etc/local-entry
+              readOnly: true
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - 'nc -z 127.0.0.1 "${LOCAL_WEB_LISTEN##*:}" && nc -z 127.0.0.1 "${LOCAL_GATEWAY_LISTEN##*:}"'
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            limits:
+              memory: 64Mi
+      volumes:
+        - name: config
+          configMap:
+            name: local-entry-nginx

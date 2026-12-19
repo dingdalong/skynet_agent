@@ -5,10 +5,29 @@ map $http_host $web_entry_port {
 
 map $host $loopback_host {
     default 0;
-    ~^skynet-[0-9]+\.localhost$ 1;
+    "~^skynet-[0-9]+\.localhost$" 1;
+    "~^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$" 1;
     "127.0.0.1" 1;
     "localhost" 1;
     "[::1]" 1;
+}
+
+map $host $is_test_host {
+    default 0;
+    "~^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$" 1;
+}
+
+map "$host:$web_entry_port" $valid_test_host {
+    default 0;
+    "~^skynet-test-[0-9a-f]{12}-([0-9]+)\.localhost:\1$" 1;
+}
+
+map "$valid_test_host:$uri" $test_auth_ok {
+    default 0;
+    "1:/auth/test-ticket" 1;
+    "1:/auth/status" 1;
+    "1:/auth/resume" 1;
+    "1:/auth/logout" 1;
 }
 
 map $http_upgrade $agent_connection {
@@ -28,7 +47,7 @@ map $uri $web_allow_origin {
     default "";
 }
 
-# Web 入口的频率保护（本地覆盖层仅监听 127.0.0.1；对外按客户端 IP 限流由外部反向代理/Ingress 承担）。
+# Web 入口的频率保护（本机入口由 local-entry 仅监听 127.0.0.1 转发；对外按客户端 IP 限流由外部反向代理/Ingress 承担）。
 limit_req_zone $binary_remote_addr zone=skynet_auth:10m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=skynet_ws:10m rate=10r/s;
 
@@ -50,6 +69,10 @@ server {
     add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' data:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws://$http_host; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'" always;
 
     location = / {
+        if ($valid_test_host = 1) {
+            rewrite ^ /index.html break;
+        }
+        if ($is_test_host = 1) { return 403; }
         if ($host != "skynet-${web_entry_port}.localhost") {
             return 302 $scheme://skynet-${web_entry_port}.localhost:$web_entry_port/;
         }
@@ -57,7 +80,11 @@ server {
     }
 
     location ^~ /auth/ {
-        if ($host != "skynet-${web_entry_port}.localhost") { return 403; }
+        set $auth_ok 0;
+        if ($host = "skynet-${web_entry_port}.localhost") { set $auth_ok 1; }
+        if ($uri = "/auth/test-ticket") { set $auth_ok 0; }
+        if ($test_auth_ok = 1) { set $auth_ok 1; }
+        if ($auth_ok = 0) { return 403; }
         if ($request_method != POST) { return 405; }
         if ($http_origin != "$scheme://$http_host") { return 403; }
         limit_req zone=skynet_auth burst=30 nodelay;
@@ -71,6 +98,10 @@ server {
     }
 
     location = /agent {
+        set $ws_host_ok 0;
+        if ($host = "skynet-${web_entry_port}.localhost") { set $ws_host_ok 1; }
+        if ($valid_test_host = 1) { set $ws_host_ok 1; }
+        if ($ws_host_ok = 0) { return 403; }
         if ($http_origin != "$scheme://$http_host") { return 403; }
         limit_req zone=skynet_ws burst=30 nodelay;
         limit_req_status 429;

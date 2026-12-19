@@ -4,6 +4,7 @@ import type {
     HostAuthState,
     HostCapabilities,
     HostSnapshot,
+    HostTestScope,
     Json,
     Preferences,
     SystemRole,
@@ -86,6 +87,15 @@ const defaultInstallTimeouts = {
     totalMs: 120_000,
     idleMs: 30_000,
 };
+const TEST_SUBDOMAIN_HOST_RE = /^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$/;
+
+function isTestSubdomainUrl(url: string): boolean {
+    try {
+        return TEST_SUBDOMAIN_HOST_RE.test(new URL(url).hostname.toLowerCase());
+    } catch {
+        return false;
+    }
+}
 
 type InstallOperation = {
     appId: string;
@@ -162,6 +172,8 @@ export class HostCore {
     #permissionsRevision = 0;
     #catalogRevision = 0;
     #auth: HostAuthState = { status: "idle" };
+    #testSubdomain = false;
+    #testScope?: HostTestScope;
     #loggingOut = false;
     #lastUsername?: string;
     private readonly auth: AuthClient;
@@ -179,9 +191,11 @@ export class HostCore {
         options?: {
             installed?: Record<string, InstalledAppRecord>;
             installTimeouts?: { totalMs: number; idleMs: number };
+            testSubdomain?: boolean;
         },
     ) {
         this.auth = auth ?? createCookieAuthClient(url);
+        this.#testSubdomain = options?.testSubdomain ?? isTestSubdomainUrl(url);
         this.#installed = options?.installed ? { ...options.installed } : {};
         if (options?.installTimeouts)
             this.#installTimeouts = options.installTimeouts;
@@ -202,11 +216,19 @@ export class HostCore {
         if (event.kind === "rejected") {
             if (!this.#loggingOut) {
                 this.#lastUsername = undefined;
-                this.#auth = {
-                    status: "idle",
-                    url: this.gateway.url,
-                    message: event.message,
-                };
+                this.#auth = this.#testSubdomain
+                    ? {
+                          status: "test_expired",
+                          url: this.gateway.url,
+                          message:
+                              event.message ||
+                              "测试会话已失效，请回应用中心重新打开测试版",
+                      }
+                    : {
+                          status: "idle",
+                          url: this.gateway.url,
+                          message: event.message,
+                      };
             }
             void this.endAccount();
             return;
@@ -220,7 +242,7 @@ export class HostCore {
             return;
         }
         if (event.kind === "online") {
-            void this.refreshRole();
+            if (!this.#testScope) void this.refreshRole();
             this.broadcastGateway({ kind: "status", status: "online" });
             return;
         }
@@ -296,6 +318,7 @@ export class HostCore {
         return {
             user: this.#account ? (this.gateway.user ?? null) : null,
             auth: this.#auth,
+            testScope: this.#account ? (this.#testScope ?? null) : null,
             revision: this.#revision,
             workspace: this.#workspace,
             preferences: this.#preferences,
@@ -351,17 +374,45 @@ export class HostCore {
         this.emit("app", this.appSnapshot(actor));
     }
 
-    async restore() {
+    async restore(testTicket?: string) {
         this.#auth = { status: "restoring" };
         this.publish();
         try {
-            const result = await this.auth.resume();
+            const trimmedTicket =
+                typeof testTicket === "string" ? testTicket.trim() : "";
+            const result =
+                trimmedTicket && this.auth.redeemTestTicket
+                    ? await this.auth.redeemTestTicket(trimmedTicket)
+                    : await this.auth.resume();
             if (result.ok) {
                 await this.startAccount(
                     result.username,
                     result.userId,
                     result.gatewayVersion,
+                    result.testScope,
                 );
+                return;
+            }
+            if (this.#testSubdomain) {
+                if (result.state === "none" || result.state === "rejected") {
+                    this.#lastUsername = undefined;
+                    this.#auth = {
+                        status: "test_expired",
+                        url: this.gateway.url,
+                        message:
+                            result.message ??
+                            "测试会话已失效，请回应用中心重新打开测试版",
+                    };
+                } else {
+                    this.#auth = {
+                        status: "retry",
+                        url: this.gateway.url,
+                        username: this.#lastUsername,
+                        message:
+                            result.message ?? "暂时无法连接服务器，请稍后重试",
+                    };
+                }
+                this.publish();
                 return;
             }
             if (result.state === "none") {
@@ -385,11 +436,17 @@ export class HostCore {
         } catch (error) {
             if (error instanceof HostError && error.kind === "rejected") {
                 this.#lastUsername = undefined;
-                this.#auth = {
-                    status: "idle",
-                    url: this.gateway.url,
-                    message: message(error),
-                };
+                this.#auth = this.#testSubdomain
+                    ? {
+                          status: "test_expired",
+                          url: this.gateway.url,
+                          message: message(error),
+                      }
+                    : {
+                          status: "idle",
+                          url: this.gateway.url,
+                          message: message(error),
+                      };
             } else {
                 this.#auth = {
                     status: "retry",
@@ -407,6 +464,7 @@ export class HostCore {
         username: string,
         userId: string,
         gatewayVersion: string,
+        testScope?: HostTestScope,
     ) {
         await this.#accountClosing;
         await this.gateway.connect(username, userId, gatewayVersion);
@@ -423,6 +481,7 @@ export class HostCore {
             if (generation !== this.gateway.generation)
                 throw new HostError("network", "登录连接已中断");
             this.#account = { key, generation };
+            this.#testScope = testScope;
             this.#lastUsername = username;
             this.#auth = { status: "idle" };
             this.#preferences = saved
@@ -434,10 +493,68 @@ export class HostCore {
                 : { ...defaults };
             this.#workspace = initialWorkspace(this.known(), saved);
             this.publish();
-            void this.refreshRole();
+            if (testScope) {
+                void this.launchTestScopeApp(testScope.appId, this.#account);
+            } else {
+                void this.refreshRole();
+            }
         } catch (error) {
             this.gateway.close();
             throw error;
+        }
+    }
+
+    private async launchTestScopeApp(
+        appId: string,
+        account: { key: string; generation: number },
+    ) {
+        try {
+            const { catalog } = await this.catalog();
+            if (this.#account !== account) return;
+            const entry = catalog.find((item) => item.app_id === appId);
+            const client =
+                entry && isRecord(entry.client)
+                    ? (entry.client as Record<string, unknown>)
+                    : null;
+            if (!client || typeof client.digest !== "string") {
+                throw new HostError(
+                    "app",
+                    "测试版应用尚未就绪，请稍后刷新重试",
+                );
+            }
+            const pkgDigest = client.digest;
+            const currentDigest = this.entries.get(appId)?.digest ?? "";
+            if (currentDigest !== pkgDigest) {
+                const permissions = Array.isArray(client.permissions)
+                    ? client.permissions.filter(
+                          (item): item is string => typeof item === "string",
+                      )
+                    : [];
+                const networkOrigins = Array.isArray(client.network_origins)
+                    ? client.network_origins.filter(
+                          (item): item is string => typeof item === "string",
+                      )
+                    : [];
+                await this.installPackageFromCatalog(
+                    appId,
+                    pkgDigest,
+                    currentDigest,
+                    permissions,
+                    networkOrigins,
+                );
+            }
+            if (this.#account !== account) return;
+            await this.command("open", { appId });
+        } catch (error) {
+            if (this.#account !== account) return;
+            this.report("test-launch", error, appId);
+            this.#auth = {
+                status: "test_expired",
+                url: this.gateway.url,
+                message: message(error),
+            };
+            this.gateway.close();
+            void this.endAccount();
         }
     }
 
@@ -462,6 +579,7 @@ export class HostCore {
     private endAccount() {
         // Invalidate callbacks synchronously, then wait for already-started transactions.
         this.#account = undefined;
+        this.#testScope = undefined;
         for (const op of [...this.#operations.values()])
             op.abort(new HostError("lease", "安装请求已过期"));
         const previous = this.#accountClosing;
@@ -963,6 +1081,36 @@ export class HostCore {
                     await this.applyCommand("open", input);
                     return {};
                 });
+            case "apps.openTest": {
+                this.permission(actor, "host.apps");
+                const target = input.appId;
+                if (typeof target !== "string" || !validAppId(target))
+                    throw new HostError("app", "应用 ID 无效");
+                const asAdmin = input.asAdmin !== false;
+                const res = await this.gateway.request("AppCenterOpenTestReq", {
+                    app_id: target,
+                    as_admin: asAdmin,
+                });
+                const testUrl = res.test_url;
+                if (typeof testUrl !== "string" || !testUrl)
+                    throw new HostError("app", "服务端未返回有效测试链接");
+                let parsedUrl: URL;
+                try {
+                    parsedUrl = new URL(testUrl);
+                } catch {
+                    throw new HostError("app", "服务端返回的测试链接无效");
+                }
+                if (
+                    (parsedUrl.protocol !== "http:" &&
+                        parsedUrl.protocol !== "https:") ||
+                    !TEST_SUBDOMAIN_HOST_RE.test(
+                        parsedUrl.hostname.toLowerCase(),
+                    )
+                ) {
+                    throw new HostError("app", "服务端返回的测试链接无效");
+                }
+                return { __hostOpenUrl: testUrl };
+            }
             case "settings.onlineVersions":
                 this.requireApp(actor, "settings");
                 return {
@@ -987,6 +1135,9 @@ export class HostCore {
                 );
             }
             case "app-center.list":
+            case "app-center.createApp":
+            case "app-center.reviewCreate":
+            case "app-center.removeTest":
             case "app-center.set":
             case "app-center.review":
             case "app-center.remove":
@@ -1219,7 +1370,7 @@ export class HostCore {
 
     private checkInstallOperation(
         op: InstallOperation,
-        actor: Actor,
+        actor?: Actor,
         isLeaseActive?: () => boolean,
     ) {
         if (op.aborted) throw op.aborted;
@@ -1228,7 +1379,7 @@ export class HostCore {
             this.#account !== op.account ||
             !this.gateway.user ||
             this.gateway.generation !== op.account.generation ||
-            !this.isCurrent(actor) ||
+            (actor && !this.isCurrent(actor)) ||
             (isLeaseActive && !isLeaseActive())
         ) {
             const error = new HostError("lease", "安装请求已过期");
@@ -1239,7 +1390,7 @@ export class HostCore {
 
     private async raceInstall<T>(
         op: InstallOperation,
-        actor: Actor,
+        actor: Actor | undefined,
         work: Promise<T>,
         isLeaseActive?: () => boolean,
     ): Promise<T> {
@@ -1259,7 +1410,7 @@ export class HostCore {
 
     private async downloadPackageFile(
         op: InstallOperation,
-        actor: Actor,
+        actor: Actor | undefined,
         id: string,
         pkgDigest: string,
         path: string,
@@ -1329,7 +1480,7 @@ export class HostCore {
 
     private async probeRuntime(
         op: InstallOperation,
-        actor: Actor,
+        actor: Actor | undefined,
         entry: AppEntry,
         isLeaseActive?: () => boolean,
     ) {
@@ -1358,21 +1509,12 @@ export class HostCore {
         input: Data,
         isLeaseActive?: () => boolean,
     ) {
-        if (!this.capabilities.installApplications)
-            throw new HostError(
-                "capability",
-                "此平台仅运行随安装包交付的内置应用",
-            );
-        const account = this.#account;
-        const distributor = this.gateway.user?.url;
         const id = input.appId;
         const pkgDigest = input.digest;
         const baseDigest = input.baseDigest;
         const permissions = input.permissions;
         const networkOrigins = input.networkOrigins;
         if (
-            !account ||
-            !distributor ||
             typeof id !== "string" ||
             !validAppId(id) ||
             typeof pkgDigest !== "string" ||
@@ -1383,6 +1525,42 @@ export class HostCore {
             !permissions.every((item) => typeof item === "string") ||
             !Array.isArray(networkOrigins) ||
             !networkOrigins.every((item) => typeof item === "string")
+        ) {
+            throw new HostError("package", "应用安装参数无效");
+        }
+        return this.installPackageFromCatalog(
+            id,
+            pkgDigest,
+            baseDigest,
+            permissions as string[],
+            networkOrigins as string[],
+            actor,
+            isLeaseActive,
+        );
+    }
+
+    private async installPackageFromCatalog(
+        id: string,
+        pkgDigest: string,
+        baseDigest: string,
+        permissions: string[],
+        networkOrigins: string[],
+        actor?: Actor,
+        isLeaseActive?: () => boolean,
+    ) {
+        if (!this.capabilities.installApplications)
+            throw new HostError(
+                "capability",
+                "此平台仅运行随安装包交付的内置应用",
+            );
+        const account = this.#account;
+        const distributor = this.gateway.user?.url;
+        if (
+            !account ||
+            !distributor ||
+            !validAppId(id) ||
+            !validDigest(pkgDigest) ||
+            (baseDigest !== "" && !validDigest(baseDigest))
         ) {
             throw new HostError("package", "应用安装参数无效");
         }

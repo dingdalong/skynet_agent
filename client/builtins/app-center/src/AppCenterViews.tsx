@@ -281,25 +281,32 @@ export function ServiceSkeletonList() {
 
 export function ServiceCard({
     service,
+    administrator,
     busy,
     rowBusy,
     onChange,
     onReview,
+    onReviewCreate,
     onRemove,
     onInspect,
 }: {
     service: Service;
+    administrator: boolean;
     busy: boolean;
     rowBusy: boolean;
     onChange: (enabled: boolean) => void;
     onReview: (approve: boolean) => void;
+    onReviewCreate: (approve: boolean) => void;
     onRemove: () => void;
     onInspect: () => void;
 }) {
     const status = serviceStatusMeta(service);
     const displayName = serviceDisplayName(service);
     const cover = coverForApp(service.app_id);
-    const clientPkg = service.pending?.client ?? service.approved?.client;
+    const clientPkg =
+        service.pending?.client ??
+        service.approved?.client ??
+        service.test_slot?.client;
     const clientVersion = clientPkg?.version?.trim();
     const missingRequired = missingRequiredSettings(
         service.pending?.deploy,
@@ -391,6 +398,23 @@ export function ServiceCard({
                                             ) : (
                                                 <Token label="仅服务端" />
                                             )}
+                                            {service.test_slot && (
+                                                <Token
+                                                    label={
+                                                        service.test_slot
+                                                            .enabled
+                                                            ? "测试槽在线"
+                                                            : "含测试槽"
+                                                    }
+                                                />
+                                            )}
+                                            {service.pending_create && (
+                                                <Badge
+                                                    variant="warning"
+                                                    label="立项待审"
+                                                    style={{ flexShrink: 0 }}
+                                                />
+                                            )}
                                             {service.pending && (
                                                 <Badge
                                                     variant="warning"
@@ -425,7 +449,26 @@ export function ServiceCard({
                         </StackItem>
 
                         <HStack gap={2} vAlign="center" wrap="wrap">
-                            {service.pending && (
+                            {administrator && service.pending_create && (
+                                <>
+                                    <Button
+                                        label="批准立项"
+                                        variant="primary"
+                                        size="sm"
+                                        isLoading={rowBusy}
+                                        isDisabled={busy}
+                                        onClick={() => onReviewCreate(true)}
+                                    />
+                                    <Button
+                                        label="拒绝立项"
+                                        size="sm"
+                                        variant="secondary"
+                                        isDisabled={busy}
+                                        onClick={() => onReviewCreate(false)}
+                                    />
+                                </>
+                            )}
+                            {administrator && service.pending && (
                                 <>
                                     <Button
                                         label={needsInspect ? "审核" : "批准"}
@@ -448,7 +491,7 @@ export function ServiceCard({
                                     />
                                 </>
                             )}
-                            {service.can_set_enabled && (
+                            {administrator && service.can_set_enabled && (
                                 <Button
                                     label={status.toggleLabel}
                                     size="sm"
@@ -458,7 +501,7 @@ export function ServiceCard({
                                     onClick={() => onChange(status.nextEnabled)}
                                 />
                             )}
-                            {service.approved && (
+                            {administrator && service.approved && (
                                 <Button
                                     label="下架"
                                     size="sm"
@@ -477,6 +520,28 @@ export function ServiceCard({
                             />
                         </HStack>
                     </HStack>
+
+                    {service.pending_create && (
+                        <Section variant="muted" padding={3}>
+                            <VStack gap={1}>
+                                <Text type="label" weight="semibold">
+                                    新建应用立项申请 ·{" "}
+                                    {service.pending_create.name}
+                                </Text>
+                                <Text
+                                    type="supporting"
+                                    color="secondary"
+                                    maxLines={2}
+                                >
+                                    申请人：
+                                    {service.pending_create.applicant_username}
+                                    {service.pending_create.description
+                                        ? ` · ${service.pending_create.description}`
+                                        : ""}
+                                </Text>
+                            </VStack>
+                        </Section>
+                    )}
 
                     {service.pending && (
                         <Section variant="muted" padding={3}>

@@ -65,15 +65,17 @@ build: env-images
 	@project="$$(sh deploy/project-name.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" build
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t skynet-platform-gateway:local .
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/app_center/Dockerfile --target app-center -t skynet-platform-app-center:local .
+	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/app_builder/Dockerfile --target app-builder -t skynet-platform-app-builder:local .
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/sandbox_manager/Dockerfile --target sandbox-manager -t skynet-platform-sandbox-manager:local .
 
 dev-image:
 	@$(MAKE) -C skynet_base dev-image
 	@$(MAKE) -C env platform-build platform-dev
-	@$(MAKE) -C platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= build-image dev-image
+	@$(MAKE) -C platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= build-image images dev-image
 	@sh tests/run_parallel.sh \
 		"gateway:dev-image=$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image" \
 		"app_center:dev-image=$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image" \
+		"app_builder:dev-image=$(MAKE) -C app_builder DEV_IMAGE_DEPS= dev-image" \
 		"sandbox_manager:dev-image=$(MAKE) -C sandbox_manager DEV_IMAGE_DEPS= dev-image" \
 		"agent:dev-image=$(MAKE) -C agent DEV_IMAGE_DEPS= dev-image"
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load -f server/tests/Dockerfile -t "$(DEV_IMAGE)" .
@@ -110,6 +112,7 @@ test: dev-image
 		"platform_sdk=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test" \
 		"gateway=$(MAKE) -C gateway TEST_DEV_IMAGE_DEP= test" \
 		"app_center=$(MAKE) -C app_center TEST_DEV_IMAGE_DEP= test" \
+		"app_builder=$(MAKE) -C app_builder TEST_DEV_IMAGE_DEP= test" \
 		"sandbox_manager=$(MAKE) -C sandbox_manager TEST_DEV_IMAGE_DEP= test" \
 		"agent=$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test"
 

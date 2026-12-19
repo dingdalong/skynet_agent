@@ -363,6 +363,7 @@ class BrowserDaemon {
         if (action === "navigate") {
             const url = validateNavigationUrl(task.url, {
                 allowedPorts: this.proxy.allowedPorts,
+                platformWebTarget: this.proxy.platformWebTarget,
             });
             const waitUntil = ["load", "domcontentloaded", "networkidle"].includes(task.wait_until)
                 ? task.wait_until

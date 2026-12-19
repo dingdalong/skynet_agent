@@ -16,9 +16,9 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`）。�
 | `BASE_IMAGE_MODE` / `ENV_IMAGE_MODE` | 第 1 层底座与第 2 层领域环境镜像策略：默认 `auto`（优先本机按版本复用，缺失时有仓拉取、无仓本地编一次），可选 `local`、`pull`、`prebuilt` |
 | `BASE_IMAGE_REGISTRY` / `ENV_IMAGE_REGISTRY` | 可选预制环境镜像仓库前缀（默认留空仅走本机复用；接入内网私仓或远程仓时填写前缀） |
 | `OFFLINE` / `EXPORT_PLATFORM` | `OFFLINE=1` 启用纯离线构建与测试（强制 `prebuilt` + 关闭代理 + `--network=none`）；`EXPORT_PLATFORM` 可指定 `make -C server export-env` 导出的目标架构（如 `linux/amd64`） |
-| `GATEWAY_PORT` | 本地 `web-client` 代理转发到 Gateway 的主机回环端口，默认 18787 |
-| `WEB_CLIENT_PORT` | Web 页面与同源 `/agent` 代理的主机回环端口，默认 18788 |
-| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT` | App Center 与 Gateway 的集群端口，默认分别为 18081、18082 |
+| `GATEWAY_PORT` | 本地 `local-entry` 转发到 Gateway 的主机回环端口，默认 18787 |
+| `WEB_CLIENT_PORT` | 本地 `local-entry` 与 `web-client` 对外 Web 页面及同源 `/agent` 代理端口，默认 18788 |
+| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT`、`APP_BUILDER_PORT` | App Center 集群口（默认 18081）、Gateway 集群口（默认 18082）与独立 App Builder 上传口（默认 18095） |
 | `SANDBOX_MANAGER_PORT`、`SANDBOX_MANAGER_CLUSTER_PORT` | 平台 Sandbox Manager 的 TCP 服务端口（默认 18091）与 Cluster 端口（默认 18092） |
 | `MONGO_PORT` | MongoDB 服务端口，默认 27017（集群内经 `mongodb.<project>-core.svc.cluster.local` 访问） |
 | `APP_VOLUME_ACCESS_MODE` / `APP_STORAGE_CLASS` | 应用私有 PVC 访问模式（默认 `ReadWriteOnce`，多节点共享卷可选 `ReadWriteMany`）与可选 StorageClass 名（留空使用集群默认） |
@@ -49,8 +49,10 @@ kubelet-arg:
 | `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages` |
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work` |
 | `SANDBOX_MANAGER_ADDR`、`APP_SANDBOX_TOKEN` | 由 App Center 自动注入给声明了 `sandboxes` 模板的应用主容器：分别指定平台 Sandbox Manager 的完整 `host:port` 地址与应用专属 32 字节随机鉴权令牌 |
-| `SKYNET_SANDBOX_TCP_PORTS` | 由 Sandbox Manager 按已批准模板的 `egressPorts` 自动注入沙盒容器，作为工作区 Landlock 与浏览器代理的唯一出网端口真源 |
-| `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。两者均由 App Center 编排器统一注入（`APP_SCHEMA` 取自镜像必填 `/opt/skynet/deploy.json` 的 `main.schema`） |
+| `SKYNET_SANDBOX_TCP_PORTS`、`SKYNET_BROWSER_PLATFORM_WEB_TARGET` | 由 Sandbox Manager 按已批准模板的 `egressPorts` 与 App Center 解析后的 `internalTargets`（如 `platform_web`）自动注入沙盒容器，作为工作区 Landlock 与浏览器代理的唯一出网/内部入口真源 |
+| `APP_ID`、`APP_SCHEMA`、`APP_SLOT` | 应用稳定标识、独立协议入口与运行槽位（`prod` 或 `test`）。均由 App Center 编排器统一注入（`APP_SCHEMA` 取自镜像必填 `/opt/skynet/deploy.json` 的 `main.schema`） |
+| `APP_BUILDER_ADDR`、`PLATFORM_WEB_TARGET`、`WEB_ENTRY_PORT` | 独立 App Builder 上传地址（默认 `app-builder.<core-ns>.svc:18095`，同时注入给平台应用）、集群内 Web 入口目标地址（用于单源换算 `internalTargets: ["platform_web"]`）与对外 Web 入口端口（用于签发 `skynet-test-<hash>-<port>.localhost` 测试链接） |
+| `APP_BUILDER_BASE_IMAGE`、`APP_BUILDER_TARGET_REGISTRY` | App Builder 使用的无特权 `crane append` 业务底座镜像（默认 `registry.skynet-registry.svc:15000/skynet-platform-sdk-app:local`）与目标推送仓库前缀 |
 | `APP_CENTER_PLATFORM_APPS` | JSON 数组，显式声明由 App Center 启动初始化自动对账并批准的平台应用列表（元素为 `{ app_id, name, image }`）；仅此列表中的应用允许在 `deploy.json` 中声明 `sandboxes` |
 | `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua` |
 | `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp` |
@@ -91,7 +93,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。可在镜像 `/opt/skynet/deploy.json` 的 `settings` 声明 `APP_INSTANCES` 并在应用中心调整 |
 | `agent_gateway.handshake_timeout_ticks` | 正整数；HTTP 请求头读取超时时间 |
 
-平台 `<project>-core` Namespace 运行 MongoDB（StatefulSet）、App Center、Sandbox Manager、Gateway 与本地入口代理 `web-client`（`local` overlay）。MongoDB 数据与客户端包分别使用 PVC 持久化，`skynet-mongo-root` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载。
+平台 `<project>-core` Namespace 运行 MongoDB（StatefulSet）、App Center、App Builder（零 RBAC、零数据库）、Sandbox Manager、Gateway、普通 ClusterIP Pod `web-client` 与极薄本机回环入口转发 `local-entry`（`local` overlay）。MongoDB 数据与客户端包分别使用 PVC 持久化，`skynet-mongo-root` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载。
 WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
 应用协议入口、资源能力、运行参数与沙盒模板统一由镜像内必填只读文件 `/opt/skynet/deploy.json` 声明（必填 `main.schema`、内存上限、是否出网、单私有 PVC 挂载路径、纯字符串运行参数含 `secret` / `required`，以及仅允许 `platform_apps` 声明的 `sandboxes` 同生共死沙盒模板）：App Center 通过 `crane` 锁定主镜像与全部沙盒镜像的不可变 `@sha256` 摘要，在 `<project>-apps` Namespace 编译 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC `vol-<app-hash>`、不可变内容哈希 `Secret`（`app-<app-hash>-env-<sha256_10>`，`immutable: true`，统一注入 `APP_ID` 与 `APP_SCHEMA`）与全出网 `NetworkPolicy`。修改运行参数会生成新哈希 `Secret`、切换 Deployment 引用触发平滑重建并自动清理旧 `Secret`；停用按 `drain` → 缩容 0（沙盒随应用 Pod 经 `ownerReferences` 由 K8s GC 自动回收），保留库、PVC 与参数；下架经管理员二次确认后按标签一次删除全部 K8s 资源（PVC 保护机制自动等待沙盒退出）、撤销账号、删库并清空参数。所有业务应用均零特权且不持有任何宿主机或集群编排权限，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。

@@ -4,7 +4,9 @@ import { connect } from "node:net";
 import test from "node:test";
 import {
     isBlockedIp,
+    isPlatformTestSubdomain,
     parseAllowedPorts,
+    parsePlatformWebTarget,
     resolveProxyTarget,
     startBrowserProxy,
     validateNavigationUrl,
@@ -254,5 +256,91 @@ test("startBrowserProxy 校验代理鉴权、路由沙盒回环端口与 CONNECT
     } finally {
         await proxy.close();
         await new Promise((resolve) => devServer.close(resolve));
+    }
+});
+
+test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目标，拒绝主域与错端口", async () => {
+    assert.deepEqual(parsePlatformWebTarget("web-client.skynet-agent-core.svc.cluster.local:18788"), {
+        host: "web-client.skynet-agent-core.svc.cluster.local",
+        port: 18788,
+    });
+    assert.equal(parsePlatformWebTarget(""), null);
+    assert.equal(isPlatformTestSubdomain("skynet-test-0123456789ab-18788.localhost", 18788), true);
+    assert.equal(isPlatformTestSubdomain("skynet-test-0123456789ab-18788.localhost", 18789), false);
+    assert.equal(isPlatformTestSubdomain("skynet-18788.localhost", 18788), false);
+
+    const webServer = createHttpServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(`web-host:${req.headers.host}:${req.url}`);
+    });
+    await new Promise((resolve) => webServer.listen(0, "127.0.0.1", resolve));
+    const webPort = webServer.address().port;
+
+    const target = { host: "127.0.0.1", port: webPort };
+    const validTestUrl = `http://skynet-test-0123456789ab-${webPort}.localhost:${webPort}/#test-ticket=abc`;
+    assert.equal(
+        validateNavigationUrl(validTestUrl, {
+            allowedPorts: parseAllowedPorts("80,443"),
+            platformWebTarget: target,
+        }),
+        validTestUrl,
+    );
+    assert.throws(
+        () =>
+            validateNavigationUrl(`http://skynet-${webPort}.localhost:${webPort}/`, {
+                allowedPorts: parseAllowedPorts("80,443"),
+                platformWebTarget: target,
+            }),
+        /非测试子域/,
+    );
+    assert.throws(
+        () =>
+            validateNavigationUrl(validTestUrl, {
+                allowedPorts: parseAllowedPorts("80,443"),
+                platformWebTarget: null,
+            }),
+        /平台测试 Web 入口/,
+    );
+
+    const proxy = await startBrowserProxy({
+        allowedPorts: parseAllowedPorts("80,443"),
+        platformWebTarget: target,
+    });
+    const authHeader = `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString("base64")}`;
+    const proxyGet = (targetUrl) =>
+        new Promise((resolve, reject) => {
+            const req = httpRequest(
+                {
+                    host: "127.0.0.1",
+                    port: proxy.port,
+                    method: "GET",
+                    path: targetUrl,
+                    headers: { "Proxy-Authorization": authHeader },
+                },
+                (res) => {
+                    const chunks = [];
+                    res.on("data", (chunk) => chunks.push(chunk));
+                    res.on("end", () =>
+                        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }),
+                    );
+                },
+            );
+            req.on("error", reject);
+            req.end();
+        });
+
+    try {
+        const okRes = await proxyGet(`http://skynet-test-0123456789ab-${webPort}.localhost:${webPort}/index.html`);
+        assert.equal(okRes.status, 200);
+        assert.equal(okRes.body, `web-host:skynet-test-0123456789ab-${webPort}.localhost:${webPort}:/index.html`);
+
+        const mainDenied = await proxyGet(`http://skynet-${webPort}.localhost:${webPort}/auth/login`);
+        assert.equal(mainDenied.status, 403);
+
+        const wrongPort = await proxyGet(`http://skynet-test-0123456789ab-18788.localhost:${webPort}/`);
+        assert.equal(wrongPort.status, 403);
+    } finally {
+        await proxy.close();
+        await new Promise((resolve) => webServer.close(resolve));
     }
 });

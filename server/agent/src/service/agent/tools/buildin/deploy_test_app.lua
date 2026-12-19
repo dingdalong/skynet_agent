@@ -1,0 +1,193 @@
+local lfs = require("lfs")
+local Frame = require("network.frame")
+local Workspace = require("agent.workspace")
+
+local DeployTestApp = {}
+
+DeployTestApp.supports_parallel = false
+
+DeployTestApp.spec = {
+    type = "function",
+    name = "deploy_test_app",
+    description =
+        "将当前工作区中的独立 Skynet 应用打包并部署到隔离测试槽（绝不影响正式槽）。"
+        .. "若 app_id 尚未立项，会幂等提交新建应用立项申请并提示等待管理员批准；"
+        .. "已立项且当前用户为该应用管理员时，自动执行 skynet-app pack、向 App Center 申领一次性 build_ticket、"
+        .. "流式上传给独立 App Builder 叠层推镜并启动隔离测试槽，返回测试槽不可变摘要与一次性测试子域链接。"
+        .. "支持 reset=true 一键清库并重置测试卷，支持 as_admin=true/false 切换管理员或普通用户验收视角。",
+    parameters = {
+        type = "object",
+        properties = {
+            app_id = { type = "string" },
+            name = { type = "string" },
+            description = { type = "string" },
+            app_dir = { type = "string" },
+            reset = { type = "boolean" },
+            as_admin = { type = "boolean" },
+            reason = { type = "string" },
+        },
+        required = { "app_id" },
+        additionalProperties = false,
+    },
+}
+
+local function validate_relative_dir(dir)
+    if dir == nil or dir == "" or dir == "." then
+        return "."
+    end
+    assert(type(dir) == "string" and #dir <= 256 and dir:sub(1, 1) ~= "/" and not dir:find("\\", 1, true)
+        and not dir:find("%z"), "app_dir 必须是工作区内相对路径")
+    for seg in dir:gmatch("[^/]+") do
+        assert(seg ~= ".." and seg ~= "", "app_dir 不能越出工作区根目录")
+    end
+    return dir
+end
+
+function DeployTestApp.prepare(action)
+    local args = action.args
+    assert(Frame.valid_app(args.app_id) and not Frame.is_reserved_app(args.app_id), "应用 ID 无效")
+    if args.name ~= nil then
+        local len = utf8.len(args.name)
+        assert(len and len >= 1 and len <= 128 and not args.name:find("%c"), "应用名称无效")
+    end
+    if args.description ~= nil then
+        local len = utf8.len(args.description)
+        assert(len and len <= 256 and not args.description:find("%c"), "应用简介无效")
+    end
+    action.app_dir = validate_relative_dir(args.app_dir)
+    action.cwd = action.workspace
+    action.needs_permission = false
+end
+
+function DeployTestApp.execute(action, runtime, run, record)
+    if run and run.cancelled then
+        record.status = "cancelled"
+        return { ok = false, error = "任务已停止" }
+    end
+    local args = action.args
+    local actor = runtime:actor()
+    assert(actor and actor.user_id and actor.username, "缺少当前用户身份，无法部署测试槽")
+
+    local release = runtime:release_client()
+    local ticket_res = release.issue_build_ticket(actor, {
+        app_id = args.app_id,
+        name = args.name,
+        description = args.description,
+        reset = args.reset == true,
+        as_admin = args.as_admin ~= false,
+    })
+    if type(ticket_res) ~= "table" or ticket_res.ok ~= true then
+        local msg = type(ticket_res) == "table" and ticket_res.error or "签发构建票据失败"
+        record.status = "failed"
+        record.error = msg
+        return { ok = false, error = msg }
+    end
+
+    if ticket_res.status == "pending_create" then
+        local message = "应用尚未完成立项审批，已提交新建应用立项申请（同一申请不会重复创建），请等待应用中心管理员批准后再调用 deploy_test_app 部署测试槽。"
+        record.status = "completed"
+        record.output = message .. "\nrequest_id=" .. tostring(ticket_res.request_id)
+        return {
+            ok = true,
+            status = "pending_create",
+            app_id = args.app_id,
+            name = ticket_res.name,
+            request_id = ticket_res.request_id,
+            message = message,
+        }
+    end
+
+    assert(ticket_res.status == "ticket_issued" and type(ticket_res.build_ticket) == "string",
+        "应用中心未返回有效构建票据")
+    local builder_addr = runtime.config and runtime.config.app_builder_addr
+    assert(type(builder_addr) == "string" and builder_addr ~= "", "当前环境未配置 APP_BUILDER_ADDR，无法上传构建")
+    assert(runtime.binding and runtime.binding.directory, "云端执行缺少项目绑定")
+
+    local cwd = runtime:project_result({ kind = "cwd", cwd = action.app_dir }, run).cwd
+    local archive_name = ".skynet-pack-" .. tostring(ticket_res.build_id) .. ".tar.gz"
+    local pack_res = runtime:run_argv(
+        { "skynet-app", "pack", "--out", archive_name, "." },
+        cwd,
+        runtime.config.timeout_ms or 300000,
+        run
+    )
+    if run and run.cancelled then
+        record.status = "cancelled"
+        return { ok = false, error = "任务已停止" }
+    end
+
+    local project_root = Workspace.resolve(runtime.config.workspace_root) .. "/" .. runtime.binding.directory
+    local app_host_dir = action.app_dir == "." and project_root or Workspace.resolve(action.app_dir, project_root)
+    assert(Workspace.inside(app_host_dir, project_root), "应用目录超出工作区")
+    local archive_path = app_host_dir .. "/" .. archive_name
+    local cleanup_archive <close> = setmetatable({}, {
+        __close = function()
+            pcall(os.remove, archive_path)
+        end,
+    })
+
+    if pack_res.exit_code ~= 0 then
+        local detail = pack_res.output ~= "" and pack_res.output or (pack_res.error or "打包失败")
+        record.status = "failed"
+        record.output = detail
+        record.error = "skynet-app pack 失败"
+        return {
+            ok = false,
+            status = "pack_failed",
+            exit_code = pack_res.exit_code,
+            error = "skynet-app pack 失败，请先修复校验错误后再部署测试槽",
+            output = detail,
+        }
+    end
+
+    assert(lfs.symlinkattributes(archive_path, "mode") == "file", "未找到打包生成的归档文件")
+    local built = release.upload_to_builder(builder_addr, ticket_res.build_ticket, args.app_id, archive_path)
+    if type(built) ~= "table" or built.ok ~= true then
+        local msg = type(built) == "table" and built.error or "应用构建或部署测试槽失败"
+        record.status = "failed"
+        record.error = msg
+        return { ok = false, error = msg }
+    end
+
+    if built.status == "start_failed" then
+        local msg = built.error or "测试槽启动未就绪"
+        record.status = "failed"
+        record.error = msg
+        record.output = "测试镜像已推送: " .. tostring(built.image_id) .. "\n" .. msg
+        return {
+            ok = false,
+            status = "start_failed",
+            app_id = args.app_id,
+            build_id = built.build_id,
+            image = built.image,
+            image_id = built.image_id,
+            version = built.version,
+            error = msg,
+            hint = "请调用 get_test_logs 查看测试槽 Pod 日志排查启动报错。",
+        }
+    end
+
+    record.status = "completed"
+    record.error = nil
+    record.output = string.format(
+        "测试槽已就绪：%s %s\n镜像摘要：%s\n测试链接：%s",
+        tostring(built.name or args.app_id),
+        tostring(built.version or ""),
+        tostring(built.image_id or ""),
+        tostring(built.test_url or "")
+    )
+    return {
+        ok = true,
+        status = "running",
+        app_id = args.app_id,
+        build_id = built.build_id,
+        name = built.name,
+        version = built.version,
+        image = built.image,
+        image_id = built.image_id,
+        test_url = built.test_url,
+        as_admin = built.as_admin == true,
+    }
+end
+
+return DeployTestApp

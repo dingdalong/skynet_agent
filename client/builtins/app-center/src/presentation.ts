@@ -16,6 +16,7 @@ export interface CatalogEntry {
     version: string;
     online: boolean;
     client?: ClientPackage;
+    is_test?: boolean;
 }
 
 export interface SettingDef {
@@ -56,14 +57,39 @@ export interface ServiceVersion {
     deploy?: DeploySummary;
 }
 
+export interface CreatePending {
+    request_id: string;
+    name: string;
+    description?: string;
+    applicant_user_id: string;
+    applicant_username: string;
+}
+
+export interface TestSlot {
+    image: string;
+    image_id: string;
+    version?: string;
+    enabled: boolean;
+    instances: number;
+    transition?: string;
+    client?: ClientPackage;
+    deploy?: DeploySummary;
+    updated_by?: string;
+}
+
 export interface Service {
     app_id: string;
     name: string;
+    description?: string;
+    created?: boolean;
+    is_app_admin?: boolean;
     instances: number;
     enabled: boolean;
     transition: string;
     approved?: ServiceVersion;
     pending?: ServiceVersion;
+    pending_create?: CreatePending;
+    test_slot?: TestSlot;
     last?: ServiceVersion;
     desired: boolean;
     can_set_enabled: boolean;
@@ -434,6 +460,34 @@ export function serviceStatusMeta(service: Service): ServiceStatusMeta {
             toggleLabel,
         };
     }
+    if (service.pending_create && !service.approved) {
+        return {
+            label: "立项待审",
+            description: "新建应用立项申请等待应用中心管理员批准。",
+            badgeVariant: "warning",
+            dotVariant: "warning",
+            pulsing: false,
+            failed: false,
+            changing: false,
+            attention: false,
+            nextEnabled,
+            toggleLabel,
+        };
+    }
+    if (service.test_slot && !service.approved) {
+        return {
+            label: service.test_slot.enabled ? "测试中" : "测试槽待就绪",
+            description: "应用已在隔离测试槽部署，尚未正式发布。",
+            badgeVariant: service.test_slot.enabled ? "warning" : "neutral",
+            dotVariant: service.test_slot.enabled ? "warning" : "neutral",
+            pulsing: false,
+            failed: false,
+            changing: false,
+            attention: false,
+            nextEnabled,
+            toggleLabel,
+        };
+    }
     return {
         label: "未运行",
         description: "服务当前处于停用或未上架运行状态。",
@@ -457,7 +511,7 @@ export function summarizeServices(services: Service[]): ServiceSummary {
         const status = serviceStatusMeta(service);
         if (service.enabled) running += 1;
         else stopped += 1;
-        if (service.pending) pending += 1;
+        if (service.pending || service.pending_create) pending += 1;
         if (status.attention) attention += 1;
     }
     return {
@@ -477,17 +531,22 @@ export function filterServices(
     const tokens = tokenizeQuery(query);
     return services.filter((service) => {
         const status = serviceStatusMeta(service);
-        if (filter === "pending" && !service.pending) return false;
+        if (filter === "pending" && !service.pending && !service.pending_create)
+            return false;
         if (filter === "running" && !service.enabled) return false;
         if (filter === "stopped" && service.enabled) return false;
         if (filter === "attention" && !status.attention) return false;
         return matchesTokens(tokens, [
             service.name,
             service.app_id,
+            service.description,
             service.approved?.name,
             service.approved?.image,
             service.pending?.name,
             service.pending?.image,
+            service.pending_create?.name,
+            service.pending_create?.applicant_username,
+            service.test_slot?.image,
             service.last?.reviewer,
             service.last?.image,
             status.label,
@@ -500,6 +559,7 @@ export function serviceDisplayName(service: Service): string {
         service.name?.trim() ||
         service.approved?.name?.trim() ||
         service.pending?.name?.trim() ||
+        service.pending_create?.name?.trim() ||
         service.app_id
     );
 }

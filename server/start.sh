@@ -57,6 +57,10 @@ if [ "$skip_build" != "1" ]; then
         -t "${push_registry}/skynet-platform-app-center:local" .
     BUILD_NETWORK=none sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
+        -f server/app_builder/Dockerfile --target app-builder \
+        -t "${push_registry}/skynet-platform-app-builder:local" .
+    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+        --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
         -f server/sandbox_manager/Dockerfile --target sandbox-manager \
         -t "${push_registry}/skynet-platform-sandbox-manager:local" .
     BUILD_NETWORK=none sh deploy/docker-build.sh --load \
@@ -88,6 +92,7 @@ if [ "$skip_build" != "1" ]; then
     for img in \
         "${push_registry}/skynet-platform-sdk-app:local" \
         "${push_registry}/skynet-platform-app-center:local" \
+        "${push_registry}/skynet-platform-app-builder:local" \
         "${push_registry}/skynet-platform-sandbox-manager:local" \
         "${push_registry}/skynet-platform-gateway:local" \
         "${push_registry}/skynet-platform-web-client:local" \
@@ -153,21 +158,30 @@ if [ "$skip_build" != "1" ]; then
 fi
 kctl -n "$core_ns" rollout status deployment/app-center --timeout=120s >/dev/null
 
-for dep in sandbox-manager gateway; do
+for dep in app-builder sandbox-manager gateway; do
     kctl -n "$core_ns" scale "deployment/${dep}" --replicas=1 >/dev/null
     if [ "$skip_build" != "1" ]; then
         kctl -n "$core_ns" rollout restart "deployment/${dep}" >/dev/null
     fi
 done
+kctl -n "$core_ns" rollout status deployment/app-builder --timeout=120s >/dev/null
 kctl -n "$core_ns" rollout status deployment/sandbox-manager --timeout=120s >/dev/null
 kctl -n "$core_ns" rollout status deployment/gateway --timeout=120s >/dev/null
 
-# Web 单独就绪等待：入口出错时 Gateway 已运行。
+# 先确保普通 Pod web-client 就绪（升级旧集群时先释放宿主机端口），再启动本机回环转发 local-entry。
 kctl -n "$core_ns" scale deployment/web-client --replicas=1 >/dev/null
 if [ "$skip_build" != "1" ]; then
     kctl -n "$core_ns" rollout restart deployment/web-client >/dev/null
 fi
 if ! kctl -n "$core_ns" rollout status deployment/web-client --timeout=120s >/dev/null; then
     echo "Web 客户端启动失败；Gateway 已运行，可用 kubectl -n ${core_ns} logs deploy/web-client 排查" >&2
+    exit 1
+fi
+kctl -n "$core_ns" scale deployment/local-entry --replicas=1 >/dev/null
+if [ "$skip_build" != "1" ]; then
+    kctl -n "$core_ns" rollout restart deployment/local-entry >/dev/null
+fi
+if ! kctl -n "$core_ns" rollout status deployment/local-entry --timeout=120s >/dev/null; then
+    echo "本机入口转发 local-entry 启动失败，可用 kubectl -n ${core_ns} logs deploy/local-entry 排查" >&2
     exit 1
 fi

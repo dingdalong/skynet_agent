@@ -15,7 +15,7 @@ kctl() {
 }
 
 usage() {
-    echo '用法: control.sh status|stop|force-stop|hotfix <gateway|app-center|sandbox-manager|应用ID> <源码文件>...' >&2
+    echo '用法: control.sh status|stop|force-stop|hotfix <gateway|app-center|app-builder|sandbox-manager|应用ID> <源码文件>...' >&2
     exit 1
 }
 
@@ -39,7 +39,7 @@ hotfix_path() {
 find_running_pod() {
     target=$1
     case "$target" in
-        gateway|app-center|sandbox-manager)
+        gateway|app-center|app-builder|sandbox-manager)
             ns="$core_ns"
             selector="skynet.io/component=${target}"
             ;;
@@ -164,7 +164,7 @@ case "${1:-status}" in
     stop)
         if kctl get ns "$core_ns" >/dev/null 2>&1; then
             # 停服顺序：先停入口和沙盒/应用控制面（SIGTERM 由底座入口脚本翻译为 skynet-stop 优雅排空），最后停 MongoDB。
-            for dep in web-client app-center sandbox-manager gateway; do
+            for dep in local-entry web-client app-builder app-center sandbox-manager gateway; do
                 if kctl -n "$core_ns" get "deployment/$dep" >/dev/null 2>&1; then
                     kctl -n "$core_ns" scale "deployment/$dep" --replicas=0 >/dev/null
                 fi

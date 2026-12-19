@@ -5,12 +5,16 @@ import {
     AppShell,
     Banner,
     Button,
+    Dialog,
+    DialogHeader,
     Heading,
     HStack,
     LayerProvider,
     Layout,
     LayoutContent,
+    LayoutFooter,
     LayoutHeader,
+    TextInput,
     VStack,
     useToast,
 } from "@astryxdesign/core";
@@ -81,6 +85,11 @@ function AppCenter() {
     const [refreshing, setRefreshing] = useState(false);
     const [reload, setReload] = useState(0);
     const [confirmation, setConfirmation] = useState<Confirmation>();
+    const [creatingApp, setCreatingApp] = useState(false);
+    const [createAppId, setCreateAppId] = useState("");
+    const [createAppName, setCreateAppName] = useState("");
+    const [createAppDesc, setCreateAppDesc] = useState("");
+    const [createError, setCreateError] = useState("");
     const [busyId, setBusyId] = useState<string>();
     const operation = useRef(false);
     const loadingList = useRef(false);
@@ -105,8 +114,7 @@ function AppCenter() {
     );
     const detailService =
         services.find((item) => item.app_id === serviceId) ?? null;
-    const currentPage =
-        page === "services" && !administrator ? "explore" : page;
+    const currentPage = page;
 
     useEffect(() => {
         if (!user) return;
@@ -363,7 +371,78 @@ function AppCenter() {
         });
     }
 
-    const pendingCount = services.filter((service) => service.pending).length;
+    function reviewCreate(service: Service, accept: boolean) {
+        if (!service.pending_create?.request_id) return;
+        void perform(
+            service.app_id,
+            serviceRequest(service, "reviewCreate", {
+                request_id: service.pending_create.request_id,
+                approve: accept,
+            }),
+            "remote",
+            accept ? "已批准立项申请并授予初始应用管理员" : "已拒绝立项申请",
+        );
+    }
+
+    function openTest(service: Service, asAdmin: boolean) {
+        void perform(
+            service.app_id,
+            () => app.openTest(service.app_id, asAdmin),
+            "none",
+            "已在独立测试子域打开测试版",
+        );
+    }
+
+    function removeTest(service: Service) {
+        setConfirmation({
+            id: service.app_id,
+            title: "清理「" + serviceDisplayName(service) + "」测试槽？",
+            label: "清理测试槽",
+            detail: "将停止并删除该应用的测试槽容器、测试专属数据库与测试卷，绝不影响正式版运行。",
+            destructive: true,
+            run: serviceRequest(service, "removeTest"),
+        });
+    }
+
+    function submitCreateApp() {
+        const id = createAppId.trim();
+        const name = createAppName.trim();
+        const description = createAppDesc.trim();
+        if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(id)) {
+            setCreateError(
+                "应用 ID 须为 1–63 位小写字母、数字或连字符，且不能以连字符开头或结尾",
+            );
+            return;
+        }
+        if (!name || name.length > 128) {
+            setCreateError("请输入 1–128 字的应用名称");
+            return;
+        }
+        setCreateError("");
+        void perform(
+            "create-app",
+            async () => {
+                const res = await request("app-center.createApp", {
+                    app_id: id,
+                    name,
+                    description,
+                });
+                setCreatingApp(false);
+                setCreateAppId("");
+                setCreateAppName("");
+                setCreateAppDesc("");
+                return res;
+            },
+            "remote",
+            administrator
+                ? "应用已立项并自动批准"
+                : "已提交新建应用立项申请，等待管理员批准",
+        );
+    }
+
+    const pendingCount = services.filter(
+        (service) => service.pending || service.pending_create,
+    ).length;
     const packageAction = (item: StoreApp) => (
         <StoreActionButton
             action={actionFor(item)}
@@ -543,16 +622,22 @@ function AppCenter() {
                                 ) : (
                                     <ServicesPage
                                         services={services}
+                                        administrator={administrator}
                                         query={query}
                                         filter={filter}
                                         onFilter={setFilter}
                                         loading={!directory && !loadError}
                                         busyId={busyId}
+                                        onCreateApp={() => {
+                                            setCreateError("");
+                                            setCreatingApp(true);
+                                        }}
                                         onInspect={(service) =>
                                             setServiceId(service.app_id)
                                         }
                                         onToggle={toggle}
                                         onReview={review}
+                                        onReviewCreate={reviewCreate}
                                         onRemove={removeService}
                                         onClear={() => {
                                             setQuery("");
@@ -566,13 +651,111 @@ function AppCenter() {
                 />
                 <ServiceDetailDrawer
                     service={detailService}
+                    administrator={administrator}
+                    iosPlatform={iosPlatform}
                     busy={!!busyId}
                     onClose={() => setServiceId(undefined)}
                     onToggleEnabled={toggle}
                     onReview={review}
+                    onReviewCreate={reviewCreate}
+                    onOpenTest={openTest}
+                    onRemoveTest={removeTest}
                     onSaveSettings={saveSettings}
                     onRequestRemove={removeService}
                 />
+                <Dialog
+                    isOpen={creatingApp}
+                    width={420}
+                    purpose="form"
+                    onOpenChange={(open) => {
+                        if (!open && !busyId) setCreatingApp(false);
+                    }}
+                >
+                    <Layout
+                        header={
+                            <DialogHeader
+                                title="新建独立应用"
+                                hasDivider
+                                onOpenChange={(open) => {
+                                    if (!open && !busyId) setCreatingApp(false);
+                                }}
+                            />
+                        }
+                        content={
+                            <LayoutContent>
+                                <VStack
+                                    as="form"
+                                    id="create-app-form"
+                                    {...{ noValidate: true }}
+                                    gap={3}
+                                    onSubmit={(event) => {
+                                        event.preventDefault();
+                                        submitCreateApp();
+                                    }}
+                                >
+                                    {createError && (
+                                        <Banner
+                                            data-selectable="true"
+                                            status="error"
+                                            title={createError}
+                                        />
+                                    )}
+                                    <TextInput
+                                        label="应用 ID"
+                                        placeholder="例如 my-notes"
+                                        description="1–63 位小写字母、数字或连字符，创建后作为唯一路由与存储标识。"
+                                        isRequired
+                                        autoCapitalize="none"
+                                        hasAutoCorrect={false}
+                                        hasSpellCheck={false}
+                                        isDisabled={!!busyId}
+                                        value={createAppId}
+                                        onChange={setCreateAppId}
+                                    />
+                                    <TextInput
+                                        label="应用名称"
+                                        placeholder="例如 便签助手"
+                                        isRequired
+                                        isDisabled={!!busyId}
+                                        value={createAppName}
+                                        onChange={setCreateAppName}
+                                    />
+                                    <TextInput
+                                        label="应用简介"
+                                        placeholder="一句话说明应用用途（可选）"
+                                        isDisabled={!!busyId}
+                                        value={createAppDesc}
+                                        onChange={setCreateAppDesc}
+                                    />
+                                </VStack>
+                            </LayoutContent>
+                        }
+                        footer={
+                            <LayoutFooter hasDivider>
+                                <HStack hAlign="end" gap={2} width="100%">
+                                    <Button
+                                        label="取消"
+                                        variant="ghost"
+                                        isDisabled={!!busyId}
+                                        onClick={() => setCreatingApp(false)}
+                                    />
+                                    <Button
+                                        label={
+                                            administrator
+                                                ? "创建并批准"
+                                                : "提交立项申请"
+                                        }
+                                        variant="primary"
+                                        type="submit"
+                                        form="create-app-form"
+                                        isLoading={busyId === "create-app"}
+                                        isDisabled={!!busyId}
+                                    />
+                                </HStack>
+                            </LayoutFooter>
+                        }
+                    />
+                </Dialog>
                 {confirmation && (
                     <AlertDialog
                         isOpen

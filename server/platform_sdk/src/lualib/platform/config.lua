@@ -51,7 +51,8 @@ function Platform.application_env()
     local schema = Loader.env("APP_SCHEMA")
     local instances = Loader.env_number("APP_INSTANCES")
     local key = Loader.env("APP_REGISTRATION_KEY")
-    if not id and not schema and instances == nil and not key then
+    local slot = Loader.env("APP_SLOT")
+    if not id and not schema and instances == nil and not key and not slot then
         return nil
     end
     return {
@@ -59,6 +60,7 @@ function Platform.application_env()
         schema = schema,
         instances = instances,
         key = key,
+        slot = slot,
     }
 end
 
@@ -109,12 +111,14 @@ function Platform.normalize_application(config)
     local app = Loader.table_field(config.application or {}, "application")
     config.application = app
     app.instances = app.instances or config.worker_thread
+    app.slot = app.slot or "prod"
 end
 
 ---@param config table
 function Platform.validate_application(config)
     local app = Loader.table_field(config.application, "application")
     Loader.integer_field(app.instances, "application.instances", 1, 32)
+    assert(app.slot == "prod" or app.slot == "test", "服务器配置 application.slot 必须是 prod 或 test")
 end
 
 ---平台级硬校验：强制拒绝 cluster.auth == "none"，并校验可选 protocol 与 key_file。

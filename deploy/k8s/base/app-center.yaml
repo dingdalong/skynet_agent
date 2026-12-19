@@ -78,6 +78,12 @@ spec:
               value: sandbox-manager.skynet-agent-core.svc:18091
             - name: SANDBOX_MANAGER_CLUSTER_ADDR
               value: sandbox-manager.skynet-agent-core.svc:18092
+            - name: APP_BUILDER_ADDR
+              value: app-builder.skynet-agent-core.svc:18095
+            - name: PLATFORM_WEB_TARGET
+              value: web-client.skynet-agent-core.svc.cluster.local:18788
+            - name: WEB_ENTRY_PORT
+              value: "18788"
             - name: MONGO_HOST
               value: mongodb.skynet-agent-core.svc
             - name: MONGO_PORT

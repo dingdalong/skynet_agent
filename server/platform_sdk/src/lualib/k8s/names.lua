@@ -16,18 +16,50 @@ function M.app_name(app_id)
 end
 
 ---@param app_id string
----@param env_hash string
 ---@return string
-function M.env_secret_name(app_id, env_hash)
-    assert(type(env_hash) == "string" and env_hash:match("^[0-9a-f]+$") and #env_hash >= 8 and #env_hash <= 16,
-        "环境变量哈希无效")
-    return string.format("%s-env-%s", M.app_name(app_id), env_hash)
+function M.test_app_name(app_id)
+    return "app-test-" .. M.app_hash(app_id)
+end
+
+---@param slot string?
+---@return "prod" | "test"
+function M.normalize_slot(slot)
+    if slot == nil or slot == "" or slot == "prod" then
+        return "prod"
+    end
+    assert(slot == "test", "无效的应用槽位: " .. tostring(slot))
+    return "test"
+end
+
+---@param slot string?
+---@return string
+function M.slot_role(slot)
+    return M.normalize_slot(slot) == "test" and "app-test" or "app"
 end
 
 ---@param app_id string
+---@param slot string?
 ---@return string
-function M.pvc_name(app_id)
-    return "vol-" .. M.app_hash(app_id)
+function M.slot_app_name(app_id, slot)
+    return M.normalize_slot(slot) == "test" and M.test_app_name(app_id) or M.app_name(app_id)
+end
+
+---@param app_id string
+---@param env_hash string
+---@param slot string?
+---@return string
+function M.env_secret_name(app_id, env_hash, slot)
+    assert(type(env_hash) == "string" and env_hash:match("^[0-9a-f]+$") and #env_hash >= 8 and #env_hash <= 16,
+        "环境变量哈希无效")
+    return string.format("%s-env-%s", M.slot_app_name(app_id, slot), env_hash)
+end
+
+---@param app_id string
+---@param slot string?
+---@return string
+function M.pvc_name(app_id, slot)
+    local prefix = M.normalize_slot(slot) == "test" and "vol-test-" or "vol-"
+    return prefix .. M.app_hash(app_id)
 end
 
 ---@param app_id string
@@ -48,9 +80,20 @@ end
 
 ---@param app_id string
 ---@param apps_namespace string
+---@param slot string?
 ---@return string
-function M.app_host(app_id, apps_namespace)
-    return string.format("%s.%s.svc", M.app_name(app_id), apps_namespace)
+function M.app_host(app_id, apps_namespace, slot)
+    return string.format("%s.%s.svc", M.slot_app_name(app_id, slot), apps_namespace)
+end
+
+---生成不超 63 字符 DNS 单段上限的独立测试子域名（skynet-test-<12位app-hash>-<port>.localhost）。
+---@param app_id string
+---@param port integer
+---@return string
+function M.test_subdomain(app_id, port)
+    local p = assert(math.tointeger(port), "测试入口端口无效")
+    assert(p >= 1 and p <= 65535, "测试入口端口超出范围")
+    return string.format("skynet-test-%s-%d.localhost", M.app_hash(app_id), p)
 end
 
 ---@param project string

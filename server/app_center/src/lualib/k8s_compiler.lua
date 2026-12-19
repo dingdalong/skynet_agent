@@ -26,10 +26,39 @@ M.BLOCKED_IPV4_CIDRS = {
 
 M.app_hash = names.app_hash
 M.app_name = names.app_name
+M.test_app_name = names.test_app_name
+M.normalize_slot = names.normalize_slot
+M.slot_role = names.slot_role
+M.slot_app_name = names.slot_app_name
 M.env_secret_name = names.env_secret_name
 M.pvc_name = names.pvc_name
 M.sandbox_policy_name = names.sandbox_policy_name
 M.app_host = names.app_host
+M.test_subdomain = names.test_subdomain
+
+local function slot_labels(project, app_id, slot, extra)
+    local norm = names.normalize_slot(slot)
+    local role = names.slot_role(norm)
+    local merged = {}
+    if type(extra) == "table" then
+        for k, v in pairs(extra) do
+            merged[k] = v
+        end
+    end
+    if norm == "test" then
+        merged["skynet.io/slot"] = "test"
+    end
+    return names.base_labels(project, app_id, role, merged)
+end
+
+local function parse_endpoint_port(endpoint, fallback)
+    if type(endpoint) ~= "string" then
+        return fallback
+    end
+    local port = tonumber(endpoint:match(":(%d+)$"))
+    assert(port and port % 1 == 0 and port >= 1 and port <= 65535, "无效的服务端口地址: " .. endpoint)
+    return port
+end
 
 local function is_array(tbl)
     local count = 0
@@ -114,6 +143,7 @@ function M.runtime_env(opts)
     local center_addr = assert(type(opts.center_addr) == "string" and opts.center_addr ~= "" and opts.center_addr,
         "缺少 APP_CENTER_ADDR")
 
+    local slot = names.normalize_slot(opts.slot)
     local env = {}
     if type(opts.app_env) == "table" then
         for key, value in pairs(opts.app_env) do
@@ -121,14 +151,20 @@ function M.runtime_env(opts)
         end
     end
     env.APP_ID = app_id
+    if slot == "test" then
+        env.APP_SLOT = "test"
+    end
     env.APP_SCHEMA = schema
     env.APP_REGISTRATION_KEY = reg_key
     env.APP_CENTER_ADDR = center_addr
     env.CLUSTER_BIND_HOST = "0.0.0.0"
     env.APP_CLUSTER_PORT = tostring(M.APP_CLUSTER_PORT)
-    if type(opts.sandbox) == "table" then
+    if slot == "prod" and type(opts.sandbox) == "table" then
         env.SANDBOX_MANAGER_ADDR = assert(opts.sandbox.addr, "缺少沙盒管理器地址")
         env.APP_SANDBOX_TOKEN = assert(opts.sandbox.token, "缺少沙盒鉴权令牌")
+    end
+    if slot == "prod" and type(opts.app_builder_addr) == "string" and opts.app_builder_addr ~= "" then
+        env.APP_BUILDER_ADDR = opts.app_builder_addr
     end
     env.APP_DATABASE_CONFIG = M.canonical_json(database)
     return env
@@ -137,12 +173,14 @@ end
 ---@param opts table
 ---@return table
 function M.app_service(opts)
-    local labels = names.base_labels(opts.project, opts.app_id, "app")
+    local slot = names.normalize_slot(opts.slot)
+    local role = names.slot_role(slot)
+    local labels = slot_labels(opts.project, opts.app_id, slot)
     return {
         apiVersion = "v1",
         kind = "Service",
         metadata = {
-            name = M.app_name(opts.app_id),
+            name = M.slot_app_name(opts.app_id, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -151,7 +189,7 @@ function M.app_service(opts)
             publishNotReadyAddresses = true,
             selector = {
                 ["skynet.io/app"] = opts.app_id,
-                ["skynet.io/role"] = "app",
+                ["skynet.io/role"] = role,
             },
             ports = {
                 {
@@ -168,9 +206,10 @@ end
 ---@param opts table
 ---@return table
 function M.runtime_secret(opts)
+    local slot = names.normalize_slot(opts.slot)
     local env = assert(type(opts.env) == "table" and opts.env, "缺少运行时环境变量")
     local env_hash = opts.env_hash or M.env_hash(env)
-    local labels = names.base_labels(opts.project, opts.app_id, "app", {
+    local labels = slot_labels(opts.project, opts.app_id, slot, {
         ["skynet.io/env-hash"] = env_hash,
     })
     return {
@@ -178,7 +217,7 @@ function M.runtime_secret(opts)
         kind = "Secret",
         immutable = true,
         metadata = {
-            name = M.env_secret_name(opts.app_id, env_hash),
+            name = M.env_secret_name(opts.app_id, env_hash, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -190,12 +229,13 @@ end
 ---@param opts table
 ---@return table?
 function M.pvc(opts)
+    local slot = names.normalize_slot(opts.slot)
     local deploy = type(opts.deploy) == "table" and opts.deploy or nil
     local mount_path = deploy and deploy.volume_mount_path or nil
     if type(mount_path) ~= "string" or mount_path == "" then
         return nil
     end
-    local labels = names.base_labels(opts.project, opts.app_id, "app")
+    local labels = slot_labels(opts.project, opts.app_id, slot)
     local spec = {
         accessModes = { opts.volume_access_mode or "ReadWriteOnce" },
         resources = {
@@ -211,7 +251,7 @@ function M.pvc(opts)
         apiVersion = "v1",
         kind = "PersistentVolumeClaim",
         metadata = {
-            name = M.pvc_name(opts.app_id),
+            name = M.pvc_name(opts.app_id, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -224,13 +264,15 @@ end
 function M.deployment(opts)
     assert(type(opts.image) == "string" and opts.image:find("@sha256:", 1, true),
         "K8s 应用主镜像必须锁定 @sha256 摘要")
+    local slot = names.normalize_slot(opts.slot)
+    local role = names.slot_role(slot)
     local deploy = type(opts.deploy) == "table" and opts.deploy or {}
-    local labels = names.base_labels(opts.project, opts.app_id, "app")
-    local name = M.app_name(opts.app_id)
+    local labels = slot_labels(opts.project, opts.app_id, slot)
+    local name = M.slot_app_name(opts.app_id, slot)
     local env_secret_name = opts.env_secret_name
     if not env_secret_name then
         local env_hash = opts.env_hash or (type(opts.env) == "table" and M.env_hash(opts.env) or nil)
-        env_secret_name = M.env_secret_name(opts.app_id, assert(env_hash, "缺少 env_hash 或 env_secret_name"))
+        env_secret_name = M.env_secret_name(opts.app_id, assert(env_hash, "缺少 env_hash 或 env_secret_name"), slot)
     end
     local memory_mib = math.tointeger(deploy.memory_mib) or 512
 
@@ -277,7 +319,7 @@ function M.deployment(opts)
         volumes[#volumes + 1] = {
             name = "app-vol",
             persistentVolumeClaim = {
-                claimName = M.pvc_name(opts.app_id),
+                claimName = M.pvc_name(opts.app_id, slot),
             },
         }
         container.volumeMounts = {
@@ -314,7 +356,7 @@ function M.deployment(opts)
             selector = {
                 matchLabels = {
                     ["skynet.io/app"] = opts.app_id,
-                    ["skynet.io/role"] = "app",
+                    ["skynet.io/role"] = role,
                 },
             },
             template = {
@@ -388,10 +430,13 @@ end
 ---@param opts table
 ---@return table
 function M.app_network_policy(opts)
+    local slot = names.normalize_slot(opts.slot)
+    local role = names.slot_role(slot)
     local deploy = type(opts.deploy) == "table" and opts.deploy or {}
-    local labels = names.base_labels(opts.project, opts.app_id, "app")
+    local labels = slot_labels(opts.project, opts.app_id, slot)
     local core_ns = assert(opts.core_namespace, "缺少 core_namespace")
-    local has_sandboxes = type(deploy.sandboxes) == "table" and type(deploy.sandboxes.templates) == "table"
+    local has_sandboxes = slot == "prod"
+        and type(deploy.sandboxes) == "table" and type(deploy.sandboxes.templates) == "table"
 
     local egress = {
         dns_egress_rule(),
@@ -401,6 +446,9 @@ function M.app_network_policy(opts)
     }
     if has_sandboxes then
         egress[#egress + 1] = core_egress_rule(core_ns, "sandbox-manager", 18091)
+    end
+    if slot == "prod" and type(opts.app_builder_addr) == "string" and opts.app_builder_addr ~= "" then
+        egress[#egress + 1] = core_egress_rule(core_ns, "app-builder", parse_endpoint_port(opts.app_builder_addr, 18095))
     end
     if deploy.egress == true then
         egress[#egress + 1] = {
@@ -412,7 +460,7 @@ function M.app_network_policy(opts)
         apiVersion = "networking.k8s.io/v1",
         kind = "NetworkPolicy",
         metadata = {
-            name = M.app_name(opts.app_id),
+            name = M.slot_app_name(opts.app_id, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -420,7 +468,7 @@ function M.app_network_policy(opts)
             podSelector = {
                 matchLabels = {
                     ["skynet.io/app"] = opts.app_id,
-                    ["skynet.io/role"] = "app",
+                    ["skynet.io/role"] = role,
                 },
             },
             policyTypes = { "Ingress", "Egress" },
@@ -497,6 +545,17 @@ function M.sandbox_network_policies(opts)
                     to = { public_internet_ipblock() },
                     ports = rules_ports,
                 }
+            end
+        end
+        if type(tpl) == "table" and type(tpl.internal_targets) == "table" then
+            for _, target_name in ipairs(tpl.internal_targets) do
+                if target_name == "platform_web" then
+                    local core_ns = assert(opts.core_namespace, "沙盒内部目标 platform_web 缺少 core_namespace")
+                    local target_addr = type(opts.internal_targets) == "table" and opts.internal_targets.platform_web or
+                        nil
+                    local web_port = parse_endpoint_port(assert(target_addr, "缺少 platform_web 解析目标地址"))
+                    egress[#egress + 1] = core_egress_rule(core_ns, "web-client", web_port)
+                end
             end
         end
 

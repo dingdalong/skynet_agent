@@ -130,12 +130,8 @@ function M.run(config)
 
         -- 慢排空验证：启动需要超过 5 秒排空的 Echo，在 Gateway 在线时关闭 App Center，
         -- 确认单阶段 close 期间 directory 心跳不断、排空结束前的最后通知送达客户端。
-        local echo_request_id = assert(os.getenv("ECHO_TEST_REQUEST_ID"), "缺少慢排空测试 Echo 申请 ID")
         local admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password)
         clients[#clients + 1] = admin
-        support.equal(admin:request("AppCenterReviewReq", {
-            app_id = "echo", request_id = echo_request_id, approve = true,
-        }).ret, 1)
         support.until_true(function()
             local list = admin:request("AppCenterListReq")
             for _, item in ipairs(list.catalog or {}) do

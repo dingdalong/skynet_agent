@@ -1,0 +1,65 @@
+local Frame = require("network.frame")
+
+local SubmitRelease = {}
+
+SubmitRelease.supports_parallel = false
+
+SubmitRelease.spec = {
+    type = "function",
+    name = "submit_release",
+    description =
+        "将当前应用测试槽中已验证通过的不可变 @sha256 镜像直接提交为应用中心正式发布待审申请，"
+        .. "待应用中心管理员批准后即以同一镜像上线至正式槽。",
+    parameters = {
+        type = "object",
+        properties = {
+            app_id = { type = "string" },
+            name = { type = "string" },
+            reason = { type = "string" },
+        },
+        required = { "app_id" },
+        additionalProperties = false,
+    },
+}
+
+function SubmitRelease.prepare(action)
+    local args = action.args
+    assert(Frame.valid_app(args.app_id) and not Frame.is_reserved_app(args.app_id), "应用 ID 无效")
+    if args.name ~= nil then
+        local len = utf8.len(args.name)
+        assert(len and len >= 1 and len <= 128 and not args.name:find("%c"), "应用名称无效")
+    end
+    action.cwd = action.workspace
+    action.needs_permission = false
+end
+
+function SubmitRelease.execute(action, runtime, run, record)
+    if run and run.cancelled then
+        record.status = "cancelled"
+        return { ok = false, error = "任务已停止" }
+    end
+    local args = action.args
+    local actor = runtime:actor()
+    assert(actor and actor.user_id and actor.username, "缺少当前用户身份，无法提交正式发布")
+    local res = runtime:release_client().submit_release(actor, {
+        app_id = args.app_id,
+        name = args.name,
+    })
+    if type(res) ~= "table" or res.ok ~= true then
+        local msg = type(res) == "table" and res.error or "提交正式发布申请失败"
+        record.status = "failed"
+        record.error = msg
+        return { ok = false, error = msg }
+    end
+    record.status = "completed"
+    record.error = nil
+    record.output = "已提交正式发布待审申请，request_id=" .. tostring(res.request_id)
+    return {
+        ok = true,
+        app_id = args.app_id,
+        request_id = res.request_id,
+        message = "已将测试槽已验证版本提交至应用中心正式发布审批队列，等待应用中心管理员批准。",
+    }
+end
+
+return SubmitRelease

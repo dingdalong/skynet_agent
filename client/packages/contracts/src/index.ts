@@ -99,15 +99,21 @@ export interface Workspace {
 }
 
 export interface HostAuthState {
-    status: "idle" | "restoring" | "retry";
+    status: "idle" | "restoring" | "retry" | "test_expired";
     url?: string;
     username?: string;
     message?: string;
 }
 
+export interface HostTestScope {
+    appId: string;
+    asAdmin: boolean;
+}
+
 export interface HostSnapshot {
     user?: HostUser | null;
     auth?: HostAuthState;
+    testScope?: HostTestScope | null;
     revision: number;
     workspace: Workspace;
     preferences: Preferences;

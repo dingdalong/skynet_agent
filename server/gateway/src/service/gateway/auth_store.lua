@@ -6,6 +6,8 @@ local rpc = require("rpc")
 local log = require("log")
 local usernames = require("username")
 local error_code = require("error_code")
+local Frame = require("network.frame")
+local names = require("k8s.names")
 
 local ACCOUNT = "user_accounts"
 local SESSIONS = "user_sessions"
@@ -13,6 +15,9 @@ local REGISTRATION = { _id = "user_registration" }
 local EPHEMERAL_SESSION_SECONDS = 24 * 60 * 60
 local PERSISTENT_SLIDING_SECONDS = 7 * 24 * 60 * 60
 local PERSISTENT_MAX_SECONDS = 30 * 24 * 60 * 60
+local TEST_TICKET_TTL_SECONDS = 15 * 60
+local TEST_SESSION_SECONDS = 2 * 60 * 60
+local MAX_PENDING_TEST_TICKETS = 512
 local TOUCH_MIN_INTERVAL_SECONDS = 60 * 60
 local MAX_SESSIONS_PER_USER = 32
 local MAX_AUTH_QUEUE_DEPTH = 64
@@ -33,6 +38,7 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@field expires_at integer 当前过期时间戳（Unix 秒）
 ---@field absolute_expires_at integer 绝对过期上限时间戳（Unix 秒）
 ---@field permissions { system_role: string, app_admin_ids: string[]? }? 缓存的用户权限快照
+---@field test_scope { app_id: string, as_admin: boolean }? 限时单应用测试作用域（常规会话为 nil）
 ---@field count integer 绑定到此会话的活跃连接数
 
 ---@class gateway.AuthStore
@@ -46,6 +52,7 @@ local APPS = { ["app-center"] = true, agent = true }
 ---@field uncertain_registration boolean 公开注册开关写入超时后待对账标记
 ---@field dirty_permissions table<string, boolean> 权限写入超时后待回读对账的用户名集合
 ---@field sessions table<string, gateway.OnlineSession> 仅保存在线活跃会话，最后一条连接下线即移除
+---@field test_tickets table<string, { user_id: string, username: string, app_id: string, as_admin: boolean, expires_at: integer, created_at: integer }> 15 分钟一次性测试会话票据
 ---@field session_seq integer 同秒创建会话的单调递增序号
 ---@field queue_depth integer 当前排队等待认证处理的请求数
 ---@field attempts table<string, { expires: integer, failures: integer }> 用户名对应的失败次数和到期时间（惰性清理）
@@ -114,6 +121,24 @@ local function account(doc)
     }
 end
 
+local function normalize_test_scope(scope)
+    if type(scope) ~= "table" or not Frame.valid_app(scope.app_id) then
+        return nil
+    end
+    return {
+        app_id = scope.app_id,
+        as_admin = scope.as_admin == true,
+    }
+end
+
+local function session_matches_scope(session, test_app_hash)
+    if type(test_app_hash) == "string" and test_app_hash ~= "" then
+        return type(session.test_scope) == "table"
+            and names.app_hash(session.test_scope.app_id) == test_app_hash
+    end
+    return session.test_scope == nil
+end
+
 local function hydrate_session(doc)
     local persisted = doc.last_used_at or doc.created_at or 0
     return {
@@ -126,12 +151,13 @@ local function hydrate_session(doc)
         last_persisted_at = persisted,
         expires_at = doc.expires_at,
         absolute_expires_at = doc.absolute_expires_at,
+        test_scope = normalize_test_scope(doc.test_scope),
         count = 0,
     }
 end
 
 local function session_document(session)
-    return {
+    local doc = {
         _id = session.id,
         user_id = session.identity.user_id,
         username = session.identity.username,
@@ -143,6 +169,13 @@ local function session_document(session)
         expires_at = session.expires_at,
         absolute_expires_at = session.absolute_expires_at,
     }
+    if session.test_scope then
+        doc.test_scope = {
+            app_id = session.test_scope.app_id,
+            as_admin = session.test_scope.as_admin == true,
+        }
+    end
+    return doc
 end
 
 function AuthStore:ctor(gateway)
@@ -155,6 +188,7 @@ function AuthStore:ctor(gateway)
     self.uncertain_registration = false
     self.dirty_permissions = {}
     self.sessions = {}
+    self.test_tickets = {}
     self.session_seq = 0
     self.queue_depth = 0
     self.attempts = {}
@@ -314,21 +348,25 @@ function AuthStore:_revoke_session(session_id, username)
     end
 end
 
----单账号统一一个 32 条会话配额池，先清已过期项，再优先淘汰离线会话、按最近活跃时间最老淘汰。
-function AuthStore:_evict_excess_sessions(user_id, created_id)
+---单账号按常规会话与测试会话分开维护 32 条会话配额，避免打开测试子域挤掉主域正式登录。
+function AuthStore:_evict_excess_sessions(user_id, created_id, is_test)
     local rows = db("find", SESSIONS, {
         user_id = user_id,
         _id = { ["$ne"] = created_id },
     })
     local now = os.time()
     local active = {}
+    local target_test = is_test == true
     for _, row in ipairs(rows) do
-        local online = self.sessions[row._id]
-        local expired = not online and ((row.expires_at or 0) <= now or (row.absolute_expires_at or 0) <= now)
-        if expired then
-            self:_revoke_session(row._id, row.username)
-        else
-            active[#active + 1] = row
+        local row_test = type(row.test_scope) == "table"
+        if row_test == target_test then
+            local online = self.sessions[row._id]
+            local expired = not online and ((row.expires_at or 0) <= now or (row.absolute_expires_at or 0) <= now)
+            if expired then
+                self:_revoke_session(row._id, row.username)
+            else
+                active[#active + 1] = row
+            end
         end
     end
     if #active < MAX_SESSIONS_PER_USER then return end
@@ -424,19 +462,24 @@ function AuthStore:_authenticate(name, password)
     return doc
 end
 
-function AuthStore:_issue_session(doc, persistent)
+function AuthStore:_issue_session(doc, persistent, test_scope)
     local now = os.time()
     local raw_token = crypto.random_hex(32)
     local token_hash = crypto.sha256_hex(raw_token)
     local session_id = token_session_id(token_hash)
     local bound = identity(doc)
-    local expires_at = persistent and (now + PERSISTENT_SLIDING_SECONDS) or (now + EPHEMERAL_SESSION_SECONDS)
-    local absolute_expires_at = persistent and (now + PERSISTENT_MAX_SECONDS) or expires_at
+    local normalized_scope = normalize_test_scope(test_scope)
+    local is_test = normalized_scope ~= nil
+    local effective_persistent = not is_test and persistent == true
+    local expires_at = is_test and (now + TEST_SESSION_SECONDS)
+        or (effective_persistent and (now + PERSISTENT_SLIDING_SECONDS) or (now + EPHEMERAL_SESSION_SECONDS))
+    local absolute_expires_at = is_test and expires_at
+        or (effective_persistent and (now + PERSISTENT_MAX_SECONDS) or expires_at)
     self.session_seq = (self.session_seq or 0) + 1
     local session = {
         id = session_id,
         identity = bound,
-        persistent = persistent,
+        persistent = effective_persistent,
         token_hash = token_hash,
         created_at = now,
         created_seq = self.session_seq,
@@ -444,9 +487,10 @@ function AuthStore:_issue_session(doc, persistent)
         last_persisted_at = now,
         expires_at = expires_at,
         absolute_expires_at = absolute_expires_at,
+        test_scope = normalized_scope,
     }
     assert(db("insert_user_session", session_document(session)) == 1, "登录会话写入未确认")
-    local ok, evict_err = pcall(self._evict_excess_sessions, self, bound.user_id, session_id)
+    local ok, evict_err = pcall(self._evict_excess_sessions, self, bound.user_id, session_id, is_test)
     if not ok then
         local del_ok, del_err = pcall(db, "delete_user_session", { _id = session_id })
         if not del_ok then
@@ -459,8 +503,9 @@ function AuthStore:_issue_session(doc, persistent)
         identity = bound,
         session = session_id,
         token = raw_token,
-        persistent = persistent,
-        max_age = persistent and (absolute_expires_at - now) or nil,
+        persistent = effective_persistent,
+        max_age = (is_test or effective_persistent) and (absolute_expires_at - now) or nil,
+        test_scope = normalized_scope,
     }
 end
 
@@ -485,9 +530,10 @@ function AuthStore:_find_session_doc(hash)
     return doc and hydrate_session(doc) or nil, false
 end
 
-function AuthStore:_resume_token(raw_token)
+function AuthStore:_resume_token(raw_token, test_app_hash)
+    local expired_msg = test_app_hash and "测试会话已失效，请回应用中心重新打开测试版" or "登录会话已过期，请重新登录"
     if not valid_token(raw_token) then
-        return failure("登录会话已过期，请重新登录")
+        return failure(expired_msg)
     end
     if not self:_admit_resume() then
         return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
@@ -495,12 +541,15 @@ function AuthStore:_resume_token(raw_token)
     local hash = crypto.sha256_hex(raw_token)
     local session, is_online = self:_find_session_doc(hash)
     if not session or not crypto.equals(session.token_hash, hash) then
-        return failure("登录会话已过期，请重新登录")
+        return failure(expired_msg)
+    end
+    if not session_matches_scope(session, test_app_hash) then
+        return failure(expired_msg)
     end
     local now = os.time()
     if now >= session.absolute_expires_at or (not is_online and now >= session.expires_at) then
         self:_revoke_session(session.id, session.identity.username)
-        return failure("登录会话已过期，请重新登录")
+        return failure(expired_msg)
     end
     local doc = db("find_one", ACCOUNT, { _id = session.identity.username, user_id = session.identity.user_id })
     if not doc or not ROLES[doc.system_role] then
@@ -512,18 +561,48 @@ function AuthStore:_resume_token(raw_token)
         identity = session.identity,
         session = session.id,
         persistent = session.persistent,
+        test_scope = session.test_scope,
     }
 end
 
-function AuthStore:_logout_token(raw_token)
+function AuthStore:_logout_token(raw_token, test_app_hash)
     if valid_token(raw_token) then
         local hash = crypto.sha256_hex(raw_token)
         local session = self:_find_session_doc(hash)
-        if session and crypto.equals(session.token_hash, hash) then
+        if session and crypto.equals(session.token_hash, hash)
+            and session_matches_scope(session, test_app_hash) then
             self:_revoke_session(session.id, session.identity.username)
         end
     end
     return { ret = error_code.succ }
+end
+
+function AuthStore:_redeem_test_ticket(raw_ticket, test_app_hash)
+    if not valid_token(raw_ticket) or type(test_app_hash) ~= "string" or #test_app_hash ~= 12 then
+        return failure("测试链接无效或已失效，请回应用中心重新打开测试版")
+    end
+    if not self:_admit_resume() then
+        return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
+    end
+    local ticket_hash = crypto.sha256_hex(raw_ticket)
+    local entry = self.test_tickets[ticket_hash]
+    -- 严格一次性消费：只要命中立即作废，防止重放。
+    self.test_tickets[ticket_hash] = nil
+    local now = os.time()
+    if not entry or now >= entry.expires_at then
+        return failure("测试链接已过期或已使用，请回应用中心重新打开测试版")
+    end
+    if names.app_hash(entry.app_id) ~= test_app_hash then
+        return failure("测试票据与当前测试子域不匹配")
+    end
+    local doc = db("find_one", ACCOUNT, { _id = entry.username, user_id = entry.user_id })
+    if not doc or not ROLES[doc.system_role] then
+        return failure("账号不存在或状态无效")
+    end
+    return self:_issue_session(doc, false, {
+        app_id = entry.app_id,
+        as_admin = entry.as_admin == true,
+    })
 end
 
 function AuthStore:_enqueue_auth(fn, ...)
@@ -543,15 +622,18 @@ end
 ---WebSocket Upgrade 阶段按令牌鉴权并登记在线会话；上线时若距上次续期超过 1 小时顺手刷新库内过期时间。
 ---未命中在线内存会话的冷连接和伪造令牌先经过 _admit_resume 限流，防止占满认证队列。
 ---@param raw_token string
+---@param test_app_hash string?
 ---@return table
-function AuthStore:open_connection(raw_token)
+function AuthStore:open_connection(raw_token, test_app_hash)
+    local expired_msg = test_app_hash and "测试会话已失效，请回应用中心重新打开测试版" or "登录会话已过期，请重新登录"
     if not valid_token(raw_token) then
-        return failure("登录会话已过期，请重新登录")
+        return failure(expired_msg)
     end
     local hash = crypto.sha256_hex(raw_token)
     local session_id = token_session_id(hash)
     local online = self.sessions[session_id]
     if online and crypto.equals(online.token_hash, hash)
+        and session_matches_scope(online, test_app_hash)
         and os.time() < online.absolute_expires_at
         and not self.dirty_permissions[online.identity.username] then
         online.count = online.count + 1
@@ -565,7 +647,7 @@ function AuthStore:open_connection(raw_token)
     if not self:_admit_resume() then
         return failure("尝试过于频繁，请稍后重试", error_code.server_busy, true)
     end
-    local ok, result = pcall(self._enqueue_auth, self, self._open_connection, raw_token)
+    local ok, result = pcall(self._enqueue_auth, self, self._open_connection, raw_token, test_app_hash)
     if not ok then
         log.failure("gateway.auth", "open_connection", result)
         return failure("暂时无法确认用户身份", error_code.call_fail, true)
@@ -573,17 +655,18 @@ function AuthStore:open_connection(raw_token)
     return result
 end
 
-function AuthStore:_open_connection(raw_token)
+function AuthStore:_open_connection(raw_token, test_app_hash)
+    local expired_msg = test_app_hash and "测试会话已失效，请回应用中心重新打开测试版" or "登录会话已过期，请重新登录"
     local hash = crypto.sha256_hex(raw_token)
     local session_id = token_session_id(hash)
     local now = os.time()
     local online = self.sessions[session_id]
     if online then
-        if not crypto.equals(online.token_hash, hash) then
-            return failure("登录会话已过期，请重新登录")
+        if not crypto.equals(online.token_hash, hash) or not session_matches_scope(online, test_app_hash) then
+            return failure(expired_msg)
         end
         if now >= online.absolute_expires_at then
-            return failure("登录会话已过期，请重新登录")
+            return failure(expired_msg)
         end
         self:_reconcile_permissions_locked(online.identity.username)
         online.count = online.count + 1
@@ -596,12 +679,15 @@ function AuthStore:_open_connection(raw_token)
     end
     local doc = db("find_one", SESSIONS, { _id = session_id })
     if not doc or not crypto.equals(doc.token_hash, hash) then
-        return failure("登录会话已过期，请重新登录")
+        return failure(expired_msg)
     end
     local session = hydrate_session(doc)
+    if not session_matches_scope(session, test_app_hash) then
+        return failure(expired_msg)
+    end
     if now >= session.expires_at or now >= session.absolute_expires_at then
         self:_revoke_session(session.id, session.identity.username)
-        return failure("登录会话已过期，请重新登录")
+        return failure(expired_msg)
     end
     local account_doc = db("find_one", ACCOUNT, { _id = session.identity.username, user_id = session.identity.user_id })
     if not account_doc or not ROLES[account_doc.system_role] then
@@ -661,15 +747,18 @@ function AuthStore:http_auth(action, args)
     end
     if action == "resume" then
         if not valid_token(args.token) then
-            return failure("登录会话已过期，请重新登录")
+            return failure(args.test_app_hash and "测试会话已失效，请回应用中心重新打开测试版" or "登录会话已过期，请重新登录")
         end
-        return self:_enqueue_auth(self._resume_token, args.token)
+        return self:_enqueue_auth(self._resume_token, args.token, args.test_app_hash)
     end
     if action == "logout" then
         if not valid_token(args.token) then
             return { ret = error_code.succ }
         end
-        return self:_enqueue_auth(self._logout_token, args.token)
+        return self:_enqueue_auth(self._logout_token, args.token, args.test_app_hash)
+    end
+    if action == "test_ticket" then
+        return self:_enqueue_auth(self._redeem_test_ticket, args.ticket, args.test_app_hash)
     end
     if action ~= "login" and action ~= "register" then
         return failure("不支持的认证操作", error_code.invalid_param)
@@ -709,7 +798,9 @@ local function apply_role(target, role)
 end
 
 local function apply_app(target, app_id, enabled)
-    if not APPS[app_id] then return failure("此应用未开放管理员授权", error_code.invalid_param) end
+    if not APPS[app_id] and not (Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id)) then
+        return failure("此应用未开放管理员授权", error_code.invalid_param)
+    end
     if type(enabled) ~= "boolean" then return failure("请选择授予或收回权限", error_code.invalid_param) end
     local grants = {}
     for _, id in ipairs(target.app_admin_ids or {}) do
@@ -718,6 +809,125 @@ local function apply_app(target, app_id, enabled)
     if enabled then grants[#grants + 1] = app_id end
     table.sort(grants)
     target.app_admin_ids = #grants > 0 and grants or nil
+end
+
+---内部集群 RPC：立项批准后由 App Center 授予申请者该应用的初始管理员权限（不经客户端协议）。
+---@param user_id string
+---@param app_id string
+---@return boolean ok, string? err
+function AuthStore:grant_app_admin(user_id, app_id)
+    if type(user_id) ~= "string" or user_id == "" then
+        return false, "缺少用户标识"
+    end
+    if not Frame.valid_app(app_id) or Frame.is_reserved_app(app_id) then
+        return false, "应用 ID 无效"
+    end
+    local ok, result, detail = pcall(self.write_queue, function()
+        local target = db("find_one", ACCOUNT, { user_id = user_id })
+        if not target or not ROLES[target.system_role] then
+            return false, "目标用户账号不存在或状态无效"
+        end
+        for _, granted in ipairs(target.app_admin_ids or {}) do
+            if granted == app_id then
+                return true
+            end
+        end
+        local err = apply_app(target, app_id, true)
+        if err then
+            return false, err.error and err.error.message or "授予应用管理员失败"
+        end
+        local written_ok, written = pcall(db, "replace_one", ACCOUNT, { _id = target._id }, target)
+        if not written_ok or written ~= 1 then
+            self.dirty_permissions[target._id] = true
+            return false, "应用管理员权限写入未确认，请重试"
+        end
+        self.dirty_permissions[target._id] = nil
+        self:_sync_permissions(target)
+        log.info("gateway.auth", "grant_app_admin", "user_id=%s app_id=%s", target.user_id, app_id)
+        return true
+    end)
+    if not ok then
+        log.failure("gateway.auth", "grant_app_admin user_id=" .. tostring(user_id), result)
+        return false, "授予应用管理员失败"
+    end
+    return result, detail
+end
+
+---内部集群 RPC：查询指定用户的系统角色与目标应用管理员权限。
+---@param user_id string
+---@param app_id string?
+---@return table
+function AuthStore:check_app_admin(user_id, app_id)
+    if type(user_id) ~= "string" or user_id == "" then
+        return { ok = false, is_app_admin = false, is_center_admin = false }
+    end
+    local ok, doc = pcall(db, "find_one", ACCOUNT, { user_id = user_id })
+    if not ok or not doc or not ROLES[doc.system_role] then
+        return { ok = false, is_app_admin = false, is_center_admin = false }
+    end
+    local is_super = doc.system_role == "super_admin"
+    local is_center_admin = is_super
+    local is_app_admin = is_super
+    for _, granted in ipairs(doc.app_admin_ids or {}) do
+        if granted == "app-center" then is_center_admin = true end
+        if app_id and granted == app_id then is_app_admin = true end
+    end
+    return {
+        ok = true,
+        username = doc._id,
+        user_id = doc.user_id,
+        system_role = doc.system_role,
+        is_app_admin = is_app_admin,
+        is_center_admin = is_center_admin,
+    }
+end
+
+---内部集群 RPC：签发 15 分钟一次性测试会话票据（仅绑定单应用与指定视角）。
+---@param opts { user_id: string, username: string?, app_id: string, as_admin?: boolean }
+---@return table
+function AuthStore:issue_test_ticket(opts)
+    if type(opts) ~= "table" or type(opts.user_id) ~= "string" or opts.user_id == ""
+        or not Frame.valid_app(opts.app_id) or Frame.is_reserved_app(opts.app_id) then
+        return { ok = false, error = "签发测试会话票据参数无效" }
+    end
+    local ok, res = pcall(self.write_queue, function()
+        local doc = db("find_one", ACCOUNT, { user_id = opts.user_id })
+        if not doc or not ROLES[doc.system_role] then
+            return { ok = false, error = "账号不存在或状态无效" }
+        end
+        local now = os.time()
+        local count = 0
+        local oldest_key, oldest_at = nil, nil
+        for key, item in pairs(self.test_tickets) do
+            if now >= item.expires_at then
+                self.test_tickets[key] = nil
+            else
+                count = count + 1
+                if not oldest_at or item.created_at < oldest_at then
+                    oldest_key, oldest_at = key, item.created_at
+                end
+            end
+        end
+        if count >= MAX_PENDING_TEST_TICKETS and oldest_key then
+            self.test_tickets[oldest_key] = nil
+        end
+        local raw_ticket = crypto.random_hex(32)
+        local ticket_hash = crypto.sha256_hex(raw_ticket)
+        self.test_tickets[ticket_hash] = {
+            user_id = doc.user_id,
+            username = doc._id,
+            app_id = opts.app_id,
+            as_admin = opts.as_admin ~= false,
+            created_at = now,
+            expires_at = now + TEST_TICKET_TTL_SECONDS,
+        }
+        return { ok = true, ticket = raw_ticket, expires_in = TEST_TICKET_TTL_SECONDS }
+    end)
+    if not ok then
+        log.failure("gateway.auth", "issue_test_ticket app=" .. tostring(opts.app_id), res)
+        return { ok = false, error = "签发测试会话票据失败" }
+    end
+    return res
 end
 
 function AuthStore:_sync_permissions(doc)

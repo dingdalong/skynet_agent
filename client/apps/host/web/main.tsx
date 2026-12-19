@@ -5,7 +5,21 @@ import { HostChannel } from "./host-channel";
 import { HostUnavailable } from "./HostUnavailable";
 import { WorkspaceHost } from "./workspace-host";
 
+function consumeTestTicketFromHash(): string | undefined {
+    const hash = location.hash;
+    if (!hash || !hash.startsWith("#")) return undefined;
+    const match = /^#test-ticket=([0-9a-f]{64})$/i.exec(hash);
+    if (!match) return undefined;
+    try {
+        history.replaceState(null, "", location.pathname + location.search);
+    } catch {
+        // Ignore history restriction errors.
+    }
+    return match[1];
+}
+
 function run() {
+    const initialTestTicket = consumeTestTicketFromHash();
     const root = createRoot(document.getElementById("root")!);
     const gateway = {
         url: location.origin,
@@ -89,7 +103,9 @@ function run() {
                     try {
                         const first = await channel.call<HostSnapshot>(
                             "start",
-                            {},
+                            initialTestTicket
+                                ? { testTicket: initialTestTicket }
+                                : {},
                         );
                         workspace.workspace(first);
                         const post: HostPost = (message) => {

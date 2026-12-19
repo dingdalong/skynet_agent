@@ -6,6 +6,8 @@ import { transform } from "esbuild";
 import { clientRoot, tsconfigPaths } from "./app-aliases.mjs";
 import { packageApp } from "./build-apps.mjs";
 import { createAppScaffold, validateAppId } from "./create-app.mjs";
+import { loadProtocol } from "./load-protocol.mjs";
+import { staticAppProtocol } from "./static-web-protocol.mjs";
 
 const ALLOWED_PERMISSIONS = new Set([
     "storage",
@@ -212,15 +214,77 @@ function runTool(binRelative, args, cwd) {
     });
 }
 
+function parseProtoArgs(args) {
+    const positional = [];
+    let protoDir = null;
+    let mainSchema = null;
+    for (let i = 0; i < args.length; i += 1) {
+        if (args[i] === "--proto") {
+            protoDir = args[i + 1] ?? null;
+            mainSchema = args[i + 2] ?? null;
+            if (!protoDir || !mainSchema) {
+                throw new Error(
+                    "--proto 需要同时提供 <proto-dir> 与 <main-schema>",
+                );
+            }
+            i += 2;
+        } else {
+            positional.push(args[i]);
+        }
+    }
+    return { positional, protoDir, mainSchema };
+}
+
+function canonicalJson(value) {
+    if (Array.isArray(value)) return value.map(canonicalJson);
+    if (value && typeof value === "object") {
+        return Object.fromEntries(
+            Object.keys(value)
+                .sort()
+                .map((key) => [key, canonicalJson(value[key])]),
+        );
+    }
+    return value;
+}
+
+async function syncProtocol(clientDir, protoDir, mainSchema) {
+    const root = await loadProtocol(mainSchema, path.resolve(protoDir));
+    const outPath = path.join(clientDir, "src", "protocol.json");
+    await writeFile(
+        outPath,
+        `${JSON.stringify(canonicalJson(root.toJSON()), null, 2)}\n`,
+    );
+    return outPath;
+}
+
+async function resolveRuntimePlugins(clientDir) {
+    const protocolPath = path.join(clientDir, "src", "protocol.json");
+    try {
+        await readFile(protocolPath, "utf8");
+    } catch {
+        return [];
+    }
+    return [await staticAppProtocol(protocolPath)];
+}
+
 async function cmdInit(args) {
-    const [id, name, rawDir] = args;
+    const { positional, protoDir, mainSchema } = parseProtoArgs(args);
+    const [id, name, rawDir] = positional;
     if (!id || !name || !rawDir) {
         throw new Error(
-            "用法: skynet-client-toolchain init <app-id> <name> <client-dir>",
+            "用法: skynet-client-toolchain init <app-id> <name> <client-dir> [--proto <proto-dir> <main-schema>]",
         );
     }
     const clientDir = path.resolve(rawDir);
-    await createAppScaffold({ id, name, destination: clientDir });
+    await createAppScaffold({
+        id,
+        name,
+        destination: clientDir,
+        withProtocol: Boolean(protoDir && mainSchema),
+    });
+    if (protoDir && mainSchema) {
+        await syncProtocol(clientDir, protoDir, mainSchema);
+    }
     await writeFile(
         path.join(clientDir, "tsconfig.json"),
         buildTsconfigContent(),
@@ -229,12 +293,18 @@ async function cmdInit(args) {
 }
 
 async function cmdCheck(args) {
-    const [rawDir] = args;
+    const { positional, protoDir, mainSchema } = parseProtoArgs(args);
+    const [rawDir] = positional;
     if (!rawDir) {
-        throw new Error("用法: skynet-client-toolchain check <client-dir>");
+        throw new Error(
+            "用法: skynet-client-toolchain check <client-dir> [--proto <proto-dir> <main-schema>]",
+        );
     }
     const clientDir = path.resolve(rawDir);
     await validateManifest(clientDir);
+    if (protoDir && mainSchema) {
+        await syncProtocol(clientDir, protoDir, mainSchema);
+    }
     await auditClientSources(clientDir);
 
     const tsconfigPath = path.join(clientDir, "tsconfig.json");
@@ -263,7 +333,8 @@ async function cmdCheck(args) {
             ["--noEmit", "-p", tempTsconfig ?? tsconfigPath],
             clientDir,
         );
-        await packageApp(clientDir, tempOut);
+        const runtimePlugins = await resolveRuntimePlugins(clientDir);
+        await packageApp(clientDir, tempOut, { runtimePlugins });
         runTool(
             "node_modules/.bin/astryx",
             ["doctor", "--built", path.join(tempOut, "ui")],
@@ -281,17 +352,22 @@ async function cmdCheck(args) {
 }
 
 async function cmdBuild(args) {
-    const [rawDir, rawOut] = args;
+    const { positional, protoDir, mainSchema } = parseProtoArgs(args);
+    const [rawDir, rawOut] = positional;
     if (!rawDir || !rawOut) {
         throw new Error(
-            "用法: skynet-client-toolchain build <client-dir> <output-skapp-dir>",
+            "用法: skynet-client-toolchain build <client-dir> <output-skapp-dir> [--proto <proto-dir> <main-schema>]",
         );
     }
     const clientDir = path.resolve(rawDir);
     const outDir = path.resolve(rawOut);
     await validateManifest(clientDir);
+    if (protoDir && mainSchema) {
+        await syncProtocol(clientDir, protoDir, mainSchema);
+    }
     await auditClientSources(clientDir);
-    await packageApp(clientDir, outDir);
+    const runtimePlugins = await resolveRuntimePlugins(clientDir);
+    await packageApp(clientDir, outDir, { runtimePlugins });
     runTool(
         "node_modules/.bin/astryx",
         ["doctor", "--built", path.join(outDir, "ui")],

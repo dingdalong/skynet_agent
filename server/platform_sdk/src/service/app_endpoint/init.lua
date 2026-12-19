@@ -18,6 +18,7 @@ local DRAIN_FLUSH_TIMEOUT_TICKS = 500
 
 ---@class app_endpoint.Service
 ---@field app string? 应用 ID
+---@field slot "prod" | "test" 运行槽位（正式槽或测试槽）
 ---@field version string? 应用版本号
 ---@field generation string? 当前实例代次
 ---@field workers helper.ServicePool? 业务工作服务池
@@ -52,6 +53,7 @@ end
 
 function Endpoint:ctor()
     self.app = nil
+    self.slot = "prod"
     self.version = nil
     self.generation = nil
     self.workers = nil
@@ -119,7 +121,7 @@ function Endpoint:_sender_step()
         local gateway, endpoint = self.gateway, self.gateway_endpoint
         self.sending = true
         local code, accepted = rpc.call_timeout(PUBLISH_TIMEOUT_TICKS, gateway, "publish_batch",
-            self.app, self.generation, config.application.key, batch)
+            self.app, self.generation, config.application.key, batch, self.slot)
         self.sending = false
         if code ~= error_code.succ then
             log.failure("app_endpoint", "publish app=" .. tostring(self.app),
@@ -156,7 +158,7 @@ function Endpoint:_heartbeat_once()
         self.center = proxy
     end
     local code, accepted, gateway_endpoint = rpc.call(
-        self.center, "register", self.app, config.application.key, self.port, self.generation
+        self.center, "register", self.app, config.application.key, self.port, self.generation, self.slot
     )
     if code ~= error_code.succ then
         if nodes.reconnect then nodes.reconnect("center") end
@@ -171,6 +173,7 @@ end
 
 function Endpoint:init(params)
     self.app = params.app
+    self.slot = (config.application and config.application.slot) or "prod"
     self.version = require("helper.node_version").read()
     self.generation = crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
     self.workers = Pool:new(params.workers)

@@ -24,14 +24,14 @@ skynet-app init <app-id> <应用中文名>
 
 初始化后会在当前工作区生成标准目录结构：
 - `server/`：`VERSION`、`deploy.json`（含必填 `main.schema`）、`proto/<app-id>/schema.proto`、`src/service/<service_name>/init.lua`、`tests/unit/<service_name>_spec.lua`。
-- `client/`：`manifest.json`、`index.html`、`tsconfig.json`（已配置 `@skynet/*` 与 `@astryxdesign/core` 路径别名）、`src/runtime.ts`、`src/view.tsx`。
+- `client/`：`manifest.json`、`index.html`、`tsconfig.json`（已配置 `@skynet/*` 与 `@astryxdesign/core` 路径别名）、`src/protocol.json`（按 `server/proto` 自动同步）、`src/runtime.ts`、`src/view.tsx`。
 
 > 如工作区已有既有项目，先用 `find_files` / `read_file` 查看现有目录结构，不要覆盖已有代码。
 
 ## 3. 实现与离线自检闭环
 
 按以下顺序迭代：
-1. **先定协议与部署清单**：在 `server/proto/<app-id>/schema.proto` 定义全部 `*Req` / `*Res` / `*Ntf` 消息，核对 `server/deploy.json` 中的 `main.schema`、`memoryMiB`、`egress` 与 `settings`。
+1. **先定协议与部署清单**：在 `server/proto/<app-id>/schema.proto` 定义全部 `*Req` / `*Res` / `*Ntf` 消息，核对 `server/deploy.json` 中的 `main.schema`、`memoryMiB`、`egress` 与 `settings`。修改 `.proto` 后运行 `skynet-app check` 会自动同步更新 `client/src/protocol.json` 并静态编译 CSP 安全的编解码器。
 2. **实现服务端与单测**：编写 `server/src/service/<service_name>/init.lua`（含 `database.app` 持久化与多用户隔离）并在 `server/tests/unit/` 补齐 Busted 单元测试。
 3. **实现前端 Actor 与 UI**：完善 `client/manifest.json`、`client/src/runtime.ts` 与基于 Astryx 的 `client/src/view.tsx`（含空态、加载态、错误反馈与窄屏适配）。
 4. **运行完整离线自检**：
@@ -63,8 +63,15 @@ skynet-app pack
 
 ## 5. 测试槽部署、浏览器验收与正式发布
 
-- 当工作区启用了应用发布工具（`deploy_test_app`、`get_test_logs`、`submit_release`）时：
-  1. 先调用 `deploy_test_app`：若应用尚未立项会自动提交立项申请，等待应用中心管理员批准后再调用一次部署到隔离测试槽；
-  2. 使用 `browser` 工具打开返回的测试子域链接，真实点击全链路操作（新建、刷新验证持久化、异常输入、编辑/删除）并截图核对布局；若服务端异常用 `get_test_logs` 排查修复并重新 `skynet-app check` → `skynet-app pack` → `deploy_test_app`；
-  3. 确认功能、持久化与界面无误后，调用 `submit_release` 提交正式发布申请，等待管理员批准上架。
-- 如当前环境未启用发布工具，则在完成 `skynet-app check` 与 `skynet-app pack` 后，向用户汇报已验证的清单、单测结果与生成的产物路径。
+使用内置的 3 个受控工具完成真实隔离验收与上架：
+1. **立项与部署测试槽**：调用 `deploy_test_app(app_id, name?, description?, app_dir?, reset?, as_admin?)`：
+   - 若 `app_id` 尚未立项，会幂等提交立项申请并返回 `pending_create`；提醒用户在应用中心批准立项，批准后再调用 `deploy_test_app` 即可自动执行 `skynet-app pack`、向独立构建器推镜并拉起隔离测试槽（含独立测试库与测试 `.skapp`，绝不影响正式版）；
+   - 如需清库重置测试数据，传入 `reset: true`；如需以普通用户视角验收权限隔离，传入 `as_admin: false`；
+   - 成功时返回不可变 `@sha256` 摘要与一次性测试子域链接（`http://skynet-test-<hash>-<port>.localhost:<port>/#test-ticket=...`）。
+2. **真实浏览器端到端验收**：
+   - 立即使用 `browser` 工具 `navigate` 打开返回的 `test_url`：Web 宿主会自动兑换 2 小时测试会话、下载并直接打开测试槽 `.skapp`；
+   - 通过 `snapshot` / `click` / `fill` / `wait` / `console` / `screenshot` 验证完整交互、刷新后的数据持久化、异常输入与视觉布局；
+   - 若服务端启动或运行异常，调用 `get_test_logs(app_id)` 查看测试槽 Pod 尾部日志定位修复，再重新 `skynet-app check` → `deploy_test_app`；验收完毕后调用 `browser` 的 `close` 关闭会话。
+3. **提交正式发布**：
+   - 功能、持久化与界面全部验收通过后，调用 `submit_release(app_id)` 将测试槽已验证的同一个 `@sha256` 镜像提交为应用中心正式发布待审申请；
+   - 告知用户可在应用中心测试槽详情点击「打开测试版」人工复核（不顶掉主会话），确认后在应用中心批准正式发布。

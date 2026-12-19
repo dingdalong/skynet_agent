@@ -38,10 +38,10 @@ describe("app-sdk page bridge timeout rules", () => {
                 listener({ detail: { requestId, ...payload } });
             }
         };
-        return { request: mod.request, sent, reply };
+        return { request: mod.request, app: mod.app, sent, reply };
     }
 
-    it("keeps app-center.set, app-center.remove, and app-center.settingsSet waiting beyond 15s until host replies", async () => {
+    it("keeps app-center.set, app-center.remove, app-center.removeTest, and app-center.settingsSet waiting beyond 15s until host replies", async () => {
         vi.useFakeTimers();
         const { request, sent, reply } = await loadBridge();
 
@@ -50,20 +50,40 @@ describe("app-sdk page bridge timeout rules", () => {
             enabled: true,
         });
         const removePromise = request("app-center.remove", { app_id: "echo" });
+        const removeTestPromise = request("app-center.removeTest", {
+            app_id: "echo",
+        });
         const settingsPromise = request("app-center.settingsSet", {
             app_id: "echo",
             settings: [{ key: "MODE", value: "fast" }],
         });
-        expect(sent).toHaveLength(3);
+        expect(sent).toHaveLength(4);
 
         await vi.advanceTimersByTimeAsync(60_000);
         reply(sent[0].requestId, { value: { ret: 1 } });
         reply(sent[1].requestId, { value: { ret: 1 } });
         reply(sent[2].requestId, { value: { ret: 1 } });
+        reply(sent[3].requestId, { value: { ret: 1 } });
 
         await expect(setPromise).resolves.toEqual({ ret: 1 });
         await expect(removePromise).resolves.toEqual({ ret: 1 });
+        await expect(removeTestPromise).resolves.toEqual({ ret: 1 });
         await expect(settingsPromise).resolves.toEqual({ ret: 1 });
+    });
+
+    it("forwards app.openTest with appId and asAdmin through apps.openTest bridge kind", async () => {
+        const { app, sent, reply } = await loadBridge();
+        const adminOpen = app.openTest("notes", true);
+        const userOpen = app.openTest("notes", false);
+        expect(sent).toHaveLength(2);
+        expect(sent[0].kind).toBe("apps.openTest");
+        expect(sent[0].input).toEqual({ appId: "notes", asAdmin: true });
+        expect(sent[1].kind).toBe("apps.openTest");
+        expect(sent[1].input).toEqual({ appId: "notes", asAdmin: false });
+        reply(sent[0].requestId, { value: {} });
+        reply(sent[1].requestId, { value: {} });
+        await expect(adminOpen).resolves.toEqual({});
+        await expect(userOpen).resolves.toEqual({});
     });
 
     it("allows 135s for app-center.review, 60s for catalog queries, and 15s for regular requests", async () => {

@@ -1,8 +1,7 @@
 # 本地 k3s 覆盖层：
-# 1. app-center 允许向本地 HTTP 私仓运行 crane --insecure。
-# 2. web-client 使用独立 hostNetwork + dnsPolicy: ClusterFirstWithHostNet，严格仅绑 127.0.0.1：
-#    - 127.0.0.1:${WEB_CLIENT_PORT} (默认 18788) 服务浏览器 Web 宿主并反代 /agent 与 /auth/
-#    - 127.0.0.1:${GATEWAY_PORT} (默认 18787) 经 Nginx 顶层 stream 转发至普通 Pod Gateway
+# 1. app-center 与 app-builder 允许向本地 HTTP 私仓运行 crane --insecure。
+# 2. web-client 保持 base 中的普通 ClusterIP Pod（监听 0.0.0.0:18788），供集群内沙盒与 local-entry 统一访问。
+# 3. 宿主机 127.0.0.1 入口由同目录 local-entry.yaml 提供极薄 TCP 转发。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,19 +19,13 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: web-client
+  name: app-builder
   namespace: skynet-agent-core
 spec:
   template:
     spec:
-      nodeSelector:
-        node-role.kubernetes.io/control-plane: "true"
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
       containers:
-        - name: web-client
+        - name: app-builder
           env:
-            - name: WEB_LISTEN_HOST
-              value: 127.0.0.1
-            - name: GATEWAY_STREAM_LISTEN
-              value: 127.0.0.1:18787
+            - name: CRANE_INSECURE
+              value: "1"

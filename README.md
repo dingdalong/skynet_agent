@@ -24,14 +24,12 @@ cd skynet_agent
 make install
 ```
 
-### 3. 启动服务端并提交 Agent
+### 3. 启动服务端
 
-首次部署时，`./server/start.sh` 会在 `<project>-core` Namespace 中自动生成高熵随机 MongoDB `root` 密码 Secret（`skynet-mongo-root`）与集群共享密钥 Secret（`skynet-cluster-key`，已存在时不覆盖），App Center、Gateway 与 MongoDB 统一经只读挂载读取，无需手动配置密码环境变量。
+首次部署时，`./server/start.sh` 会在 `<project>-core` Namespace 中自动生成高熵随机 MongoDB `root` 密码 Secret（`skynet-mongo-root`）与集群共享密钥 Secret（`skynet-cluster-key`，已存在时不覆盖），App Center、Gateway、App Builder 与 MongoDB 统一经只读挂载读取，无需手动配置密码环境变量。`Agent` 已通过 `APP_CENTER_PLATFORM_APPS` 声明为平台应用，启动时由 App Center 自动登记并批准上线。
 
 ```bash
 ./server/start.sh
-# 首次部署 Agent 时提交已推送至镜像仓库的镜像
-./server/app_center/appctl submit --app-id agent --name Agent --image registry.skynet-registry.svc:15000/skynet-agent-agent:local
 ```
 
 ### 4. 打开客户端并完成首次配置
@@ -42,9 +40,9 @@ make install
 make dev
 ```
 
-- **打开方式**：macOS 会自动打开原生应用（默认本机地址 `127.0.0.1:18787`，远程直接填域名或 `https://` 地址）；Linux 会启动本机 Web 入口（默认 `http://127.0.0.1:18788`，无需填写服务器地址）。
+- **打开方式**：macOS 会自动打开原生应用（默认本机地址 `127.0.0.1:18787`，远程直接填域名或 `https://` 地址）；Linux 会启动本机 Web 入口（默认 `http://skynet-18788.localhost:18788/` 或 `http://127.0.0.1:18788`，无需填写服务器地址）。
 - **注册首个管理员**：运行 `kubectl -n skynet-agent-core logs deploy/gateway` 获取「首次超管注册 key」，在客户端完成注册。
-- **启用 Agent 与配置模型**：用管理员账号打开「应用中心 → 服务管理」批准 Agent 申请；状态变为「运行中」后，在「Agent 设置 → 模型服务」填写服务地址、API Key 和模型清单。其他用户点击「刷新模型」即可开始对话。
+- **配置模型并开始使用**：Agent 启动后已自动处于「运行中」，在「Agent 设置 → 模型服务」填写服务地址、API Key 和模型清单。其他用户点击「刷新模型」即可开始对话，或由 Agent 协助开发、测试并提交上架新的独立业务应用。
 
 ### 5. 日常服务管理
 

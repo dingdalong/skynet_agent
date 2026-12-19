@@ -224,6 +224,7 @@ static ArchiveReader *alloc_reader(lua_State *L) {
     pkg->reader = archive_read_new();
     luaL_setmetatable(L, archive_type);
     if (!pkg->reader
+        || archive_read_support_filter_gzip(pkg->reader) != ARCHIVE_OK
         || archive_read_support_format_tar(pkg->reader) != ARCHIVE_OK
         || archive_read_support_format_empty(pkg->reader) != ARCHIVE_OK)
         luaL_error(L, "无法初始化归档读取器");

@@ -971,10 +971,15 @@ final class ProcessTests: XCTestCase {
             "app-center.list",
             "app-center.set",
             "app-center.review", "app-center.remove",
+            "app-center.createApp", "app-center.reviewCreate",
+            "app-center.removeTest", "apps.openTest",
         ]
         denied.expectedFulfillmentCount = operations.count
         for kind in operations {
-            host.request(lease: lease, kind: kind, input: ["url": "wss://example.com", "enabled": true]) {
+            host.request(
+                lease: lease, kind: kind,
+                input: ["url": "wss://example.com", "enabled": true, "appId": "notes"]
+            ) {
                 result in
                 switch result {
                 case .success: XCTFail("Installed application acquired \(kind)")
@@ -985,6 +990,40 @@ final class ProcessTests: XCTestCase {
         }
         wait(for: [denied], timeout: 4)
         host.detach(lease)
+    }
+
+    func testOpenTestValidatesSubdomainAndOpensExternalBrowserWithoutLeakingTicket() throws {
+        var openedURLs: [URL] = []
+        host.openExternalURL = { url in
+            openedURLs.append(url)
+            return true
+        }
+        func call(_ input: [String: Any]) -> Result<[String: Any], Error> {
+            let done = expectation(description: "apps.openTest reply")
+            var outcome: Result<[String: Any], Error>?
+            host.request(lease: managerLease, kind: "apps.openTest", input: input) {
+                outcome = $0
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 5)
+            return outcome ?? .failure(failure("test", "未收到回复"))
+        }
+
+        let adminReply = try call(["appId": "notes", "asAdmin": true]).get()
+        XCTAssertTrue(adminReply.isEmpty, "票据与测试链接不应回传给子应用")
+        let userReply = try call(["appId": "notes", "asAdmin": false]).get()
+        XCTAssertTrue(userReply.isEmpty)
+        XCTAssertEqual(openedURLs.count, 2)
+        XCTAssertTrue(openedURLs[0].absoluteString.contains(".localhost:18788/#test-ticket=fixture-admin"))
+        XCTAssertTrue(openedURLs[1].absoluteString.contains(".localhost:18788/#test-ticket=fixture-user"))
+
+        switch call(["appId": "invalid-url", "asAdmin": true]) {
+        case .success:
+            XCTFail("非法域名的测试链接必须被拒绝")
+        case .failure(let error):
+            XCTAssertEqual((error as? HostError)?.code, "app")
+        }
+        XCTAssertEqual(openedURLs.count, 2)
     }
 
     func testLogoutRevokesAppAccessAndRequiresNewGatewayIdentity() throws {

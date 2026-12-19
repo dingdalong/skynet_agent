@@ -22,6 +22,23 @@ local function store(command, ...)
     return rpc.call_timeout(180, ".database", command, "app_center", ...)
 end
 
+local function valid_app_name(name)
+    local len = type(name) == "string" and utf8.len(name)
+    return len and len >= 1 and len <= 128 and not name:find("%c")
+end
+
+local function valid_description(desc)
+    if desc == nil or desc == "" then
+        return true
+    end
+    local len = type(desc) == "string" and utf8.len(desc)
+    return len and len <= 256 and not desc:find("%c")
+end
+
+function AppCatalog.is_created(doc)
+    return type(doc) == "table" and (doc.created == true or doc.approved ~= nil)
+end
+
 function AppCatalog.prune_packages(center, id)
     if center.uncertain[id] then return end
     local ok, err = pcall(Packages.prune_app, config.app_center.client_package_root, id,
@@ -170,8 +187,7 @@ end
 
 function AppCatalog.reconcile_platform_app(center, spec, packaged)
     local id = assert(type(spec) == "table" and spec.app_id, "平台应用配置无效")
-    assert(type(spec.name) == "string" and #spec.name > 0 and #spec.name <= 128 and utf8.len(spec.name),
-        "应用名称无效")
+    assert(valid_app_name(spec.name), "应用名称无效")
     assert(type(packaged) == "table" and type(packaged.image_id) == "string", "应用镜像信息无效")
     local client = packaged.client and table.deep_copy(packaged.client) or nil
     local deploy = packaged.deploy and table.deep_copy(packaged.deploy) or nil
@@ -187,6 +203,11 @@ function AppCatalog.reconcile_platform_app(center, spec, packaged)
     local doc = table.deep_copy(center.documents[id] or { _id = id })
     if doc.removed and (doc.database or doc.approved) then retryable_error("下架清理未完成，请重试") end
     if not doc.removed and same(doc.approved, candidate) then
+        if not doc.created or doc.name ~= spec.name then
+            doc.created = true
+            doc.name = spec.name
+            save(center, doc)
+        end
         return false
     end
 
@@ -224,6 +245,9 @@ function AppCatalog.reconcile_platform_app(center, spec, packaged)
     if settings_changed or not doc.approved or doc.removed then
         doc.settings_revision = (doc.settings_revision or 0) + 1
     end
+    doc.created = true
+    doc.name = spec.name
+    doc.pending_create = nil
     doc.last = decision(candidate, true, "platform")
     if not doc.approved or doc.removed then doc.desired = true end
     doc.approved, doc.removed, doc.pending = candidate, nil, nil
@@ -231,32 +255,260 @@ function AppCatalog.reconcile_platform_app(center, spec, packaged)
     return true
 end
 
-function AppCatalog.submit(center, id, args, packaged)
-    assert(type(args.name) == "string" and #args.name > 0 and #args.name <= 128 and utf8.len(args.name),
-        "应用名称无效")
-    assert(type(packaged) == "table" and type(packaged.image_id) == "string", "应用镜像信息无效")
+---双入口新建应用立项申请（幂等返回同申请人的待审申请；应用中心管理员直接自动批准并经内部 RPC 授予应用管理员）。
+---@param center app_center.Service
+---@param id string
+---@param args { name: string, description?: string }
+---@param actor { user_id: string, username: string, is_center_admin?: boolean }
+---@param grant_admin_fn fun(user_id: string, app_id: string): boolean, string?
+---@return table
+function AppCatalog.request_create(center, id, args, actor, grant_admin_fn)
+    assert(not AppCatalog.is_platform_app(id), "平台内置应用不可手动立项")
+    local name = args and args.name or ""
+    local description = args and args.description or ""
+    assert(valid_app_name(name), "应用名称无效")
+    assert(valid_description(description), "应用简介无效")
+    assert(type(actor) == "table" and type(actor.user_id) == "string" and actor.user_id ~= ""
+        and type(actor.username) == "string" and actor.username ~= "", "申请人身份无效")
+
+    local doc = table.deep_copy(center.documents[id] or { _id = id })
+    if doc.removed and (doc.database or doc.approved) then
+        retryable_error("下架清理未完成，请重试")
+    end
+    if AppCatalog.is_created(doc) and not doc.removed then
+        return {
+            status = "already_created",
+            app_id = id,
+            name = doc.name or (doc.approved and doc.approved.name) or name,
+            auto_approved = true,
+        }
+    end
+
+    if actor.is_center_admin == true then
+        local granted, grant_err = grant_admin_fn(actor.user_id, id)
+        if not granted then
+            retryable_error(grant_err or "授予初始应用管理员权限未完成，请重试")
+        end
+        local request_id = crypto.random_hex(16)
+        doc.created = true
+        doc.name = name
+        doc.description = description
+        doc.creator_user_id = actor.user_id
+        doc.creator_username = actor.username
+        doc.pending_create = nil
+        doc.removed = nil
+        doc.last_create = {
+            request_id = request_id,
+            accepted = true,
+            reviewer = actor.username,
+            name = name,
+        }
+        save(center, doc)
+        return {
+            status = "created",
+            app_id = id,
+            name = name,
+            request_id = request_id,
+            auto_approved = true,
+        }
+    end
+
+    if doc.pending_create then
+        if doc.pending_create.applicant_user_id == actor.user_id then
+            return {
+                status = "pending_create",
+                app_id = id,
+                name = doc.pending_create.name,
+                request_id = doc.pending_create.request_id,
+                auto_approved = false,
+            }
+        end
+        error("该应用 ID 已有其他用户的待审立项申请", 0)
+    end
+
+    local request_id = crypto.random_hex(16)
+    doc.pending_create = {
+        request_id = request_id,
+        name = name,
+        description = description,
+        applicant_user_id = actor.user_id,
+        applicant_username = actor.username,
+    }
+    doc.name = doc.name or name
+    doc.description = description
+    save(center, doc)
+    return {
+        status = "pending_create",
+        app_id = id,
+        name = name,
+        request_id = request_id,
+        auto_approved = false,
+    }
+end
+
+---审批新建应用立项申请；批准时通过内部 RPC 通知 Gateway 赋予申请者该应用管理员权限。
+---@param center app_center.Service
+---@param id string
+---@param args { request_id: string, approve: boolean }
+---@param reviewer string
+---@param grant_admin_fn fun(user_id: string, app_id: string): boolean, string?
+function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn)
+    local doc = table.deep_copy(assert(center.documents[id], "未找到立项申请"))
+    local accepted = args.approve == true
+    if not doc.pending_create then
+        if doc.last_create and doc.last_create.request_id == args.request_id then
+            assert(doc.last_create.accepted == accepted, "该立项申请已完成审批")
+            return
+        end
+        error("待审立项申请已变更", 0)
+    end
+    assert(doc.pending_create.request_id == args.request_id, "待审立项申请已变更")
+    local pending = doc.pending_create
+    if accepted then
+        local granted, grant_err = grant_admin_fn(pending.applicant_user_id, id)
+        if not granted then
+            retryable_error(grant_err or "授予初始应用管理员权限未完成，请重试")
+        end
+        doc.created = true
+        doc.name = pending.name
+        doc.description = pending.description or ""
+        doc.creator_user_id = pending.applicant_user_id
+        doc.creator_username = pending.applicant_username
+        doc.removed = nil
+        doc.pending_create = nil
+        doc.last_create = {
+            request_id = pending.request_id,
+            accepted = true,
+            reviewer = reviewer,
+            name = pending.name,
+        }
+    else
+        doc.pending_create = nil
+        doc.last_create = {
+            request_id = pending.request_id,
+            accepted = false,
+            reviewer = reviewer,
+            name = pending.name,
+        }
+    end
+    save(center, doc)
+end
+
+---应用来自 app-builder 的不可变 @sha256 测试构建，隔离初始化测试库与测试包，绝不触碰正式槽。
+---@param center app_center.Service
+---@param id string
+---@param report table
+---@param packaged table
+---@param opts { reset?: boolean, updated_by?: string }?
+---@return table
+function AppCatalog.apply_test_build(center, id, report, packaged, opts)
+    assert(not AppCatalog.is_platform_app(id), "平台内置应用不可部署测试槽")
+    local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
+    assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
+    if doc.removed and (doc.database or doc.approved) then
+        retryable_error("下架清理未完成，请重试")
+    end
+    assert(type(packaged) == "table" and type(packaged.image_id) == "string"
+        and packaged.image_id:find("@sha256:", 1, true), "测试槽镜像必须锁定 @sha256 摘要")
     local client = packaged.client and table.deep_copy(packaged.client) or nil
     local deploy = packaged.deploy and table.deep_copy(packaged.deploy) or nil
-    assert(not client or client.name == args.name, "应用包名称与上架申请不一致")
+    assert(not (type(deploy) == "table" and deploy.sandboxes ~= nil), "业务应用禁止声明 sandboxes")
+    local name = (type(report.name) == "string" and report.name ~= "" and report.name)
+        or (client and client.name)
+        or doc.name
+        or (doc.approved and doc.approved.name)
+        or id
+    assert(valid_app_name(name), "应用名称无效")
+    assert(not client or client.name == name, "应用包名称与应用名称不一致")
     if client then client.name = nil end
-    local candidate = {
-        name = args.name,
-        image = args.image,
-        image_id = packaged.image_id,
-        client = client,
-        deploy = deploy,
-    }
-    local doc = table.deep_copy(center.documents[id] or { _id = id })
-    if doc.removed and (doc.database or doc.approved) then retryable_error("下架清理未完成") end
-    if doc.pending then
-        assert(same(doc.pending, candidate), "已有其他待审申请")
-        return doc.pending.request_id
+
+    if type(opts) == "table" and opts.reset == true and doc.test_database then
+        local revoke_code = rpc.call_no_timeout(".database", "revoke", doc.test_database.name)
+        if revoke_code ~= error_code.succ then retryable_error("撤销旧测试库账号未完成，请重试") end
+        local drop_code = rpc.call_no_timeout(".database", "drop_database", doc.test_database.name)
+        if drop_code ~= error_code.succ then retryable_error("删除旧测试库未完成，请重试") end
+        doc.test_database = nil
+        doc.test_registration_key = nil
     end
-    assert(doc.removed or not same(doc.approved, candidate), "此版本已获批准")
+
+    if not doc.test_database then
+        local code, account = rpc.call_no_timeout(".database", "provision", report.build_id, "test")
+        if code ~= error_code.succ then retryable_error("创建测试槽数据库未完成，请重试") end
+        doc.test_database = account
+    end
+    if type(doc.test_registration_key) ~= "string" or #doc.test_registration_key ~= 64 then
+        doc.test_registration_key = crypto.random_hex(32)
+    end
     if client and packaged.stage then
         Packages.commit_stage(config.app_center.client_package_root, id, client.digest, packaged.stage)
         packaged.stage = nil
     end
+    local prev_reset = doc.test_slot and doc.test_slot.reset_revision or 0
+    doc.test_slot = {
+        build_id = report.build_id,
+        name = name,
+        image = report.image,
+        image_id = packaged.image_id,
+        version = (type(report.version) == "string" and report.version ~= "" and report.version)
+            or (client and client.version) or "",
+        client = client,
+        deploy = deploy,
+        updated_by = type(opts) == "table" and opts.updated_by or "",
+        updated_at = os.time(),
+        reset_revision = prev_reset + ((type(opts) == "table" and opts.reset == true) and 1 or 0),
+    }
+    doc.test_desired = true
+    doc.name = doc.name or name
+    save(center, doc)
+    return doc.test_slot
+end
+
+---彻底清理测试槽元数据与测试库（不影响正式槽）。
+---@param center app_center.Service
+---@param id string
+function AppCatalog.purge_test_slot(center, id)
+    local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
+    if doc.test_database then
+        local revoke_code = rpc.call_no_timeout(".database", "revoke", doc.test_database.name)
+        if revoke_code ~= error_code.succ then retryable_error("测试库账号撤销未完成，请重试") end
+        local drop_code = rpc.call_no_timeout(".database", "drop_database", doc.test_database.name)
+        if drop_code ~= error_code.succ then retryable_error("测试库删除未完成，请重试") end
+        doc.test_database = nil
+    end
+    doc.test_slot, doc.test_desired, doc.test_registration_key = nil, nil, nil
+    save(center, doc)
+end
+
+---将测试槽已验证的不可变 @sha256 镜像晋升提交为正式发布待审申请。
+---@param center app_center.Service
+---@param id string
+---@param args { name?: string }?
+---@return string request_id
+function AppCatalog.submit_release(center, id, args)
+    assert(not AppCatalog.is_platform_app(id), "平台内置应用不可通过测试槽提交发布")
+    local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
+    assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
+    if doc.removed and (doc.database or doc.approved) then
+        retryable_error("下架清理未完成，请重试")
+    end
+    local slot = assert(doc.test_slot, "当前没有已部署的测试槽版本可供正式发布")
+    assert(type(slot.image_id) == "string" and slot.image_id:find("@sha256:", 1, true),
+        "测试槽镜像缺少不可变 @sha256 摘要")
+    local name = (type(args) == "table" and type(args.name) == "string" and args.name ~= "" and args.name)
+        or slot.name or doc.name or id
+    assert(valid_app_name(name), "应用名称无效")
+    local candidate = {
+        name = name,
+        image = slot.image,
+        image_id = slot.image_id,
+        client = slot.client and table.deep_copy(slot.client) or nil,
+        deploy = slot.deploy and table.deep_copy(slot.deploy) or nil,
+    }
+    if doc.pending then
+        assert(same(doc.pending, candidate), "已有其他待审正式发布申请")
+        return doc.pending.request_id
+    end
+    assert(doc.removed or not same(doc.approved, candidate), "此版本已正式发布")
     candidate.request_id = crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
     doc.pending = candidate
     save(center, doc)
@@ -279,7 +531,7 @@ function AppCatalog.review(center, id, args, reviewer)
         local next_settings, next_secrets, settings_changed = AppEnvironment.apply_settings(
             pending.deploy, base_settings, base_secrets, args.settings
         )
-        -- 先校验必填项并让 Docker 保留待批主镜像与全部沙盒镜像，再按 request_id 确定性建库，最后一次写回批准与凭据。
+        -- 先校验必填项并确认镜像已锁定摘要，再按 request_id 确定性建库，最后一次写回批准与凭据。
         local sandbox_images = collect_sandbox_images(pending.deploy)
         local retain_extra = #sandbox_images > 0 and { sandbox_images = sandbox_images } or nil
         Deployment.manage({ app_id = doc._id, image = pending.image_id }, "retain", retain_extra)
@@ -305,6 +557,8 @@ function AppCatalog.review(center, id, args, reviewer)
         if settings_changed or not doc.approved or doc.removed then
             doc.settings_revision = (doc.settings_revision or 0) + 1
         end
+        doc.created = true
+        doc.name = doc.name or pending.name
         doc.last = decision(pending, true, reviewer)
         if not doc.approved or doc.removed then doc.desired = true end
         doc.approved, doc.removed, doc.pending = pending, nil, nil

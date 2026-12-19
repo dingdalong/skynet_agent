@@ -905,6 +905,48 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         };
     }
 
+    if (tool.name === "deploy_test_app" && typeof parsed?.app_id === "string") {
+        const prefix =
+            parsed.reset === true ? "重置并部署测试槽" : "部署测试槽";
+        const suffix = parsed.as_admin === false ? "（普通用户视角）" : "";
+        return {
+            ...presentation,
+            node: "测试部署",
+            target: `${prefix} ${parsed.app_id}${suffix}`,
+            detailCode: {
+                title: "测试槽部署参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "get_test_logs" && typeof parsed?.app_id === "string") {
+        return {
+            ...presentation,
+            node: "测试日志",
+            target: `查看测试槽日志 ${parsed.app_id}`,
+            detailCode: {
+                title: "测试日志查询参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "submit_release" && typeof parsed?.app_id === "string") {
+        return {
+            ...presentation,
+            node: "正式发布",
+            target: `提交正式发布 ${parsed.app_id}`,
+            detailCode: {
+                title: "正式发布参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
     if (tool.name === "read_file" && typeof parsed?.path === "string") {
         const startLine =
             typeof parsed.start_line === "number" ? parsed.start_line : null;

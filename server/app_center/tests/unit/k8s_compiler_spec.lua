@@ -192,4 +192,83 @@ describe("k8s_compiler", function()
         assert.are.equal("0.0.0.0/0", ws_np.spec.egress[2].to[1].ipBlock.cidr)
         assert.are.equal(4, #ws_np.spec.egress[2].ports) -- 53/TCP, 53/UDP, 80/TCP, 443/TCP
     end)
+
+    it("编译测试槽隔离资源、平台应用 app-builder 出网与沙盒 platform_web 内部目标", function()
+        local long_app_id = "a" .. string.rep("-b", 31) -- 63 字符上限
+        assert.are.equal(63, #long_app_id)
+        local sub = compiler.test_subdomain(long_app_id, 18788)
+        assert.is_true(#sub <= 63)
+        assert.is_truthy(sub:match("^skynet%-test%-[0-9a-f]+%-18788%.localhost$"))
+
+        local test_env = compiler.runtime_env({
+            app_id = "notes",
+            slot = "test",
+            deploy = { schema = "notes/schema.proto" },
+            database = { host = "mongodb", port = 27017, name = "app_test_1", username = "app_test_1", password = "pw", authdb = "app_credentials" },
+            registration_key = string.rep("c", 64),
+            center_addr = "app-center.skynet-agent-core.svc:18081",
+            app_builder_addr = "app-builder.skynet-agent-core.svc:18095",
+        })
+        assert.are.equal("test", test_env.APP_SLOT)
+        assert.is_nil(test_env.APP_BUILDER_ADDR)
+
+        local test_opts = {
+            project = "skynet-agent",
+            app_id = "notes",
+            slot = "test",
+            image = digest_img,
+            core_namespace = "skynet-agent-core",
+            apps_namespace = "skynet-agent-apps",
+            env = test_env,
+            deploy = { schema = "notes/schema.proto", volume_mount_path = "/data" },
+        }
+        local hash = compiler.app_hash("notes")
+        local test_dep = compiler.deployment(test_opts)
+        assert.are.equal("app-test-" .. hash, test_dep.metadata.name)
+        assert.are.equal("app-test", test_dep.spec.selector.matchLabels["skynet.io/role"])
+        assert.are.equal("test", test_dep.metadata.labels["skynet.io/slot"])
+        assert.are.equal("vol-test-" .. hash, compiler.pvc(test_opts).metadata.name)
+
+        local agent_opts = {
+            project = "skynet-agent",
+            app_id = "agent",
+            image = digest_img,
+            core_namespace = "skynet-agent-core",
+            apps_namespace = "skynet-agent-apps",
+            app_builder_addr = "app-builder.skynet-agent-core.svc:18095",
+            internal_targets = { platform_web = "web-client.skynet-agent-core.svc.cluster.local:18788" },
+            deploy = {
+                schema = "agent/schema.proto",
+                sandboxes = {
+                    max_concurrent = 4,
+                    templates = {
+                        workspace = {
+                            egress = false,
+                            internal_targets = { "platform_web" },
+                        },
+                    },
+                },
+            },
+        }
+        local agent_np = compiler.app_network_policy(agent_opts)
+        local saw_builder = false
+        for _, rule in ipairs(agent_np.spec.egress) do
+            local pod_sel = rule.to[1].podSelector
+            if pod_sel and pod_sel.matchLabels["skynet.io/component"] == "app-builder" then
+                saw_builder = rule.ports[1].port == 18095
+            end
+        end
+        assert.is_true(saw_builder)
+
+        local sb_policies = compiler.sandbox_network_policies(agent_opts)
+        assert.are.equal(1, #sb_policies)
+        local saw_web = false
+        for _, rule in ipairs(sb_policies[1].spec.egress) do
+            local pod_sel = rule.to[1].podSelector
+            if pod_sel and pod_sel.matchLabels["skynet.io/component"] == "web-client" then
+                saw_web = rule.ports[1].port == 18788
+            end
+        end
+        assert.is_true(saw_web)
+    end)
 end)

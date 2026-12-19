@@ -24,8 +24,9 @@ function Nodes.key(create)
     return key
 end
 
-function Nodes.application(id, endpoint, reset)
-    local name = "app-" .. id
+function Nodes.application(id, endpoint, reset, slot)
+    local prefix = slot == "test" and "app-test-" or "app-"
+    local name = prefix .. id
     cluster.reload({ [name] = endpoint })
     local sender = skynet.call(skynet.uniqueservice("clusterd"), "lua", "sender", name)
     if reset then

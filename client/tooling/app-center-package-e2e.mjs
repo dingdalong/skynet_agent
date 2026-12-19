@@ -1,21 +1,25 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+    appendFile,
+    mkdir,
+    mkdtemp,
+    rm,
+    symlink,
+    writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 export async function verifyClientPackages({
-    project,
     coreNs,
-    registry,
-    pushRegistry,
-    echoBasePush,
-    docker,
     kctl,
     mongo,
-    submit,
+    packEchoBundle,
+    deployTestBundle,
+    submitRelease,
     review,
     request,
     withAccount,
@@ -23,18 +27,6 @@ export async function verifyClientPackages({
 }) {
     const chunkBytes = 192 * 1024;
     const dir = await mkdtemp(join(tmpdir(), "skynet-package-e2e-"));
-    const pushedTags = [];
-    const image = async (name, base, instructions, context = "-") => {
-        const pushTag = `${pushRegistry}/${project}-echo:client-${name}`;
-        const pullRef = `${registry}/${project}-echo:client-${name}`;
-        pushedTags.push(pushTag);
-        const args = context === "-" ? ["-"] : ["-f", "-", context];
-        const build = docker("build", "-t", pushTag, ...args);
-        build.child.stdin.end(`FROM ${base}\n${instructions}\n`);
-        await build;
-        await docker("push", pushTag);
-        return pullRef;
-    };
     const ask = async (name, fields) => (await request(name, fields)).body;
     const directory = async (send = ask) => {
         const catalog = [];
@@ -62,7 +54,7 @@ export async function verifyClientPackages({
             offset,
             max_bytes: chunkBytes,
         });
-    // crane 导出失败后不能残留 .stage- 或 .export- 暂存目录。
+    // 构建器与 crane 导出失败后不能残留 .stage- / .export- / .archive- 暂存目录。
     const leftovers = async () => {
         const result = await kctl(
             "-n",
@@ -106,31 +98,56 @@ export async function verifyClientPackages({
         };
         const manifestBytes = Buffer.from(JSON.stringify(manifest));
         const digest = sha(manifestBytes);
-        await mkdir(join(dir, "client/ui"), { recursive: true });
+        const clientDir = join(dir, "client");
+        await mkdir(join(clientDir, "ui"), { recursive: true });
         await Promise.all(
             Object.entries({ "manifest.json": manifestBytes, ...files }).map(
-                ([path, bytes]) => writeFile(join(dir, "client", path), bytes),
+                ([path, bytes]) => writeFile(join(clientDir, path), bytes),
             ),
         );
-        const validPush = `${pushRegistry}/${project}-echo:client-valid`;
-        const valid = await image(
-            "valid",
-            echoBasePush,
-            "COPY client /opt/skynet/client",
-            dir,
-        );
-        // 全部 14 项包校验规则已由 app_center/platform_sdk 单元测试覆全；
-        // K8s E2E 保留代表性非法包，分别验证真实 crane 拒绝（符号链接）与解包后校验拒绝（摘要篡改）及暂存目录零残留。
-        for (const [name, invalid] of [
-            ["digest", "RUN printf changed >> /opt/skynet/client/runtime.js"],
-            ["link", "RUN ln -s runtime.js /opt/skynet/client/link.js"],
-        ]) {
-            const ref = await image(name, validPush, invalid);
-            await assert.rejects(submit("echo", "Echo", ref), name);
-            assert.deepEqual(await leftovers(), []);
-        }
 
-        const pending = await submit("echo", "Echo", valid);
+        // 全部包校验规则已由 app_builder/app_center/platform_sdk 单元测试覆全；
+        // K8s E2E 经真实 app-builder 验证代表性非法包（摘要篡改、符号链接）被拒绝且暂存目录零残留。
+        const tamperedBundle = await packEchoBundle({
+            version: "1.0.1",
+            clientDir,
+            mutateBundleDir: async (stage) => {
+                await appendFile(
+                    join(stage, "client/runtime.js"),
+                    Buffer.from("changed"),
+                );
+            },
+        });
+        await assert.rejects(
+            () => deployTestBundle("echo", "Echo", tamperedBundle),
+            /摘要不匹配|client/,
+            "摘要篡改的客户端包必须被构建器拒绝",
+        );
+        assert.deepEqual(await leftovers(), []);
+
+        const symlinkBundle = await packEchoBundle({
+            version: "1.0.1",
+            clientDir,
+            mutateBundleDir: async (stage) => {
+                await symlink("runtime.js", join(stage, "client/link.js"));
+            },
+        });
+        await assert.rejects(
+            () => deployTestBundle("echo", "Echo", symlinkBundle),
+            /符号链接/,
+            "含符号链接的产物归档必须被构建器拒绝",
+        );
+        assert.deepEqual(await leftovers(), []);
+
+        const validBundle = await packEchoBundle({
+            version: "1.0.1",
+            clientDir,
+        });
+        const deployed = await deployTestBundle("echo", "Echo", validBundle);
+        assert.equal(deployed.status, "running");
+        assert.deepEqual(await leftovers(), []);
+
+        const pending = await submitRelease("echo", "Echo");
         assert.deepEqual(await leftovers(), []);
         assert.equal(
             (await directory()).services.find((item) => item.app_id === "echo")
@@ -214,11 +231,9 @@ export async function verifyClientPackages({
             );
         });
         console.log(
-            "K8s crane 客户端包校验、重启保留、64 KiB 目录分页与分块下载通过",
+            "K8s App Builder + crane 客户端包校验、重启保留、64 KiB 目录分页与分块下载通过",
         );
     } finally {
         await rm(dir, { recursive: true, force: true });
-        for (const tag of pushedTags.reverse())
-            await docker("image", "rm", tag).catch(() => {});
     }
 }

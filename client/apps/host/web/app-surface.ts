@@ -371,7 +371,52 @@ export class AppSurface {
                 void this.channel
                     .call("app", { leaseId: this.#lease, kind, input })
                     .then(
-                        (value) => reply(value),
+                        (value) => {
+                            if (
+                                kind === "apps.openTest" &&
+                                value &&
+                                typeof value === "object" &&
+                                "__hostOpenUrl" in value &&
+                                typeof (value as { __hostOpenUrl?: unknown })
+                                    .__hostOpenUrl === "string"
+                            ) {
+                                const url = (value as { __hostOpenUrl: string })
+                                    .__hostOpenUrl;
+                                try {
+                                    const parsed = new URL(url);
+                                    if (
+                                        (parsed.protocol !== "http:" &&
+                                            parsed.protocol !== "https:") ||
+                                        !/^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$/i.test(
+                                            parsed.hostname,
+                                        )
+                                    ) {
+                                        reply(null, "无效的测试子域链接");
+                                        return;
+                                    }
+                                    const opened = window.open(url, "_blank");
+                                    if (!opened) {
+                                        reply(
+                                            null,
+                                            "浏览器拦截了新标签页弹窗，请允许此站点弹出窗口后重试",
+                                        );
+                                        return;
+                                    }
+                                    try {
+                                        opened.opener = null;
+                                    } catch {
+                                        // 忽略跨源窗口清理 opener 时的受限异常
+                                    }
+                                    // 票据与 URL 仅由宿主消费，不回传给子应用 iframe。
+                                    reply({});
+                                    return;
+                                } catch {
+                                    reply(null, "无效的测试子域链接");
+                                    return;
+                                }
+                            }
+                            reply(value);
+                        },
                         (error: unknown) =>
                             reply(
                                 null,

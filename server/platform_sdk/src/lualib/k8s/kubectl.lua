@@ -155,4 +155,31 @@ function M.spawn_exec(namespace, pod, container, cmd_argv, opts)
     })
 end
 
+---读取指定 Pod 最近尾部日志（调用方须自行校验 Pod 名称与安全边界）。
+---@param namespace string
+---@param pod string
+---@param opts table?
+---@return boolean ok, string stdout, string stderr
+function M.logs(namespace, pod, opts)
+    opts = opts or {}
+    assert(type(namespace) == "string" and namespace ~= "", "缺少命名空间")
+    assert(type(pod) == "string" and pod ~= "", "缺少 Pod 名称")
+    local args = { "-n", namespace, "logs", pod }
+    if opts.container and opts.container ~= "" then
+        args[#args + 1] = "-c"
+        args[#args + 1] = opts.container
+    end
+    if opts.tail ~= nil then
+        args[#args + 1] = "--tail=" .. tostring(opts.tail)
+    end
+    if opts.limit_bytes ~= nil then
+        args[#args + 1] = "--limit-bytes=" .. tostring(opts.limit_bytes)
+    end
+    if opts.timestamps then
+        args[#args + 1] = "--timestamps"
+    end
+    local ok, stdout, stderr = M.run(args, opts)
+    return ok, stdout, stderr
+end
+
 return M

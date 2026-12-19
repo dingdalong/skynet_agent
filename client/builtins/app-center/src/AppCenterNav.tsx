@@ -83,12 +83,13 @@ function renderNavSections({
     NavSharedProps,
     "page" | "administrator" | "updates" | "pending" | "onNavigate"
 >) {
-    const choices = tabs.filter(
-        (item) => item.id !== "services" || administrator,
-    );
     const count = (id: StorePage) => {
         const number =
-            id === "installed" ? updates : id === "services" ? pending : 0;
+            id === "installed"
+                ? updates
+                : id === "services" && administrator
+                  ? pending
+                  : 0;
         return number > 0 ? (
             <Badge
                 label={number > 99 ? "99+" : number.toLocaleString("zh-CN")}
@@ -110,11 +111,11 @@ function renderNavSections({
     return (
         <>
             <SideNavSection title="应用">
-                {choices.filter((entry) => entry.id !== "services").map(item)}
+                {tabs.filter((entry) => entry.id !== "services").map(item)}
             </SideNavSection>
-            {administrator && (
-                <SideNavSection title="管理">{item(tabs[2])}</SideNavSection>
-            )}
+            <SideNavSection title={administrator ? "管理" : "开发与服务"}>
+                {item(tabs[2])}
+            </SideNavSection>
         </>
     );
 }

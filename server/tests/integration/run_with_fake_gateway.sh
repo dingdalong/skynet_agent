@@ -69,7 +69,7 @@ ln -s "$server_root/skynet_base" "$temp_dir/server/skynet_base"
 ln -s "$server_root/platform_sdk" "$temp_dir/server/platform_sdk"
 ln -s "$server_root/gateway" "$temp_dir/server/gateway"
 ln -s "$server_root/agent" "$temp_dir/server/agent"
-for entry in src etc luaclib tests VERSION appctl; do
+for entry in src etc luaclib tests VERSION; do
     ln -s "$server_root/app_center/$entry" "$temp_dir/server/app_center/$entry"
 done
 cp "$server_root/tests/integration/native_container.sh" "$temp_dir/server/app_center/deploy/k8s_deployer.lua"
@@ -167,6 +167,12 @@ export CLUSTER_KEY_FILE="$temp_dir/cluster.key"
 export CLIENT_PACKAGE_ROOT="$temp_dir/client-packages"
 export FIXTURE_DIR="$temp_dir"
 
+if [ "$probe" = service_control_probe ]; then
+    export APP_CENTER_PLATFORM_APPS='[{"app_id":"agent","name":"Agent","image":"fixture"},{"app_id":"echo","name":"Echo","image":"fixture"}]'
+else
+    export APP_CENTER_PLATFORM_APPS='[{"app_id":"agent","name":"Agent","image":"fixture"}]'
+fi
+
 start_center() {
     rm -f "$temp_dir/ctrl-center/skynet-ready"
     (cd "$temp_dir/server/app_center" && NODE_CONTROL_DIR="$temp_dir/ctrl-center" \
@@ -181,16 +187,6 @@ start_center() {
     done
 }
 start_center
-
-agent_request=$(printf '%s\0' agent Agent fixture |
-    (cd "$temp_dir/server/app_center" && ../skynet_base/3rd/skynet/skynet etc/config.submit))
-export AGENT_TEST_REQUEST_ID="$agent_request"
-
-if [ "$probe" = service_control_probe ]; then
-    echo_request=$(printf '%s\0' echo Echo fixture |
-        (cd "$temp_dir/server/app_center" && ../skynet_base/3rd/skynet/skynet etc/config.submit))
-    export ECHO_TEST_REQUEST_ID="$echo_request"
-fi
 
 start_gateway() {
     (cd "$temp_dir/server/gateway" && NODE_CONTROL_DIR="$temp_dir/ctrl-gateway" \
@@ -212,7 +208,7 @@ wait_for_gateway() {
     printf '%s\n' "Agent 网关未在预期时间内启动" >&2
     return 1
 }
-wait_for_gateway approve_agent
+wait_for_gateway bootstrap_admin
 wait_for_gateway
 AGENT_WS_URL="$gateway_url" AGENT_TEST_SERVER_LOG="$server_log" \
     "$server_root/tests/integration/run_probe.sh" agent_gateway_probe configure_fixture

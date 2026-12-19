@@ -49,6 +49,24 @@ message AppCenterVersion {
   AppCenterClientPackage client = 7;
   AppCenterDeploySummary deploy = 8;
 }
+message AppCenterCreatePending {
+  string request_id = 1;
+  string name = 2;
+  string description = 3;
+  string applicant_user_id = 4;
+  string applicant_username = 5;
+}
+message AppCenterTestSlot {
+  string image = 1;
+  string image_id = 2;
+  string version = 3;
+  bool enabled = 4;
+  uint32 instances = 5;
+  string transition = 6;
+  AppCenterClientPackage client = 7;
+  AppCenterDeploySummary deploy = 8;
+  string updated_by = 9;
+}
 message AppCenterService {
   string app_id = 1;
   string name = 2;
@@ -62,6 +80,11 @@ message AppCenterService {
   bool desired = 10;
   bool can_set_enabled = 11;
   repeated AppCenterSettingValue settings = 12;
+  AppCenterCreatePending pending_create = 13;
+  AppCenterTestSlot test_slot = 14;
+  string description = 15;
+  bool is_app_admin = 16;
+  bool created = 17;
 }
 message AppCenterCatalogEntry {
   string app_id = 1;
@@ -69,6 +92,7 @@ message AppCenterCatalogEntry {
   bool online = 3;
   string version = 4;
   AppCenterClientPackage client = 5;
+  bool is_test = 6;
 }
 message AppCenterListRes {
   int32 ret = 1;
@@ -77,6 +101,42 @@ message AppCenterListRes {
   repeated AppCenterService services = 4;
   bool administrator = 5;
   string next_app_id = 6;
+}
+message AppCenterCreateAppReq {
+  string app_id = 1;
+  string name = 2;
+  string description = 3;
+}
+message AppCenterCreateAppRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string request_id = 3;
+  bool auto_approved = 4;
+}
+message AppCenterReviewCreateReq {
+  string app_id = 1;
+  string request_id = 2;
+  bool approve = 3;
+}
+message AppCenterReviewCreateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+message AppCenterOpenTestReq {
+  string app_id = 1;
+  bool as_admin = 2;
+}
+message AppCenterOpenTestRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string test_url = 3;
+}
+message AppCenterRemoveTestReq {
+  string app_id = 1;
+}
+message AppCenterRemoveTestRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
 }
 message AppCenterClientPackageFileReq {
   string app_id = 1;

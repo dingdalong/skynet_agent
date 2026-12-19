@@ -19,6 +19,8 @@ import {
     StatusDot,
     Text,
     TextInput,
+    ToggleButton,
+    ToggleButtonGroup,
     VStack,
     useToast,
 } from "@astryxdesign/core";
@@ -277,14 +279,21 @@ function buildSettingInputs(
 
 export function ServiceDetailDrawer({
     service,
+    administrator,
+    iosPlatform,
     busy,
     onClose,
     onToggleEnabled,
     onReview,
+    onReviewCreate,
+    onOpenTest,
+    onRemoveTest,
     onSaveSettings,
     onRequestRemove,
 }: {
     service: Service | null;
+    administrator: boolean;
+    iosPlatform: boolean;
     busy: boolean;
     onClose: () => void;
     onToggleEnabled: (service: Service, enable: boolean) => void;
@@ -293,10 +302,14 @@ export function ServiceDetailDrawer({
         approve: boolean,
         settings?: SettingInput[],
     ) => void;
+    onReviewCreate: (service: Service, approve: boolean) => void;
+    onOpenTest: (service: Service, asAdmin: boolean) => void;
+    onRemoveTest: (service: Service) => void;
     onSaveSettings: (service: Service, settings: SettingInput[]) => void;
     onRequestRemove: (service: Service) => void;
 }) {
     const [cached, setCached] = useState<Service | null>(service);
+    const [testRole, setTestRole] = useState<"admin" | "user">("admin");
     useEffect(() => {
         if (service) setCached(service);
     }, [service]);
@@ -394,6 +407,266 @@ export function ServiceDetailDrawer({
                                         title={status.label}
                                         description={status.description}
                                     />
+                                )}
+
+                                {active.pending_create && (
+                                    <Card variant="muted" padding={4}>
+                                        <VStack gap={3}>
+                                            <HStack
+                                                hAlign="between"
+                                                vAlign="center"
+                                                gap={2}
+                                                wrap="wrap"
+                                            >
+                                                <Heading level={3}>
+                                                    新建应用立项申请
+                                                </Heading>
+                                                <Badge
+                                                    variant="warning"
+                                                    label="待审批"
+                                                />
+                                            </HStack>
+                                            <MetadataList data-selectable="true">
+                                                <MetadataListItem label="应用名称">
+                                                    {active.pending_create.name}
+                                                </MetadataListItem>
+                                                <MetadataListItem label="申请人">
+                                                    {active.pending_create
+                                                        .applicant_username ||
+                                                        "—"}
+                                                </MetadataListItem>
+                                                {active.pending_create
+                                                    .description && (
+                                                    <MetadataListItem label="应用简介">
+                                                        {
+                                                            active
+                                                                .pending_create
+                                                                .description
+                                                        }
+                                                    </MetadataListItem>
+                                                )}
+                                                <MetadataListItem label="申请编号">
+                                                    <CopyableValue
+                                                        value={
+                                                            active
+                                                                .pending_create
+                                                                .request_id
+                                                        }
+                                                        copyLabel="申请编号"
+                                                        toastLabel="申请编号"
+                                                    />
+                                                </MetadataListItem>
+                                            </MetadataList>
+                                            {administrator && (
+                                                <HStack gap={2} hAlign="end">
+                                                    <Button
+                                                        label="拒绝立项"
+                                                        variant="secondary"
+                                                        isDisabled={busy}
+                                                        onClick={() =>
+                                                            onReviewCreate(
+                                                                active,
+                                                                false,
+                                                            )
+                                                        }
+                                                    />
+                                                    <Button
+                                                        label="批准立项"
+                                                        variant="primary"
+                                                        isLoading={busy}
+                                                        isDisabled={busy}
+                                                        onClick={() =>
+                                                            onReviewCreate(
+                                                                active,
+                                                                true,
+                                                            )
+                                                        }
+                                                    />
+                                                </HStack>
+                                            )}
+                                        </VStack>
+                                    </Card>
+                                )}
+
+                                {active.test_slot && (
+                                    <Card variant="muted" padding={4}>
+                                        <VStack gap={3} width="100%">
+                                            <HStack
+                                                hAlign="between"
+                                                vAlign="center"
+                                                gap={2}
+                                                wrap="wrap"
+                                            >
+                                                <Heading level={3}>
+                                                    隔离测试槽
+                                                </Heading>
+                                                <Badge
+                                                    variant={
+                                                        active.test_slot.enabled
+                                                            ? "success"
+                                                            : "warning"
+                                                    }
+                                                    label={
+                                                        active.test_slot.enabled
+                                                            ? "运行中"
+                                                            : "启动中/未就绪"
+                                                    }
+                                                />
+                                            </HStack>
+                                            <MetadataList data-selectable="true">
+                                                {active.test_slot.version && (
+                                                    <MetadataListItem label="测试版本">
+                                                        {
+                                                            active.test_slot
+                                                                .version
+                                                        }
+                                                    </MetadataListItem>
+                                                )}
+                                                <MetadataListItem label="测试实例">
+                                                    <Text hasTabularNumbers>
+                                                        {active.test_slot.instances.toLocaleString(
+                                                            "zh-CN",
+                                                        )}{" "}
+                                                        个
+                                                    </Text>
+                                                </MetadataListItem>
+                                                <MetadataListItem label="测试镜像">
+                                                    <CopyableValue
+                                                        value={
+                                                            active.test_slot
+                                                                .image
+                                                        }
+                                                        copyLabel="测试镜像"
+                                                        toastLabel="镜像地址"
+                                                    />
+                                                </MetadataListItem>
+                                                <MetadataListItem label="镜像摘要">
+                                                    <CopyableValue
+                                                        value={
+                                                            active.test_slot
+                                                                .image_id
+                                                        }
+                                                        copyLabel="镜像摘要"
+                                                        toastLabel="镜像摘要"
+                                                    />
+                                                </MetadataListItem>
+                                                {active.test_slot
+                                                    .updated_by && (
+                                                    <MetadataListItem label="最近部署人">
+                                                        {
+                                                            active.test_slot
+                                                                .updated_by
+                                                        }
+                                                    </MetadataListItem>
+                                                )}
+                                                <DeployInfo
+                                                    deploy={
+                                                        active.test_slot.deploy
+                                                    }
+                                                />
+                                                <PackageInfo
+                                                    client={
+                                                        active.test_slot.client
+                                                    }
+                                                />
+                                            </MetadataList>
+                                            {(administrator ||
+                                                active.is_app_admin) && (
+                                                <VStack gap={2} width="100%">
+                                                    {iosPlatform ? (
+                                                        <Text
+                                                            type="supporting"
+                                                            color="secondary"
+                                                        >
+                                                            iOS
+                                                            暂不支持直接打开独立测试版，请在
+                                                            Web 或 macOS
+                                                            客户端打开测试子域标签页复核。
+                                                        </Text>
+                                                    ) : (
+                                                        <>
+                                                            <HStack
+                                                                gap={2}
+                                                                vAlign="center"
+                                                                hAlign="between"
+                                                                wrap="wrap"
+                                                                width="100%"
+                                                            >
+                                                                <ToggleButtonGroup
+                                                                    label="测试版打开视角"
+                                                                    value={
+                                                                        testRole
+                                                                    }
+                                                                    onChange={(
+                                                                        val,
+                                                                    ) =>
+                                                                        setTestRole(
+                                                                            val ===
+                                                                                "user"
+                                                                                ? "user"
+                                                                                : "admin",
+                                                                        )
+                                                                    }
+                                                                >
+                                                                    <ToggleButton
+                                                                        value="admin"
+                                                                        label="管理员视角"
+                                                                        size="sm"
+                                                                    />
+                                                                    <ToggleButton
+                                                                        value="user"
+                                                                        label="普通用户视角"
+                                                                        size="sm"
+                                                                    />
+                                                                </ToggleButtonGroup>
+                                                                <Button
+                                                                    label="打开测试版"
+                                                                    variant="primary"
+                                                                    size="sm"
+                                                                    isLoading={
+                                                                        busy
+                                                                    }
+                                                                    isDisabled={
+                                                                        busy
+                                                                    }
+                                                                    onClick={() =>
+                                                                        onOpenTest(
+                                                                            active,
+                                                                            testRole ===
+                                                                                "admin",
+                                                                        )
+                                                                    }
+                                                                />
+                                                            </HStack>
+                                                            <Text
+                                                                type="supporting"
+                                                                color="secondary"
+                                                            >
+                                                                现签一次性测试票据并在独立测试子域打开，不顶掉当前主登录。连接远端服务时需先转发本地
+                                                                Web 端口。
+                                                            </Text>
+                                                        </>
+                                                    )}
+                                                    <HStack
+                                                        hAlign="end"
+                                                        width="100%"
+                                                    >
+                                                        <Button
+                                                            label="清理测试槽"
+                                                            variant="destructive"
+                                                            size="sm"
+                                                            isDisabled={busy}
+                                                            onClick={() =>
+                                                                onRemoveTest(
+                                                                    active,
+                                                                )
+                                                            }
+                                                        />
+                                                    </HStack>
+                                                </VStack>
+                                            )}
+                                        </VStack>
+                                    </Card>
                                 )}
 
                                 {active.pending && (
@@ -501,37 +774,42 @@ export function ServiceDetailDrawer({
                                                     )}
                                                 </VStack>
                                             )}
-                                            <HStack gap={2} hAlign="end">
-                                                <Button
-                                                    label="拒绝"
-                                                    variant="secondary"
-                                                    isDisabled={busy}
-                                                    onClick={() =>
-                                                        onReview(active, false)
-                                                    }
-                                                />
-                                                <Button
-                                                    label="批准"
-                                                    variant="primary"
-                                                    isLoading={busy}
-                                                    isDisabled={
-                                                        busy ||
-                                                        pendingMissing.length >
-                                                            0
-                                                    }
-                                                    onClick={() =>
-                                                        onReview(
-                                                            active,
-                                                            true,
-                                                            buildSettingInputs(
-                                                                pendingDefs,
-                                                                reviewDrafts,
-                                                                {},
-                                                            ),
-                                                        )
-                                                    }
-                                                />
-                                            </HStack>
+                                            {administrator && (
+                                                <HStack gap={2} hAlign="end">
+                                                    <Button
+                                                        label="拒绝"
+                                                        variant="secondary"
+                                                        isDisabled={busy}
+                                                        onClick={() =>
+                                                            onReview(
+                                                                active,
+                                                                false,
+                                                            )
+                                                        }
+                                                    />
+                                                    <Button
+                                                        label="批准"
+                                                        variant="primary"
+                                                        isLoading={busy}
+                                                        isDisabled={
+                                                            busy ||
+                                                            pendingMissing.length >
+                                                                0
+                                                        }
+                                                        onClick={() =>
+                                                            onReview(
+                                                                active,
+                                                                true,
+                                                                buildSettingInputs(
+                                                                    pendingDefs,
+                                                                    reviewDrafts,
+                                                                    {},
+                                                                ),
+                                                            )
+                                                        }
+                                                    />
+                                                </HStack>
+                                            )}
                                         </VStack>
                                     </Card>
                                 )}
@@ -584,102 +862,113 @@ export function ServiceDetailDrawer({
                                     </MetadataListItem>
                                 </MetadataList>
 
-                                {active.approved && approvedDefs.length > 0 && (
-                                    <Card padding={4}>
-                                        <VStack gap={3} width="100%">
-                                            <Heading level={3}>
-                                                运行参数
-                                            </Heading>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                保存参数后，运行中的服务将自动重启以使新配置生效。
-                                            </Text>
-                                            {approvedDefs.map((def) => (
-                                                <SettingField
-                                                    key={def.key}
-                                                    def={def}
-                                                    saved={savedByKey.get(
-                                                        def.key,
-                                                    )}
-                                                    draft={editDrafts[def.key]}
-                                                    cleared={
-                                                        editClears[def.key]
-                                                    }
-                                                    disabled={
-                                                        busy || status.changing
-                                                    }
-                                                    onChange={(value) => {
-                                                        setEditClears(
-                                                            (prev) => ({
-                                                                ...prev,
-                                                                [def.key]: false,
-                                                            }),
-                                                        );
-                                                        setEditDrafts(
-                                                            (prev) => ({
-                                                                ...prev,
-                                                                [def.key]:
-                                                                    value,
-                                                            }),
-                                                        );
-                                                    }}
-                                                    onToggleClear={() => {
-                                                        setEditClears(
-                                                            (prev) => ({
-                                                                ...prev,
-                                                                [def.key]:
-                                                                    !prev[
-                                                                        def.key
-                                                                    ],
-                                                            }),
-                                                        );
-                                                        setEditDrafts(
-                                                            (prev) => {
-                                                                const next = {
+                                {administrator &&
+                                    active.approved &&
+                                    approvedDefs.length > 0 && (
+                                        <Card padding={4}>
+                                            <VStack gap={3} width="100%">
+                                                <Heading level={3}>
+                                                    运行参数
+                                                </Heading>
+                                                <Text
+                                                    type="supporting"
+                                                    color="secondary"
+                                                >
+                                                    保存参数后，运行中的服务将自动重启以使新配置生效。
+                                                </Text>
+                                                {approvedDefs.map((def) => (
+                                                    <SettingField
+                                                        key={def.key}
+                                                        def={def}
+                                                        saved={savedByKey.get(
+                                                            def.key,
+                                                        )}
+                                                        draft={
+                                                            editDrafts[def.key]
+                                                        }
+                                                        cleared={
+                                                            editClears[def.key]
+                                                        }
+                                                        disabled={
+                                                            busy ||
+                                                            status.changing
+                                                        }
+                                                        onChange={(value) => {
+                                                            setEditClears(
+                                                                (prev) => ({
                                                                     ...prev,
-                                                                };
-                                                                delete next[
-                                                                    def.key
-                                                                ];
-                                                                return next;
-                                                            },
-                                                        );
-                                                    }}
-                                                />
-                                            ))}
-                                            {editMissing.length > 0 && (
-                                                <Banner
-                                                    status="warning"
-                                                    container="card"
-                                                    title="必填参数不能为空"
-                                                    description={`请填写：${editMissing.map((item) => item.title || item.key).join("、")}`}
-                                                />
-                                            )}
-                                            <HStack hAlign="end" width="100%">
-                                                <Button
-                                                    label="保存参数"
-                                                    variant="primary"
-                                                    isLoading={busy}
-                                                    isDisabled={
-                                                        busy ||
-                                                        status.changing ||
-                                                        editInputs.length ===
-                                                            0 ||
-                                                        editMissing.length > 0
-                                                    }
-                                                    onClick={() =>
-                                                        onSaveSettings(
-                                                            active,
-                                                            editInputs,
-                                                        )
-                                                    }
-                                                />
-                                            </HStack>
-                                        </VStack>
-                                    </Card>
-                                )}
+                                                                    [def.key]: false,
+                                                                }),
+                                                            );
+                                                            setEditDrafts(
+                                                                (prev) => ({
+                                                                    ...prev,
+                                                                    [def.key]:
+                                                                        value,
+                                                                }),
+                                                            );
+                                                        }}
+                                                        onToggleClear={() => {
+                                                            setEditClears(
+                                                                (prev) => ({
+                                                                    ...prev,
+                                                                    [def.key]:
+                                                                        !prev[
+                                                                            def
+                                                                                .key
+                                                                        ],
+                                                                }),
+                                                            );
+                                                            setEditDrafts(
+                                                                (prev) => {
+                                                                    const next =
+                                                                        {
+                                                                            ...prev,
+                                                                        };
+                                                                    delete next[
+                                                                        def.key
+                                                                    ];
+                                                                    return next;
+                                                                },
+                                                            );
+                                                        }}
+                                                    />
+                                                ))}
+                                                {editMissing.length > 0 && (
+                                                    <Banner
+                                                        status="warning"
+                                                        container="card"
+                                                        title="必填参数不能为空"
+                                                        description={`请填写：${editMissing.map((item) => item.title || item.key).join("、")}`}
+                                                    />
+                                                )}
+                                                <HStack
+                                                    hAlign="end"
+                                                    width="100%"
+                                                >
+                                                    <Button
+                                                        label="保存参数"
+                                                        variant="primary"
+                                                        isLoading={busy}
+                                                        isDisabled={
+                                                            busy ||
+                                                            status.changing ||
+                                                            editInputs.length ===
+                                                                0 ||
+                                                            editMissing.length >
+                                                                0
+                                                        }
+                                                        onClick={() =>
+                                                            onSaveSettings(
+                                                                active,
+                                                                editInputs,
+                                                            )
+                                                        }
+                                                    />
+                                                </HStack>
+                                            </VStack>
+                                        </Card>
+                                    )}
 
                                 {active.approved && (
                                     <MetadataList
@@ -768,21 +1057,24 @@ export function ServiceDetailDrawer({
                                 wrap="wrap"
                             >
                                 <HStack gap={2} vAlign="center">
-                                    {active.can_set_enabled && (
-                                        <Button
-                                            label={status.toggleLabel}
-                                            variant="secondary"
-                                            isLoading={busy}
-                                            isDisabled={busy || status.changing}
-                                            onClick={() =>
-                                                onToggleEnabled(
-                                                    active,
-                                                    status.nextEnabled,
-                                                )
-                                            }
-                                        />
-                                    )}
-                                    {active.approved && (
+                                    {administrator &&
+                                        active.can_set_enabled && (
+                                            <Button
+                                                label={status.toggleLabel}
+                                                variant="secondary"
+                                                isLoading={busy}
+                                                isDisabled={
+                                                    busy || status.changing
+                                                }
+                                                onClick={() =>
+                                                    onToggleEnabled(
+                                                        active,
+                                                        status.nextEnabled,
+                                                    )
+                                                }
+                                            />
+                                        )}
+                                    {administrator && active.approved && (
                                         <Button
                                             label="下架"
                                             variant="destructive"

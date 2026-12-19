@@ -36,6 +36,7 @@ const hostTransaction = new Set([
     "apps.remove",
     "app-center.set",
     "app-center.remove",
+    "app-center.removeTest",
     "app-center.settingsSet",
 ]);
 // 页面等待略长于宿主上限（目录 45s、审批 120s），避免宿主尚未返回前页面抢先报超时。
@@ -139,6 +140,8 @@ export const app = {
         }),
     remove: (appId: string) => request("apps.remove", { appId }),
     open: (appId: string) => request("apps.open", { appId }),
+    openTest: (appId: string, asAdmin = true) =>
+        request("apps.openTest", { appId, asAdmin }),
     cancelTask: (taskId: string) => request("task.cancel", { taskId }),
 };
 

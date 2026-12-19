@@ -10,6 +10,7 @@
                   "fields": {
                     "app_id": { "id": 1, "type": "string" },
                     "client": { "id": 5, "type": "AppCenterClientPackage" },
+                    "is_test": { "id": 6, "type": "bool" },
                     "name": { "id": 2, "type": "string" },
                     "online": { "id": 3, "type": "bool" },
                     "version": { "id": 4, "type": "string" }
@@ -57,6 +58,30 @@
                     "size": { "id": 4, "type": "uint64" }
                   }
                 },
+                "AppCenterCreateAppReq": {
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "description": { "id": 3, "type": "string" },
+                    "name": { "id": 2, "type": "string" }
+                  }
+                },
+                "AppCenterCreateAppRes": {
+                  "fields": {
+                    "auto_approved": { "id": 4, "type": "bool" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "request_id": { "id": 3, "type": "string" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AppCenterCreatePending": {
+                  "fields": {
+                    "applicant_user_id": { "id": 4, "type": "string" },
+                    "applicant_username": { "id": 5, "type": "string" },
+                    "description": { "id": 3, "type": "string" },
+                    "name": { "id": 2, "type": "string" },
+                    "request_id": { "id": 1, "type": "string" }
+                  }
+                },
                 "AppCenterDeploySummary": {
                   "fields": {
                     "egress": { "id": 2, "type": "bool" },
@@ -90,10 +115,45 @@
                     }
                   }
                 },
+                "AppCenterOpenTestReq": {
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "as_admin": { "id": 2, "type": "bool" }
+                  }
+                },
+                "AppCenterOpenTestRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "test_url": { "id": 3, "type": "string" }
+                  }
+                },
                 "AppCenterRemoveReq": {
                   "fields": { "app_id": { "id": 1, "type": "string" } }
                 },
                 "AppCenterRemoveRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AppCenterRemoveTestReq": {
+                  "fields": { "app_id": { "id": 1, "type": "string" } }
+                },
+                "AppCenterRemoveTestRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AppCenterReviewCreateReq": {
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "approve": { "id": 3, "type": "bool" },
+                    "request_id": { "id": 2, "type": "string" }
+                  }
+                },
+                "AppCenterReviewCreateRes": {
                   "fields": {
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "ret": { "id": 1, "type": "int32" }
@@ -122,17 +182,25 @@
                     "app_id": { "id": 1, "type": "string" },
                     "approved": { "id": 7, "type": "AppCenterVersion" },
                     "can_set_enabled": { "id": 11, "type": "bool" },
+                    "created": { "id": 17, "type": "bool" },
+                    "description": { "id": 15, "type": "string" },
                     "desired": { "id": 10, "type": "bool" },
                     "enabled": { "id": 5, "type": "bool" },
                     "instances": { "id": 4, "type": "uint32" },
+                    "is_app_admin": { "id": 16, "type": "bool" },
                     "last": { "id": 9, "type": "AppCenterVersion" },
                     "name": { "id": 2, "type": "string" },
                     "pending": { "id": 8, "type": "AppCenterVersion" },
+                    "pending_create": {
+                      "id": 13,
+                      "type": "AppCenterCreatePending"
+                    },
                     "settings": {
                       "id": 12,
                       "rule": "repeated",
                       "type": "AppCenterSettingValue"
                     },
+                    "test_slot": { "id": 14, "type": "AppCenterTestSlot" },
                     "transition": { "id": 6, "type": "string" }
                   },
                   "reserved": [[3, 3]]
@@ -186,6 +254,19 @@
                   "fields": {
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AppCenterTestSlot": {
+                  "fields": {
+                    "client": { "id": 7, "type": "AppCenterClientPackage" },
+                    "deploy": { "id": 8, "type": "AppCenterDeploySummary" },
+                    "enabled": { "id": 4, "type": "bool" },
+                    "image": { "id": 1, "type": "string" },
+                    "image_id": { "id": 2, "type": "string" },
+                    "instances": { "id": 5, "type": "uint32" },
+                    "transition": { "id": 6, "type": "string" },
+                    "updated_by": { "id": 9, "type": "string" },
+                    "version": { "id": 3, "type": "string" }
                   }
                 },
                 "AppCenterVersion": {

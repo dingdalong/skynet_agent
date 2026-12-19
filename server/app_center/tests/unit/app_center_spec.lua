@@ -219,7 +219,11 @@ describe("应用中心公开目录", function()
     it("申请入口拒绝无效或平台保留的应用 ID", function()
         center.key = "deployment-key"
         for _, id in ipairs({ "app-center", "user-management", "Invalid" }) do
-            local response = center:submit({}, center.key, { app_id = id, name = "Demo" })
+            local response = center:handle_request({
+                user_id = "u-1",
+                username = "alice",
+                administrator = false,
+            }, "AppCenterCreateAppReq", { app_id = id, name = "Demo" })
             assert.are.equal(error_code.fail, response.ret)
             assert.are.equal("应用 ID 无效", response.error.message)
         end
@@ -234,7 +238,11 @@ describe("应用中心公开目录", function()
         assert.is_true(center.freezing)
         assert.is_true(center.closed)
         assert.are.equal("epoch", center:directory({}, "key").epoch)
-        local denied = center:submit({}, center.key, { app_id = "echo", name = "Echo" })
+        local denied = center:handle_request({
+            user_id = "u-1",
+            username = "alice",
+            administrator = false,
+        }, "AppCenterCreateAppReq", { app_id = "echo", name = "Echo" })
         assert.are.equal(error_code.fail, denied.ret)
         assert.are.equal("节点正在关闭", denied.error.message)
     end)
@@ -256,7 +264,7 @@ describe("应用中心公开目录", function()
         assert.is_nil(center.apps.echo.address)
     end)
 
-    it("包提取在应用锁外执行，不阻塞目录查询与关服并回收暂存目录", function()
+    it("测试构建包提取在应用锁外执行，不阻塞目录查询与关服并回收暂存目录", function()
         local root = os.tmpname()
         os.remove(root)
         local stage = Packages.temp_root(root) .. "/.stage-concurrent"
@@ -267,13 +275,32 @@ describe("应用中心公开目录", function()
             Packages.remove_tree(root)
         end)
         center.key = "deployment-key"
+        local ticket = string.rep("1", 64)
+        local build_id = string.rep("2", 32)
+        center.documents.echo = { _id = "echo", created = true, name = "Echo" }
+        center.build_tickets[ticket] = {
+            app_id = "echo",
+            build_id = build_id,
+            user_id = "u-1",
+            username = "alice",
+            expires_at = os.time() + 600,
+            verified = true,
+            completing = false,
+        }
         local deployment = require("app_center.deployment")
+        local pinned = "registry.local/echo@sha256:" .. string.rep("a", 64)
         deployment.package = function()
             coroutine.yield("packaging")
-            return { image_id = "sha256:abc", client = { name = "Echo", digest = string.rep("e", 64) }, stage = stage }
+            return { image_id = pinned, client = { name = "Echo", digest = string.rep("e", 64) }, stage = stage }
         end
         local worker = coroutine.create(function()
-            return center:submit({}, center.key, { app_id = "echo", name = "Echo", image = "echo:test" })
+            return center:complete_build({}, center.key, ticket, {
+                app_id = "echo",
+                build_id = build_id,
+                image = "registry.local/echo:build-1",
+                image_id = pinned,
+                name = "Echo",
+            })
         end)
         local ok, yielded = coroutine.resume(worker)
         assert.is_true(ok)
@@ -285,9 +312,10 @@ describe("应用中心公开目录", function()
 
         local done, response = coroutine.resume(worker)
         assert.is_true(done)
-        assert.are.equal(error_code.fail, response.ret)
-        assert.are.equal("节点正在关闭", response.error.message)
+        assert.is_false(response.ok)
+        assert.are.equal("节点正在关闭", response.error)
         assert.is_nil(lfs.attributes(stage))
+        assert.is_nil(center.build_tickets[ticket])
     end)
 
     it("关服等待在途 _reconcile 收敛并停止期间新建的应用容器", function()
@@ -392,9 +420,17 @@ describe("应用中心审批与写入边界", function()
             ["etc.cfg"] = { app_center = { client_package_root = root } },
             log = { failure = function() end },
             rpc = {
-                call_timeout = function(_, _, command, _, payload)
-                    if command == "insert" then
-                        persisted = payload
+                call_no_timeout = function(_, command, arg)
+                    assert.are.equal("provision", command)
+                    return require("error_code").succ, {
+                        name = "app_test_" .. arg,
+                        username = "app_test_" .. arg,
+                        password = "pw",
+                    }
+                end,
+                call_timeout = function(_, _, command, _, payload, replacement)
+                    if command == "replace_one" then
+                        persisted = replacement
                         return require("error_code").timeout
                     end
                     assert(command == "find_one")
@@ -409,10 +445,21 @@ describe("应用中心审批与写入边界", function()
             end
         })
         local catalog = require("app_center.app_catalog")
-        local center = { documents = {}, uncertain = {} }
-        local packaged = { image_id = "image", client = { name = "Echo", digest = digest }, stage = stage }
+        local center = { documents = { echo = { _id = "echo", created = true, name = "Echo" } }, uncertain = {} }
+        local pinned = "registry.local/echo@sha256:" .. string.rep("a", 64)
+        local packaged = {
+            image_id = pinned,
+            client = { name = "Echo", digest = digest },
+            deploy = { schema = "echo/schema.proto" },
+            stage = stage,
+        }
         assert.has_error(function()
-            catalog.submit(center, "echo", { app_id = "echo", image = "echo:test", name = "Echo" }, packaged)
+            catalog.apply_test_build(center, "echo", {
+                build_id = string.rep("a", 32),
+                image = "echo:test",
+                image_id = pinned,
+                name = "Echo",
+            }, packaged)
         end)
         assert.is_nil(packaged.stage)
         assert.is_true(center.uncertain.echo)
@@ -420,7 +467,7 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("directory", lfs.attributes(folder, "mode"))
         catalog.refresh(center, "echo")
         assert.is_nil(center.uncertain.echo)
-        assert.are.equal(digest, center.documents.echo.pending.client.digest)
+        assert.are.equal(digest, center.documents.echo.test_slot.client.digest)
         assert.are.equal("directory", lfs.attributes(folder, "mode"))
     end)
 
@@ -476,7 +523,13 @@ describe("应用中心审批与写入边界", function()
         assert.is_nil(center.documents.echo.pending)
         assert.is_false(persisted.last.accepted)
 
-        local next_id = catalog.submit(center, "echo", { name = "Echo", image = "echo:v2" }, { image_id = "sha256:ok" })
+        center.documents.echo.created = true
+        center.documents.echo.test_slot = {
+            name = "Echo",
+            image = "echo:v2",
+            image_id = "registry.local/echo@sha256:" .. string.rep("2", 64),
+        }
+        local next_id = catalog.submit_release(center, "echo", { name = "Echo" })
         assert.are.equal(string.rep("c", 32), next_id)
     end)
 
@@ -876,5 +929,238 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(tok_before, upgraded.sandbox_token)
         assert.are.equal("4", upgraded.settings.APP_INSTANCES)
         assert.are.equal("platform", upgraded.last.reviewer)
+    end)
+
+    it("立项幂等审批、build_ticket 防伪造与重放、双槽隔离及 test_scope 严格过滤", function()
+        local granted_admins = {}
+        local user_admins = { ["u-admin"] = { is_center_admin = true, is_app_admin = true } }
+        local persisted = {}
+        local pinned = "registry.local/notes@sha256:" .. string.rep("7", 64)
+        local test_digest = string.rep("9", 64)
+        local prod_digest = string.rep("8", 64)
+        local scope = Scope.new({
+            skynet = { now = function() return 100 end },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                package = function(_, opts)
+                    assert.is_false(opts.allow_sandboxes)
+                    return {
+                        image_id = pinned,
+                        client = { name = "Notes", version = "0.1.0", digest = test_digest },
+                        deploy = { schema = "notes/schema.proto" },
+                    }
+                end,
+                manage = function() return { exit_code = 0 } end,
+                start = function(_, app)
+                    app.enabled, app.address, app.count = true, 55, 1
+                end,
+                stop = function(_, app)
+                    app.enabled, app.address, app.count = false, nil, 0
+                end,
+            },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["skynet.crypt"] = {
+                randomkey = function() return "12345678" end,
+                hexencode = function() return string.rep("e", 32) end,
+            },
+            ["skynet.cluster"] = {},
+            ["platform.nodes"] = {},
+            ["etc.cfg"] = {
+                cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082" } },
+                app_center = {
+                    client_package_root = "/unused",
+                    web_entry_port = 18788,
+                    platform_web_target = "web-client.skynet-agent-core.svc.cluster.local:18788",
+                    platform_apps = {
+                        { app_id = "agent", name = "Agent", image = "registry.local/agent:local" },
+                    },
+                },
+            },
+            log = { info = function() end, failure = function() end },
+            rpc = {
+                call = function() return error_code.succ end,
+                call_no_timeout = function(_, command, arg, slot)
+                    if command == "provision" then
+                        local prefix = slot == "test" and "app_test_" or "app_"
+                        return error_code.succ, { name = prefix .. arg, username = prefix .. arg, password = "pw" }
+                    end
+                    return error_code.succ, true
+                end,
+                call_timeout = function(_, target, command, arg1, arg2, arg3)
+                    if target == ".database" then
+                        if command == "insert" then
+                            persisted[arg2._id] = arg2
+                            return error_code.succ, 1
+                        elseif command == "replace_one" then
+                            persisted[arg3._id] = arg3
+                            return error_code.succ, 1
+                        end
+                    elseif target == 999 then
+                        if command == "grant_app_admin" then
+                            granted_admins[#granted_admins + 1] = arg2 .. ":" .. arg3
+                            user_admins[arg2] = user_admins[arg2] or {}
+                            user_admins[arg2].is_app_admin = true
+                            return error_code.succ, true
+                        elseif command == "check_app_admin" then
+                            local info = user_admins[arg2] or {}
+                            return error_code.succ, {
+                                ok = true,
+                                user_id = arg2,
+                                username = arg2 == "u-dev" and "dev" or "other",
+                                system_role = info.is_center_admin and "super_admin" or "user",
+                                is_center_admin = info.is_center_admin == true,
+                                is_app_admin = info.is_app_admin == true,
+                            }
+                        elseif command == "issue_test_ticket" then
+                            return error_code.succ, { ok = true, ticket = string.rep("t", 64), expires_in = 900 }
+                        end
+                    end
+                    return error_code.succ, 1
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+        local center = require("app_center"):new()
+        center.codec:init("app-center")
+        center.key, center.epoch, center.gateway = "cluster-k", "ep-1", 999
+        local agent_key = string.rep("a", 64)
+        center.documents.agent = {
+            _id = "agent",
+            created = true,
+            approved = {
+                name = "Agent",
+                image_id = "registry.local/agent@sha256:" .. string.rep("1", 64),
+                deploy = {
+                    schema = "agent/schema.proto",
+                    sandboxes = {
+                        max_concurrent = 4,
+                        templates = {
+                            workspace = { internal_targets = { "platform_web" } },
+                        },
+                    },
+                },
+            },
+            desired = true,
+            registration_key = agent_key,
+            sandbox_token = string.rep("s", 64),
+        }
+
+        -- 1. 沙盒策略快照正确下发单一真源解析后的 platform_web 地址
+        local sb_snap = center:_sandbox_policies_snapshot()
+        assert.are.equal(
+            "web-client.skynet-agent-core.svc.cluster.local:18788",
+            sb_snap.apps.agent.sandboxes.templates.workspace.resolved_internal_targets.platform_web
+        )
+
+        -- 2. 非平台应用调用控制面 RPC 一律拒绝
+        local denied_caller = center:platform_issue_build_ticket({}, "echo", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+        })
+        assert.is_false(denied_caller.ok)
+        assert.is_truthy(denied_caller.error:find("仅平台应用"))
+
+        -- 3. 未立项应用幂等提交立项申请
+        local first_issue = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "notes",
+            name = "Notes",
+            user_id = "u-dev",
+        })
+        assert.is_true(first_issue.ok)
+        assert.are.equal("pending_create", first_issue.status)
+        local second_issue = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "notes",
+            name = "Notes",
+            user_id = "u-dev",
+        })
+        assert.are.equal(first_issue.request_id, second_issue.request_id)
+
+        -- 4. 管理员批准立项 -> 经内部 RPC 授予 u-dev 初始应用管理员
+        local rev_res = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterReviewCreateReq", {
+            app_id = "notes",
+            request_id = first_issue.request_id,
+            approve = true,
+        })
+        assert.are.equal(error_code.succ, rev_res.ret)
+        assert.same({ "u-dev:notes" }, granted_admins)
+
+        -- 5. 非应用管理员 u-other 无法签发 build_ticket
+        local denied_user = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-other",
+        })
+        assert.is_false(denied_user.ok)
+
+        -- 6. u-dev 申领一次性 build_ticket，验证、防重放并直报完成测试槽部署
+        local issued = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "notes",
+            name = "Notes",
+            user_id = "u-dev",
+            as_admin = true,
+        })
+        assert.is_true(issued.ok)
+        assert.are.equal("ticket_issued", issued.status)
+        local v1 = center:verify_build_ticket({}, center.key, issued.build_ticket, "notes")
+        assert.is_true(v1.ok)
+        local v2 = center:verify_build_ticket({}, center.key, issued.build_ticket, "notes")
+        assert.is_false(v2.ok)
+
+        -- 在测试槽部署前放入正式版元数据，验证测试槽构建不触碰正式版
+        center.documents.notes.approved = {
+            name = "Notes",
+            image = "notes:v0",
+            image_id = "registry.local/notes@sha256:" .. string.rep("0", 64),
+            client = { digest = prod_digest },
+        }
+        local built = center:complete_build({}, center.key, issued.build_ticket, {
+            app_id = "notes",
+            build_id = issued.build_id,
+            image = "registry.local/notes:build-" .. issued.build_id,
+            image_id = pinned,
+            version = "0.1.0",
+            name = "Notes",
+        })
+        assert.is_true(built.ok)
+        assert.are.equal("running", built.status)
+        assert.is_truthy(built.test_url:find("^http://skynet%-test%-[0-9a-f]+%-18788%.localhost:18788/#test%-ticket="))
+        assert.are.equal(prod_digest, center.documents.notes.approved.client.digest)
+        assert.are.equal(test_digest, center.documents.notes.test_slot.client.digest)
+        assert.is_nil(center.build_tickets[issued.build_ticket])
+
+        -- 7. test_scope 会话目录仅返回目标测试应用且拒绝管理请求
+        local test_list = center:handle_request({
+            user_id = "u-dev",
+            username = "dev",
+            administrator = false,
+            test_scope = { app_id = "notes", as_admin = true },
+        }, "AppCenterListReq", {})
+        assert.are.equal(error_code.succ, test_list.ret)
+        assert.are.equal(1, #test_list.catalog)
+        assert.are.equal("notes", test_list.catalog[1].app_id)
+        assert.is_true(test_list.catalog[1].is_test)
+        assert.are.equal(test_digest, test_list.catalog[1].client.digest)
+        assert.same({}, test_list.services)
+        local denied_mgmt = center:handle_request({
+            user_id = "u-dev",
+            username = "dev",
+            test_scope = { app_id = "notes", as_admin = true },
+        }, "AppCenterOpenTestReq", { app_id = "notes" })
+        assert.are.equal(error_code.fail, denied_mgmt.ret)
+
+        -- 8. submit_release 将测试槽同一 @sha256 镜像晋升为正式待审申请
+        local rel = center:platform_submit_release({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+        })
+        assert.is_true(rel.ok)
+        assert.are.equal(pinned, center.documents.notes.pending.image_id)
     end)
 end)
