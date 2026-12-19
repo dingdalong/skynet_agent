@@ -50,7 +50,8 @@ kubelet-arg:
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work` |
 | `SANDBOX_MANAGER_ADDR`、`APP_SANDBOX_TOKEN` | 由 App Center 自动注入给声明了 `sandboxes` 模板的应用主容器：分别指定平台 Sandbox Manager 的完整 `host:port` 地址与应用专属 32 字节随机鉴权令牌 |
 | `SKYNET_SANDBOX_TCP_PORTS` | 由 Sandbox Manager 按已批准模板的 `egressPorts` 自动注入沙盒容器，作为工作区 Landlock 与浏览器代理的唯一出网端口真源 |
-| `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由编排器注入，`APP_SCHEMA` 在应用镜像中设置 |
+| `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。两者均由 App Center 编排器统一注入（`APP_SCHEMA` 取自镜像必填 `/opt/skynet/deploy.json` 的 `main.schema`） |
+| `APP_CENTER_PLATFORM_APPS` | JSON 数组，显式声明由 App Center 启动初始化自动对账并批准的平台应用列表（元素为 `{ app_id, name, image }`）；仅此列表中的应用允许在 `deploy.json` 中声明 `sandboxes` |
 | `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua` |
 | `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp` |
 | `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `skynet_console`，仅供测试与排查使用 |
@@ -85,6 +86,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径
 | `app_center.client_package_root`    | 客户端包存储的安全绝对路径，默认 `/client-packages`，由 `CLIENT_PACKAGE_ROOT` 提供 |
 | `app_center.client_package_timeout_ticks` | 100–12000 的整数；客户端包归档提取截止时间 |
 | `app_center.sandbox_manager_addr`   | 合法的 `host:port` 地址，由 `SANDBOX_MANAGER_ADDR` 提供 |
+| `app_center.platform_apps`          | 启动自动对账并批准的平台应用列表（由 `APP_CENTER_PLATFORM_APPS` JSON 覆盖，默认空数组） |
 | `sandbox_manager.listen_host` / `port` / `apps_namespace` | Sandbox Manager 监听地址（回环或 `POD_IP`）、端口（默认 `18091`）与目标应用 Namespace |
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。可在镜像 `/opt/skynet/deploy.json` 的 `settings` 声明 `APP_INSTANCES` 并在应用中心调整 |
 | `agent_gateway.handshake_timeout_ticks` | 正整数；HTTP 请求头读取超时时间 |
@@ -92,7 +94,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径
 平台 `<project>-core` Namespace 运行 MongoDB（StatefulSet）、App Center、Sandbox Manager、Gateway 与本地入口代理 `web-client`（`local` overlay）。MongoDB 数据与客户端包分别使用 PVC 持久化，`skynet-mongo-root` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载。
 WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
-应用能力、运行参数与沙盒模板统一由镜像内只读文件 `/opt/skynet/deploy.json` 声明（内存上限、是否出网、单私有 PVC 挂载路径、纯字符串运行参数含 `secret` / `required`，以及 `sandboxes` 同生共死沙盒模板）：App Center 通过 `crane` 锁定主镜像与全部沙盒镜像的不可变 `@sha256` 摘要，在 `<project>-apps` Namespace 编译 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC `vol-<app-hash>`、不可变内容哈希 `Secret`（`app-<app-hash>-env-<sha256_10>`，`immutable: true`）与全出网 `NetworkPolicy`。修改运行参数会生成新哈希 `Secret`、切换 Deployment 引用触发平滑重建并自动清理旧 `Secret`；停用按 `drain` → 缩容 0（沙盒随应用 Pod 经 `ownerReferences` 由 K8s GC 自动回收），保留库、PVC 与参数；下架经管理员二次确认后按标签一次删除全部 K8s 资源（PVC 保护机制自动等待沙盒退出）、撤销账号、删库并清空参数。所有业务应用均零特权且不持有任何宿主机或集群编排权限，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+应用协议入口、资源能力、运行参数与沙盒模板统一由镜像内必填只读文件 `/opt/skynet/deploy.json` 声明（必填 `main.schema`、内存上限、是否出网、单私有 PVC 挂载路径、纯字符串运行参数含 `secret` / `required`，以及仅允许 `platform_apps` 声明的 `sandboxes` 同生共死沙盒模板）：App Center 通过 `crane` 锁定主镜像与全部沙盒镜像的不可变 `@sha256` 摘要，在 `<project>-apps` Namespace 编译 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC `vol-<app-hash>`、不可变内容哈希 `Secret`（`app-<app-hash>-env-<sha256_10>`，`immutable: true`，统一注入 `APP_ID` 与 `APP_SCHEMA`）与全出网 `NetworkPolicy`。修改运行参数会生成新哈希 `Secret`、切换 Deployment 引用触发平滑重建并自动清理旧 `Secret`；停用按 `drain` → 缩容 0（沙盒随应用 Pod 经 `ownerReferences` 由 K8s GC 自动回收），保留库、PVC 与参数；下架经管理员二次确认后按标签一次删除全部 K8s 资源（PVC 保护机制自动等待沙盒退出）、撤销账号、删库并清空参数。所有业务应用均零特权且不持有任何宿主机或集群编排权限，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
 业务应用的数据库连接、注册凭据与运行参数统一经 `<project>-apps` 专属 `Secret` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和撤销专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
 

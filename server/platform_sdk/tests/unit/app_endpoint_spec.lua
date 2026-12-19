@@ -118,9 +118,14 @@ describe("app_endpoint 直推通知与排空", function()
         assert.are.equal("gen-1", published[1].gen)
     end)
 
-    it("request 仅按用户身份路由至工作服务，排空期间静默返回 server_busy 不抛异常", function()
+    it("request 仅按用户身份路由至工作服务，代次过期或排空期间静默返回 server_busy 不抛异常", function()
         local reply = endpoint:request({}, "app-secret", "gen-1", { username = "alice", user_id = "u1" }, "EchoReq")
         assert.are.equal("EchoRes:alice:EchoReq", reply)
+        local stale_reply, stale_code = endpoint:request(
+            {}, "app-secret", "gen-old", { username = "alice", user_id = "u1" }, "EchoReq"
+        )
+        assert.is_nil(stale_reply)
+        assert.are.equal(error_code.server_busy, stale_code)
         endpoint.draining = true
         local drained_reply, err_code = endpoint:request(
             {}, "app-secret", "gen-1", { username = "alice", user_id = "u1" }, "EchoReq"

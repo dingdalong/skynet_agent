@@ -35,7 +35,7 @@ tooling/           构建、打包、架构检查、原生验收与应用模板
 移动端仅运行随包内置应用，远程发送开发指令，不安装动态包或执行手机本地工具。
 构建、能力与 App Store 发行边界见[平台接入](../docs/architecture/CLIENT_PLATFORMS.md)。
 
-macOS 新增应用使用 `tooling/create-app.mjs`，将源码打包成 `.skapp` 目录后，在应用中心选择「安装开发包」。从目录分发的包需要服务端先审批。
+新增应用统一使用服务端审批后的应用中心目录分发 `.skapp` 包（开发工具链见 `tooling/create-app.mjs` 与 `tooling/build-apps.mjs`）。
 包仅含 manifest、Web 资源与业务 JS；不支持原生扩展。子应用数据由宿主保存，
 更新失败不会清除数据，移除包也会保留数据。
 

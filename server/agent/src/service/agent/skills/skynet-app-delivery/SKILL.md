@@ -1,0 +1,70 @@
+---
+name: skynet-app-delivery
+description: Skynet 独立应用从需求对齐、脚手架初始化、本地离线自检打包到验证交付的标准操作手册。
+---
+
+# Skynet 独立应用开发与交付操作手册
+
+## 1. 开发前先对齐关键决策
+
+接到新应用需求时：
+- 先评估是否存在关键分叉（如数据模型、核心页面交互、权限范围、是否需要持久化或外部网络）。
+- 如有未决问题，调用 `ask_user` 一次性给出清晰的结构化选项与推荐默认项；与用户确认方案后连续完成实现、测试与自检，不要频繁中断。
+- 动手写代码前，先按需调用 `read_skill("skynet-app-server")` 与 `read_skill("skynet-app-client")` 核对两端约束。
+
+## 2. 使用工作区离线工具链初始化骨架
+
+工作区容器内置统一命令 `skynet-app`（完全离线，无需联网装依赖）：
+
+```bash
+skynet-app init <app-id> <应用中文名>
+```
+
+示例：`skynet-app init demo-notes 便签`
+
+初始化后会在当前工作区生成标准目录结构：
+- `server/`：`VERSION`、`deploy.json`（含必填 `main.schema`）、`proto/<app-id>/schema.proto`、`src/service/<service_name>/init.lua`、`tests/unit/<service_name>_spec.lua`。
+- `client/`：`manifest.json`、`index.html`、`tsconfig.json`（已配置 `@skynet/*` 与 `@astryxdesign/core` 路径别名）、`src/runtime.ts`、`src/view.tsx`。
+
+> 如工作区已有既有项目，先用 `find_files` / `read_file` 查看现有目录结构，不要覆盖已有代码。
+
+## 3. 实现与离线自检闭环
+
+按以下顺序迭代：
+1. **先定协议与部署清单**：在 `server/proto/<app-id>/schema.proto` 定义全部 `*Req` / `*Res` / `*Ntf` 消息，核对 `server/deploy.json` 中的 `main.schema`、`memoryMiB`、`egress` 与 `settings`。
+2. **实现服务端与单测**：编写 `server/src/service/<service_name>/init.lua`（含 `database.app` 持久化与多用户隔离）并在 `server/tests/unit/` 补齐 Busted 单元测试。
+3. **实现前端 Actor 与 UI**：完善 `client/manifest.json`、`client/src/runtime.ts` 与基于 Astryx 的 `client/src/view.tsx`（含空态、加载态、错误反馈与窄屏适配）。
+4. **运行完整离线自检**：
+   ```bash
+   skynet-app check
+   ```
+   `skynet-app check` 依次校验：
+   - `server/deploy.json` 格式与安全白名单（必填 `main.schema`、禁止 `sandboxes`、禁止覆盖平台保留键）
+   - `server/VERSION` 与 `client/manifest.json` 一致性及规范性
+   - 协议合法性（底座 `check_protocol.lua`）
+   - Lua 模块加载与零全局变量检查（底座 `check_modules.lua`）
+   - 服务端 Busted 单元测试
+   - 客户端 TypeScript 类型检查（`tsc --noEmit`）与 Astryx 组件规范检查（`astryx doctor`）
+
+任何一项失败必须修复并重新运行 `skynet-app check` 直至全部通过。
+
+## 4. 离线打包与产物核对
+
+自检全部通过后，执行离线打包：
+
+```bash
+skynet-app pack
+```
+
+`skynet-app pack` 会：
+- 离线将前端构建并打包为标准 `.skapp` 目录（含每个文件的 SHA-256 清单摘要与入口校验）；
+- 二次核对 `deploy.json`、服务端代码、协议文件、`VERSION` 与 `.skapp` 完整性；
+- 生成可供平台测试部署与发布的标准化产物归档（默认输出至 `dist/<app-id>.tar.gz`）。
+
+## 5. 测试槽部署、浏览器验收与正式发布
+
+- 当工作区启用了应用发布工具（`deploy_test_app`、`get_test_logs`、`submit_release`）时：
+  1. 先调用 `deploy_test_app`：若应用尚未立项会自动提交立项申请，等待应用中心管理员批准后再调用一次部署到隔离测试槽；
+  2. 使用 `browser` 工具打开返回的测试子域链接，真实点击全链路操作（新建、刷新验证持久化、异常输入、编辑/删除）并截图核对布局；若服务端异常用 `get_test_logs` 排查修复并重新 `skynet-app check` → `skynet-app pack` → `deploy_test_app`；
+  3. 确认功能、持久化与界面无误后，调用 `submit_release` 提交正式发布申请，等待管理员批准上架。
+- 如当前环境未启用发布工具，则在完成 `skynet-app check` 与 `skynet-app pack` 后，向用户汇报已验证的清单、单测结果与生成的产物路径。

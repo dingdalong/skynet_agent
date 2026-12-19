@@ -15,7 +15,8 @@ it("uses the same permission and package metadata labels in store and settings",
     expect(formatPackageSize(1536)).toBe("1.5 KiB");
     expect(formatPackageSize(2 * 1024 * 1024)).toBe("2 MiB");
     expect(formatPackageSize(-1)).toBe("—");
-    expect(appSourceLabel("local")).toBe("开发包");
+    expect(appSourceLabel("builtin")).toBe("内置");
+    expect(appSourceLabel("catalog")).toBe("应用中心");
 });
 
 it("validates shared usernames consistently across login and user management", () => {

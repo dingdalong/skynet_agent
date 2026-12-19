@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "main": {
+    "schema": "echo.proto"
+  },
+  "settings": {
+    "APP_INSTANCES": {
+      "title": "实例数",
+      "default": "1"
+    }
+  }
+}

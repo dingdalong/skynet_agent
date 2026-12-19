@@ -235,13 +235,6 @@ describe("app-center presentation helpers", () => {
         const [installed] = buildStoreApps(directory, [local], gateway);
         expect(storeAction(installed, true, true)).toBe("update");
         expect(storeAction(installed, true, false)).toBe("open");
-        expect(
-            storeAction(
-                { ...installed, localApp: { ...local, source: "local" } },
-                true,
-                true,
-            ),
-        ).toBe("open");
         expect(addedGrants(client, local)).toEqual({
             permissions: [],
             origins: ["wss://new.example.test"],
@@ -298,16 +291,6 @@ describe("app-center presentation helpers", () => {
             localApp: other,
         });
         expect(installed.client).toBeUndefined();
-        const dev: AppSummary = {
-            ...other,
-            source: "local",
-            distributor: undefined,
-        };
-        const [devListing] = buildStoreApps(directory, [dev], gateway);
-        expect(storeAction(devListing, true, true)).toBe("other-source");
-        expect(
-            installedStoreApps([devListing], [dev], gateway)[0].foreign,
-        ).toBe(false);
         const [builtin] = buildStoreApps(directory, [
             { ...localApps[0], id: "calendar" },
         ]);
@@ -485,11 +468,11 @@ describe("app-center presentation helpers", () => {
 
         expect(installedEmptyState(0, "")).toEqual({
             title: "暂无已安装应用",
-            description: "从探索页获取应用，或安装本地开发包。",
+            description: "从探索页获取应用。",
         });
         expect(installedEmptyState(0, "agent")).toEqual({
             title: "暂无已安装应用",
-            description: "从探索页获取应用，或安装本地开发包。",
+            description: "从探索页获取应用。",
         });
         expect(installedEmptyState(3, "missing")).toEqual({
             title: "没有找到匹配的已安装应用",

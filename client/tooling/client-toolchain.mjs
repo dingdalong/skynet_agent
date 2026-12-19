@@ -1,0 +1,318 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { transform } from "esbuild";
+import { clientRoot, tsconfigPaths } from "./app-aliases.mjs";
+import { packageApp } from "./build-apps.mjs";
+import { createAppScaffold, validateAppId } from "./create-app.mjs";
+
+const ALLOWED_PERMISSIONS = new Set([
+    "storage",
+    "network",
+    "gateway",
+    "user.identity",
+]);
+
+function validPermission(permission) {
+    if (
+        typeof permission !== "string" ||
+        permission.length === 0 ||
+        permission.length > 160
+    ) {
+        return false;
+    }
+    if (ALLOWED_PERMISSIONS.has(permission)) return true;
+    return /^apps\.call:[a-z][a-z0-9]*(?:-[a-z0-9]+)*:[a-z][a-zA-Z0-9.]*$/.test(
+        permission,
+    );
+}
+
+function validOrigin(origin) {
+    if (
+        typeof origin !== "string" ||
+        origin.length === 0 ||
+        origin.length > 255
+    ) {
+        return false;
+    }
+    try {
+        const parsed = new URL(origin);
+        if (
+            parsed.username ||
+            parsed.password ||
+            parsed.search ||
+            parsed.hash
+        ) {
+            return false;
+        }
+        if (parsed.pathname !== "" && parsed.pathname !== "/") return false;
+        if (parsed.protocol === "wss:") return true;
+        return (
+            parsed.protocol === "ws:" &&
+            ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)
+        );
+    } catch {
+        return false;
+    }
+}
+
+async function validateManifest(clientDir) {
+    const raw = await readFile(path.join(clientDir, "manifest.json"), "utf8");
+    const manifest = JSON.parse(raw);
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+        throw new Error("client/manifest.json 必须是 JSON 对象");
+    }
+    validateAppId(manifest.id);
+    if (
+        manifest.schemaVersion !== 1 ||
+        manifest.minimumHostVersion !== 1 ||
+        manifest.stateVersion !== 1
+    ) {
+        throw new Error(
+            "client/manifest.json 的 schemaVersion / minimumHostVersion / stateVersion 必须均为 1",
+        );
+    }
+    if (
+        typeof manifest.name !== "string" ||
+        !manifest.name.trim() ||
+        [...manifest.name].length > 64
+    ) {
+        throw new Error("client/manifest.json 的 name 无效");
+    }
+    if (
+        typeof manifest.version !== "string" ||
+        !/^\d+\.\d+\.\d+$/.test(manifest.version)
+    ) {
+        throw new Error(
+            "client/manifest.json 的 version 必须是 X.Y.Z 语义化版本",
+        );
+    }
+    if (
+        manifest.description !== undefined &&
+        (typeof manifest.description !== "string" ||
+            [...manifest.description].length > 120)
+    ) {
+        throw new Error(
+            "client/manifest.json 的 description 不能超过 120 字符",
+        );
+    }
+    if (
+        !Array.isArray(manifest.permissions) ||
+        manifest.permissions.length > 64 ||
+        !manifest.permissions.every(validPermission)
+    ) {
+        throw new Error(
+            "client/manifest.json 包含非法或宿主保留权限（普通应用禁止声明 host.*）",
+        );
+    }
+    if (
+        !Array.isArray(manifest.networkOrigins) ||
+        manifest.networkOrigins.length > 16 ||
+        !manifest.networkOrigins.every(validOrigin)
+    ) {
+        throw new Error("client/manifest.json 的 networkOrigins 无效");
+    }
+    if (
+        !manifest.actions ||
+        typeof manifest.actions !== "object" ||
+        Array.isArray(manifest.actions)
+    ) {
+        throw new Error("client/manifest.json 的 actions 必须是对象");
+    }
+    return manifest;
+}
+
+async function auditClientSources(clientDir) {
+    const srcDir = path.join(clientDir, "src");
+    const failures = [];
+    async function walk(dir) {
+        for (const entry of await readdir(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                await walk(full);
+                continue;
+            }
+            const rel = path.relative(clientDir, full);
+            const source = await readFile(full, "utf8");
+            if (entry.name.endsWith(".tsx")) {
+                const { code } = await transform(source, {
+                    loader: "tsx",
+                    jsx: "transform",
+                    jsxFactory: "auditElement",
+                });
+                const nativeTags = [
+                    ...code.matchAll(/\bauditElement\(\s*"([^"]+)"/g),
+                ].map((m) => m[1]);
+                if (nativeTags.length > 0) {
+                    failures.push(
+                        `${rel}: 禁止手写原生标签 ${[...new Set(nativeTags)].join(", ")}，请改用 @astryxdesign/core 组件`,
+                    );
+                }
+            }
+            if (rel === path.join("src", "runtime.ts")) {
+                if (
+                    /\b(window|document|navigator|setTimeout|setInterval|fetch|WebSocket|Worker|XMLHttpRequest)\b/.test(
+                        source,
+                    )
+                ) {
+                    failures.push(
+                        `${rel}: runtime.ts 必须是纯同步无副作用状态机，禁止使用浏览器/网络/定时器 API`,
+                    );
+                }
+            }
+            if (
+                /\.(tsx?|jsx?)$/.test(entry.name) &&
+                /\b(fetch\s*\(|new\s+(?:WebSocket|Worker|SharedWorker)\s*\(|XMLHttpRequest|window\.webkit)/.test(
+                    source,
+                )
+            ) {
+                failures.push(
+                    `${rel}: 禁止在子应用中直接调用 fetch/WebSocket/Worker，请改用 @skynet/app-sdk 与 gateway.request 效果`,
+                );
+            }
+        }
+    }
+    await walk(srcDir);
+    if (failures.length > 0) {
+        throw new Error(failures.join("\n"));
+    }
+}
+
+function buildTsconfigContent() {
+    const tsconfig = {
+        compilerOptions: {
+            target: "ES2022",
+            lib: ["ES2022", "DOM", "DOM.Iterable"],
+            module: "ESNext",
+            moduleResolution: "Bundler",
+            allowImportingTsExtensions: true,
+            strict: true,
+            jsx: "react-jsx",
+            skipLibCheck: true,
+            esModuleInterop: true,
+            resolveJsonModule: true,
+            noEmit: true,
+            paths: tsconfigPaths(clientRoot),
+        },
+        include: ["src", `${clientRoot}packages/contracts/src/assets.d.ts`],
+    };
+    return `${JSON.stringify(tsconfig, null, 2)}\n`;
+}
+
+function runTool(binRelative, args, cwd) {
+    const bin = path.join(clientRoot, binRelative);
+    execFileSync(bin, args, {
+        cwd,
+        stdio: "inherit",
+        env: {
+            ...process.env,
+            NODE_PATH: path.join(clientRoot, "node_modules"),
+        },
+    });
+}
+
+async function cmdInit(args) {
+    const [id, name, rawDir] = args;
+    if (!id || !name || !rawDir) {
+        throw new Error(
+            "用法: skynet-client-toolchain init <app-id> <name> <client-dir>",
+        );
+    }
+    const clientDir = path.resolve(rawDir);
+    await createAppScaffold({ id, name, destination: clientDir });
+    await writeFile(
+        path.join(clientDir, "tsconfig.json"),
+        buildTsconfigContent(),
+        { flag: "wx" },
+    );
+}
+
+async function cmdCheck(args) {
+    const [rawDir] = args;
+    if (!rawDir) {
+        throw new Error("用法: skynet-client-toolchain check <client-dir>");
+    }
+    const clientDir = path.resolve(rawDir);
+    await validateManifest(clientDir);
+    await auditClientSources(clientDir);
+
+    const tsconfigPath = path.join(clientDir, "tsconfig.json");
+    let tempTsconfig = null;
+    try {
+        await readFile(tsconfigPath, "utf8");
+    } catch {
+        tempTsconfig = path.join(
+            await mkdtemp(path.join(tmpdir(), "skynet-tsconfig-")),
+            "tsconfig.json",
+        );
+        const generated = JSON.parse(buildTsconfigContent());
+        generated.include = [
+            path.join(clientDir, "src"),
+            `${clientRoot}packages/contracts/src/assets.d.ts`,
+        ];
+        await writeFile(
+            tempTsconfig,
+            `${JSON.stringify(generated, null, 2)}\n`,
+        );
+    }
+    const tempOut = await mkdtemp(path.join(tmpdir(), "skynet-skapp-check-"));
+    try {
+        runTool(
+            "node_modules/.bin/tsc",
+            ["--noEmit", "-p", tempTsconfig ?? tsconfigPath],
+            clientDir,
+        );
+        await packageApp(clientDir, tempOut);
+        runTool(
+            "node_modules/.bin/astryx",
+            ["doctor", "--built", path.join(tempOut, "ui")],
+            clientRoot,
+        );
+    } finally {
+        await rm(tempOut, { recursive: true, force: true });
+        if (tempTsconfig) {
+            await rm(path.dirname(tempTsconfig), {
+                recursive: true,
+                force: true,
+            });
+        }
+    }
+}
+
+async function cmdBuild(args) {
+    const [rawDir, rawOut] = args;
+    if (!rawDir || !rawOut) {
+        throw new Error(
+            "用法: skynet-client-toolchain build <client-dir> <output-skapp-dir>",
+        );
+    }
+    const clientDir = path.resolve(rawDir);
+    const outDir = path.resolve(rawOut);
+    await validateManifest(clientDir);
+    await auditClientSources(clientDir);
+    await packageApp(clientDir, outDir);
+    runTool(
+        "node_modules/.bin/astryx",
+        ["doctor", "--built", path.join(outDir, "ui")],
+        clientRoot,
+    );
+}
+
+const [command, ...rest] = process.argv.slice(2);
+switch (command) {
+    case "init":
+        await cmdInit(rest);
+        break;
+    case "check":
+        await cmdCheck(rest);
+        break;
+    case "build":
+        await cmdBuild(rest);
+        break;
+    default:
+        console.error(
+            "用法: skynet-client-toolchain <init|check|build> [参数...]",
+        );
+        process.exit(2);
+}

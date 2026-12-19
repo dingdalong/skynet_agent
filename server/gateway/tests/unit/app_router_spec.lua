@@ -203,6 +203,27 @@ describe("gateway.app_router 应用目录与路由转发", function()
         }))
         assert.are.equal(2, #proxy_calls)
         assert.are.equal("127.0.0.1:21002", proxy_calls[2].endpoint)
+
+        -- 同端点重建 Pod（enabled 保持 true 但 generation 变化）也应向在线连接推送恢复通知。
+        writes = {}
+        assert.is_true(router:update("cluster-key", {
+            epoch = "e1",
+            revision = 4,
+            apps = {
+                { app_id = "app-center", generation = "e1", enabled = true, notification = "ntf-center" },
+                {
+                    app_id = "echo",
+                    endpoint = "127.0.0.1:21002",
+                    generation = "gen-3",
+                    enabled = true,
+                    key = "app-key-2",
+                    notification = "ntf-echo-gen3",
+                },
+            },
+        }))
+        assert.are.equal(1, #writes)
+        assert.are.equal(Frame.notification, writes[1].kind)
+        assert.are.equal("ntf-echo-gen3", writes[1].body)
     end)
 
     it("统一转发 app-center、业务应用与 user-management 请求", function()

@@ -333,16 +333,14 @@ function M.package(_, id, image, root, extract_id, opts)
     })
 
     local exported = crane.export_paths(pinned_image, export_dir, c_opts)
-    local deploy
-    if exported.deploy_json then
-        local attr = assert(lfs.symlinkattributes(exported.deploy_json))
-        assert(attr.mode == "file" and attr.size > 0 and attr.size <= deploy_manifest.MAX_BYTES,
-            "部署清单大小无效")
-        local f <close> = assert(io.open(exported.deploy_json, "rb"))
-        deploy = deploy_manifest.parse(assert(f:read("a")))
-    else
-        deploy = deploy_manifest.default()
-    end
+    assert(exported.deploy_json, "应用镜像缺少必填的 /opt/skynet/deploy.json")
+    local attr = assert(lfs.symlinkattributes(exported.deploy_json))
+    assert(attr.mode == "file" and attr.size > 0 and attr.size <= deploy_manifest.MAX_BYTES,
+        "部署清单大小无效")
+    local f <close> = assert(io.open(exported.deploy_json, "rb"))
+    local deploy = deploy_manifest.parse(assert(f:read("a")), {
+        allow_sandboxes = type(opts) == "table" and opts.allow_sandboxes == true,
+    })
 
     if type(deploy.sandboxes) == "table" and type(deploy.sandboxes.templates) == "table" then
         for _, tpl in pairs(deploy.sandboxes.templates) do

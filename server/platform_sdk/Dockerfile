@@ -28,9 +28,9 @@ COPY server/platform_sdk/etc/app ./etc
 CMD ["etc/config"]
 
 FROM app AS echo-fixture
-ENV APP_SCHEMA=echo.proto APP_INSTANCES=1
 COPY server/platform_sdk/tests/fixtures/echo/echo.proto ../../common/proto/
 COPY server/platform_sdk/tests/fixtures/echo/init.lua ./src/service/echo/init.lua
+COPY server/platform_sdk/tests/fixtures/echo/deploy.json /opt/skynet/deploy.json
 COPY server/platform_sdk/tests/fixtures/echo/VERSION ./VERSION
 RUN ../skynet_base/bin/lua ../platform_sdk/deploy/check_protocol.lua echo echo.proto \
     && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua

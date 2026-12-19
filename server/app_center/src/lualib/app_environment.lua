@@ -4,6 +4,7 @@ M.MAX_SETTING_VALUE_BYTES = 4096
 
 M.RESERVED = {
     APP_ID = true,
+    APP_SCHEMA = true,
     APP_REGISTRATION_KEY = true,
     APP_DATABASE_CONFIG = true,
     APP_CENTER_PORT = true,

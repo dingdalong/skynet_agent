@@ -64,7 +64,9 @@ local function operate()
     local apps_ns = os.getenv("APPS_NAMESPACE") or (project:gsub("_", "-") .. "-apps")
 
     if action == "package" then
-        return require("deploy.client_package_extract").package(project, app, image, assert(req.root), req.extract_id)
+        return require("deploy.client_package_extract").package(project, app, image, assert(req.root), req.extract_id, {
+            allow_sandboxes = req.allow_sandboxes == true,
+        })
     end
     if action == "package-cleanup" then
         require("deploy.client_package_extract").cleanup(project, app ~= "" and app or nil, req.root, req.extract_id)
@@ -101,25 +103,19 @@ local function operate()
         local database = assert(type(req.database) == "table" and req.database, "缺少应用数据库配置")
         local reg_key = assert(type(req.registration_key) == "string" and #req.registration_key == 64
             and req.registration_key, "缺少应用注册凭据")
-        local deploy = type(req.deploy) == "table" and req.deploy or {}
+        local deploy = assert(type(req.deploy) == "table" and req.deploy, "缺少应用部署清单")
         local center_addr = os.getenv("APP_CENTER_ADDR")
             or ("127.0.0.1:" .. assert(os.getenv("APP_CENTER_PORT"), "缺少 APP_CENTER_ADDR"))
 
-        local desired_env = {
-            APP_ID = app,
-            APP_REGISTRATION_KEY = reg_key,
-            APP_CENTER_ADDR = center_addr,
-            CLUSTER_BIND_HOST = "0.0.0.0",
-            APP_CLUSTER_PORT = tostring(compiler.APP_CLUSTER_PORT),
-        }
-        if type(req.sandbox) == "table" then
-            desired_env.SANDBOX_MANAGER_ADDR = assert(req.sandbox.addr, "缺少沙盒管理器地址")
-            desired_env.APP_SANDBOX_TOKEN = assert(req.sandbox.token, "缺少沙盒鉴权令牌")
-        end
-        for key, value in pairs(app_env) do
-            desired_env[key] = value
-        end
-        desired_env.APP_DATABASE_CONFIG = compiler.canonical_json(database)
+        local desired_env = compiler.runtime_env({
+            app_id = app,
+            deploy = deploy,
+            database = database,
+            registration_key = reg_key,
+            center_addr = center_addr,
+            sandbox = req.sandbox,
+            app_env = app_env,
+        })
 
         local env_hash = compiler.env_hash(desired_env)
         local env_secret_name = compiler.env_secret_name(app, env_hash)

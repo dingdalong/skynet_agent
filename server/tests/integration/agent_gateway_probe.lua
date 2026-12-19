@@ -506,6 +506,34 @@ function M.run(config)
             }).ret, 1)
             return
         end
+        if config.mode == "bootstrap_admin" then
+            local status_code, status_body = gateway.auth_post(config.gateway_url, "status")
+            support.equal(status_code, 200)
+            assert(status_body and status_body.ok == true)
+            local admin
+            if status_body.status == "setup_required" then
+                local key = os.getenv("AGENT_TEST_BOOTSTRAP_KEY")
+                if (not key or key == "") and config.server_log then
+                    local file <close> = assert(io.open(config.server_log))
+                    key = file:read("a"):match("首次超管注册 key=(%x+)")
+                end
+                admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password, true,
+                    { bootstrap_key = assert(key) })
+                clients[#clients + 1] = admin
+                support.equal(admin:request("UserManagementSetRegistrationReq", { enabled = true }).ret, 1)
+            else
+                admin = fixture_admin()
+            end
+            local list = admin:request("AppCenterListReq")
+            support.equal(list.ret, 1)
+            local found
+            for _, svc in ipairs(list.services or {}) do
+                if svc.app_id == "agent" then found = svc end
+            end
+            assert(found and found.approved and found.last and found.last.reviewer == "platform",
+                "Agent 尚未经 platform_apps 启动自动批准")
+            return
+        end
         if config.mode == "ready" or config.mode == "directory_ready" then
             local ready = fixture_admin()
             if config.mode == "ready" then
@@ -670,8 +698,8 @@ function M.run(config)
             support.equal(result.ret, 0, "成功消息不应携带错误码")
             assert(result.content ~= "", "真实模型未返回内容")
             local admin = fixture_admin()
-            support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = false }).ret, 1)
-            support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = true }).ret, 1)
+            support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = false }, 6000).ret, 1)
+            support.equal(admin:request("AppCenterSetReq", { app_id = "agent", enabled = true }, 6000).ret, 1)
             client:close()
             local next_client, restored = login(username)
             support.equal(restored.user_id, snapshot.user_id)

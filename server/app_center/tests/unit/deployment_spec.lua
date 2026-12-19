@@ -234,10 +234,11 @@ describe("应用容器操作", function()
         end
 
         assert.has_error(function()
-            Deployment.package({ app_id = "demo", image = "demo:v1" })
+            Deployment.package({ app_id = "demo", image = "demo:v1" }, { allow_sandboxes = true })
         end, "容器操作超时 package")
         assert.are.equal(2, #spawned)
         assert.are.equal("package", spawned[1].req.action)
+        assert.is_true(spawned[1].req.allow_sandboxes)
         assert.are.equal(200, spawned[1].opts.timeout_ms)
         assert.are.equal("deadbeef01234567", spawned[1].req.extract_id)
         assert.are.equal("package-cleanup", spawned[2].req.action)

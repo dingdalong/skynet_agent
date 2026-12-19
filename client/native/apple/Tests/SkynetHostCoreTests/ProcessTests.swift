@@ -87,18 +87,8 @@ final class ProcessTests: XCTestCase {
             }
             done.fulfill()
         }
-        host.stageLocal(root, lease: managerLease) { result in
-            switch result {
-            case .failure(let error): complete(.failure(error))
-            case .success(let staged):
-                guard Set(staged.manifest.permissions) == Set(permissions) else {
-                    self.host.cancelLocal(staged.token)
-                    complete(.failure(failure("permission", "未确认暂存清单")))
-                    return
-                }
-                self.host.commitLocal(staged.token, completion: complete)
-            }
-        }
+        host.installPreparedCatalog(
+            root, lease: managerLease, expectedPermissions: permissions, completion: complete)
         wait(for: [done], timeout: 8)
         return response
     }
@@ -215,11 +205,7 @@ final class ProcessTests: XCTestCase {
         let other = InstalledApp(
             digest: committed.0.digest, permissions: [], networkOrigins: [], source: .catalog,
             distributor: "https://b.example.test")
-        let local = InstalledApp(
-            digest: committed.0.digest, permissions: [], networkOrigins: [], source: .local,
-            distributor: nil)
         XCTAssertNotEqual(other.stateKey(id), committed.0.stateKey(id))
-        XCTAssertNotEqual(local.stateKey(id), committed.0.stateKey(id))
         // A damaged package drops its record, so it neither pins a distributor nor lingers unremovable.
         try FileManager.default.removeItem(at: committed.1.appendingPathComponent("runtime.js"))
         let damaged = try AppCatalog(root: root, builtins: builtins)
@@ -1084,7 +1070,10 @@ final class ProcessTests: XCTestCase {
         _ = try command("open", ["appId": appId])
         _ = try previousState(["page": "detail", "draft": "account A"])
         let key = AccountSession.key(gateway: url, identity: "native")
-        let file = directory.appendingPathComponent("data/accounts/\(key)/state/local-\(appId).json")
+        let stateKey = InstalledApp(
+            digest: "", permissions: [], networkOrigins: [], source: .catalog, distributor: url
+        ).stateKey(appId)
+        let file = directory.appendingPathComponent("data/accounts/\(key)/state/\(stateKey).json")
         let saved = dictionary(try jsonObject(Data(contentsOf: file))["state"])
         XCTAssertEqual(saved as? [String: String], ["draft": "account A"])
         for background in [true, false] {
@@ -1101,8 +1090,7 @@ final class ProcessTests: XCTestCase {
             "login", ["url": url, "username": "another-user", "password": "native-fixture-password"])
         XCTAssertThrowsError(
             try response {
-                let finish = $0
-                host.stageLocal(source, lease: expired) { result in finish(result.map { _ in [:] }) }
+                host.installPreparedCatalog(source, lease: expired, expectedPermissions: [], completion: $0)
             }
         ) { XCTAssertEqual(($0 as? HostError)?.code, "lease") }
         XCTAssertEqual(dictionary(second["workspace"])["mode"] as? String, "desktop")
@@ -1194,7 +1182,10 @@ final class ProcessTests: XCTestCase {
         wait(for: [ready], timeout: 4)
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let account = AccountSession.key(gateway: gateway, identity: "native")
-        let file = directory.appendingPathComponent("data/accounts/\(account)/state/local-test-storage.json")
+        let key = InstalledApp(
+            digest: "", permissions: [], networkOrigins: [], source: .catalog, distributor: gateway
+        ).stateKey("test-storage")
+        let file = directory.appendingPathComponent("data/accounts/\(account)/state/\(key).json")
         try FileManager.default.removeItem(at: file)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         let rejected = expectation(description: "failed state write rejects command")
@@ -1328,7 +1319,10 @@ final class ProcessTests: XCTestCase {
         wait(for: [ready], timeout: 4)
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let account = AccountSession.key(gateway: gateway, identity: "native")
-        let file = directory.appendingPathComponent("data/accounts/\(account)/state/local-\(id).json")
+        let key = InstalledApp(
+            digest: "", permissions: [], networkOrigins: [], source: .catalog, distributor: gateway
+        ).stateKey(id)
+        let file = directory.appendingPathComponent("data/accounts/\(account)/state/\(key).json")
         let backup = file.appendingPathExtension("saved")
         try FileManager.default.moveItem(at: file, to: backup)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)

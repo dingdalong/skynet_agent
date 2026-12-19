@@ -270,6 +270,7 @@ function AgentSession:open_agent()
         project_name = item and (item.display_name or item.cloud_project),
         tools = config.tools,
         tool_registry = owner.tool_registry,
+        skill_registry = owner.skill_registry,
         project_instructions_max_bytes = config.project_instructions_max_bytes,
         permission_llm = Provider.resolve(owner.model_provider, self:permission_model_id(model_id)),
         permission = config.permission,

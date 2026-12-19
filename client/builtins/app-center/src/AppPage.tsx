@@ -173,11 +173,7 @@ export function AppPage({
                             </Text>
                             {item.conflict && (
                                 <Text size="sm" color="secondary">
-                                    {"本机已安装" +
-                                        (item.conflict.source === "local"
-                                            ? "开发包形式"
-                                            : "其他服务器分发") +
-                                        "的同名应用，卸载后才能从这里获取。"}
+                                    本机已安装其他服务器分发的同名应用，卸载后才能从这里获取。
                                 </Text>
                             )}
                             <HStack gap={2} wrap="wrap" vAlign="center">

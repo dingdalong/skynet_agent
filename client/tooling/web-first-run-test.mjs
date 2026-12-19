@@ -9,13 +9,12 @@ import {
 
 const {
     SKYNET_WEB_BOOTSTRAP_KEY: key,
-    SKYNET_WEB_REQUEST_ID: requestId,
     SKYNET_TEST_ADMIN_USERNAME: admin,
     SKYNET_TEST_ADMIN_PASSWORD: adminPassword,
     SKYNET_TEST_USERNAME: username,
     SKYNET_TEST_PASSWORD: password,
 } = process.env;
-assert(key && requestId && admin && adminPassword && username && password);
+assert(key && admin && adminPassword && username && password);
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -51,12 +50,6 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         .click();
     await catalog
         .getByRole("button", { name: "查看 Agent 详情", exact: true })
-        .click();
-    await catalog.getByText(requestId, { exact: false }).first().waitFor();
-    await catalog
-        .getByRole("button", { name: "批准", exact: true })
-        .filter({ visible: true })
-        .last()
         .click();
     await catalog
         .getByText("运行中", { exact: true })

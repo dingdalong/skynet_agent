@@ -16,7 +16,7 @@ export interface AppSummary {
     build?: string;
     digest?: string;
     description?: string;
-    source: "builtin" | "catalog" | "local";
+    source: "builtin" | "catalog";
     distributor?: string;
     size: number;
     networkOrigins: string[];
@@ -57,7 +57,7 @@ export function formatPackageSize(size: number): string {
 }
 
 export function appSourceLabel(source: AppSummary["source"]): string {
-    return { builtin: "内置", catalog: "应用中心", local: "开发包" }[source];
+    return { builtin: "内置", catalog: "应用中心" }[source];
 }
 
 export function validateUsername(rawUsername: string): string | undefined {

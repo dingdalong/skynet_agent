@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "main": {
+    "schema": "agent/schema.proto",
     "memoryMiB": 512,
     "egress": true,
     "volume": {

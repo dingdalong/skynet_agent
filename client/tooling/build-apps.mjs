@@ -3,41 +3,52 @@ import react from "@vitejs/plugin-react";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { fileHashes } from "./file-hashes.mjs";
-import "./generate-tokens.mjs";
-import "./generate-protocol.mjs";
+import { appAliases, clientRoot } from "./app-aliases.mjs";
 
-const root = fileURLToPath(new URL("../", import.meta.url));
-const aliases = {
-    "react-dom": `${root}node_modules/react-dom`,
-    react: `${root}node_modules/react`,
-    "@skynet/contracts": `${root}packages/contracts/src/index.ts`,
-    "@skynet/app-runtime": `${root}packages/app-runtime/src/index.ts`,
-    "@skynet/agent-client/selectors": `${root}packages/agent-client/src/selectors.ts`,
-    "@skynet/agent-client/types": `${root}packages/agent-client/src/types.ts`,
-    "@skynet/agent-client": `${root}packages/agent-client/src/index.ts`,
-    "@skynet/app-sdk/react": `${root}packages/app-sdk/src/react.tsx`,
-    "@skynet/app-sdk/protocol": `${root}packages/app-sdk/src/protocol.ts`,
-    "@skynet/app-sdk/platform": `${root}packages/app-sdk/src/platform.ts`,
-    "@skynet/app-sdk": `${root}packages/app-sdk/src/bridge.ts`,
-    "@skynet/tokens": `${root}packages/tokens/theme.ts`,
-};
+const root = clientRoot;
+const aliases = appAliases(root);
+const toolchainRequire = createRequire(import.meta.url);
+
+function toolchainResolvePlugin() {
+    return {
+        name: "skynet-toolchain-resolve",
+        resolveId(source) {
+            if (
+                source.startsWith("@astryxdesign/") ||
+                source.startsWith("@heroicons/") ||
+                source === "protobufjs" ||
+                source.startsWith("protobufjs/")
+            ) {
+                try {
+                    return toolchainRequire.resolve(source);
+                } catch {
+                    return null;
+                }
+            }
+            return null;
+        },
+    };
+}
 
 export async function buildPresentation(source, output) {
+    const insideClient = path.resolve(source).startsWith(path.resolve(root));
     await buildWeb({
         configFile: false,
         root: source,
         base: "./",
-        plugins: [react()],
+        cacheDir: insideClient
+            ? undefined
+            : path.join(tmpdir(), "skynet-vite-cache"),
+        plugins: [toolchainResolvePlugin(), react()],
         resolve: {
             alias: [
                 {
                     find: /^@astryxdesign\/core$/,
-                    replacement: createRequire(import.meta.url).resolve(
-                        "@astryxdesign/core",
-                    ),
+                    replacement: toolchainRequire.resolve("@astryxdesign/core"),
                 },
                 ...Object.entries(aliases).map(([find, replacement]) => ({
                     find,
@@ -79,6 +90,7 @@ export async function packageApp(source, output, { runtimePlugins = [] } = {}) {
         plugins: runtimePlugins,
         inject: [`${root}packages/app-runtime/src/text-codec.ts`],
         alias: aliases,
+        nodePaths: [`${root}node_modules`],
         footer: { js: "globalThis.SkynetApp = SkynetRuntime.default;" },
     });
     const files = await fileHashes(output);
@@ -89,6 +101,8 @@ export async function packageApp(source, output, { runtimePlugins = [] } = {}) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+    await import("./generate-tokens.mjs");
+    await import("./generate-protocol.mjs");
     if (process.argv[2]) {
         const source = path.resolve(process.argv[2]);
         const manifest = JSON.parse(

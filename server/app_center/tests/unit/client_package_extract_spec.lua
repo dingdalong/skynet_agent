@@ -75,6 +75,11 @@ describe("客户端包提取与校验", function()
         local manifest = opts.manifest or default_manifest(files)
         local manifest_raw = opts.manifest_raw or json.encode(manifest)
         export_fn = function(_, out_dir)
+            local deploy_path
+            if opts.deploy_raw ~= false then
+                deploy_path = out_dir .. "/deploy.json"
+                write_bytes(deploy_path, opts.deploy_raw or '{"schemaVersion":1,"main":{"schema":"echo.proto"}}')
+            end
             local client_dir = out_dir .. "/client"
             Store.ensure_directory(client_dir)
             if manifest_raw ~= false then
@@ -84,10 +89,10 @@ describe("客户端包提取与校验", function()
                 write_bytes(client_dir .. "/" .. rel, body)
             end
             if opts.mutate then opts.mutate(client_dir) end
-            return { client_dir = client_dir }
+            return { client_dir = client_dir, deploy_json = deploy_path }
         end
         return extract.package("skynet-test", opts.app_id or "echo", "registry.local:15000/echo:test",
-            root, opts.extract_id or "0123456789abcdef")
+            root, opts.extract_id or "0123456789abcdef", opts.package_opts)
     end
 
     before_each(function()
@@ -127,12 +132,46 @@ describe("客户端包提取与校验", function()
     it("合法客户端包通过校验、落盘暂存目录并清理导出目录", function()
         local result = run_package()
         assert.are.equal(pinned_image, result.image_id)
+        assert.are.equal("echo.proto", result.deploy.schema)
         assert.are.equal("Echo", result.client.name)
         assert.are.equal("1.0.1", result.client.version)
         assert.are.equal(result.client.digest:sub(1, 12), result.client.build)
         assert.are.equal("directory", lfs.attributes(result.stage, "mode"))
         assert.same({ ".stage-0123456789abcdef" }, temp_leftovers(root))
 
+        extract.cleanup("skynet-test", "echo", root, "0123456789abcdef")
+        assert.same({}, temp_leftovers(root))
+    end)
+
+    it("拒绝缺少 deploy.json 或非平台应用声明 sandboxes 且无残留", function()
+        assert.error_matches(function()
+            run_package({ deploy_raw = false })
+        end, "缺少必填的 /opt/skynet/deploy.json")
+        assert.same({}, temp_leftovers(root))
+
+        local sandbox_deploy = [[{
+            "schemaVersion": 1,
+            "main": { "schema": "echo.proto" },
+            "sandboxes": {
+                "maxConcurrent": 1,
+                "templates": {
+                    "t": {
+                        "containers": [{"name":"r","image":"img:1","user":"65532:65532"}],
+                        "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                    }
+                }
+            }
+        }]]
+        assert.error_matches(function()
+            run_package({ deploy_raw = sandbox_deploy })
+        end, "仅平台应用允许声明 sandboxes")
+        assert.same({}, temp_leftovers(root))
+
+        local allowed = run_package({
+            deploy_raw = sandbox_deploy,
+            package_opts = { allow_sandboxes = true },
+        })
+        assert.is_table(allowed.deploy.sandboxes)
         extract.cleanup("skynet-test", "echo", root, "0123456789abcdef")
         assert.same({}, temp_leftovers(root))
     end)

@@ -100,6 +100,26 @@ describe("k8s_compiler", function()
         assert.are.equal(digest_img, dep.spec.template.spec.containers[1].image)
         assert.are.equal("1024Mi", dep.spec.template.spec.containers[1].resources.limits.memory)
         assert.are.equal("/work", dep.spec.template.spec.containers[1].volumeMounts[1].mountPath)
+
+        local runtime_env = compiler.runtime_env({
+            app_id = "agent",
+            deploy = { schema = "agent/schema.proto" },
+            database = db_a,
+            registration_key = string.rep("f", 64),
+            center_addr = "app-center.skynet-agent-core.svc:18081",
+            app_env = { APP_INSTANCES = "2", APP_SCHEMA = "hijacked.proto" },
+        })
+        assert.are.equal("agent/schema.proto", runtime_env.APP_SCHEMA)
+        assert.are.equal("2", runtime_env.APP_INSTANCES)
+        assert.error_matches(function()
+            compiler.runtime_env({
+                app_id = "agent",
+                deploy = {},
+                database = db_a,
+                registration_key = string.rep("f", 64),
+                center_addr = "app-center.skynet-agent-core.svc:18081",
+            })
+        end, "main.schema")
     end)
 
     it("全出网 Pod NetworkPolicy 统一套用 isBlockedIp 封禁网段、放行 DNS，并严禁应用连接 Gateway 明文口", function()

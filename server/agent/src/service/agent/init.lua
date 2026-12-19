@@ -1,6 +1,7 @@
 local class = require("class")
 local skynet = require("skynet")
 local Prompts = require("agent.prompts")
+local Skills = require("agent.skills")
 local App = require("agent.app")
 local log = require("log")
 local error_code = require("error_code")
@@ -10,6 +11,7 @@ local error_code = require("error_code")
 ---@field locks table<string, function>
 ---@field tool_registry agent.ToolRegistry?
 ---@field templates agent.PromptTemplates?
+---@field skills agent.SkillRegistry?
 ---@field available boolean
 local AgentService = class()
 local Store = require("agent.persistence")
@@ -26,11 +28,13 @@ function AgentService:ctor()
     self.locks = {}
     self.tool_registry = nil
     self.templates = nil
+    self.skills = nil
     self.available = true
 end
 
 function AgentService:init()
     self.templates = Prompts.load_templates()
+    self.skills = Skills.load()
 end
 
 ---@return agent.App?
@@ -58,7 +62,7 @@ function AgentService:_handle(context, identity, name, args)
     end
     if not app then
         self.tool_registry = self.tool_registry or require("agent.tools").discover()
-        app = App:new(identity, context.source, self.templates, self.tool_registry)
+        app = App:new(identity, context.source, self.templates, self.tool_registry, self.skills)
         if not pcall(Store.restore, app) then
             return { ret = error_code.call_fail, error = { message = "历史读取失败，请重试", retryable = true } }
         end

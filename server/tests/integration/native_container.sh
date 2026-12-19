@@ -20,6 +20,11 @@ print("action=" .. quote(req.action or ""))
 print("app=" .. quote(req.app_id or ""))
 print("wait_exit=" .. (req.wait_exit and "1" or "0"))
 print("registration_key=" .. quote(req.registration_key or ""))
+if type(req.deploy) == "table" and type(req.deploy.schema) == "string" then
+    print("deploy_schema=" .. quote(req.deploy.schema))
+else
+    print("deploy_schema=''")
+end
 if type(req.database) == "table" then
     print("database=" .. quote(json.encode(req.database)))
 else
@@ -37,7 +42,12 @@ eval "$parsed"
 
 case "$action" in
     package)
-        printf '{"value":{"image_id":"fixture"}}\n' > "$res_file"
+        if [ "$app" = agent ]; then
+            pkg_schema="agent/schema.proto"
+        else
+            pkg_schema="echo.proto"
+        fi
+        printf '{"value":{"image_id":"fixture","deploy":{"schema_version":1,"schema":"%s","memory_mib":512,"egress":false,"settings":[]}}}\n' "$pkg_schema" > "$res_file"
         exit 0 ;;
     package-cleanup)
         printf '{"value":{}}\n' > "$res_file"
@@ -65,7 +75,7 @@ case "$action" in
             rm -f "$exit_file" "$state"
             if [ "$app" = agent ]; then
                 app_dir="$FIXTURE_DIR/server/agent"
-                schema="agent/schema.proto"
+                schema="${deploy_schema:-agent/schema.proto}"
                 log_file="$FIXTURE_DIR/app.log"
                 if [ -f "$FIXTURE_DIR/agent-override.lua" ]; then
                     cfg_override="$FIXTURE_DIR/agent-override.lua"
@@ -74,7 +84,7 @@ case "$action" in
                 fi
             else
                 app_dir="$FIXTURE_DIR/server/echo"
-                schema="echo.proto"
+                schema="${deploy_schema:-echo.proto}"
                 log_file="$FIXTURE_DIR/echo.log"
                 cfg_override="tests/fixtures/config.lua"
             fi

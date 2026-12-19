@@ -1,4 +1,12 @@
+local Frame = require("network.frame")
+
 local Schema = {}
+
+local PLATFORM_APP_KEYS = {
+    app_id = true,
+    name = true,
+    image = true,
+}
 
 local function env_bool(loader, name)
     local raw = loader.env(name)
@@ -6,6 +14,22 @@ local function env_bool(loader, name)
     if raw == "1" or raw == "true" or raw == "yes" then return true end
     if raw == "0" or raw == "false" or raw == "no" then return false end
     return raw
+end
+
+local function env_json_array(loader, name)
+    local raw = loader.env(name)
+    if raw == nil then return nil end
+    local strict = require("cjson").new()
+    strict.decode_array_with_array_mt(true)
+    local ok, decoded = pcall(strict.decode, raw)
+    if not ok or type(decoded) ~= "table" or getmetatable(decoded) ~= strict.array_mt then
+        return raw
+    end
+    local items = {}
+    for index = 1, #decoded do
+        items[index] = decoded[index]
+    end
+    return items
 end
 
 function Schema.env(loader)
@@ -43,8 +67,10 @@ function Schema.env(loader)
     local storage_class = loader.env("APP_STORAGE_CLASS")
     local volume_access_mode = loader.env("APP_VOLUME_ACCESS_MODE")
     local volume_size = loader.env("APP_VOLUME_SIZE")
+    local platform_apps = env_json_array(loader, "APP_CENTER_PLATFORM_APPS")
     if package_root or project or core_namespace or apps_namespace or sandbox_addr or deployer
-        or crane_insecure ~= nil or crane_platform or storage_class or volume_access_mode or volume_size then
+        or crane_insecure ~= nil or crane_platform or storage_class or volume_access_mode or volume_size
+        or platform_apps ~= nil then
         env.app_center = {
             client_package_root = package_root,
             project = project,
@@ -57,6 +83,7 @@ function Schema.env(loader)
             app_storage_class = storage_class,
             app_volume_access_mode = volume_access_mode,
             app_volume_size = volume_size,
+            platform_apps = platform_apps,
         }
     end
     return env
@@ -104,6 +131,36 @@ function Schema.validate(config, loader)
         "服务器配置 app_center.app_volume_access_mode 必须是 ReadWriteOnce 或 ReadWriteMany")
     assert(loader.string_field(center.app_volume_size, "app_center.app_volume_size"):match("^%d+[MG]i$"),
         "服务器配置 app_center.app_volume_size 无效")
+    local platform_apps = loader.table_field(center.platform_apps, "app_center.platform_apps")
+    local count = #platform_apps
+    assert(count <= 32, "服务器配置 app_center.platform_apps 数量过多")
+    local total = 0
+    for key in pairs(platform_apps) do
+        total = total + 1
+        assert(type(key) == "number" and key % 1 == 0 and key >= 1 and key <= count,
+            "服务器配置 app_center.platform_apps 必须是连续数组")
+    end
+    assert(total == count, "服务器配置 app_center.platform_apps 必须是连续数组")
+    local seen_apps = {}
+    for index = 1, count do
+        local label = "app_center.platform_apps[" .. index .. "]"
+        local item = loader.table_field(platform_apps[index], label)
+        for key in pairs(item) do
+            assert(PLATFORM_APP_KEYS[key], "服务器配置 " .. label .. " 包含未知字段: " .. tostring(key))
+        end
+        local app_id = loader.string_field(item.app_id, label .. ".app_id")
+        assert(Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id),
+            "服务器配置 " .. label .. ".app_id 无效")
+        assert(not seen_apps[app_id], "服务器配置 app_center.platform_apps 包含重复 app_id: " .. app_id)
+        seen_apps[app_id] = true
+        local name = loader.string_field(item.name, label .. ".name")
+        local name_len = utf8.len(name)
+        assert(name_len and name_len >= 1 and name_len <= 128 and not name:find("%c"),
+            "服务器配置 " .. label .. ".name 无效")
+        local image = loader.string_field(item.image, label .. ".image")
+        assert(#image <= 255 and image:match("^[%w][%w./_:@%-]*$"),
+            "服务器配置 " .. label .. ".image 无效")
+    end
 end
 
 return Schema

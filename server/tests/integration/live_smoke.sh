@@ -95,8 +95,6 @@ if ! "$server_root/start.sh" >"$startup_log" 2>&1; then
     exit 1
 fi
 
-agent_request=$("$server_root/app_center/appctl" submit --app-id agent --name Agent --image "$agent_ref")
-export AGENT_TEST_REQUEST_ID="$agent_request"
 export AGENT_WS_URL="ws://127.0.0.1:${GATEWAY_PORT}/agent"
 AGENT_TEST_BOOTSTRAP_KEY=$(kctl -n "$CORE_NAMESPACE" logs deploy/gateway | sed -n 's/.*首次超管注册 key=\([0-9a-f]*\).*/\1/p' | tail -n 1)
 export AGENT_TEST_BOOTSTRAP_KEY
@@ -106,15 +104,15 @@ if [ "$scenario" = web ]; then
     SKYNET_TEST_ADMIN_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
     SKYNET_TEST_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
     export SKYNET_TEST_ADMIN_PASSWORD SKYNET_TEST_PASSWORD
-    export SKYNET_WEB_BOOTSTRAP_KEY="$AGENT_TEST_BOOTSTRAP_KEY" SKYNET_WEB_REQUEST_ID="$agent_request"
+    export SKYNET_WEB_BOOTSTRAP_KEY="$AGENT_TEST_BOOTSTRAP_KEY"
     daily_provider | sh client/tooling/web.sh test-first
     exit 0
 fi
 
 attempt=0
-until probe agent_gateway_probe approve_agent >/dev/null 2>&1; do
+until probe agent_gateway_probe bootstrap_admin >/dev/null 2>&1; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 60 ] || { echo "Agent 未通过审批" >&2; exit 1; }
+    [ "$attempt" -lt 60 ] || { echo "Agent 未通过 platform_apps 启动自动批准" >&2; exit 1; }
     sleep 0.5
 done
 attempt=0

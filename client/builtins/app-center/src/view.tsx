@@ -424,23 +424,6 @@ function AppCenter() {
                                             {storePageLabel(currentPage)}
                                         </Heading>
                                     )}
-                                    {!visibleApp &&
-                                        currentPage === "installed" &&
-                                        canInstall && (
-                                            <Button
-                                                label="安装开发包…"
-                                                variant="secondary"
-                                                size="sm"
-                                                isDisabled={!!busyId}
-                                                onClick={() =>
-                                                    void perform(
-                                                        "local",
-                                                        app.installLocal,
-                                                        "local",
-                                                    )
-                                                }
-                                            />
-                                        )}
                                 </HStack>
                                 {!visibleApp && (!wide || collapsed) && (
                                     <StoreSearch

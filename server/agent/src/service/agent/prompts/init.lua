@@ -10,6 +10,7 @@ local Prompts = {}
 ---@class agent.PromptFacts
 ---@field workspace string
 ---@field tools table[]
+---@field skills agent.SkillRegistry?
 ---@field permission agent.PermissionConfig?
 ---@field tool_config agent.ToolConfig?
 
@@ -55,6 +56,12 @@ function Prompts.initial_messages(templates, facts)
         messages[#messages + 1] = {
             role = "developer", source = "app", content = template(templates, "permissions"),
         }
+    end
+    if facts.skills then
+        local summary = require("agent.skills").format_summary(facts.skills)
+        if summary then
+            messages[#messages + 1] = { role = "developer", source = "app", content = summary }
+        end
     end
     local environment = { "<environment_context>", "工作目录: " .. facts.workspace,
         "操作系统: linux", "可用工具: " .. (#names > 0 and table.concat(names, ", ") or "无") }

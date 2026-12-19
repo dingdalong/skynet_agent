@@ -25,6 +25,7 @@ local TOP_LEVEL_KEYS = {
 }
 
 local MAIN_KEYS = {
+    schema = true,
     memoryMiB = true,
     egress = true,
     volume = true,
@@ -149,6 +150,18 @@ local function valid_identifier(name)
         return name:match("^[a-z0-9]$") ~= nil
     end
     return name:match("^[a-z0-9][a-z0-9%-]*[a-z0-9]$") ~= nil
+end
+
+local function validate_schema(path)
+    assert(type(path) == "string" and #path >= 7 and #path <= 128, "部署清单 main.schema 必须是必填的相对 .proto 路径")
+    assert(path:sub(1, 1) ~= "/" and path:sub(-1) ~= "/", "部署清单 main.schema 不能以斜杠开头或结尾")
+    assert(not path:find("//", 1, true), "部署清单 main.schema 不能包含空路径段")
+    assert(path:sub(-6) == ".proto", "部署清单 main.schema 必须以 .proto 结尾")
+    for segment in path:gmatch("[^/]+") do
+        assert(segment ~= "." and segment ~= ".." and segment:match("^[A-Za-z0-9._-]+$"),
+            "部署清单 main.schema 包含非法路径段: " .. segment)
+    end
+    return path
 end
 
 local function validate_mount_path(path, label)
@@ -340,42 +353,28 @@ function M.sandbox_images(deploy)
     return result
 end
 
----返回镜像未携带 `/opt/skynet/deploy.json` 时的默认受限部署声明。
----@return table
-function M.default()
-    return {
-        schema_version = 1,
-        memory_mib = M.DEFAULT_MEMORY_MIB,
-        egress = false,
-        settings = {},
-    }
-end
-
 ---严格按白名单校验并规范化 `/opt/skynet/deploy.json` 内容。
 ---@param raw string
+---@param opts { allow_sandboxes?: boolean }?
 ---@return table
-function M.parse(raw)
+function M.parse(raw, opts)
     assert(type(raw) == "string" and #raw > 0 and #raw <= M.MAX_BYTES, "部署清单大小无效")
     local ok, doc = pcall(strict.decode, raw)
     assert(ok and is_object(doc), "部署清单必须是有效的 JSON 对象")
     check_whitelist(doc, TOP_LEVEL_KEYS, "部署清单")
     assert(type(doc.schemaVersion) == "number" and doc.schemaVersion == 1, "部署清单 schemaVersion 必须为 1")
 
-    local memory_mib = M.DEFAULT_MEMORY_MIB
-    local egress = false
+    assert(is_object(doc.main), "部署清单缺少必填的 main 对象")
+    check_whitelist(doc.main, MAIN_KEYS, "部署清单 main")
+    local schema = validate_schema(doc.main.schema)
+    local memory_mib = opt_int(doc.main.memoryMiB, M.DEFAULT_MEMORY_MIB, M.MIN_MEMORY_MIB, M.MAX_MEMORY_MIB,
+        "部署清单 main.memoryMiB")
+    local egress = opt_bool(doc.main.egress, false, "部署清单 main.egress")
     local volume_mount_path = nil
-
-    if doc.main ~= nil then
-        assert(is_object(doc.main), "部署清单 main 必须是对象")
-        check_whitelist(doc.main, MAIN_KEYS, "部署清单 main")
-        memory_mib = opt_int(doc.main.memoryMiB, M.DEFAULT_MEMORY_MIB, M.MIN_MEMORY_MIB, M.MAX_MEMORY_MIB,
-            "部署清单 main.memoryMiB")
-        egress = opt_bool(doc.main.egress, false, "部署清单 main.egress")
-        if doc.main.volume ~= nil then
-            assert(is_object(doc.main.volume), "部署清单 main.volume 必须是对象")
-            check_whitelist(doc.main.volume, VOLUME_KEYS, "部署清单 main.volume")
-            volume_mount_path = validate_mount_path(doc.main.volume.mountPath)
-        end
+    if doc.main.volume ~= nil then
+        assert(is_object(doc.main.volume), "部署清单 main.volume 必须是对象")
+        check_whitelist(doc.main.volume, VOLUME_KEYS, "部署清单 main.volume")
+        volume_mount_path = validate_mount_path(doc.main.volume.mountPath)
     end
 
     local settings = {}
@@ -412,10 +411,15 @@ function M.parse(raw)
         end
     end
 
-    local sandboxes = doc.sandboxes ~= nil and parse_sandboxes(doc.sandboxes, volume_mount_path ~= nil) or nil
+    local sandboxes = nil
+    if doc.sandboxes ~= nil then
+        assert(type(opts) == "table" and opts.allow_sandboxes == true, "仅平台应用允许声明 sandboxes 沙盒模板")
+        sandboxes = parse_sandboxes(doc.sandboxes, volume_mount_path ~= nil)
+    end
 
     return {
         schema_version = 1,
+        schema = schema,
         memory_mib = memory_mib,
         egress = egress,
         volume_mount_path = volume_mount_path,

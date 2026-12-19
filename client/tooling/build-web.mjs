@@ -3,6 +3,8 @@ import { cp, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import "./generate-tokens.mjs";
+import "./generate-protocol.mjs";
 import { buildPresentation, packageApp } from "./build-apps.mjs";
 import { staticWebProtocol } from "./static-web-protocol.mjs";
 

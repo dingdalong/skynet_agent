@@ -26,6 +26,7 @@ local DEFAULT_MAX_PARALLEL_TOOLS = 4
 ---@field workspace string
 ---@field session_id string
 ---@field tool_registry agent.ToolRegistry
+---@field skill_registry agent.SkillRegistry?
 ---@field tools agent.ToolConfig
 ---@field permission agent.PermissionConfig
 ---@field permission_llm llm.Config?
@@ -65,6 +66,7 @@ function Agent:ctor(llm_config, templates, options)
     local facts = options and {
         workspace = options.workspace,
         tools = options.tool_registry.specs,
+        skills = options.skill_registry,
         permission = options.permission,
         tool_config = options.tools,
     } or nil

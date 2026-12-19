@@ -244,60 +244,6 @@ final class AppSurface: NSView, WKNavigationDelegate {
             reply(.success([:]))
             return
         }
-        if kind == "apps.installLocal" {
-            core.mayManageApps(lease: lease) { allowed in
-                DispatchQueue.main.async {
-                    guard allowed else {
-                        reply(.failure(HostError("permission", "没有应用管理权限")))
-                        return
-                    }
-                    let panel = NSOpenPanel()
-                    panel.title = String(localized: "install.directory.title", table: "DirectoryPicker")
-                    panel.prompt = String(localized: "install.directory.choose", table: "DirectoryPicker")
-                    panel.canChooseDirectories = true
-                    panel.canChooseFiles = false
-                    panel.treatsFilePackagesAsDirectories = true
-                    panel.allowsMultipleSelection = false
-                    panel.begin { response in
-                        guard response == .OK, let url = panel.url else {
-                            reply(.success(["cancelled": true]))
-                            return
-                        }
-                        self.core.stageLocal(url, lease: lease) { result in
-                            DispatchQueue.main.async {
-                                switch result {
-                                case .failure(let error): reply(.failure(error))
-                                case .success(let staged):
-                                    guard self.session == current else {
-                                        self.core.cancelLocal(staged.token)
-                                        return
-                                    }
-                                    let manifest = staged.manifest
-                                    let alert = NSAlert()
-                                    alert.messageText = "安装开发包「\(manifest.name)」？"
-                                    alert.informativeText =
-                                        "权限\n"
-                                        + (manifest.permissions.isEmpty
-                                            ? "无" : manifest.permissions.joined(separator: "\n"))
-                                        + "\n\n网络来源\n"
-                                        + (manifest.networkOrigins.isEmpty
-                                            ? "无" : manifest.networkOrigins.joined(separator: "\n"))
-                                    alert.addButton(withTitle: "安装")
-                                    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-                                    if alert.runModal() == .alertFirstButtonReturn {
-                                        self.core.commitLocal(staged.token, completion: reply)
-                                    } else {
-                                        self.core.cancelLocal(staged.token)
-                                        reply(.success(["cancelled": true]))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            return
-        }
         core.request(
             lease: lease, kind: kind, input: body["input"] as? [String: Any] ?? [:], completion: reply)
     }

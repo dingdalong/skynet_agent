@@ -1417,5 +1417,16 @@ describe("agent UI presentation helpers", () => {
         expect(cardHtml).toContain("附加项");
         expect(cardHtml).toContain("其他补充");
         expect(cardHtml).toContain("提交回答");
+
+        const skillTool = presentToolCall(
+            makeToolCall({
+                name: "read_skill",
+                arguments: JSON.stringify({ name: "skynet-app-server" }),
+                status: "completed",
+            }),
+        );
+        expect(skillTool.node).toBe("内置技能");
+        expect(skillTool.target).toBe("skynet-app-server");
+        expect(skillTool.detailCode?.title).toBe("读取内置技能");
     });
 });

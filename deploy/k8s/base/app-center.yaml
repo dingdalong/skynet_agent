@@ -92,6 +92,8 @@ spec:
               value: /registry-auth
             - name: CRANE_INSECURE
               value: "0"
+            - name: APP_CENTER_PLATFORM_APPS
+              value: '[{"app_id":"agent","name":"Agent","image":"registry.skynet-registry.svc:15000/skynet-agent-agent:local"}]'
           volumeMounts:
             - name: cluster-key
               mountPath: /cluster

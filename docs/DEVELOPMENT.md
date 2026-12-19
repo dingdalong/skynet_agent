@@ -141,13 +141,7 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `SKYNET_PROJECT
 
 ### 首次部署 Agent
 
-在部署机提交已推送到私有仓库的 Agent 镜像：
-
-```sh
-./server/app_center/appctl submit --app-id agent --name Agent --image registry.skynet-registry.svc:15000/skynet-agent-agent:local
-```
-
-用拥有应用中心管理权限的账号登录，在「应用中心 → 服务管理」批准申请。Agent Pod 启动并注册后，网关开始转发请求。Agent 管理员首次在「Agent 设置 → 模型服务」保存配置后即可对话。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
+Agent 已在 `deploy/k8s/base/app-center.yaml` 中通过 `APP_CENTER_PLATFORM_APPS` 声明为平台应用：执行 `./server/start.sh` 启动或升级后，App Center 在初始化时会自动对账并批准最新 Agent 镜像，分配专属库、注入 `APP_SCHEMA` 并拉起 Pod（无需手工执行 `appctl submit` 或在页面点击批准）。Agent 管理员首次在「Agent 设置 → 模型服务」保存配置后即可对话。重启时 App Center 根据 MongoDB 中的批准版本和期望启停状态恢复应用。
 
 ### 停用与下架
 
@@ -182,7 +176,7 @@ docker push 127.0.0.1:15000/skynet-echo:local
 
 停用、下架与数据保留规则见[停用与下架](#停用与下架)。
 
-App Center 按已批准的仓库 `@sha256` 摘要在 `<project>-apps` Namespace 编排应用，并经不可变哈希 `Secret` 注入 `APP_ID`、固定集群端口 `APP_CLUSTER_PORT=18090`、`CLUSTER_BIND_HOST=0.0.0.0` 和注册凭据。应用加载协议与 Actor 后监听集群端口，向 App Center 报到。握手通过后 Gateway 按应用 Service DNS 与上报端口安装路由。已在运行的应用直接与 Gateway 通信。
+App Center 按已批准的仓库 `@sha256` 摘要在 `<project>-apps` Namespace 编排应用，并经不可变哈希 `Secret` 注入 `APP_ID`、`APP_SCHEMA`（来自镜像必填 `/opt/skynet/deploy.json` 的 `main.schema`）、固定集群端口 `APP_CLUSTER_PORT=18090`、`CLUSTER_BIND_HOST=0.0.0.0` 和注册凭据。应用加载协议与 Actor 后监听集群端口，向 App Center 报到。握手通过后 Gateway 按应用 Service DNS 与上报端口安装路由。已在运行的应用直接与 Gateway 通信。Agent 工作区内置离线 `skynet-app` 命令（`init` / `check` / `pack`），基于只读 `skynet-platform-sdk-app` 底座树与 `skynet-client-toolchain` 离线完成脚手架初始化、协议/模块/单测/TS/Astryx 自检与归档打包。
 
 ## 热更新
 

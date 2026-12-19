@@ -84,7 +84,7 @@ export interface StoreApp {
     cover?: string;
     /** Installed copy that belongs to this listing (built-in or from the current gateway). */
     localApp?: AppSummary;
-    /** Same ID installed from a dev package or another gateway; this listing cannot replace it. */
+    /** Same ID installed from another gateway; this listing cannot replace it. */
     conflict?: AppSummary;
     /** Installed from another gateway's App Center. */
     foreign?: boolean;
@@ -537,7 +537,7 @@ export function installedEmptyState(
     }
     return {
         title: "暂无已安装应用",
-        description: "从探索页获取应用，或安装本地开发包。",
+        description: "从探索页获取应用。",
     };
 }
 

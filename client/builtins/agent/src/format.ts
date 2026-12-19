@@ -892,6 +892,19 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         };
     }
 
+    if (tool.name === "read_skill" && typeof parsed?.name === "string") {
+        return {
+            ...presentation,
+            node: "内置技能",
+            target: parsed.name,
+            detailCode: {
+                title: "读取内置技能",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
     if (tool.name === "read_file" && typeof parsed?.path === "string") {
         const startLine =
             typeof parsed.start_line === "number" ? parsed.start_line : null;

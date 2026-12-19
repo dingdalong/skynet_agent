@@ -26,6 +26,7 @@ local CATALOG_PAGE_MAX_BYTES = 64 * 1024
 ---@field documents table<string, table>
 ---@field locks table
 ---@field reconciling table
+---@field platform_syncing table<string, boolean>
 ---@field uncertain table
 ---@field retired table
 ---@field revision integer
@@ -52,6 +53,7 @@ function Center:ctor()
     self.apps = {}
     self.key, self.epoch, self.gateway, self.sandbox_manager = nil, nil, nil, nil
     self.documents, self.locks, self.reconciling, self.uncertain, self.retired = {}, {}, {}, {}, {}
+    self.platform_syncing = {}
     self.revision = 0
     self.closed = false
     self.freezing = false
@@ -126,7 +128,9 @@ function Center:_reconcile_all()
     local ids = table.copy(self.uncertain)
     for id in pairs(self.documents) do ids[id] = true end
     for id in pairs(ids) do
-        if not self.reconciling[id] then
+        local doc = self.documents[id]
+        local awaiting_platform_sync = self.platform_syncing[id] and not (doc and doc.removed)
+        if not self.reconciling[id] and not awaiting_platform_sync then
             self.reconciling[id] = true
             skynet.fork(function()
                 local ok, err = pcall(AppCatalog.lock(self, id), self._reconcile, self, id)
@@ -135,6 +139,47 @@ function Center:_reconcile_all()
             end)
         end
     end
+end
+
+function Center:_reconcile_platform_app(spec)
+    local id = spec.app_id
+    local backoff = 100
+    while not self.freezing and not self.closed do
+        local ok, changed_or_err = pcall(function()
+            local packaged = Deployment.package({ app_id = id, image = spec.image }, { allow_sandboxes = true })
+            local stage_guard <close> = setmetatable({}, {
+                __close = function()
+                    if packaged.stage then
+                        local removed, err = pcall(Packages.remove_tree, packaged.stage)
+                        if not removed then log.failure("app_center", "cleanup stage " .. id, err) end
+                    end
+                end,
+            })
+            return AppCatalog.lock(self, id)(function()
+                assert(not self.freezing and not self.closed, "节点正在关闭")
+                AppCatalog.refresh(self, id)
+                local ok_reconcile, result = pcall(AppCatalog.reconcile_platform_app, self, spec, packaged)
+                AppCatalog.prune_packages(self, id)
+                if not ok_reconcile then error(result, 0) end
+                return result
+            end)
+        end)
+        if ok then
+            self.platform_syncing[id] = nil
+            log.info("app_center", "platform_app", "app=%s image=%s updated=%s",
+                id, spec.image, tostring(changed_or_err == true))
+            self:_reconcile_all()
+            return
+        end
+        log.failure("app_center", "platform_app " .. id, changed_or_err)
+        if self.freezing or self.closed then
+            self.platform_syncing[id] = nil
+            return
+        end
+        skynet.sleep(backoff)
+        backoff = math.min(3000, backoff * 2)
+    end
+    self.platform_syncing[id] = nil
 end
 
 function Center:init()
@@ -149,7 +194,16 @@ function Center:init()
         enabled = true,
         version = require("helper.node_version").read()
     }
+    local platform_apps = config.app_center.platform_apps or {}
+    for _, spec in ipairs(platform_apps) do
+        self.platform_syncing[spec.app_id] = true
+    end
     self:_sync()
+    for _, spec in ipairs(platform_apps) do
+        skynet.fork(function()
+            self:_reconcile_platform_app(spec)
+        end)
+    end
     skynet.fork(function()
         while not self.freezing and not self.closed do
             local ok, err = pcall(self._reconcile_all, self)
@@ -322,7 +376,7 @@ function Center:submit(_, key, args)
         return failure("应用名称无效")
     end
     -- 包提取在应用锁外执行并暂存到 <root>/.tmp/，不阻塞该应用的关服或目录操作。
-    local ok, packaged = pcall(Deployment.package, args)
+    local ok, packaged = pcall(Deployment.package, args, { allow_sandboxes = AppCatalog.is_platform_app(id) })
     if not ok then
         log.failure("app_center", "package " .. id, packaged)
         local message = (tostring(packaged):match("([^\n]+)") or "客户端包提取失败"):gsub("^.-:%d+: ", "")

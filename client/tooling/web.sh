@@ -123,13 +123,12 @@ case "${1:-}" in
         ;;
     test-first)
         : "${SKYNET_WEB_BOOTSTRAP_KEY:?需要独立项目的首次注册 key}"
-        : "${SKYNET_WEB_REQUEST_ID:?需要独立项目的 Agent 待审申请编号}"
         recovery_project="${APP_PROJECT:?需要隔离的恢复测试项目}"
         case "$recovery_project" in skynet-test-live-*) ;; *) echo '恢复测试只允许独立测试项目' >&2; exit 2 ;; esac
         label="io.skynet.test-project=$recovery_project"
         running_addresses </dev/null
         test_image_build </dev/null
-        run_browser web-first-run-test.mjs -i --label "$label" -e SKYNET_WEB_BOOTSTRAP_KEY -e SKYNET_WEB_REQUEST_ID \
+        run_browser web-first-run-test.mjs -i --label "$label" -e SKYNET_WEB_BOOTSTRAP_KEY \
             -e SKYNET_TEST_ADMIN_USERNAME -e SKYNET_TEST_ADMIN_PASSWORD
         export SKYNET_WEB_RECOVERY_PROJECT="$recovery_project"
         run_browser web-live-test.mjs --label "$label" -e SKYNET_WEB_RECOVERY_PROJECT

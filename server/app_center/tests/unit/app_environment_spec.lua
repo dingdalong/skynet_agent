@@ -6,17 +6,13 @@ local loader = require("platform.config")
 local schema = require("etc.cfg.schema")
 
 describe("deploy_manifest、app_environment 与部署清单路由", function()
-    it("严格白名单解析 deploy.json（含 sandboxes 同生共死模板）并返回规范化摘要", function()
-        assert.same({
-            schema_version = 1,
-            memory_mib = 512,
-            egress = false,
-            settings = {},
-        }, deploy_manifest.default())
+    it("严格白名单解析 deploy.json（含必填 main.schema 与仅平台应用允许的 sandboxes 模板）并返回规范化摘要", function()
+        assert.is_nil(deploy_manifest.default)
 
-        local parsed = deploy_manifest.parse([[{
+        local raw_with_sandboxes = [[{
             "schemaVersion": 1,
             "main": {
+                "schema": "agent/schema.proto",
                 "memoryMiB": 1024,
                 "egress": true,
                 "volume": { "mountPath": "/work" }
@@ -68,7 +64,15 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                     }
                 }
             }
-        }]])
+        }]]
+
+        -- 默认（非平台应用）禁止声明 sandboxes
+        assert.error_matches(function()
+            deploy_manifest.parse(raw_with_sandboxes)
+        end, "仅平台应用允许声明 sandboxes")
+
+        local parsed = deploy_manifest.parse(raw_with_sandboxes, { allow_sandboxes = true })
+        assert.are.equal("agent/schema.proto", parsed.schema)
         assert.are.equal(1024, parsed.memory_mib)
         assert.are.equal("/work", parsed.volume_mount_path)
         assert.are.equal(20, parsed.sandboxes.max_concurrent)
@@ -80,10 +84,12 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
     end)
 
     it("拒绝非法 sandboxes 配置（非 65532 用户、无主卷挂应用卷、subpathRequired 非 true、未知通道容器）", function()
+        local platform_opts = { allow_sandboxes = true }
         -- 禁止 root 用户
         assert.error_matches(function()
             deploy_manifest.parse([[{
                 "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto" },
                 "sandboxes": {
                     "maxConcurrent": 2,
                     "templates": {
@@ -93,13 +99,14 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                         }
                     }
                 }
-            }]])
+            }]], platform_opts)
         end, "65532:65532")
 
         -- mountAppVolume 需要 main.volume
         assert.error_matches(function()
             deploy_manifest.parse([[{
                 "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto" },
                 "sandboxes": {
                     "maxConcurrent": 2,
                     "templates": {
@@ -112,13 +119,14 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                         }
                     }
                 }
-            }]])
+            }]], platform_opts)
         end, "需要主容器声明 main.volume")
 
         -- 禁止 optional 字段（同生共死模型）
         assert.error_matches(function()
             deploy_manifest.parse([[{
                 "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto" },
                 "sandboxes": {
                     "maxConcurrent": 2,
                     "templates": {
@@ -128,13 +136,14 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                         }
                     }
                 }
-            }]])
+            }]], platform_opts)
         end, "不支持的字段")
 
         -- 禁止 pidsLimit（进程限额由节点 kubelet pod-max-pids 统一控制）
         assert.error_matches(function()
             deploy_manifest.parse([[{
                 "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto" },
                 "sandboxes": {
                     "maxConcurrent": 2,
                     "templates": {
@@ -144,7 +153,7 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                         }
                     }
                 }
-            }]])
+            }]], platform_opts)
         end, "不支持的字段")
 
         -- 模板、容器、通道名称按 RFC 1123 校验：拒绝下划线与首尾连字符，接受 ws-2
@@ -152,6 +161,7 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
             assert.error_matches(function()
                 deploy_manifest.parse(string.format([[{
                     "schemaVersion": 1,
+                    "main": { "schema": "agent/schema.proto" },
                     "sandboxes": {
                         "maxConcurrent": 2,
                         "templates": {
@@ -161,11 +171,12 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                             }
                         }
                     }
-                }]], bad_name))
+                }]], bad_name), platform_opts)
             end, "模板名无效")
             assert.error_matches(function()
                 deploy_manifest.parse(string.format([[{
                     "schemaVersion": 1,
+                    "main": { "schema": "agent/schema.proto" },
                     "sandboxes": {
                         "maxConcurrent": 2,
                         "templates": {
@@ -175,11 +186,12 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                             }
                         }
                     }
-                }]], bad_name, bad_name))
+                }]], bad_name, bad_name), platform_opts)
             end, "name 无效")
             assert.error_matches(function()
                 deploy_manifest.parse(string.format([[{
                     "schemaVersion": 1,
+                    "main": { "schema": "agent/schema.proto" },
                     "sandboxes": {
                         "maxConcurrent": 2,
                         "templates": {
@@ -189,11 +201,12 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                             }
                         }
                     }
-                }]], bad_name))
+                }]], bad_name), platform_opts)
             end, "名称无效")
         end
         local ok_rfc = deploy_manifest.parse([[{
             "schemaVersion": 1,
+            "main": { "schema": "agent/schema.proto" },
             "sandboxes": {
                 "maxConcurrent": 2,
                 "templates": {
@@ -203,13 +216,14 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                     }
                 }
             }
-        }]])
+        }]], platform_opts)
         assert.is_table(ok_rfc.sandboxes.templates["ws-2"])
 
         -- 通道必须指向已声明容器
         assert.error_matches(function()
             deploy_manifest.parse([[{
                 "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto" },
                 "sandboxes": {
                     "maxConcurrent": 2,
                     "templates": {
@@ -219,43 +233,65 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                         }
                     }
                 }
-            }]])
+            }]], platform_opts)
         end, "已声明容器")
     end)
 
-    it("拒绝未知字段、危险挂载路径、保留环境变量与机密参数默认值", function()
+    it("拒绝缺失或非法 main.schema、未知字段、危险挂载路径、保留环境变量与机密参数默认值", function()
         assert.has_error(function() deploy_manifest.parse("{bad") end)
         assert.has_error(function() deploy_manifest.parse("[]") end)
-        assert.has_error(function() deploy_manifest.parse('{"schemaVersion":2}') end)
-        assert.has_error(function() deploy_manifest.parse('{"schemaVersion":1,"privileged":true}') end)
-        assert.has_error(function() deploy_manifest.parse('{"schemaVersion":1,"sidecars":[]}') end)
-        assert.has_error(function() deploy_manifest.parse('{"schemaVersion":1,"main":{"memoryMiB":16}}') end)
-        assert.has_error(function() deploy_manifest.parse('{"schemaVersion":1,"main":{"cap_add":["NET_ADMIN"]}}') end)
+        assert.has_error(function() deploy_manifest.parse('{"schemaVersion":2,"main":{"schema":"echo.proto"}}') end)
+        assert.error_matches(function()
+            deploy_manifest.parse('{"schemaVersion":1}')
+        end, "缺少必填的 main")
+        for _, bad_schema in ipairs({ "", "/echo.proto", "echo.proto/", "../echo.proto", "a//b.proto", "echo.txt", "a/../b.proto" }) do
+            assert.error_matches(function()
+                deploy_manifest.parse('{"schemaVersion":1,"main":{"schema":"' .. bad_schema .. '"}}')
+            end, "main.schema")
+        end
+        assert.has_error(function()
+            deploy_manifest.parse('{"schemaVersion":1,"main":{"schema":"echo.proto"},"privileged":true}')
+        end)
+        assert.has_error(function()
+            deploy_manifest.parse('{"schemaVersion":1,"main":{"schema":"echo.proto"},"sidecars":[]}')
+        end)
+        assert.has_error(function()
+            deploy_manifest.parse('{"schemaVersion":1,"main":{"schema":"echo.proto","memoryMiB":16}}')
+        end)
+        assert.has_error(function()
+            deploy_manifest.parse('{"schemaVersion":1,"main":{"schema":"echo.proto","cap_add":["NET_ADMIN"]}}')
+        end)
         for _, bad_path in ipairs({ "/", "relative", "/work/", "/a/../b", "/etc", "/etc/ssl", "/opt/skynet", "/opt/skynet/data", "/var/run", "/mongo-secret" }) do
             assert.has_error(function()
-                deploy_manifest.parse('{"schemaVersion":1,"main":{"volume":{"mountPath":"' .. bad_path .. '"}}}')
+                deploy_manifest.parse(
+                    '{"schemaVersion":1,"main":{"schema":"echo.proto","volume":{"mountPath":"' .. bad_path .. '"}}}')
             end)
         end
+        assert.is_true(app_environment.RESERVED.APP_SCHEMA)
         for reserved in pairs(app_environment.RESERVED) do
             assert.error_matches(function()
-                deploy_manifest.parse('{"schemaVersion":1,"settings":{"' .. reserved .. '":{"title":"x"}}}')
+                deploy_manifest.parse(
+                    '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"' .. reserved .. '":{"title":"x"}}}')
             end, "不能覆盖平台保留键")
         end
         assert.error_matches(function()
-            deploy_manifest.parse('{"schemaVersion":1,"settings":{"LD_PRELOAD":{"title":"x"}}}')
+            deploy_manifest.parse(
+                '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"LD_PRELOAD":{"title":"x"}}}')
         end, "不能覆盖平台保留键")
         assert.error_matches(function()
             deploy_manifest.parse(
-                '{"schemaVersion":1,"settings":{"API_KEY":{"title":"密钥","secret":true,"default":"abc"}}}')
+                '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"API_KEY":{"title":"密钥","secret":true,"default":"abc"}}}')
         end, "机密参数不能声明默认值")
         assert.same("APP_INSTANCES",
-            deploy_manifest.parse('{"schemaVersion":1,"settings":{"APP_INSTANCES":{"title":"实例数"}}}')
+            deploy_manifest.parse(
+                '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"APP_INSTANCES":{"title":"实例数"}}}')
             .settings[1].key)
     end)
 
     it("校验字符串 settings、审批必填项、secret 掩码与保留/清除语义", function()
         local deploy = deploy_manifest.parse([[{
             "schemaVersion": 1,
+            "main": { "schema": "demo/schema.proto" },
             "settings": {
                 "APP_INSTANCES": { "title": "实例数", "default": "2" },
                 "NOTE": { "title": "备注" },
@@ -342,13 +378,41 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         })
         finally(function() scope:restore() end)
         local common = require("etc.cfg.common")
-        local cfg = loader.build(common, { runtime = { debug_console_port = 18004 } }, schema)
+        local cfg = loader.build(common, {
+            runtime = { debug_console_port = 18004 },
+            app_center = {
+                platform_apps = {
+                    { app_id = "agent", name = "Agent", image = "registry.local:15000/agent:local" },
+                },
+            },
+        }, schema)
         assert.are.equal("database", cfg.database.service)
         assert.are.equal(18081, cfg.cluster.port)
         assert.are.equal("127.0.0.1:18091", cfg.app_center.sandbox_manager_addr)
         assert.are.equal("127.0.0.1:18092", cfg.cluster.peers.sandbox_manager)
+        assert.are.equal(1, #cfg.app_center.platform_apps)
+        assert.are.equal("agent", cfg.app_center.platform_apps[1].app_id)
         assert.has_error(function()
             loader.build(common, { app_center = { sandbox_manager_addr = "bad-addr" } }, schema)
+        end)
+        assert.has_error(function()
+            loader.build(common, {
+                app_center = {
+                    platform_apps = {
+                        { app_id = "app-center", name = "Bad", image = "img:1" },
+                    },
+                },
+            }, schema)
+        end)
+        assert.has_error(function()
+            loader.build(common, {
+                app_center = {
+                    platform_apps = {
+                        { app_id = "agent", name = "A", image = "img:1" },
+                        { app_id = "agent", name = "B", image = "img:2" },
+                    },
+                },
+            }, schema)
         end)
     end)
 end)

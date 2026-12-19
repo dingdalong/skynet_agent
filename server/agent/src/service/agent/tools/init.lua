@@ -17,6 +17,7 @@ local builtin_modules = {
     "agent.tools.buildin.find_files",
     "agent.tools.buildin.grep_search",
     "agent.tools.buildin.read_file",
+    "agent.tools.buildin.read_skill",
 }
 
 ---@class agent.ToolConfig

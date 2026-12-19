@@ -139,7 +139,96 @@ end
 local function same(left, right)
     return left and left.name == right.name and left.image == right.image and left.image_id == right.image_id
         and (left.client or {}).digest == (right.client or {}).digest
+        and (left.deploy or {}).schema == (right.deploy or {}).schema
         and same_sandboxes(left.deploy, right.deploy)
+end
+
+function AppCatalog.is_platform_app(id)
+    local list = config.app_center and config.app_center.platform_apps
+    if type(list) ~= "table" then return false end
+    for _, item in ipairs(list) do
+        if type(item) == "table" and item.app_id == id then
+            return true
+        end
+    end
+    return false
+end
+
+local function platform_request_id(id, candidate)
+    local parts = {
+        "platform",
+        id,
+        candidate.image_id,
+        candidate.client and candidate.client.digest or "",
+        candidate.deploy and candidate.deploy.schema or "",
+    }
+    for _, item in ipairs(collect_sandbox_images(candidate.deploy)) do
+        parts[#parts + 1] = item.template .. "/" .. item.container .. "=" .. (item.image_id or item.image)
+    end
+    return crypto.sha256_hex(table.concat(parts, "\0")):sub(1, 32)
+end
+
+function AppCatalog.reconcile_platform_app(center, spec, packaged)
+    local id = assert(type(spec) == "table" and spec.app_id, "平台应用配置无效")
+    assert(type(spec.name) == "string" and #spec.name > 0 and #spec.name <= 128 and utf8.len(spec.name),
+        "应用名称无效")
+    assert(type(packaged) == "table" and type(packaged.image_id) == "string", "应用镜像信息无效")
+    local client = packaged.client and table.deep_copy(packaged.client) or nil
+    local deploy = packaged.deploy and table.deep_copy(packaged.deploy) or nil
+    assert(not client or client.name == spec.name, "应用包名称与平台应用配置不一致")
+    if client then client.name = nil end
+    local candidate = {
+        name = spec.name,
+        image = spec.image,
+        image_id = packaged.image_id,
+        client = client,
+        deploy = deploy,
+    }
+    local doc = table.deep_copy(center.documents[id] or { _id = id })
+    if doc.removed and (doc.database or doc.approved) then retryable_error("下架清理未完成，请重试") end
+    if not doc.removed and same(doc.approved, candidate) then
+        return false
+    end
+
+    local base_settings = doc.removed and {} or doc.settings
+    local base_secrets = doc.removed and {} or doc.secret_keys
+    local next_settings, next_secrets, settings_changed = AppEnvironment.apply_settings(
+        candidate.deploy, base_settings, base_secrets, nil
+    )
+    if client and packaged.stage then
+        Packages.commit_stage(config.app_center.client_package_root, id, client.digest, packaged.stage)
+        packaged.stage = nil
+    end
+    candidate.request_id = platform_request_id(id, candidate)
+
+    local sandbox_images = collect_sandbox_images(candidate.deploy)
+    local retain_extra = #sandbox_images > 0 and { sandbox_images = sandbox_images } or nil
+    Deployment.manage({ app_id = id, image = candidate.image_id }, "retain", retain_extra)
+    if not doc.database then
+        local code, account = rpc.call_no_timeout(".database", "provision", candidate.request_id)
+        if code ~= error_code.succ then retryable_error("创建应用数据库未完成，请重试") end
+        doc.database = account
+    end
+    if doc.removed or type(doc.registration_key) ~= "string" or #doc.registration_key ~= 64 then
+        doc.registration_key = crypto.random_hex(32)
+    end
+    if type(candidate.deploy) == "table" and type(candidate.deploy.sandboxes) == "table" then
+        if doc.removed or not doc.sandbox_token then
+            doc.sandbox_token = crypto.random_hex(32)
+        end
+    else
+        doc.sandbox_token = nil
+    end
+    doc.settings = next_settings
+    doc.secret_keys = next_secrets
+    if settings_changed or not doc.approved or doc.removed then
+        doc.settings_revision = (doc.settings_revision or 0) + 1
+    end
+    doc.last = decision(candidate, true, "platform")
+    if not doc.approved or doc.removed then doc.desired = true end
+    doc.approved, doc.removed, doc.pending = candidate, nil, nil
+    save(center, doc)
+    return true
 end
 
 function AppCatalog.submit(center, id, args, packaged)

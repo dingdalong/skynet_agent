@@ -65,9 +65,11 @@ describe("Agent 工作区与内置工具", function()
             for _, spec in ipairs(registry.specs) do names[#names + 1] = spec.name end
             assert.are.same({
                 "apply_patch", "ask_user", "browser", "exec_command", "find_files", "grep_search", "read_file",
+                "read_skill",
             }, names)
             local instance = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
             assert.is_true(instance:supports_parallel("read_file"))
+            assert.is_true(instance:supports_parallel("read_skill"))
             assert.is_true(instance:supports_parallel("find_files"))
             assert.is_true(instance:supports_parallel("grep_search"))
             assert.is_false(instance:supports_parallel("apply_patch"))

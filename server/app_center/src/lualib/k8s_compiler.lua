@@ -100,6 +100,40 @@ function M.env_hash(env_map)
     return crypto.sha256_hex(M.canonical_json(env_map)):sub(1, 10)
 end
 
+---构造应用运行时环境变量表（按 deploy.schema 统一注入 APP_SCHEMA，平台保留键最后写入不可被覆盖）。
+---@param opts table
+---@return table<string, string>
+function M.runtime_env(opts)
+    local deploy = assert(type(opts.deploy) == "table" and opts.deploy, "缺少部署清单")
+    local schema = assert(type(deploy.schema) == "string" and deploy.schema ~= "" and deploy.schema,
+        "缺少部署清单 main.schema")
+    local database = assert(type(opts.database) == "table" and opts.database, "缺少应用数据库配置")
+    local reg_key = assert(type(opts.registration_key) == "string" and #opts.registration_key == 64
+        and opts.registration_key, "缺少应用注册凭据")
+    local app_id = assert(type(opts.app_id) == "string" and opts.app_id ~= "" and opts.app_id, "缺少应用 ID")
+    local center_addr = assert(type(opts.center_addr) == "string" and opts.center_addr ~= "" and opts.center_addr,
+        "缺少 APP_CENTER_ADDR")
+
+    local env = {}
+    if type(opts.app_env) == "table" then
+        for key, value in pairs(opts.app_env) do
+            env[key] = value
+        end
+    end
+    env.APP_ID = app_id
+    env.APP_SCHEMA = schema
+    env.APP_REGISTRATION_KEY = reg_key
+    env.APP_CENTER_ADDR = center_addr
+    env.CLUSTER_BIND_HOST = "0.0.0.0"
+    env.APP_CLUSTER_PORT = tostring(M.APP_CLUSTER_PORT)
+    if type(opts.sandbox) == "table" then
+        env.SANDBOX_MANAGER_ADDR = assert(opts.sandbox.addr, "缺少沙盒管理器地址")
+        env.APP_SANDBOX_TOKEN = assert(opts.sandbox.token, "缺少沙盒鉴权令牌")
+    end
+    env.APP_DATABASE_CONFIG = M.canonical_json(database)
+    return env
+end
+
 ---@param opts table
 ---@return table
 function M.app_service(opts)

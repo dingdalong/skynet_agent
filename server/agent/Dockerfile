@@ -2,6 +2,7 @@ ARG PLATFORM_SDK_BUILD_IMAGE=skynet-platform-sdk-build:local
 ARG PLATFORM_SDK_RUNTIME_IMAGE=skynet-platform-sdk-runtime:local
 ARG PLATFORM_SDK_APP_IMAGE=skynet-platform-sdk-app:local
 ARG PLATFORM_SDK_DEV_IMAGE=skynet-platform-sdk-dev:local
+ARG CLIENT_APP_TOOLCHAIN_IMAGE=skynet-client-app-toolchain:local
 ARG AGENT_ENV_WORKSPACE_IMAGE=skynet-agent-env-agent-workspace-base:local
 ARG AGENT_ENV_BROWSER_IMAGE=skynet-agent-env-agent-browser-base:local
 
@@ -16,11 +17,16 @@ RUN mkdir -p luaclib \
 
 FROM ${PLATFORM_SDK_RUNTIME_IMAGE} AS platform-runtime
 
+FROM ${PLATFORM_SDK_APP_IMAGE} AS platform-app
+
+FROM ${PLATFORM_SDK_DEV_IMAGE} AS platform-dev
+
+FROM ${CLIENT_APP_TOOLCHAIN_IMAGE} AS client-toolchain
+
 FROM ${PLATFORM_SDK_APP_IMAGE} AS agent
 ARG AGENT_WORKSPACE_IMAGE=skynet-agent-workspace:local
 ARG AGENT_BROWSER_IMAGE=skynet-agent-browser:local
 WORKDIR /opt/skynet/server/agent
-ENV APP_SCHEMA=agent/schema.proto
 RUN install -d -o 65532 -g 65532 /work
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
@@ -67,6 +73,19 @@ COPY server/agent/src/service/agent/workspace.lua server/agent/src/service/agent
     /usr/local/libexec/skynet/lua_lib/agent/
 COPY server/agent/src/service/agent/prompts/project.lua \
     /usr/local/libexec/skynet/lua_lib/agent/prompts/
+# 仅工作区阶段合入完整只读 skynet-platform-sdk-app 底座树、Busted 单测工具、客户端工具链及 skynet-app CLI（不打进业务底座镜像）。
+COPY --from=platform-app /opt/skynet /opt/skynet
+COPY --from=platform-dev /usr/local/share/lua /usr/local/share/lua
+COPY --from=platform-dev /usr/local/lib/lua /usr/local/lib/lua
+COPY --from=platform-dev /usr/local/lib/luarocks /usr/local/lib/luarocks
+COPY --from=platform-dev /usr/local/etc/luarocks /usr/local/etc/luarocks
+COPY --from=platform-dev /usr/local/bin/busted /usr/local/bin/busted
+COPY --from=platform-dev /opt/skynet/server/skynet_base/tests/testkit /usr/local/share/skynet-testkit/testkit
+COPY --from=client-toolchain /opt/skynet/client /opt/skynet/client
+COPY --from=client-toolchain /usr/local/bin/skynet-client-toolchain /usr/local/bin/astryx /usr/local/bin/
+COPY --from=platform-dev /opt/skynet/server/platform_sdk/deploy/app_cli/skynet-app /usr/local/bin/skynet-app
+RUN sed -i 's#/opt/skynet/server/skynet_base/3rd/skynet/3rd/lua/lua#/opt/skynet/server/skynet_base/bin/lua#g' /usr/local/bin/busted \
+    && chmod 0755 /usr/local/bin/busted /usr/local/bin/skynet-app
 USER 65532:65532
 WORKDIR /workspace
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/sleep"]

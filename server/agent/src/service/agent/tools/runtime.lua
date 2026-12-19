@@ -20,6 +20,7 @@ local KIND_ERROR = 6
 ---@class agent.tools.Runtime
 ---@field root string
 ---@field config agent.ToolConfig
+---@field skill_registry agent.SkillRegistry?
 ---@field app_id string
 ---@field binding table?
 ---@field owner agent.session.AgentSession?
@@ -155,6 +156,7 @@ end
 function Runtime:ctor(options)
     self.root = options.workspace
     self.config = options.tools
+    self.skill_registry = options.skill_registry
     self.app_id = options.app_id or (self.config and self.config.app_id) or "agent"
     self.binding = options.project
     self.owner = options.owner

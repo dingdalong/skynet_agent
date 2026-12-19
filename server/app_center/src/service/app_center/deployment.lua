@@ -94,16 +94,20 @@ function Deployment.cleanup_packages(id, extract_id)
     if not ok then log.failure("app_center", "cleanup client package " .. (id or "all"), err) end
 end
 
-function Deployment.package(app)
+function Deployment.package(app, opts)
     validate_app(app)
     local extract_id = crypt.hexencode(crypt.randomkey())
-    local ok, result = pcall(run_container, {
+    local payload = {
         action = "package",
         app_id = app.app_id,
         image = app.image,
         extract_id = extract_id,
         root = config.app_center.client_package_root,
-    }, config.app_center.client_package_timeout_ticks)
+    }
+    if type(opts) == "table" and opts.allow_sandboxes == true then
+        payload.allow_sandboxes = true
+    end
+    local ok, result = pcall(run_container, payload, config.app_center.client_package_timeout_ticks)
     if not ok then
         Deployment.cleanup_packages(app.app_id, extract_id)
         error(result, 0)

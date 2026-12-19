@@ -26,6 +26,24 @@ FROM scratch AS assets
 COPY --from=package /opt/skynet/client/dist/workspace /workspace
 COPY --from=package /opt/skynet/client/dist/builtins /builtins
 
+FROM deps AS app-toolchain
+COPY client/tooling/app-aliases.mjs client/tooling/build-apps.mjs client/tooling/client-toolchain.mjs \
+    client/tooling/create-app.mjs client/tooling/file-hashes.mjs client/tooling/generated-file.mjs \
+    client/tooling/generate-protocol.mjs client/tooling/generate-tokens.mjs client/tooling/load-protocol.mjs \
+    ./tooling/
+COPY client/tooling/fixtures/echo ./tooling/fixtures/echo
+COPY client/packages/contracts ./packages/contracts
+COPY client/packages/app-runtime ./packages/app-runtime
+COPY client/packages/app-sdk ./packages/app-sdk
+COPY client/packages/tokens ./packages/tokens
+COPY common/proto ../common/proto
+RUN --network=none node tooling/generate-tokens.mjs --check \
+    && printf '#!/bin/sh\nexec node /opt/skynet/client/tooling/client-toolchain.mjs "$@"\n' \
+        > /usr/local/bin/skynet-client-toolchain \
+    && printf '#!/bin/sh\nexec node /opt/skynet/client/node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs "$@"\n' \
+        > /usr/local/bin/astryx \
+    && chmod 0755 /usr/local/bin/skynet-client-toolchain /usr/local/bin/astryx
+
 FROM emscripten/emsdk:4.0.23 AS workspace-wasm
 COPY client/native/core /workspace
 RUN --network=none emcmake cmake -S /workspace -B /build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \

@@ -11,6 +11,8 @@ gateway_port="${GATEWAY_PORT:-18787}"
 web_port="${WEB_CLIENT_PORT:-18788}"
 entry_cidr="${LOCAL_ENTRY_CIDR:-10.42.0.1/32}"
 skip_build="${SKIP_BUILD:-0}"
+agent_push="${AGENT_PUSH_IMAGE:-${push_registry}/${project}-agent:local}"
+agent_ref="${AGENT_REF:-${registry}/${agent_push#${push_registry}/}}"
 
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then
@@ -47,6 +49,7 @@ check_node_pids_limit
 if [ "$skip_build" != "1" ]; then
     make -C server env-images
     make -C server/platform_sdk ENV_IMAGE_DEP= images
+    make -C server/platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= dev-image
     k8s_tools_image=$(sh server/env/env-images.sh image k8s-tools)
     BUILD_NETWORK=none sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
@@ -61,22 +64,29 @@ if [ "$skip_build" != "1" ]; then
         -t "${push_registry}/skynet-platform-gateway:local" .
     sh deploy/docker-build.sh --load -f client/Dockerfile --target web \
         -t "${push_registry}/skynet-platform-web-client:local" .
+    sh deploy/docker-build.sh --load --provenance=false -f client/Dockerfile --target app-toolchain \
+        -t skynet-client-app-toolchain:local .
 
     ws_push="${push_registry}/${project}-agent-workspace:local"
     br_push="${push_registry}/${project}-agent-browser:local"
     ws_ref="${registry}/${project}-agent-workspace:local"
     br_ref="${registry}/${project}-agent-browser:local"
-    agent_push="${AGENT_PUSH_IMAGE:-${push_registry}/${project}-agent:local}"
+    sdk_app_push="${push_registry}/skynet-platform-sdk-app:local"
+    docker tag skynet-platform-sdk-app:local "$sdk_app_push"
 
     make -C server/agent \
         AGENT_IMAGE="$agent_push" \
         AGENT_WORKSPACE_IMAGE="$ws_ref" \
         AGENT_BROWSER_IMAGE="$br_ref" \
         build-agent
-    make -C server/agent AGENT_WORKSPACE_IMAGE="$ws_push" build-agent-workspace
+    make -C server/agent \
+        AGENT_WORKSPACE_IMAGE="$ws_push" \
+        CLIENT_APP_TOOLCHAIN_DEP= \
+        build-agent-workspace
     make -C server/agent AGENT_BROWSER_IMAGE="$br_push" build-agent-browser
 
     for img in \
+        "${push_registry}/skynet-platform-sdk-app:local" \
         "${push_registry}/skynet-platform-app-center:local" \
         "${push_registry}/skynet-platform-sandbox-manager:local" \
         "${push_registry}/skynet-platform-gateway:local" \
@@ -124,6 +134,7 @@ rendered=$(kubectl kustomize deploy/k8s/overlays/local | sed \
     -e "s#skynet-agent-core#${core_ns}#g" \
     -e "s#skynet-agent-apps#${apps_ns}#g" \
     -e "s#skynet-agent#${project}#g" \
+    -e "s#${registry}/${project}-agent:local#${agent_ref}#g" \
     -e "s#127\.0\.0\.1:18787#127.0.0.1:${gateway_port}#g" \
     -e "s#18788#${web_port}#g" \
     -e "s#10\.43\.0\.10#${dns_resolver}#g" \

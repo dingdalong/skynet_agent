@@ -118,7 +118,7 @@ describe("settings presentation helpers", () => {
             makeApp({
                 id: "timer",
                 name: "计时器",
-                source: "local",
+                source: "catalog",
                 status: "stopped",
                 permissions: [],
             }),
@@ -192,7 +192,7 @@ describe("settings presentation helpers", () => {
                 name: "离线应用",
                 version: "0.9.0",
                 build: "",
-                source: "local",
+                source: "catalog",
             }),
         ];
 

@@ -33,7 +33,6 @@ const pending = new Map<
 // 宿主负责完整事务生命周期与断线兜底的长耗时操作，页面桥接不设 15s 短超时。
 const hostTransaction = new Set([
     "apps.install",
-    "apps.installLocal",
     "apps.remove",
     "app-center.set",
     "app-center.remove",
@@ -138,7 +137,6 @@ export const app = {
             permissions,
             networkOrigins,
         }),
-    installLocal: () => request("apps.installLocal"),
     remove: (appId: string) => request("apps.remove", { appId }),
     open: (appId: string) => request("apps.open", { appId }),
     cancelTask: (taskId: string) => request("task.cancel", { taskId }),

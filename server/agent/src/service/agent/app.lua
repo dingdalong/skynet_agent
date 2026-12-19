@@ -21,6 +21,7 @@ end
 ---@field model_provider_loaded boolean
 ---@field default_model string? 用户偏好
 ---@field tool_registry agent.ToolRegistry
+---@field skill_registry agent.SkillRegistry?
 ---@field identity table
 ---@field router integer
 ---@field project_catalog table
@@ -36,8 +37,9 @@ local function failure(code, message, retryable)
     return { ret = code, error = { message = message, retryable = retryable or false } }
 end
 
-function App:ctor(identity, router, templates, tool_registry)
+function App:ctor(identity, router, templates, tool_registry, skill_registry)
     self.tool_registry = tool_registry
+    self.skill_registry = skill_registry
     self.identity = { user_id = identity.user_id, username = identity.username }
     self.router = router
     self.project_catalog = { records = {} }

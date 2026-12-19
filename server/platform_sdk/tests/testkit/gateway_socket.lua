@@ -117,13 +117,13 @@ function AgentSocket:close()
     if self.id then websocket.close(self.id, 1000) end
 end
 
-function AgentSocket:request(name, args)
+function AgentSocket:request(name, args, timeout_ticks)
     local id = self:allocate_message_id()
     self:send_request(id, name, args)
     local response = name:gsub("Req$", "Res")
     return self:wait_for(function(event)
         return event.message_id == id and (event.name == response or event.name == "RoutingError")
-    end).payload
+    end, timeout_ticks).payload
 end
 
 function AgentSocket:history(id, before)

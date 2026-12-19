@@ -872,7 +872,6 @@ export class HostCore {
                 this.permission(actor, "host.preferences");
                 return this.serialize(() => this.savePreferences(actor, input));
             case "apps.install":
-            case "apps.installLocal":
             case "apps.remove":
                 this.permission(actor, "host.apps");
                 throw new HostError(

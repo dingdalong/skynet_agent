@@ -96,7 +96,8 @@ function AppRouter:_install(snapshot)
         end
         apps[id] = app
         local previous = self.apps[id]
-        if not previous or previous.enabled ~= app.enabled or previous.transition ~= app.transition then
+        if not previous or previous.enabled ~= app.enabled or previous.transition ~= app.transition
+            or previous.generation ~= app.generation then
             changes[#changes + 1] = app.notification
         end
     end

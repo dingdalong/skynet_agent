@@ -138,11 +138,6 @@ public final class HostCore {
         }
     }
 
-    public struct LocalAppStage {
-        public let token: UUID
-        public let manifest: AppManifest
-    }
-
     private final class AppOperation {
         let token = UUID()
         let appId: String
@@ -284,19 +279,6 @@ public final class HostCore {
         queue.async { completion(self.appCatalog.entries[appId]) }
     }
 
-    public func mayManageApps(lease: UUID, completion: @escaping (Bool) -> Void) {
-        queue.async {
-            guard self.gateway.user != nil, let (appId, _) = self.leases[lease] else {
-                completion(false)
-                return
-            }
-            do {
-                try self.require(appId, "host.apps")
-                completion(true)
-            } catch { completion(false) }
-        }
-    }
-
     /// Identity comes from the native-created lease, not an appId in JSON.
     public func request(lease: UUID, kind: String, input: [String: Any], completion: @escaping Reply) {
         queue.async {
@@ -391,9 +373,6 @@ public final class HostCore {
                 case "apps.install":
                     try self.require(appId, "host.apps")
                     try self.installFromCatalog(input, lease: lease, reply: reply)
-                case "apps.installLocal":
-                    try self.require(appId, "host.apps")
-                    throw failure("capability", "此操作需要 macOS 应用的原生文件选择器")
                 case "apps.remove":
                     try self.require(appId, "host.apps")
                     guard let target = input["appId"] as? String else { throw failure("app", "App required") }
@@ -1074,17 +1053,14 @@ public final class HostCore {
         }
     }
 
-    private func checkSource(_ id: String, _ source: InstalledApp.Source, _ distributor: String?) throws {
+    private func checkSource(_ id: String, distributor: String) throws {
         guard appCatalog.entries[id]?.builtin != true else {
             throw failure("builtin", "不能替换内置应用")
         }
-        if let old = installedApps[id], old.source != source || old.distributor != distributor {
+        if let old = installedApps[id], old.distributor != distributor {
             throw failure("source", "应用来源不同，请先卸载原有应用")
         }
-        if source == .catalog,
-            let current = installedApps.values.first(where: { $0.source == .catalog })?.distributor,
-            current != distributor
-        {
+        if let current = installedApps.values.first?.distributor, current != distributor {
             throw failure("source", "本机应用由 \(current) 分发")
         }
     }
@@ -1161,7 +1137,7 @@ public final class HostCore {
             let origins = input["networkOrigins"] as? [String],
             let distributor = gateway.user?["url"] as? String
         else { throw failure("package", "应用安装参数无效") }
-        try checkSource(id, .catalog, distributor)
+        try checkSource(id, distributor: distributor)
         let operation = try beginOperation(id, lease: lease)
         startDeadline(operation, reply: reply)
         do {
@@ -1187,16 +1163,14 @@ public final class HostCore {
                     try result.get()
                     let manifest = try self.appCatalog.verify(folder)
                     guard manifest.digest == digest else { throw failure("integrity", "客户端包摘要不符") }
-                    try self.probeInstall(
-                        operation, manifest: manifest, source: .catalog, distributor: distributor)
+                    try self.probeInstall(operation, manifest: manifest, distributor: distributor)
                 } catch { self.finish(operation, .failure(error)) }
             }
         } catch { finish(operation, .failure(error)) }
     }
 
-    /// The native file picker presents the already-staged manifest before committing its token.
-    public func stageLocal(
-        _ source: URL, lease: UUID, completion: @escaping (Result<LocalAppStage, Error>) -> Void
+    internal func installPreparedCatalog(
+        _ source: URL, lease: UUID, expectedPermissions: [String], completion: @escaping Reply
     ) {
         queue.async {
             var operation: AppOperation?
@@ -1204,52 +1178,33 @@ public final class HostCore {
                 try self.requireInstallationCapability()
                 guard let owner = self.leases[lease]?.0 else { throw failure("lease", "安装请求已过期") }
                 try self.require(owner, "host.apps")
+                guard let distributor = self.gateway.user?["url"] as? String, !distributor.isEmpty else {
+                    throw failure("login", "登录已结束")
+                }
                 let id = try self.appCatalog.verify(source).id
-                try self.checkSource(id, .local, nil)
+                try self.checkSource(id, distributor: distributor)
                 let pending = try self.beginOperation(id, lease: lease)
                 operation = pending
+                self.startDeadline(pending, reply: completion)
                 let (manifest, staging) = try self.appCatalog.stage(source)
                 pending.staging = staging
                 guard manifest.id == id else { throw failure("package", "暂存期间应用标识发生变化") }
-                pending.manifest = manifest
-                completion(.success(LocalAppStage(token: pending.token, manifest: manifest)))
+                guard Set(manifest.permissions) == Set(expectedPermissions) else {
+                    throw failure("permission", "未确认暂存清单")
+                }
+                try self.probeInstall(pending, manifest: manifest, distributor: distributor)
             } catch {
-                if let operation { self.finish(operation, .failure(error)) }
-                completion(.failure(error))
+                if let operation {
+                    self.finish(operation, .failure(error))
+                } else {
+                    completion(.failure(error))
+                }
             }
-        }
-    }
-
-    public func cancelLocal(_ token: UUID) {
-        queue.async {
-            if let operation = self.appOperations.values.first(where: {
-                $0.token == token && $0.deadline == nil
-            }) {
-                self.finish(operation, .success(["cancelled": true]))
-            }
-        }
-    }
-
-    public func commitLocal(_ token: UUID, completion: @escaping Reply) {
-        queue.async {
-            guard
-                let operation = self.appOperations.values.first(where: {
-                    $0.token == token && $0.deadline == nil
-                }),
-                let manifest = operation.manifest
-            else {
-                completion(.failure(failure("lease", "安装请求已过期")))
-                return
-            }
-            self.startDeadline(operation, reply: completion)
-            do {
-                try self.probeInstall(operation, manifest: manifest, source: .local, distributor: nil)
-            } catch { self.finish(operation, .failure(error)) }
         }
     }
 
     private func probeInstall(
-        _ operation: AppOperation, manifest: AppManifest, source: InstalledApp.Source, distributor: String?
+        _ operation: AppOperation, manifest: AppManifest, distributor: String
     ) throws {
         try checkOperation(operation)
         let id = operation.appId
@@ -1258,7 +1213,7 @@ public final class HostCore {
         }
         let record = InstalledApp(
             digest: digest, permissions: manifest.permissions, networkOrigins: manifest.networkOrigins,
-            source: source, distributor: distributor)
+            source: .catalog, distributor: distributor)
         let entry = try appCatalog.prepare(manifest, staging: staging, record: record)
         operation.prepared = entry
         let saved = try operation.account.store.read(entry.stateKey)?["state"] ?? NSNull()
@@ -1269,7 +1224,7 @@ public final class HostCore {
             do {
                 try self.checkOperation(operation)
                 _ = try result.get()
-                try self.checkSource(id, source, distributor)
+                try self.checkSource(id, distributor: distributor)
                 let old = self.appCatalog.entries[id]
                 var candidate = self.installedApps
                 candidate[id] = record

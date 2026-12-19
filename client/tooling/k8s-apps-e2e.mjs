@@ -524,9 +524,48 @@ try {
             ...(settings ? { settings } : {}),
         });
 
-    const agentReqId = await submit("agent", "Agent", agentRef);
+    // Agent 通过 App Center 的 platform_apps 配置在启动时自动登记并批准，无需手工 appctl submit。
+    await until(async () => {
+        const list = await admin.send("AppCenterListReq");
+        const svc = (list.services ?? []).find((s) => s.app_id === "agent");
+        return Boolean(
+            svc &&
+            svc.approved &&
+            svc.last?.reviewer === "platform" &&
+            !svc.pending,
+        );
+    }, "Agent 经 platform_apps 启动自动批准");
+
+    // 校验 deploy_manifest 强制要求必填 main.schema，且非平台应用严禁声明 sandboxes。
+    const badSchemaPushTag = `${pushRegistry}/${project}-echo-bad-schema:test`;
+    const badSchemaRef = `${registry}/${project}-echo-bad-schema:test`;
+    const buildBadSchema = docker("build", "-t", badSchemaPushTag, "-");
+    buildBadSchema.child.stdin.end(
+        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"main":{}}\\n' > /opt/skynet/deploy.json\n`,
+    );
+    await buildBadSchema;
+    await docker("push", badSchemaPushTag);
+    await assert.rejects(
+        () => submit("echo", "Echo", badSchemaRef),
+        /main\.schema/,
+        "缺少 main.schema 的部署清单必须被拒绝",
+    );
+
+    const badSandboxPushTag = `${pushRegistry}/${project}-echo-bad-sb:test`;
+    const badSandboxRef = `${registry}/${project}-echo-bad-sb:test`;
+    const buildBadSandbox = docker("build", "-t", badSandboxPushTag, "-");
+    buildBadSandbox.child.stdin.end(
+        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"main":{"schema":"echo.proto"},"sandboxes":{"maxConcurrent":1,"templates":{"t":{"containers":[{"name":"r","image":"img:1","user":"65532:65532"}],"channels":{"c":{"container":"r","argv":["/bin/true"]}}}}}}\\n' > /opt/skynet/deploy.json\n`,
+    );
+    await buildBadSandbox;
+    await docker("push", badSandboxPushTag);
+    await assert.rejects(
+        () => submit("echo", "Echo", badSandboxRef),
+        /仅平台应用允许声明 sandboxes/,
+        "非平台应用声明 sandboxes 必须被拒绝",
+    );
+
     const echoReqId = await submit("echo", "Echo", echoRef);
-    assert.equal((await review("agent", agentReqId, true)).ret, 1);
     assert.equal((await review("echo", echoReqId, true)).ret, 1);
 
     await until(
@@ -1444,7 +1483,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     const echoOptRef = `${registry}/${project}-echo-opt:test`;
     const buildOpt = docker("build", "-t", echoOptPushTag, "-");
     buildOpt.child.stdin.end(
-        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"settings":{"OPTIONAL_NOTE":{"title":"可选备注"}}}\\n' > /opt/skynet/deploy.json\n`,
+        `FROM ${echoPushTag}\nRUN printf '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"OPTIONAL_NOTE":{"title":"可选备注"}}}\\n' > /opt/skynet/deploy.json\n`,
     );
     await buildOpt;
     await docker("push", echoOptPushTag);

@@ -55,6 +55,17 @@ await browserTest(async ({ page, url }) => {
     assert(session);
 
     // 删除 Agent Pod 由 ReplicaSet 重建，验证保持登录、恢复历史且不续跑任务。
+    const agentUidBefore = await kctl([
+        "-n",
+        appsNs,
+        "get",
+        "pods",
+        "-l",
+        "skynet.io/role=app,skynet.io/app=agent",
+        "-o",
+        "jsonpath={.items[0].metadata.uid}",
+    ]);
+    assert(agentUidBefore, "找不到运行中的 Agent Pod");
     await kctl([
         "-n",
         appsNs,
@@ -64,6 +75,25 @@ await browserTest(async ({ page, url }) => {
         "skynet.io/role=app,skynet.io/app=agent",
         "--wait=true",
     ]);
+    for (let attempt = 0; attempt < 60; attempt++) {
+        const line = await kctl([
+            "-n",
+            appsNs,
+            "get",
+            "pods",
+            "-l",
+            "skynet.io/role=app,skynet.io/app=agent",
+            "-o",
+            'jsonpath={range .items[*]}{.metadata.uid}:{.status.conditions[?(@.type=="Ready")].status}{"\\n"}{end}',
+        ]).catch(() => "");
+        const ready = line.split("\n").some((entry) => {
+            const [uid, status] = entry.split(":");
+            return uid && uid !== agentUidBefore && status === "True";
+        });
+        if (ready) break;
+        if (attempt === 59) throw new Error("ReplicaSet 重建 Agent Pod 未就绪");
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
     await page.getByRole("button", { name: "关闭Agent", exact: true }).click();
     await openAgent(page);
     await (

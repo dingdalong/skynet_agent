@@ -4,12 +4,12 @@ import Foundation
 import OSLog
 
 struct InstalledApp: Codable, Equatable {
-    enum Source: String, Codable { case catalog, local }
+    enum Source: String, Codable { case catalog }
     let digest: String
     let permissions: [String]
     let networkOrigins: [String]
     let source: Source
-    let distributor: String?
+    let distributor: String
 
     private enum CodingKeys: String, CodingKey {
         case digest = "package"
@@ -17,11 +17,8 @@ struct InstalledApp: Codable, Equatable {
     }
 
     func stateKey(_ id: String) -> String {
-        if let distributor {
-            let hash = AppManifest.sha256(Data(distributor.utf8))
-            return "catalog-\(hash.prefix(16))-\(id)"
-        }
-        return "local-\(id)"
+        let hash = AppManifest.sha256(Data(distributor.utf8))
+        return "catalog-\(hash.prefix(16))-\(id)"
     }
 }
 
@@ -182,7 +179,7 @@ public final class AppCatalog {
         for (id, record) in installed.sorted(by: { $0.key < $1.key }) {
             do {
                 guard Self.validDigest(record.digest), entries[id] == nil,
-                    (record.source == .catalog) == (record.distributor?.isEmpty == false)
+                    record.source == .catalog, !record.distributor.isEmpty
                 else { throw failure("package", "安装记录无效") }
                 let folder = packages.appendingPathComponent(record.digest)
                 let manifest = try verify(folder)

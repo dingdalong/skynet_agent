@@ -1,0 +1,506 @@
+#!/bin/sh
+set -eu
+
+SKYNET_SDK_ROOT="${SKYNET_SDK_ROOT:-/opt/skynet}"
+LUA_BIN="${SKYNET_SDK_ROOT}/server/skynet_base/bin/lua"
+BASE_DIR="${SKYNET_SDK_ROOT}/server/skynet_base"
+PLATFORM_DIR="${SKYNET_SDK_ROOT}/server/platform_sdk"
+APP_TEMPLATE_DIR="${SKYNET_SDK_ROOT}/server/app"
+TESTKIT_DIR="${SKYNET_TESTKIT_DIR:-/usr/local/share/skynet-testkit}"
+CLIENT_TOOLCHAIN_BIN="${SKYNET_CLIENT_TOOLCHAIN_BIN:-skynet-client-toolchain}"
+
+usage() {
+    cat >&2 <<'EOF'
+用法:
+  skynet-app init <app-id> <应用名称> [目录]
+  skynet-app check [目录]
+  skynet-app pack [目录] [--out <输出归档路径>]
+EOF
+    exit 2
+}
+
+require_sdk() {
+    if [ ! -x "$LUA_BIN" ]; then
+        echo "找不到平台 Lua 运行时: $LUA_BIN" >&2
+        exit 1
+    fi
+    if ! command -v "$CLIENT_TOOLCHAIN_BIN" >/dev/null 2>&1; then
+        echo "找不到客户端工具链命令: $CLIENT_TOOLCHAIN_BIN" >&2
+        exit 1
+    fi
+}
+
+cmd_init() {
+    if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+        usage
+    fi
+    app_id=$1
+    app_name=$2
+    target_dir=${3:-.}
+
+    mkdir -p "$target_dir"
+    target_dir=$(CDPATH= cd -P "$target_dir" && pwd)
+
+    if [ -e "$target_dir/server" ] || [ -e "$target_dir/client" ]; then
+        echo "目标目录已存在 server/ 或 client/，拒绝覆盖: $target_dir" >&2
+        exit 1
+    fi
+
+    "$LUA_BIN" - "$SKYNET_SDK_ROOT" "$app_id" "$app_name" "$target_dir" <<'LUA'
+local sdk_root, app_id, app_name, target_dir = arg[1], arg[2], arg[3], arg[4]
+local base_dir = sdk_root .. "/server/skynet_base"
+local platform_dir = sdk_root .. "/server/platform_sdk"
+package.path = platform_dir .. "/src/lualib/?.lua;" .. base_dir .. "/src/lualib/?.lua;"
+    .. base_dir .. "/src/lualib/base/?.lua;" .. package.path
+package.cpath = platform_dir .. "/luaclib/?.so;" .. base_dir .. "/luaclib/?.so;" .. package.cpath
+
+local lfs = require("lfs")
+local Frame = require("network.frame")
+local json = require("cjson")
+json.encode_escape_forward_slash(false)
+
+assert(Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id),
+    "无效的应用 ID（仅允许小写字母、数字和连字符，且不能使用平台保留 ID）: " .. tostring(app_id))
+local name_len = type(app_name) == "string" and utf8.len(app_name)
+assert(name_len and name_len >= 1 and name_len <= 64 and not app_name:find("%c"),
+    "应用名称无效（1–64 个字符，不含控制字符）")
+
+local service_name = app_id:gsub("-", "_")
+local proto_prefix = app_id:gsub("^%l", string.upper):gsub("%-(%w)", string.upper)
+local schema_rel = app_id .. "/schema.proto"
+
+local function mkdir_p(dir)
+    local cur = ""
+    for seg in dir:gmatch("[^/]+") do
+        cur = cur .. "/" .. seg
+        if lfs.attributes(cur, "mode") ~= "directory" then
+            assert(lfs.mkdir(cur), "创建目录失败: " .. cur)
+        end
+    end
+end
+
+local function write_text(path, content)
+    local parent = path:match("^(.+)/[^/]+$")
+    if parent then mkdir_p(parent) end
+    local f <close> = assert(io.open(path, "wb"))
+    assert(f:write(content))
+end
+
+write_text(target_dir .. "/server/VERSION", "0.1.0\n")
+
+local deploy_content = string.format([[{
+  "schemaVersion": 1,
+  "main": {
+    "schema": "%s",
+    "memoryMiB": 256,
+    "egress": false
+  },
+  "settings": {
+    "APP_INSTANCES": {
+      "title": "实例数",
+      "default": "1"
+    }
+  }
+}
+]], schema_rel)
+write_text(target_dir .. "/server/deploy.json", deploy_content)
+
+local proto_content = string.format([[syntax = "proto3";
+package skynet.agent.v1;
+
+message %sPingReq {
+  string text = 1;
+}
+
+message %sPingRes {
+  int32 ret = 1;
+  string text = 2;
+}
+]], proto_prefix, proto_prefix)
+write_text(target_dir .. "/server/proto/" .. schema_rel, proto_content)
+
+local service_content = string.format([[local class = require("class")
+local error_code = require("error_code")
+
+---@class %s.Service
+local Service = class()
+
+Service.commands = {
+    handle_request = true,
+    drain = true,
+}
+
+function Service:ctor()
+end
+
+function Service:init()
+end
+
+---@param _context table
+---@param _identity table
+---@param name string
+---@param args table
+---@return table
+function Service:handle_request(_context, _identity, name, args)
+    if name == "%sPingReq" then
+        return {
+            ret = error_code.succ,
+            text = type(args) == "table" and type(args.text) == "string" and args.text or "pong",
+        }
+    end
+    return { ret = error_code.invalid_param }
+end
+
+function Service:drain()
+    return true
+end
+
+return Service
+]], service_name, proto_prefix)
+write_text(target_dir .. "/server/src/service/" .. service_name .. "/init.lua", service_content)
+
+local spec_content = string.format([[local error_code = require("error_code")
+local Service = require("%s")
+
+describe("%s 服务", function()
+    it("响应 Ping 请求并正常停机排空", function()
+        local svc = Service:new()
+        svc:init()
+        local res = svc:handle_request({}, { user_id = "u1", username = "alice" }, "%sPingReq", { text = "hello" })
+        assert.are.equal(error_code.succ, res.ret)
+        assert.are.equal("hello", res.text)
+        assert.is_true(svc:drain())
+    end)
+end)
+]], service_name, app_name, proto_prefix)
+write_text(target_dir .. "/server/tests/unit/" .. service_name .. "_spec.lua", spec_content)
+LUA
+
+    "$CLIENT_TOOLCHAIN_BIN" init "$app_id" "$app_name" "$target_dir/client"
+    printf '已初始化独立应用 %s（%s）于 %s\n' "$app_id" "$app_name" "$target_dir"
+    printf '下一步: 运行 skynet-app check 进行自检，运行 skynet-app pack 离线打包\n'
+}
+
+validate_server_layout() {
+    app_dir=$1
+    "$LUA_BIN" - "$SKYNET_SDK_ROOT" "$app_dir" <<'LUA'
+local sdk_root, app_dir = arg[1], arg[2]
+local base_dir = sdk_root .. "/server/skynet_base"
+local platform_dir = sdk_root .. "/server/platform_sdk"
+package.path = platform_dir .. "/src/lualib/?.lua;" .. base_dir .. "/src/lualib/?.lua;"
+    .. base_dir .. "/src/lualib/base/?.lua;" .. package.path
+package.cpath = platform_dir .. "/luaclib/?.so;" .. base_dir .. "/luaclib/?.so;" .. package.cpath
+
+local lfs = require("lfs")
+local Frame = require("network.frame")
+local strict = require("cjson").new()
+strict.decode_array_with_array_mt(true)
+
+local function is_object(v)
+    return type(v) == "table" and getmetatable(v) ~= strict.array_mt
+end
+
+local function read_regular(path, max_bytes, label)
+    local attr = lfs.symlinkattributes(path)
+    assert(attr and attr.mode == "file", "缺少必填普通文件 " .. label .. ": " .. path)
+    assert(attr.size > 0 and attr.size <= max_bytes, label .. " 文件大小无效: " .. path)
+    local f <close> = assert(io.open(path, "rb"))
+    return assert(f:read("a"))
+end
+
+local function check_no_symlinks(dir, check_lua)
+    local attr = lfs.symlinkattributes(dir)
+    assert(attr and attr.mode == "directory", "缺少目录: " .. dir)
+    for name in lfs.dir(dir) do
+        if name ~= "." and name ~= ".." then
+            local full = dir .. "/" .. name
+            local item = assert(lfs.symlinkattributes(full), "无法读取条目: " .. full)
+            assert(item.mode == "file" or item.mode == "directory", "不允许符号链接或特殊文件: " .. full)
+            if item.mode == "directory" then
+                check_no_symlinks(full, check_lua)
+            elseif check_lua and name:sub(-4) == ".lua" then
+                local fn, err = loadfile(full, "t")
+                assert(fn, "Lua 语法错误 " .. full .. ": " .. tostring(err))
+            end
+        end
+    end
+end
+
+check_no_symlinks(app_dir .. "/server", true)
+check_no_symlinks(app_dir .. "/client", false)
+
+local manifest_raw = read_regular(app_dir .. "/client/manifest.json", 64 * 1024, "client/manifest.json")
+local ok_m, manifest = pcall(strict.decode, manifest_raw)
+assert(ok_m and is_object(manifest), "client/manifest.json 必须是 JSON 对象")
+local app_id = manifest.id
+assert(Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id),
+    "client/manifest.json.id 无效或属于平台保留 ID")
+
+local version = read_regular(app_dir .. "/server/VERSION", 64, "server/VERSION"):gsub("%s+$", "")
+assert(version:match("^%d+%.%d+%.%d+$"), "server/VERSION 必须是 X.Y.Z 语义化版本")
+
+local deploy_raw = read_regular(app_dir .. "/server/deploy.json", 64 * 1024, "server/deploy.json")
+local ok_d, deploy = pcall(strict.decode, deploy_raw)
+assert(ok_d and is_object(deploy), "server/deploy.json 必须是 JSON 对象")
+
+local TOP_KEYS = { schemaVersion = true, main = true, settings = true, sandboxes = true }
+for k in pairs(deploy) do
+    assert(TOP_KEYS[k], "deploy.json 包含不支持的字段: " .. tostring(k))
+end
+assert(deploy.schemaVersion == 1, "deploy.json schemaVersion 必须为 1")
+assert(deploy.sandboxes == nil, "普通独立业务应用禁止在 deploy.json 中声明 sandboxes")
+assert(is_object(deploy.main), "deploy.json 缺少必填的 main 对象")
+
+local MAIN_KEYS = { schema = true, memoryMiB = true, egress = true, volume = true }
+for k in pairs(deploy.main) do
+    assert(MAIN_KEYS[k], "deploy.json main 包含不支持的字段: " .. tostring(k))
+end
+
+local schema = deploy.main.schema
+assert(type(schema) == "string" and #schema >= 7 and #schema <= 128,
+    "deploy.json main.schema 必须是必填的相对 .proto 路径")
+assert(schema:sub(1, 1) ~= "/" and schema:sub(-1) ~= "/" and not schema:find("//", 1, true)
+    and schema:sub(-6) == ".proto", "deploy.json main.schema 路径格式无效")
+for seg in schema:gmatch("[^/]+") do
+    assert(seg ~= "." and seg ~= ".." and seg:match("^[A-Za-z0-9._-]+$"),
+        "deploy.json main.schema 包含非法路径段: " .. seg)
+end
+
+if deploy.main.memoryMiB ~= nil then
+    local mem = deploy.main.memoryMiB
+    assert(type(mem) == "number" and mem % 1 == 0 and mem >= 64 and mem <= 16384,
+        "deploy.json main.memoryMiB 必须是 64 到 16384 的整数")
+end
+if deploy.main.egress ~= nil then
+    assert(type(deploy.main.egress) == "boolean", "deploy.json main.egress 必须是布尔值")
+end
+
+local FORBIDDEN_ROOTS = {
+    "/bin", "/boot", "/client-packages", "/cluster", "/dev", "/etc", "/lib", "/lib64",
+    "/manifests", "/mongo-secret", "/opt/skynet", "/proc", "/root", "/run", "/sbin",
+    "/sys", "/tmp", "/usr", "/var/run",
+}
+if deploy.main.volume ~= nil then
+    assert(is_object(deploy.main.volume), "deploy.json main.volume 必须是对象")
+    for k in pairs(deploy.main.volume) do
+        assert(k == "mountPath", "deploy.json main.volume 包含不支持的字段: " .. tostring(k))
+    end
+    local mp = deploy.main.volume.mountPath
+    assert(type(mp) == "string" and #mp >= 2 and #mp <= 128 and mp:sub(1, 1) == "/" and mp:sub(-1) ~= "/"
+        and not mp:find("//", 1, true), "deploy.json main.volume.mountPath 无效")
+    for seg in mp:gmatch("[^/]+") do
+        assert(seg ~= "." and seg ~= ".." and seg:match("^[A-Za-z0-9._-]+$"),
+            "deploy.json main.volume.mountPath 包含非法路径段: " .. seg)
+    end
+    for _, bad in ipairs(FORBIDDEN_ROOTS) do
+        assert(mp ~= bad and mp:sub(1, #bad + 1) ~= bad .. "/",
+            "deploy.json main.volume.mountPath 不允许挂载到系统或平台目录: " .. mp)
+    end
+end
+
+local RESERVED_ENV = {
+    APP_ID = true, APP_SCHEMA = true, APP_REGISTRATION_KEY = true, APP_DATABASE_CONFIG = true,
+    APP_CENTER_PORT = true, APP_CENTER_ADDR = true, APP_CLUSTER_PORT = true, APP_PROJECT = true,
+    APP_IMAGE = true, APP_SANDBOX_TOKEN = true, APP_DEPLOYER = true, SANDBOX_MANAGER_ADDR = true,
+    SANDBOX_MANAGER_CLUSTER_ADDR = true, GATEWAY_CLUSTER_ADDR = true, CLUSTER_BIND_HOST = true,
+    CORE_NAMESPACE = true, APPS_NAMESPACE = true, POD_IP = true, CRANE_INSECURE = true,
+    CRANE_PLATFORM = true, NODE_CONTROL_DIR = true, SKYNET_CFG_OVERRIDE = true,
+    SKYNET_DEBUG_CONSOLE_PORT = true, MONGO_HOST = true, MONGO_PORT = true,
+    MONGO_ROOT_PASSWORD_FILE = true, MONGO_INITDB_ROOT_PASSWORD = true,
+    MONGO_INITDB_ROOT_PASSWORD_FILE = true, CLUSTER_KEY_FILE = true, PATH = true, HOME = true,
+}
+local SETTING_KEYS = { title = true, default = true, secret = true, required = true }
+if deploy.settings ~= nil then
+    assert(is_object(deploy.settings), "deploy.json settings 必须是对象")
+    local count = 0
+    for key, def in pairs(deploy.settings) do
+        count = count + 1
+        assert(count <= 64, "deploy.json settings 数量超过上限")
+        assert(type(key) == "string" and #key >= 1 and #key <= 64 and key:match("^[A-Z_][A-Z0-9_]*$"),
+            "deploy.json settings 参数名无效: " .. tostring(key))
+        assert(not RESERVED_ENV[key] and key:sub(1, 3) ~= "LD_",
+            "deploy.json settings 不能覆盖平台保留键: " .. key)
+        assert(is_object(def), "deploy.json settings." .. key .. " 必须是对象")
+        for sk in pairs(def) do
+            assert(SETTING_KEYS[sk], "deploy.json settings." .. key .. " 包含不支持的字段: " .. tostring(sk))
+        end
+        local tlen = type(def.title) == "string" and utf8.len(def.title)
+        assert(tlen and tlen >= 1 and tlen <= 128 and not def.title:find("%c"),
+            "deploy.json settings." .. key .. ".title 无效")
+        if def.secret ~= nil then assert(type(def.secret) == "boolean", "secret 必须是布尔值") end
+        if def.required ~= nil then assert(type(def.required) == "boolean", "required 必须是布尔值") end
+        if def.default ~= nil then
+            assert(type(def.default) == "string" and #def.default <= 4096 and not def.default:find("%z"),
+                "default 必须是有效字符串")
+            assert(not (def.secret and def.default ~= ""), "机密参数不能声明默认值: " .. key)
+        end
+    end
+end
+
+local proto_file = app_dir .. "/server/proto/" .. schema
+assert(lfs.symlinkattributes(proto_file, "mode") == "file", "找不到 main.schema 指定的协议文件: " .. proto_file)
+
+local service_name = app_id:gsub("-", "_")
+local entry_file = app_dir .. "/server/src/service/" .. service_name .. "/init.lua"
+assert(lfs.symlinkattributes(entry_file, "mode") == "file",
+    "缺少应用服务入口文件: server/src/service/" .. service_name .. "/init.lua")
+
+print(app_id)
+print(schema)
+print(version)
+print(manifest.name)
+LUA
+}
+
+stage_sdk_tree() {
+    stage_root=$1
+    app_dir=$2
+    mkdir -p "$stage_root/common/proto" "$stage_root/server/app"
+    ln -s "${SKYNET_SDK_ROOT}/common/enum" "$stage_root/common/enum"
+    ln -s "${SKYNET_SDK_ROOT}/common/proto/wire.json" "$stage_root/common/proto/wire.json"
+    cp -R "$app_dir/server/proto/." "$stage_root/common/proto/"
+    ln -s "$BASE_DIR" "$stage_root/server/skynet_base"
+    ln -s "$PLATFORM_DIR" "$stage_root/server/platform_sdk"
+    ln -s "${APP_TEMPLATE_DIR}/etc" "$stage_root/server/app/etc"
+    cp -R "$app_dir/server/src" "$stage_root/server/app/src"
+    if [ -d "$app_dir/server/tests" ]; then
+        cp -R "$app_dir/server/tests" "$stage_root/server/app/tests"
+    fi
+}
+
+run_server_checks() {
+    stage_root=$1
+    app_id=$2
+    main_schema=$3
+    run_tests=$4
+
+    (
+        cd "$stage_root/server/app"
+        ../skynet_base/bin/lua ../platform_sdk/deploy/check_protocol.lua "$app_id" "$main_schema"
+        ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua
+        if [ "$run_tests" = "1" ] && [ -d tests/unit ]; then
+            if find tests/unit -type f -name '*_spec.lua' | grep -q .; then
+                lpath="$(../skynet_base/bin/lua ../skynet_base/etc/export_path.lua etc/config lua_path);./tests/?.lua;./tests/?/init.lua;${TESTKIT_DIR}/?.lua;${TESTKIT_DIR}/?/init.lua"
+                cpath="$(../skynet_base/bin/lua ../skynet_base/etc/export_path.lua etc/config lua_cpath)"
+                busted --lpath="$lpath" --cpath="$cpath" \
+                    --helper=../skynet_base/src/lualib/base/preload.lua tests/unit
+            fi
+        fi
+    )
+}
+
+cmd_check() {
+    if [ "$#" -gt 1 ]; then
+        usage
+    fi
+    app_dir=$(CDPATH= cd -P "${1:-.}" && pwd)
+    meta=$(validate_server_layout "$app_dir")
+    app_id=$(printf '%s\n' "$meta" | sed -n '1p')
+    main_schema=$(printf '%s\n' "$meta" | sed -n '2p')
+
+    tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/skynet-app-check-XXXXXX")
+    trap 'rm -rf "$tmp_root"' EXIT
+
+    stage_sdk_tree "$tmp_root" "$app_dir"
+    echo "[1/3] 校验协议、Lua 模块与服务端单元测试..."
+    run_server_checks "$tmp_root" "$app_id" "$main_schema" 1
+
+    echo "[2/3] 校验客户端 TypeScript、打包与 Astryx 规范..."
+    "$CLIENT_TOOLCHAIN_BIN" check "$app_dir/client"
+
+    echo "[3/3] 全部离线自检通过: app_id=${app_id} schema=${main_schema}"
+}
+
+cmd_pack() {
+    app_dir="."
+    out_path=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --out)
+                [ "$#" -ge 2 ] || usage
+                out_path=$2
+                shift 2
+                ;;
+            -*)
+                usage
+                ;;
+            *)
+                app_dir=$1
+                shift
+                ;;
+        esac
+    done
+
+    app_dir=$(CDPATH= cd -P "$app_dir" && pwd)
+    meta=$(validate_server_layout "$app_dir")
+    app_id=$(printf '%s\n' "$meta" | sed -n '1p')
+    main_schema=$(printf '%s\n' "$meta" | sed -n '2p')
+    version=$(printf '%s\n' "$meta" | sed -n '3p')
+    app_name=$(printf '%s\n' "$meta" | sed -n '4p')
+
+    if [ -z "$out_path" ]; then
+        out_path="$app_dir/dist/${app_id}.tar.gz"
+    fi
+    case "$out_path" in
+        /*) ;;
+        *) out_path="$(pwd)/$out_path" ;;
+    esac
+
+    tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/skynet-app-pack-XXXXXX")
+    trap 'rm -rf "$tmp_root"' EXIT
+
+    stage_sdk_tree "$tmp_root/sdk" "$app_dir"
+    run_server_checks "$tmp_root/sdk" "$app_id" "$main_schema" 0
+
+    bundle="$tmp_root/bundle"
+    mkdir -p "$bundle/proto" "$bundle/src"
+    cp "$app_dir/server/deploy.json" "$bundle/deploy.json"
+    cp "$app_dir/server/VERSION" "$bundle/VERSION"
+    cp -R "$app_dir/server/proto/." "$bundle/proto/"
+    cp -R "$app_dir/server/src/." "$bundle/src/"
+
+    "$CLIENT_TOOLCHAIN_BIN" build "$app_dir/client" "$bundle/client"
+
+    mkdir -p "$(dirname "$out_path")"
+    tar -czf "$out_path" -C "$bundle" .
+
+    "$LUA_BIN" - "$SKYNET_SDK_ROOT" "$out_path" "$app_id" "$app_name" "$version" "$main_schema" <<'LUA'
+local sdk_root, out_path, app_id, app_name, version, main_schema = arg[1], arg[2], arg[3], arg[4], arg[5], arg[6]
+local base_dir = sdk_root .. "/server/skynet_base"
+package.path = base_dir .. "/src/lualib/?.lua;" .. base_dir .. "/src/lualib/base/?.lua;" .. package.path
+package.cpath = base_dir .. "/luaclib/?.so;" .. base_dir .. "/3rd/skynet/luaclib/?.so;" .. package.cpath
+
+local lfs = require("lfs")
+local crypto = require("helper.crypto")
+local json = require("cjson")
+json.encode_escape_forward_slash(false)
+
+local attr = assert(lfs.attributes(out_path), "产物归档不存在: " .. out_path)
+assert(attr.size > 0 and attr.size <= 64 * 1024 * 1024, "产物归档超过 64 MiB 上限")
+local f <close> = assert(io.open(out_path, "rb"))
+local raw = assert(f:read("a"))
+local sha256 = crypto.sha256_hex(raw)
+
+print(json.encode({
+    ok = true,
+    app_id = app_id,
+    name = app_name,
+    version = version,
+    schema = main_schema,
+    archive = out_path,
+    size_bytes = attr.size,
+    sha256 = sha256,
+}))
+LUA
+}
+
+require_sdk
+[ "$#" -ge 1 ] || usage
+subcmd=$1
+shift
+case "$subcmd" in
+    init) cmd_init "$@" ;;
+    check) cmd_check "$@" ;;
+    pack) cmd_pack "$@" ;;
+    *) usage ;;
+esac

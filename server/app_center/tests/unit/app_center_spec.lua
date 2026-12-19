@@ -749,4 +749,132 @@ describe("应用中心审批与写入边界", function()
         end
         assert.is_true(saw_policy_push)
     end)
+
+    it("platform_apps 启动自动登记批准、升级保留库与参数、同镜像幂等跳过", function()
+        local calls, persisted = {}, {}
+        local packaged_ver = 1
+        local scope = Scope.new({
+            skynet = {
+                now = function() return 100 end,
+                fork = function(fn) fn() end,
+                sleep = function() end,
+            },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                package = function(app, opts)
+                    calls[#calls + 1] = "package:" .. app.app_id .. ":" .. tostring(opts and opts.allow_sandboxes)
+                    return {
+                        image_id = "registry.local/agent@sha256:" .. string.rep(tostring(packaged_ver), 64),
+                        deploy = {
+                            schema_version = 1,
+                            schema = "agent/schema.proto",
+                            memory_mib = 512,
+                            egress = true,
+                            settings = {
+                                { key = "APP_INSTANCES", title = "实例数", default_value = "2", secret = false, required = false },
+                            },
+                            sandboxes = {
+                                max_concurrent = 4,
+                                templates = {
+                                    workspace = {
+                                        containers = {
+                                            {
+                                                name = "runner",
+                                                image = "ws:local",
+                                                image_id = "ws@sha256:" .. string.rep(tostring(packaged_ver), 64),
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    }
+                end,
+                manage = function(_, action)
+                    calls[#calls + 1] = "manage:" .. action
+                    return { exit_code = 0 }
+                end,
+                start = function(_, app)
+                    calls[#calls + 1] = "start:" .. app.app_id
+                    app.enabled, app.address = true, 42
+                end,
+                stop = function(_, app)
+                    calls[#calls + 1] = "stop:" .. app.app_id
+                    app.enabled, app.address = false, nil
+                end,
+            },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["skynet.crypt"] = {},
+            ["skynet.cluster"] = {},
+            ["platform.nodes"] = {},
+            ["etc.cfg"] = {
+                cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082" } },
+                app_center = {
+                    client_package_root = "/unused",
+                    platform_apps = {
+                        { app_id = "agent", name = "Agent", image = "registry.local/agent:local" },
+                    },
+                },
+            },
+            log = { info = function() end, failure = function() end },
+            rpc = {
+                call_no_timeout = function(_, command, arg)
+                    calls[#calls + 1] = command .. ":" .. tostring(arg)
+                    return error_code.succ, { name = "app_" .. arg, username = "app_" .. arg, password = "pw" }
+                end,
+                call_timeout = function(_, _, command, _, arg1, arg2)
+                    if command == "insert" then
+                        persisted[arg1._id] = arg1
+                        calls[#calls + 1] = "insert"
+                    elseif command == "replace_one" then
+                        persisted[arg2._id] = arg2
+                        calls[#calls + 1] = "replace_one"
+                    end
+                    return error_code.succ, 1
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+        local center = require("app_center"):new()
+        center.codec:init("app-center")
+        local spec = { app_id = "agent", name = "Agent", image = "registry.local/agent:local" }
+        center.platform_syncing.agent = true
+        center:_reconcile_platform_app(spec)
+
+        assert.is_nil(center.platform_syncing.agent)
+        local doc = center.documents.agent
+        assert.is_truthy(doc and doc.approved)
+        assert.are.equal("platform", doc.last.reviewer)
+        assert.are.equal("agent/schema.proto", doc.approved.deploy.schema)
+        assert.is_true(doc.desired)
+        assert.is_truthy(doc.database)
+        assert.are.equal(64, #doc.registration_key)
+        assert.are.equal(64, #doc.sandbox_token)
+        assert.are.equal("package:agent:true", calls[1])
+
+        -- 保留管理员手工修改的参数后，同镜像再次对账幂等跳过，不写库
+        doc.settings = { APP_INSTANCES = "4" }
+        local db_before, reg_before, tok_before = doc.database.name, doc.registration_key, doc.sandbox_token
+        calls = {}
+        center.platform_syncing.agent = true
+        center:_reconcile_platform_app(spec)
+        assert.same({ "package:agent:true" }, calls)
+
+        -- 镜像升级时自动批准新版本，保留原有数据库、注册密钥、沙盒令牌和已保存参数
+        packaged_ver = 2
+        calls = {}
+        center.platform_syncing.agent = true
+        center:_reconcile_platform_app(spec)
+        local upgraded = center.documents.agent
+        assert.are.equal("registry.local/agent@sha256:" .. string.rep("2", 64), upgraded.approved.image_id)
+        assert.are.equal(db_before, upgraded.database.name)
+        assert.are.equal(reg_before, upgraded.registration_key)
+        assert.are.equal(tok_before, upgraded.sandbox_token)
+        assert.are.equal("4", upgraded.settings.APP_INSTANCES)
+        assert.are.equal("platform", upgraded.last.reviewer)
+    end)
 end)

@@ -10,9 +10,9 @@
 基础行为适用于通用助手；工具与权限说明只在实际提供工具时加入。
 基础行为作为首条 system 消息发送，不使用 Responses API 顶层的 `instructions` 参数。
 
-每个常驻 `agent` 实例在初始化时调用 `Prompts.load_templates()`，模块首次读盘后缓存静态模板，该实例内所有用户的会话共享同一份模板。
-模块加载本身不读取文件，模板变更通过重启服务生效。模板缺失、空白或不是有效 UTF-8 文本时，
-初始化失败。
+每个常驻 `agent` 实例在初始化时调用 `Prompts.load_templates()` 与 `Skills.load()`，模块首次读盘后缓存静态模板与内置只读技能索引，该实例内所有用户的会话共享同一份模板与技能目录。
+模块加载本身不读取文件，模板与内置技能变更通过重启服务生效。模板或技能目录缺失、空白、frontmatter 非法或不是有效 UTF-8 文本时，
+初始化失败。静态系统前缀仅注入极简的 `<builtin_skills>` 名称与一句话简介列表，保护模型前缀缓存；完整技能正文由模型按需通过免审批并发只读工具 `read_skill` 读取。
 
 工作目录、操作系统、可用工具和执行限制来自服务端项目容器环境，单独组装为会话环境消息。工具使用模板明确要求 `exec_command` 非交互执行、用 `setsid nohup` 启动本地预览服务并经 `browser` 工具验收，不在 `bash` 中直接 `curl` 非白名单端口。
 根项目规则仅在会话启动时从当前项目目录读取一次，不在后续轮次重读或追加更新，保证历史前缀稳定。
@@ -60,7 +60,7 @@ Agent 在新会话首次启动时检查会话根目录，优先使用 `AGENTS.ov
 ## 独立权限判断
 
 权限检查按风险分级执行，不维护额外正则规则层：
-- **直接免检放行**：`/workspace` 内的专用只读工具（`read_file`、`find_files`、`grep_search`）、不含删除的 `apply_patch`，以及 `browser` 中除 `navigate`、`evaluate` 以外的页面交互与截图动作；非法浏览器协议（非 `http`/`https`）在工具参数校验阶段直接拒绝。
+- **直接免检放行**：`/workspace` 内的专用只读工具（`read_file`、`find_files`、`grep_search`）、内置只读技能读取工具（`read_skill`）、结构化提问工具（`ask_user`）、不含删除的 `apply_patch`，以及 `browser` 中除 `navigate`、`evaluate` 以外的页面交互与截图动作；非法浏览器协议（非 `http`/`https`）在工具参数校验阶段直接拒绝。
 - **送独立权限模型判断**：`exec_command`、`browser.navigate`、`browser.evaluate`，以及含删除或越界路径的 `apply_patch`。
 
 权限模型使用独立的判断模板与 Responses API 结构化输出（`json_schema`，`strict: true`），约束返回 `{ "allowed": boolean, "reason": string }`；供应商不支持或响应格式不合规范时直接拒绝，不回退自由文本解析。送检证据固定为极简安检单：仅包含最近 1–3 条真实用户原文、主模型通过可选 `reason` 参数提供的执行意图、最近 3–5 步工具调用的名称与参数摘要，以及本次完整动作与原始参数，**绝不传入工具返回正文、截图、思考块、助手回复或项目规则**，从源头隔绝工具输出中的提示词注入。
