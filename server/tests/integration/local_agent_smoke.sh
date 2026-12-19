@@ -16,7 +16,7 @@ make -C server dev-image
 project=$(sh server/deploy/project-name.sh)
 core_ns="${CORE_NAMESPACE:-${project}-core}"
 apps_ns="${APPS_NAMESPACE:-${project}-apps}"
-port=$(kctl -n "$core_ns" exec deploy/web-client -- sh -c 'printf "%s" "${GATEWAY_STREAM_LISTEN##*:}"')
+port=$(kctl -n "$core_ns" exec deploy/local-entry -- sh -c 'printf "%s" "${LOCAL_GATEWAY_LISTEN##*:}"')
 
 AGENT_RUNNING_IMAGE=$(kctl -n "$apps_ns" get deploy -l skynet.io/role=app,skynet.io/app=agent \
     -o jsonpath='{.items[0].spec.template.spec.containers[0].image}' 2>/dev/null || :)

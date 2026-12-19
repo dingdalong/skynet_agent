@@ -24,7 +24,7 @@ local MAX_AUTH_QUEUE_DEPTH = 64
 local RESUME_RATE_LIMIT = 1200
 local FAILURE_TICKS = 60 * 100
 local ROLES = { user = true, admin = true, super_admin = true }
-local APPS = { ["app-center"] = true, agent = true }
+local APPS = { ["app-center"] = true }
 
 ---@class gateway.OnlineSession
 ---@field id string 会话标识（不作为外部密钥传递）

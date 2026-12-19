@@ -239,12 +239,14 @@ createRoot(document.getElementById("root")!).render(
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const id = process.argv[2];
-    const destination = path.resolve(
-        process.argv[3] ??
-            fileURLToPath(new URL(`../local-apps/${id}`, import.meta.url)),
-    );
-    await createAppScaffold({ id, name: id, destination, version: "1.0.0" });
+    const target = process.argv[3];
+    if (!id || !target) {
+        console.error("用法: node tooling/create-app.mjs <app-id> <目标目录>");
+        process.exit(2);
+    }
+    const destination = path.resolve(target);
+    await createAppScaffold({ id, name: id, destination, version: "0.1.0" });
     console.log(
-        `Created ${destination}; build: node tooling/build-apps.mjs ${destination}`,
+        `Created ${destination}; check: node tooling/client-toolchain.mjs check ${destination}`,
     );
 }

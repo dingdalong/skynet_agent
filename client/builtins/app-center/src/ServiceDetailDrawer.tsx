@@ -315,6 +315,9 @@ export function ServiceDetailDrawer({
     }, [service]);
 
     const active = service ?? cached;
+    useEffect(() => {
+        setTestRole("admin");
+    }, [active?.app_id]);
     const [reviewDrafts, setReviewDrafts] = useState<Record<string, string>>(
         {},
     );
@@ -627,7 +630,13 @@ export function ServiceDetailDrawer({
                                                                         busy
                                                                     }
                                                                     isDisabled={
-                                                                        busy
+                                                                        busy ||
+                                                                        !active
+                                                                            .test_slot
+                                                                            .enabled ||
+                                                                        !active
+                                                                            .test_slot
+                                                                            .client
                                                                     }
                                                                     onClick={() =>
                                                                         onOpenTest(

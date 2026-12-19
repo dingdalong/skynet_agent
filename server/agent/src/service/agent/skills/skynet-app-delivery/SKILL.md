@@ -42,7 +42,7 @@ skynet-app init <app-id> <应用中文名>
    - `server/deploy.json` 格式与安全白名单（必填 `main.schema`、禁止 `sandboxes`、禁止覆盖平台保留键）
    - `server/VERSION` 与 `client/manifest.json` 一致性及规范性
    - 协议合法性（底座 `check_protocol.lua`）
-   - Lua 模块加载与零全局变量检查（底座 `check_modules.lua`）
+   - Lua 跨层模块名冲突检查（底座 `check_modules.lua`）与语法检查
    - 服务端 Busted 单元测试
    - 客户端 TypeScript 类型检查（`tsc --noEmit`）与 Astryx 组件规范检查（`astryx doctor`）
 

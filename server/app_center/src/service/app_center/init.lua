@@ -434,6 +434,9 @@ function Center:_sandbox_policies_snapshot()
                             if target_name == "platform_web" and type(platform_web_target) == "string"
                                 and platform_web_target ~= "" then
                                 resolved.platform_web = platform_web_target
+                                if type(config.app_center.web_entry_port) == "number" then
+                                    resolved.platform_web_entry_port = tostring(config.app_center.web_entry_port)
+                                end
                             end
                         end
                         if next(resolved) then

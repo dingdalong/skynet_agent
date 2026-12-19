@@ -103,6 +103,7 @@ export interface HostAuthState {
     url?: string;
     username?: string;
     message?: string;
+    testSubdomain?: boolean;
 }
 
 export interface HostTestScope {

@@ -240,7 +240,7 @@ function Runtime:_read(process)
                 if not chunk or #chunk < take then return end
                 remaining = remaining - #chunk
                 if internal then
-                    if kind == KIND_STDOUT then
+                    if kind == KIND_STDOUT or (kind == KIND_STDERR and process.record.merge_stderr == true) then
                         if raw_bytes + #chunk <= raw_cap then
                             raw_chunks[#raw_chunks + 1] = chunk
                             raw_bytes = raw_bytes + #chunk
@@ -439,7 +439,7 @@ function Runtime:actor()
 end
 
 function Runtime:run_argv(argv, cwd, timeout, run)
-    local internal = { output = "", internal = true }
+    local internal = { output = "", internal = true, merge_stderr = true }
     local process = self:start({
         kind = "shell",
         argv = argv,

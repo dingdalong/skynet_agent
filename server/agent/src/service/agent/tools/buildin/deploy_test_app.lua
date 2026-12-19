@@ -105,6 +105,16 @@ function DeployTestApp.execute(action, runtime, run, record)
 
     local cwd = runtime:project_result({ kind = "cwd", cwd = action.app_dir }, run).cwd
     local archive_name = ".skynet-pack-" .. tostring(ticket_res.build_id) .. ".tar.gz"
+    local project_root = Workspace.resolve(runtime.config.workspace_root) .. "/" .. runtime.binding.directory
+    local app_host_dir = action.app_dir == "." and project_root or Workspace.resolve(action.app_dir, project_root)
+    assert(Workspace.inside(app_host_dir, project_root), "应用目录超出工作区")
+    local archive_path = app_host_dir .. "/" .. archive_name
+    local cleanup_archive <close> = setmetatable({}, {
+        __close = function()
+            pcall(os.remove, archive_path)
+        end,
+    })
+
     local pack_res = runtime:run_argv(
         { "skynet-app", "pack", "--out", archive_name, "." },
         cwd,
@@ -115,16 +125,6 @@ function DeployTestApp.execute(action, runtime, run, record)
         record.status = "cancelled"
         return { ok = false, error = "任务已停止" }
     end
-
-    local project_root = Workspace.resolve(runtime.config.workspace_root) .. "/" .. runtime.binding.directory
-    local app_host_dir = action.app_dir == "." and project_root or Workspace.resolve(action.app_dir, project_root)
-    assert(Workspace.inside(app_host_dir, project_root), "应用目录超出工作区")
-    local archive_path = app_host_dir .. "/" .. archive_name
-    local cleanup_archive <close> = setmetatable({}, {
-        __close = function()
-            pcall(os.remove, archive_path)
-        end,
-    })
 
     if pack_res.exit_code ~= 0 then
         local detail = pack_res.output ~= "" and pack_res.output or (pack_res.error or "打包失败")

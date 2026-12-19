@@ -408,14 +408,18 @@ function AppCenter() {
         const id = createAppId.trim();
         const name = createAppName.trim();
         const description = createAppDesc.trim();
-        if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(id)) {
+        if (
+            id.length === 0 ||
+            id.length > 63 ||
+            !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id)
+        ) {
             setCreateError(
-                "应用 ID 须为 1–63 位小写字母、数字或连字符，且不能以连字符开头或结尾",
+                "应用 ID 须以小写字母开头，仅含小写字母、数字和单个连字符，长度 1–63",
             );
             return;
         }
-        if (!name || name.length > 128) {
-            setCreateError("请输入 1–128 字的应用名称");
+        if (!name || [...name].length > 64) {
+            setCreateError("请输入 1–64 字的应用名称");
             return;
         }
         setCreateError("");

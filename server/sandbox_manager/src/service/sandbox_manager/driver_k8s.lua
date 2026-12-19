@@ -129,6 +129,13 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
                 name = "SKYNET_BROWSER_PLATFORM_WEB_TARGET",
                 value = internal_targets.platform_web,
             }
+            if type(internal_targets.platform_web_entry_port) == "string"
+                and internal_targets.platform_web_entry_port ~= "" then
+                container_env[#container_env + 1] = {
+                    name = "SKYNET_BROWSER_PLATFORM_WEB_ENTRY_PORT",
+                    value = internal_targets.platform_web_entry_port,
+                }
+            end
         end
 
         local mem_limit = c.memory_mib or 512

@@ -384,12 +384,22 @@ export class AppSurface {
                                     .__hostOpenUrl;
                                 try {
                                     const parsed = new URL(url);
+                                    const hostMatch =
+                                        /^skynet-test-[0-9a-f]{12}-([0-9]+)\.localhost$/i.exec(
+                                            parsed.hostname,
+                                        );
+                                    const actualPort = parsed.port
+                                        ? Number(parsed.port)
+                                        : parsed.protocol === "https:"
+                                          ? 443
+                                          : 80;
                                     if (
                                         (parsed.protocol !== "http:" &&
                                             parsed.protocol !== "https:") ||
-                                        !/^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$/i.test(
-                                            parsed.hostname,
-                                        )
+                                        parsed.username ||
+                                        parsed.password ||
+                                        !hostMatch ||
+                                        Number(hostMatch[1]) !== actualPort
                                     ) {
                                         reply(null, "无效的测试子域链接");
                                         return;

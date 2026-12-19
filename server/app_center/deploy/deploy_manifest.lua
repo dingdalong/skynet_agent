@@ -421,7 +421,7 @@ function M.parse(raw, opts)
             if def.default ~= nil then
                 assert(type(def.default) == "string"
                     and #def.default <= AppEnvironment.MAX_SETTING_VALUE_BYTES
-                    and not def.default:find("%z"),
+                    and not def.default:find("[%z\r\n]"),
                     def_label .. ".default 必须是有效字符串")
                 assert(not (secret and def.default ~= ""), "部署清单机密参数不能声明默认值: " .. key)
                 default_value = def.default

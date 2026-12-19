@@ -25,7 +25,6 @@ import {
 import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
 import {
     coverForApp,
-    formatVersionBadge,
     missingRequiredSettings,
     serviceDisplayName,
     serviceStatusMeta,

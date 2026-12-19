@@ -125,6 +125,6 @@ return Service
 
 ## 6. Lua 代码质量与单测
 
-- 严禁创建全局变量（`check_modules.lua` 静态检查模块加载与全局污染）。
+- 严禁创建全局变量，禁止与 `skynet_base` / `platform_sdk` 已有模块名冲突（`check_modules.lua` 静态检查跨层模块名冲突）。
 - 所有模块文件末尾保留单个换行符，使用 4 空格缩进。
 - 在 `server/tests/unit/` 中使用 Busted 编写单元测试，使用 `testkit.modules` 隔离 `rpc` / `skynet` 依赖，覆盖核心增删改查、多用户隔离、参数校验和异常分支。

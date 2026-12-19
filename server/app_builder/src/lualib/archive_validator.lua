@@ -150,8 +150,20 @@ local function allowed_bundle_path(path, kind)
     if path == "proto" or path == "src" or path == "client" then
         return kind == "dir"
     end
-    local top = path:match("^([^/]+)/")
-    return top == "proto" or top == "src" or top == "client"
+    local top, rest = path:match("^([^/]+)/(.+)$")
+    if top == "proto" then
+        if kind == "dir" then
+            return true
+        end
+        return rest:sub(-6) == ".proto"
+    end
+    if top == "src" then
+        if rest == "lualib" or rest == "service" then
+            return kind == "dir"
+        end
+        return rest:sub(1, 7) == "lualib/" or rest:sub(1, 8) == "service/"
+    end
+    return top == "client"
 end
 
 local function claim_path(claims, path, is_dir)
@@ -291,7 +303,7 @@ local function validate_deploy_json(raw)
             if def.secret ~= nil then assert(type(def.secret) == "boolean", "secret 必须是布尔值") end
             if def.required ~= nil then assert(type(def.required) == "boolean", "required 必须是布尔值") end
             if def.default ~= nil then
-                assert(type(def.default) == "string" and #def.default <= 4096 and not def.default:find("%z"),
+                assert(type(def.default) == "string" and #def.default <= 4096 and not def.default:find("[%z\r\n]"),
                     "default 必须是有效字符串")
                 assert(not (def.secret and def.default ~= ""), "机密参数不能声明默认值: " .. key)
             end
@@ -373,6 +385,7 @@ local function copy_tree(src, dst)
             if mode == "directory" then
                 copy_tree(src_full, dst_full)
             elseif mode == "file" then
+                assert(not lfs.symlinkattributes(dst_full), "校验目录存在冲突目标路径: " .. dst_full)
                 local inf <close> = assert(io.open(src_full, "rb"))
                 local outf <close> = assert(io.open(dst_full, "wb"))
                 assert(outf:write(assert(inf:read("a"))))

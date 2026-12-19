@@ -41,9 +41,20 @@ end
 
 function AppCatalog.prune_packages(center, id)
     if center.uncertain[id] then return end
-    local ok, err = pcall(Packages.prune_app, config.app_center.client_package_root, id,
-        Packages.keep_set(center.documents[id]))
+    local keep = Packages.keep_set(center.documents[id])
+    local ok, err = pcall(Packages.prune_app, config.app_center.client_package_root, id, keep)
     if not ok then log.failure("app_center", "prune packages " .. id, err) end
+    if type(center.package_files) == "table" then
+        local prefix = id .. ":"
+        for cache_key in pairs(center.package_files) do
+            if cache_key:sub(1, #prefix) == prefix then
+                local digest = cache_key:sub(#prefix + 1)
+                if not keep[digest] then
+                    center.package_files[cache_key] = nil
+                end
+            end
+        end
+    end
 end
 
 local function save(center, doc)
@@ -497,6 +508,8 @@ function AppCatalog.submit_release(center, id, args)
     local name = (type(args) == "table" and type(args.name) == "string" and args.name ~= "" and args.name)
         or slot.name or doc.name or id
     assert(valid_app_name(name), "应用名称无效")
+    assert(not slot.client or not slot.name or name == slot.name,
+        "含客户端包的应用正式发布名称必须与测试槽清单一致")
     local candidate = {
         name = name,
         image = slot.image,

@@ -76,6 +76,50 @@ describe("browser runtime and presentation", () => {
         expect(html.indexOf("/app-bootstrap.js")).toBeLessThan(
             html.indexOf("./app.js"),
         );
+
+        const hostileCatalog = appPresentation(
+            '<!doctype html><!-- <head> --><title><head></title><html><body><img alt="icon.png" src="icon.png"><script src="./app.js"></script></body></html>',
+            "cat-1",
+            {
+                appId: "memo",
+                state: {},
+                revision: 1,
+                generation: 1,
+                apps: [],
+                error: null,
+                preferences: {
+                    appearance: "light",
+                    wallpaper: "coast",
+                    reduceMotion: false,
+                },
+            },
+            "http://127.0.0.1:18788",
+            "body{color:red}</STYLE><script>alert(1)</script>",
+            "catalog",
+            {
+                "app.js": {
+                    type: "text/javascript",
+                    base64: Buffer.from("console.log(1)").toString("base64"),
+                },
+                "icon.png": {
+                    type: "image/png",
+                    base64: Buffer.from("png").toString("base64"),
+                },
+            },
+        );
+        expect(
+            hostileCatalog.startsWith(
+                '<!doctype html><head><meta http-equiv="Content-Security-Policy"',
+            ),
+        ).toBe(true);
+        expect(hostileCatalog.indexOf("Content-Security-Policy")).toBeLessThan(
+            hostileCatalog.indexOf("<!-- <head> -->"),
+        );
+        expect(hostileCatalog).not.toContain("</STYLE>");
+        expect(hostileCatalog).toContain("<\\/style>");
+        expect(hostileCatalog).toContain(
+            'alt="icon.png" src="data:image/png;base64,',
+        );
         expect(toolbarItems("agent", [{ id: "new", label: "新建" }])).toEqual([
             { id: "new", label: "新建" },
         ]);

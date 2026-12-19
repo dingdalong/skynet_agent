@@ -37,7 +37,8 @@ Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只�
 | `server/env` | `skynet_agent` 服务端第 2 层领域预制环境镜像（继承底座并冻结 `libarchive`、`kubectl`/`crane`、工作区系统包与 Playwright/Chromium，业务构建全零联网） |
 | `server/platform_sdk` | `skynet_agent` 平台定制层（`platform.config`、`platform.app_host`、`.app_endpoint`、`database.app`、协议帧/K8s 库与 `agent_runtime` 绑定） |
 | `server/gateway` | 独立的 Gateway 项目（登录、账号管理、连接与路由） |
-| `server/app_center` | 独立的 App Center 项目（应用审批、容器编排、客户端包与专属库分配） |
+| `server/app_center` | 独立的 App Center 项目（应用审批、双槽容器编排、客户端包与专属库分配） |
+| `server/app_builder` | 独立的 App Builder 项目（核验构建票据、校验归档与 `crane append` 叠层推镜） |
 | `server/sandbox_manager` | 独立的 Sandbox Manager 项目（平台沙盒 Pod 调度、策略对账与流式帧代理） |
 | `server/agent` | 独立的 Agent 项目（对话、工具运行时与隔离沙盒/浏览器镜像） |
 | `deploy/k8s` | Kubernetes Kustomize 部署清单（`base` 与 `overlays/local`） |
@@ -108,7 +109,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 ## 服务管理
 
-Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。接入已有部署时，先确认 Agent 已批准并运行。首次部署可从 Web [首次创建账号](#首次创建账号)，再按[首次部署 Agent](#首次部署-agent)通过 Web 应用中心批准 Agent。
+Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。`server/start.sh` 启动后内置 Agent 会通过 `platform_apps` 自动入驻并上线；首次部署直接打开 Web [首次创建账号](#首次创建账号)，登录即可配置模型服务并使用 Agent。
 
 Web 启动、状态检查、停止与真实验收沿用平台的 `SKYNET_PROJECT`。单独停止本地代理可执行 `kubectl -n <project>-core scale deploy/web-client --replicas=0`；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。浏览器打开回环入口后会跳到该入口端口专属的 skynet-端口号.localhost 主机名，各部署分别保存登录 Cookie。
 
@@ -116,7 +117,7 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `SKYNET_PROJECT
 ./server/control.sh status
 ./server/control.sh stop
 ./server/control.sh force-stop
-./server/control.sh hotfix <gateway|app-center|sandbox-manager|应用ID> <源码文件>...
+./server/control.sh hotfix <gateway|app-center|app-builder|sandbox-manager|应用ID> <源码文件>...
 ```
 
 `hotfix` 的用法见[不停服热修](#不停服热修)。
@@ -188,7 +189,7 @@ Kubernetes 平台节点和 App Center 启动的应用都把源码打在镜像里
 ./server/control.sh hotfix agent server/agent/src/service/agent/handler.lua server/platform_sdk/src/lualib/network/frame.lua server/skynet_base/src/lualib/base/rpc.lua
 ```
 
-目标取 `gateway`、`app-center`、`sandbox-manager` 或应用 ID。文件写仓库内的相对路径，只能是 `server/skynet_base/src`、`server/platform_sdk/src` 或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份 Pod 里的原文件，再用 `kubectl cp` 拷入目标容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
+目标取 `gateway`、`app-center`、`app-builder`、`sandbox-manager` 或应用 ID。文件写仓库内的相对路径，只能是 `server/skynet_base/src`、`server/platform_sdk/src` 或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份 Pod 里的原文件，再用 `kubectl cp` 拷入目标容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
 
 没有全部生效时，命令打印原因并以非 0 退出，同时恢复容器里的原文件，坏文件不会留到下次重启。请求被节点拒绝时（文件不支持热修、语法预检查失败、节点正在关闭），各服务没有变化，只恢复文件；派发后出现运行错误或部分服务更新失败时，脚本再发一次热修，把已更新的服务换回原代码；这次也失败会提示查看节点日志，必要时重启该 Pod。等待结果超时不做恢复，需要按节点日志处理。
 

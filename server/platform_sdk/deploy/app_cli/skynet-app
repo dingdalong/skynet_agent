@@ -230,6 +230,30 @@ end
 check_no_symlinks(app_dir .. "/server", true)
 check_no_symlinks(app_dir .. "/client", false)
 
+local function check_proto_files(dir)
+    for name in lfs.dir(dir) do
+        if name ~= "." and name ~= ".." then
+            local full = dir .. "/" .. name
+            local mode = lfs.symlinkattributes(full, "mode")
+            if mode == "directory" then
+                check_proto_files(full)
+            elseif mode == "file" then
+                assert(name:sub(-6) == ".proto", "server/proto 仅允许 .proto 文件: " .. full)
+            end
+        end
+    end
+end
+check_proto_files(app_dir .. "/server/proto")
+
+for name in lfs.dir(app_dir .. "/server/src") do
+    if name ~= "." and name ~= ".." then
+        local full = app_dir .. "/server/src/" .. name
+        local mode = lfs.symlinkattributes(full, "mode")
+        assert(mode == "directory" and (name == "lualib" or name == "service"),
+            "server/src 仅允许 lualib/ 与 service/ 目录: " .. full)
+    end
+end
+
 local manifest_raw = read_regular(app_dir .. "/client/manifest.json", 64 * 1024, "client/manifest.json")
 local ok_m, manifest = pcall(strict.decode, manifest_raw)
 assert(ok_m and is_object(manifest), "client/manifest.json 必须是 JSON 对象")
@@ -332,7 +356,7 @@ if deploy.settings ~= nil then
         if def.secret ~= nil then assert(type(def.secret) == "boolean", "secret 必须是布尔值") end
         if def.required ~= nil then assert(type(def.required) == "boolean", "required 必须是布尔值") end
         if def.default ~= nil then
-            assert(type(def.default) == "string" and #def.default <= 4096 and not def.default:find("%z"),
+            assert(type(def.default) == "string" and #def.default <= 4096 and not def.default:find("[%z\r\n]"),
                 "default 必须是有效字符串")
             assert(not (def.secret and def.default ~= ""), "机密参数不能声明默认值: " .. key)
         end

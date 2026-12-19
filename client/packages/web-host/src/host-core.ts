@@ -87,7 +87,7 @@ const defaultInstallTimeouts = {
     totalMs: 120_000,
     idleMs: 30_000,
 };
-const TEST_SUBDOMAIN_HOST_RE = /^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$/;
+const TEST_SUBDOMAIN_HOST_RE = /^skynet-test-[0-9a-f]{12}-([0-9]+)\.localhost$/;
 
 function isTestSubdomainUrl(url: string): boolean {
     try {
@@ -410,6 +410,7 @@ export class HostCore {
                         username: this.#lastUsername,
                         message:
                             result.message ?? "暂时无法连接服务器，请稍后重试",
+                        testSubdomain: true,
                     };
                 }
                 this.publish();
@@ -453,6 +454,7 @@ export class HostCore {
                     url: this.gateway.url,
                     username: this.#lastUsername,
                     message: message(error),
+                    testSubdomain: this.#testSubdomain || undefined,
                 };
             }
             this.report("restore", error);
@@ -621,7 +623,13 @@ export class HostCore {
             if (this.#account) return this.snapshot();
             await this.auth.logout();
             this.#lastUsername = undefined;
-            this.#auth = { status: "idle" };
+            this.#auth = this.#testSubdomain
+                ? {
+                      status: "test_expired",
+                      url: this.gateway.url,
+                      message: "测试会话已结束，请回应用中心重新打开测试版",
+                  }
+                : { status: "idle" };
             this.publish();
             return this.snapshot();
         }
@@ -670,7 +678,13 @@ export class HostCore {
             try {
                 await this.auth.logout();
                 this.#lastUsername = undefined;
-                this.#auth = { status: "idle" };
+                this.#auth = this.#testSubdomain
+                    ? {
+                          status: "test_expired",
+                          url: this.gateway.url,
+                          message: "测试会话已退出，请回应用中心重新打开测试版",
+                      }
+                    : { status: "idle" };
                 this.gateway.close();
                 await this.endAccount();
             } catch (error) {
@@ -681,6 +695,7 @@ export class HostCore {
                         url: this.gateway.url,
                         username: this.#lastUsername,
                         message: message(error),
+                        testSubdomain: this.#testSubdomain || undefined,
                     };
                     this.publish();
                 }
@@ -702,6 +717,23 @@ export class HostCore {
         }
         if (!(workspaceCommands as readonly string[]).includes(name))
             throw new HostError("command", "不支持的工作区操作");
+        // 测试子域仅承载目标测试应用，忽略返回桌面/后台/关闭/分屏等切换命令，避免落入空载入态。
+        if (this.#testScope) {
+            if (
+                [
+                    "home",
+                    "overview",
+                    "close",
+                    "split",
+                    "resize",
+                    "collapse",
+                ].includes(name) ||
+                ((name === "open" || name === "restore") &&
+                    id !== this.#testScope.appId)
+            ) {
+                return this.snapshot();
+            }
+        }
         if (
             !this.capabilities.splitView &&
             ["split", "resize", "collapse"].includes(name)
@@ -1100,12 +1132,21 @@ export class HostCore {
                 } catch {
                     throw new HostError("app", "服务端返回的测试链接无效");
                 }
+                const hostMatch = TEST_SUBDOMAIN_HOST_RE.exec(
+                    parsedUrl.hostname.toLowerCase(),
+                );
+                const actualPort = parsedUrl.port
+                    ? Number(parsedUrl.port)
+                    : parsedUrl.protocol === "https:"
+                      ? 443
+                      : 80;
                 if (
                     (parsedUrl.protocol !== "http:" &&
                         parsedUrl.protocol !== "https:") ||
-                    !TEST_SUBDOMAIN_HOST_RE.test(
-                        parsedUrl.hostname.toLowerCase(),
-                    )
+                    parsedUrl.username ||
+                    parsedUrl.password ||
+                    !hostMatch ||
+                    Number(hostMatch[1]) !== actualPort
                 ) {
                     throw new HostError("app", "服务端返回的测试链接无效");
                 }

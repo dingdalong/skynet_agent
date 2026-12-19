@@ -7,14 +7,24 @@ const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
 const UPSTREAM_TIMEOUT_MS = 30_000;
 const TEST_SUBDOMAIN_PATTERN = /^skynet-test-[0-9a-f]{12}-([0-9]+)\.localhost$/;
 
-export function parsePlatformWebTarget(raw = process.env.SKYNET_BROWSER_PLATFORM_WEB_TARGET) {
+export function parsePlatformWebTarget(
+    raw = process.env.SKYNET_BROWSER_PLATFORM_WEB_TARGET,
+    rawEntryPort = process.env.SKYNET_BROWSER_PLATFORM_WEB_ENTRY_PORT,
+) {
     const value = String(raw ?? "").trim();
     if (!value) return null;
     const match = value.match(/^([a-zA-Z0-9.-]+):([0-9]+)$/);
     if (!match) return null;
     const port = Number(match[2]);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    return { host: match[1], port };
+    const entryText = String(rawEntryPort ?? "").trim();
+    let entryPort = port;
+    if (entryText) {
+        if (!/^[0-9]+$/.test(entryText)) return null;
+        entryPort = Number(entryText);
+        if (!Number.isInteger(entryPort) || entryPort < 1 || entryPort > 65535) return null;
+    }
+    return { host: match[1], port, entryPort };
 }
 
 export function isPlatformTestSubdomain(hostname, port) {
@@ -160,6 +170,10 @@ export function validateNavigationUrl(rawUrl, options = {}) {
         if (!platformWebTarget) {
             throw new Error("未配置平台测试 Web 入口，无法访问测试子域");
         }
+        const expectedPort = platformWebTarget.entryPort ?? platformWebTarget.port;
+        if (port !== expectedPort) {
+            throw new Error(`测试子域端口与平台测试 Web 入口不一致: ${port}`);
+        }
         return parsed.toString();
     }
     if (cleanHost.endsWith(".localhost")) {
@@ -188,6 +202,10 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
         const platformWebTarget = options.platformWebTarget ?? parsePlatformWebTarget();
         if (!platformWebTarget) {
             throw new Error("未配置平台测试 Web 入口，无法转发测试子域");
+        }
+        const expectedPort = platformWebTarget.entryPort ?? platformWebTarget.port;
+        if (port !== expectedPort) {
+            throw new Error(`测试子域端口与平台测试 Web 入口不一致: ${port}`);
         }
         return {
             mode: "tcp",

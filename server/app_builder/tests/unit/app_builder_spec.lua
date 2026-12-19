@@ -205,6 +205,18 @@ describe("App Builder 独立构建器", function()
                 name = "禁止的 host.apps 权限",
                 entries = sample_entries({ permissions = { "host.apps" } }),
             },
+            {
+                name = "proto 目录夹带非 .proto 文件（wire.json 覆盖尝试）",
+                entries = sample_entries({
+                    extra = { { path = "proto/wire.json", content = '{"max_frame_bytes":1}' } },
+                }),
+            },
+            {
+                name = "src 顶层入口劫持（app_main.lua）",
+                entries = sample_entries({
+                    extra = { { path = "src/app_main.lua", content = "return {}" } },
+                }),
+            },
         }
 
         for idx, case in ipairs(cases) do

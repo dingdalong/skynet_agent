@@ -218,10 +218,22 @@ function AppBuilder:_serve(fd, addr)
     end
 
     local function receive_archive(dest_path, expected_bytes)
+        local upload_done = false
+        local upload_timed_out = false
+        skynet.timeout(config.upload_timeout_ticks or config.build_timeout_ticks or 30000, function()
+            if upload_done then return end
+            upload_done = true
+            upload_timed_out = true
+            pcall(socket.shutdown, fd)
+        end)
+        local upload_guard <close> = setmetatable({}, {
+            __close = function() upload_done = true end,
+        })
         local file <close> = assert(io.open(dest_path, "wb"))
         local received = 0
         while true do
             local kind, data = Wire.read_frame(read_exact)
+            assert(not upload_timed_out, "归档上传超时")
             assert(kind ~= nil, "归档上传连接提前中断")
             if kind == Wire.KIND_CHUNK then
                 received = received + #data

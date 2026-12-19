@@ -415,11 +415,18 @@ public final class HostCore {
                                     let url = URL(string: rawURL),
                                     let scheme = url.scheme?.lowercased(),
                                     scheme == "http" || scheme == "https",
+                                    url.user == nil && url.password == nil,
                                     let host = url.host?.lowercased(),
-                                    host.range(
-                                        of: "^skynet-test-[0-9a-f]{12}-[0-9]+\\.localhost$",
+                                    let portRange = host.range(
+                                        of: "^skynet-test-[0-9a-f]{12}-([0-9]+)\\.localhost$",
                                         options: .regularExpression
-                                    ) != nil
+                                    ),
+                                    portRange == host.startIndex..<host.endIndex,
+                                    let suffixDash = host.lastIndex(of: "-"),
+                                    let dotLocal = host.range(of: ".localhost", options: .backwards),
+                                    let expectedPort = Int(
+                                        host[host.index(after: suffixDash)..<dotLocal.lowerBound]),
+                                    (url.port ?? (scheme == "https" ? 443 : 80)) == expectedPort
                                 else {
                                     reply(.failure(failure("app", "服务端返回的测试链接无效")))
                                     return
@@ -434,10 +441,13 @@ public final class HostCore {
                                 }
                                 #if os(macOS)
                                     DispatchQueue.main.async {
-                                        if NSWorkspace.shared.open(url) {
-                                            reply(.success([:]))
-                                        } else {
-                                            reply(.failure(failure("app", "无法在系统浏览器中打开测试链接")))
+                                        let opened = NSWorkspace.shared.open(url)
+                                        self.queue.async {
+                                            if opened {
+                                                reply(.success([:]))
+                                            } else {
+                                                reply(.failure(failure("app", "无法在系统浏览器中打开测试链接")))
+                                            }
                                         }
                                     }
                                 #else

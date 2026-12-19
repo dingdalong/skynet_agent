@@ -6,11 +6,13 @@ import {
     useSyncExternalStore,
 } from "react";
 import {
+    Button,
     Center,
     EmptyState,
     LayerProvider,
     Spinner,
     Theme,
+    VStack,
     useToast,
 } from "@astryxdesign/core";
 import { InternationalizationProvider } from "@astryxdesign/core/i18n";
@@ -427,6 +429,27 @@ export function WorkspaceShell({
                                     "请回应用中心重新打开测试版。"
                                 }
                             />
+                        </Center>
+                    ) : !snapshot.user &&
+                      snapshot.auth?.status === "retry" &&
+                      snapshot.auth.testSubdomain ? (
+                        <Center height="100dvh" padding={6}>
+                            <VStack gap={4} hAlign="center">
+                                <EmptyState
+                                    title="暂时无法连接测试会话"
+                                    description={
+                                        snapshot.auth.message ||
+                                        "请稍后重试，或回应用中心重新打开测试版。"
+                                    }
+                                />
+                                <Button
+                                    label="重试连接"
+                                    variant="primary"
+                                    onClick={() =>
+                                        void store.command("auth.retry", {})
+                                    }
+                                />
+                            </VStack>
                         </Center>
                     ) : !snapshot.user ? (
                         <Login

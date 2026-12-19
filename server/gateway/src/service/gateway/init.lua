@@ -106,7 +106,9 @@ function Gateway:apply_permissions(username, permissions)
     local body = self.app_router:encode_permissions_changed()
     local targets = {}
     for _, connection in pairs(user.connections) do
-        targets[#targets + 1] = connection
+        if not connection.test_scope then
+            targets[#targets + 1] = connection
+        end
     end
     for _, connection in ipairs(targets) do
         self:write_frame(connection, 0, "user-management", Frame.notification, body)

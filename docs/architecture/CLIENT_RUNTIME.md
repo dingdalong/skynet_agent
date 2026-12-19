@@ -5,8 +5,7 @@ macOS 每应用独立进程，iOS/iPadOS 每个可信内置应用独立 VM 与�
 当前内置设置、应用中心与 Agent。启动宿主时先向网关登录，成功后开放工作区。
 声明并获得 `user.identity` 权限的应用在启动时收到 `$user`，其快照中的 `user` 包含用户名、用户 ID 和网关地址。
 应用中心通过宿主登录连接请求目录，管理员详情只返回给该应用的管理员。内置设置通过宿主连接管理账号。退出登录时释放应用进程和连接，并撤销当前登录会话。
-Agent 已接入服务器云端项目、流式任务、模型选择、取消与失败重试；
-Agent 生成并安装应用和远程分发尚未接入。
+Agent 已接入服务器云端项目、流式任务、模型选择、`ask_user` 提问卡片、`steer` 运行中插话、内置开发 Skills、独立应用测试槽验证与正式发布提审、取消与失败重试。
 业务协议和恢复规则见 [Agent 客户端](CLIENT_AGENT.md)。
 UI 规格见[客户端设计规范](../design/CLIENT_DESIGN.md)。
 公共代码、能力边界和实际平台支持见[平台接入](CLIENT_PLATFORMS.md)。
@@ -16,7 +15,7 @@ UI 规格见[客户端设计规范](../design/CLIENT_DESIGN.md)。
 工作区状态转换由 `native/core` 的公共 C++ 实现，macOS 的 Swift 适配只转换数据；
 持久化、Actor 与连接的所有权仍在 `native/apple` 的原生 HostCore 中。
 
-Web 宿主由专用 Worker 持有连接、应用状态与工作区 C++ Wasm。主线程只合成界面，使用不透明源的受限 iframe 展现内置应用。每个应用代次拥有独立业务 Worker，超时可终止。Worker 没有独立权限或内存配额，只运行随宿主交付的可信包。浏览器构建预生成协议编解码器，不为运行时动态编译放开 CSP。
+Web 宿主由专用 Worker 持有连接、应用状态与工作区 C++ Wasm。主线程只合成界面，使用不透明源的受限 iframe（`sandbox="allow-scripts allow-forms"`）与严格 CSP 展现内置及目录动态安装的 `.skapp` 应用。每个应用代次拥有独立业务 Worker，超时可终止。Worker 没有独立权限或内存配额；浏览器构建与离线工具链均预生成静态协议编解码器，不为运行时动态编译放开 CSP。
 
 重载 iframe 只换界面租约，不释放业务 Worker 或连接。整页刷新或重新打开浏览器后，Web 宿主通过同源 `POST /auth/resume`（携带 `HttpOnly` Cookie）恢复登录，并在 WebSocket Upgrade 阶段直接建连，会话令牌永不暴露给前端脚本或浏览器存储。明确退出或服务端明确拒绝恢复会清除 Cookie，临时断网或服务端暂时不可用不会清除并允许重试。所有登录会话均持久化于平台库，Gateway 重启后仍可自动恢复登录，Agent 自身重启后恢复已保存历史，不重放中断工作。
 

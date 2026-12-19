@@ -309,7 +309,7 @@ export function AppPage({
                 <MetadataListItem label="兼容性">
                     {local?.source === "builtin"
                         ? "随宿主交付"
-                        : "macOS 可安装 · iOS、Web 仅浏览"}
+                        : "macOS、Web 可安装 · iOS 仅浏览"}
                 </MetadataListItem>
             </MetadataList>
         </VStack>

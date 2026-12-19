@@ -50,6 +50,17 @@ function extractAttr(attrs: string, name: string): string | null {
     return match ? (match[1] ?? match[2] ?? match[3] ?? "") : null;
 }
 
+function replaceAttr(tag: string, name: string, nextValue: string): string {
+    const pattern = new RegExp(
+        `(\\b${name}\\s*=\\s*)(?:"[^"]*"|'[^']*'|[^\\s"'=<>` + "`" + `]+)`,
+        "i",
+    );
+    return tag.replace(
+        pattern,
+        (_match, prefix: string) => `${prefix}"${nextValue}"`,
+    );
+}
+
 function rewriteCatalogHtml(
     html: string,
     assets: Record<string, PackagedAsset>,
@@ -71,8 +82,9 @@ function rewriteCatalogHtml(
                 .split(/\s+/)
                 .some((token) => token === "icon" || token === "shortcut")
         ) {
-            return tag.replace(
-                href,
+            return replaceAttr(
+                tag,
+                "href",
                 `data:${asset.type};base64,${asset.base64}`,
             );
         }
@@ -113,8 +125,9 @@ function rewriteCatalogHtml(
             )
                 return tag;
             const asset = assets[resolved];
-            return tag.replace(
-                src,
+            return replaceAttr(
+                tag,
+                "src",
                 `data:${asset.type};base64,${asset.base64}`,
             );
         },
@@ -142,7 +155,7 @@ export function appPresentation(
         .replaceAll("\u2029", "\\u2029");
     const inlineStyles = styles
         ? '<style id="skynet-app-styles">' +
-          styles.replaceAll("</style", "<\\/style") +
+          styles.replace(/<\/style/gi, "<\\/style") +
           "</style>"
         : "";
     const stripped = html.replace(
@@ -177,20 +190,12 @@ export function appPresentation(
             '" src="' +
             origin +
             '/app-bootstrap.js"></script>';
-        const body = rewriteCatalogHtml(stripped, assets ?? {}, nonce);
-        if (/<head(?:\s[^>]*)?>/i.test(body)) {
-            return body.replace(
-                /<head(?:\s[^>]*)?>/i,
-                (head) => head + prelude,
-            );
-        }
-        if (/<!doctype\b[^>]*>/i.test(body)) {
-            return body.replace(
-                /<!doctype\b[^>]*>/i,
-                (doctype) => doctype + "<head>" + prelude + "</head>",
-            );
-        }
-        return "<head>" + prelude + "</head>" + body;
+        const body = rewriteCatalogHtml(stripped, assets ?? {}, nonce).replace(
+            /^\s*<!doctype\b[^>]*>/i,
+            "",
+        );
+        // 始终在不受信任的目录 HTML 之前注入 DOCTYPE 与 <head> 内的 CSP 元标签，避免被注释或 <title> 吞掉。
+        return "<!doctype html><head>" + prelude + "</head>" + body;
     }
 
     const base = new URL(

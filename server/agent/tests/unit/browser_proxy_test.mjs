@@ -263,6 +263,12 @@ test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目�
     assert.deepEqual(parsePlatformWebTarget("web-client.skynet-agent-core.svc.cluster.local:18788"), {
         host: "web-client.skynet-agent-core.svc.cluster.local",
         port: 18788,
+        entryPort: 18788,
+    });
+    assert.deepEqual(parsePlatformWebTarget("web-client.skynet-agent-core.svc.cluster.local:18788", "28788"), {
+        host: "web-client.skynet-agent-core.svc.cluster.local",
+        port: 18788,
+        entryPort: 28788,
     });
     assert.equal(parsePlatformWebTarget(""), null);
     assert.equal(isPlatformTestSubdomain("skynet-test-0123456789ab-18788.localhost", 18788), true);
@@ -292,6 +298,14 @@ test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目�
                 platformWebTarget: target,
             }),
         /非测试子域/,
+    );
+    assert.throws(
+        () =>
+            validateNavigationUrl("http://skynet-test-0123456789ab-9999.localhost:9999/", {
+                allowedPorts: parseAllowedPorts("80,443"),
+                platformWebTarget: target,
+            }),
+        /端口与平台测试 Web 入口不一致/,
     );
     assert.throws(
         () =>
@@ -339,6 +353,9 @@ test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目�
 
         const wrongPort = await proxyGet(`http://skynet-test-0123456789ab-18788.localhost:${webPort}/`);
         assert.equal(wrongPort.status, 403);
+
+        const arbitraryPort = await proxyGet("http://skynet-test-0123456789ab-9999.localhost:9999/");
+        assert.equal(arbitraryPort.status, 403);
     } finally {
         await proxy.close();
         await new Promise((resolve) => webServer.close(resolve));

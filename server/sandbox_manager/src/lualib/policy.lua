@@ -74,7 +74,8 @@ function M.sanitize_display_name(display_name)
 end
 
 local ALLOWED_INTERNAL_TARGETS = {
-    platform_web = true,
+    platform_web = "endpoint",
+    platform_web_entry_port = "port",
 }
 
 ---校验 App Center 下发的解析后内部目标地址（host:port）。
@@ -99,9 +100,17 @@ function M.validate_internal_targets(targets)
     assert(type(targets) == "table", "沙盒内部目标配置无效")
     local out = {}
     for key, value in pairs(targets) do
-        assert(ALLOWED_INTERNAL_TARGETS[key], "不支持的沙盒内部目标: " .. tostring(key))
-        assert(M.valid_internal_target(value), "沙盒内部目标地址无效: " .. tostring(value))
-        out[key] = value
+        local kind = ALLOWED_INTERNAL_TARGETS[key]
+        assert(kind ~= nil, "不支持的沙盒内部目标: " .. tostring(key))
+        if kind == "endpoint" then
+            assert(M.valid_internal_target(value), "沙盒内部目标地址无效: " .. tostring(value))
+            out[key] = value
+        else
+            local raw = type(value) == "number" and tostring(math.tointeger(value) or "") or tostring(value)
+            local port = raw:match("^%d+$") and math.tointeger(raw) or nil
+            assert(port and port >= 1 and port <= 65535, "沙盒内部目标端口无效: " .. tostring(value))
+            out[key] = tostring(port)
+        end
     end
     return next(out) and out or nil
 end
