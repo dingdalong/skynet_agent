@@ -197,6 +197,31 @@ describe("应用容器操作", function()
         assert.is_true(rotated.enabled)
     end)
 
+    it("等待应用注册期间 freezing 置位后立即失败退出，不再等到 60 秒超时", function()
+        local reg_key = string.rep("2", 64)
+        local center = {
+            freezing = false,
+            documents = {
+                demo = {
+                    registration_key = reg_key,
+                    database = { name = "app_db", username = "app_db", password = "secret" },
+                },
+            },
+        }
+        local app = { app_id = "demo", image = "sha256:abc" }
+        local waited = 0
+        sleep_hook = function()
+            waited = waited + 1
+            center.freezing = true
+        end
+        assert.has_error(function()
+            Deployment.start(center, app)
+        end, "等待应用注册超时")
+        assert.are.equal(1, waited)
+        assert.is_true(now_ticks < 200)
+        assert.is_falsy(app.enabled)
+    end)
+
     it("包提取超时按 extract_id 定向清理，非超时错误透出退出码", function()
         exec_override = function(req, res_file)
             if req.action == "package" then

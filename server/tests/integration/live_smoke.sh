@@ -131,7 +131,7 @@ if [ -n "$permission_line" ]; then
     permission_run=$(printf '%s\n' "$permission_line" | sed -n 's/.*独立权限模型运行 \(run-[a-zA-Z0-9-]*\).*/\1/p')
     expected_judged=$(printf '%s\n' "$permission_line" | sed -n 's/.*judged=\([0-9][0-9]*\).*/\1/p')
     test -n "$permission_run" && test -n "$expected_judged"
-    kctl -n "$APPS_NAMESPACE" logs -l skynet.io/role=app,skynet.io/app=agent >"$evidence/llm.log" 2>&1
+    kctl -n "$APPS_NAMESPACE" logs --tail=-1 -l skynet.io/role=app,skynet.io/app=agent >"$evidence/llm.log" 2>&1
     awk -v run="run=$permission_run" -v expected="$expected_judged" '
         {
             for (i=2; i<NF; i++) {
@@ -154,7 +154,7 @@ if ! probe agent_gateway_probe dns_failure >"$evidence/dns_failure.log" 2>&1; th
 cat "$evidence/dns_failure.log"
 dns_run=$(sed -n 's/.*DNS 失败验证通过 run=\(run-[a-zA-Z0-9-]*\).*/\1/p' "$evidence/dns_failure.log" | tail -n 1)
 test -n "$dns_run" || { echo 'DNS 失败验证未返回 run_id' >&2; exit 1; }
-kctl -n "$APPS_NAMESPACE" logs -l skynet.io/role=app,skynet.io/app=agent >"$evidence/dns_agent.log" 2>&1
+kctl -n "$APPS_NAMESPACE" logs --tail=-1 -l skynet.io/role=app,skynet.io/app=agent >"$evidence/dns_agent.log" 2>&1
 grep -F "run=${dns_run} stage=request_model reason=llm_http_request_failed" "$evidence/dns_agent.log" >/dev/null || {
     echo "DNS 失败日志缺少预期 stage=request_model reason=llm_http_request_failed (run=${dns_run})" >&2
     grep -F "run=${dns_run}" "$evidence/dns_agent.log" >&2 || true
@@ -186,7 +186,8 @@ graceful_stop_pod() {
         sleep 0.2
     done
     started=$(date +%s)
-    kctl -n "$ns" delete pod "$old_pod" --wait=true --timeout=35s >/dev/null
+    delete_ok=1
+    kctl -n "$ns" delete pod "$old_pod" --wait=true --timeout=35s >/dev/null || delete_ok=0
     ended=$(date +%s)
     elapsed=$((ended - started))
     wait_log=0
@@ -198,6 +199,11 @@ graceful_stop_pod() {
         kill "$log_pid" 2>/dev/null || true
     fi
     wait "$log_pid" 2>/dev/null || true
+    if [ "$delete_ok" -ne 1 ]; then
+        echo "${comp} Pod (${old_pod}) 删除超时或失败 (耗时 ${elapsed}s)" >&2
+        tail -40 "$stop_log" >&2 || true
+        exit 1
+    fi
     if [ "$elapsed" -ge 30 ]; then
         echo "${comp} Pod (${old_pod}) 优雅停服耗时 ${elapsed}s >= 30s" >&2
         tail -40 "$stop_log" >&2 || true

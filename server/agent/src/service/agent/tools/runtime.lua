@@ -94,8 +94,6 @@ local function connect_sandbox(addr)
         end
         if skynet.now() < deadline then
             skynet.sleep(2)
-        else
-            error(Run.error("runtime_unavailable", "沙盒执行环境不可用: " .. tostring(last_err)), 0)
         end
     end
 end

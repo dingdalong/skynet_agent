@@ -206,15 +206,7 @@ Kubernetes 平台节点和 App Center 启动的应用都把源码打在镜像里
 
 拷入的文件保存在当前 Pod 容器的可写层。Pod 被重建后恢复镜像中的源码，例如 `control.sh stop` 后重新启动，或在应用中心重新启用、升级应用。所以同一修改要随后发布新镜像。「关于」中的构建短码仍是镜像的，热修记录见节点日志中的 `answer_hotfix_request`。
 
-在使用 Skynet `skynet_console` 的测试容器中，也可对指定实例发送热修命令。
-
-```text
-dbgcmd .gateway HOTFIX gateway.app_router
-```
-
-目标使用以 `.` 开头的注册名或以 `:` 开头的数字地址。库文件映射到模块名，基础模块使用短名，
-服务主体使用服务名，服务私有模块带服务名前缀，例如 `agent.handler`。手动命令只作用于指定 VM；
-`skipped` 表示该 VM 未加载对应模块，不能据此判断其他实例已更新。
+在线与本地集群统一通过上述 `control.sh hotfix`（节点控制文件 `skynet-hotfix`）触发批次热修；在启用了 `skynet_console` 的测试容器中，也可通过 `inject <addr> <file>` 向指定实例注入 Lua 脚本（例如 `inject .main <script>`）执行验证或调试。
 
 热修日志由节点汇总，包含实际更新文件、失败实例或部分更新结果。批次预检查、回滚和稳定方法表机制见
 [网关架构](architecture/AGENT_GATEWAY.md#服务生命周期)。

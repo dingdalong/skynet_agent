@@ -160,7 +160,6 @@ local function connect_cancellable(host, port, remaining_ticks, request)
     if request then
         request.stream = handle
     end
-    local deadline = skynet.now() + remaining_ticks
     skynet.fork(function()
         local ip, resolve_err = dns.resolve(host, { timeout_ticks = remaining_ticks })
         if aborted or finished then
@@ -168,12 +167,6 @@ local function connect_cancellable(host, port, remaining_ticks, request)
         end
         if not ip then
             err = resolve_err or ("DNS 解析失败: " .. tostring(host))
-            finished = true
-            skynet.wakeup(co)
-            return
-        end
-        if (request and request.cancelled) or skynet.now() >= deadline then
-            err = (request and request.cancelled) and "cancelled" or "timeout"
             finished = true
             skynet.wakeup(co)
             return

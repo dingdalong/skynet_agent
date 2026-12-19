@@ -217,17 +217,34 @@ describe("agent.llm.openai.transport", function()
         luassert.are.equal(100, state.dns_calls[1].timeout_ticks)
         luassert.are.equal(40, state.timeouts[1].ticks)
 
-        -- 2. DNS 耗尽总预算后即使返回 IP，也直接报 timeout 且不再调用 socket.open。
+        -- 2. DNS 挂起超过总预算时主协程超时返回，后续解析返回 IP 也不再调用 socket.open。
         local Transport2, state2 = setup({
             now = 100,
-            dns_resolve = function(_, _, st)
-                st.now = 200
+            async_fork = true,
+            dns_resolve = function()
+                coroutine.yield("dns_slow")
                 return "198.51.100.9", nil
             end,
         })
-        local ok, err = pcall(Transport2.request_stream, parsed, "POST", "/v1/responses", {}, "{}", 200)
+        local ok, err
+        local caller = coroutine.create(function()
+            ok, err = pcall(Transport2.request_stream, parsed, "POST", "/v1/responses", {}, "{}", 200)
+        end)
+        local started, tag = coroutine.resume(caller)
+        luassert.is_true(started, tostring(tag))
+        luassert.are.equal("sleep:100", tag)
+
+        -- 模拟主协程 skynet.sleep(100) 到期返回。
+        state2.now = 200
+        local timed_out, timeout_err = coroutine.resume(caller)
+        luassert.is_true(timed_out, tostring(timeout_err))
         luassert.is_false(ok)
         luassert.are.equal("timeout", err)
+        luassert.are.same({}, state2.opened)
+
+        -- 挂起的 DNS 子协程随后返回 IP，因已中止绝不再建连。
+        local resumed, resume_err = coroutine.resume(state2.forked[1])
+        luassert.is_true(resumed, tostring(resume_err))
         luassert.are.same({}, state2.opened)
     end)
 
