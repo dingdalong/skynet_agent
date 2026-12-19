@@ -12,7 +12,39 @@ export class ResourceBroker {
         private readonly gatewayURL: string,
         private readonly factory: SocketFactory,
         private readonly receive: (event: Record<string, unknown>) => void,
+        private readonly allowedOrigins: readonly string[] = [],
+        private readonly allowGatewaySocket = true,
     ) {}
+
+    private allowedUrl(raw: unknown): string | null {
+        if (typeof raw !== "string" || !raw) return null;
+        if (this.allowGatewaySocket && raw === this.gatewayURL) return raw;
+        let target: URL;
+        try {
+            target = new URL(raw);
+        } catch {
+            return null;
+        }
+        if (
+            (target.protocol !== "wss:" && target.protocol !== "ws:") ||
+            target.username ||
+            target.password
+        )
+            return null;
+        for (const allowed of this.allowedOrigins) {
+            try {
+                const parsed = new URL(allowed);
+                if (
+                    parsed.protocol === target.protocol &&
+                    parsed.origin === target.origin
+                )
+                    return raw;
+            } catch {
+                // Ignore invalid configured origin.
+            }
+        }
+        return null;
+    }
 
     async request(kind: string, input: Record<string, unknown>) {
         const key = input.key;
@@ -21,13 +53,17 @@ export class ResourceBroker {
         switch (kind) {
             case "timer.wait":
                 return this.timer(key, input.milliseconds);
-            case "socket.open":
-                if (input.url !== this.gatewayURL)
+            case "socket.open": {
+                const targetUrl = this.allowedUrl(input.url);
+                if (!targetUrl)
                     throw new HostError(
                         "network",
-                        "Agent 必须使用当前登录的网关",
+                        this.allowGatewaySocket && !this.allowedOrigins.length
+                            ? "Agent 必须使用当前登录的网关"
+                            : "应用无权访问该网络来源",
                     );
-                return this.open(key);
+                return this.open(key, targetUrl);
+            }
             case "socket.send": {
                 const connection = this.#sockets.get(key);
                 if (
@@ -87,7 +123,7 @@ export class ResourceBroker {
         return reply.promise;
     }
 
-    private async open(key: string) {
+    private async open(key: string, targetUrl: string) {
         let connection = this.#sockets.get(key);
         if (!connection) {
             if (this.#sockets.size >= 8)
@@ -95,7 +131,7 @@ export class ResourceBroker {
             const id = crypto.randomUUID();
             let opened = false;
             const socket = new GatewaySocket(
-                this.gatewayURL,
+                targetUrl,
                 this.factory,
                 (data) => this.receive({ key, connectionId: id, data }),
                 (error) => {

@@ -9,8 +9,22 @@ import type {
     SystemRole,
     Workspace,
 } from "@skynet/contracts";
-import { gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
-import { digest, type AppEntry } from "./app-catalog";
+import { fromBase64, gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
+import {
+    digest,
+    INSTALLED_APPS_KEY,
+    MAX_FILE_BYTES,
+    MAX_MANIFEST_BYTES,
+    MAX_PACKAGE_BYTES,
+    MAX_PACKAGE_FILES,
+    PACKAGE_KEY_PREFIX,
+    safePackagePath,
+    validAppId,
+    validDigest,
+    verifyPackage,
+    type AppEntry,
+    type InstalledAppRecord,
+} from "./app-catalog";
 import {
     createCookieAuthClient,
     GatewaySession,
@@ -67,6 +81,42 @@ const defaults: Preferences = {
     reduceMotion: false,
 };
 const maxPending = 64;
+const downloadChunkBytes = 192 * 1024;
+const defaultInstallTimeouts = {
+    totalMs: 120_000,
+    idleMs: 30_000,
+};
+
+type InstallOperation = {
+    appId: string;
+    account: { key: string; generation: number };
+    aborted: Error | null;
+    abort(error: Error): void;
+    onAbort(listener: (error: Error) => void): () => void;
+    touch(): void;
+    dispose(): void;
+};
+
+async function commitStore(
+    store: DocumentStore,
+    writes: Array<[string, unknown]>,
+    deletes: string[] = [],
+) {
+    if (store.batch) {
+        await store.batch(writes, deletes);
+        return;
+    }
+    for (const [key, value] of writes) await store.write(key, value);
+    for (const key of deletes) await store.remove?.(key);
+}
+
+function sameSet(a: readonly string[], b: readonly string[]) {
+    const setA = new Set(a);
+    const setB = new Set(b);
+    if (setA.size !== setB.size) return false;
+    for (const item of setA) if (!setB.has(item)) return false;
+    return true;
+}
 
 class Actor {
     state: unknown = null;
@@ -93,7 +143,7 @@ export class HostCore {
     readonly capabilities: HostCapabilities = {
         platform: "web",
         splitView: true,
-        installApplications: false,
+        installApplications: true,
         runtimeIsolation: "worker",
     };
     #workspace: Workspace;
@@ -101,6 +151,9 @@ export class HostCore {
     #actors = new Map<string, Actor>();
     #generations = new Map<string, number>();
     #sessionDefaults = new Map<string, Data>();
+    #installed: Record<string, InstalledAppRecord> = {};
+    #operations = new Map<string, InstallOperation>();
+    #installTimeouts = defaultInstallTimeouts;
     #revision = 0;
     #account?: { key: string; generation: number };
     #accountClosing = Promise.resolve();
@@ -123,8 +176,15 @@ export class HostCore {
         private readonly emit: HostEvent,
         private readonly version: { version: string; build: string },
         auth?: AuthClient,
+        options?: {
+            installed?: Record<string, InstalledAppRecord>;
+            installTimeouts?: { totalMs: number; idleMs: number };
+        },
     ) {
         this.auth = auth ?? createCookieAuthClient(url);
+        this.#installed = options?.installed ? { ...options.installed } : {};
+        if (options?.installTimeouts)
+            this.#installTimeouts = options.installTimeouts;
         this.#workspace = initialWorkspace(this.known());
         this.gateway = new GatewaySession(url, makeSocket, this.auth, (event) =>
             this.onGatewayEvent(event),
@@ -200,31 +260,36 @@ export class HostCore {
     }
 
     private summary(): AppSummary[] {
-        return [...this.entries.values()].map((entry) => {
-            const actor = this.#actors.get(entry.id);
-            return {
-                id: entry.id,
-                name: entry.name,
-                version: entry.version,
-                build: entry.build,
-                source: "builtin",
-                digest: entry.digest,
-                size: entry.size,
-                description: entry.description,
-                networkOrigins: entry.networkOrigins,
-                permissions: entry.permissions,
-                actions: entry.actions,
-                pid: 0,
-                status: actor?.error
-                    ? "failed"
-                    : actor?.ready
-                      ? "running"
-                      : actor
-                        ? "starting"
-                        : "stopped",
-                ...(actor?.error ? { error: actor.error } : {}),
-            };
-        });
+        return [...this.entries.values()]
+            .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+            .map((entry) => this.summaryOf(entry));
+    }
+
+    private summaryOf(entry: AppEntry): AppSummary {
+        const actor = this.#actors.get(entry.id);
+        return {
+            id: entry.id,
+            name: entry.name,
+            version: entry.version,
+            build: entry.build,
+            source: entry.source ?? "builtin",
+            ...(entry.distributor ? { distributor: entry.distributor } : {}),
+            digest: entry.digest,
+            size: entry.size,
+            description: entry.description,
+            networkOrigins: entry.networkOrigins,
+            permissions: entry.permissions,
+            actions: entry.actions,
+            pid: 0,
+            status: actor?.error
+                ? "failed"
+                : actor?.ready
+                  ? "running"
+                  : actor
+                    ? "starting"
+                    : "stopped",
+            ...(actor?.error ? { error: actor.error } : {}),
+        };
     }
 
     snapshot(): HostSnapshot {
@@ -275,6 +340,8 @@ export class HostCore {
         return {
             html: actor.entry.html,
             styles: actor.entry.styles ?? "",
+            source: actor.entry.source ?? "builtin",
+            ...(actor.entry.assets ? { assets: actor.entry.assets } : {}),
             name: actor.entry.name,
             snapshot: this.appSnapshot(actor),
         };
@@ -395,6 +462,8 @@ export class HostCore {
     private endAccount() {
         // Invalidate callbacks synchronously, then wait for already-started transactions.
         this.#account = undefined;
+        for (const op of [...this.#operations.values()])
+            op.abort(new HostError("lease", "安装请求已过期"));
         const previous = this.#accountClosing;
         const closing = [...this.#actors.values()].map((actor) =>
             this.stopActor(actor),
@@ -578,8 +647,10 @@ export class HostCore {
                 this.gateway.socketUrl,
                 this.makeSocket,
                 (event) => this.internal(actor, "$resource", event),
+                entry.networkOrigins,
+                (entry.source ?? "builtin") === "builtin",
             ),
-            account.key + "/state/" + id,
+            account.key + "/state/" + (entry.stateKey ?? id),
         );
         this.#actors.set(id, actor);
         this.publish();
@@ -850,7 +921,13 @@ export class HostCore {
         );
     }
 
-    async appRequest(appId: string, kind: string, input: Data, reply?: Reply) {
+    async appRequest(
+        appId: string,
+        kind: string,
+        input: Data,
+        reply?: Reply,
+        isLeaseActive?: () => boolean,
+    ) {
         const actor = this.#actors.get(appId);
         if (!actor || actor.closing || !this.#account)
             throw new HostError("app", "应用租约已失效");
@@ -872,11 +949,12 @@ export class HostCore {
                 this.permission(actor, "host.preferences");
                 return this.serialize(() => this.savePreferences(actor, input));
             case "apps.install":
+                this.permission(actor, "host.apps");
+                return this.installCatalogApp(actor, input, isLeaseActive);
             case "apps.remove":
                 this.permission(actor, "host.apps");
-                throw new HostError(
-                    "capability",
-                    "此平台仅运行随安装包交付的内置应用",
+                return this.serialize(() =>
+                    this.removeCatalogApp(actor, input),
                 );
             case "apps.open":
                 this.permission(actor, "host.apps");
@@ -1062,5 +1140,479 @@ export class HostCore {
         this.publish();
         for (const target of this.#actors.values()) this.publishApp(target);
         return { ...next };
+    }
+
+    private checkSource(id: string, distributor: string) {
+        const existing = this.entries.get(id);
+        if (existing && (existing.source ?? "builtin") === "builtin")
+            throw new HostError("builtin", "不能替换内置应用");
+        const installed = this.#installed[id];
+        if (installed && installed.distributor !== distributor)
+            throw new HostError("source", "应用来源不同，请先卸载原有应用");
+        const current = Object.values(this.#installed)[0]?.distributor;
+        if (current && current !== distributor)
+            throw new HostError("source", "本机应用由 " + current + " 分发");
+    }
+
+    private beginInstallOperation(
+        id: string,
+        account: { key: string; generation: number },
+    ): InstallOperation {
+        if (this.#operations.has(id))
+            throw new HostError("busy", "该应用正在安装或更新");
+        const listeners = new Set<(error: Error) => void>();
+        let totalTimer: ReturnType<typeof setTimeout> | undefined;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearTimers = () => {
+            if (totalTimer !== undefined) {
+                clearTimeout(totalTimer);
+                totalTimer = undefined;
+            }
+            if (idleTimer !== undefined) {
+                clearTimeout(idleTimer);
+                idleTimer = undefined;
+            }
+        };
+        const op: InstallOperation = {
+            appId: id,
+            account,
+            aborted: null,
+            abort(error: Error) {
+                if (op.aborted) return;
+                op.aborted = error;
+                clearTimers();
+                for (const listener of [...listeners]) listener(error);
+                listeners.clear();
+            },
+            onAbort(listener) {
+                if (op.aborted) {
+                    listener(op.aborted);
+                    return () => {};
+                }
+                listeners.add(listener);
+                return () => listeners.delete(listener);
+            },
+            touch() {
+                if (op.aborted) return;
+                if (idleTimer !== undefined) clearTimeout(idleTimer);
+                idleTimer = setTimeout(
+                    () =>
+                        op.abort(
+                            new HostError("timeout", "应用安装长时间没有进展"),
+                        ),
+                    timeouts.idleMs,
+                );
+            },
+            dispose() {
+                clearTimers();
+                listeners.clear();
+            },
+        };
+        const timeouts = this.#installTimeouts;
+        totalTimer = setTimeout(
+            () => op.abort(new HostError("timeout", "应用安装超时")),
+            timeouts.totalMs,
+        );
+        this.#operations.set(id, op);
+        return op;
+    }
+
+    private checkInstallOperation(
+        op: InstallOperation,
+        actor: Actor,
+        isLeaseActive?: () => boolean,
+    ) {
+        if (op.aborted) throw op.aborted;
+        if (
+            this.#operations.get(op.appId) !== op ||
+            this.#account !== op.account ||
+            !this.gateway.user ||
+            this.gateway.generation !== op.account.generation ||
+            !this.isCurrent(actor) ||
+            (isLeaseActive && !isLeaseActive())
+        ) {
+            const error = new HostError("lease", "安装请求已过期");
+            op.abort(error);
+            throw error;
+        }
+    }
+
+    private async raceInstall<T>(
+        op: InstallOperation,
+        actor: Actor,
+        work: Promise<T>,
+        isLeaseActive?: () => boolean,
+    ): Promise<T> {
+        this.checkInstallOperation(op, actor, isLeaseActive);
+        let unsubscribe = () => {};
+        const aborted = new Promise<never>((_, reject) => {
+            unsubscribe = op.onAbort(reject);
+        });
+        try {
+            const value = await Promise.race([work, aborted]);
+            this.checkInstallOperation(op, actor, isLeaseActive);
+            return value;
+        } finally {
+            unsubscribe();
+        }
+    }
+
+    private async downloadPackageFile(
+        op: InstallOperation,
+        actor: Actor,
+        id: string,
+        pkgDigest: string,
+        path: string,
+        limit: number,
+        state: { total: number },
+        isLeaseActive?: () => boolean,
+    ): Promise<Uint8Array> {
+        if (!safePackagePath(path))
+            throw new HostError("path", "客户端包文件路径无效：" + path);
+        const chunks: Uint8Array[] = [];
+        let expectedSize: number | undefined;
+        let offset = 0;
+        const maxBase64Len = Math.ceil(downloadChunkBytes / 3) * 4;
+        for (;;) {
+            op.touch();
+            const reply = await this.raceInstall(
+                op,
+                actor,
+                this.gateway.request("AppCenterClientPackageFileReq", {
+                    app_id: id,
+                    digest: pkgDigest,
+                    path,
+                    offset,
+                    max_bytes: downloadChunkBytes,
+                }),
+                isLeaseActive,
+            );
+            const length = reply.size;
+            const encoded = reply.data;
+            if (
+                typeof length !== "number" ||
+                !Number.isInteger(length) ||
+                length < offset ||
+                length > limit ||
+                (expectedSize !== undefined && length !== expectedSize) ||
+                state.total + (length - offset) > MAX_PACKAGE_BYTES ||
+                typeof encoded !== "string" ||
+                encoded.length > maxBase64Len
+            ) {
+                throw new HostError("package", "客户端包分块长度无效");
+            }
+            const bytes = fromBase64(encoded, downloadChunkBytes);
+            if (
+                bytes.byteLength > downloadChunkBytes ||
+                bytes.byteLength > length - offset ||
+                (bytes.byteLength === 0 && length !== offset)
+            ) {
+                throw new HostError("package", "客户端包分块长度无效");
+            }
+            expectedSize = length;
+            if (bytes.byteLength > 0) {
+                chunks.push(bytes);
+                state.total += bytes.byteLength;
+                offset += bytes.byteLength;
+            }
+            op.touch();
+            if (offset === length) break;
+        }
+        const merged = new Uint8Array(offset);
+        let cursor = 0;
+        for (const chunk of chunks) {
+            merged.set(chunk, cursor);
+            cursor += chunk.byteLength;
+        }
+        return merged;
+    }
+
+    private async probeRuntime(
+        op: InstallOperation,
+        actor: Actor,
+        entry: AppEntry,
+        isLeaseActive?: () => boolean,
+    ) {
+        let onFailure: ((error: Error) => void) | undefined;
+        const failed = new Promise<never>((_, reject) => {
+            onFailure = reject;
+        });
+        const runtime = this.makeRuntime(entry, (error) => onFailure?.(error));
+        try {
+            await this.raceInstall(
+                op,
+                actor,
+                Promise.race([
+                    runtime.request({ type: "load", state: null }, 1_048_576),
+                    failed,
+                ]),
+                isLeaseActive,
+            );
+        } finally {
+            runtime.stop();
+        }
+    }
+
+    private async installCatalogApp(
+        actor: Actor,
+        input: Data,
+        isLeaseActive?: () => boolean,
+    ) {
+        if (!this.capabilities.installApplications)
+            throw new HostError(
+                "capability",
+                "此平台仅运行随安装包交付的内置应用",
+            );
+        const account = this.#account;
+        const distributor = this.gateway.user?.url;
+        const id = input.appId;
+        const pkgDigest = input.digest;
+        const baseDigest = input.baseDigest;
+        const permissions = input.permissions;
+        const networkOrigins = input.networkOrigins;
+        if (
+            !account ||
+            !distributor ||
+            typeof id !== "string" ||
+            !validAppId(id) ||
+            typeof pkgDigest !== "string" ||
+            !validDigest(pkgDigest) ||
+            typeof baseDigest !== "string" ||
+            (baseDigest !== "" && !validDigest(baseDigest)) ||
+            !Array.isArray(permissions) ||
+            !permissions.every((item) => typeof item === "string") ||
+            !Array.isArray(networkOrigins) ||
+            !networkOrigins.every((item) => typeof item === "string")
+        ) {
+            throw new HostError("package", "应用安装参数无效");
+        }
+        this.checkSource(id, distributor);
+        if ((this.entries.get(id)?.digest ?? "") !== baseDigest)
+            throw new HostError("stale", "已装版本发生变化，请刷新后重新确认");
+
+        const op = this.beginInstallOperation(id, account);
+        try {
+            const downloadState = { total: 0 };
+            const manifestBytes = await this.downloadPackageFile(
+                op,
+                actor,
+                id,
+                pkgDigest,
+                "manifest.json",
+                MAX_MANIFEST_BYTES,
+                downloadState,
+                isLeaseActive,
+            );
+            const manifestSha = await digest(
+                manifestBytes as Uint8Array<ArrayBuffer>,
+            );
+            let parsedManifest: unknown;
+            try {
+                parsedManifest = JSON.parse(
+                    new TextDecoder().decode(manifestBytes),
+                );
+            } catch {
+                throw new HostError("manifest", "应用清单 JSON 格式无效");
+            }
+            const manifestObj = object(parsedManifest);
+            const declaredFiles = object(manifestObj.files);
+            const filePaths = Object.keys(declaredFiles).sort();
+            if (
+                manifestSha !== pkgDigest ||
+                manifestObj.id !== id ||
+                !Array.isArray(manifestObj.permissions) ||
+                !manifestObj.permissions.every(
+                    (item) => typeof item === "string",
+                ) ||
+                !sameSet(
+                    manifestObj.permissions as string[],
+                    permissions as string[],
+                ) ||
+                !Array.isArray(manifestObj.networkOrigins) ||
+                !manifestObj.networkOrigins.every(
+                    (item) => typeof item === "string",
+                ) ||
+                !sameSet(
+                    manifestObj.networkOrigins as string[],
+                    networkOrigins as string[],
+                ) ||
+                filePaths.length > MAX_PACKAGE_FILES ||
+                Object.hasOwn(declaredFiles, "manifest.json") ||
+                !filePaths.every(safePackagePath)
+            ) {
+                throw new HostError(
+                    "package",
+                    "客户端包与确认内容不符，请刷新后重试",
+                );
+            }
+            const files: Record<string, Uint8Array> = {};
+            for (const path of filePaths) {
+                files[path] = await this.downloadPackageFile(
+                    op,
+                    actor,
+                    id,
+                    pkgDigest,
+                    path,
+                    MAX_FILE_BYTES,
+                    downloadState,
+                    isLeaseActive,
+                );
+            }
+            const candidate = await verifyPackage(
+                { manifest: manifestBytes, files },
+                {
+                    builtin: false,
+                    expectedId: id,
+                    expectedDigest: pkgDigest,
+                    expectedPermissions: permissions as string[],
+                    expectedOrigins: networkOrigins as string[],
+                    distributor,
+                },
+            );
+            await this.probeRuntime(op, actor, candidate, isLeaseActive);
+
+            return await this.serialize(async () => {
+                this.checkInstallOperation(op, actor, isLeaseActive);
+                this.checkSource(id, distributor);
+                if ((this.entries.get(id)?.digest ?? "") !== baseDigest)
+                    throw new HostError(
+                        "stale",
+                        "已装版本发生变化，请刷新后重新确认",
+                    );
+                const oldDigest = this.#installed[id]?.digest;
+                const record: InstalledAppRecord = {
+                    digest: pkgDigest,
+                    permissions: candidate.permissions,
+                    networkOrigins: candidate.networkOrigins,
+                    source: "catalog",
+                    distributor,
+                };
+                const nextInstalled = { ...this.#installed, [id]: record };
+                const retainedDigests = new Set(
+                    Object.values(nextInstalled).map((item) => item.digest),
+                );
+                const deletes =
+                    oldDigest && !retainedDigests.has(oldDigest)
+                        ? [PACKAGE_KEY_PREFIX + oldDigest]
+                        : [];
+                await commitStore(
+                    this.store,
+                    [
+                        [
+                            PACKAGE_KEY_PREFIX + pkgDigest,
+                            { manifest: manifestBytes, files },
+                        ],
+                        [INSTALLED_APPS_KEY, nextInstalled],
+                    ],
+                    deletes,
+                );
+                this.#installed = nextInstalled;
+                this.entries.set(id, candidate);
+                const reconciled = initialWorkspace(this.known(), {
+                    layouts: this.#workspace.layouts,
+                });
+                if (
+                    !layoutsEqual(reconciled.layouts, this.#workspace.layouts)
+                ) {
+                    this.#workspace = {
+                        ...this.#workspace,
+                        layouts: reconciled.layouts,
+                    };
+                    await this.store.write(account.key + "/preferences", {
+                        ...this.#preferences,
+                        layouts: this.#workspace.layouts,
+                    });
+                }
+                const running = this.#actors.get(id);
+                if (running) {
+                    await this.stopActor(running);
+                    if (this.#account === account && this.gateway.user)
+                        this.ensureActor(id);
+                }
+                this.publish();
+                for (const target of this.#actors.values())
+                    this.publishApp(target);
+                return this.summaryOf(candidate);
+            });
+        } finally {
+            op.dispose();
+            if (this.#operations.get(id) === op) this.#operations.delete(id);
+        }
+    }
+
+    private async removeCatalogApp(actor: Actor, input: Data) {
+        if (!this.capabilities.installApplications)
+            throw new HostError(
+                "capability",
+                "此平台仅运行随安装包交付的内置应用",
+            );
+        this.requireCurrent(actor);
+        const account = this.#account!;
+        const id = input.appId;
+        if (typeof id !== "string" || !id)
+            throw new HostError("app", "只能卸载已安装的应用");
+        const existing = this.entries.get(id);
+        if (!existing || (existing.source ?? "builtin") !== "catalog")
+            throw new HostError("app", "只能卸载已安装的应用");
+        if (this.#operations.has(id))
+            throw new HostError("busy", "该应用正在安装或更新");
+
+        const nextInstalled = { ...this.#installed };
+        const oldDigest = nextInstalled[id]?.digest;
+        delete nextInstalled[id];
+        const retainedDigests = new Set(
+            Object.values(nextInstalled).map((item) => item.digest),
+        );
+        const deletes =
+            oldDigest && !retainedDigests.has(oldDigest)
+                ? [PACKAGE_KEY_PREFIX + oldDigest]
+                : [];
+        await commitStore(
+            this.store,
+            [[INSTALLED_APPS_KEY, nextInstalled]],
+            deletes,
+        );
+        this.#installed = nextInstalled;
+
+        // Close open pane via the shared workspace engine before removing from known apps.
+        let nextWorkspace = this.#workspace;
+        if (nextWorkspace.panes.includes(id)) {
+            nextWorkspace = this.workspaceEngine.apply(
+                nextWorkspace,
+                "close",
+                { appId: id },
+                this.known(),
+            );
+        }
+        this.entries.delete(id);
+        const reconciled = initialWorkspace(this.known(), {
+            layouts: nextWorkspace.layouts,
+        });
+        nextWorkspace = {
+            ...nextWorkspace,
+            panes: nextWorkspace.panes.filter((pane) => pane !== id),
+            recent: nextWorkspace.recent.filter((item) => item !== id),
+            layouts: reconciled.layouts,
+        };
+        if (nextWorkspace.panes.length === 0) {
+            nextWorkspace = {
+                ...nextWorkspace,
+                mode: "desktop",
+                ratio: 0.5,
+            };
+        }
+        this.#workspace = nextWorkspace;
+        this.#sessionDefaults.delete(id);
+        const running = this.#actors.get(id);
+        if (running) await this.stopActor(running);
+        await this.store
+            .write(account.key + "/preferences", {
+                ...this.#preferences,
+                layouts: this.#workspace.layouts,
+            })
+            .catch((error) => this.report("remove-preferences", error, id));
+        this.publish();
+        for (const target of this.#actors.values()) this.publishApp(target);
+        return {};
     }
 }

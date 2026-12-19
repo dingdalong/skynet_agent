@@ -33,11 +33,11 @@ C++ 核心当前只迁入工作区状态转换。原生 HostCore 仍持有连接
 | macOS | SwiftUI / WebKit | Apple Development 自动签名 App（启用 Data Protection Keychain） |
 | iOS / iPadOS | UIKit / WebKit | iPhone/iPad 模拟器。真机待验收 |
 | Android、Windows、Linux | 待选定 | 需实现宿主与隔离适配 |
-| Web | Linux Chromium / React DOM | Linux 默认，内置设置、应用中心、Agent 与分屏 |
+| Web | Linux Chromium / React DOM | Linux 默认，内置设置、应用中心、Agent、分屏与目录 `.skapp` 动态安装 |
 
-macOS 应用中心支持获取、更新、卸载目录中的客户端包。
-所有平台都可以浏览获批目录并打开内置应用，Web 与 iOS/iPadOS 不安装、更新或卸载目录包。
-以上限制不影响管理员从这些平台的应用中心审批或管理服务端应用。
+macOS 与 Web 应用中心支持获取、更新、卸载目录中的客户端包。
+所有平台都可以浏览获批目录并打开内置应用，iOS/iPadOS 不安装、更新或卸载目录包。
+以上限制不影响管理员从 iOS/iPadOS 的应用中心审批或管理服务端应用。
 
 运行 `make client-platforms` 查询构建入口的真实支持状态，`make client-doctor` 查询锁定版本。
 构建入口在依赖安装、子应用构建及启动界面前拒绝未知、待接入或错误构建环境的目标。
@@ -49,7 +49,7 @@ macOS 应用中心支持获取、更新、卸载目录中的客户端包。
 
 在已初始化且已批准运行 Agent 的部署上执行 `make dev PLATFORM=web`，用 Chromium 打开命令打印的回环地址。Web 登录固定连接同源 `/agent`，不要求填写网关地址。远端部署可用 SSH 隧道转发 Web 页面端口，本入口不用于公网发布。
 
-Web 提供设置、应用中心、远程 Agent 与分屏，可在浏览器中注册首个超级管理员、批准 Agent 镜像并管理账号。不执行本机任务，不动态安装应用。一个浏览器存储范围内只允许一个活动标签页，其他标签页关闭占用后可手动重试。
+Web 提供设置、应用中心、远程 Agent、分屏以及目录 `.skapp` 的获取、校验、运行、更新与卸载，可在浏览器中注册首个超级管理员、管理账号并审批服务端应用。不执行本机任务；已安装的目录 `.skapp` 包按分发来源持久化至 IndexedDB，业务代码运行在独立受限 Worker、UI 运行在每渲染随机 `nonce` CSP 的沙盒 `srcdoc` iframe 内（Worker 与 iframe 故障隔离不等同于 macOS 原生独立进程隔离）。一个浏览器存储范围内只允许一个活动标签页，其他标签页关闭占用后可手动重试。
 
 `make client-build PLATFORM=web` 导出 Web 产物；`make client-test PLATFORM=web` 在独立 Compose 项目运行 Linux Chromium；`make test-live PLATFORM=web` 在同一日常部署验证在线版本和真实模型。流程见[验收手册](../ACCEPTANCE.md)。Web 生命周期和凭据边界见[客户端运行时](CLIENT_RUNTIME.md)。
 
@@ -104,7 +104,7 @@ iPhone 窄屏显示单应用，iPad 宽屏支持内部双应用分屏，按实�
 
 ## 能力与体验
 
-原生快照声明真实能力。当前 macOS 支持分屏、动态目录包安装和独立业务进程，平台能力来自可信宿主，不由子应用自报。
+原生与 Web 快照声明真实能力。当前 macOS 支持分屏、动态目录包安装和独立业务进程，Web 支持分屏、动态目录包安装和 Worker 隔离，iOS 支持分屏与进程内内置应用，平台能力来自可信宿主，不由子应用自报。
 各端统一操作服务端云端项目工作目录。
 
 共享同一导航语义，按宽度、安全区和输入方式重排布局。平台动画实现共享参数和最终状态语义。

@@ -210,6 +210,177 @@ try {
                 .getByRole("button", { name: "登录", exact: true })
                 .waitFor();
             await other.close();
+
+            // 验证 Web 宿主动态获取、校验、运行、刷新恢复、更新、卸载与重装目录 .skapp 应用。
+            const catalogPage = await context.newPage();
+            const unwatchCatalog = watch(catalogPage);
+            try {
+                await login(
+                    catalogPage,
+                    url,
+                    "catalog-fixture",
+                    "native-fixture-password",
+                );
+                await catalogPage
+                    .getByRole("button", { name: "应用中心", exact: true })
+                    .click();
+                const ac = catalogPage.frameLocator('iframe[title="应用中心"]');
+                await ac
+                    .getByRole("heading", { name: "探索", exact: true })
+                    .waitFor();
+
+                // 1. 损坏包必须被摘要校验拦截且不能入库。
+                await ac
+                    .locator('[data-discover-app="broken"]')
+                    .getByRole("button", { name: "获取", exact: true })
+                    .click();
+                await ac
+                    .getByRole("alertdialog")
+                    .or(ac.getByRole("dialog"))
+                    .getByRole("button", { name: "获取", exact: true })
+                    .click();
+                await ac
+                    .getByText(/摘要不一致/)
+                    .first()
+                    .waitFor();
+
+                // 2. 获取正常多块包（日历 1.0.0，含 525 KiB large.bin）并确认权限与网络来源。
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("button", { name: "获取", exact: true })
+                    .click();
+                await ac
+                    .getByRole("alertdialog")
+                    .or(ac.getByRole("dialog"))
+                    .getByRole("button", { name: "获取", exact: true })
+                    .click();
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("button", { name: "打开", exact: true })
+                    .waitFor({ timeout: 20_000 });
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("button", { name: "打开", exact: true })
+                    .click();
+
+                const cal = catalogPage.frameLocator('iframe[title="日历"]');
+                await cal
+                    .getByRole("heading", { name: "日历 1.0.0", exact: true })
+                    .waitFor();
+                await cal
+                    .getByRole("button", { name: "计数 0", exact: true })
+                    .click();
+                await cal
+                    .getByRole("button", { name: "计数 1", exact: true })
+                    .waitFor();
+
+                // 3. 刷新整个浏览器页面，验证从 IndexedDB 恢复已安装目录应用和持久化状态。
+                await catalogPage.reload();
+                await catalogPage
+                    .getByRole("button", { name: "日历", exact: true })
+                    .first()
+                    .click();
+                await cal
+                    .getByRole("heading", { name: "日历 1.0.0", exact: true })
+                    .waitFor();
+                await cal
+                    .getByRole("button", { name: "计数 1", exact: true })
+                    .waitFor();
+
+                // 4. 服务端上架 1.0.1，应用中心确认新增来源后升级，验证新版本生效且状态保留。
+                gateway.advanceCalendar();
+                await catalogPage
+                    .getByRole("button", { name: "返回桌面", exact: true })
+                    .click();
+                await catalogPage
+                    .getByRole("button", { name: "应用中心", exact: true })
+                    .click();
+                await ac
+                    .getByRole("heading", { name: "探索", exact: true })
+                    .waitFor();
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("button", { name: "更新", exact: true })
+                    .waitFor({ timeout: 20_000 });
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("button", { name: "更新", exact: true })
+                    .click();
+                await ac
+                    .getByRole("alertdialog")
+                    .or(ac.getByRole("dialog"))
+                    .getByRole("button", { name: "更新", exact: true })
+                    .click();
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("button", { name: "打开", exact: true })
+                    .waitFor({ timeout: 20_000 });
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("button", { name: "打开", exact: true })
+                    .click();
+                await cal
+                    .getByRole("heading", { name: "日历 1.0.1", exact: true })
+                    .waitFor();
+                await cal
+                    .getByRole("button", { name: "计数 1", exact: true })
+                    .click();
+                await cal
+                    .getByRole("button", { name: "计数 2", exact: true })
+                    .waitFor();
+
+                // 5. 卸载后桌面移除，同来源重装后状态恢复为计数 2。
+                await catalogPage
+                    .getByRole("button", { name: "返回桌面", exact: true })
+                    .click();
+                await catalogPage
+                    .getByRole("button", { name: "应用中心", exact: true })
+                    .click();
+                await ac
+                    .locator('[data-discover-app="calendar"]')
+                    .getByRole("heading", { name: "日历", exact: true })
+                    .click();
+                await ac
+                    .getByRole("button", { name: "日历 更多操作", exact: true })
+                    .click();
+                await ac
+                    .getByRole("menuitem", { name: "卸载", exact: true })
+                    .click();
+                await ac
+                    .getByRole("alertdialog")
+                    .or(ac.getByRole("dialog"))
+                    .getByRole("button", { name: "卸载", exact: true })
+                    .click();
+                await ac
+                    .getByRole("button", { name: "获取", exact: true })
+                    .waitFor({ timeout: 20_000 });
+
+                await ac
+                    .getByRole("button", { name: "获取", exact: true })
+                    .click();
+                await ac
+                    .getByRole("alertdialog")
+                    .or(ac.getByRole("dialog"))
+                    .getByRole("button", { name: "获取", exact: true })
+                    .click();
+                await ac
+                    .getByRole("button", { name: "打开", exact: true })
+                    .waitFor({ timeout: 20_000 });
+                await ac
+                    .getByRole("button", { name: "打开", exact: true })
+                    .click();
+                await cal
+                    .getByRole("heading", { name: "日历 1.0.1", exact: true })
+                    .waitFor();
+                await cal
+                    .getByRole("button", { name: "计数 2", exact: true })
+                    .waitFor();
+                await logout(catalogPage, "catalog-fixture");
+            } finally {
+                unwatchCatalog();
+                await catalogPage.close();
+            }
+
             await verifyReleaseLimits(context, url, origin, watch);
             console.log(
                 "Chromium fixture integration passed",

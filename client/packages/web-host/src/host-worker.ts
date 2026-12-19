@@ -1,4 +1,4 @@
-import { asset, loadCatalog } from "./app-catalog";
+import { asset, loadCatalog, loadInstalledCatalog } from "./app-catalog";
 import { HostCore } from "./host-core";
 import { openDocumentStore } from "./indexed-db-store";
 import { HostError, message, object } from "./support";
@@ -18,7 +18,7 @@ function runHostWorker() {
 
     async function start() {
         const url = new URL(scope.location.origin);
-        const [entries, wasm, dispatcher, version] = await Promise.all([
+        const [builtins, wasm, dispatcher, version] = await Promise.all([
             loadCatalog(),
             WebAssembly.compileStreaming(asset("/workspace.wasm")),
             asset("/runtime-worker.js").then((response) => response.text()),
@@ -32,6 +32,10 @@ function runHostWorker() {
         ]);
         const engine = new WorkspaceEngine(wasm);
         const store = await openDocumentStore();
+        const { entries, installed } = await loadInstalledCatalog(
+            store,
+            builtins,
+        );
         console.info(
             "[web-host] initialized",
             version.version,
@@ -49,6 +53,8 @@ function runHostWorker() {
             (address) => new WebSocket(address),
             emit,
             version,
+            undefined,
+            { installed },
         );
         await core.restore();
         return core;
@@ -91,7 +97,8 @@ function runHostWorker() {
                     leases.delete(String(body.leaseId));
                     return null;
                 case "app": {
-                    const lease = leases.get(String(body.leaseId));
+                    const leaseId = String(body.leaseId);
+                    const lease = leases.get(leaseId);
                     if (
                         !lease ||
                         core.presentation(lease.appId).snapshot.generation !==
@@ -103,6 +110,7 @@ function runHostWorker() {
                         String(body.kind),
                         object(body.input),
                         reply,
+                        () => leases.get(leaseId) === lease,
                     );
                 }
                 default:

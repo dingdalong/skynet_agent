@@ -241,7 +241,11 @@ export async function verifyWorkspace(page) {
     await page.getByRole("button", { name: "应用中心", exact: true }).click();
     const center = page.frameLocator('iframe[title="应用中心"]');
     await center.getByRole("heading", { name: "探索", exact: true }).waitFor();
-    await center.getByText("此设备仅浏览", { exact: true }).waitFor();
+    assert.equal(
+        await center.getByText("此设备仅浏览", { exact: true }).count(),
+        0,
+        "Web 宿主支持动态安装后不应再提示仅浏览",
+    );
     const centerFrame = await (
         await page.locator('iframe[title="应用中心"]').elementHandle()
     ).contentFrame();
@@ -294,8 +298,8 @@ export async function verifyWorkspace(page) {
     );
     assert(
         await center
-            .getByRole("button", { name: "仅浏览", exact: true })
-            .isDisabled(),
+            .getByRole("button", { name: "获取", exact: true })
+            .isEnabled(),
     );
     await center.getByRole("button", { name: "返回探索", exact: true }).click();
     const installedTab = center.getByRole("tab", {

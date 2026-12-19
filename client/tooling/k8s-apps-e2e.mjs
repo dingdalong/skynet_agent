@@ -6,9 +6,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
-import { resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import protobuf from "protobufjs";
@@ -1640,6 +1642,219 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         withAccount,
         until,
     });
+
+    // 7b. 在真实 K8s + Web 宿主（Chromium）中验证目录 Echo 应用的获取、真实网关往返、刷新恢复、升级、卸载与重装
+    {
+        const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+        const webEchoDir = await mkdtemp(join(tmpdir(), "skynet-web-echo-"));
+        const buildEchoClientImage = async (version, tagSuffix) => {
+            const clientDir = join(webEchoDir, tagSuffix, "client");
+            await mkdir(join(clientDir, "ui"), { recursive: true });
+            const runtimeJs = `(() => {
+    const fnv1a = (name) => {
+        let h = 0x811c9dc5;
+        for (let i = 0; i < name.length; i++)
+            h = Math.imul(h ^ name.charCodeAt(i), 0x01000193) >>> 0;
+        return h;
+    };
+    const REQ_HASH = fnv1a("skynet.agent.v1.EchoRepeatReq");
+    const RES_HASH = fnv1a("skynet.agent.v1.EchoRepeatRes");
+    const NTF_HASH = fnv1a("skynet.agent.v1.EchoRepeatedNtf");
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const toB64 = (bytes) => {
+        let s = "";
+        for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+        return btoa(s);
+    };
+    const fromB64 = (text) => {
+        const bin = atob(text);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+    };
+    const encodeEchoReq = (text) => {
+        const v = enc.encode(text);
+        const chat = new Uint8Array(2 + v.length);
+        chat[0] = 0x0a; chat[1] = v.length; chat.set(v, 2);
+        const body = new Uint8Array(4 + 2 + chat.length);
+        const dv = new DataView(body.buffer);
+        dv.setUint32(0, REQ_HASH, false);
+        body[4] = 0x0a; body[5] = chat.length; body.set(chat, 6);
+        return toB64(body);
+    };
+    const decodeEchoMsg = (b64) => {
+        const bytes = fromB64(b64);
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const hash = dv.getUint32(0, false);
+        if (bytes.length < 8 || bytes[4] !== 0x0a) return { hash, value: "" };
+        const chatLen = bytes[5];
+        if (bytes[6] !== 0x0a) return { hash, value: "" };
+        const strLen = bytes[7];
+        return { hash, value: dec.decode(bytes.subarray(8, 8 + strLen)) };
+    };
+    globalThis.SkynetApp = {
+        initialState: () => ({ count: 0, reply: "", notification: "", online: false, error: "" }),
+        reduce(state, cmd) {
+            if (cmd.type === "$gateway") {
+                if (cmd.payload?.kind === "status") {
+                    return { state: { ...state, online: cmd.payload.status === "online" } };
+                }
+                if (cmd.payload?.kind === "notification" && typeof cmd.payload.data === "string") {
+                    const msg = decodeEchoMsg(cmd.payload.data);
+                    if (msg.hash === NTF_HASH) {
+                        return { state: { ...state, notification: "ntf:" + msg.value } };
+                    }
+                }
+                return { state };
+            }
+            if (cmd.type === "send") {
+                const next = (state.count || 0) + 1;
+                const marker = "echo-web-" + next;
+                return {
+                    state: { ...state, error: "" },
+                    effects: [{ id: "echo-" + next, kind: "gateway.request", input: { data: encodeEchoReq(marker) } }],
+                };
+            }
+            if (cmd.type === "$effect") {
+                if (cmd.payload?.error) {
+                    return { state: { ...state, error: String(cmd.payload.error) } };
+                }
+                const data = cmd.payload?.value?.data;
+                if (typeof data === "string") {
+                    const msg = decodeEchoMsg(data);
+                    if (msg.hash === RES_HASH) {
+                        return { state: { ...state, count: (state.count || 0) + 1, reply: "reply:" + msg.value } };
+                    }
+                }
+            }
+            return { state };
+        },
+    };
+})();\n`;
+            const appJs = `(() => {
+    const transport = window.__skynetTransport;
+    let snapshot = window.__skynetInitialSnapshot;
+    let seq = 0;
+    const render = () => {
+        const st = snapshot?.state || {};
+        document.getElementById("count").textContent = "计数 " + (st.count || 0);
+        document.getElementById("reply").textContent = st.reply || "";
+        document.getElementById("ntf").textContent = st.notification || "";
+        document.getElementById("err").textContent = st.error || "";
+    };
+    window.addEventListener("skynet:message", (event) => {
+        if (event.detail?.kind === "snapshot") {
+            snapshot = event.detail.value;
+            render();
+        }
+    });
+    document.getElementById("send")?.addEventListener("click", () => {
+        transport.postMessage({
+            kind: "command",
+            requestId: "echo-" + ++seq,
+            input: { name: "send" },
+        });
+    });
+    render();
+    transport.postMessage({ kind: "view.ready", requestId: "ready", input: {} });
+})();\n`;
+            const indexHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Echo</title><link rel="stylesheet" href="./style.css"></head><body><h1>Echo ${version}</h1><button id="send" type="button">发送 Echo</button><p id="count">计数 0</p><p id="reply"></p><p id="ntf"></p><p id="err"></p><script defer src="./app.js"></script></body></html>`;
+            const styleCss =
+                "body { margin: 16px; font-family: system-ui, sans-serif; }\n";
+            const files = {
+                "ui/index.html": Buffer.from(indexHtml),
+                "ui/style.css": Buffer.from(styleCss),
+                "ui/app.js": Buffer.from(appJs),
+                "runtime.js": Buffer.from(runtimeJs),
+            };
+            const manifest = {
+                schemaVersion: 1,
+                minimumHostVersion: 1,
+                stateVersion: 1,
+                id: "echo",
+                name: "Echo",
+                version,
+                description: `K8s Web 端动态验收 ${version}`,
+                permissions: ["storage", "gateway"],
+                networkOrigins: [],
+                actions: {},
+                files: Object.fromEntries(
+                    Object.entries(files).map(([p, b]) => [p, sha(b)]),
+                ),
+            };
+            const manifestBytes = Buffer.from(JSON.stringify(manifest));
+            await Promise.all(
+                Object.entries({
+                    "manifest.json": manifestBytes,
+                    ...files,
+                }).map(([p, b]) => writeFile(join(clientDir, p), b)),
+            );
+            const pushTag = `${pushRegistry}/${project}-echo:${tagSuffix}`;
+            const pullRef = `${registry}/${project}-echo:${tagSuffix}`;
+            const build = docker(
+                "build",
+                "-t",
+                pushTag,
+                "-f",
+                "-",
+                join(webEchoDir, tagSuffix),
+            );
+            build.child.stdin.end(
+                `FROM ${echoPushTag}\nCOPY client /opt/skynet/client\n`,
+            );
+            await build;
+            await docker("push", pushTag);
+            return pullRef;
+        };
+        try {
+            const echoWebV1Ref = await buildEchoClientImage("1.0.2", "web-v1");
+            const echoWebV2Ref = await buildEchoClientImage("1.0.3", "web-v2");
+            const reqV1 = await submit("echo", "Echo", echoWebV1Ref);
+            assert.equal((await review("echo", reqV1, true)).ret, 1);
+            await until(
+                async () =>
+                    (
+                        await admin.send("EchoRepeatReq", {
+                            item: { echo_value: "web-ready" },
+                        })
+                    ).item?.echo_value === "web-ready",
+                "Echo web-v1 上线就绪",
+            );
+            await submit("echo", "Echo", echoWebV2Ref);
+            const browserRun = await docker(
+                "run",
+                "--rm",
+                "--init",
+                "--network",
+                "host",
+                "--ipc",
+                "host",
+                "--label",
+                `io.skynet.test-project=${project}`,
+                "-e",
+                `SKYNET_WEB_ADDRESS=http://127.0.0.1:${webPort}`,
+                "-e",
+                "SKYNET_TEST_USERNAME=k8s-admin",
+                "-e",
+                `SKYNET_TEST_PASSWORD=${fixturePassword}`,
+                "skynet-agent-web-test:local",
+                "node",
+                "tooling/web-echo-e2e.mjs",
+            );
+            assert.ok(
+                browserRun.stdout.includes(
+                    "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、卸载与重装全部通过",
+                ),
+                browserRun.stdout,
+            );
+            console.log(
+                "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、卸载与重装全部通过",
+            );
+        } finally {
+            await rm(webEchoDir, { recursive: true, force: true });
+        }
+    }
 
     // 8. 停用 agent 缩容为 0 且立即清空其全部沙盒 Pod，重启 app-center 后仍保持 0 副本
     assert.equal(

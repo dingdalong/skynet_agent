@@ -1,16 +1,31 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { DOCK_LIMITS } from "@skynet/contracts";
+import { encodePacket } from "@skynet/app-sdk/platform";
+import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
 import {
     appPresentation,
     overlayClipPath,
 } from "../apps/host/web/app-presentation";
 import { toolbarItems } from "../apps/host/web/surface-toolbar";
+import {
+    INSTALLED_APPS_KEY,
+    loadInstalledCatalog,
+    PACKAGE_KEY_PREFIX,
+    verifyPackage,
+    type AppEntry,
+    type StoredPackage,
+} from "../packages/web-host/src/app-catalog";
+import type { AuthClient } from "../packages/web-host/src/gateway-session";
+import { HostCore } from "../packages/web-host/src/host-core";
+import type { DocumentStore } from "../packages/web-host/src/indexed-db-store";
 import { invokeRuntime } from "../packages/web-host/src/runtime-worker";
 import {
     initialWorkspace,
     WorkspaceEngine,
 } from "../packages/web-host/src/workspace";
+import type { Transition } from "../packages/web-host/src/worker-runtime";
 
 describe("browser runtime and presentation", () => {
     it("accepts synchronous load and commands and rejects thenables", () => {
@@ -135,6 +150,91 @@ describe("browser runtime and presentation", () => {
         );
         expect(styledHtml).toContain('<style id="skynet-app-styles">');
         expect(styledHtml).toContain("body { color: inherit; }");
+    });
+
+    it("applies strict per-render nonce CSP for catalog apps without signing inline or external scripts", () => {
+        const source =
+            '<!doctype html><html><head><base href="https://evil.test/"><link rel="stylesheet" crossorigin href="./assets/style.css"><script defer crossorigin src="./assets/index.js"></script><script>alert(1)</script><script src="https://evil.test/x.js"></script></head><body><img src="./assets/logo.png"></body></html>';
+        const jsBase64 = Buffer.from("console.log('ok');").toString("base64");
+        const pngBase64 = Buffer.from([137, 80, 78, 71]).toString("base64");
+        const html = appPresentation(
+            source,
+            "cat-1",
+            {
+                appId: "echo",
+                state: { count: 0 },
+                revision: 1,
+                generation: 1,
+                apps: [],
+                error: null,
+                preferences: {
+                    appearance: "light",
+                    wallpaper: "coast",
+                    reduceMotion: false,
+                },
+            },
+            "http://skynet-18788.localhost:18788",
+            "body { background: transparent; }",
+            "catalog",
+            {
+                "assets/index.js": {
+                    type: "text/javascript; charset=utf-8",
+                    base64: jsBase64,
+                },
+                "assets/style.css": {
+                    type: "text/css; charset=utf-8",
+                    base64: Buffer.from("body{}").toString("base64"),
+                },
+                "assets/logo.png": {
+                    type: "image/png",
+                    base64: pngBase64,
+                },
+            },
+        );
+        const nonceMatch = html.match(/script-src 'nonce-([^']+)'/);
+        expect(nonceMatch).not.toBeNull();
+        const nonce = nonceMatch![1];
+        expect(html).toContain("base-uri 'none'");
+        expect(html).toContain("connect-src 'none'");
+        expect(html).not.toContain("<base href=");
+        expect(html).not.toContain("assets/style.css");
+        expect(html).toContain(
+            `<script defer nonce="${nonce}" src="data:text/javascript;base64,${jsBase64}"></script>`,
+        );
+        expect(html).toContain(
+            `<script nonce="${nonce}" src="http://skynet-18788.localhost:18788/app-bootstrap.js"></script>`,
+        );
+        // Untrusted inline and external scripts MUST NOT receive the nonce.
+        expect(html).toContain("<script>alert(1)</script>");
+        expect(html).toContain(
+            '<script src="https://evil.test/x.js"></script>',
+        );
+        expect(html).toContain(`src="data:image/png;base64,${pngBase64}"`);
+
+        // Catalog HTML omitting explicit <head> is still wrapped cleanly.
+        const minimal = appPresentation(
+            "<!doctype html><title>日历</title>",
+            "cat-2",
+            {
+                appId: "calendar",
+                state: null,
+                revision: 1,
+                generation: 1,
+                apps: [],
+                error: null,
+                preferences: {
+                    appearance: "system",
+                    wallpaper: "coast",
+                    reduceMotion: false,
+                },
+            },
+            "http://skynet-18788.localhost:18788",
+            "",
+            "catalog",
+            {},
+        );
+        expect(minimal).toContain("<head><meta http-equiv=");
+        expect(minimal).toContain("</head><title>日历</title>");
     });
 
     it("clips non-top-layer overlays in the owning pane without clipping the modal", () => {
@@ -262,4 +362,644 @@ it("instantiates the browser workspace ABI and exercises UTF-8 IDs", async () =>
     expect(() =>
         engine.apply(fullWide, "undock", { appId: orderedIds[0] }, many),
     ).toThrow("Invalid layout tier");
+});
+
+const sha256 = (bytes: Uint8Array) =>
+    createHash("sha256").update(bytes).digest("hex");
+
+function makeCatalogBundle({
+    id = "echo",
+    name = "Echo",
+    version = "1.0.0",
+    permissions = ["storage", "gateway"],
+    networkOrigins = [] as string[],
+    runtimeCode = "globalThis.SkynetApp = { initialState: () => ({ count: 0 }), reduce: (s, c) => ({ state: { count: s.count + 1 }, result: s.count + 1 }) };",
+    extraFiles = {} as Record<string, Uint8Array>,
+    tamperFile,
+    overrideManifest,
+}: {
+    id?: string;
+    name?: string;
+    version?: string;
+    permissions?: string[];
+    networkOrigins?: string[];
+    runtimeCode?: string;
+    extraFiles?: Record<string, Uint8Array>;
+    tamperFile?: string;
+    overrideManifest?: Record<string, unknown>;
+} = {}) {
+    const encoder = new TextEncoder();
+    const files: Record<string, Uint8Array> = {
+        "ui/index.html": encoder.encode(
+            `<!doctype html><html><head><title>${name}</title><link rel="stylesheet" href="./assets/style.css"></head><body><script defer src="./assets/index.js"></script></body></html>`,
+        ),
+        "ui/assets/index.js": encoder.encode("console.log('ui');"),
+        "ui/assets/style.css": encoder.encode(
+            "body { background-image: url(./icon.png); }",
+        ),
+        "ui/assets/icon.png": new Uint8Array([137, 80, 78, 71]),
+        "runtime.js": encoder.encode(runtimeCode),
+        ...extraFiles,
+    };
+    const fileDigests: Record<string, string> = {};
+    for (const [path, bytes] of Object.entries(files)) {
+        fileDigests[path] = sha256(bytes);
+    }
+    if (tamperFile && Object.hasOwn(fileDigests, tamperFile)) {
+        fileDigests[tamperFile] = "0".repeat(64);
+    }
+    const manifestObj = {
+        schemaVersion: 1,
+        minimumHostVersion: 1,
+        stateVersion: 1,
+        id,
+        name,
+        version,
+        permissions,
+        networkOrigins,
+        actions: {},
+        files: fileDigests,
+        ...overrideManifest,
+    };
+    const manifestBytes = encoder.encode(JSON.stringify(manifestObj));
+    const digest = sha256(manifestBytes);
+    const allFiles: Record<string, Uint8Array> = {
+        "manifest.json": manifestBytes,
+        ...files,
+    };
+    return {
+        id,
+        digest,
+        permissions,
+        networkOrigins,
+        manifestBytes,
+        files,
+        allFiles,
+    };
+}
+
+describe("Web host dynamic catalog .skapp installation", () => {
+    function createMemoryStore(records = new Map<string, unknown>()) {
+        let failNextBatch = false;
+        const store: DocumentStore = {
+            async read<T>(key: string) {
+                return structuredClone(records.get(key)) as T | undefined;
+            },
+            async write(key, value) {
+                records.set(key, structuredClone(value));
+            },
+            async remove(key) {
+                records.delete(key);
+            },
+            async batch(writes, deletes = []) {
+                if (failNextBatch) {
+                    failNextBatch = false;
+                    throw Error("simulated IndexedDB abort");
+                }
+                const staged = new Map(records);
+                for (const [key, value] of writes)
+                    staged.set(key, structuredClone(value));
+                for (const key of deletes) staged.delete(key);
+                records.clear();
+                for (const [key, value] of staged) records.set(key, value);
+            },
+            close() {},
+        };
+        return {
+            store,
+            records,
+            failNextCommit() {
+                failNextBatch = true;
+            },
+        };
+    }
+
+    async function setupHost({
+        origin = "http://skynet-18788.localhost:18788",
+        bundles = new Map<string, ReturnType<typeof makeCatalogBundle>>(),
+        records = new Map<string, unknown>(),
+        stallPath,
+        installTimeouts,
+        failProbeForVersion,
+        onGatewayAppRequest,
+    }: {
+        origin?: string;
+        bundles?: Map<string, ReturnType<typeof makeCatalogBundle>>;
+        records?: Map<string, unknown>;
+        stallPath?: string;
+        installTimeouts?: { totalMs: number; idleMs: number };
+        failProbeForVersion?: string;
+        onGatewayAppRequest?: (app: string, id: number) => string | undefined;
+    } = {}) {
+        const wasmPath = process.env.SKYNET_WORKSPACE_WASM;
+        if (!wasmPath) throw Error("SKYNET_WORKSPACE_WASM is required");
+        const engine = new WorkspaceEngine(
+            await WebAssembly.compile(await readFile(wasmPath)),
+        );
+        const { store, failNextCommit } = createMemoryStore(records);
+        const builtins = new Map<string, AppEntry>([
+            [
+                "agent",
+                {
+                    id: "agent",
+                    name: "Agent",
+                    version: "1.10.0",
+                    build: "builtin",
+                    size: 0,
+                    networkOrigins: [],
+                    permissions: ["gateway", "user.identity"],
+                    defaults: {},
+                    actions: {},
+                    html: "<head></head>",
+                    runtime: "",
+                    source: "builtin",
+                },
+            ],
+            [
+                "app-center",
+                {
+                    id: "app-center",
+                    name: "应用中心",
+                    version: "2.3.1",
+                    build: "builtin",
+                    size: 0,
+                    networkOrigins: [],
+                    permissions: ["host.apps", "user.identity"],
+                    defaults: {},
+                    actions: {},
+                    html: "<head></head>",
+                    runtime: "",
+                    source: "builtin",
+                },
+            ],
+        ]);
+        const { entries, installed } = await loadInstalledCatalog(
+            store,
+            builtins,
+        );
+
+        const chunkCalls: Array<{ path: string; offset: number }> = [];
+        const makeSocket = () => {
+            const socket = {
+                readyState: WebSocket.OPEN as number,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null as (() => void) | null,
+                onmessage: null as
+                    ((event: { data: ArrayBuffer }) => void) | null,
+                onclose: null as ((event: { code: number }) => void) | null,
+                onerror: null as (() => void) | null,
+                send(bytes: Uint8Array) {
+                    const frame = readFrame(toBase64(bytes));
+                    const reply = (encoded: string) =>
+                        queueMicrotask(() => {
+                            const raw = fromBase64(encoded);
+                            socket.onmessage?.({
+                                data: raw.buffer.slice(
+                                    raw.byteOffset,
+                                    raw.byteOffset + raw.byteLength,
+                                ) as ArrayBuffer,
+                            });
+                        });
+                    if (frame.app === "user-management") {
+                        reply(
+                            encodePacket("UserManagementSelfRes", frame.id, {
+                                ret: 1,
+                                system_role: "user",
+                            }),
+                        );
+                        return;
+                    }
+                    if (frame.app === "app-center") {
+                        const decoded = decodeAppCenterReq(frame.payload);
+                        if (decoded.path === stallPath) return;
+                        chunkCalls.push({
+                            path: decoded.path,
+                            offset: decoded.offset,
+                        });
+                        const bundle = bundles.get(
+                            `${decoded.app_id}:${decoded.digest}`,
+                        );
+                        const file = bundle?.allFiles[decoded.path];
+                        if (!file) {
+                            reply(
+                                encodePacket(
+                                    "AppCenterClientPackageFileRes",
+                                    frame.id,
+                                    {
+                                        ret: 2,
+                                        error: { message: "找不到文件" },
+                                    },
+                                ),
+                            );
+                            return;
+                        }
+                        const slice = file.subarray(
+                            decoded.offset,
+                            decoded.offset + decoded.max_bytes,
+                        );
+                        reply(
+                            encodePacket(
+                                "AppCenterClientPackageFileRes",
+                                frame.id,
+                                {
+                                    ret: 1,
+                                    size: file.byteLength,
+                                    data: slice,
+                                },
+                            ),
+                        );
+                        return;
+                    }
+                    const custom = onGatewayAppRequest?.(frame.app, frame.id);
+                    if (custom) reply(custom);
+                },
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            queueMicrotask(() => socket.onopen?.());
+            return socket as unknown as WebSocket;
+        };
+
+        const auth: AuthClient = {
+            status: async () => ({ status: "open" }),
+            login: async (username) => ({
+                ok: true,
+                username,
+                userId: "u-1",
+                gatewayVersion: "1.6.4",
+            }),
+            register: async (username) => ({
+                ok: true,
+                username,
+                userId: "u-1",
+                gatewayVersion: "1.6.4",
+            }),
+            resume: async () => ({ ok: false, state: "none" }),
+            logout: async () => {},
+        };
+
+        const host = new HostCore(
+            origin,
+            entries,
+            store,
+            engine,
+            (appEntry) => ({
+                async request(input): Promise<Transition> {
+                    if (
+                        failProbeForVersion &&
+                        appEntry.version === failProbeForVersion
+                    ) {
+                        throw Error("broken runtime");
+                    }
+                    if (input.type === "load") {
+                        return {
+                            state: input.state ?? { count: 0 },
+                            result: null,
+                        };
+                    }
+                    if (input.type === "start") {
+                        return { state: input.state };
+                    }
+                    if (
+                        input.type === "command" &&
+                        input.name === "increment"
+                    ) {
+                        const prev = (input.state as { count: number }) ?? {
+                            count: 0,
+                        };
+                        const next = { count: prev.count + 1 };
+                        return { state: next, result: next.count };
+                    }
+                    if (
+                        input.type === "command" &&
+                        input.name === "callGateway"
+                    ) {
+                        return {
+                            state: input.state,
+                            effects: [
+                                {
+                                    id: "gw-1",
+                                    kind: "gateway.request",
+                                    input: {
+                                        data: toBase64(
+                                            new Uint8Array([1, 2, 3, 4]),
+                                        ),
+                                    },
+                                },
+                            ],
+                        };
+                    }
+                    return { state: input.state };
+                },
+                stop() {},
+            }),
+            makeSocket,
+            () => {},
+            { version: "0.15.0", build: "test" },
+            auth,
+            { installed, installTimeouts },
+        );
+
+        await host.command("login", {
+            url: origin,
+            username: "tester",
+            password: "pw",
+        });
+        await host.command("open", { appId: "app-center" });
+        return { host, store, records, chunkCalls, failNextCommit, builtins };
+    }
+
+    function decodeAppCenterReq(payload: Uint8Array) {
+        // Minimal protobuf wire decoder for AppCenterClientPackageFileReq:
+        // 1=app_id(str), 2=digest(str), 3=path(str), 4=offset(varint), 5=max_bytes(varint)
+        const decoder = new TextDecoder();
+        let i = 4; // skip 4-byte message hash
+        const out = {
+            app_id: "",
+            digest: "",
+            path: "",
+            offset: 0,
+            max_bytes: 0,
+        };
+        const readVarint = () => {
+            let result = 0;
+            let shift = 0;
+            while (i < payload.length) {
+                const byte = payload[i++];
+                result += (byte & 0x7f) * 2 ** shift;
+                if ((byte & 0x80) === 0) break;
+                shift += 7;
+            }
+            return result;
+        };
+        while (i < payload.length) {
+            const tag = readVarint();
+            const field = tag >>> 3;
+            const wire = tag & 7;
+            if (wire === 2) {
+                const len = readVarint();
+                const text = decoder.decode(payload.subarray(i, i + len));
+                i += len;
+                if (field === 1) out.app_id = text;
+                else if (field === 2) out.digest = text;
+                else if (field === 3) out.path = text;
+            } else if (wire === 0) {
+                const val = readVarint();
+                if (field === 4) out.offset = val;
+                else if (field === 5) out.max_bytes = val;
+            }
+        }
+        return out;
+    }
+
+    it("downloads multi-chunk large files, verifies SHA-256, commits atomically, updates, removes and restores state on reinstall", async () => {
+        const v1 = makeCatalogBundle({
+            id: "echo",
+            version: "1.0.0",
+            extraFiles: { "large.bin": new Uint8Array(525_001).fill(42) },
+        });
+        const v2 = makeCatalogBundle({
+            id: "echo",
+            version: "1.0.1",
+            extraFiles: { "large.bin": new Uint8Array(200_000).fill(7) },
+        });
+        const bundles = new Map([
+            [`echo:${v1.digest}`, v1],
+            [`echo:${v2.digest}`, v2],
+        ]);
+        const { host, records, chunkCalls, store, builtins } = await setupHost({
+            bundles,
+        });
+
+        expect(host.capabilities.installApplications).toBe(true);
+        const installedV1 = (await host.appRequest(
+            "app-center",
+            "apps.install",
+            {
+                appId: "echo",
+                digest: v1.digest,
+                baseDigest: "",
+                permissions: v1.permissions,
+                networkOrigins: v1.networkOrigins,
+            },
+        )) as { id: string; version: string; source: string; digest: string };
+        expect(installedV1.id).toBe("echo");
+        expect(installedV1.version).toBe("1.0.0");
+        expect(installedV1.source).toBe("catalog");
+        // 525_001 bytes / 192 KiB => 3 chunks for large.bin
+        expect(chunkCalls.filter((c) => c.path === "large.bin").length).toBe(3);
+
+        // Open, increment state, and verify presentation contains catalog assets & inlined CSS URL.
+        await host.command("open", { appId: "echo" });
+        const inc1 = (await host.appRequest("echo", "command", {
+            name: "increment",
+        })) as { result: number };
+        expect(inc1.result).toBe(1);
+        const pres = host.presentation("echo");
+        expect(pres.source).toBe("catalog");
+        expect(pres.styles).toContain("data:image/png;base64,");
+        expect(pres.assets?.["assets/index.js"]?.type).toContain("javascript");
+
+        // Reload from persisted IndexedDB records and verify catalog app restores cleanly.
+        const reloaded = await loadInstalledCatalog(store, builtins);
+        expect(reloaded.entries.get("echo")?.version).toBe("1.0.0");
+        expect(reloaded.installed.echo?.digest).toBe(v1.digest);
+
+        // Upgrade to v1.0.1 while running -> generation bumps and state is preserved.
+        const genBefore = pres.snapshot.generation;
+        const installedV2 = (await host.appRequest(
+            "app-center",
+            "apps.install",
+            {
+                appId: "echo",
+                digest: v2.digest,
+                baseDigest: v1.digest,
+                permissions: v2.permissions,
+                networkOrigins: v2.networkOrigins,
+            },
+        )) as { version: string };
+        expect(installedV2.version).toBe("1.0.1");
+        expect(records.has(PACKAGE_KEY_PREFIX + v1.digest)).toBe(false);
+        expect(records.has(PACKAGE_KEY_PREFIX + v2.digest)).toBe(true);
+        const genAfter = host.presentation("echo").snapshot.generation;
+        expect(genAfter).toBeGreaterThan(genBefore);
+        const inc2 = (await host.appRequest("echo", "command", {
+            name: "increment",
+        })) as { result: number };
+        expect(inc2.result).toBe(2);
+
+        // Uninstall removes package bytes and workspace presence, but preserves business state.
+        await host.appRequest("app-center", "apps.remove", { appId: "echo" });
+        expect(records.has(PACKAGE_KEY_PREFIX + v2.digest)).toBe(false);
+        expect(
+            host.snapshot().apps.find((a) => a.id === "echo"),
+        ).toBeUndefined();
+
+        // Reinstall from same distributor restores previous count (2 -> 3).
+        await host.appRequest("app-center", "apps.install", {
+            appId: "echo",
+            digest: v2.digest,
+            baseDigest: "",
+            permissions: v2.permissions,
+            networkOrigins: v2.networkOrigins,
+        });
+        await host.command("open", { appId: "echo" });
+        const inc3 = (await host.appRequest("echo", "command", {
+            name: "increment",
+        })) as { result: number };
+        expect(inc3.result).toBe(3);
+    });
+
+    it("rejects bad digest, path traversal, forbidden permissions, stalled timeout, failed upgrade probe, and cross-distributor overwrite without committing", async () => {
+        const good = makeCatalogBundle({ id: "echo", version: "1.0.0" });
+        const tampered = makeCatalogBundle({
+            id: "bad-hash",
+            version: "1.0.0",
+            tamperFile: "runtime.js",
+        });
+        const brokenUpgrade = makeCatalogBundle({
+            id: "echo",
+            version: "2.0.0",
+        });
+        const bundles = new Map([
+            [`echo:${good.digest}`, good],
+            [`bad-hash:${tampered.digest}`, tampered],
+            [`echo:${brokenUpgrade.digest}`, brokenUpgrade],
+        ]);
+        const records = new Map<string, unknown>();
+        const { host } = await setupHost({
+            bundles,
+            records,
+            failProbeForVersion: "2.0.0",
+        });
+
+        // 1. Bad file digest rejected, nothing committed.
+        await expect(
+            host.appRequest("app-center", "apps.install", {
+                appId: "bad-hash",
+                digest: tampered.digest,
+                baseDigest: "",
+                permissions: tampered.permissions,
+                networkOrigins: tampered.networkOrigins,
+            }),
+        ).rejects.toThrow("摘要不一致");
+        expect(records.get(INSTALLED_APPS_KEY)).toBeUndefined();
+
+        // 2. Path traversal and forbidden host.* permissions rejected by verifyPackage.
+        const traversalPkg: StoredPackage = {
+            manifest: new TextEncoder().encode(
+                JSON.stringify({
+                    schemaVersion: 1,
+                    minimumHostVersion: 1,
+                    stateVersion: 1,
+                    id: "evil",
+                    name: "Evil",
+                    version: "1.0.0",
+                    permissions: ["storage"],
+                    networkOrigins: [],
+                    actions: {},
+                    files: {
+                        "ui/index.html": sha256(new Uint8Array([1])),
+                        "runtime.js": sha256(new Uint8Array([1])),
+                        "../escape.js": sha256(new Uint8Array([1])),
+                    },
+                }),
+            ),
+            files: {
+                "ui/index.html": new Uint8Array([1]),
+                "runtime.js": new Uint8Array([1]),
+                "../escape.js": new Uint8Array([1]),
+            },
+        };
+        await expect(
+            verifyPackage(traversalPkg, {
+                builtin: false,
+                distributor: "http://skynet-18788.localhost:18788",
+            }),
+        ).rejects.toThrow("文件路径");
+
+        const privEscalation = makeCatalogBundle({
+            id: "priv",
+            permissions: ["host.apps"],
+        });
+        await expect(
+            verifyPackage(
+                {
+                    manifest: privEscalation.manifestBytes,
+                    files: privEscalation.files,
+                },
+                {
+                    builtin: false,
+                    distributor: "http://skynet-18788.localhost:18788",
+                },
+            ),
+        ).rejects.toThrow("不受支持的权限");
+
+        // 3. Install good v1.0.0, mutate state, then fail upgrade probe -> v1.0.0 & state preserved.
+        await host.appRequest("app-center", "apps.install", {
+            appId: "echo",
+            digest: good.digest,
+            baseDigest: "",
+            permissions: good.permissions,
+            networkOrigins: good.networkOrigins,
+        });
+        await host.command("open", { appId: "echo" });
+        await host.appRequest("echo", "command", { name: "increment" });
+        await expect(
+            host.appRequest("app-center", "apps.install", {
+                appId: "echo",
+                digest: brokenUpgrade.digest,
+                baseDigest: good.digest,
+                permissions: brokenUpgrade.permissions,
+                networkOrigins: brokenUpgrade.networkOrigins,
+            }),
+        ).rejects.toThrow("broken runtime");
+        expect(host.snapshot().apps.find((a) => a.id === "echo")?.version).toBe(
+            "1.0.0",
+        );
+        expect(
+            (
+                (await host.appRequest("echo", "command", {
+                    name: "increment",
+                })) as { result: number }
+            ).result,
+        ).toBe(2);
+
+        // 4. Stalled chunk download times out cleanly without committing.
+        const slow = makeCatalogBundle({ id: "slow-app", version: "1.0.0" });
+        const slowBundles = new Map([[`slow-app:${slow.digest}`, slow]]);
+        const slowHarness = await setupHost({
+            bundles: slowBundles,
+            stallPath: "runtime.js",
+            installTimeouts: { totalMs: 500, idleMs: 60 },
+        });
+        await expect(
+            slowHarness.host.appRequest("app-center", "apps.install", {
+                appId: "slow-app",
+                digest: slow.digest,
+                baseDigest: "",
+                permissions: slow.permissions,
+                networkOrigins: slow.networkOrigins,
+            }),
+        ).rejects.toThrow("长时间没有进展");
+        expect(slowHarness.records.get(INSTALLED_APPS_KEY)).toBeUndefined();
+
+        // 5. Cross-distributor overwrite rejected.
+        const otherHost = await setupHost({
+            origin: "http://skynet-19999.localhost:19999",
+            bundles,
+            records,
+        });
+        await expect(
+            otherHost.host.appRequest("app-center", "apps.install", {
+                appId: "echo",
+                digest: good.digest,
+                baseDigest: good.digest,
+                permissions: good.permissions,
+                networkOrigins: good.networkOrigins,
+            }),
+        ).rejects.toThrow("应用来源不同");
+    });
 });

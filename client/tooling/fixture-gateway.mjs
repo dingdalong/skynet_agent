@@ -28,8 +28,41 @@ const names = [
 ];
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 function clientPackage(id, version, origins, broken = false) {
+    const title = id === "calendar" ? "日历" : "损坏的包";
     const files = {
-        "ui/index.html": Buffer.from("<!doctype html><title>日历</title>"),
+        "ui/index.html": Buffer.from(
+            `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><link rel="stylesheet" href="./style.css"></head><body><h1>${title} ${version}</h1><button id="inc" type="button">计数 0</button><script defer src="./app.js"></script></body></html>`,
+        ),
+        "ui/style.css": Buffer.from(
+            "body { margin: 16px; font-family: system-ui, sans-serif; }\n",
+        ),
+        "ui/app.js": Buffer.from(
+            `(() => {
+    const transport = window.__skynetTransport;
+    let snapshot = window.__skynetInitialSnapshot;
+    let seq = 0;
+    const render = () => {
+        const count = snapshot?.state?.count ?? 0;
+        const btn = document.getElementById("inc");
+        if (btn) btn.textContent = "计数 " + count;
+    };
+    window.addEventListener("skynet:message", (event) => {
+        if (event.detail?.kind === "snapshot") {
+            snapshot = event.detail.value;
+            render();
+        }
+    });
+    document.getElementById("inc")?.addEventListener("click", () => {
+        transport.postMessage({
+            kind: "command",
+            requestId: "r-" + ++seq,
+            input: { name: "increment" },
+        });
+    });
+    render();
+    transport.postMessage({ kind: "view.ready", requestId: "ready", input: {} });
+})();\n`,
+        ),
         "runtime.js": Buffer.from(
             "globalThis.SkynetApp = {initialState: () => ({count:0}), reduce: (s, c) => ({state:{count:s.count+1}, result:s.count+1})};",
         ),
@@ -99,6 +132,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     const sessions = new Map();
     const savedChats = new Map();
     const requests = [];
+    let sharedCalendarVersion = 0;
     const webkitSteps = [];
     let provider = {
         revision: "fixture",
@@ -464,7 +498,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                             app_id: "calendar",
                             name: "日历",
                             online: false,
-                            client: calendar[calendarVersion].client,
+                            client: calendar[
+                                Math.max(calendarVersion, sharedCalendarVersion)
+                            ].client,
                         },
                         ...(snapshot.username === "catalog-fixture"
                             ? [
@@ -513,9 +549,13 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "AppCenterClientPackageFileReq") {
+                const activeCal = Math.max(
+                    calendarVersion,
+                    sharedCalendarVersion,
+                );
                 const pkg =
                     request.app_id === "calendar"
-                        ? calendar[calendarVersion]
+                        ? calendar[activeCal]
                         : request.app_id === "broken"
                           ? broken
                           : null;
@@ -938,6 +978,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     return {
         port: httpServer.address().port,
         requests,
+        advanceCalendar: () => {
+            sharedCalendarVersion = 1;
+        },
         expireSessions: () => sessions.clear(),
         close: async () => {
             for (const client of server.clients) client.terminate();

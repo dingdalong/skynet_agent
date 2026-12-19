@@ -473,7 +473,7 @@ function AppCenter() {
                                             }
                                             description={
                                                 !canInstall
-                                                    ? "请在 macOS 客户端获取应用。随宿主交付的内置应用仍可打开。"
+                                                    ? "请在 macOS 或 Web 客户端获取应用。随宿主交付的内置应用仍可打开。"
                                                     : "本机应用由 " +
                                                       distributor +
                                                       " 分发。请在该服务器上获取和更新。"

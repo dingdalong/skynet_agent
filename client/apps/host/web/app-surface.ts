@@ -3,13 +3,15 @@ import type {
     PaneToolbar,
     WorkspaceRect,
 } from "@skynet/contracts";
-import { appPresentation } from "./app-presentation";
+import { appPresentation, type PackagedAsset } from "./app-presentation";
 import type { HostChannel } from "./host-channel";
 import { toolbarItems } from "./surface-toolbar";
 
 type Presentation = {
     html: string;
     styles?: string;
+    source?: "builtin" | "catalog";
+    assets?: Record<string, PackagedAsset>;
     name: string;
     snapshot: AppSnapshot;
 };
@@ -113,6 +115,8 @@ export class AppSurface {
                 snapshot,
                 location.origin,
                 presentation.styles ?? "",
+                presentation.source ?? "builtin",
+                presentation.assets,
             );
             this.updateTimer();
         } catch (error) {
@@ -363,8 +367,6 @@ export class AppSurface {
                     throw Error("该应用无权请求退出登录");
                 this.output.requestLogout();
                 reply({});
-            } else if (kind === "apps.install") {
-                throw Error("Web 不支持安装应用");
             } else {
                 void this.channel
                     .call("app", { leaseId: this.#lease, kind, input })
