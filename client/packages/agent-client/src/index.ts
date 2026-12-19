@@ -15,16 +15,23 @@ import type {
     CloudStorageLimit,
     CloudStorageUsage,
     PendingRequest,
+    QuestionAnswer,
     ReasoningBlock,
     ToolCall,
 } from "./types";
 export type * from "./types";
 import {
     DEFAULT_MAX_MESSAGE_BYTES,
+    MAX_PENDING_STEERS,
+    MAX_QUESTION_OTHER_TEXT_BYTES,
     activeCloudProjects,
     creatingProject,
     draftProject,
+    isAnsweringQuestion,
+    isCancellingRun,
     isSending,
+    pendingQuestion,
+    pendingSteers,
     projectPreferenceKey,
     resolveMaxMessageBytes,
     utf8ByteLength,
@@ -779,6 +786,7 @@ class Turn {
                 break;
             }
             case "AgentSessionModelSetReq":
+            case "AgentQuestionAnswerReq":
                 this.updateSession(packet.body.chat_session as ChatSession);
                 break;
             case "AgentPreferenceSetReq": {
@@ -1198,7 +1206,19 @@ export function reduceAgent(
                     )
                 )
                     throw Error("请等待设置保存完成");
-                if (session?.session.run_id) throw Error("请等待当前任务结束");
+                const retry = command.type === "chat.retry";
+                const running = Boolean(session?.session.run_id);
+                if (running) {
+                    if (retry) throw Error("请等待当前任务结束");
+                    if (session?.needs_workspace)
+                        throw Error("原项目目录不可用，请先重建项目目录");
+                    if (isCancellingRun(state, state.selectedId))
+                        throw Error("正在停止当前任务，请稍候");
+                    if (pendingQuestion(session))
+                        throw Error("请先回答上方问题，或停止当前任务");
+                    if (pendingSteers(session).length >= MAX_PENDING_STEERS)
+                        throw Error("排队插话已达上限，请等待当前步骤完成");
+                }
                 const selectedProject = draftProject(state);
                 if (
                     command.type === "chat.send" &&
@@ -1213,14 +1233,15 @@ export function reduceAgent(
                 const limit = resolveMaxMessageBytes(state);
                 if (utf8ByteLength(text) > limit)
                     throw Error(`输入不能超过 ${limit} 字节`);
-                if (!state.models.length)
-                    throw Error("Agent 管理员尚未配置模型服务");
                 const modelId = session?.model_id || state.defaultModelId;
-                if (!state.models.some((model) => model.id === modelId))
-                    throw Error("原模型不可用，请重新选择");
+                if (!running) {
+                    if (!state.models.length)
+                        throw Error("Agent 管理员尚未配置模型服务");
+                    if (!state.models.some((model) => model.id === modelId))
+                        throw Error("原模型不可用，请重新选择");
+                }
                 const last = session?.session.messages.at(-1);
                 const previousUser = session?.session.messages.at(-2);
-                const retry = command.type === "chat.retry";
                 if (
                     retry &&
                     (!last ||
@@ -1280,6 +1301,73 @@ export function reduceAgent(
                     },
                     state.selectedId,
                     retry ? "" : text,
+                );
+                break;
+            }
+            case "question.answer": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const target = String(body.target ?? "");
+                const runId = String(body.runId ?? "");
+                const callId = String(body.callId ?? "");
+                if (!target || target !== state.selectedId)
+                    throw Error("会话已切换，请在当前会话中回答");
+                const session = state.sessions[target];
+                if (!session || session.read_only)
+                    throw Error("当前会话无法提交回答");
+                const currentQuestion = pendingQuestion(session);
+                if (
+                    !currentQuestion ||
+                    !session.session.run_id ||
+                    session.session.run_id !== runId ||
+                    currentQuestion.run_id !== runId ||
+                    currentQuestion.call_id !== callId
+                )
+                    throw Error("当前提问状态已变化，请确认后重试");
+                if (isCancellingRun(state, target))
+                    throw Error("正在停止当前任务，无法提交回答");
+                if (isAnsweringQuestion(state, target))
+                    throw Error("回答正在提交，请稍候");
+                if (!Array.isArray(body.answers) || body.answers.length === 0)
+                    throw Error("请完整回答所有问题");
+                const answers: QuestionAnswer[] = body.answers.map((item) => {
+                    if (
+                        !item ||
+                        typeof item !== "object" ||
+                        Array.isArray(item)
+                    )
+                        throw Error("回答格式无效");
+                    const record = item as Record<string, unknown>;
+                    const questionId = String(record.question_id ?? "").trim();
+                    if (!questionId) throw Error("回答缺少问题标识");
+                    const selected = Array.isArray(record.selected)
+                        ? record.selected.map((value) => String(value))
+                        : [];
+                    const otherText =
+                        typeof record.other_text === "string"
+                            ? record.other_text.trim()
+                            : "";
+                    if (
+                        utf8ByteLength(otherText) >
+                        MAX_QUESTION_OTHER_TEXT_BYTES
+                    )
+                        throw Error("补充说明过长");
+                    return {
+                        question_id: questionId,
+                        selected,
+                        other_text: otherText,
+                    };
+                });
+                state.error = "";
+                turn.request(
+                    "AgentQuestionAnswerReq",
+                    {
+                        session_id: target,
+                        run_id: runId,
+                        call_id: callId,
+                        answers,
+                    },
+                    target,
                 );
                 break;
             }

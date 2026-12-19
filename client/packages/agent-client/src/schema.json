@@ -158,6 +158,25 @@
                   }
                 },
                 "AgentProjectsChangedNtf": { "fields": {} },
+                "AgentQuestionAnswerReq": {
+                  "fields": {
+                    "answers": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "QuestionAnswer"
+                    },
+                    "call_id": { "id": 3, "type": "string" },
+                    "run_id": { "id": 2, "type": "string" },
+                    "session_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentQuestionAnswerRes": {
+                  "fields": {
+                    "chat_session": { "id": 3, "type": "ChatSession" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AgentReasoningDeltaNtf": {
                   "fields": {
                     "block": { "id": 4, "type": "ReasoningBlock" },
@@ -319,6 +338,11 @@
                     "role": { "id": 2, "type": "MessageRole" },
                     "run_id": { "id": 6, "type": "string" },
                     "status": { "id": 5, "type": "MessageStatus" },
+                    "steers": {
+                      "id": 13,
+                      "rule": "repeated",
+                      "type": "SteerMessage"
+                    },
                     "tool_calls": {
                       "id": 9,
                       "rule": "repeated",
@@ -385,6 +409,34 @@
                     "unified_diff": { "id": 4, "type": "string" }
                   }
                 },
+                "PendingQuestion": {
+                  "fields": {
+                    "call_id": { "id": 2, "type": "string" },
+                    "questions": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "UserQuestion"
+                    },
+                    "run_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "QuestionAnswer": {
+                  "fields": {
+                    "other_text": { "id": 3, "type": "string" },
+                    "question_id": { "id": 1, "type": "string" },
+                    "selected": {
+                      "id": 2,
+                      "rule": "repeated",
+                      "type": "string"
+                    }
+                  }
+                },
+                "QuestionOption": {
+                  "fields": {
+                    "description": { "id": 2, "type": "string" },
+                    "label": { "id": 1, "type": "string" }
+                  }
+                },
                 "ReasoningBlock": {
                   "fields": {
                     "id": { "id": 1, "type": "string" },
@@ -411,10 +463,24 @@
                       "rule": "repeated",
                       "type": "ChatMessage"
                     },
+                    "pending_question": { "id": 9, "type": "PendingQuestion" },
+                    "pending_steers": {
+                      "id": 10,
+                      "rule": "repeated",
+                      "type": "SteerMessage"
+                    },
                     "revision": { "id": 4, "type": "uint32" },
                     "run_id": { "id": 6, "type": "string" },
                     "title": { "id": 2, "type": "string" },
                     "updated_at": { "id": 3, "type": "uint64" }
+                  }
+                },
+                "SteerMessage": {
+                  "fields": {
+                    "created_at": { "id": 3, "type": "uint64" },
+                    "id": { "id": 1, "type": "string" },
+                    "position": { "id": 4, "type": "uint32" },
+                    "text": { "id": 2, "type": "string" }
                   }
                 },
                 "ToolCall": {
@@ -458,6 +524,18 @@
                     "_permission_allowed": { "oneof": ["permission_allowed"] }
                   },
                   "reserved": [[6, 6], [15, 15], "permission_mode", "reasoning"]
+                },
+                "UserQuestion": {
+                  "fields": {
+                    "id": { "id": 1, "type": "string" },
+                    "multi_select": { "id": 3, "type": "bool" },
+                    "options": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "QuestionOption"
+                    },
+                    "question": { "id": 2, "type": "string" }
+                  }
                 }
               }
             }

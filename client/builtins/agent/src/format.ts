@@ -5,6 +5,7 @@ import type {
     ChatMessage,
     ChatSession,
     CompactionBlock,
+    SteerMessage,
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
@@ -479,7 +480,8 @@ export type AssistantPart =
       }
     | { kind: "tools"; position: number; tools: ToolCall[] }
     | { kind: "reply"; position: number; text: string }
-    | { kind: "compaction"; position: number; block: CompactionBlock };
+    | { kind: "compaction"; position: number; block: CompactionBlock }
+    | { kind: "steer"; position: number; steer: SteerMessage };
 
 export function formatCompactTokens(tokens: number): string {
     const safe = Math.max(0, Math.round(tokens));
@@ -528,6 +530,15 @@ export function assistantParts(message: ChatMessage): AssistantPart[] {
             block,
         });
     }
+    for (const steer of message.steers ?? []) {
+        if (steer.text) {
+            parts.push({
+                kind: "steer",
+                position: steer.position || 0,
+                steer,
+            });
+        }
+    }
     if (!message.replies?.length && message.content) {
         parts.push({
             kind: "reply",
@@ -539,7 +550,7 @@ export function assistantParts(message: ChatMessage): AssistantPart[] {
 }
 
 const STEP_PART_ORDER: Record<
-    Exclude<AssistantPart["kind"], "compaction">,
+    Exclude<AssistantPart["kind"], "compaction" | "steer">,
     number
 > = {
     reasoning: 0,
@@ -548,7 +559,7 @@ const STEP_PART_ORDER: Record<
 };
 
 // 模型每一步按「思考 → 说明 → 调用工具」推进；某部分不晚于上一部分时，说明已开始下一步。
-// 上下文压缩分隔线始终独占一步，保证上下留白清晰。
+// 上下文压缩分隔线与中途插话始终独占一步，保证上下留白清晰。
 export function assistantSteps(parts: AssistantPart[]): AssistantPart[][] {
     const steps: AssistantPart[][] = [];
     for (const part of parts) {
@@ -558,7 +569,9 @@ export function assistantSteps(parts: AssistantPart[]): AssistantPart[][] {
             step &&
             previous &&
             part.kind !== "compaction" &&
+            part.kind !== "steer" &&
             previous.kind !== "compaction" &&
+            previous.kind !== "steer" &&
             STEP_PART_ORDER[part.kind] > STEP_PART_ORDER[previous.kind]
         ) {
             step.push(part);
@@ -621,6 +634,7 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
     interrupted: "执行中断",
     pending: "等待执行",
     judging: "检查权限",
+    waiting_user: "等待回答",
     running: "执行中",
     completed: "已完成",
     failed: "执行失败",
@@ -646,7 +660,7 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             ? "error"
             : tool.status === "pending"
               ? "pending"
-              : ["running", "judging"].includes(tool.status)
+              : ["running", "judging", "waiting_user"].includes(tool.status)
                 ? "running"
                 : "complete";
 
@@ -840,6 +854,41 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             node: frame ? `浏览器 · ${frame}` : "浏览器",
             target: browserLabels[action] ?? `浏览器 · ${action}`,
             detailCode,
+        };
+    }
+
+    if (tool.name === "ask_user") {
+        const rawQuestions = Array.isArray(parsed?.questions)
+            ? parsed.questions
+            : [];
+        const titles = rawQuestions
+            .map((item) =>
+                item &&
+                typeof item === "object" &&
+                typeof (item as Record<string, unknown>).question === "string"
+                    ? (
+                          (item as Record<string, unknown>).question as string
+                      ).trim()
+                    : "",
+            )
+            .filter(Boolean);
+        const target =
+            titles.length === 1
+                ? truncateLine(titles[0], 64)
+                : titles.length > 1
+                  ? `${truncateLine(titles[0], 48)} 等 ${titles.length} 个问题`
+                  : "向用户提问";
+        return {
+            ...presentation,
+            node: "提问",
+            target,
+            detailCode: parsed
+                ? {
+                      title: "提问内容",
+                      language: "json",
+                      code: JSON.stringify(parsed, null, 2),
+                  }
+                : undefined,
         };
     }
 

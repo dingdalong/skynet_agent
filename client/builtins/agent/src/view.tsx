@@ -33,14 +33,18 @@ import {
 import { app } from "@skynet/app-sdk";
 import {
     creatingProject,
+    isAnsweringQuestion,
+    isCancellingRun,
     isSending,
     latestAssistant,
+    pendingQuestion,
 } from "@skynet/agent-client/selectors";
 import type { AgentState } from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
 import { AgentSettings } from "./AgentSettings";
 import { Connection } from "./Connection";
 import { MessageRow } from "./Messages";
+import { QuestionCard } from "./QuestionCard";
 import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
 import { WelcomeView } from "./WelcomeView";
 import {
@@ -221,6 +225,9 @@ function Agent() {
     const error = bridgeError || state.error;
     const online = state.connection.status === "online";
     const restoringProject = creatingProject(state);
+    const currentQuestion = pendingQuestion(session);
+    const answeringQuestion = isAnsweringQuestion(state, state.selectedId);
+    const cancellingRun = isCancellingRun(state, state.selectedId);
     const canRetryLast =
         !!last &&
         !!previousUser &&
@@ -405,13 +412,53 @@ function Agent() {
                             !session || shortViewport ? null : undefined
                         }
                         composer={
-                            <Composer
-                                state={state}
-                                send={send}
-                                wide={wide}
-                                shortViewport={shortViewport}
-                                handleRef={composerHandle}
-                            />
+                            currentQuestion ? (
+                                <VStack gap={2} width="100%">
+                                    <QuestionCard
+                                        key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
+                                        question={currentQuestion}
+                                        disabled={
+                                            !online ||
+                                            state.syncing ||
+                                            cancellingRun
+                                        }
+                                        submitting={answeringQuestion}
+                                        onSubmit={(answers) =>
+                                            void send("question.answer", {
+                                                target: state.selectedId,
+                                                runId: currentQuestion.run_id,
+                                                callId: currentQuestion.call_id,
+                                                answers: answers.map(
+                                                    ({
+                                                        question_id,
+                                                        selected,
+                                                        other_text,
+                                                    }) => ({
+                                                        question_id,
+                                                        selected,
+                                                        other_text,
+                                                    }),
+                                                ),
+                                            })
+                                        }
+                                    />
+                                    <Composer
+                                        state={state}
+                                        send={send}
+                                        wide={wide}
+                                        shortViewport={shortViewport}
+                                        handleRef={composerHandle}
+                                    />
+                                </VStack>
+                            ) : (
+                                <Composer
+                                    state={state}
+                                    send={send}
+                                    wide={wide}
+                                    shortViewport={shortViewport}
+                                    handleRef={composerHandle}
+                                />
+                            )
                         }
                         emptyState={
                             <WelcomeView

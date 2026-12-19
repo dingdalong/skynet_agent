@@ -272,6 +272,29 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     local turn_has_response = false
     local auto_compact_disabled = false
     local consecutive_compactions = 0
+    local latest_user_input = user_input
+
+    local function inject_pending_steers()
+        if not run or run.cancelled or type(run.drain_steers) ~= "function" then return false end
+        local drained = run:drain_steers()
+        if not drained then return false end
+        for _, steer in ipairs(drained) do
+            steer.position = run:next_position()
+            if run.owner then
+                run.stage = "save_steer"
+                run.owner:commit_steer(run, steer)
+            end
+            messages[#messages + 1] = {
+                role = "user",
+                content = steer.text,
+                source = "user",
+            }
+            latest_user_input = steer.text
+            run.context_count = #messages
+        end
+        self.messages, self.project_loaded = messages, project_loaded
+        return true
+    end
 
     local function current_trigger_tokens()
         return Compaction.trigger_tokens(self.llm.config.context_window)
@@ -426,53 +449,59 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
         end
         turn_has_response = true
         if #response.calls == 0 then
-            self.messages, self.project_loaded = messages, project_loaded
-            return table.concat(text)
-        end
-        assert(self.tools, "Agent 没有启用工具")
-        -- 从第一条工具调用开始保留事实，失败和取消不再回滚已经发生的动作。
-        self.messages, self.project_loaded = messages, project_loaded
-        local context = { user_input = user_input, history = messages }
-        local failed_call_name = nil
-        for _, batch in ipairs(partition_tool_batches(self.tools, response.calls)) do
-            if not run.cancelled and failed_call_name then
-                -- 前序独占操作未成功（失败或被拒绝），跳过本轮剩余工具调用并交回模型决策。
-                local skip_reason = "前序操作（" .. failed_call_name .. "）未成功，已跳过本步骤"
-                for _, call in ipairs(batch.calls) do
-                    local record = append_tool_record(call, tool_position, run)
-                    record.status = "cancelled"
-                    record.error = skip_reason
-                    if self.tools.publish then self.tools:publish(run, record) end
-                    commit_tool_result(call, record, {
-                        ok = false,
-                        skipped = true,
-                        error = skip_reason,
-                    }, run, messages)
-                end
-            elseif batch.parallel and #batch.calls > 1 then
-                run.stage = "execute_tool"
-                local records, results = execute_parallel_batch(self, batch.calls, context, run, tool_position)
-                for index, call in ipairs(batch.calls) do
-                    commit_tool_result(call, records[index], results[index], run, messages)
-                end
+            if not run.cancelled and inject_pending_steers() then
+                -- 本轮未调工具但已有排队插话，注入后继续下一轮主模型请求。
             else
-                local call = batch.calls[1]
-                run.stage = "execute_tool"
-                local record, result
-                if run.cancelled then
-                    result = { ok = false, error = "任务已停止" }
+                self.messages, self.project_loaded = messages, project_loaded
+                return table.concat(text)
+            end
+        else
+            assert(self.tools, "Agent 没有启用工具")
+            -- 从第一条工具调用开始保留事实，失败和取消不再回滚已经发生的动作。
+            self.messages, self.project_loaded = messages, project_loaded
+            local context = { user_input = latest_user_input, history = messages }
+            local failed_call_name = nil
+            for _, batch in ipairs(partition_tool_batches(self.tools, response.calls)) do
+                if not run.cancelled and failed_call_name then
+                    -- 前序独占操作未成功（失败或被拒绝），跳过本轮剩余工具调用并交回模型决策。
+                    local skip_reason = "前序操作（" .. failed_call_name .. "）未成功，已跳过本步骤"
+                    for _, call in ipairs(batch.calls) do
+                        local record = append_tool_record(call, tool_position, run)
+                        record.status = "cancelled"
+                        record.error = skip_reason
+                        if self.tools.publish then self.tools:publish(run, record) end
+                        commit_tool_result(call, record, {
+                            ok = false,
+                            skipped = true,
+                            error = skip_reason,
+                        }, run, messages)
+                    end
+                elseif batch.parallel and #batch.calls > 1 then
+                    run.stage = "execute_tool"
+                    local records, results = execute_parallel_batch(self, batch.calls, context, run, tool_position)
+                    for index, call in ipairs(batch.calls) do
+                        commit_tool_result(call, records[index], results[index], run, messages)
+                    end
                 else
-                    record = append_tool_record(call, tool_position, run)
-                    result = self.tools:execute(call, context, run, record)
-                end
-                commit_tool_result(call, record, result, run, messages)
-                if not run.cancelled and not batch.parallel and exclusive_tool_failed(record, result) then
-                    failed_call_name = call.name
+                    local call = batch.calls[1]
+                    run.stage = "execute_tool"
+                    local record, result
+                    if run.cancelled then
+                        result = { ok = false, error = "任务已停止" }
+                    else
+                        record = append_tool_record(call, tool_position, run)
+                        result = self.tools:execute(call, context, run, record)
+                    end
+                    commit_tool_result(call, record, result, run, messages)
+                    if not run.cancelled and not batch.parallel and exclusive_tool_failed(record, result) then
+                        failed_call_name = call.name
+                    end
                 end
             end
-        end
-        if run.cancelled then
-            return nil, Run.error("llm_cancelled", "用户已取消生成")
+            if run.cancelled then
+                return nil, Run.error("llm_cancelled", "用户已取消生成")
+            end
+            inject_pending_steers()
         end
     end
 end

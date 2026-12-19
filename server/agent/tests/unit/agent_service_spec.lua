@@ -428,7 +428,11 @@ describe("Agent 应用服务、会话与持久化", function()
         model.reasoning = "已思考片段"
         model.yield_after_partial = true
         local first_id = first("一").id
-        assert.are.equal(error_code.server_busy, send(first_id, "重复").ret)
+        local steered = send(first_id, "插话")
+        assert.are.equal(error_code.succ, steered.ret)
+        assert.are.equal(1, #steered.chat_session.session.pending_steers)
+        assert.are.equal("插话", steered.chat_session.session.pending_steers[1].text)
+        assert.are.equal(1, #tasks)
         local second_id = first("二").id
         assert.are.equal(2, #tasks)
         local user = apps.alice
@@ -437,6 +441,7 @@ describe("Agent 应用服务、会话与持久化", function()
         model.reasoning, model.yield_after_partial = nil, nil
         request("AgentMessageCancelReq", { session_id = first_id, run_id = run.id }, "alice", "b")
         assert.is_true(run.cancelled)
+        assert.are.equal(0, #run.pending_steers)
         assert.are.equal(run, user.sessions[first_id].run)
         assert.is_true(coroutine.resume(tasks[1]))
         assert.is_nil(user.sessions[first_id].run)

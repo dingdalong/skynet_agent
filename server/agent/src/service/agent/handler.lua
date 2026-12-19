@@ -32,6 +32,10 @@ function REQUEST:AgentMessageCancelReq(args)
     return self:cancel_message(args)
 end
 
+function REQUEST:AgentQuestionAnswerReq(args)
+    return self:answer_question(args)
+end
+
 function REQUEST:AgentSessionModelSetReq(args)
     return self:set_session_model(args)
 end

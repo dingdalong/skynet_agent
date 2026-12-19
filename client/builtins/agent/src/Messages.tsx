@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import {
     Avatar,
+    Badge,
     Banner,
     Button,
     Card,
@@ -35,6 +36,7 @@ import type {
     ChatMessage as Message,
     CompactionBlock,
     ReasoningBlock,
+    SteerMessage,
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
@@ -80,6 +82,38 @@ function CompactionDivider({ block }: { block: CompactionBlock }) {
                 </HStack>
             }
         />
+    );
+}
+
+function SteerTimelineItem({ steer }: { steer: SteerMessage }) {
+    const hasValidTimestamp = isValidTimestampMs(steer.created_at);
+    return (
+        <Card variant="muted" padding={3} width="100%">
+            <VStack gap={1.5}>
+                <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                    <HStack gap={1.5} vAlign="center">
+                        <Badge variant="info" label="中途插话" />
+                        <Text type="supporting" color="secondary">
+                            已注入当前任务
+                        </Text>
+                    </HStack>
+                    {hasValidTimestamp && (
+                        <Text type="supporting" color="secondary">
+                            <Timestamp
+                                value={steer.created_at / 1000}
+                                format="time"
+                            />
+                        </Text>
+                    )}
+                </HStack>
+                <ChatTokenizedText
+                    className="user-message"
+                    data-selectable="true"
+                >
+                    {steer.text}
+                </ChatTokenizedText>
+            </VStack>
+        </Card>
     );
 }
 
@@ -390,9 +424,9 @@ function ToolCalls({ tools }: { tools: ToolCall[] }) {
 }
 
 function partKey(part: AssistantPart): string {
-    return part.kind === "reasoning"
-        ? part.block.id
-        : `${part.kind}-${part.position}`;
+    if (part.kind === "reasoning") return part.block.id;
+    if (part.kind === "steer") return `steer-${part.steer.id || part.position}`;
+    return `${part.kind}-${part.position}`;
 }
 
 export function MessageRow({
@@ -528,6 +562,13 @@ export function MessageRow({
                                                 <CompactionDivider
                                                     key={partKey(part)}
                                                     block={part.block}
+                                                />
+                                            );
+                                        case "steer":
+                                            return (
+                                                <SteerTimelineItem
+                                                    key={partKey(part)}
+                                                    steer={part.steer}
                                                 />
                                             );
                                         case "reply":

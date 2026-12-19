@@ -1483,4 +1483,174 @@ describe("Agent actor", () => {
             },
         ]);
     });
+
+    it("submits ask_user answers, rejects stale or duplicate submissions, and recovers pending_question on reconnect", () => {
+        const client = new Client();
+        const waiting = session(2, 1);
+        waiting.session.pending_question = {
+            run_id: "r1",
+            call_id: "call-q1",
+            questions: [
+                {
+                    id: "q1",
+                    question: "请选择方案",
+                    multi_select: false,
+                    options: [
+                        { label: "方案 A", description: "推荐" },
+                        { label: "方案 B", description: "" },
+                    ],
+                },
+            ],
+        };
+        client.login([waiting]);
+        client.open(waiting);
+        expect(client.state.sessions.s1.session.pending_question?.call_id).toBe(
+            "call-q1",
+        );
+
+        // 等答期间禁止发送 steer。
+        client.command("chat.send", { target: "s1", text: "插话" });
+        expect(client.state.error).toContain("先回答");
+
+        // 错配的 callId 被拒绝。
+        client.command("question.answer", {
+            target: "s1",
+            runId: "r1",
+            callId: "stale-call",
+            answers: [
+                { question_id: "q1", selected: ["方案 A"], other_text: "" },
+            ],
+        });
+        expect(client.state.error).toContain("提问状态已变化");
+
+        // 正常提交回答并防止重复提交。
+        const submitted = client.command("question.answer", {
+            target: "s1",
+            runId: "r1",
+            callId: "call-q1",
+            answers: [
+                {
+                    question_id: "q1",
+                    selected: ["方案 A"],
+                    other_text: "补充要求",
+                },
+            ],
+        });
+        const wire = submitted.effects?.find(
+            (effect) => effect.kind === "gateway.request",
+        );
+        expect((wire?.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentQuestionAnswerReq",
+                {
+                    session_id: "s1",
+                    run_id: "r1",
+                    call_id: "call-q1",
+                    answers: [
+                        {
+                            question_id: "q1",
+                            selected: ["方案 A"],
+                            other_text: "补充要求",
+                        },
+                    ],
+                },
+                "agent",
+            ),
+        );
+        const reqId = client.pending("AgentQuestionAnswerReq")!;
+        client.command("question.answer", {
+            target: "s1",
+            runId: "r1",
+            callId: "call-q1",
+            answers: [
+                { question_id: "q1", selected: ["方案 A"], other_text: "" },
+            ],
+        });
+        expect(client.state.error).toContain("正在提交");
+
+        // 收到成功响应后清空 pending_question。
+        const answered = session(3, 1);
+        answered.session.pending_question = null;
+        client.resource(
+            "AgentQuestionAnswerRes",
+            { ret: 1, chat_session: answered },
+            reqId,
+        );
+        expect(client.state.sessions.s1.session.pending_question).toBeNull();
+
+        // 断线重连后从快照自动恢复未答问题与待注入插话。
+        const recovered = session(4, 1);
+        recovered.session.pending_question = waiting.session.pending_question;
+        recovered.session.pending_steers = [
+            { id: "st-1", text: "补充约束", created_at: 1000, position: 0 },
+        ];
+        client.command("$gateway", { kind: "status", status: "offline" });
+        client.command("$gateway", { kind: "status", status: "online" });
+        client.restore([recovered]);
+        client.history(recovered);
+        expect(client.state.sessions.s1.session.pending_question?.call_id).toBe(
+            "call-q1",
+        );
+        expect(client.state.sessions.s1.session.pending_steers).toHaveLength(1);
+    });
+
+    it("queues mid-run steers, protects concurrent drafts, and enforces queue limit and cancel guards", () => {
+        const client = new Client();
+        const running = session(1, 1);
+        client.login([running]);
+        client.open(running);
+
+        // 运行中不允许 retry，但允许发送 steer。
+        client.command("chat.retry", { target: "s1", runId: "r1" });
+        expect(client.state.error).toContain("当前任务结束");
+
+        client.command("draft.set", { target: "s1", text: "第一条插话" });
+        client.command("chat.send", { target: "s1", text: "第一条插话" });
+        const reqId = client.pending("AgentChatReq")!;
+        // 发送在途期间修改草稿，响应返回时不得覆盖新草稿。
+        client.command("draft.set", { target: "s1", text: "第二条草稿" });
+        const withSteer = session(2, 1);
+        withSteer.session.pending_steers = [
+            {
+                id: "st-1",
+                text: "第一条插话",
+                created_at: 1000,
+                position: 0,
+            },
+        ];
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: withSteer },
+            reqId,
+        );
+        expect(client.state.drafts.s1).toBe("第二条草稿");
+        expect(client.state.sessions.s1.session.pending_steers).toEqual([
+            {
+                id: "st-1",
+                text: "第一条插话",
+                created_at: 1000,
+                position: 0,
+            },
+        ]);
+
+        // 达到 5 条上限后禁止继续排队。
+        const full = session(3, 1);
+        full.session.pending_steers = Array.from({ length: 5 }, (_, index) => ({
+            id: `st-${index + 1}`,
+            text: `插话 ${index + 1}`,
+            created_at: 1000 + index,
+            position: 0,
+        }));
+        client.resource("AgentSessionUpdatedNtf", { chat_session: full });
+        client.command("chat.send", { target: "s1", text: "第六条" });
+        expect(client.state.error).toContain("上限");
+
+        // 取消中同样禁止发送 steer。
+        const cancelling = session(4, 1);
+        cancelling.session.cancelling = true;
+        cancelling.session.pending_steers = [];
+        client.resource("AgentSessionUpdatedNtf", { chat_session: cancelling });
+        client.command("chat.send", { target: "s1", text: "取消中插话" });
+        expect(client.state.error).toContain("正在停止");
+    });
 });

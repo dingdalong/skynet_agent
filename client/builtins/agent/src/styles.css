@@ -7,6 +7,12 @@
 .user-message {
     white-space: pre-wrap;
 }
+.agent-question-card {
+    min-inline-size: 0;
+}
+.agent-question-scroll {
+    max-block-size: min(40dvh, 22rem);
+}
 .agent-applied-diff {
     min-inline-size: 0;
     overflow: clip;

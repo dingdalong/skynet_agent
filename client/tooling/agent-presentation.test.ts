@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
+import { QuestionCard } from "../builtins/agent/src/QuestionCard";
 import {
     initialModelRows,
     ModelProviderSettings,
@@ -1297,5 +1298,124 @@ describe("agent UI presentation helpers", () => {
             }),
         );
         expect(runningHtml).toContain("正在压缩上下文…");
+    });
+
+    it("presents ask_user tool calls, interleaves steers in timeline, and renders QuestionCard cleanly", () => {
+        const waitingTool = presentToolCall(
+            makeToolCall({
+                name: "ask_user",
+                status: "waiting_user",
+                arguments: JSON.stringify({
+                    questions: [
+                        {
+                            id: "q1",
+                            question: "采用哪种存储格式？",
+                            multi_select: false,
+                            options: [{ label: "JSON" }, { label: "SQLite" }],
+                        },
+                        {
+                            id: "q2",
+                            question: "需要导出功能吗？",
+                            multi_select: true,
+                            options: [{ label: "CSV" }, { label: "Markdown" }],
+                        },
+                    ],
+                }),
+            }),
+        );
+        expect(waitingTool).toMatchObject({
+            status: "running",
+            statusLabel: "等待回答",
+            node: "提问",
+            target: "采用哪种存储格式？ 等 2 个问题",
+        });
+
+        const message = makeMessage({
+            content: "第一步已改用简洁格式",
+            tool_calls: [
+                makeToolCall({
+                    id: "ask-1",
+                    name: "ask_user",
+                    status: "completed",
+                    position: 1,
+                    arguments: JSON.stringify({
+                        questions: [
+                            {
+                                id: "q1",
+                                question: "采用哪种存储格式？",
+                                options: [
+                                    { label: "JSON" },
+                                    { label: "SQLite" },
+                                ],
+                            },
+                        ],
+                    }),
+                    output: "Q: 采用哪种存储格式？\nA: SQLite",
+                }),
+            ],
+            steers: [
+                {
+                    id: "steer-1",
+                    text: "请顺便把测试补全",
+                    created_at: new Date(2026, 10, 26, 10, 5, 0).getTime(),
+                    position: 2,
+                },
+            ],
+            replies: [{ position: 3, text: "已按要求补全测试" }],
+        });
+        const parts = assistantParts(message);
+        expect(parts.map((part) => `${part.kind}:${part.position}`)).toEqual([
+            "tools:1",
+            "steer:2",
+            "reply:3",
+        ]);
+        expect(
+            assistantSteps(parts).map((step) => step.map((part) => part.kind)),
+        ).toEqual([["tools"], ["steer"], ["reply"]]);
+
+        const rowHtml = renderToStaticMarkup(
+            createElement(MessageRow, { message }),
+        );
+        expect(rowHtml).toContain("中途插话");
+        expect(rowHtml).toContain("请顺便把测试补全");
+        expect(rowHtml).toContain("采用哪种存储格式？");
+
+        const cardHtml = renderToStaticMarkup(
+            createElement(QuestionCard, {
+                question: {
+                    run_id: "r1",
+                    call_id: "c1",
+                    questions: [
+                        {
+                            id: "q1",
+                            question: "选择目标平台",
+                            multi_select: false,
+                            options: [
+                                { label: "Web", description: "浏览器运行" },
+                                { label: "macOS", description: "桌面客户端" },
+                            ],
+                        },
+                        {
+                            id: "q2",
+                            question: "附加项",
+                            multi_select: true,
+                            options: [
+                                { label: "暗色主题", description: "" },
+                                { label: "快捷键", description: "" },
+                            ],
+                        },
+                    ],
+                },
+                disabled: false,
+                submitting: false,
+                onSubmit: () => {},
+            }),
+        );
+        expect(cardHtml).toContain("Agent 需要你确认");
+        expect(cardHtml).toContain("选择目标平台");
+        expect(cardHtml).toContain("浏览器运行");
+        expect(cardHtml).toContain("附加项");
+        expect(cardHtml).toContain("其他补充");
+        expect(cardHtml).toContain("提交回答");
     });
 });

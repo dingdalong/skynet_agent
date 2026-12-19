@@ -26,6 +26,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field reasoning llm.ReasoningBlock[]?
 ---@field replies table[]?
 ---@field compactions agent.CompactionBlock[]?
+---@field steers agent.SteerMessage[]?
 
 ---@class agent.session.AgentSession
 ---@field new fun(self: agent.session.AgentSession, owner: agent.App, model_id: string, existing_id: string?, cloud_project: string?): agent.session.AgentSession
@@ -163,6 +164,11 @@ function AgentSession.fit_message(original, budget)
             block.text = Tools.truncate_utf8(block.text, 64)
         end
     end
+    for _, steer in ipairs(msg.steers or {}) do
+        if type(steer.text) == "string" and #steer.text > 256 then
+            steer.text = Tools.truncate_utf8(steer.text, 256)
+        end
+    end
     size = encode_message_size(msg)
     if size <= budget then return msg, size end
 
@@ -177,6 +183,10 @@ function AgentSession.fit_message(original, budget)
     end
     while base_size > budget - 512 and type(msg.tool_calls) == "table" and #msg.tool_calls > 1 do
         table.remove(msg.tool_calls, 1)
+        base_size = encode_message_size(msg)
+    end
+    while base_size > budget - 512 and type(msg.steers) == "table" and #msg.steers > 1 do
+        table.remove(msg.steers, 1)
         base_size = encode_message_size(msg)
     end
     local text_budget = math.max(0, budget - base_size - 64)
@@ -365,6 +375,10 @@ function AgentSession:_build_snapshot(start, messages)
             messages = messages,
             run_id = self.run and self.run.id or "",
             cancelling = self.run and self.run.cancelled or false,
+            pending_question = self.run and self.run.pending_question
+                and table.deep_copy(self.run.pending_question) or nil,
+            pending_steers = self.run and #self.run.pending_steers > 0
+                and table.deep_copy(self.run.pending_steers) or nil,
         },
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
@@ -485,11 +499,54 @@ function AgentSession:finish_compaction(run, block, status, after_tokens, saved_
     self:_publish()
 end
 
+---@param run agent.Run
+---@param steer agent.SteerMessage
+function AgentSession:commit_steer(run, steer)
+    self:record("steer", {
+        run = run.id,
+        id = steer.id,
+        text = steer.text,
+        time = steer.created_at,
+        position = steer.position,
+    })
+    run.assistant.steers = run.assistant.steers or {}
+    run.assistant.steers[#run.assistant.steers + 1] = {
+        id = steer.id,
+        text = steer.text,
+        created_at = steer.created_at,
+        position = steer.position,
+    }
+    self.updated_at = steer.created_at
+    self:_publish()
+end
+
 ---@param args table
 ---@return table
 function AgentSession:send_message(args)
     if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
-    if self.run then return failure(error_code.server_busy, "该会话仍在生成", true) end
+    if self.run then
+        if self.run.cancelled then
+            return failure(error_code.server_busy, "正在停止当前任务，请稍候", true)
+        end
+        if self.run.pending_question then
+            return failure(error_code.server_busy, "请先回答上方问题，或停止当前任务", false)
+        end
+        local text = args.text
+        if not self.valid_text(text) then
+            return failure(error_code.invalid_param, "消息格式无效或内容过长")
+        end
+        local ok, err = self.run:enqueue_steer({
+            id = make_id("steer"),
+            text = text,
+            created_at = now_ms(),
+            position = 0,
+        })
+        if not ok then
+            return failure(error_code.server_busy, err or "排队插话已达上限，请等待当前步骤完成", true)
+        end
+        self:_publish()
+        return { ret = error_code.succ, chat_session = self:snapshot() }
+    end
     local provider = self.owner.model_provider
     if not provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
     if not Provider.contains(provider, self.model_id) then
@@ -531,6 +588,7 @@ function AgentSession:send_message(args)
         tool_calls = {},
         replies = {},
         compactions = {},
+        steers = {},
     }
     self.messages[#self.messages + 1] = run.assistant
     run.message_id = run.assistant.id
@@ -673,6 +731,8 @@ function AgentSession:_run_request(run, text)
             self:_on_reasoning(run, block, "")
         end
     end
+    run.pending_question = nil
+    run.pending_steers = {}
     self.updated_at = now_ms()
     local saved, save_error = pcall(self.record, self, "finish", {
         status = assistant.status,
@@ -695,6 +755,31 @@ end
 
 ---@param args table
 ---@return table
+function AgentSession:answer_question(args)
+    if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
+    if type(args.run_id) ~= "string" or args.run_id == "" or type(args.call_id) ~= "string" or args.call_id == "" then
+        return failure(error_code.invalid_param, "提问标识无效")
+    end
+    local run = self.run
+    if not run or run.id ~= args.run_id then
+        return failure(error_code.fail, "当前会话没有匹配的待回答问题")
+    end
+    if run.cancelled then
+        return failure(error_code.fail, "任务已停止")
+    end
+    local response
+    local ok, err = run:answer_question(args.call_id, args.answers, function()
+        self:_publish()
+        response = { ret = error_code.succ, chat_session = self:snapshot() }
+    end)
+    if not ok then
+        return failure(error_code.invalid_param, err or "回答内容无效")
+    end
+    return response or { ret = error_code.succ, chat_session = self:snapshot() }
+end
+
+---@param args table
+---@return table
 function AgentSession:cancel_run(args)
     if type(args.run_id) ~= "string" or args.run_id == "" then
         return failure(error_code.invalid_param, "生成任务 ID 无效")
@@ -702,6 +787,8 @@ function AgentSession:cancel_run(args)
     local run = self.run
     if run and run.id == args.run_id and not run.cancelled then
         run.cancelled = true
+        run.pending_question = nil
+        run.pending_steers = {}
         self:_publish()
         run:cancel()
     end

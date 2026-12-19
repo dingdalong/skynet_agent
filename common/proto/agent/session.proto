@@ -74,6 +74,25 @@ message AgentMessageCancelRes {
   ErrorInfo error = 3;
 }
 
+message QuestionAnswer {
+  string question_id = 1;
+  repeated string selected = 2;
+  string other_text = 3;
+}
+
+message AgentQuestionAnswerReq {
+  string session_id = 1;
+  string run_id = 2;
+  string call_id = 3;
+  repeated QuestionAnswer answers = 4;
+}
+
+message AgentQuestionAnswerRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  ChatSession chat_session = 3;
+}
+
 message AgentSessionUpdatedNtf {
   ChatSession chat_session = 1;
 }

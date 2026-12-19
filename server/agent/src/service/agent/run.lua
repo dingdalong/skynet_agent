@@ -1,9 +1,38 @@
 local class = require("class")
 
+local MAX_PENDING_STEERS = 5
+local MAX_OTHER_TEXT_BYTES = 4096
+
 ---@class agent.Error
 ---@field code string 可公开的结构化错误码
 ---@field message string 内部诊断说明（不直接写入外发日志）
 ---@field provider_code string? 经白名单校验的供应商错误码
+
+---@class agent.QuestionOption
+---@field label string
+---@field description string
+
+---@class agent.UserQuestion
+---@field id string
+---@field question string
+---@field multi_select boolean
+---@field options agent.QuestionOption[]
+
+---@class agent.PendingQuestion
+---@field run_id string
+---@field call_id string
+---@field questions agent.UserQuestion[]
+
+---@class agent.QuestionAnswer
+---@field question_id string
+---@field selected string[]
+---@field other_text string
+
+---@class agent.SteerMessage
+---@field id string
+---@field text string
+---@field created_at integer
+---@field position integer
 
 ---@class agent.Run
 ---@field new fun(self: agent.Run): agent.Run
@@ -20,7 +49,13 @@ local class = require("class")
 ---@field stage string 当前执行阶段，只用于服务端诊断
 ---@field message_position integer
 ---@field context_count integer?
+---@field pending_question agent.PendingQuestion?
+---@field question_waiter thread?
+---@field question_answers agent.QuestionAnswer[]?
+---@field pending_steers agent.SteerMessage[]
 local Run = class()
+
+Run.MAX_PENDING_STEERS = MAX_PENDING_STEERS
 
 ---结构化错误元表，保持模块级稳定引用以兼容热更新。
 Run.Error = {
@@ -104,10 +139,14 @@ function Run:ctor()
     self.id = nil
     self.session_id = nil
     self.message_id = nil
-    self.assistant = { reasoning = {}, tool_calls = {}, replies = {}, compactions = {} }
+    self.assistant = { reasoning = {}, tool_calls = {}, replies = {}, compactions = {}, steers = {} }
     self.owner = nil
     self.message_position = 0
     self.context_count = nil
+    self.pending_question = nil
+    self.question_waiter = nil
+    self.question_answers = nil
+    self.pending_steers = {}
 end
 
 ---@param stage string
@@ -122,12 +161,167 @@ function Run:next_position()
     return self.message_position
 end
 
+---@param call_id string
+---@param questions agent.UserQuestion[]
+---@return agent.QuestionAnswer[]?, string?
+function Run:wait_question(call_id, questions)
+    if self.cancelled then return nil, "任务已停止" end
+    self.stage = "wait_question"
+    self.pending_question = {
+        run_id = self.id or "",
+        call_id = call_id,
+        questions = table.deep_copy(questions),
+    }
+    self.question_answers = nil
+    self.question_waiter = coroutine.running()
+    if self.owner then self.owner:_publish() end
+    while not self.cancelled and self.question_answers == nil do
+        require("skynet").wait(self.question_waiter)
+    end
+    local answers = self.question_answers
+    self.pending_question = nil
+    self.question_waiter = nil
+    self.question_answers = nil
+    if self.cancelled or not answers then
+        return nil, "任务已停止"
+    end
+    return answers, nil
+end
+
+---@param raw_answers table
+---@param questions agent.UserQuestion[]
+---@return agent.QuestionAnswer[]?, string?
+local function validate_answers(raw_answers, questions)
+    if type(raw_answers) ~= "table" then
+        return nil, "回答内容无效"
+    end
+    local by_id = {}
+    for _, raw in ipairs(raw_answers) do
+        if type(raw) ~= "table" or type(raw.question_id) ~= "string" or raw.question_id == "" then
+            return nil, "回答缺少问题标识"
+        end
+        if by_id[raw.question_id] then
+            return nil, "问题回答重复: " .. raw.question_id
+        end
+        by_id[raw.question_id] = raw
+    end
+    local expected_count = 0
+    local normalized = {}
+    for _, question in ipairs(questions) do
+        expected_count = expected_count + 1
+        local raw = by_id[question.id]
+        if not raw then
+            return nil, "请完整回答所有问题"
+        end
+        local valid_labels = {}
+        for _, opt in ipairs(question.options) do
+            valid_labels[opt.label] = true
+        end
+        local selected = {}
+        local seen_selected = {}
+        if raw.selected ~= nil then
+            if type(raw.selected) ~= "table" then
+                return nil, "选项回答格式无效"
+            end
+            for _, label in ipairs(raw.selected) do
+                if type(label) ~= "string" or not valid_labels[label] then
+                    return nil, "包含无效的选项: " .. tostring(label)
+                end
+                if not seen_selected[label] then
+                    seen_selected[label] = true
+                    selected[#selected + 1] = label
+                end
+            end
+        end
+        if not question.multi_select and #selected > 1 then
+            return nil, "单选题只能选择一个选项"
+        end
+        local other_text = ""
+        if raw.other_text ~= nil then
+            if type(raw.other_text) ~= "string" or not utf8.len(raw.other_text) or raw.other_text:find("%z") then
+                return nil, "补充说明必须为有效 UTF-8 文本"
+            end
+            other_text = raw.other_text:match("^%s*(.-)%s*$") or ""
+            if #other_text > MAX_OTHER_TEXT_BYTES then
+                return nil, "补充说明过长"
+            end
+        end
+        if #selected == 0 and other_text == "" then
+            return nil, "请为每个问题至少选择一个选项或填写补充说明"
+        end
+        normalized[#normalized + 1] = {
+            question_id = question.id,
+            selected = selected,
+            other_text = other_text,
+        }
+    end
+    local actual_count = 0
+    for _ in pairs(by_id) do actual_count = actual_count + 1 end
+    if actual_count ~= expected_count then
+        return nil, "包含未知问题的回答"
+    end
+    return normalized, nil
+end
+
+---@param call_id string
+---@param raw_answers table
+---@param before_wake (fun())?
+---@return boolean, string?
+function Run:answer_question(call_id, raw_answers, before_wake)
+    if self.cancelled then return false, "任务已停止" end
+    local pending = self.pending_question
+    if not pending or pending.call_id ~= call_id then
+        return false, "当前没有待回答的匹配问题"
+    end
+    local normalized, err = validate_answers(raw_answers, pending.questions)
+    if not normalized then
+        return false, err
+    end
+    self.question_answers = normalized
+    self.pending_question = nil
+    local waiter = self.question_waiter
+    self.question_waiter = nil
+    if before_wake then before_wake() end
+    if waiter then require("skynet").wakeup(waiter) end
+    return true, nil
+end
+
+---@param steer agent.SteerMessage
+---@return boolean, string?
+function Run:enqueue_steer(steer)
+    if self.cancelled then return false, "正在停止当前任务，请稍候" end
+    if self.pending_question then return false, "请先回答上方问题，或停止当前任务" end
+    if #self.pending_steers >= MAX_PENDING_STEERS then
+        return false, "排队插话已达上限，请等待当前步骤完成"
+    end
+    self.pending_steers[#self.pending_steers + 1] = {
+        id = steer.id,
+        text = steer.text,
+        created_at = steer.created_at,
+        position = 0,
+    }
+    return true, nil
+end
+
+---@return agent.SteerMessage[]?
+function Run:drain_steers()
+    if #self.pending_steers == 0 then return nil end
+    local drained = self.pending_steers
+    self.pending_steers = {}
+    return drained
+end
+
 function Run:cancel()
     self.cancelled = true
+    self.pending_question = nil
+    self.pending_steers = {}
+    local waiter = self.question_waiter
+    self.question_waiter = nil
     local main, permission = self.llm_request, self.permission_request
     local ok = not main or main:cancel()
     if permission and not permission:cancel() then ok = false end
     for id, runtime in pairs(self.executions) do runtime:terminate(id) end
+    if waiter then require("skynet").wakeup(waiter) end
     self.close_error = main and main.close_error or permission and permission.close_error
     return ok
 end

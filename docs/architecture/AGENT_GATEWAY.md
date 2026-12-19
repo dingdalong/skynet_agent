@@ -215,7 +215,8 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 | ------------------------------------------------------ | ---------------------------------- |
 | `AgentSnapshotReq(cursor?)`                            | 按 192 KiB 真实编码预算分页返回用户设置、云端项目和会话摘要；未完时附带 `next_cursor` |
 | `AgentSessionHistoryReq(session_id, before?)` | 按时间从早到晚排列的一页消息 |
-| `AgentChatReq(session_id?, text, model_id?)`           | 接受确认和 `ChatSession`           |
+| `AgentChatReq(session_id?, text, model_id?)`           | 接受确认和 `ChatSession`（运行中且无待答问题时自动转为 `steer` 排队） |
+| `AgentQuestionAnswerReq(session_id, run_id, call_id, answers)` | 提交 `ask_user` 问答结果，唤醒当前任务并返回更新后的 `ChatSession` |
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 
@@ -230,9 +231,9 @@ WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身�
 为空时表示权限模型跟随会话选择，否则使用指定模型。
 
 `AgentChatReq.session_id` 缺省或空串时，先校验文本和模型参数，再创建会话并发送首条消息。
-非空但不存在的会话 ID 返回失败，不创建会话。`model_id` 仅在首次创建时生效。
-`AgentChatRes`、`AgentSessionModelSetRes` 与 `AgentSessionUpdatedNtf` 统一通过 `chat_session` 返回会话元数据和最近两条消息；若最近两条消息合计超过 192 KiB，自动降级为仅携带最近一条。
-`AgentSessionUpdatedNtf` 在开始生成、模型切换、上下文压缩状态变更、取消请求和最终完成时更新会话状态。
+非空但不存在的会话 ID 返回失败，不创建会话。`model_id` 仅在首次创建时生效。当目标会话已有活跃任务且未在取消或等待 `ask_user` 回答时，`AgentChatReq` 自动作为中途插话（`steer`）加入内存队列 `SessionState.pending_steers`（上限 5 条）并广播快照；待当前工具批次结束或模型无工具准备收尾前统一排空，写入持久化 `steer` 事件（带递增 `position`）、记录至 `ChatMessage.steers` 并向模型上下文尾部追加真实用户消息（`source = "user"`）。未注入的 `pending_steers` 仅存运行期内存，取消时清空，服务重启中断后提示用户重新发送。
+`AgentChatRes`、`AgentQuestionAnswerRes`、`AgentSessionModelSetRes` 与 `AgentSessionUpdatedNtf` 统一通过 `chat_session` 返回会话元数据和最近两条消息；若最近两条消息合计超过 192 KiB，自动降级为仅携带最近一条。
+`AgentSessionUpdatedNtf` 在开始生成、模型切换、提问挂起/作答、插话排队/注入、上下文压缩状态变更、取消请求和最终完成时更新会话状态。
 `AgentMessageDeltaNtf` 携带会话、任务、消息 ID、增量和递增会话版本。
 历史请求省略 `before` 或传 0 时返回最近一页。下一次传回本页的 `message_start`，读到 0 即达开头。
 每页最多 20 条，按 protobuf 编码后的真实字节以 192 KiB 为预算切页；单条工具展示记录限制在 32 KiB 以内，整条 `ChatMessage` 展示副本也严格受 192 KiB 预算约束（只裁剪展示副本，不影响模型历史）。消息状态分为生成中、完成、停止和失败。
@@ -278,7 +279,7 @@ Gateway 使用密码认证，限制密码尝试，并在服务端校验权限。
 内置工具在 `tools/buildin/` 中实现并返回模型可见的 `spec`、准备动作的 `prepare` 和执行动作的 `execute`，由 `agent.tools` 静态注册并校验；新增工具修改注册列表后随服务重启生效。
 会话共享工具注册表，各自持有工作目录、权限模型和服务端工具运行时（`agent.tools.runtime`），所有调用都经 `agent.tools` 检查权限。
 
-`read_file` 在工作区容器进程内逐级校验符号链接并按行读取普通文本文件，`find_files` 与 `grep_search` 在无网络 Landlock 沙盒中以参数数组直接调用 `rg`（ripgrep）完成工作区文件查找与代码搜索（`glob` 仅匹配文件名并交由 `rg` 原生过滤：正向用 `--type-add want:<glob> -t want`、`!` 开头用 `--glob=!<glob>`，自动去掉开头 `**/`，其余含 `/` 报错提示目录请用 `path`，始终遵守 `.git` 与 `.gitignore`；遍历期局部无权限子目录保留已获结果并标记 `partial`）；三者均免权限审查并声明 `supports_parallel`，同轮连续只读调用受并发上限节流后并发执行并按原始顺序落盘。`exec_command` 以非交互方式在隔离工作区容器中运行 bash（超时结束前台进程组并返回已有输出），`apply_patch` 在容器内直接处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页；写与执行类工具继续独占串行执行，若任一独占步骤失败或被拒绝，则跳过同轮剩余工具调用并将结果交回模型决策。
+`read_file` 在工作区容器进程内逐级校验符号链接并按行读取普通文本文件，`find_files` 与 `grep_search` 在无网络 Landlock 沙盒中以参数数组直接调用 `rg`（ripgrep）完成工作区文件查找与代码搜索（`glob` 仅匹配文件名并交由 `rg` 原生过滤：正向用 `--type-add want:<glob> -t want`、`!` 开头用 `--glob=!<glob>`，自动去掉开头 `**/`，其余含 `/` 报错提示目录请用 `path`，始终遵守 `.git` 与 `.gitignore`；遍历期局部无权限子目录保留已获结果并标记 `partial`）；三者均免权限审查并声明 `supports_parallel`，同轮连续只读调用受并发上限节流后并发执行并按原始顺序落盘。`ask_user` 独占串行且免权限审查，校验 1–4 题与每题 2–5 个选项后将工具状态置为 `waiting_user`、发布 `SessionState.pending_question` 并挂起协程等待 `AgentQuestionAnswerReq`，收到有效回答后将结构化结果交回模型续跑；取消或服务关闭立即唤醒协程释放资源。`exec_command` 以非交互方式在隔离工作区容器中运行 bash（超时结束前台进程组并返回已有输出），`apply_patch` 在容器内直接处理文本补丁，`browser` 在服务端隔离浏览器容器中通过 Playwright 操作和验收网页；写与执行类工具继续独占串行执行，若任一独占步骤失败或被拒绝，则跳过同轮剩余工具调用并将结果交回模型决策。
 `common/native/agent_runtime/` 是服务端与 macOS 宿主共用的 C 核心，统一补丁、文件访问与进程监督。
 平台层的两个 Lua 绑定位于 `server/platform_sdk/native/`，将文件和进程操作接入 Skynet。
 `process_launcher` 由 `server/platform_sdk` 构建并监督进程组，在控制连接关闭时终止子进程。C 变更需重新构建和重启。
@@ -309,7 +310,7 @@ Web 与原生核心均检查版本连续性，出现缺口重新获取当前会�
 `save_` 开头的阶段表示写入会话记录。原因保留结构化错误码和已校验的供应商错误码，
 省略原始响应、对话正文和项目路径。重试使用新的 run ID。
 
-助手消息按首次出现的顺序展示主模型的思考、正文片段、工具与上下文压缩分隔标记（`ChatMessage.compactions`）。位置在消息内递增，
+助手消息按首次出现的顺序展示主模型的思考、正文片段、工具、上下文压缩分隔标记（`ChatMessage.compactions`）与已注入中途插话（`ChatMessage.steers`）。位置在消息内递增，
 同一次模型响应发起的工具共享一个位置并折叠成组。工具状态更新沿用原位置。
 `AgentReasoningDeltaNtf.block.text` 为新增文本，
 终态通知可携带空文本；客户端按块身份追加，沿用会话 revision 去重和缺口恢复。

@@ -7,6 +7,8 @@ import {
     type Ref,
 } from "react";
 import {
+    Badge,
+    Button,
     ChatComposer,
     ChatComposerInput,
     ChatComposerDrawer,
@@ -16,17 +18,22 @@ import {
     Icon,
     IconButton,
     Text,
+    VStack,
     type ChatComposerInputHandle,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import { ArrowPathIcon, CpuChipIcon } from "@heroicons/react/24/outline";
 import { ProjectPicker } from "./ProjectPicker";
 import {
+    MAX_PENDING_STEERS,
     clampUtf8Bytes,
     creatingProject,
     draftProject,
+    isCancellingRun,
     isSending,
     messageBytesWarningThreshold,
+    pendingQuestion,
+    pendingSteers,
     resolveMaxMessageBytes,
     utf8ByteLength,
 } from "@skynet/agent-client/selectors";
@@ -88,13 +95,15 @@ export function Composer({
     }, [missingProject]);
     const sending = isSending(state, state.selectedId);
     const active = !!session?.session.run_id;
+    const currentQuestion = pendingQuestion(session);
+    const queuedSteers = pendingSteers(session);
+    const steerLimitReached = queuedSteers.length >= MAX_PENDING_STEERS;
     const pending = Object.values(state.connection.pending).filter(
         (item) => item.target === state.selectedId,
     );
     const cancelling =
         (active && stoppingRun === session.session.run_id) ||
-        session?.session.cancelling ||
-        pending.some((item) => item.name === "AgentMessageCancelReq");
+        isCancellingRun(state, state.selectedId);
     const changingModel = pending.find(
         (item) => item.name === "AgentSessionModelSetReq",
     );
@@ -106,19 +115,21 @@ export function Composer({
     const modelAvailable = state.models.some(
         (model) => model.id === (session?.model_id || state.defaultModelId),
     );
+    const canSteer =
+        active && !cancelling && !currentQuestion && !steerLimitReached;
     const canSend =
-        modelAvailable &&
         online &&
         !session?.read_only &&
         !session?.needs_workspace &&
         !state.syncing &&
         !sending &&
-        (!!session || (!!project && !creating)) &&
-        !active &&
         !!draft.trim() &&
-        draftBytes <= maxMessageBytes;
+        draftBytes <= maxMessageBytes &&
+        (active
+            ? canSteer
+            : modelAvailable && (!!session || (!!project && !creating)));
     const composerStatus =
-        online && !state.models.length
+        online && !state.models.length && !active
             ? {
                   type: "warning" as const,
                   message: "Agent 管理员尚未配置模型服务",
@@ -134,34 +145,44 @@ export function Composer({
                       message:
                           "原项目目录不可用，可在上方重建项目目录或新建会话。",
                   }
-                : missingProject && (projectHint || !!draft.trim())
+                : active && currentQuestion && !!draft.trim()
                   ? {
                         type: "warning" as const,
-                        message: creating
-                            ? "正在创建云端项目，请稍候…"
-                            : "请先在上方选择或新建云端项目，再发送消息。",
+                        message: "请先在上方问题卡片提交回答，或停止当前任务。",
                     }
-                  : draftBytes > maxMessageBytes
+                  : active && steerLimitReached
                     ? {
-                          type: "error" as const,
-                          message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                          type: "warning" as const,
+                          message: `排队插话已达上限（${MAX_PENDING_STEERS} 条），请等待当前步骤完成后继续发送。`,
                       }
-                    : overflowNotice === "paste"
+                    : missingProject && (projectHint || !!draft.trim())
                       ? {
                             type: "warning" as const,
-                            message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
+                            message: creating
+                                ? "正在创建云端项目，请稍候…"
+                                : "请先在上方选择或新建云端项目，再发送消息。",
                         }
-                      : overflowNotice === "clipped"
+                      : draftBytes > maxMessageBytes
                         ? {
-                              type: "warning" as const,
-                              message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                              type: "error" as const,
+                              message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                           }
-                        : draftBytes >= warningBytesThreshold
+                        : overflowNotice === "paste"
                           ? {
                                 type: "warning" as const,
-                                message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
                             }
-                          : undefined;
+                          : overflowNotice === "clipped"
+                            ? {
+                                  type: "warning" as const,
+                                  message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                              }
+                            : draftBytes >= warningBytesThreshold
+                              ? {
+                                    type: "warning" as const,
+                                    message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                }
+                              : undefined;
     const currentModelId =
         changingModel?.text || session?.model_id || state.defaultModelId;
     const currentModel = state.models.find(
@@ -272,6 +293,43 @@ export function Composer({
                             }
                         />
                     </ChatComposerDrawer>
+                ) : queuedSteers.length > 0 ? (
+                    <ChatComposerDrawer
+                        className="composer-drawer"
+                        data-pending-steers="true"
+                    >
+                        <VStack
+                            gap={1.5}
+                            width="100%"
+                            role="status"
+                            aria-live="polite"
+                        >
+                            <HStack gap={1.5} vAlign="center" wrap="wrap">
+                                <Badge
+                                    variant="info"
+                                    label={`待注入插话 ${queuedSteers.length}/${MAX_PENDING_STEERS}`}
+                                />
+                                <Text type="supporting" color="secondary">
+                                    当前步骤完成后自动并入任务
+                                </Text>
+                            </HStack>
+                            <VStack gap={0.5} width="100%">
+                                {queuedSteers.map((item, index) => (
+                                    <Text
+                                        key={
+                                            item.id ||
+                                            `${index}-${item.created_at}`
+                                        }
+                                        type="supporting"
+                                        color="primary"
+                                        maxLines={1}
+                                    >
+                                        {`${index + 1}. ${item.text.replace(/\s+/g, " ").trim()}`}
+                                    </Text>
+                                ))}
+                            </VStack>
+                        </VStack>
+                    </ChatComposerDrawer>
                 ) : undefined
             }
             onSubmit={submit}
@@ -293,9 +351,15 @@ export function Composer({
                             ? "当前会话为只读模式，请新建会话继续…"
                             : session?.needs_workspace
                               ? "请重建原项目目录或新建会话…"
-                              : active
-                                ? "任务进行中，可准备下一条消息…"
-                                : "描述你的任务…"
+                              : active && cancelling
+                                ? "正在停止当前任务…"
+                                : active && currentQuestion
+                                  ? "请先在上方问题卡片回答，或点击右侧停止任务…"
+                                  : active && steerLimitReached
+                                    ? "排队插话已达上限，请等待当前步骤消化…"
+                                    : active
+                                      ? "任务进行中，可直接输入中途插话，当前步骤完成后注入…"
+                                      : "描述你的任务…"
                     }
                     onChange={changeDraft}
                     onPaste={handlePaste}
@@ -422,9 +486,26 @@ export function Composer({
                     <Text type="supporting" color="secondary" role="status">
                         正在停止…
                     </Text>
+                ) : active && currentQuestion ? (
+                    <Text type="supporting" color="secondary" role="status">
+                        等待回答问题
+                    </Text>
+                ) : active ? (
+                    <Button
+                        label="发送插话"
+                        tooltip={
+                            steerLimitReached
+                                ? "排队插话已达上限"
+                                : "当前步骤完成后注入任务（Enter 发送）"
+                        }
+                        size="sm"
+                        variant={canSend ? "primary" : "secondary"}
+                        isLoading={sending}
+                        isDisabled={!canSend}
+                        onClick={submit}
+                    />
                 ) : wide &&
                   !coarsePointer &&
-                  !active &&
                   !session?.read_only &&
                   !session?.needs_workspace ? (
                     <Text type="supporting" color="secondary">

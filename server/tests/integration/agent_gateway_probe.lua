@@ -65,13 +65,20 @@ local function multi_user_flow(login)
     local project = a:cloud_project()
     support.equal(other:request("AgentChatReq", { text = "跨账号", cloud_project = project }).ret, 12)
     support.equal(b:request("AgentSnapshotReq").snapshot.projects[1].cloud_project, project)
-    local ack = a:request("AgentChatReq", { cloud_project = project, text = "[e2e:slow]" })
+    local ack = a:request("AgentChatReq", { cloud_project = project, text = "[e2e:stall]" })
     local session_id, run_id = ack.chat_session.session.id, ack.chat_session.session.run_id
     local started = b:wait_for(function(event)
         return event.name == "AgentSessionUpdatedNtf" and event.payload.chat_session.session.run_id == run_id
     end)
     support.equal(started.payload.chat_session.session.id, session_id)
-    support.equal(b:request("AgentChatReq", { session_id = session_id, text = "竞争" }).ret, 4)
+    local steered = b:request("AgentChatReq", { session_id = session_id, text = "插话1" })
+    support.equal(steered.ret, 1)
+    support.equal(steered.chat_session.session.run_id, run_id)
+    support.equal(#steered.chat_session.session.pending_steers, 1)
+    for i = 2, 5 do
+        support.equal(b:request("AgentChatReq", { session_id = session_id, text = "插话" .. i }).ret, 1)
+    end
+    support.equal(b:request("AgentChatReq", { session_id = session_id, text = "插话6" }).ret, 4)
     support.equal(other:request("AgentMessageCancelReq", { session_id = session_id, run_id = run_id }).ret, 2)
     support.equal(last(b:send_message(nil, "[e2e:success]")).status, enum.message_status.completed)
     support.equal(b:request("AgentMessageCancelReq", { session_id = session_id, run_id = run_id }).ret, 1)

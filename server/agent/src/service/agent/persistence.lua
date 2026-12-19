@@ -216,7 +216,8 @@ local function apply(s, state, kind, d)
             reasoning = {},
             replies = {},
             compactions = {},
-            error = { message = "服务中断，可发送消息继续" },
+            steers = {},
+            error = { message = "服务中断，可发送消息继续（如有尚未执行的排队插话请重新发送）" },
         }
         table.insert(s.messages, state.message)
         state.position, state.has_response = 0, false
@@ -327,6 +328,24 @@ local function apply(s, state, kind, d)
                 before_tokens = before_tokens,
                 after_tokens = after_tokens,
             }
+        elseif kind == "steer" then
+            settle(s, state)
+            assert(type(d.id) == "string" and d.id ~= "" and type(d.text) == "string" and d.text ~= "",
+                "无效的插话记录")
+            local position = message_position(state, math.tointeger(d.position))
+            msg.steers = msg.steers or {}
+            msg.steers[#msg.steers + 1] = {
+                id = d.id,
+                text = d.text,
+                created_at = math.tointeger(d.time) or s.updated_at,
+                position = position,
+            }
+            table.insert(s.saved_context, {
+                role = "user",
+                content = d.text,
+                source = "user",
+            })
+            s.updated_at = math.tointeger(d.time) or s.updated_at
         elseif kind == "finish" then
             assert(d.status == enum.message_status.completed or d.status == enum.message_status.cancelled or
                 d.status == enum.message_status.failed)

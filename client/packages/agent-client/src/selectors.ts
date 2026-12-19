@@ -1,6 +1,14 @@
-import type { AgentState, ChatMessage, ChatSession } from "./types";
+import type {
+    AgentState,
+    ChatMessage,
+    ChatSession,
+    PendingQuestion,
+    SteerMessage,
+} from "./types";
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 20_000;
+export const MAX_PENDING_STEERS = 5;
+export const MAX_QUESTION_OTHER_TEXT_BYTES = 4096;
 
 export function resolveMaxMessageBytes(
     state: Pick<AgentState, "maxMessageLength"> | undefined,
@@ -128,5 +136,36 @@ export function draftProject(state: AgentState): string {
 export function creatingProject(state: AgentState): boolean {
     return Object.values(state.connection.pending).some(
         (request) => request.name === "AgentCloudProjectCreateReq",
+    );
+}
+
+export function pendingQuestion(session?: ChatSession): PendingQuestion | null {
+    const pending = session?.session.pending_question;
+    if (!pending || !pending.call_id || !pending.questions?.length) return null;
+    return pending;
+}
+
+export function pendingSteers(session?: ChatSession): SteerMessage[] {
+    return session?.session.pending_steers ?? [];
+}
+
+export function isAnsweringQuestion(
+    state: AgentState,
+    target: string,
+): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name === "AgentQuestionAnswerReq" &&
+            request.target === target,
+    );
+}
+
+export function isCancellingRun(state: AgentState, target: string): boolean {
+    const session = state.sessions[target];
+    if (session?.session.cancelling) return true;
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name === "AgentMessageCancelReq" &&
+            request.target === target,
     );
 }

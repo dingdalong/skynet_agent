@@ -45,6 +45,32 @@ export interface CompactionBlock {
     before_tokens: number;
     after_tokens: number;
 }
+export interface QuestionOption {
+    label: string;
+    description: string;
+}
+export interface UserQuestion {
+    id: string;
+    question: string;
+    multi_select: boolean;
+    options: QuestionOption[];
+}
+export interface PendingQuestion {
+    run_id: string;
+    call_id: string;
+    questions: UserQuestion[];
+}
+export interface QuestionAnswer {
+    question_id: string;
+    selected: string[];
+    other_text: string;
+}
+export interface SteerMessage {
+    id: string;
+    text: string;
+    created_at: number;
+    position: number;
+}
 export interface ChatMessage {
     id: string;
     role: number;
@@ -58,6 +84,7 @@ export interface ChatMessage {
     reasoning: ReasoningBlock[];
     replies: ReplyBlock[];
     compactions?: CompactionBlock[];
+    steers?: SteerMessage[];
 }
 export interface ChatSession {
     cloud_project?: string;
@@ -73,6 +100,8 @@ export interface ChatSession {
         messages: ChatMessage[];
         run_id: string;
         cancelling: boolean;
+        pending_question?: PendingQuestion | null;
+        pending_steers?: SteerMessage[];
     };
     model_id: string;
     permission_model_id: string;
