@@ -169,13 +169,15 @@ daily_provider | probe agent_gateway_probe configure_models
 probe agent_gateway_probe live
 
 # 优雅停服验收：按 agent → sandbox-manager → gateway → app-center 顺序逐个删除 Pod，
-# 删除前挂后台日志流，校验 30 秒内退出、日志包含「清理完成 succeeded=true」且新 Pod 与整条链路恢复就绪。
+# 删除前挂后台日志流，校验在宽限期内退出、日志包含「清理完成 succeeded=true」且新 Pod 与整条链路恢复就绪。
 graceful_stop_pod() {
     comp=$1
     ns=$2
     selector=$3
     old_pod=$(kctl -n "$ns" get pods -l "$selector" -o jsonpath='{.items[0].metadata.name}')
     test -n "$old_pod" || { echo "找不到待停服的 ${comp} Pod (ns=${ns} selector=${selector})" >&2; exit 1; }
+    grace=$(kctl -n "$ns" get pod "$old_pod" -o jsonpath='{.spec.terminationGracePeriodSeconds}')
+    grace=${grace:-30}
     stop_log="$evidence/stop-${comp}.log"
     : >"$stop_log"
     kctl -n "$ns" logs -f "$old_pod" >"$stop_log" 2>&1 &
@@ -187,7 +189,7 @@ graceful_stop_pod() {
     done
     started=$(date +%s)
     delete_ok=1
-    kctl -n "$ns" delete pod "$old_pod" --wait=true --timeout=35s >/dev/null || delete_ok=0
+    kctl -n "$ns" delete pod "$old_pod" --wait=true --timeout=$((grace + 5))s >/dev/null || delete_ok=0
     ended=$(date +%s)
     elapsed=$((ended - started))
     wait_log=0
@@ -204,8 +206,8 @@ graceful_stop_pod() {
         tail -40 "$stop_log" >&2 || true
         exit 1
     fi
-    if [ "$elapsed" -ge 30 ]; then
-        echo "${comp} Pod (${old_pod}) 优雅停服耗时 ${elapsed}s >= 30s" >&2
+    if [ "$elapsed" -ge "$grace" ]; then
+        echo "${comp} Pod (${old_pod}) 优雅停服耗时 ${elapsed}s >= 宽限期 ${grace}s" >&2
         tail -40 "$stop_log" >&2 || true
         exit 1
     fi
