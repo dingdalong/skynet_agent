@@ -67,6 +67,19 @@ message AppCenterTestSlot {
   AppCenterDeploySummary deploy = 8;
   string updated_by = 9;
 }
+message AppCenterTestQuota {
+  uint32 max_memory_mib = 1;
+  bool allow_egress = 2;
+  bool allow_volume = 3;
+}
+message AppCenterTestQuotaPending {
+  string request_id = 1;
+  uint32 max_memory_mib = 2;
+  bool allow_egress = 3;
+  bool allow_volume = 4;
+  string applicant_user_id = 5;
+  string applicant_username = 6;
+}
 message AppCenterService {
   string app_id = 1;
   string name = 2;
@@ -85,6 +98,8 @@ message AppCenterService {
   string description = 15;
   bool is_app_admin = 16;
   bool created = 17;
+  AppCenterTestQuota test_quota = 18;
+  AppCenterTestQuotaPending pending_test_quota = 19;
 }
 message AppCenterCatalogEntry {
   string app_id = 1;
@@ -119,6 +134,15 @@ message AppCenterReviewCreateReq {
   bool approve = 3;
 }
 message AppCenterReviewCreateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+message AppCenterReviewTestQuotaReq {
+  string app_id = 1;
+  string request_id = 2;
+  bool approve = 3;
+}
+message AppCenterReviewTestQuotaRes {
   int32 ret = 1;
   ErrorInfo error = 2;
 }

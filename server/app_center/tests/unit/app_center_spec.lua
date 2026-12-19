@@ -494,7 +494,11 @@ describe("应用中心审批与写入边界", function()
                     calls[#calls + 1] = command .. ":" .. tostring(arg)
                     return error_code.succ, true
                 end,
-                call_timeout = function(_, _, command, _, _, doc)
+                call_timeout = function(_, target, command, _, arg2, doc)
+                    if target == 999 and command == "revoke_all_app_admins" then
+                        calls[#calls + 1] = "revoke_admins:" .. tostring(arg2)
+                        return error_code.succ, true
+                    end
                     if command == "replace_one" then persisted = doc end
                     return error_code.succ, 1
                 end,
@@ -637,6 +641,7 @@ describe("应用中心审批与写入边界", function()
             ["etc.cfg"] = config,
             log = { info = function() end, failure = function() end },
             rpc = {
+                call = function() return error_code.succ end,
                 call_no_timeout = function(_, command, arg)
                     calls[#calls + 1] = command .. ":" .. tostring(arg)
                     if command == "provision" then
@@ -644,7 +649,11 @@ describe("应用中心审批与写入边界", function()
                     end
                     return error_code.succ, true
                 end,
-                call_timeout = function(_, _, command, _, _, doc)
+                call_timeout = function(_, target, command, _, arg2, doc)
+                    if target == 999 and command == "revoke_all_app_admins" then
+                        calls[#calls + 1] = "revoke_admins:" .. tostring(arg2)
+                        return error_code.succ, true
+                    end
                     if command == "replace_one" then persisted = doc end
                     return error_code.succ, 1
                 end,
@@ -656,6 +665,7 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
         local center = require("app_center"):new()
         center.codec:init("app-center")
+        center.key, center.gateway = "cluster-k", 999
         center.apps["app-center"] = { enabled = true, version = "1.3.0" }
         center.documents.demo = {
             _id = "demo",
@@ -716,6 +726,7 @@ describe("应用中心审批与写入边界", function()
             "manage:remove",
             "revoke:app_" .. request_id,
             "drop_database:app_" .. request_id,
+            "revoke_admins:demo",
         }, calls)
         assert.is_nil(persisted.database)
         assert.is_nil(persisted.approved)
@@ -931,8 +942,11 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("platform", upgraded.last.reviewer)
     end)
 
-    it("立项幂等审批、build_ticket 防伪造与重放、双槽隔离及 test_scope 严格过滤", function()
+    it("立项幂等审批、build_ticket 防伪造与重放、双槽隔离、资源审批与彻底下架清理", function()
         local granted_admins = {}
+        local revoked_apps = {}
+        local managed_calls = {}
+        local packaged_deploy = { schema = "notes/schema.proto" }
         local user_admins = { ["u-admin"] = { is_center_admin = true, is_app_admin = true } }
         local persisted = {}
         local pinned = "registry.local/notes@sha256:" .. string.rep("7", 64)
@@ -948,10 +962,13 @@ describe("应用中心审批与写入边界", function()
                     return {
                         image_id = pinned,
                         client = { name = "Notes", version = "0.1.0", digest = test_digest },
-                        deploy = { schema = "notes/schema.proto" },
+                        deploy = table.deep_copy(packaged_deploy),
                     }
                 end,
-                manage = function() return { exit_code = 0 } end,
+                manage = function(app, action)
+                    managed_calls[#managed_calls + 1] = (app.slot or "prod") .. ":" .. action .. ":" .. app.app_id
+                    return { exit_code = 0 }
+                end,
                 start = function(_, app)
                     app.enabled, app.address, app.count = true, 55, 1
                 end,
@@ -1001,6 +1018,10 @@ describe("应用中心审批与写入边界", function()
                             granted_admins[#granted_admins + 1] = arg2 .. ":" .. arg3
                             user_admins[arg2] = user_admins[arg2] or {}
                             user_admins[arg2].is_app_admin = true
+                            return error_code.succ, true
+                        elseif command == "revoke_all_app_admins" then
+                            revoked_apps[#revoked_apps + 1] = arg2
+                            if user_admins["u-dev"] then user_admins["u-dev"].is_app_admin = false end
                             return error_code.succ, true
                         elseif command == "check_app_admin" then
                             local info = user_admins[arg2] or {}
@@ -1064,7 +1085,16 @@ describe("应用中心审批与写入边界", function()
         assert.is_false(denied_caller.ok)
         assert.is_truthy(denied_caller.error:find("仅平台应用"))
 
-        -- 3. 未立项应用幂等提交立项申请
+        -- 3. 未立项应用即使由超级管理员通过 Agent 发起也不自动批准，而是幂等提交立项申请
+        local admin_agent_issue = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "admin-draft",
+            name = "Admin Draft",
+            user_id = "u-admin",
+        })
+        assert.is_true(admin_agent_issue.ok)
+        assert.are.equal("pending_create", admin_agent_issue.status)
+        assert.is_falsy(center.documents["admin-draft"].created)
+
         local first_issue = center:platform_issue_build_ticket({}, "agent", agent_key, {
             app_id = "notes",
             name = "Notes",
@@ -1162,5 +1192,95 @@ describe("应用中心审批与写入边界", function()
         })
         assert.is_true(rel.ok)
         assert.are.equal(pinned, center.documents.notes.pending.image_id)
+
+        -- 9. 测试槽申请超出默认基线的资源（如出网+大内存+数据卷）必须进入 pending_test_quota，人工批准后才能启动
+        packaged_deploy = {
+            schema = "notes/schema.proto",
+            memory_mib = 1024,
+            egress = true,
+            volume_mount_path = "/data",
+        }
+        local quota_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "notes",
+            name = "Notes",
+            user_id = "u-dev",
+        })
+        assert.is_true(quota_ticket.ok)
+        assert.is_true(center:verify_build_ticket({}, center.key, quota_ticket.build_ticket, "notes").ok)
+        local blocked_quota = center:complete_build({}, center.key, quota_ticket.build_ticket, {
+            app_id = "notes",
+            build_id = quota_ticket.build_id,
+            image = "registry.local/notes:build-" .. quota_ticket.build_id,
+            image_id = pinned,
+            version = "0.2.0",
+            name = "Notes",
+        })
+        assert.is_true(blocked_quota.ok)
+        assert.are.equal("pending_test_quota", blocked_quota.status)
+        assert.is_truthy(center.documents.notes.pending_test_quota)
+        assert.are.equal(1024, center.documents.notes.pending_test_quota.max_memory_mib)
+        assert.is_true(center.documents.notes.pending_test_quota.allow_egress)
+        assert.is_true(center.documents.notes.pending_test_quota.allow_volume)
+
+        -- 管理员在应用中心批准测试资源额度申请
+        local approve_quota = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterReviewTestQuotaReq", {
+            app_id = "notes",
+            request_id = center.documents.notes.pending_test_quota.request_id,
+            approve = true,
+        })
+        assert.are.equal(error_code.succ, approve_quota.ret)
+        assert.is_nil(center.documents.notes.pending_test_quota)
+        assert.same({ max_memory_mib = 1024, allow_egress = true, allow_volume = true },
+            center.documents.notes.test_quota)
+
+        local after_quota_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "notes",
+            name = "Notes",
+            user_id = "u-dev",
+        })
+        assert.is_true(center:verify_build_ticket({}, center.key, after_quota_ticket.build_ticket, "notes").ok)
+        local after_quota_built = center:complete_build({}, center.key, after_quota_ticket.build_ticket, {
+            app_id = "notes",
+            build_id = after_quota_ticket.build_id,
+            image = "registry.local/notes:build-" .. after_quota_ticket.build_id,
+            image_id = pinned,
+            version = "0.2.0",
+            name = "Notes",
+        })
+        assert.is_true(after_quota_built.ok)
+        assert.are.equal("running", after_quota_built.status)
+
+        -- 10. 彻底下架应用时一并清理测试槽、立项状态、资源额度，并收回所有用户的该应用管理员权限
+        managed_calls = {}
+        local rm_res = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterRemoveReq", { app_id = "notes" })
+        assert.are.equal(error_code.succ, rm_res.ret)
+        assert.is_true(center.documents.notes.removed)
+        assert.is_nil(center.documents.notes.created)
+        assert.is_nil(center.documents.notes.test_slot)
+        assert.is_nil(center.documents.notes.test_quota)
+        assert.is_nil(center.test_apps.notes)
+        assert.same({ "notes" }, revoked_apps)
+        local saw_test_remove = false
+        for _, call in ipairs(managed_calls) do
+            if call == "test:remove:notes" then saw_test_remove = true end
+        end
+        assert.is_true(saw_test_remove)
+
+        -- 下架后原开发者不能直接重推测试槽，必须重新立项审批
+        local after_rm = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "notes",
+            name = "Notes",
+            user_id = "u-dev",
+        })
+        assert.is_true(after_rm.ok)
+        assert.are.equal("pending_create", after_rm.status)
     end)
 end)

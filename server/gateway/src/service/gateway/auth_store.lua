@@ -530,6 +530,15 @@ function AuthStore:_find_session_doc(hash)
     return doc and hydrate_session(doc) or nil, false
 end
 
+local function can_access_test_slot(permissions, app_id)
+    if type(permissions) ~= "table" then return false end
+    if permissions.system_role == "super_admin" then return true end
+    for _, granted in ipairs(permissions.app_admin_ids or {}) do
+        if granted == app_id or granted == "app-center" then return true end
+    end
+    return false
+end
+
 function AuthStore:_resume_token(raw_token, test_app_hash)
     local expired_msg = test_app_hash and "测试会话已失效，请回应用中心重新打开测试版" or "登录会话已过期，请重新登录"
     if not valid_token(raw_token) then
@@ -555,6 +564,11 @@ function AuthStore:_resume_token(raw_token, test_app_hash)
     if not doc or not ROLES[doc.system_role] then
         self:_revoke_session(session.id, session.identity.username)
         return failure("账号不存在或状态无效")
+    end
+    if type(session.test_scope) == "table"
+        and not can_access_test_slot(permission_snapshot(doc), session.test_scope.app_id) then
+        self:_revoke_session(session.id, session.identity.username)
+        return failure(expired_msg)
     end
     return {
         ret = error_code.succ,
@@ -598,6 +612,9 @@ function AuthStore:_redeem_test_ticket(raw_ticket, test_app_hash)
     local doc = db("find_one", ACCOUNT, { _id = entry.username, user_id = entry.user_id })
     if not doc or not ROLES[doc.system_role] then
         return failure("账号不存在或状态无效")
+    end
+    if not can_access_test_slot(permission_snapshot(doc), entry.app_id) then
+        return failure("应用管理权限已收回，测试链接已失效")
     end
     return self:_issue_session(doc, false, {
         app_id = entry.app_id,
@@ -669,6 +686,9 @@ function AuthStore:_open_connection(raw_token, test_app_hash)
             return failure(expired_msg)
         end
         self:_reconcile_permissions_locked(online.identity.username)
+        if self.sessions[session_id] ~= online then
+            return failure(expired_msg)
+        end
         online.count = online.count + 1
         return {
             ret = error_code.succ,
@@ -694,6 +714,12 @@ function AuthStore:_open_connection(raw_token, test_app_hash)
         self:_revoke_session(session.id, session.identity.username)
         return failure("账号不存在或状态无效")
     end
+    local permissions = permission_snapshot(account_doc)
+    if type(session.test_scope) == "table"
+        and not can_access_test_slot(permissions, session.test_scope.app_id) then
+        self:_revoke_session(session.id, session.identity.username)
+        return failure(expired_msg)
+    end
     self.dirty_permissions[session.identity.username] = nil
     if session.persistent and now - session.last_persisted_at >= TOUCH_MIN_INTERVAL_SECONDS then
         local next_expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
@@ -702,7 +728,7 @@ function AuthStore:_open_connection(raw_token, test_app_hash)
         session.last_persisted_at = now
         session.expires_at = math.max(session.expires_at, next_expires)
     end
-    session.permissions = permission_snapshot(account_doc)
+    session.permissions = permissions
     session.count = 1
     self.sessions[session_id] = session
     return {
@@ -853,6 +879,54 @@ function AuthStore:grant_app_admin(user_id, app_id)
     return result, detail
 end
 
+---内部集群 RPC：应用彻底下架时收回全部用户的该应用管理员权限，并关闭对应测试会话。
+---@param app_id string
+---@return boolean ok, string? err
+function AuthStore:revoke_all_app_admins(app_id)
+    if not Frame.valid_app(app_id) or Frame.is_reserved_app(app_id) then
+        return false, "应用 ID 无效"
+    end
+    local ok, result, detail = pcall(self.write_queue, function()
+        local affected = db("find", ACCOUNT, { app_admin_ids = app_id })
+        for _, target in ipairs(affected or {}) do
+            local err = apply_app(target, app_id, false)
+            if not err then
+                local written_ok, written = pcall(db, "replace_one", ACCOUNT, { _id = target._id }, target)
+                if not written_ok or written ~= 1 then
+                    self.dirty_permissions[target._id] = true
+                    return false, "应用管理员权限回收未确认，请重试"
+                end
+                self.dirty_permissions[target._id] = nil
+                self:_sync_permissions(target)
+            end
+        end
+        -- 即使已下架应用的测试会话属于超管，也一并吊销对应测试票据与测试会话。
+        for ticket_hash, item in pairs(self.test_tickets) do
+            if item.app_id == app_id then
+                self.test_tickets[ticket_hash] = nil
+            end
+        end
+        local doomed = {}
+        for sid, online in pairs(self.sessions) do
+            if type(online.test_scope) == "table" and online.test_scope.app_id == app_id then
+                doomed[#doomed + 1] = online
+            end
+        end
+        for _, online in ipairs(doomed) do
+            self.sessions[online.id] = nil
+            self.gateway:close_session_connections(online.identity.username, online.id, "应用已下架，测试会话已关闭")
+        end
+        pcall(db, "delete_user_session", { ["test_scope.app_id"] = app_id })
+        log.info("gateway.auth", "revoke_all_app_admins", "app_id=%s count=%d", app_id, #(affected or {}))
+        return true
+    end)
+    if not ok then
+        log.failure("gateway.auth", "revoke_all_app_admins app_id=" .. tostring(app_id), result)
+        return false, "回收应用管理员权限失败"
+    end
+    return result, detail
+end
+
 ---内部集群 RPC：查询指定用户的系统角色与目标应用管理员权限。
 ---@param user_id string
 ---@param app_id string?
@@ -932,10 +1006,25 @@ end
 
 function AuthStore:_sync_permissions(doc)
     local updated = permission_snapshot(doc)
+    local revoked_test_sessions = {}
     for _, online in pairs(self.sessions) do
         if online.identity.username == doc._id then
             online.permissions = updated
+            if type(online.test_scope) == "table"
+                and not can_access_test_slot(updated, online.test_scope.app_id) then
+                revoked_test_sessions[#revoked_test_sessions + 1] = online
+            end
         end
+    end
+    for ticket_hash, item in pairs(self.test_tickets) do
+        if item.user_id == doc.user_id and not can_access_test_slot(updated, item.app_id) then
+            self.test_tickets[ticket_hash] = nil
+        end
+    end
+    for _, online in ipairs(revoked_test_sessions) do
+        self.sessions[online.id] = nil
+        pcall(db, "delete_user_session", { _id = online.id })
+        self.gateway:close_session_connections(doc._id, online.id, "应用管理权限已收回，测试会话已失效")
     end
     self.gateway:apply_permissions(doc._id, updated)
 end

@@ -529,6 +529,9 @@ function AgentSession:send_message(args)
         if self.run.cancelled then
             return failure(error_code.server_busy, "正在停止当前任务，请稍候", true)
         end
+        if self.run.finalizing then
+            return failure(error_code.server_busy, "当前任务正在收尾，请稍候重新发送", true)
+        end
         if self.run.pending_question then
             return failure(error_code.server_busy, "请先回答上方问题，或停止当前任务", false)
         end
@@ -699,6 +702,8 @@ function AgentSession:_run_request(run, text)
         for _, reply in ipairs(assistant.replies) do chunks[#chunks + 1] = reply.text end
         assistant.content = table.concat(chunks)
     end
+    run.finalizing = true
+    local dropped_steers = #(run.pending_steers or {})
     local terminal_block_status
     if run.cancelled then
         assistant.status = enum.message_status.cancelled
@@ -709,9 +714,14 @@ function AgentSession:_run_request(run, text)
         assistant.status = enum.message_status.failed
         assistant.ret = error_code.call_fail
         local is_overflow = Run.is_error(failure_err) and failure_err.code == "context_length_exceeded"
-        assistant.error = is_overflow
-            and { message = "上下文已超出当前模型窗口，请新开会话或切换到更大窗口的模型", retryable = true }
-            or { message = "对话请求失败，请稍后重试", retryable = true }
+        local base_message = is_overflow
+            and "上下文已超出当前模型窗口，请新开会话或切换到更大窗口的模型"
+            or "对话请求失败，请稍后重试"
+        if dropped_steers > 0 then
+            base_message = base_message
+                .. string.format("（另有 %d 条排队插话未执行，请重新发送）", dropped_steers)
+        end
+        assistant.error = { message = base_message, retryable = true }
         terminal_block_status = "failed"
     else
         assistant.status = enum.message_status.completed

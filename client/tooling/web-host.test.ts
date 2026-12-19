@@ -6,6 +6,7 @@ import { encodePacket } from "@skynet/app-sdk/platform";
 import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
 import {
     appPresentation,
+    catalogPresentation,
     overlayClipPath,
 } from "../apps/host/web/app-presentation";
 import { toolbarItems } from "../apps/host/web/surface-toolbar";
@@ -77,8 +78,8 @@ describe("browser runtime and presentation", () => {
             html.indexOf("./app.js"),
         );
 
-        const hostileCatalog = appPresentation(
-            '<!doctype html><!-- <head> --><title><head></title><html><body><img alt="icon.png" src="icon.png"><script src="./app.js"></script></body></html>',
+        const hostileCatalog = catalogPresentation(
+            '<!doctype html><!-- <head> --><title><head></title><html><body><img alt="icon.png" src="icon.png"><script src="./app.js"></script><script>alert(1)</script></body></html>',
             "cat-1",
             {
                 appId: "memo",
@@ -95,7 +96,6 @@ describe("browser runtime and presentation", () => {
             },
             "http://127.0.0.1:18788",
             "body{color:red}</STYLE><script>alert(1)</script>",
-            "catalog",
             {
                 "app.js": {
                     type: "text/javascript",
@@ -107,17 +107,12 @@ describe("browser runtime and presentation", () => {
                 },
             },
         );
-        expect(
-            hostileCatalog.startsWith(
-                '<!doctype html><head><meta http-equiv="Content-Security-Policy"',
-            ),
-        ).toBe(true);
-        expect(hostileCatalog.indexOf("Content-Security-Policy")).toBeLessThan(
-            hostileCatalog.indexOf("<!-- <head> -->"),
-        );
-        expect(hostileCatalog).not.toContain("</STYLE>");
-        expect(hostileCatalog).toContain("<\\/style>");
-        expect(hostileCatalog).toContain(
+        expect(hostileCatalog.presentationId).toBe("cat-1");
+        expect(hostileCatalog.scripts).toEqual([
+            Buffer.from("console.log(1)").toString("base64"),
+        ]);
+        expect(hostileCatalog.html).not.toContain("<script");
+        expect(hostileCatalog.html).toContain(
             'alt="icon.png" src="data:image/png;base64,',
         );
         expect(toolbarItems("agent", [{ id: "new", label: "新建" }])).toEqual([
@@ -196,12 +191,12 @@ describe("browser runtime and presentation", () => {
         expect(styledHtml).toContain("body { color: inherit; }");
     });
 
-    it("applies strict per-render nonce CSP for catalog apps without signing inline or external scripts", () => {
+    it("extracts only verified package JS assets and strips untrusted scripts, base, and CSP metas for isolated catalog frames", () => {
         const source =
-            '<!doctype html><html><head><base href="https://evil.test/"><link rel="stylesheet" crossorigin href="./assets/style.css"><script defer crossorigin src="./assets/index.js"></script><script>alert(1)</script><script src="https://evil.test/x.js"></script></head><body><img src="./assets/logo.png"></body></html>';
+            '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src *"><base href="https://evil.test/"><link rel="stylesheet" crossorigin href="./assets/style.css"><script defer crossorigin src="./assets/index.js"></script><script>alert(1)</script><script src="https://evil.test/x.js"></script></head><body><img src="./assets/logo.png"></body></html>';
         const jsBase64 = Buffer.from("console.log('ok');").toString("base64");
         const pngBase64 = Buffer.from([137, 80, 78, 71]).toString("base64");
-        const html = appPresentation(
+        const payload = catalogPresentation(
             source,
             "cat-1",
             {
@@ -219,7 +214,6 @@ describe("browser runtime and presentation", () => {
             },
             "http://skynet-18788.localhost:18788",
             "body { background: transparent; }",
-            "catalog",
             {
                 "assets/index.js": {
                     type: "text/javascript; charset=utf-8",
@@ -235,50 +229,18 @@ describe("browser runtime and presentation", () => {
                 },
             },
         );
-        const nonceMatch = html.match(/script-src 'nonce-([^']+)'/);
-        expect(nonceMatch).not.toBeNull();
-        const nonce = nonceMatch![1];
-        expect(html).toContain("base-uri 'none'");
-        expect(html).toContain("connect-src 'none'");
-        expect(html).not.toContain("<base href=");
-        expect(html).not.toContain("assets/style.css");
-        expect(html).toContain(
-            `<script defer nonce="${nonce}" src="data:text/javascript;base64,${jsBase64}"></script>`,
+        expect(payload.scripts).toEqual([jsBase64]);
+        expect(payload.styles).toBe("body { background: transparent; }");
+        expect(payload.html).not.toContain("Content-Security-Policy");
+        expect(payload.html).not.toContain("<base href=");
+        expect(payload.html).not.toContain("assets/style.css");
+        // All inline, external, and extracted script tags are stripped from HTML payload.
+        expect(payload.html).not.toContain("<script");
+        expect(payload.html).not.toContain("alert(1)");
+        expect(payload.html).not.toContain("evil.test/x.js");
+        expect(payload.html).toContain(
+            `src="data:image/png;base64,${pngBase64}"`,
         );
-        expect(html).toContain(
-            `<script nonce="${nonce}" src="http://skynet-18788.localhost:18788/app-bootstrap.js"></script>`,
-        );
-        // Untrusted inline and external scripts MUST NOT receive the nonce.
-        expect(html).toContain("<script>alert(1)</script>");
-        expect(html).toContain(
-            '<script src="https://evil.test/x.js"></script>',
-        );
-        expect(html).toContain(`src="data:image/png;base64,${pngBase64}"`);
-
-        // Catalog HTML omitting explicit <head> is still wrapped cleanly.
-        const minimal = appPresentation(
-            "<!doctype html><title>日历</title>",
-            "cat-2",
-            {
-                appId: "calendar",
-                state: null,
-                revision: 1,
-                generation: 1,
-                apps: [],
-                error: null,
-                preferences: {
-                    appearance: "system",
-                    wallpaper: "coast",
-                    reduceMotion: false,
-                },
-            },
-            "http://skynet-18788.localhost:18788",
-            "",
-            "catalog",
-            {},
-        );
-        expect(minimal).toContain("<head><meta http-equiv=");
-        expect(minimal).toContain("</head><title>日历</title>");
     });
 
     it("clips non-top-layer overlays in the owning pane without clipping the modal", () => {

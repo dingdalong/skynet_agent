@@ -77,6 +77,21 @@ export interface TestSlot {
     updated_by?: string;
 }
 
+export interface TestQuota {
+    max_memory_mib: number;
+    allow_egress: boolean;
+    allow_volume: boolean;
+}
+
+export interface TestQuotaPending {
+    request_id: string;
+    max_memory_mib: number;
+    allow_egress: boolean;
+    allow_volume: boolean;
+    applicant_user_id: string;
+    applicant_username: string;
+}
+
 export interface Service {
     app_id: string;
     name: string;
@@ -90,6 +105,8 @@ export interface Service {
     pending?: ServiceVersion;
     pending_create?: CreatePending;
     test_slot?: TestSlot;
+    test_quota?: TestQuota;
+    pending_test_quota?: TestQuotaPending;
     last?: ServiceVersion;
     desired: boolean;
     can_set_enabled: boolean;
@@ -474,6 +491,20 @@ export function serviceStatusMeta(service: Service): ServiceStatusMeta {
             toggleLabel,
         };
     }
+    if (service.pending_test_quota && !service.approved) {
+        return {
+            label: "资源待审",
+            description: "测试槽超出默认资源基线，等待应用中心管理员批准。",
+            badgeVariant: "warning",
+            dotVariant: "warning",
+            pulsing: false,
+            failed: false,
+            changing: false,
+            attention: false,
+            nextEnabled,
+            toggleLabel,
+        };
+    }
     if (service.test_slot && !service.approved) {
         return {
             label: service.test_slot.enabled ? "测试中" : "测试槽待就绪",
@@ -511,7 +542,12 @@ export function summarizeServices(services: Service[]): ServiceSummary {
         const status = serviceStatusMeta(service);
         if (service.enabled) running += 1;
         else stopped += 1;
-        if (service.pending || service.pending_create) pending += 1;
+        if (
+            service.pending ||
+            service.pending_create ||
+            service.pending_test_quota
+        )
+            pending += 1;
         if (status.attention) attention += 1;
     }
     return {
@@ -531,7 +567,12 @@ export function filterServices(
     const tokens = tokenizeQuery(query);
     return services.filter((service) => {
         const status = serviceStatusMeta(service);
-        if (filter === "pending" && !service.pending && !service.pending_create)
+        if (
+            filter === "pending" &&
+            !service.pending &&
+            !service.pending_create &&
+            !service.pending_test_quota
+        )
             return false;
         if (filter === "running" && !service.enabled) return false;
         if (filter === "stopped" && service.enabled) return false;
@@ -546,6 +587,7 @@ export function filterServices(
             service.pending?.image,
             service.pending_create?.name,
             service.pending_create?.applicant_username,
+            service.pending_test_quota?.applicant_username,
             service.test_slot?.image,
             service.last?.reviewer,
             service.last?.image,

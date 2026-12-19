@@ -35,8 +35,25 @@ local function valid_description(desc)
     return len and len <= 256 and not desc:find("%c")
 end
 
+local DEFAULT_TEST_QUOTA = {
+    max_memory_mib = 512,
+    allow_egress = false,
+    allow_volume = false,
+}
+
+function AppCatalog.effective_test_quota(doc)
+    local q = type(doc) == "table" and type(doc.test_quota) == "table" and doc.test_quota or nil
+    local max_mem = q and math.tointeger(q.max_memory_mib) or DEFAULT_TEST_QUOTA.max_memory_mib
+    if not max_mem or max_mem < 64 then max_mem = DEFAULT_TEST_QUOTA.max_memory_mib end
+    return {
+        max_memory_mib = max_mem,
+        allow_egress = q and q.allow_egress == true or false,
+        allow_volume = q and q.allow_volume == true or false,
+    }
+end
+
 function AppCatalog.is_created(doc)
-    return type(doc) == "table" and (doc.created == true or doc.approved ~= nil)
+    return type(doc) == "table" and not doc.removed and (doc.created == true or doc.approved ~= nil)
 end
 
 function AppCatalog.prune_packages(center, id)
@@ -109,7 +126,17 @@ function AppCatalog.purge_database(center, id)
         if drop_code ~= error_code.succ then retryable_error("应用数据库删除未完成，请重试") end
         doc.database = nil
     end
+    if doc.test_database then
+        local revoke_code = rpc.call_no_timeout(".database", "revoke", doc.test_database.name)
+        if revoke_code ~= error_code.succ then retryable_error("测试库账号撤销未完成，请重试") end
+        local drop_code = rpc.call_no_timeout(".database", "drop_database", doc.test_database.name)
+        if drop_code ~= error_code.succ then retryable_error("测试库删除未完成，请重试") end
+        doc.test_database = nil
+    end
     doc.approved, doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil, nil
+    doc.created, doc.creator_user_id, doc.creator_username = nil, nil, nil
+    doc.test_slot, doc.test_desired, doc.test_registration_key = nil, nil, nil
+    doc.test_quota, doc.pending_test_quota = nil, nil
     save(center, doc)
 end
 
@@ -405,13 +432,105 @@ function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn)
     save(center, doc)
 end
 
+---检查测试槽部署清单是否超出已批准测试资源额度；超出时幂等登记待审额度申请并返回待审状态。
+---@param center app_center.Service
+---@param id string
+---@param deploy table?
+---@param actor { user_id?: string, username?: string }?
+---@return table? pending_quota
+function AppCatalog.check_or_request_test_quota(center, id, deploy, actor)
+    local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
+    assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
+    local quota = AppCatalog.effective_test_quota(doc)
+    local req_mem = (type(deploy) == "table" and math.tointeger(deploy.memory_mib)) or 512
+    local req_egress = type(deploy) == "table" and deploy.egress == true
+    local req_vol = type(deploy) == "table" and type(deploy.volume_mount_path) == "string"
+        and deploy.volume_mount_path ~= ""
+    if req_mem <= quota.max_memory_mib
+        and (not req_egress or quota.allow_egress)
+        and (not req_vol or quota.allow_volume) then
+        return nil
+    end
+    local desired = {
+        max_memory_mib = math.max(quota.max_memory_mib, req_mem),
+        allow_egress = quota.allow_egress or req_egress,
+        allow_volume = quota.allow_volume or req_vol,
+    }
+    local existing = doc.pending_test_quota
+    if type(existing) == "table"
+        and existing.max_memory_mib == desired.max_memory_mib
+        and (existing.allow_egress == true) == desired.allow_egress
+        and (existing.allow_volume == true) == desired.allow_volume then
+        return {
+            status = "pending_test_quota",
+            request_id = existing.request_id,
+            requested = desired,
+            approved = quota,
+        }
+    end
+    local request_id = crypto.random_hex(16)
+    doc.pending_test_quota = {
+        request_id = request_id,
+        max_memory_mib = desired.max_memory_mib,
+        allow_egress = desired.allow_egress,
+        allow_volume = desired.allow_volume,
+        applicant_user_id = type(actor) == "table" and actor.user_id or "",
+        applicant_username = type(actor) == "table" and actor.username or "",
+    }
+    save(center, doc)
+    return {
+        status = "pending_test_quota",
+        request_id = request_id,
+        requested = desired,
+        approved = quota,
+    }
+end
+
+---应用中心管理员审批测试槽资源额度申请。
+---@param center app_center.Service
+---@param id string
+---@param args { request_id: string, approve: boolean }
+---@param reviewer string
+function AppCatalog.review_test_quota(center, id, args, reviewer)
+    local doc = table.deep_copy(assert(center.documents[id], "未找到资源申请"))
+    local pending = doc.pending_test_quota
+    local accepted = args.approve == true
+    if not pending then
+        if doc.last_test_quota and doc.last_test_quota.request_id == args.request_id then
+            assert(doc.last_test_quota.accepted == accepted, "该资源申请已完成审批")
+            return
+        end
+        error("待审测试资源申请已变更", 0)
+    end
+    assert(pending.request_id == args.request_id, "待审测试资源申请已变更")
+    if accepted then
+        local cur = AppCatalog.effective_test_quota(doc)
+        doc.test_quota = {
+            max_memory_mib = math.max(cur.max_memory_mib, pending.max_memory_mib or 512),
+            allow_egress = cur.allow_egress or (pending.allow_egress == true),
+            allow_volume = cur.allow_volume or (pending.allow_volume == true),
+        }
+    end
+    doc.last_test_quota = {
+        request_id = pending.request_id,
+        accepted = accepted,
+        reviewer = reviewer,
+        max_memory_mib = pending.max_memory_mib,
+        allow_egress = pending.allow_egress == true,
+        allow_volume = pending.allow_volume == true,
+    }
+    doc.pending_test_quota = nil
+    save(center, doc)
+end
+
 ---应用来自 app-builder 的不可变 @sha256 测试构建，隔离初始化测试库与测试包，绝不触碰正式槽。
 ---@param center app_center.Service
 ---@param id string
 ---@param report table
 ---@param packaged table
----@param opts { reset?: boolean, updated_by?: string }?
----@return table
+---@param opts { reset?: boolean, updated_by?: string, user_id?: string }?
+---@return table? slot
+---@return table? pending_quota
 function AppCatalog.apply_test_build(center, id, report, packaged, opts)
     assert(not AppCatalog.is_platform_app(id), "平台内置应用不可部署测试槽")
     local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
@@ -424,6 +543,13 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
     local client = packaged.client and table.deep_copy(packaged.client) or nil
     local deploy = packaged.deploy and table.deep_copy(packaged.deploy) or nil
     assert(not (type(deploy) == "table" and deploy.sandboxes ~= nil), "业务应用禁止声明 sandboxes")
+    local pending_quota = AppCatalog.check_or_request_test_quota(center, id, deploy, {
+        user_id = type(opts) == "table" and opts.user_id or "",
+        username = type(opts) == "table" and opts.updated_by or "",
+    })
+    if pending_quota then
+        return nil, pending_quota
+    end
     local name = (type(report.name) == "string" and report.name ~= "" and report.name)
         or (client and client.name)
         or doc.name
@@ -603,10 +729,22 @@ end
 function AppCatalog.remove(center, id)
     local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
     if doc.removed then return end
-    assert(doc.approved, "应用尚未批准")
-    doc.removed, doc.desired, doc.pending = true, false, nil
+    assert(doc.approved or doc.created or doc.test_slot, "应用尚未批准或立项")
+    doc.removed, doc.desired, doc.pending, doc.pending_create = true, false, nil, nil
+    doc.created, doc.creator_user_id, doc.creator_username = nil, nil, nil
+    doc.test_desired = false
+    doc.test_quota, doc.pending_test_quota = nil, nil
+    doc.revoke_admins_pending = true
     doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil
     save(center, doc)
+end
+
+function AppCatalog.clear_revoke_admins_pending(center, id)
+    local doc = center.documents[id]
+    if not doc or not doc.revoke_admins_pending then return end
+    local copy = table.deep_copy(doc)
+    copy.revoke_admins_pending = nil
+    save(center, copy)
 end
 
 function AppCatalog.can_set_enabled(doc)

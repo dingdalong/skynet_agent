@@ -365,7 +365,7 @@ function AppCenter() {
             id: service.app_id,
             title: "下架「" + serviceDisplayName(service) + "」？",
             label: "彻底下架",
-            detail: "将停止并删除服务容器，同时彻底删除专属数据库、私有数据卷及已保存的运行参数（含密钥），且无法恢复。客户端包将不再分发。",
+            detail: "将停止并删除正式版与测试槽容器，彻底删除专属数据库、私有数据卷及已保存的运行参数（含密钥），并收回该应用的立项状态与管理员权限，且无法恢复。客户端包将不再分发。",
             destructive: true,
             run: serviceRequest(service, "remove"),
         });
@@ -381,6 +381,19 @@ function AppCenter() {
             }),
             "remote",
             accept ? "已批准立项申请并授予初始应用管理员" : "已拒绝立项申请",
+        );
+    }
+
+    function reviewTestQuota(service: Service, accept: boolean) {
+        if (!service.pending_test_quota?.request_id) return;
+        void perform(
+            service.app_id,
+            serviceRequest(service, "reviewTestQuota", {
+                request_id: service.pending_test_quota.request_id,
+                approve: accept,
+            }),
+            "remote",
+            accept ? "已批准测试资源额度申请" : "已拒绝测试资源额度申请",
         );
     }
 
@@ -445,7 +458,10 @@ function AppCenter() {
     }
 
     const pendingCount = services.filter(
-        (service) => service.pending || service.pending_create,
+        (service) =>
+            service.pending ||
+            service.pending_create ||
+            service.pending_test_quota,
     ).length;
     const packageAction = (item: StoreApp) => (
         <StoreActionButton
@@ -642,6 +658,7 @@ function AppCenter() {
                                         onToggle={toggle}
                                         onReview={review}
                                         onReviewCreate={reviewCreate}
+                                        onReviewTestQuota={reviewTestQuota}
                                         onRemove={removeService}
                                         onClear={() => {
                                             setQuery("");
@@ -662,6 +679,7 @@ function AppCenter() {
                     onToggleEnabled={toggle}
                     onReview={review}
                     onReviewCreate={reviewCreate}
+                    onReviewTestQuota={reviewTestQuota}
                     onOpenTest={openTest}
                     onRemoveTest={removeTest}
                     onSaveSettings={saveSettings}

@@ -286,6 +286,7 @@ export function ServiceDetailDrawer({
     onToggleEnabled,
     onReview,
     onReviewCreate,
+    onReviewTestQuota,
     onOpenTest,
     onRemoveTest,
     onSaveSettings,
@@ -303,6 +304,7 @@ export function ServiceDetailDrawer({
         settings?: SettingInput[],
     ) => void;
     onReviewCreate: (service: Service, approve: boolean) => void;
+    onReviewTestQuota: (service: Service, approve: boolean) => void;
     onOpenTest: (service: Service, asAdmin: boolean) => void;
     onRemoveTest: (service: Service) => void;
     onSaveSettings: (service: Service, settings: SettingInput[]) => void;
@@ -491,6 +493,98 @@ export function ServiceDetailDrawer({
                                     </Card>
                                 )}
 
+                                {active.pending_test_quota && (
+                                    <Card variant="muted" padding={4}>
+                                        <VStack gap={3}>
+                                            <HStack
+                                                hAlign="between"
+                                                vAlign="center"
+                                                gap={2}
+                                                wrap="wrap"
+                                            >
+                                                <Heading level={3}>
+                                                    测试槽资源额度申请
+                                                </Heading>
+                                                <Badge
+                                                    variant="warning"
+                                                    label="待审批"
+                                                />
+                                            </HStack>
+                                            <MetadataList data-selectable="true">
+                                                <MetadataListItem label="申请人">
+                                                    {active.pending_test_quota
+                                                        .applicant_username ||
+                                                        "—"}
+                                                </MetadataListItem>
+                                                <MetadataListItem label="申请内存上限">
+                                                    <Text hasTabularNumbers>
+                                                        {formatMemoryMiB(
+                                                            active
+                                                                .pending_test_quota
+                                                                .max_memory_mib,
+                                                        )}
+                                                    </Text>
+                                                </MetadataListItem>
+                                                <MetadataListItem label="申请外部网络">
+                                                    {active.pending_test_quota
+                                                        .allow_egress
+                                                        ? "允许出网"
+                                                        : "禁止出网"}
+                                                </MetadataListItem>
+                                                <MetadataListItem label="申请数据卷">
+                                                    {active.pending_test_quota
+                                                        .allow_volume
+                                                        ? "允许持久化数据卷"
+                                                        : "无"}
+                                                </MetadataListItem>
+                                                {active.test_quota && (
+                                                    <MetadataListItem label="当前已批准额度">
+                                                        {`${formatMemoryMiB(active.test_quota.max_memory_mib)} · ${active.test_quota.allow_egress ? "允许出网" : "禁止出网"} · ${active.test_quota.allow_volume ? "允许数据卷" : "无数据卷"}`}
+                                                    </MetadataListItem>
+                                                )}
+                                                <MetadataListItem label="申请编号">
+                                                    <CopyableValue
+                                                        value={
+                                                            active
+                                                                .pending_test_quota
+                                                                .request_id
+                                                        }
+                                                        copyLabel="申请编号"
+                                                        toastLabel="申请编号"
+                                                    />
+                                                </MetadataListItem>
+                                            </MetadataList>
+                                            {administrator && (
+                                                <HStack gap={2} hAlign="end">
+                                                    <Button
+                                                        label="拒绝资源"
+                                                        variant="secondary"
+                                                        isDisabled={busy}
+                                                        onClick={() =>
+                                                            onReviewTestQuota(
+                                                                active,
+                                                                false,
+                                                            )
+                                                        }
+                                                    />
+                                                    <Button
+                                                        label="批准资源申请"
+                                                        variant="primary"
+                                                        isLoading={busy}
+                                                        isDisabled={busy}
+                                                        onClick={() =>
+                                                            onReviewTestQuota(
+                                                                active,
+                                                                true,
+                                                            )
+                                                        }
+                                                    />
+                                                </HStack>
+                                            )}
+                                        </VStack>
+                                    </Card>
+                                )}
+
                                 {active.test_slot && (
                                     <Card variant="muted" padding={4}>
                                         <VStack gap={3} width="100%">
@@ -560,6 +654,11 @@ export function ServiceDetailDrawer({
                                                             active.test_slot
                                                                 .updated_by
                                                         }
+                                                    </MetadataListItem>
+                                                )}
+                                                {active.test_quota && (
+                                                    <MetadataListItem label="已批测试资源额度">
+                                                        {`${formatMemoryMiB(active.test_quota.max_memory_mib)} · ${active.test_quota.allow_egress ? "允许出网" : "禁止出网"} · ${active.test_quota.allow_volume ? "允许数据卷" : "无数据卷"}`}
                                                     </MetadataListItem>
                                                 )}
                                                 <DeployInfo
@@ -1083,16 +1182,21 @@ export function ServiceDetailDrawer({
                                                 }
                                             />
                                         )}
-                                    {administrator && active.approved && (
-                                        <Button
-                                            label="下架"
-                                            variant="destructive"
-                                            isDisabled={busy || status.changing}
-                                            onClick={() =>
-                                                onRequestRemove(active)
-                                            }
-                                        />
-                                    )}
+                                    {administrator &&
+                                        (active.approved ||
+                                            active.created ||
+                                            active.test_slot) && (
+                                            <Button
+                                                label="下架"
+                                                variant="destructive"
+                                                isDisabled={
+                                                    busy || status.changing
+                                                }
+                                                onClick={() =>
+                                                    onRequestRemove(active)
+                                                }
+                                            />
+                                        )}
                                 </HStack>
                                 <Button
                                     label="关闭"

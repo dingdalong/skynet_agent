@@ -177,6 +177,19 @@
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
+                "AppCenterReviewTestQuotaReq": {
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "approve": { "id": 3, "type": "bool" },
+                    "request_id": { "id": 2, "type": "string" }
+                  }
+                },
+                "AppCenterReviewTestQuotaRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AppCenterService": {
                   "fields": {
                     "app_id": { "id": 1, "type": "string" },
@@ -195,11 +208,16 @@
                       "id": 13,
                       "type": "AppCenterCreatePending"
                     },
+                    "pending_test_quota": {
+                      "id": 19,
+                      "type": "AppCenterTestQuotaPending"
+                    },
                     "settings": {
                       "id": 12,
                       "rule": "repeated",
                       "type": "AppCenterSettingValue"
                     },
+                    "test_quota": { "id": 18, "type": "AppCenterTestQuota" },
                     "test_slot": { "id": 14, "type": "AppCenterTestSlot" },
                     "transition": { "id": 6, "type": "string" }
                   },
@@ -254,6 +272,23 @@
                   "fields": {
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AppCenterTestQuota": {
+                  "fields": {
+                    "allow_egress": { "id": 2, "type": "bool" },
+                    "allow_volume": { "id": 3, "type": "bool" },
+                    "max_memory_mib": { "id": 1, "type": "uint32" }
+                  }
+                },
+                "AppCenterTestQuotaPending": {
+                  "fields": {
+                    "allow_egress": { "id": 3, "type": "bool" },
+                    "allow_volume": { "id": 4, "type": "bool" },
+                    "applicant_user_id": { "id": 5, "type": "string" },
+                    "applicant_username": { "id": 6, "type": "string" },
+                    "max_memory_mib": { "id": 2, "type": "uint32" },
+                    "request_id": { "id": 1, "type": "string" }
                   }
                 },
                 "AppCenterTestSlot": {

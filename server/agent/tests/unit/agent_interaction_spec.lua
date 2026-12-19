@@ -698,5 +698,61 @@ describe("Agent 阶段一交互：ask_user 提问与 steer 中途插话", functi
             local _, count = judge_prompt:gsub("收尾纠偏", "")
             assert.are.equal(1, count)
         end)
+
+        it("收尾窗口拒绝晚到插话并提示重试，运行失败时明确告知未执行的排队插话数量", function()
+            h.tool_gate = true
+            h.model_fn = function(index)
+                if index == 1 then
+                    local call = {
+                        type = "function_call",
+                        call_id = "call-fail-1",
+                        name = "read_file",
+                        arguments = '{"path":"a.txt"}',
+                    }
+                    return "", nil, { output = { call }, calls = { call } }
+                end
+                return nil, "模拟上游模型异常"
+            end
+
+            local created = h.req("AgentChatReq", {
+                session_id = "",
+                text = "触发失败测试",
+                cloud_project = "项目",
+                project_id = "project/" .. h.storage_key,
+            })
+            local sid = created.chat_session.session.id
+            local sess = h.instance.users[h.identity.username].sessions[sid]
+
+            local ok, tag = coroutine.resume(h.tasks[1])
+            assert.is_true(ok)
+            assert.are.equal("tool_pause", tag)
+
+            -- 在运行中排入 2 条插话后直接模拟模型进入收尾态 -> 晚到插话收到可重试提示
+            assert.are.equal(error_code.succ, h.req("AgentChatReq", { session_id = sid, text = "插话A" }).ret)
+            assert.are.equal(error_code.succ, h.req("AgentChatReq", { session_id = sid, text = "插话B" }).ret)
+            sess.run.finalizing = true
+            local late = h.req("AgentChatReq", { session_id = sid, text = "太晚了" })
+            assert.are.equal(error_code.server_busy, late.ret)
+            assert.is_true(late.error.retryable)
+            assert.matches("收尾", late.error.message)
+
+            -- 模拟在第二轮模型调用直接失败前仍有排队插话 -> 失败消息明确提示未执行条数
+            sess.run.finalizing = false
+            h.model_fn = function()
+                coroutine.yield("model_pause")
+                return nil, "上游超时"
+            end
+            ok, tag = coroutine.resume(h.tasks[1])
+            assert.is_true(ok)
+            assert.are.equal("model_pause", tag)
+            assert.are.equal(error_code.succ, h.req("AgentChatReq", { session_id = sid, text = "未执行插话1" }).ret)
+            assert.are.equal(error_code.succ, h.req("AgentChatReq", { session_id = sid, text = "未执行插话2" }).ret)
+            ok = coroutine.resume(h.tasks[1])
+            assert.is_true(ok)
+            assert.is_nil(sess.run)
+            local assistant = sess.messages[2]
+            assert.are.equal(enum.message_status.failed, assistant.status)
+            assert.matches("2 条排队插话未执行", assistant.error.message)
+        end)
     end)
 end)

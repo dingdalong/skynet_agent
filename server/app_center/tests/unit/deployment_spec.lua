@@ -199,6 +199,49 @@ describe("应用容器操作", function()
         assert.is_true(rotated.enabled)
     end)
 
+    it("测试槽启动严禁注入正式版机密与已保存参数，仅使用非机密默认值并透传 test_quota", function()
+        local deploy = {
+            schema_version = 1,
+            schema = "demo/schema.proto",
+            memory_mib = 512,
+            egress = false,
+            settings = {
+                { key = "NOTE", title = "备注", default_value = "default-note", secret = false, required = false },
+                { key = "SECRET_DEFAULT", title = "密默认", default_value = "should-not-leak", secret = true, required = false },
+                { key = "TOKEN", title = "支付密钥", secret = true, required = true },
+            },
+        }
+        local reg_key = string.rep("3", 64)
+        local center = {
+            freezing = false,
+            documents = {
+                demo = {
+                    approved = { deploy = deploy },
+                    settings = { NOTE = "prod-override", TOKEN = "prod-secret-token" },
+                    test_slot = { deploy = deploy },
+                    test_quota = { max_memory_mib = 512, allow_egress = false, allow_volume = false },
+                    test_registration_key = reg_key,
+                    test_database = { name = "app_test_db", username = "app_test_db", password = "test-db-pw" },
+                },
+            },
+        }
+        local test_app = {
+            app_id = "demo",
+            slot = "test",
+            image = "registry.local/demo@sha256:" .. string.rep("a", 64),
+            key = reg_key,
+            host = "127.0.0.1",
+            address = 200,
+        }
+        Deployment.start(center, test_app)
+        assert.are.equal(1, #spawned)
+        assert.are.equal("test", spawned[1].req.slot)
+        assert.same({ NOTE = "default-note" }, spawned[1].req.app_env)
+        assert.is_nil(spawned[1].req.app_env.TOKEN)
+        assert.is_nil(spawned[1].req.app_env.SECRET_DEFAULT)
+        assert.same({ max_memory_mib = 512, allow_egress = false, allow_volume = false }, spawned[1].req.test_quota)
+    end)
+
     it("等待应用注册期间 freezing 置位后立即失败退出，不再等到 60 秒超时", function()
         local reg_key = string.rep("2", 64)
         local center = {

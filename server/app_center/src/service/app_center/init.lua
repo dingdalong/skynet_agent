@@ -118,6 +118,17 @@ function Center:_grant_app_admin(user_id, app_id)
     return true
 end
 
+function Center:_revoke_all_app_admins(app_id)
+    local code, ok, detail = self:_call_gateway("revoke_all_app_admins", app_id)
+    if code ~= error_code.succ then
+        return false, "通知网关收回应用管理员失败，请重试"
+    end
+    if ok ~= true then
+        return false, detail or "收回应用管理员失败"
+    end
+    return true
+end
+
 function Center:_check_user_permission(user_id, app_id)
     local code, perm = self:_call_gateway("check_app_admin", user_id, app_id)
     if code ~= error_code.succ or type(perm) ~= "table" then
@@ -176,7 +187,6 @@ function Center:_reconcile_test(id)
             image = slot.image_id,
             build_id = slot.build_id,
             reset_revision = slot.reset_revision or 0,
-            settings_revision = doc.settings_revision or 0,
             count = 0,
             enabled = false,
         }
@@ -190,12 +200,10 @@ function Center:_reconcile_test(id)
         self:_sync()
     end
     if self.freezing then return end
-    local target_settings_rev = doc.settings_revision or 0
     local target_reset_rev = slot.reset_revision or 0
     if app.image ~= slot.image_id
         or app.build_id ~= slot.build_id
-        or (app.reset_revision or 0) ~= target_reset_rev
-        or (app.settings_revision or 0) ~= target_settings_rev then
+        or (app.reset_revision or 0) ~= target_reset_rev then
         if app.enabled or app.address or not app.checked or app.transition then
             local stopped = self:_change(app, false)
             if stopped.ret ~= error_code.succ then return stopped end
@@ -204,7 +212,6 @@ function Center:_reconcile_test(id)
         app.image = slot.image_id
         app.build_id = slot.build_id
         app.reset_revision = target_reset_rev
-        app.settings_revision = target_settings_rev
     end
     local desired = doc.test_desired == true
     if app.enabled ~= desired or not app.checked or (app.transition and app.transition ~= "unavailable") then
@@ -222,7 +229,65 @@ function Center:_reconcile(id)
     if self.freezing then return end
     local doc = self.documents[id]
     local prod_result
-    if doc and doc.approved and not (doc.removed and not doc.database and self.retired[id]) then
+    if doc and doc.removed then
+        local has_test = doc.test_slot ~= nil or doc.test_database ~= nil or self.test_apps[id] ~= nil
+        local has_prod = doc.approved ~= nil or doc.database ~= nil or self.apps[id] ~= nil
+        local needs_revoke = doc.revoke_admins_pending == true
+        if not has_test and not has_prod and not needs_revoke then
+            self.retired[id] = true
+            return
+        end
+        if has_test then
+            local running_test = self.test_apps[id]
+            if running_test then
+                local stopped = self:_change(running_test, false)
+                if stopped.ret ~= error_code.succ then return stopped end
+                if self.freezing then return end
+                self.test_apps[id] = nil
+            end
+            local test_img = (doc.test_slot and doc.test_slot.image_id)
+                or "placeholder@sha256:" .. string.rep("0", 64)
+            Deployment.manage({ app_id = id, image = test_img, slot = "test" }, "remove")
+            if self.freezing then return end
+            AppCatalog.purge_test_slot(self, id)
+        end
+        if has_prod then
+            local app = self.apps[id]
+            if not app and doc.approved then
+                app = {
+                    app_id = id,
+                    slot = "prod",
+                    image = doc.approved.image_id,
+                    request_id = doc.approved.request_id,
+                    settings_revision = doc.settings_revision or 0,
+                    count = 0,
+                    enabled = false,
+                }
+                self.apps[id] = app
+            end
+            if app then
+                if skynet.now() < (app.retry_at or 0) then return end
+                local stopped = self:_change(app, false)
+                if stopped.ret ~= error_code.succ then return stopped end
+                if self.freezing then return end
+                Deployment.manage(app, "remove")
+                if self.freezing then return end
+                self.apps[id] = nil
+            end
+            AppCatalog.purge_database(self, id)
+        end
+        if needs_revoke then
+            local revoked, revoke_err = self:_revoke_all_app_admins(id)
+            if not revoked then
+                return failure(revoke_err or "收回应用管理员权限未完成，请重试", error_code.call_fail, true)
+            end
+            AppCatalog.clear_revoke_admins_pending(self, id)
+        end
+        self.retired[id] = true
+        self:_sync()
+        return
+    end
+    if doc and doc.approved then
         local app = self.apps[id]
         if not app then
             app = {
@@ -237,42 +302,31 @@ function Center:_reconcile(id)
             self.apps[id] = app
         end
         if skynet.now() >= (app.retry_at or 0) then
-            if doc.removed then
-                local stopped = self:_change(app, false)
-                if stopped.ret ~= error_code.succ then return stopped end
-                if self.freezing then return end
-                Deployment.manage(app, "remove")
-                if self.freezing then return end
-                AppCatalog.purge_database(self, id)
-                self.retired[id], self.apps[id] = true, nil
+            self.retired[id] = nil
+            if app.address and app.enabled and skynet.now() - (app.last_seen or 0) >= HEARTBEAT_TIMEOUT_TICKS then
+                log.failure("app_center", "heartbeat timeout app=" .. id, "last_seen=" .. tostring(app.last_seen))
+                app.address, app.endpoint, app.count, app.enabled = nil, nil, 0, false
+                app.transition = "unavailable"
                 self:_sync()
-            else
-                self.retired[id] = nil
-                if app.address and app.enabled and skynet.now() - (app.last_seen or 0) >= HEARTBEAT_TIMEOUT_TICKS then
-                    log.failure("app_center", "heartbeat timeout app=" .. id, "last_seen=" .. tostring(app.last_seen))
-                    app.address, app.endpoint, app.count, app.enabled = nil, nil, 0, false
-                    app.transition = "unavailable"
-                    self:_sync()
-                end
-                if not self.freezing then
-                    local target_revision = doc.settings_revision or 0
-                    if app.image ~= doc.approved.image_id
-                        or app.request_id ~= doc.approved.request_id
-                        or (app.settings_revision or 0) ~= target_revision then
-                        if app.enabled or app.address or not app.checked or app.transition then
-                            local stopped = self:_change(app, false)
-                            if stopped.ret ~= error_code.succ then return stopped end
-                            if self.freezing then return end
-                        end
-                        app.image = doc.approved.image_id
-                        app.request_id = doc.approved.request_id
-                        app.settings_revision = target_revision
+            end
+            if not self.freezing then
+                local target_revision = doc.settings_revision or 0
+                if app.image ~= doc.approved.image_id
+                    or app.request_id ~= doc.approved.request_id
+                    or (app.settings_revision or 0) ~= target_revision then
+                    if app.enabled or app.address or not app.checked or app.transition then
+                        local stopped = self:_change(app, false)
+                        if stopped.ret ~= error_code.succ then return stopped end
+                        if self.freezing then return end
                     end
-                    if app.enabled ~= doc.desired or not app.checked
-                        or (app.transition and app.transition ~= "unavailable") then
-                        if not self.freezing and not (doc.desired and app.checked and app.transition == "unavailable") then
-                            prod_result = self:_change(app, doc.desired)
-                        end
+                    app.image = doc.approved.image_id
+                    app.request_id = doc.approved.request_id
+                    app.settings_revision = target_revision
+                end
+                if app.enabled ~= doc.desired or not app.checked
+                    or (app.transition and app.transition ~= "unavailable") then
+                    if not self.freezing and not (doc.desired and app.checked and app.transition == "unavailable") then
+                        prod_result = self:_change(app, doc.desired)
                     end
                 end
             end
@@ -637,7 +691,8 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
             }, {
                 user_id = perm.user_id,
                 username = perm.username,
-                is_center_admin = perm.is_center_admin,
+                -- Agent 仅协助提交立项申请，即使发起者是超管也必须经人工在应用中心 UI 显式批准。
+                is_center_admin = false,
             }, function(uid, aid)
                 return self:_grant_app_admin(uid, aid)
             end)
@@ -761,6 +816,21 @@ function Center:complete_build(_, key, ticket, report)
     local ok_apply, result = pcall(AppCatalog.lock(self, app_id), function()
         assert(not self.freezing and not self.closed, "节点正在关闭")
         AppCatalog.refresh(self, app_id)
+        local quota_pending = AppCatalog.check_or_request_test_quota(self, app_id, packaged.deploy, {
+            user_id = info.user_id,
+            username = info.username,
+        })
+        if quota_pending then
+            self:_sync()
+            return {
+                ok = true,
+                status = "pending_test_quota",
+                app_id = app_id,
+                request_id = quota_pending.request_id,
+                requested = quota_pending.requested,
+                approved = quota_pending.approved,
+            }
+        end
         if info.reset then
             local running = self.test_apps[app_id]
             if running then
@@ -777,10 +847,22 @@ function Center:complete_build(_, key, ticket, report)
         if not merged_report.name and info.name then
             merged_report.name = info.name
         end
-        local slot = AppCatalog.apply_test_build(self, app_id, merged_report, packaged, {
+        local slot, pending_quota = AppCatalog.apply_test_build(self, app_id, merged_report, packaged, {
             reset = info.reset,
             updated_by = info.username,
+            user_id = info.user_id,
         })
+        if not slot and pending_quota then
+            self:_sync()
+            return {
+                ok = true,
+                status = "pending_test_quota",
+                app_id = app_id,
+                request_id = pending_quota.request_id,
+                requested = pending_quota.requested,
+                approved = pending_quota.approved,
+            }
+        end
         AppCatalog.prune_packages(self, app_id)
         if self.test_apps[app_id] then
             self.test_apps[app_id].retry_at = nil
@@ -952,7 +1034,7 @@ function Center:_catalog_page(identity, after)
                 local own_pending_create = doc.pending_create ~= nil
                     and doc.pending_create.applicant_user_id == identity.user_id
                 local visible_state = not doc.removed or doc.pending ~= nil or doc.pending_create ~= nil
-                    or doc.test_slot ~= nil or app ~= nil or doc.created == true
+                    or doc.test_slot ~= nil or doc.pending_test_quota ~= nil or app ~= nil or doc.created == true
                 if visible_state and (administrator or app_admin or own_pending_create) then
                     local version = approved or doc.pending or doc.test_slot or doc.pending_create
                         or doc.approved or doc.last
@@ -967,6 +1049,8 @@ function Center:_catalog_page(identity, after)
                         pending = doc.pending,
                         pending_create = doc.pending_create,
                         test_slot = build_test_slot_view(doc.test_slot, test_app),
+                        test_quota = AppCatalog.effective_test_quota(doc),
+                        pending_test_quota = doc.pending_test_quota,
                         last = doc.last,
                         instances = app and app.count or 0,
                         enabled = online,
@@ -1130,6 +1214,11 @@ function Center:handle_request(identity, name, args)
             AppCatalog.review_create(center, id, args, identity.username, function(uid, aid)
                 return center:_grant_app_admin(uid, aid)
             end)
+            return { ret = error_code.succ }
+        end)
+    elseif name == "AppCenterReviewTestQuotaReq" then
+        return self:_manage(args.app_id, function(center, id)
+            AppCatalog.review_test_quota(center, id, args, identity.username)
             return { ret = error_code.succ }
         end)
     elseif name == "AppCenterReviewReq" then

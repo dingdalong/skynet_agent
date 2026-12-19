@@ -149,6 +149,9 @@ local function operate()
         local reg_key = assert(type(req.registration_key) == "string" and #req.registration_key == 64
             and req.registration_key, "缺少应用注册凭据")
         local deploy = assert(type(req.deploy) == "table" and req.deploy, "缺少应用部署清单")
+        if slot == "test" then
+            compiler.assert_test_quota(deploy, req.test_quota)
+        end
         local center_addr = os.getenv("APP_CENTER_ADDR")
             or ("127.0.0.1:" .. assert(os.getenv("APP_CENTER_PORT"), "缺少 APP_CENTER_ADDR"))
 

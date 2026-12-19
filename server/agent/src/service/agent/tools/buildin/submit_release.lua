@@ -30,7 +30,8 @@ function SubmitRelease.prepare(action)
         assert(len and len >= 1 and len <= 128 and not args.name:find("%c"), "应用名称无效")
     end
     action.cwd = action.workspace
-    action.needs_permission = false
+    -- 提交正式发布申请属于面向平台审批流的状态变更，须经独立权限模型审查。
+    action.needs_permission = true
 end
 
 function SubmitRelease.execute(action, runtime, run, record)

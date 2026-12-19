@@ -166,22 +166,26 @@ end
 
 ---@param deploy table?
 ---@param saved_values table<string, string>?
+---@param opts { omit_secrets?: boolean }?
 ---@return table<string, string>
-function M.resolve_env(deploy, saved_values)
+function M.resolve_env(deploy, saved_values, opts)
     local result = {}
     if type(deploy) ~= "table" or type(deploy.settings) ~= "table" then
         return result
     end
+    local omit_secrets = type(opts) == "table" and opts.omit_secrets == true
     local values = type(saved_values) == "table" and saved_values or {}
     for _, def in ipairs(deploy.settings) do
         local key = def.key
         assert(M.valid_env_key(key) and not M.is_reserved(key), "运行参数名无效或属于平台保留键: " .. tostring(key))
-        local value = values[key]
-        if value == nil then
-            value = def.default_value
-        end
-        if type(value) == "string" then
-            result[key] = value
+        if not (omit_secrets and def.secret) then
+            local value = values[key]
+            if value == nil then
+                value = def.default_value
+            end
+            if type(value) == "string" then
+                result[key] = value
+            end
         end
     end
     return result

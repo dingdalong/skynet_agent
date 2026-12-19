@@ -9,13 +9,14 @@ export type PackagedAsset = {
     base64: string;
 };
 
-function generateNonce(): string {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    let binary = "";
-    for (const value of bytes) binary += String.fromCharCode(value);
-    return btoa(binary);
-}
+export type CatalogPresentation = {
+    presentationId: string;
+    snapshot: AppSnapshot;
+    hostOrigin: string;
+    styles: string;
+    html: string;
+    scripts: string[];
+};
 
 function resolveRelativeUiPath(rawRef: string): string | null {
     const trimmed = rawRef.trim();
@@ -61,14 +62,19 @@ function replaceAttr(tag: string, name: string, nextValue: string): string {
     );
 }
 
-function rewriteCatalogHtml(
+function extractCatalogAssets(
     html: string,
     assets: Record<string, PackagedAsset>,
-    nonce: string,
-): string {
-    let rewritten = html.replace(/<base\b[^>]*>/gi, "");
+): { html: string; scripts: string[] } {
+    const scripts: string[] = [];
+    let rewritten = html
+        .replace(/<base\b[^>]*>/gi, "")
+        .replace(
+            /<meta\b[^>]*http-equiv\s*=\s*["']Content-Security-Policy["'][^>]*>/gi,
+            "",
+        );
 
-    // Strip verified package stylesheet links; their rewritten CSS is already inlined in #skynet-app-styles.
+    // Strip verified package stylesheet links; their rewritten CSS is injected via #skynet-app-styles.
     rewritten = rewritten.replace(/<link\b([^>]*)>/gi, (tag, attrs: string) => {
         const rel = (extractAttr(attrs, "rel") ?? "").toLowerCase();
         const href = extractAttr(attrs, "href");
@@ -91,23 +97,23 @@ function rewriteCatalogHtml(
         return tag;
     });
 
-    // Only rewrite empty <script src="./..."> tags whose target resolves to a verified package JS asset.
-    // Inline scripts and external URLs never receive a nonce and remain blocked by CSP.
+    // Extract ONLY empty <script src="./..."> tags whose target resolves to a verified package JS asset.
+    // All <script> tags (including inline or external scripts) are removed from the HTML payload.
     rewritten = rewritten.replace(
         /<script\b([^>]*)>([\s\S]*?)<\/script>/gi,
-        (tag, attrs: string, body: string) => {
-            if (body.trim() !== "") return tag;
+        (_tag, attrs: string, body: string) => {
+            if (body.trim() !== "") return "";
             const src = extractAttr(attrs, "src");
-            if (!src) return tag;
+            if (!src) return "";
             const resolved = resolveRelativeUiPath(src);
             if (
                 !resolved ||
                 !Object.hasOwn(assets, resolved) ||
                 !/\.(?:m?js)$/i.test(resolved)
             )
-                return tag;
-            const asset = assets[resolved];
-            return `<script defer nonce="${nonce}" src="data:text/javascript;base64,${asset.base64}"></script>`;
+                return "";
+            scripts.push(assets[resolved].base64);
+            return "";
         },
     );
 
@@ -133,7 +139,26 @@ function rewriteCatalogHtml(
         },
     );
 
-    return rewritten;
+    return { html: rewritten, scripts };
+}
+
+export function catalogPresentation(
+    html: string,
+    id: string,
+    snapshot: AppSnapshot,
+    origin: string,
+    styles = "",
+    assets: Record<string, PackagedAsset> = {},
+): CatalogPresentation {
+    const extracted = extractCatalogAssets(html, assets);
+    return {
+        presentationId: id,
+        snapshot,
+        hostOrigin: origin,
+        styles,
+        html: extracted.html,
+        scripts: extracted.scripts,
+    };
 }
 
 export function appPresentation(
@@ -142,8 +167,6 @@ export function appPresentation(
     snapshot: AppSnapshot,
     origin: string,
     styles = "",
-    source: "builtin" | "catalog" = "builtin",
-    assets?: Record<string, PackagedAsset>,
 ) {
     const data = JSON.stringify({
         presentationId: id,
@@ -162,41 +185,6 @@ export function appPresentation(
         /<meta\b[^>]*http-equiv\s*=\s*["']Content-Security-Policy["'][^>]*>/gi,
         "",
     );
-
-    if (source === "catalog") {
-        const nonce = generateNonce();
-        const policy = [
-            "default-src 'none'",
-            "script-src 'nonce-" + nonce + "'",
-            "style-src 'unsafe-inline'",
-            "img-src data:",
-            "font-src data:",
-            "connect-src 'none'",
-            "base-uri 'none'",
-            "form-action 'none'",
-            "frame-src 'none'",
-            "object-src 'none'",
-        ].join("; ");
-        const prelude =
-            '<meta http-equiv="Content-Security-Policy" content="' +
-            policy +
-            '">' +
-            inlineStyles +
-            '<script type="application/json" id="skynet-bootstrap-data">' +
-            data +
-            "</script>" +
-            '<script nonce="' +
-            nonce +
-            '" src="' +
-            origin +
-            '/app-bootstrap.js"></script>';
-        const body = rewriteCatalogHtml(stripped, assets ?? {}, nonce).replace(
-            /^\s*<!doctype\b[^>]*>/i,
-            "",
-        );
-        // 始终在不受信任的目录 HTML 之前注入 DOCTYPE 与 <head> 内的 CSP 元标签，避免被注释或 <title> 吞掉。
-        return "<!doctype html><head>" + prelude + "</head>" + body;
-    }
 
     const base = new URL(
         "/builtins/" + encodeURIComponent(snapshot.appId) + ".skapp/ui/",

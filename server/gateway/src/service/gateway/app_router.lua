@@ -273,11 +273,17 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
             return failed(error_code.call_fail, "用户权限尚未同步，请稍后重试")
         end
     end
+    local current_admin = is_app_admin(user.permissions, app_id)
+    local can_test = test_scope ~= nil
+        and (is_app_admin(user.permissions, test_scope.app_id) or is_app_admin(user.permissions, "app-center"))
+    if test_scope and not can_test then
+        return failed(error_code.invalid_param, "当前用户已失去该应用管理权限，测试会话已失效")
+    end
     local request_identity = {
         username = user.identity.username,
         user_id = user.identity.user_id,
-        administrator = use_test_slot and (test_scope.as_admin == true)
-            or (not test_scope and is_app_admin(user.permissions, app_id)),
+        administrator = use_test_slot and (test_scope.as_admin == true and can_test)
+            or (not test_scope and current_admin),
     }
     if app_id == "app-center" then
         if test_scope then

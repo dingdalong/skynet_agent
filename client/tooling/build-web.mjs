@@ -26,6 +26,7 @@ await Promise.all([
                 "packages/web-host/src/runtime-worker.ts",
             ),
             "app-bootstrap": path.join(root, "apps/host/web/app-bootstrap.ts"),
+            "catalog-frame": path.join(root, "apps/host/web/catalog-frame.ts"),
         },
         absWorkingDir: root,
         outdir: output,
@@ -35,6 +36,10 @@ await Promise.all([
         target: "es2022",
         plugins: [protocol],
     }),
+    cp(
+        path.join(root, "apps/host/web/catalog-frame.html"),
+        path.join(output, "catalog-frame.html"),
+    ),
     cp(workspaceWasm, path.join(output, "workspace.wasm")),
 ]);
 const ids = ["agent", "settings", "app-center"];

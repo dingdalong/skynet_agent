@@ -25,7 +25,8 @@ function Nodes.key(create)
 end
 
 function Nodes.application(id, endpoint, reset, slot)
-    local prefix = slot == "test" and "app-test-" or "app-"
+    -- app_id 仅允许小写字母、数字和连字符（不含下划线），使用下划线前缀保证正式槽与测试槽绝不撞名。
+    local prefix = slot == "test" and "app_test_" or "app_prod_"
     local name = prefix .. id
     cluster.reload({ [name] = endpoint })
     local sender = skynet.call(skynet.uniqueservice("clusterd"), "lua", "sender", name)

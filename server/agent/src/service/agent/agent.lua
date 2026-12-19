@@ -454,6 +454,8 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
             if not run.cancelled and inject_pending_steers() then
                 -- 本轮未调工具但已有排队插话，注入后继续下一轮主模型请求。
             else
+                -- 原子切入收尾状态，防止落盘 finish 期间到达的新插话被静默丢弃。
+                run.finalizing = true
                 self.messages, self.project_loaded = messages, project_loaded
                 return table.concat(text)
             end

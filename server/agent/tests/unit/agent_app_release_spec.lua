@@ -3,7 +3,7 @@ local lfs = require("lfs")
 local Scope = require("testkit.modules")
 
 describe("Agent 独立应用发布内置工具", function()
-    local work_root, project_dir, scope, Tools
+    local work_root, project_dir, scope, Tools, judge_calls, judge_allow
 
     before_each(function()
         work_root = os.tmpname()
@@ -11,6 +11,8 @@ describe("Agent 独立应用发布内置工具", function()
         assert(lfs.mkdir(work_root))
         project_dir = work_root .. "/proj"
         assert(lfs.mkdir(project_dir))
+        judge_calls = {}
+        judge_allow = true
         scope = Scope.new({
             ["agent.tools"] = false,
             ["agent.tools.buildin.deploy_test_app"] = false,
@@ -19,7 +21,13 @@ describe("Agent 独立应用发布内置工具", function()
             ["agent.permission.llm_judge"] = {
                 new = function()
                     return {
-                        decide = function() error("不应触发权限裁判") end,
+                        decide = function(_, action)
+                            judge_calls[#judge_calls + 1] = action
+                            if not judge_allow then
+                                return false, "权限裁判拦截"
+                            end
+                            return true, "允许"
+                        end,
                         set_llm = function() end,
                     }
                 end,
@@ -139,9 +147,81 @@ describe("Agent 独立应用发布内置工具", function()
         assert.are.equal("file", calls[3][5])
         -- 临时打包文件应在上传完成后自动删除，不污染工作区
         assert.is_nil(lfs.attributes(project_dir .. "/.skynet-pack-" .. string.rep("b", 32) .. ".tar.gz"))
+        -- deploy_test_app 必须经过独立权限裁判审查
+        assert.are.equal(2, #judge_calls)
+        assert.are.equal("deploy_test_app", judge_calls[1].name)
+        assert.are.equal("deploy_test_app", judge_calls[2].name)
     end)
 
-    it("get_test_logs 与 submit_release 正常调用且 get_test_logs 支持并发", function()
+    it("deploy_test_app 与 submit_release 受权限裁判拦截保护，并透传 pending_test_quota", function()
+        local called_backend = false
+        local release_mock = {
+            issue_build_ticket = function()
+                called_backend = true
+                return {
+                    ok = true,
+                    status = "ticket_issued",
+                    build_ticket = string.rep("q", 64),
+                    build_id = string.rep("d", 32),
+                }
+            end,
+            upload_to_builder = function()
+                return {
+                    ok = true,
+                    status = "pending_test_quota",
+                    request_id = "quota-1",
+                    message = "超出测试槽资源基线",
+                    requested = { max_memory_mib = 1024, allow_egress = true, allow_volume = false },
+                }
+            end,
+            submit_release = function()
+                called_backend = true
+                return { ok = true, request_id = "rel-blocked" }
+            end,
+        }
+        local registry = Tools.discover({
+            "agent.tools.buildin.deploy_test_app",
+            "agent.tools.buildin.submit_release",
+        })
+        local tools = Tools:new({
+            tool_registry = registry,
+            workspace = "/workspace",
+            tools = {},
+            permission = {},
+            runtime = make_runtime(release_mock),
+        }, {})
+
+        judge_allow = false
+        local denied_deploy = tools:execute({
+            id = "d1",
+            name = "deploy_test_app",
+            arguments = cjson.encode({ app_id = "notes", name = "Notes", reset = true }),
+        }, {}, {}, { id = "d1", name = "deploy_test_app" })
+        assert.is_false(denied_deploy.ok)
+        assert.is_false(called_backend)
+        assert.are.equal(1, #judge_calls)
+
+        local denied_release = tools:execute({
+            id = "d2",
+            name = "submit_release",
+            arguments = cjson.encode({ app_id = "notes" }),
+        }, {}, {}, { id = "d2", name = "submit_release" })
+        assert.is_false(denied_release.ok)
+        assert.is_false(called_backend)
+        assert.are.equal(2, #judge_calls)
+
+        judge_allow = true
+        local quota_res = tools:execute({
+            id = "d3",
+            name = "deploy_test_app",
+            arguments = cjson.encode({ app_id = "notes", name = "Notes" }),
+        }, {}, {}, { id = "d3", name = "deploy_test_app" })
+        assert.is_true(quota_res.ok)
+        assert.are.equal("pending_test_quota", quota_res.status)
+        assert.are.equal("quota-1", quota_res.request_id)
+    end)
+
+    it("get_test_logs 与 submit_release 正常调用且 get_test_logs 免审支持并发", function()
         local release_mock = {
             get_test_logs = function(actor, args)
                 assert.are.equal("u-1", actor.user_id)
@@ -177,6 +257,7 @@ describe("Agent 独立应用发布内置工具", function()
         }, {}, {}, log_rec)
         assert.is_true(log_res.ok)
         assert.are.equal("started ok\n", log_res.logs)
+        assert.are.equal(0, #judge_calls)
 
         local rel_rec = { id = "c4", name = "submit_release" }
         local rel_res = tools:execute({
@@ -186,6 +267,8 @@ describe("Agent 独立应用发布内置工具", function()
         }, {}, {}, rel_rec)
         assert.is_true(rel_res.ok)
         assert.are.equal("rel-123", rel_res.request_id)
+        assert.are.equal(1, #judge_calls)
+        assert.are.equal("submit_release", judge_calls[1].name)
     end)
 
     it("app_release_client 从 config.application.key 读取应用注册凭据并调用 App Center", function()

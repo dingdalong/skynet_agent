@@ -47,6 +47,7 @@ export function ServicesPage({
     onToggle,
     onReview,
     onReviewCreate,
+    onReviewTestQuota,
     onRemove,
     onClear,
 }: {
@@ -62,6 +63,7 @@ export function ServicesPage({
     onToggle: (service: Service, enable: boolean) => void;
     onReview: (service: Service, accept: boolean) => void;
     onReviewCreate: (service: Service, accept: boolean) => void;
+    onReviewTestQuota: (service: Service, accept: boolean) => void;
     onRemove: (service: Service) => void;
     onClear: () => void;
 }) {
@@ -81,7 +83,7 @@ export function ServicesPage({
                 <Banner
                     status="warning"
                     title={`${summary.pending.toLocaleString("zh-CN")} 项待审申请`}
-                    description="包含新建应用立项或正式发布审批，请审核后批准。"
+                    description="包含新建应用立项、测试资源额度或正式发布审批，请审核后批准。"
                     endContent={
                         <Button
                             label="查看待审"
@@ -176,6 +178,9 @@ export function ServicesPage({
                             onReview={(accept) => onReview(service, accept)}
                             onReviewCreate={(accept) =>
                                 onReviewCreate(service, accept)
+                            }
+                            onReviewTestQuota={(accept) =>
+                                onReviewTestQuota(service, accept)
                             }
                             onRemove={() => onRemove(service)}
                         />

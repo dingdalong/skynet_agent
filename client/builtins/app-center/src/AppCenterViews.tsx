@@ -25,6 +25,7 @@ import {
 import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
 import {
     coverForApp,
+    formatMemoryMiB,
     missingRequiredSettings,
     serviceDisplayName,
     serviceStatusMeta,
@@ -286,6 +287,7 @@ export function ServiceCard({
     onChange,
     onReview,
     onReviewCreate,
+    onReviewTestQuota,
     onRemove,
     onInspect,
 }: {
@@ -296,6 +298,7 @@ export function ServiceCard({
     onChange: (enabled: boolean) => void;
     onReview: (approve: boolean) => void;
     onReviewCreate: (approve: boolean) => void;
+    onReviewTestQuota: (approve: boolean) => void;
     onRemove: () => void;
     onInspect: () => void;
 }) {
@@ -414,6 +417,13 @@ export function ServiceCard({
                                                     style={{ flexShrink: 0 }}
                                                 />
                                             )}
+                                            {service.pending_test_quota && (
+                                                <Badge
+                                                    variant="warning"
+                                                    label="资源待审"
+                                                    style={{ flexShrink: 0 }}
+                                                />
+                                            )}
                                             {service.pending && (
                                                 <Badge
                                                     variant="warning"
@@ -467,6 +477,25 @@ export function ServiceCard({
                                     />
                                 </>
                             )}
+                            {administrator && service.pending_test_quota && (
+                                <>
+                                    <Button
+                                        label="批准资源"
+                                        variant="primary"
+                                        size="sm"
+                                        isLoading={rowBusy}
+                                        isDisabled={busy}
+                                        onClick={() => onReviewTestQuota(true)}
+                                    />
+                                    <Button
+                                        label="拒绝资源"
+                                        size="sm"
+                                        variant="secondary"
+                                        isDisabled={busy}
+                                        onClick={() => onReviewTestQuota(false)}
+                                    />
+                                </>
+                            )}
                             {administrator && service.pending && (
                                 <>
                                     <Button
@@ -500,15 +529,18 @@ export function ServiceCard({
                                     onClick={() => onChange(status.nextEnabled)}
                                 />
                             )}
-                            {administrator && service.approved && (
-                                <Button
-                                    label="下架"
-                                    size="sm"
-                                    variant="ghost"
-                                    isDisabled={busy || status.changing}
-                                    onClick={onRemove}
-                                />
-                            )}
+                            {administrator &&
+                                (service.approved ||
+                                    service.created ||
+                                    service.test_slot) && (
+                                    <Button
+                                        label="下架"
+                                        size="sm"
+                                        variant="ghost"
+                                        isDisabled={busy || status.changing}
+                                        onClick={onRemove}
+                                    />
+                                )}
                             <IconButton
                                 label={`查看 ${displayName} 详情`}
                                 tooltip="服务详情"
@@ -537,6 +569,40 @@ export function ServiceCard({
                                     {service.pending_create.description
                                         ? ` · ${service.pending_create.description}`
                                         : ""}
+                                </Text>
+                            </VStack>
+                        </Section>
+                    )}
+
+                    {service.pending_test_quota && (
+                        <Section variant="muted" padding={3}>
+                            <VStack gap={1}>
+                                <Text type="label" weight="semibold">
+                                    测试槽资源额度申请
+                                </Text>
+                                <Text
+                                    type="supporting"
+                                    color="secondary"
+                                    maxLines={2}
+                                >
+                                    申请人：
+                                    {
+                                        service.pending_test_quota
+                                            .applicant_username
+                                    }{" "}
+                                    · 内存上限{" "}
+                                    {formatMemoryMiB(
+                                        service.pending_test_quota
+                                            .max_memory_mib,
+                                    )}{" "}
+                                    · 外部网络：
+                                    {service.pending_test_quota.allow_egress
+                                        ? "允许出网"
+                                        : "禁止出网"}{" "}
+                                    · 数据卷：
+                                    {service.pending_test_quota.allow_volume
+                                        ? "允许持久化"
+                                        : "无"}
                                 </Text>
                             </VStack>
                         </Section>

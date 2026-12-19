@@ -53,6 +53,7 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field question_waiter thread?
 ---@field question_answers agent.QuestionAnswer[]?
 ---@field pending_steers agent.SteerMessage[]
+---@field finalizing boolean 任务是否已进入收尾阶段（拒绝新插话避免丢失）
 local Run = class()
 
 Run.MAX_PENDING_STEERS = MAX_PENDING_STEERS
@@ -147,6 +148,7 @@ function Run:ctor()
     self.question_waiter = nil
     self.question_answers = nil
     self.pending_steers = {}
+    self.finalizing = false
 end
 
 ---@param stage string
@@ -290,6 +292,7 @@ end
 ---@return boolean, string?
 function Run:enqueue_steer(steer)
     if self.cancelled then return false, "正在停止当前任务，请稍候" end
+    if self.finalizing then return false, "当前任务正在收尾，请稍候重新发送" end
     if self.pending_question then return false, "请先回答上方问题，或停止当前任务" end
     if #self.pending_steers >= MAX_PENDING_STEERS then
         return false, "排队插话已达上限，请等待当前步骤完成"

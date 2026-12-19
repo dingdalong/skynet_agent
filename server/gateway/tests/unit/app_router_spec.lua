@@ -258,4 +258,40 @@ describe("gateway.app_router 应用目录与路由转发", function()
         assert.are.equal(Frame.notification, writes[1].kind)
         assert.are.equal("n1", writes[1].body)
     end)
+
+    it("test_scope 请求动态核验最新权限，撤权后立即拒绝路由", function()
+        assert.is_true(router:update("cluster-key", {
+            epoch = "e1",
+            revision = 2,
+            apps = {
+                { app_id = "app-center", generation = "e1", enabled = true, notification = "ntf-center" },
+            },
+            test_apps = {
+                {
+                    app_id = "notes",
+                    endpoint = "127.0.0.1:21099",
+                    generation = "gen-test-1",
+                    enabled = true,
+                    key = "test-key",
+                    notification = "ntf-notes-test",
+                },
+            },
+        }))
+        local conn, user = bind_user("dev", "10", { system_role = "user", app_admin_ids = { "notes" } })
+        conn.test_scope = { app_id = "notes", as_admin = true }
+
+        writes = {}
+        app_requests = {}
+        router:handle_request(conn, user, 1, "notes", "ping")
+        assert.are.equal(1, #app_requests)
+        assert.is_true(app_requests[1].identity.administrator)
+
+        -- 权限被动态收回后，即使连接尚未断开也会立即拒绝路由
+        user.permissions = { system_role = "user", app_admin_ids = {} }
+        writes = {}
+        router:handle_request(conn, user, 2, "notes", "ping")
+        assert.are.equal(1, #app_requests)
+        assert.are.equal(Frame.routing_error, writes[1].kind)
+        assert.matches("失去该应用管理权限", writes[1].body.message)
+    end)
 end)

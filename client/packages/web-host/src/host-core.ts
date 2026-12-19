@@ -177,6 +177,7 @@ export class HostCore {
     #loggingOut = false;
     #lastUsername?: string;
     private readonly auth: AuthClient;
+    private readonly hostOrigin: string;
 
     constructor(
         url: string,
@@ -194,6 +195,7 @@ export class HostCore {
             testSubdomain?: boolean;
         },
     ) {
+        this.hostOrigin = url;
         this.auth = auth ?? createCookieAuthClient(url);
         this.#testSubdomain = options?.testSubdomain ?? isTestSubdomainUrl(url);
         this.#installed = options?.installed ? { ...options.installed } : {};
@@ -799,6 +801,7 @@ export class HostCore {
                 (event) => this.internal(actor, "$resource", event),
                 entry.networkOrigins,
                 (entry.source ?? "builtin") === "builtin",
+                this.hostOrigin,
             ),
             account.key + "/state/" + (entry.stateKey ?? id),
         );
@@ -1178,6 +1181,7 @@ export class HostCore {
             case "app-center.list":
             case "app-center.createApp":
             case "app-center.reviewCreate":
+            case "app-center.reviewTestQuota":
             case "app-center.removeTest":
             case "app-center.set":
             case "app-center.review":

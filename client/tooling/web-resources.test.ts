@@ -118,6 +118,41 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
     expect(events).not.toHaveBeenCalled();
 });
 
+it("blocks third-party apps from opening sockets to the gateway or host origin even if declared in networkOrigins", async () => {
+    const factory = fixtureSockets(true);
+    const broker = new ResourceBroker(
+        "ws://skynet-18788.localhost:18788/agent",
+        factory.factory,
+        () => {},
+        [
+            "ws://skynet-18788.localhost:18788",
+            "wss://skynet-18788.localhost:18788",
+            "ws://skynet-18788.localhost:19999",
+            "wss://host.example.test",
+            "wss://partner.example.test",
+        ],
+        false,
+        "https://host.example.test",
+    );
+    for (const blocked of [
+        "ws://skynet-18788.localhost:18788/agent",
+        "wss://skynet-18788.localhost:18788/agent",
+        "ws://skynet-18788.localhost:19999/other",
+        "wss://host.example.test/agent",
+    ]) {
+        await expect(
+            broker.request("socket.open", { key: "bad", url: blocked }),
+        ).rejects.toThrow("无权访问");
+    }
+    const ok = await broker.request("socket.open", {
+        key: "partner",
+        url: "wss://partner.example.test/ws",
+    });
+    expect(ok.connectionId).toBeTruthy();
+    expect(factory.urls).toEqual(["wss://partner.example.test/ws"]);
+    broker.close();
+});
+
 it("connects directly on upgrade, multiplexes app requests, and reconnects or rejects on 1006", async () => {
     vi.useFakeTimers();
     const fixture = fixtureSockets();

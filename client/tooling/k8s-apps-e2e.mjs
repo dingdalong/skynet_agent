@@ -268,7 +268,13 @@ try {
         );
         return await response.json();
     };
-    const webHttpRequest = (hostHeader, path, method = "POST", body) =>
+    const webHttpRequest = (
+        hostHeader,
+        path,
+        method = "POST",
+        body,
+        extraHeaders = {},
+    ) =>
         new Promise((resolve, reject) => {
             const payload =
                 body === undefined ? undefined : JSON.stringify(body);
@@ -276,6 +282,7 @@ try {
                 Host: hostHeader,
                 Origin: `http://${hostHeader}`,
                 "X-Skynet-Auth": "1",
+                ...extraHeaders,
             };
             if (payload !== undefined) {
                 headers["Content-Type"] = "application/json";
@@ -304,6 +311,7 @@ try {
                         }
                         resolve({
                             statusCode: res.statusCode ?? 0,
+                            headers: res.headers,
                             body: text,
                             json: parsed,
                         });
@@ -2065,6 +2073,58 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         return val === "must-vanish";
     }, "Echo Pod 注入 OPTIONAL_NOTE");
 
+    // 5c. 正式槽已保存参数（含机密）绝不泄露给测试槽；测试槽超基线资源必须经管理员审批
+    const echoTestIsolate = await deployTestBundle(
+        "echo",
+        "Echo",
+        echoOptBundle,
+    );
+    assert.equal(echoTestIsolate.status, "running");
+    const echoTestSecs = await readAppSecrets(echoHash, "app-test");
+    assert.equal(echoTestSecs.length, 1, "Echo 测试槽应仅保留 1 份当前 Secret");
+    assert.equal(
+        Object.prototype.hasOwnProperty.call(
+            echoTestSecs[0].data || {},
+            "OPTIONAL_NOTE",
+        ),
+        false,
+        "测试槽 Secret 绝不应继承正式槽已保存参数 OPTIONAL_NOTE",
+    );
+
+    const echoQuotaBundle = await packEchoBundle({
+        version: "1.0.1",
+        deployJson:
+            '{"schemaVersion":1,"main":{"schema":"echo.proto","memoryMiB":1024,"egress":true}}\n',
+    });
+    const echoQuotaBlocked = await deployTestBundle(
+        "echo",
+        "Echo",
+        echoQuotaBundle,
+    );
+    assert.equal(
+        echoQuotaBlocked.status,
+        "pending_test_quota",
+        `超基线测试槽资源应返回 pending_test_quota: ${JSON.stringify(echoQuotaBlocked)}`,
+    );
+    assert.ok(echoQuotaBlocked.request_id, "应返回测试资源申请编号");
+    assert.equal(
+        (
+            await admin.send("AppCenterReviewTestQuotaReq", {
+                app_id: "echo",
+                request_id: echoQuotaBlocked.request_id,
+                approve: true,
+            })
+        ).ret,
+        1,
+        "管理员批准测试资源额度失败",
+    );
+    const echoQuotaOk = await deployTestBundle("echo", "Echo", echoQuotaBundle);
+    assert.equal(
+        echoQuotaOk.status,
+        "running",
+        `批准资源额度后测试槽应正常启动: ${JSON.stringify(echoQuotaOk)}`,
+    );
+
     // 参数不变停启一次，Secret 哈希名不应变化
     assert.equal(
         (
@@ -2404,6 +2464,183 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         } finally {
             await rm(webEchoDir, { recursive: true, force: true });
         }
+    }
+
+    // 7c. 校验 Web 宿主主页面与隔离 catalog-frame.html 的严格 CSP、撤权立即失效测试会话，及彻底下架 Echo 清空测试槽与管理员权限
+    {
+        const mainWebRes = await webHttpRequest(mainHost, "/", "GET");
+        assert.equal(mainWebRes.statusCode, 200);
+        const mainWebCsp = mainWebRes.headers["content-security-policy"] ?? "";
+        assert.match(mainWebCsp, /script-src 'self' 'wasm-unsafe-eval';/);
+        assert.doesNotMatch(mainWebCsp, /script-src[^;]*data:/);
+        assert.doesNotMatch(mainWebCsp, /font-src[^;]*data:/);
+        assert.equal(mainWebRes.headers["x-frame-options"], "DENY");
+        const catFrameRes = await webHttpRequest(
+            mainHost,
+            "/catalog-frame.html",
+            "GET",
+        );
+        assert.equal(catFrameRes.statusCode, 200);
+        const catFrameCsp =
+            catFrameRes.headers["content-security-policy"] ?? "";
+        assert.match(catFrameCsp, /script-src 'self' blob:;/);
+        assert.equal(catFrameRes.headers["x-frame-options"], "SAMEORIGIN");
+
+        // web-echo-e2e 已清理过测试槽，重新部署一次用于验证撤权吊销与彻底下架联动清理
+        const redeployForClean = await deployTestBundle(
+            "echo",
+            "Echo",
+            baseEchoBundle,
+        );
+        assert.equal(redeployForClean.status, "running");
+
+        const openAndRedeem = async () => {
+            const opened = await devAlice.send("AppCenterOpenTestReq", {
+                app_id: "echo",
+                as_admin: true,
+            });
+            assert.equal(opened.ret, 1, JSON.stringify(opened));
+            const parsed = new URL(opened.test_url);
+            const ticket = parsed.hash.replace(/^#test-ticket=/, "");
+            const redeemRes = await webHttpRequest(
+                parsed.host,
+                "/auth/test-ticket",
+                "POST",
+                { ticket },
+            );
+            assert.equal(redeemRes.statusCode, 200);
+            assert.equal(
+                redeemRes.json?.ok,
+                true,
+                `兑换测试票据失败: ${redeemRes.body}`,
+            );
+            const rawCookie = Array.isArray(redeemRes.headers["set-cookie"])
+                ? redeemRes.headers["set-cookie"][0]
+                : (redeemRes.headers["set-cookie"] ?? "");
+            const cookie = rawCookie.split(";", 1)[0];
+            assert.ok(cookie.startsWith("skynet_session_v1="));
+            return { host: parsed.host, cookie };
+        };
+
+        // 1) 撤回 dev-alice 的 echo 管理员权限 -> 已兑换的测试会话立即失效
+        const revokedSession = await openAndRedeem();
+        assert.equal(
+            (
+                await admin.send("UserManagementSetAppAdminReq", {
+                    user_id: devAlice.userId,
+                    app_id: "echo",
+                    enabled: false,
+                })
+            ).ret,
+            1,
+        );
+        const resumeAfterRevoke = await webHttpRequest(
+            revokedSession.host,
+            "/auth/resume",
+            "POST",
+            undefined,
+            { Cookie: revokedSession.cookie },
+        );
+        assert.equal(resumeAfterRevoke.statusCode, 200);
+        assert.equal(
+            resumeAfterRevoke.json?.ok,
+            false,
+            `撤回应用管理员权限后测试会话必须立即失效: ${resumeAfterRevoke.body}`,
+        );
+        assert.equal(resumeAfterRevoke.json?.state, "rejected");
+
+        // 2) 恢复权限、再开测试会话后彻底下架 echo -> 正式槽+测试槽 K8s 对象全清空、测试会话失效、立项与管理员权限收回
+        assert.equal(
+            (
+                await admin.send("UserManagementSetAppAdminReq", {
+                    user_id: devAlice.userId,
+                    app_id: "echo",
+                    enabled: true,
+                })
+            ).ret,
+            1,
+        );
+        const removeSession = await openAndRedeem();
+        assert.equal(
+            (await admin.send("AppCenterRemoveReq", { app_id: "echo" })).ret,
+            1,
+            "彻底下架 Echo 失败",
+        );
+        for (const [kind, nameOrSel, isSel] of [
+            ["deployment", `app-${echoHash}`, false],
+            ["deployment", `app-test-${echoHash}`, false],
+            ["service", `app-${echoHash}`, false],
+            ["service", `app-test-${echoHash}`, false],
+            ["secret", `skynet.io/app-hash=${echoHash}`, true],
+            ["pods", `skynet.io/app=echo`, true],
+            ["networkpolicy", `skynet.io/app-hash=${echoHash}`, true],
+        ]) {
+            const res = isSel
+                ? await kctl(
+                      "-n",
+                      appsNs,
+                      "get",
+                      kind,
+                      "-l",
+                      nameOrSel,
+                      "-o",
+                      "name",
+                  )
+                : await kctl(
+                      "-n",
+                      appsNs,
+                      "get",
+                      kind,
+                      nameOrSel,
+                      "--ignore-not-found",
+                      "-o",
+                      "name",
+                  );
+            assert.equal(
+                res.stdout.trim(),
+                "",
+                `下架 Echo 后仍有残留 ${kind}: ${res.stdout.trim()}`,
+            );
+        }
+        const resumeAfterRemove = await webHttpRequest(
+            removeSession.host,
+            "/auth/resume",
+            "POST",
+            undefined,
+            { Cookie: removeSession.cookie },
+        );
+        assert.equal(resumeAfterRemove.statusCode, 200);
+        assert.equal(
+            resumeAfterRemove.json?.ok,
+            false,
+            `下架应用后原有测试会话必须立即失效: ${resumeAfterRemove.body}`,
+        );
+        assert.equal(resumeAfterRemove.json?.state, "rejected");
+        const echoDbAfter = await mongo(
+            'const d = apps.findOne({_id:"echo"}); print(JSON.stringify({removed:d.removed,created:d.created??null,test_slot:d.test_slot??null,test_quota:d.test_quota??null}))',
+        );
+        assert.deepEqual(JSON.parse(echoDbAfter), {
+            removed: true,
+            created: null,
+            test_slot: null,
+            test_quota: null,
+        });
+        const afterRemoveTicket = await runReleaseOp({
+            op: "center_rpc",
+            command: "platform_issue_build_ticket",
+            args: {
+                app_id: "echo",
+                name: "Echo",
+                user_id: devAlice.userId,
+                username: devAlice.username,
+            },
+        });
+        assert.equal(afterRemoveTicket.ok, true);
+        assert.equal(
+            afterRemoveTicket.status,
+            "pending_create",
+            "彻底下架后立项状态与管理员权限应已收回，再次部署需重新立项",
+        );
     }
 
     // 8. 停用 agent 缩容为 0 且立即清空其全部沙盒 Pod，重启 app-center 后仍保持 0 副本

@@ -271,4 +271,26 @@ describe("k8s_compiler", function()
         end
         assert.is_true(saw_web)
     end)
+
+    it("assert_test_quota 强制拦截超出已批准额度的内存、出网与持久化存储卷", function()
+        local base_quota = { max_memory_mib = 512, allow_egress = false, allow_volume = false }
+        assert.has_no.errors(function()
+            compiler.assert_test_quota({ memory_mib = 512, egress = false }, base_quota)
+        end)
+        assert.error_matches(function()
+            compiler.assert_test_quota({ memory_mib = 1024, egress = false }, base_quota)
+        end, "内存")
+        assert.error_matches(function()
+            compiler.assert_test_quota({ memory_mib = 512, egress = true }, base_quota)
+        end, "出网")
+        assert.error_matches(function()
+            compiler.assert_test_quota({ memory_mib = 512, egress = false, volume_mount_path = "/data" }, base_quota)
+        end, "存储卷")
+        assert.has_no.errors(function()
+            compiler.assert_test_quota(
+                { memory_mib = 1024, egress = true, volume_mount_path = "/data" },
+                { max_memory_mib = 1024, allow_egress = true, allow_volume = true }
+            )
+        end)
+    end)
 end)

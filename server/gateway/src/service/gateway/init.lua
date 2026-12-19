@@ -50,6 +50,7 @@ Gateway.commands = {
     update = true,
     publish_batch = true,
     grant_app_admin = true,
+    revoke_all_app_admins = true,
     check_app_admin = true,
     issue_test_ticket = true,
 }
@@ -462,6 +463,11 @@ end
 function Gateway:grant_app_admin(_, key, user_id, app_id)
     assert(key == self.app_router.key, "无效的集群凭据")
     return self.auth_store:grant_app_admin(user_id, app_id)
+end
+
+function Gateway:revoke_all_app_admins(_, key, app_id)
+    assert(key == self.app_router.key, "无效的集群凭据")
+    return self.auth_store:revoke_all_app_admins(app_id)
 end
 
 function Gateway:check_app_admin(_, key, user_id, app_id)

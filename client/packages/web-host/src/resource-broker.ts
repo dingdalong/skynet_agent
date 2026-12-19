@@ -14,7 +14,34 @@ export class ResourceBroker {
         private readonly receive: (event: Record<string, unknown>) => void,
         private readonly allowedOrigins: readonly string[] = [],
         private readonly allowGatewaySocket = true,
+        private readonly hostOrigin?: string,
     ) {}
+
+    private isBlockedHostOrigin(target: URL): boolean {
+        if (this.allowGatewaySocket) return false;
+        const candidates = [this.gatewayURL, this.hostOrigin];
+        if (typeof self !== "undefined" && self.location?.href) {
+            candidates.push(self.location.href);
+        }
+        const targetHost = target.host.toLowerCase();
+        const targetHostname = target.hostname.toLowerCase();
+        for (const candidate of candidates) {
+            if (!candidate) continue;
+            try {
+                const parsed = new URL(candidate);
+                if (parsed.origin === "null") continue;
+                if (
+                    parsed.host.toLowerCase() === targetHost ||
+                    parsed.hostname.toLowerCase() === targetHostname
+                ) {
+                    return true;
+                }
+            } catch {
+                // Ignore unparseable candidate.
+            }
+        }
+        return false;
+    }
 
     private allowedUrl(raw: unknown): string | null {
         if (typeof raw !== "string" || !raw) return null;
@@ -26,15 +53,18 @@ export class ResourceBroker {
             return null;
         }
         if (
+            target.origin === "null" ||
             (target.protocol !== "wss:" && target.protocol !== "ws:") ||
             target.username ||
             target.password
         )
             return null;
+        if (this.isBlockedHostOrigin(target)) return null;
         for (const allowed of this.allowedOrigins) {
             try {
                 const parsed = new URL(allowed);
                 if (
+                    parsed.origin !== "null" &&
                     parsed.protocol === target.protocol &&
                     parsed.origin === target.origin
                 )

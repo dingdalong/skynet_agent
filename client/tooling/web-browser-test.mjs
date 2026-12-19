@@ -61,6 +61,38 @@ try {
                 ).once("error", reject),
             );
             assert.equal(badHost, 403);
+            const webHostHeader =
+                "skynet-" +
+                new URL(url).port +
+                ".localhost:" +
+                new URL(url).port;
+            const fetchHeaders = (path) =>
+                new Promise((resolve, reject) =>
+                    get(
+                        url + path,
+                        { headers: { Host: webHostHeader } },
+                        (response) => {
+                            response.resume();
+                            resolve({
+                                status: response.statusCode,
+                                headers: response.headers,
+                            });
+                        },
+                    ).once("error", reject),
+                );
+            const mainRes = await fetchHeaders("/");
+            assert.equal(mainRes.status, 200);
+            const mainCsp = mainRes.headers["content-security-policy"] ?? "";
+            assert.match(mainCsp, /script-src 'self' 'wasm-unsafe-eval';/);
+            assert.doesNotMatch(mainCsp, /script-src[^;]*data:/);
+            assert.doesNotMatch(mainCsp, /font-src[^;]*data:/);
+            assert.equal(mainRes.headers["x-frame-options"], "DENY");
+            const catRes = await fetchHeaders("/catalog-frame.html");
+            assert.equal(catRes.status, 200);
+            const catCsp = catRes.headers["content-security-policy"] ?? "";
+            assert.match(catCsp, /script-src 'self' blob:;/);
+            assert.match(catCsp, /frame-ancestors 'self'/);
+            assert.equal(catRes.headers["x-frame-options"], "SAMEORIGIN");
             const username = "native-agent";
             await login(page, url, username, "native-fixture-password");
             assert.equal(await page.locator("#gateway-url").count(), 0);

@@ -427,6 +427,22 @@ local function public_internet_ipblock()
     }
 end
 
+---测试槽编排兜底校验：禁止任何未经审批的超额内存、出网或持久化卷生效。
+---@param deploy table?
+---@param test_quota table?
+function M.assert_test_quota(deploy, test_quota)
+    local q = type(test_quota) == "table" and test_quota or {}
+    local max_mem = math.tointeger(q.max_memory_mib) or 512
+    local allow_egress = q.allow_egress == true
+    local allow_volume = q.allow_volume == true
+    local d = type(deploy) == "table" and deploy or {}
+    local req_mem = math.tointeger(d.memory_mib) or 512
+    assert(req_mem <= max_mem, string.format("测试槽内存申请 %dMi 超出已批准额度 %dMi", req_mem, max_mem))
+    assert(d.egress ~= true or allow_egress, "测试槽出网权限尚未获得管理员批准")
+    assert(not (type(d.volume_mount_path) == "string" and d.volume_mount_path ~= "") or allow_volume,
+        "测试槽持久化存储卷尚未获得管理员批准")
+end
+
 ---@param opts table
 ---@return table
 function M.app_network_policy(opts)

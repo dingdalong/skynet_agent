@@ -3,7 +3,12 @@ import type {
     PaneToolbar,
     WorkspaceRect,
 } from "@skynet/contracts";
-import { appPresentation, type PackagedAsset } from "./app-presentation";
+import {
+    appPresentation,
+    catalogPresentation,
+    type CatalogPresentation,
+    type PackagedAsset,
+} from "./app-presentation";
 import type { HostChannel } from "./host-channel";
 import { toolbarItems } from "./surface-toolbar";
 
@@ -40,6 +45,7 @@ export class AppSurface {
     #previewTimer?: ReturnType<typeof setTimeout>;
     #previewWaiters: Array<() => void> = [];
     #toolbar: PaneToolbar["items"] = [];
+    #pendingCatalog?: CatalogPresentation;
 
     constructor(
         readonly appId: string,
@@ -82,6 +88,7 @@ export class AppSurface {
         const old = this.#lease;
         const lease = (this.#lease = crypto.randomUUID());
         this.#id = "";
+        this.#pendingCatalog = undefined;
         if (old)
             void this.channel.call("detach", { leaseId: old }).catch(() => {});
         this.#toolbar = [];
@@ -109,15 +116,29 @@ export class AppSurface {
             }
             this.#id = crypto.randomUUID();
             this.frame.title = presentation.name;
-            this.frame.srcdoc = appPresentation(
-                presentation.html,
-                this.#id,
-                snapshot,
-                location.origin,
-                presentation.styles ?? "",
-                presentation.source ?? "builtin",
-                presentation.assets,
-            );
+            if ((presentation.source ?? "builtin") === "catalog") {
+                this.#pendingCatalog = catalogPresentation(
+                    presentation.html,
+                    this.#id,
+                    snapshot,
+                    location.origin,
+                    presentation.styles ?? "",
+                    presentation.assets ?? {},
+                );
+                this.frame.removeAttribute("srcdoc");
+                this.frame.src =
+                    "/catalog-frame.html?frame=" + encodeURIComponent(this.#id);
+            } else {
+                this.#pendingCatalog = undefined;
+                this.frame.removeAttribute("src");
+                this.frame.srcdoc = appPresentation(
+                    presentation.html,
+                    this.#id,
+                    snapshot,
+                    location.origin,
+                    presentation.styles ?? "",
+                );
+            }
             this.updateTimer();
         } catch (error) {
             if (this.#lease === lease && !this.#disposed)
@@ -283,6 +304,20 @@ export class AppSurface {
         )
             return;
         const { kind, requestId, input } = received;
+        if (kind === "catalog.frameReady") {
+            const payload = this.#pendingCatalog;
+            if (
+                !payload ||
+                payload.presentationId !== this.#id ||
+                this.#unloaded
+            ) {
+                void this.reload();
+                return;
+            }
+            this.#pendingCatalog = undefined;
+            this.send("catalog.init", payload);
+            return;
+        }
         if (kind === "document.attached") {
             // srcdoc reload can commit the old markup after pagehide. Wait
             // for it to attach, then replace it with a fresh document identity.

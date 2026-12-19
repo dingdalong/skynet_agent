@@ -17,6 +17,7 @@ defaults.cluster = {
                 update = true,
                 publish_batch = true,
                 grant_app_admin = true,
+                revoke_all_app_admins = true,
                 check_app_admin = true,
                 issue_test_ticket = true,
             },

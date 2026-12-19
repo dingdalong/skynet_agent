@@ -84,6 +84,23 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
                         end
                     elseif command == "find" then
                         local col, filter = ...
+                        if col == "user_accounts" then
+                            local rows = {}
+                            for _, doc in pairs(accounts) do
+                                local ok = true
+                                if filter.app_admin_ids then
+                                    ok = false
+                                    for _, app_id in ipairs(doc.app_admin_ids or {}) do
+                                        if app_id == filter.app_admin_ids then
+                                            ok = true
+                                            break
+                                        end
+                                    end
+                                end
+                                if ok then rows[#rows + 1] = table.deep_copy(doc) end
+                            end
+                            return error_code.succ, rows
+                        end
                         assert.are.equal("user_sessions", col)
                         local rows = {}
                         for _, doc in pairs(sessions) do
@@ -118,7 +135,16 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
                         return error_code.succ, 0
                     elseif command == "delete_user_session" then
                         local filter = ...
-                        if filter._id then sessions[filter._id] = nil end
+                        if filter._id then
+                            sessions[filter._id] = nil
+                        elseif filter["test_scope.app_id"] then
+                            local target_app = filter["test_scope.app_id"]
+                            for sid, doc in pairs(sessions) do
+                                if doc.test_scope and doc.test_scope.app_id == target_app then
+                                    sessions[sid] = nil
+                                end
+                            end
+                        end
                         return error_code.succ, 1
                     elseif command == "store_fields" then
                         local _, filter, fields = ...
@@ -434,5 +460,58 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
         assert.are.equal(error_code.call_fail, opened.ret)
         assert.is_true(opened.error.retryable)
         assert.are.equal(0, store.queue_depth)
+    end)
+
+    it("撤回应用管理员权限与下架应用均立即吊销在线/离线测试会话与待兑换测试票据", function()
+        local names = require("k8s.names")
+        local admin = register_first("admin", true)
+        assert.are.equal(error_code.succ, store:open_connection(admin.token).ret)
+        local bob = store:platform_request(admin.session, "UserManagementCreateReq", {
+            username = "bob",
+            password = "bob-password",
+        })
+        assert.are.equal(error_code.succ, bob.ret)
+        assert.is_true(store:grant_app_admin(bob.account.user_id, "notes"))
+
+        local app_hash = names.app_hash("notes")
+        local t1 = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes", as_admin = true })
+        assert.is_true(t1.ok)
+        local redeemed = store:http_auth("test_ticket", { ticket = t1.ticket, test_app_hash = app_hash })
+        assert.are.equal(error_code.succ, redeemed.ret)
+        assert.are.equal(error_code.succ, store:open_connection(redeemed.token, app_hash).ret)
+
+        local t2 = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes", as_admin = true })
+        assert.is_true(t2.ok)
+
+        -- 收回 bob 的 notes 管理员权限：立即踢掉在线测试会话、删除库内会话并作废未兑换票据
+        local revoked = store:platform_request(admin.session, "UserManagementSetAppAdminReq", {
+            user_id = bob.account.user_id,
+            app_id = "notes",
+            enabled = false,
+        })
+        assert.are.equal(error_code.succ, revoked.ret)
+        assert.is_nil(store.sessions[redeemed.session])
+        assert.is_nil(sessions[redeemed.session])
+        assert.are.equal(1, #kicks)
+        assert.are.equal(redeemed.session, kicks[1].session_id)
+        assert.are_not.equal(error_code.succ,
+            store:http_auth("resume", { token = redeemed.token, test_app_hash = app_hash }).ret)
+        assert.are_not.equal(error_code.succ,
+            store:http_auth("test_ticket", { ticket = t2.ticket, test_app_hash = app_hash }).ret)
+
+        -- 重新授予并建连，再调用 revoke_all_app_admins（彻底下架）：权限清空、测试会话全部踢下线并删库
+        assert.is_true(store:grant_app_admin(bob.account.user_id, "notes"))
+        local t3 = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes", as_admin = true })
+        local r3 = store:http_auth("test_ticket", { ticket = t3.ticket, test_app_hash = app_hash })
+        assert.are.equal(error_code.succ, store:open_connection(r3.token, app_hash).ret)
+        local t4 = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes", as_admin = true })
+        local r4 = store:http_auth("test_ticket", { ticket = t4.ticket, test_app_hash = app_hash })
+        assert.is_truthy(sessions[r4.session]) -- 离线测试会话
+
+        assert.is_true(store:revoke_all_app_admins("notes"))
+        assert.is_nil(accounts.bob.app_admin_ids)
+        assert.is_nil(store.sessions[r3.session])
+        assert.is_nil(sessions[r3.session])
+        assert.is_nil(sessions[r4.session])
     end)
 end)

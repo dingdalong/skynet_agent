@@ -56,7 +56,8 @@ function DeployTestApp.prepare(action)
     end
     action.app_dir = validate_relative_dir(args.app_dir)
     action.cwd = action.workspace
-    action.needs_permission = false
+    -- 涉及新建应用立项、测试槽部署或清库重置（reset=true），统一经独立权限模型审查。
+    action.needs_permission = true
 end
 
 function DeployTestApp.execute(action, runtime, run, record)
@@ -147,6 +148,28 @@ function DeployTestApp.execute(action, runtime, run, record)
         record.status = "failed"
         record.error = msg
         return { ok = false, error = msg }
+    end
+
+    if built.status == "pending_test_quota" then
+        local req_q = type(built.requested) == "table" and built.requested or {}
+        local message = string.format(
+            "测试槽申请的资源超出已批准额度（申请内存 %sMi，出网=%s，持久化卷=%s），已自动提交测试资源额度审批申请，请等待应用中心管理员批准后再调用 deploy_test_app 部署测试槽。",
+            tostring(req_q.max_memory_mib or 512),
+            tostring(req_q.allow_egress == true),
+            tostring(req_q.allow_volume == true)
+        )
+        record.status = "completed"
+        record.error = nil
+        record.output = message .. "\nrequest_id=" .. tostring(built.request_id)
+        return {
+            ok = true,
+            status = "pending_test_quota",
+            app_id = args.app_id,
+            request_id = built.request_id,
+            requested = built.requested,
+            approved = built.approved,
+            message = message,
+        }
     end
 
     if built.status == "start_failed" then

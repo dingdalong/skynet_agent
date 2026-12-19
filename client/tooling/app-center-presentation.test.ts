@@ -552,5 +552,24 @@ describe("app-center presentation helpers", () => {
             },
         });
         expect(hasPendingMissingRequired(pendingService)).toBe(true);
+
+        const quotaPending = makeService({
+            app_id: "notes",
+            created: true,
+            pending_test_quota: {
+                request_id: "quota-1",
+                max_memory_mib: 1024,
+                allow_egress: true,
+                allow_volume: false,
+                applicant_user_id: "u-dev",
+                applicant_username: "dev",
+            },
+        });
+        expect(serviceStatusMeta(quotaPending).label).toBe("资源待审");
+        expect(summarizeServices([quotaPending]).pending).toBe(1);
+        expect(filterServices([quotaPending], "", "pending")).toHaveLength(1);
+        expect(filterServices([quotaPending], "dev", "pending")).toHaveLength(
+            1,
+        );
     });
 });
