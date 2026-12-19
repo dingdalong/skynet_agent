@@ -206,7 +206,7 @@ Kubernetes 平台节点和 App Center 启动的应用都把源码打在镜像里
 
 拷入的文件保存在当前 Pod 容器的可写层。Pod 被重建后恢复镜像中的源码，例如 `control.sh stop` 后重新启动，或在应用中心重新启用、升级应用。所以同一修改要随后发布新镜像。「关于」中的构建短码仍是镜像的，热修记录见节点日志中的 `answer_hotfix_request`。
 
-在使用 Skynet `debug_console` 的测试容器中，也可对指定实例发送热修命令。
+在使用 Skynet `skynet_console` 的测试容器中，也可对指定实例发送热修命令。
 
 ```text
 dbgcmd .gateway HOTFIX gateway.app_router

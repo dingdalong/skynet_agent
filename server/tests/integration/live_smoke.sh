@@ -148,4 +148,88 @@ if [ -n "$permission_line" ]; then
         }
     ' "$evidence/llm.log" || { echo '同一轮对话的独立权限模型用量或免检调用次数校验失败' >&2; exit 1; }
 fi
+
+# DNS 失败验收：将模型地址设为无效域名（带临时 API Key），确认快速失败且日志为 llm_http_request_failed 而非 llm_timeout，再恢复配置。
+if ! probe agent_gateway_probe dns_failure >"$evidence/dns_failure.log" 2>&1; then cat "$evidence/dns_failure.log"; exit 1; fi
+cat "$evidence/dns_failure.log"
+dns_run=$(sed -n 's/.*DNS 失败验证通过 run=\(run-[a-zA-Z0-9-]*\).*/\1/p' "$evidence/dns_failure.log" | tail -n 1)
+test -n "$dns_run" || { echo 'DNS 失败验证未返回 run_id' >&2; exit 1; }
+kctl -n "$APPS_NAMESPACE" logs -l skynet.io/role=app,skynet.io/app=agent >"$evidence/dns_agent.log" 2>&1
+grep -F "run=${dns_run} stage=request_model reason=llm_http_request_failed" "$evidence/dns_agent.log" >/dev/null || {
+    echo "DNS 失败日志缺少预期 stage=request_model reason=llm_http_request_failed (run=${dns_run})" >&2
+    grep -F "run=${dns_run}" "$evidence/dns_agent.log" >&2 || true
+    exit 1
+}
+if grep -F "run=${dns_run}" "$evidence/dns_agent.log" | grep -F "reason=llm_timeout" >/dev/null; then
+    echo "DNS 失败不应记录为 llm_timeout (run=${dns_run})" >&2
+    exit 1
+fi
+daily_provider | probe agent_gateway_probe configure_models
+
 probe agent_gateway_probe live
+
+# 优雅停服验收：按 agent → sandbox-manager → gateway → app-center 顺序逐个删除 Pod，
+# 删除前挂后台日志流，校验 30 秒内退出、日志包含「清理完成 succeeded=true」且新 Pod 与整条链路恢复就绪。
+graceful_stop_pod() {
+    comp=$1
+    ns=$2
+    selector=$3
+    old_pod=$(kctl -n "$ns" get pods -l "$selector" -o jsonpath='{.items[0].metadata.name}')
+    test -n "$old_pod" || { echo "找不到待停服的 ${comp} Pod (ns=${ns} selector=${selector})" >&2; exit 1; }
+    stop_log="$evidence/stop-${comp}.log"
+    : >"$stop_log"
+    kctl -n "$ns" logs -f "$old_pod" >"$stop_log" 2>&1 &
+    log_pid=$!
+    attach_attempt=0
+    until [ -s "$stop_log" ] || [ "$attach_attempt" -ge 25 ]; do
+        attach_attempt=$((attach_attempt + 1))
+        sleep 0.2
+    done
+    started=$(date +%s)
+    kctl -n "$ns" delete pod "$old_pod" --wait=true --timeout=35s >/dev/null
+    ended=$(date +%s)
+    elapsed=$((ended - started))
+    wait_log=0
+    while kill -0 "$log_pid" 2>/dev/null && [ "$wait_log" -lt 25 ]; do
+        wait_log=$((wait_log + 1))
+        sleep 0.2
+    done
+    if kill -0 "$log_pid" 2>/dev/null; then
+        kill "$log_pid" 2>/dev/null || true
+    fi
+    wait "$log_pid" 2>/dev/null || true
+    if [ "$elapsed" -ge 30 ]; then
+        echo "${comp} Pod (${old_pod}) 优雅停服耗时 ${elapsed}s >= 30s" >&2
+        tail -40 "$stop_log" >&2 || true
+        exit 1
+    fi
+    if ! grep -F "清理完成 succeeded=true" "$stop_log" >/dev/null; then
+        echo "${comp} Pod (${old_pod}) 停服日志缺少「清理完成 succeeded=true」" >&2
+        tail -40 "$stop_log" >&2 || true
+        exit 1
+    fi
+    wait_attempt=0
+    while true; do
+        new_pod=$(kctl -n "$ns" get pods -l "$selector" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+        ready_status=$(kctl -n "$ns" get pods -l "$selector" \
+            -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+        if [ -n "$new_pod" ] && [ "$new_pod" != "$old_pod" ] && [ "$ready_status" = "True" ]; then
+            break
+        fi
+        wait_attempt=$((wait_attempt + 1))
+        [ "$wait_attempt" -lt 180 ] || { echo "等待重建的 ${comp} Pod 就绪超时" >&2; exit 1; }
+        sleep 0.5
+    done
+    probe_attempt=0
+    until probe agent_gateway_probe ready >/dev/null 2>&1; do
+        probe_attempt=$((probe_attempt + 1))
+        [ "$probe_attempt" -lt 180 ] || { echo "删除 ${comp} Pod 后业务链路未恢复就绪" >&2; exit 1; }
+        sleep 0.5
+    done
+    printf '优雅停服验证通过: %s (%s) 耗时 %ds\n' "$comp" "$old_pod" "$elapsed"
+}
+
+graceful_stop_pod agent "$APPS_NAMESPACE" "skynet.io/role=app,skynet.io/app=agent"
+graceful_stop_pod sandbox-manager "$CORE_NAMESPACE" "skynet.io/component=sandbox-manager"
+graceful_stop_pod gateway "$CORE_NAMESPACE" "skynet.io/component=gateway"
+graceful_stop_pod app-center "$CORE_NAMESPACE" "skynet.io/component=app-center"

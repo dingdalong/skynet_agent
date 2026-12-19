@@ -1,5 +1,6 @@
 local skynet = require("skynet")
 local socket = require("skynet.socket")
+local dns = require("helper.dns")
 local sockethelper = require("http.sockethelper")
 local internal = require("http.internal")
 
@@ -159,8 +160,25 @@ local function connect_cancellable(host, port, remaining_ticks, request)
     if request then
         request.stream = handle
     end
+    local deadline = skynet.now() + remaining_ticks
     skynet.fork(function()
-        local opened, open_err = socket.open(host, port)
+        local ip, resolve_err = dns.resolve(host, { timeout_ticks = remaining_ticks })
+        if aborted or finished then
+            return
+        end
+        if not ip then
+            err = resolve_err or ("DNS 解析失败: " .. tostring(host))
+            finished = true
+            skynet.wakeup(co)
+            return
+        end
+        if (request and request.cancelled) or skynet.now() >= deadline then
+            err = (request and request.cancelled) and "cancelled" or "timeout"
+            finished = true
+            skynet.wakeup(co)
+            return
+        end
+        local opened, open_err = socket.open(ip, port)
         if aborted or finished then
             if opened then pcall(socket.close, opened) end
             return

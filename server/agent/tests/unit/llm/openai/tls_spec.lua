@@ -182,6 +182,8 @@ describe("agent_tls 证书与主机名校验", function()
             local server <close> = agent_tls.new_server(cert_file, key_file)
             local server_to_client = {}
             local closed_fds = {}
+            local opened_hosts = {}
+            local tls_hosts = {}
             local responded = false
 
             local function push_reply(bytes)
@@ -192,13 +194,22 @@ describe("agent_tls 证书与主机名校验", function()
 
             local transport_scope = Scope.new({
                 ["agent.llm.openai.transport"] = false,
+                ["helper.dns"] = {
+                    resolve = function()
+                        return "127.0.0.1", nil
+                    end,
+                },
                 agent_tls = {
                     new_client = function(host)
+                        tls_hosts[#tls_hosts + 1] = host
                         return agent_tls.new_client(host, ca_crt)
                     end,
                 },
                 ["skynet.socket"] = {
-                    open = function() return 42 end,
+                    open = function(host)
+                        opened_hosts[#opened_hosts + 1] = host
+                        return 42
+                    end,
                     close = function(fd) closed_fds[#closed_fds + 1] = fd end,
                     shutdown = function() end,
                 },
@@ -265,17 +276,23 @@ describe("agent_tls 证书与主机名校验", function()
                 return { status = stream.status, body = table.concat(chunks) }
             end)
             transport_scope:restore()
-            return ok, res, closed_fds
+            return ok, res, closed_fds, opened_hosts, tls_hosts
         end
 
-        local ok_good, res_good, closed_good = run_https_case("https://api.example.test/v1/responses", good_crt, good_key)
+        local ok_good, res_good, closed_good, opened_good, tls_good = run_https_case(
+            "https://api.example.test/v1/responses", good_crt, good_key)
         luassert.is_true(ok_good, tostring(res_good))
         luassert.are.same({ status = 200, body = "hello" }, res_good)
         luassert.are.same({ 42 }, closed_good)
+        luassert.are.same({ "127.0.0.1" }, opened_good)
+        luassert.are.same({ "api.example.test" }, tls_good)
 
-        local ok_bad, err_bad, closed_bad = run_https_case("https://wrong.example.test/v1/responses", good_crt, good_key)
+        local ok_bad, err_bad, closed_bad, opened_bad, tls_bad = run_https_case(
+            "https://wrong.example.test/v1/responses", good_crt, good_key)
         luassert.is_false(ok_bad)
         luassert.truthy(tostring(err_bad):find("证书校验失败", 1, true))
         luassert.are.same({ 42 }, closed_bad)
+        luassert.are.same({ "127.0.0.1" }, opened_bad)
+        luassert.are.same({ "wrong.example.test" }, tls_bad)
     end)
 end)

@@ -2,6 +2,7 @@ local class = require("class")
 local json = require("cjson")
 local skynet = require("skynet")
 local socket = require("skynet.socket")
+local dns = require("helper.dns")
 local Run = require("agent.run")
 local log = require("log")
 
@@ -77,11 +78,20 @@ local function connect_sandbox(addr)
     local deadline = skynet.now() + 50
     local last_err = nil
     while true do
-        local sid, err = socket.open(host, port)
-        if sid then
-            return sid
+        local remaining = deadline - skynet.now()
+        if remaining <= 0 then
+            error(Run.error("runtime_unavailable", "沙盒执行环境不可用: " .. tostring(last_err or "timeout")), 0)
         end
-        last_err = err
+        local ip, resolve_err = dns.resolve(host, { timeout_ticks = remaining })
+        if ip then
+            local sid, err = socket.open(ip, port)
+            if sid then
+                return sid
+            end
+            last_err = err
+        else
+            last_err = resolve_err
+        end
         if skynet.now() < deadline then
             skynet.sleep(2)
         else

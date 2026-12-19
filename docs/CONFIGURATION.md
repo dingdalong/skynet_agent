@@ -43,7 +43,7 @@ kubelet-arg:
 | `GATEWAY_HOST`、`POD_IP` | Gateway 明文监听地址仅允许回环地址或 K8s downward API 注入的 `POD_IP`（未设置时默认 `127.0.0.1`） |
 | `CLUSTER_BIND_HOST`、`APP_CLUSTER_PORT` | 节点 Skynet Cluster 绑定地址（默认 `127.0.0.1`，K8s 下注入 `0.0.0.0`）与应用集群端口（默认随机 `0`，K8s 下注入固定 `18090`） |
 | `APP_CENTER_ADDR`、`GATEWAY_CLUSTER_ADDR`、`SANDBOX_MANAGER_CLUSTER_ADDR` | 完整 `host:port` 集群地址（K8s 下指向 `<service>.<project>-core.svc.cluster.local:<port>`） |
-| `MONGO_HOST`、`MONGO_ROOT_PASSWORD_FILE` | 平台节点连接 MongoDB 的主机名与只读 `root` 密码文件路径（K8s 下挂载 `/mongo-secret/root.password`，读取时去掉末尾换行） |
+| `MONGO_HOST`、`MONGO_USERNAME`、`MONGO_ROOT_PASSWORD_FILE` | 平台节点连接 MongoDB 的主机名、用户名（默认 `root`）与只读 `root` 密码文件路径（K8s 下挂载 `/mongo-secret/root.password`，读取时去掉末尾换行） |
 | `CLUSTER_KEY_FILE` | Gateway、App Center 与 Sandbox Manager 共享密钥文件，默认 `/cluster/gateway.key` |
 | `APP_PROJECT`、`CORE_NAMESPACE`、`APPS_NAMESPACE` | 平台项目前缀（默认 `skynet-agent`）及核心/应用双 Namespace 名（`<project>-core` / `<project>-apps`） |
 | `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages` |
@@ -53,7 +53,8 @@ kubelet-arg:
 | `APP_ID`、`APP_SCHEMA` | 应用稳定标识与独立协议入口。`APP_ID` 由编排器注入，`APP_SCHEMA` 在应用镜像中设置 |
 | `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua` |
 | `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp` |
-| `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `debug_console`，仅供测试与排查使用 |
+| `SKYNET_DEBUG_CONSOLE_PORT` | 可选的 Skynet 回环调试控制台端口（1–65535）。未设置时不启动 `skynet_console`，仅供测试与排查使用 |
+| `SKYNET_LOG_LEVEL` | 可选的节点日志级别（`debug` / `info` / `warn` / `error`，默认 `info`），覆盖 `runtime.log_level` |
 | `SSL_CERT_FILE`、`SSL_CERT_DIR` | OpenSSL 根证书文件或目录路径。Agent 发起 HTTPS 模型请求时默认校验系统根证书；对接自建私有 CA 模型网关时，可将私有根证书打入 Agent 镜像的系统信任库，或在镜像 `/opt/skynet/deploy.json` 的 `settings` 中声明后于应用中心配置 |
 
 ## 配置加载顺序
@@ -71,6 +72,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径
 | ----------------------------------- | ------------------------------------ |
 | `runtime.control_dir`               | 安全绝对路径（非根目录），默认 `/tmp`，由 `NODE_CONTROL_DIR` 覆盖 |
 | `runtime.debug_console_port`        | 可选的 1–65535 整数，由 `SKYNET_DEBUG_CONSOLE_PORT` 覆盖；仅监听回环地址 |
+| `runtime.log_level`                 | 可选的 `debug`、`info`、`warn` 或 `error`（默认 `info`），由 `SKYNET_LOG_LEVEL` 覆盖 |
 | `database.service`                  | 本节点启动的数据库服务名，默认 `database.base` |
 | `cluster.auth`                      | 必填跨节点鉴权模式：底座支持 `"none"`（免鉴权直通，禁止同时配置 `cluster.exposed`）或 `"allowlist"`（按 `cluster.exposed` 白名单拦截）；本平台经 `platform.config.load` 强制要求 `"allowlist"` |
 | `cluster.bind_host`、`cluster.port`、`cluster.peers`、`cluster.key_file`、`cluster.exposed` | 节点集群绑定地址、监听端口、对端完整地址表、共享密钥路径及暴露命令白名单 |

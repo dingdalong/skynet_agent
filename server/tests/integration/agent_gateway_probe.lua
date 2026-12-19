@@ -1,3 +1,4 @@
+local skynet = require("skynet")
 local gateway = require("testkit.gateway_socket")
 local support = require("testkit.platform_support")
 local enum = require("enum")
@@ -629,6 +630,27 @@ function M.run(config)
             assert(ro_result.content:find("beta-marker", 1, true), "回复缺少 beta-marker")
             print(string.format("真实模型已通过网关完成补丁、命令与并发只读工具执行 (max_parallel_group=%d)",
                 max_shared_group))
+            return
+        end
+        if config.mode == "dns_failure" then
+            local admin = fixture_admin()
+            local current = admin:request("AgentModelProviderGetReq").model_provider
+            support.equal(admin:request("AgentModelProviderSetReq", {
+                base_url = "https://nonexistent.invalid",
+                api_key = "dns-failure-probe-key",
+                models = current.models,
+                default_model_id = current.default_model_id,
+                permission_model_id = current.permission_model_id,
+                revision = current.revision,
+            }).ret, 1)
+            local client = login()
+            local started = skynet.now()
+            local session = client:send_message(nil, "DNS 失败快速返回探针", 2000)
+            local elapsed = skynet.now() - started
+            local result = last(session)
+            support.equal(result.status, enum.message_status.failed, "无效域名请求应失败")
+            assert(elapsed < 1000, "无效域名失败耗时超过 10 秒，实际 ticks=" .. tostring(elapsed))
+            print(string.format("DNS 失败验证通过 run=%s elapsed_ticks=%d", tostring(result.run_id), elapsed))
             return
         end
         if config.mode == "live" then

@@ -34,7 +34,8 @@ FORMAT_TARGETS := format format-changed check-format
 .PHONY: help base-images env-images platform-images build dev-image formatter-image \
 	export-env import-env dev-shell \
 	test test-native test-protobuf-shared test-probe-support test-three-layer-hotfix test-hotfix-runtime test-service-runtime \
-	test-shutdown-runtime test-hotfix-watch test-cluster-auth test-tool-process test-agent-gateway test-service-control \
+	test-shutdown-runtime test-hotfix-watch test-cluster-auth test-http-metrics test-console-runtime test-dns \
+	test-tool-process test-agent-gateway test-service-control \
 	test-integration check-basic check test-live $(FORMAT_TARGETS)
 
 help:
@@ -87,7 +88,7 @@ export-env:
 		$(MAKE) -C env images; \
 	fi
 	@extra="$$($(SERVER_ENV_IMAGES) all-images)"; \
-	$(BASE_ENV_IMAGES) export "$(ENV_ARCHIVE)" $$extra "$(MONGO_TEST_IMAGE)"
+	ENV_INCLUDE_MONITORING=0 $(BASE_ENV_IMAGES) export "$(ENV_ARCHIVE)" $$extra "$(MONGO_TEST_IMAGE)"
 
 import-env:
 	@$(BASE_ENV_IMAGES) import "$(ENV_ARCHIVE)"
@@ -136,6 +137,15 @@ test-hotfix-watch:
 test-cluster-auth:
 	@$(MAKE) -C skynet_base test-cluster-auth
 
+test-http-metrics:
+	@$(MAKE) -C skynet_base test-http-metrics
+
+test-console-runtime:
+	@$(MAKE) -C skynet_base test-console-runtime
+
+test-dns:
+	@$(MAKE) -C skynet_base test-dns
+
 test-tool-process:
 	@$(MAKE) -C agent test-tool-process
 
@@ -158,6 +168,9 @@ test-integration: dev-image
 		"skynet_base:shutdown-runtime=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-shutdown-runtime" \
 		"skynet_base:hotfix-watch=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-hotfix-watch" \
 		"skynet_base:cluster-auth=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-cluster-auth" \
+		"skynet_base:http-metrics=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-http-metrics" \
+		"skynet_base:console-runtime=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-console-runtime" \
+		"skynet_base:dns=$(MAKE) -C skynet_base DEV_IMAGE_DEP= test-dns" \
 		"platform_sdk:probe-support=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-probe-support" \
 		"platform_sdk:three-layer-hotfix=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-three-layer-hotfix" \
 		"agent-gateway=$(MAKE) DEV_IMAGE_DEP= test-agent-gateway" \

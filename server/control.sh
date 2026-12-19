@@ -163,7 +163,7 @@ case "${1:-status}" in
         ;;
     stop)
         if kctl get ns "$core_ns" >/dev/null 2>&1; then
-            # 停服顺序：先停入口和沙盒/应用控制面（preStop 写 skynet-stop 优雅排空），最后停 MongoDB。
+            # 停服顺序：先停入口和沙盒/应用控制面（SIGTERM 由底座入口脚本翻译为 skynet-stop 优雅排空），最后停 MongoDB。
             for dep in web-client app-center sandbox-manager gateway; do
                 if kctl -n "$core_ns" get "deployment/$dep" >/dev/null 2>&1; then
                     kctl -n "$core_ns" scale "deployment/$dep" --replicas=0 >/dev/null

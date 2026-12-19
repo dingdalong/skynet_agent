@@ -229,17 +229,6 @@ function M.deployment(opts)
                 memory = tostring(memory_mib) .. "Mi",
             },
         },
-        lifecycle = {
-            preStop = {
-                exec = {
-                    command = {
-                        "/bin/sh",
-                        "-c",
-                        "touch /tmp/skynet-stop && i=0; while [ $i -lt 30 ] && [ -f /tmp/skynet-ready ]; do sleep 0.5; i=$((i+1)); done",
-                    },
-                },
-            },
-        },
         readinessProbe = {
             exec = {
                 command = { "test", "-f", "/tmp/skynet-ready" },

@@ -503,6 +503,10 @@ function Center:request(_, key, generation, identity, body)
     return self.codec:encode_body(name:gsub("Req$", "Res"), response)
 end
 
+function Center:begin_close()
+    self.freezing = true
+end
+
 function Center:close()
     self.freezing = true
     local targets = {}

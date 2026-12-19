@@ -1170,3 +1170,167 @@ describe("Agent 只读专用工具与容器内 readonly 实现", function()
         assert.matches("fatal parse error", stub_fatal.error)
     end)
 end)
+
+describe("Agent 沙盒连接 DNS 解析", function()
+    local scope
+
+    after_each(function()
+        if scope then
+            scope:restore()
+            scope = nil
+        end
+    end)
+
+    local function release_read_stub()
+        local step = 0
+        return function(_, length)
+            step = step + 1
+            if step == 1 then
+                assert.are.equal(5, length)
+                return string.pack(">BI4", 3, 1)
+            end
+            return "\0"
+        end
+    end
+
+    it("沙盒域名先经 helper.dns 解析再建连，IPv6 去括号直通", function()
+        local now = 100
+        local dns_calls, opened = {}, {}
+        scope = Scope.new({
+            ["agent.tools.runtime"] = false,
+            skynet = {
+                now = function() return now end,
+                sleep = function(ticks) now = now + (ticks or 0) end,
+                timeout = function() end,
+            },
+            ["helper.dns"] = {
+                resolve = function(host, opts)
+                    dns_calls[#dns_calls + 1] = { host = host, timeout_ticks = opts and opts.timeout_ticks }
+                    if host == "::1" then return "::1", nil end
+                    return "10.43.0.15", nil
+                end,
+            },
+            ["skynet.socket"] = {
+                open = function(host, port)
+                    opened[#opened + 1] = { host = host, port = port }
+                    return 7, nil
+                end,
+                write = function() return true end,
+                read = release_read_stub(),
+                close = function() end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        local Runtime = require("agent.tools.runtime")
+        local project = {
+            directory = "u/projects-by-id/" .. string.rep("a", 32),
+            project_id = "p1",
+            project_name =
+            "demo"
+        }
+
+        Runtime.release(project, { sandbox_addr = "sandbox-manager.skynet-agent-core.svc:18091" })
+        package.loaded["skynet.socket"].read = release_read_stub()
+        Runtime.release(project, { sandbox_addr = "[::1]:18091" })
+
+        assert.are.same({
+            { host = "sandbox-manager.skynet-agent-core.svc", timeout_ticks = 50 },
+            { host = "::1",                                   timeout_ticks = 50 },
+        }, dns_calls)
+        assert.are.same({
+            { host = "10.43.0.15", port = 18091 },
+            { host = "::1",        port = 18091 },
+        }, opened)
+    end)
+
+    it("沙盒重试按剩余时间递减解析，无剩余时间直接失败且不传非正数超时", function()
+        local now = 100
+        local dns_calls, open_calls = {}, 0
+        scope = Scope.new({
+            ["agent.tools.runtime"] = false,
+            skynet = {
+                now = function() return now end,
+                sleep = function(ticks) now = now + (ticks or 0) end,
+                timeout = function() end,
+            },
+            ["helper.dns"] = {
+                resolve = function(host, opts)
+                    local ticks = opts and opts.timeout_ticks or 0
+                    assert.is_true(ticks > 0, "不得向 helper.dns 传入非正数超时")
+                    dns_calls[#dns_calls + 1] = { host = host, timeout_ticks = ticks }
+                    if #dns_calls == 1 then
+                        now = now + 20
+                        return "10.43.0.15", nil
+                    end
+                    now = now + 27
+                    return nil, "DNS 解析超时: " .. host
+                end,
+            },
+            ["skynet.socket"] = {
+                open = function()
+                    open_calls = open_calls + 1
+                    return nil, "connection refused"
+                end,
+                close = function() end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        local Runtime = require("agent.tools.runtime")
+        local project = {
+            directory = "u/projects-by-id/" .. string.rep("b", 32),
+            project_id = "p2",
+            project_name =
+            "demo"
+        }
+
+        local ok, err = pcall(Runtime.release, project, { sandbox_addr = "sandbox-manager.skynet-agent-core.svc:18091" })
+        assert.is_false(ok)
+        assert.are.equal("runtime_unavailable", err.code)
+        assert.matches("sandbox%-manager%.skynet%-agent%-core%.svc", tostring(err))
+        assert.are.same({
+            { host = "sandbox-manager.skynet-agent-core.svc", timeout_ticks = 50 },
+            { host = "sandbox-manager.skynet-agent-core.svc", timeout_ticks = 28 },
+        }, dns_calls)
+        assert.are.equal(1, open_calls)
+    end)
+
+    it("沙盒 DNS 持续失败直接报 runtime_unavailable 且不建连", function()
+        local now = 100
+        local open_calls = 0
+        scope = Scope.new({
+            ["agent.tools.runtime"] = false,
+            skynet = {
+                now = function() return now end,
+                sleep = function(ticks) now = now + (ticks or 0) end,
+                timeout = function() end,
+            },
+            ["helper.dns"] = {
+                resolve = function(host)
+                    now = now + 60
+                    return nil, "DNS 解析失败: " .. host .. ": nxdomain"
+                end,
+            },
+            ["skynet.socket"] = {
+                open = function()
+                    open_calls = open_calls + 1
+                    return 9, nil
+                end,
+                close = function() end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        local Runtime = require("agent.tools.runtime")
+        local project = {
+            directory = "u/projects-by-id/" .. string.rep("c", 32),
+            project_id = "p3",
+            project_name =
+            "demo"
+        }
+
+        local ok, err = pcall(Runtime.release, project, { sandbox_addr = "missing-sandbox.invalid:18091" })
+        assert.is_false(ok)
+        assert.are.equal("runtime_unavailable", err.code)
+        assert.matches("missing%-sandbox%.invalid", tostring(err))
+        assert.are.equal(0, open_calls)
+    end)
+end)

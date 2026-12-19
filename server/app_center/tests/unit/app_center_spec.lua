@@ -361,6 +361,149 @@ describe("应用中心公开目录", function()
         assert.is_true(center.closed)
         assert.same({ "echo" }, stopped)
     end)
+
+    it("关服开始时通过 begin_close 置位 freezing，立即打断等待应用注册的在途 request", function()
+        local now = 100
+        local waiting_drain, slept_co = nil, nil
+        local managed_actions = {}
+        local inner_scope = Scope.new({
+            skynet = {
+                now = function() return now end,
+                sleep = function(ticks)
+                    now = now + (ticks or 0)
+                    slept_co = coroutine.running()
+                    coroutine.yield("sleeping")
+                end,
+                wait = function(co)
+                    waiting_drain = co
+                    coroutine.yield("waiting_drain")
+                end,
+                wakeup = function(co)
+                    if waiting_drain == co then
+                        waiting_drain = nil
+                    end
+                end,
+                fork = function(fn) fn() end,
+                setenv = function() end,
+                getenv = function() return nil end,
+                self = function() return 9 end,
+                dispatch = function() end,
+                retpack = function(...) return ... end,
+                error = function() end,
+            },
+            ["skynet.crypt"] = {
+                randomkey = function() return "12345678" end,
+                hexencode = function() return string.rep("a", 32) end,
+            },
+            ["skynet.cluster"] = {
+                register = function() end,
+            },
+            ["skynet.queue"] = function()
+                return function(fn, ...) return fn(...) end
+            end,
+            ["platform.nodes"] = {
+                key = function() return "key" end,
+            },
+            ["helper.process_runner"] = {},
+            ["helper.node_version"] = { read = function() return "1.3.0" end },
+            ["etc.cfg"] = {
+                cluster = { auth = "allowlist", port = 18081, peers = { gateway = "127.0.0.1:18082" } },
+                database = { host = "127.0.0.1", port = 27017 },
+                app_center = { project = "skynet-test", user_authdb = "app_credentials", client_package_root = "/unused" },
+            },
+            log = {
+                info = function() end,
+                failure = function() end,
+                set_level = function() end,
+                get_level = function()
+                    return
+                    "info"
+                end
+            },
+            rpc = {
+                call = function() return error_code.succ end,
+                call_timeout = function(_, _, command)
+                    if command == "replace_one" then return error_code.succ, 1 end
+                    return error_code.succ, nil
+                end,
+            },
+            ["base.service"] = false,
+            service = false,
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = false,
+        })
+        finally(function() inner_scope:restore() end)
+
+        local Service = require("service")
+        local Center = require("app_center")
+        local Deployment = require("app_center.deployment")
+        Deployment.manage = function(_, action)
+            managed_actions[#managed_actions + 1] = action
+            if action == "start" then
+                return { host = "app-echo.skynet-test-apps.svc" }
+            end
+            return { exit_code = 0 }
+        end
+
+        local instance = Center:new()
+        instance.key, instance.epoch = "key", "epoch"
+        instance.codec:init("app-center")
+        instance.apps["app-center"] = { app_id = "app-center", enabled = true, version = "1.3.0" }
+        instance.documents.echo = {
+            _id = "echo",
+            approved = { name = "Echo", image_id = "sha256:echo" },
+            database = { name = "app_echo", username = "app_echo", password = "pw" },
+            desired = false,
+            registration_key = string.rep("f", 64),
+        }
+
+        local svc = Service:new(instance)
+        svc.owner = 1
+        svc.state = "ready"
+
+        local req_body = instance.codec:encode_body("AppCenterSetReq", { app_id = "echo", enabled = true })
+        local req_code, req_raw
+        local req_co = coroutine.create(function()
+            req_code, req_raw = svc:invoke({ source = 2 }, "request", "key", "epoch",
+                { administrator = true, username = "admin" }, req_body)
+        end)
+        local ok_req, req_tag = coroutine.resume(req_co)
+        assert.is_true(ok_req, tostring(req_tag))
+        assert.are.equal("sleeping", req_tag)
+        assert.are.equal(1, svc.active_commands)
+        assert.is_false(instance.freezing)
+
+        -- 发起关服：Service 先调 begin_close() 冻结 center，再挂起等待在途 request 结束。
+        local close_code, close_ok
+        local close_co = coroutine.create(function()
+            close_code, close_ok = svc:invoke({ source = 1 }, "close")
+        end)
+        local ok_close, close_tag = coroutine.resume(close_co)
+        assert.is_true(ok_close, tostring(close_tag))
+        assert.are.equal("waiting_drain", close_tag)
+        assert.is_true(instance.freezing)
+        assert.is_false(instance.closed)
+
+        -- 恢复被阻塞在等待应用注册的 request：因 freezing 已置位立即退出，无需等到 60 秒超时。
+        assert.is_truthy(slept_co)
+        local ok_resume, resume_err = coroutine.resume(req_co)
+        assert.is_true(ok_resume, tostring(resume_err))
+        assert.are.equal(error_code.succ, req_code)
+        local res_name, res_payload = instance.codec:decode_body(req_raw, "Res")
+        assert.are.equal("AppCenterSetRes", res_name)
+        assert.are.equal(error_code.fail, res_payload.ret)
+        assert.are.equal(0, svc.active_commands)
+        assert.is_true(now < 200)
+
+        -- 在途命令归零后恢复关服协程，close() 停掉应用并成功完成。
+        local ok_finish, finish_err = coroutine.resume(close_co)
+        assert.is_true(ok_finish, tostring(finish_err))
+        assert.are.equal(error_code.succ, close_code)
+        assert.is_true(close_ok)
+        assert.is_true(instance.closed)
+        assert.same({ "start", "stop" }, managed_actions)
+    end)
 end)
 
 describe("应用中心审批与写入边界", function()
