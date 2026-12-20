@@ -57,7 +57,10 @@ flowchart TD
 
 ## 4. 准备验收账号
 
-仅在回环开发部署中创建固定账号。`skynet-test-admin` 需要应用中心和 Agent 两项应用管理权限，`skynet-test-user` 为普通用户。账号和密码见[验收脚本](../server/tests/integration/test_accounts.sh)。在「设置 → 用户管理」创建并授权，见[首次创建账号](DEVELOPMENT.md#首次创建账号)。
+所有真实 Gateway 与 K8s 测试统一以[验收账号脚本](../server/tests/integration/test_accounts.sh)为唯一账号真源：管理员为 `skynet-test-admin`，主普通用户为 `skynet-test-user`。
+
+- **日常回环部署**：在「设置 → 用户管理」预先创建上述两个账号（`skynet-test-admin` 授予应用中心和 Agent 两项应用管理权限，`skynet-test-user` 为普通用户，步骤见[首次创建账号](DEVELOPMENT.md#首次创建账号)）。允许连接日常部署的探针（`local_agent_probe`、`web-live-test`）只做登录，绝不自动注册账号。
+- **独立隔离测试（`APP_PROJECT=skynet-test-*`）**：复用同一组用户名（多用户隔离场景派生 `skynet-test-` 前缀账号，独立部署每次生成随机密码）。`server/tests/integration/runner.lua` 对隔离探针强制校验 `APP_PROJECT` 以 `skynet-test-` 开头，防止误连日常部署写入测试账号。
 
 ## 5. Agent 交付
 

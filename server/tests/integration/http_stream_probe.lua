@@ -135,7 +135,7 @@ function M.run(config)
     local host, port, authority = parse_gateway_addr(config.gateway_url)
     local clients = {}
     local ok, failure = xpcall(function()
-        local admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password)
+        local admin = gateway.open_account(config.gateway_url, config.admin_username, config.admin_password)
         clients[#clients + 1] = admin
         support.until_true(function()
             local list = admin:request("AppCenterListReq")
@@ -147,8 +147,8 @@ function M.run(config)
 
         -- 1. 离线会话（未建立 WS）必须返回 401
         local reg_st, reg_auth = gateway.auth_post(config.gateway_url, "register", {
-            username = "http-stream-user",
-            password = gateway.fixture_password,
+            username = config.user_username,
+            password = config.user_password,
         }, { bearer_mode = true })
         support.equal(reg_st, 200)
         local bearer_token = assert(reg_auth and reg_auth.token)
@@ -166,8 +166,8 @@ function M.run(config)
 
         -- 2. Cookie 会话通用鉴权校验（仅放行 Sec-Fetch-Site: same-origin，拒 none/缺失/跨站）
         local web_st, _, set_cookie = gateway.auth_post(config.gateway_url, "login", {
-            username = "http-stream-user",
-            password = gateway.fixture_password,
+            username = config.user_username,
+            password = config.user_password,
         }, {
             headers = {
                 Origin = "http://" .. authority,

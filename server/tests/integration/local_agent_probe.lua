@@ -71,10 +71,10 @@ end
 
 return {
     run = function(config)
-        local admin_name = assert(os.getenv("SKYNET_TEST_ADMIN_USERNAME"), "请提供应用中心验收账号")
-        local admin_password = assert(os.getenv("SKYNET_TEST_ADMIN_PASSWORD"), "请提供应用中心验收账号密码")
-        local user_name = assert(os.getenv("SKYNET_TEST_USERNAME"), "请提供普通验收账号")
-        local user_password = assert(os.getenv("SKYNET_TEST_PASSWORD"), "请提供普通验收账号密码")
+        local admin_name = assert(config.admin_username, "请提供应用中心验收账号")
+        local admin_password = assert(config.admin_password, "请提供应用中心验收账号密码")
+        local user_name = assert(config.user_username, "请提供普通验收账号")
+        local user_password = assert(config.user_password, "请提供普通验收账号密码")
         local client = gateway.open_account(config.gateway_url, admin_name, admin_password)
         check_version(client)
         client:close()

@@ -158,8 +158,6 @@ end
 
 local M = { AgentSocket = AgentSocket }
 
-M.fixture_password = "isolated-fixture-password"
-
 ---@param url string
 ---@param action string
 ---@param payload table?
@@ -210,9 +208,10 @@ function M.open_account(url, username, password, create, opts)
     return client, result
 end
 
-function M.login(url, username, password)
-    username = username or "probe-" .. crypt.hexencode(crypt.randomkey())
-    local client, result = M.open_account(url, username, password or M.fixture_password, password == nil)
+function M.login(url, username, password, create)
+    assert(type(username) == "string" and username ~= "", "缺少测试用户名")
+    assert(type(password) == "string" and password ~= "", "缺少测试密码")
+    local client, result = M.open_account(url, username, password, create == true)
     local snapshot = client:request("AgentSnapshotReq").snapshot
     support.equal(snapshot.user_id, result.identity.user_id)
     return client, snapshot, username

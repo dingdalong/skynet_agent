@@ -442,6 +442,12 @@ try {
     );
 
     // 3. 建立 WS 协议会话、完成首次超管注册并审批上线 agent 与 echo。
+    const adminUsername = process.env.SKYNET_TEST_ADMIN_USERNAME;
+    const userUsername = process.env.SKYNET_TEST_USERNAME;
+    assert.ok(
+        adminUsername && userUsername,
+        "缺少 SKYNET_TEST_ADMIN_USERNAME / SKYNET_TEST_USERNAME（请先加载 server/tests/integration/test_accounts.sh）",
+    );
     const fixturePassword = randomUUID().slice(0, 8);
     const socketReceivers = new WeakMap();
     const receiverFor = (client) => {
@@ -536,7 +542,7 @@ try {
         return { ws, token, username, userId, send };
     };
 
-    const admin = await openAccount("k8s-admin", {
+    const admin = await openAccount(adminUsername, {
         bootstrap_key: bootstrapKey,
     });
     assert.equal(
@@ -760,8 +766,8 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         return parsed.value;
     };
 
-    const devAlice = await openAccount("dev-alice");
-    const devBob = await openAccount("dev-bob");
+    const devAlice = await openAccount(userUsername);
+    const devBob = await openAccount(`${userUsername}-2`);
 
     // 3c. 双入口新建应用立项审批、幂等防重复、应用管理员自动授予与越权拦截
     const createRes = await devAlice.send("AppCenterCreateAppReq", {
@@ -804,7 +810,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "普通用户不应能批准立项申请",
     );
 
-    // 应用中心管理员批准立项 -> 经内部通道授予 dev-alice 该应用管理员权限。
+    // 应用中心管理员批准立项 -> 经内部通道授予申请人该应用管理员权限。
     assert.equal(
         (
             await admin.send("AppCenterReviewCreateReq", {
@@ -817,7 +823,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "管理员批准 Echo 立项失败",
     );
 
-    // dev-bob 不是 echo 管理员，调用签发 build_ticket 与查测试槽日志必须全部被拒。
+    // 第二个普通用户不是 echo 管理员，调用签发 build_ticket 与查测试槽日志必须全部被拒。
     const bobDeniedTicket = await runReleaseOp({
         op: "center_rpc",
         command: "platform_issue_build_ticket",
@@ -2324,6 +2330,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         review,
         request,
         withAccount,
+        readerUsername: "skynet-test-reader",
         until,
     });
 
@@ -2533,7 +2540,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 "-e",
                 `SKYNET_WEB_ADDRESS=http://127.0.0.1:${webPort}`,
                 "-e",
-                "SKYNET_TEST_USERNAME=k8s-admin",
+                `SKYNET_TEST_USERNAME=${adminUsername}`,
                 "-e",
                 `SKYNET_TEST_PASSWORD=${fixturePassword}`,
                 "skynet-agent-web-test:local",
@@ -2607,7 +2614,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 "/auth/login",
                 "POST",
                 {
-                    username: "k8s-admin",
+                    username: adminUsername,
                     password: fixturePassword,
                 },
             );
@@ -3391,7 +3398,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
             return { host: parsed.host, cookie };
         };
 
-        // 1) 撤回 dev-alice 的 echo 管理员权限 -> 已兑换的测试会话立即失效
+        // 1) 撤回应用管理员权限 -> 已兑换的测试会话立即失效
         const revokedSession = await openAndRedeem();
         assert.equal(
             (

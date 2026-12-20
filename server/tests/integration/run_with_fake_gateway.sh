@@ -10,6 +10,8 @@ server_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
 : "${MONGO_HOST:?请通过 make -C server test-integration 启动测试数据库}"
 : "${MONGO_PORT:?缺少测试数据库端口}"
 : "${MONGO_ROOT_PASSWORD:?缺少测试数据库密码}"
+export APP_PROJECT="skynet-test-fake-gw-$$"
+. "$server_root/tests/integration/test_accounts.sh"
 probe=$1
 gateway_port=18791
 fake_llm_port=18792

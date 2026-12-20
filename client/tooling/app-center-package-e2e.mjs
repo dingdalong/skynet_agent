@@ -23,6 +23,7 @@ export async function verifyClientPackages({
     review,
     request,
     withAccount,
+    readerUsername,
     until,
 }) {
     const chunkBytes = 192 * 1024;
@@ -154,7 +155,7 @@ export async function verifyClientPackages({
                 .pending.client.digest,
             digest,
         );
-        await withAccount("k8s-reader", async (reader) => {
+        await withAccount(readerUsername, async (reader) => {
             assert.notEqual(
                 (await read(reader, digest, "manifest.json")).ret,
                 1,
@@ -195,7 +196,7 @@ export async function verifyClientPackages({
             ),
         );
         assert.equal((await review("echo", pending, true)).ret, 1);
-        await withAccount("k8s-reader", async (reader) => {
+        await withAccount(readerUsername, async (reader) => {
             const approved = await directory(reader);
             assert.deepEqual(approved.services, []);
             const client = approved.catalog.find(

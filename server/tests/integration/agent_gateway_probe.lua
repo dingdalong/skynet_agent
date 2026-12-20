@@ -102,11 +102,11 @@ local function multi_user_flow(login)
     other:close()
 end
 
-local function app_center_flow(login, config)
-    local admin = login("fixture-reviewer")
-    local reader = login("app-center-reader")
-    local peer = login("app-center-peer")
-    local observer = login("app-center-observer")
+local function app_center_flow(login, fixture_admin, config)
+    local admin = fixture_admin()
+    local reader = login("skynet-test-reader")
+    local peer = login("skynet-test-peer")
+    local observer = login("skynet-test-observer")
     local function agent_addresses()
         return support.console(18003, 'call .main "status"')
     end
@@ -160,8 +160,8 @@ local function app_center_flow(login, config)
     support.control(config, "stop")
 end
 
-local function persistent_auth_flow(connect, gateway_url)
-    local username = "persist-" .. crypt.hexencode(crypt.randomkey())
+local function persistent_auth_flow(connect, gateway_url, user_password)
+    local username = "skynet-test-auth-" .. crypt.hexencode(crypt.randomkey()):sub(1, 8)
     local host = assert(gateway_url:match("^ws://([^/]+)"))
 
     -- 0. 未鉴权与浏览器携带 Bearer 的 WS Upgrade 均在握手前直接被拒绝。
@@ -171,7 +171,7 @@ local function persistent_auth_flow(connect, gateway_url)
     -- 1. 原生 Bearer 路径：POST /auth/register (bearer) -> WS Upgrade 带 Bearer 直连 -> /auth/resume -> /auth/logout 同步踢出。
     local reg_status, reg_body, reg_cookie = gateway.auth_post(gateway_url, "register", {
         username = username,
-        password = gateway.fixture_password,
+        password = user_password,
         remember_me = true,
     }, { bearer_mode = true })
     support.equal(reg_status, 200)
@@ -207,7 +207,7 @@ local function persistent_auth_flow(connect, gateway_url)
     -- 2. Web HttpOnly Cookie 路径：POST /auth/login (Path=/) -> WS Upgrade 带同源 Cookie -> 统一 32 条配额池优先淘汰离线会话。
     local login_status, login_body, login_cookie = gateway.auth_post(gateway_url, "login", {
         username = username,
-        password = gateway.fixture_password,
+        password = user_password,
         remember_me = true,
     })
     support.equal(login_status, 200)
@@ -234,7 +234,7 @@ local function persistent_auth_flow(connect, gateway_url)
     for index = 1, 32 do
         local st, body = gateway.auth_post(gateway_url, "login", {
             username = username,
-            password = gateway.fixture_password,
+            password = user_password,
             remember_me = false,
         }, { bearer_mode = true })
         support.equal(st, 200)
@@ -254,7 +254,7 @@ local function persistent_auth_flow(connect, gateway_url)
     end
     local overflow_st, overflow_body = gateway.auth_post(gateway_url, "login", {
         username = username,
-        password = gateway.fixture_password,
+        password = user_password,
         remember_me = false,
     }, { bearer_mode = true })
     support.equal(overflow_st, 200)
@@ -274,10 +274,10 @@ local function persistent_auth_flow(connect, gateway_url)
     assert(logout_body.ok == true)
 end
 
-local function protocol_flow(connect, gateway_url)
+local function protocol_flow(connect, gateway_url, user_password)
     local st, auth = gateway.auth_post(gateway_url, "register", {
-        username = "proto-" .. crypt.hexencode(crypt.randomkey()),
-        password = gateway.fixture_password,
+        username = "skynet-test-proto-" .. crypt.hexencode(crypt.randomkey()):sub(1, 8),
+        password = user_password,
     }, { bearer_mode = true })
     support.equal(st, 200)
     assert(auth.ok == true)
@@ -347,9 +347,9 @@ local function project_flow(login)
     phone:close()
 end
 
-local function storage_flow(login)
+local function storage_flow(login, fixture_admin)
     local user, snapshot = login()
-    local other = login("fixture-reviewer")
+    local other = fixture_admin()
     local default = user:request("AgentStorageUsageReq")
     support.equal(default.ret, 1)
     support.equal(default.used_bytes, 0)
@@ -395,7 +395,7 @@ local function configure_fixture(admin, login, config)
     local empty = admin:request(get).model_provider
     support.equal(empty.revision or "", "")
     assert(not empty.api_key_configured)
-    local user, snapshot = login("provider-history")
+    local user, snapshot = login("skynet-test-history")
     support.equal(#(snapshot.models or {}), 0)
     assert(not user:request(get).model_provider)
     support.equal(user:request("AgentChatReq", { text = "问题" }).error.message, "Agent 管理员尚未配置模型服务")
@@ -419,7 +419,7 @@ local function configure_fixture(admin, login, config)
     support.equal(admin:request(set, create).ret, 1)
     local first = user:send_message(nil, "[e2e:before-rotation]")
     support.equal(last(first).content, "E2E 成功")
-    local peer, identity = login("provider-admin")
+    local peer, identity = login("skynet-test-app-admin")
     support.equal(admin:request("UserManagementSetAppAdminReq", {
         user_id = identity.user_id, app_id = "agent", enabled = true }).ret, 1)
     local view = peer:request(get).model_provider
@@ -453,12 +453,13 @@ function M.run(config)
         return client:connect(headers)
     end
     local function login(username)
-        local client, snapshot, name = gateway.login(config.gateway_url, username)
+        username = username or ("skynet-test-u-" .. crypt.hexencode(crypt.randomkey()):sub(1, 8))
+        local client, snapshot, name = gateway.login(config.gateway_url, username, config.user_password, true)
         clients[#clients + 1] = client
         return client, snapshot, name
     end
     local function fixture_admin()
-        local admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password)
+        local admin = gateway.open_account(config.gateway_url, config.admin_username, config.admin_password)
         clients[#clients + 1] = admin
         return admin
     end
@@ -493,7 +494,7 @@ function M.run(config)
                     local file <close> = assert(io.open(config.server_log))
                     key = file:read("a"):match("首次超管注册 key=(%x+)")
                 end
-                admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password, true,
+                admin = gateway.open_account(config.gateway_url, config.admin_username, config.admin_password, true,
                     { bootstrap_key = assert(key) })
                 clients[#clients + 1] = admin
                 support.equal(admin:request("UserManagementSetRegistrationReq", { enabled = true }).ret, 1)
@@ -531,7 +532,7 @@ function M.run(config)
             support.equal(#admin:request("AgentSnapshotReq").snapshot.chat_sessions, 0)
             local provider = admin:request("AgentModelProviderGetReq").model_provider
             assert(provider.api_key_configured and provider.models[1].id == "e2e-test-model")
-            local user, snapshot = login("provider-history")
+            local user, snapshot = login("skynet-test-history")
             local removed, retained = false, false
             for _, summary in ipairs(snapshot.chat_sessions) do
                 assert((summary.recovery_notice or "") == "")
@@ -693,13 +694,13 @@ function M.run(config)
             print("真实模型通过 Agent 重启前后两轮上下文验证")
             return
         end
-        protocol_flow(connect, config.gateway_url)
-        persistent_auth_flow(connect, config.gateway_url)
+        protocol_flow(connect, config.gateway_url, config.user_password)
+        persistent_auth_flow(connect, config.gateway_url, config.user_password)
         chat_flow(login, config.app_log)
         multi_user_flow(login)
         project_flow(login)
-        storage_flow(login)
-        app_center_flow(login, config)
+        storage_flow(login, fixture_admin)
+        app_center_flow(login, fixture_admin, config)
         print("网关测试通过：用户路由、离线恢复、多端同步、并发、" ..
             "上下文、取消、重试与协议边界")
     end, debug.traceback)

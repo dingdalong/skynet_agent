@@ -20,6 +20,10 @@ daily_provider() { printf '%s\n' "$model_settings"; }
 export APP_PROJECT="skynet-test-live-$(date +%s)-$$"
 export CORE_NAMESPACE="${APP_PROJECT}-core"
 export APPS_NAMESPACE="${APP_PROJECT}-apps"
+. "$server_root/tests/integration/test_accounts.sh"
+SKYNET_TEST_ADMIN_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+SKYNET_TEST_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+export SKYNET_TEST_ADMIN_PASSWORD SKYNET_TEST_PASSWORD
 export REGISTRY="${REGISTRY:-registry.skynet-registry.svc:15000}"
 export LOCAL_REGISTRY_PUSH="${LOCAL_REGISTRY_PUSH:-127.0.0.1:15000}"
 export AGENT_PUSH_IMAGE="${LOCAL_REGISTRY_PUSH}/${APP_PROJECT}-agent:test"
@@ -100,10 +104,6 @@ AGENT_TEST_BOOTSTRAP_KEY=$(kctl -n "$CORE_NAMESPACE" logs deploy/gateway | sed -
 export AGENT_TEST_BOOTSTRAP_KEY
 
 if [ "$scenario" = web ]; then
-    export SKYNET_TEST_ADMIN_USERNAME=web-bootstrap SKYNET_TEST_USERNAME=web-fixture
-    SKYNET_TEST_ADMIN_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
-    SKYNET_TEST_PASSWORD=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
-    export SKYNET_TEST_ADMIN_PASSWORD SKYNET_TEST_PASSWORD
     export SKYNET_WEB_BOOTSTRAP_KEY="$AGENT_TEST_BOOTSTRAP_KEY"
     daily_provider | sh client/tooling/web.sh test-first
     exit 0

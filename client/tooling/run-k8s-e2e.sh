@@ -10,12 +10,14 @@ socket_gid=$(docker run --rm --network none --mount "$socket_mount,readonly" "$i
 kubeconfig_host="${KUBECONFIG:-$HOME/.kube/config}"
 test -f "$kubeconfig_host" || { echo "找不到 kubeconfig: $kubeconfig_host" >&2; exit 1; }
 
+. server/tests/integration/test_accounts.sh
 resolved_build_proxy=$(sh deploy/docker-build.sh --print-build-proxy)
 sh deploy/docker-build.sh --load -f client/Dockerfile --target web-test -t skynet-agent-web-test:local .
 runner="skynet-e2e-runner-$(date +%s)-$$"
 exec docker run --name "$runner" -e "SKYNET_E2E_RUNNER=$runner" --rm --init --network host \
     --user "$(id -u):$(id -g)" --group-add "$socket_gid" \
     -e HOME=/tmp -e "SKYNET_E2E_REPOSITORY=$repository" \
+    -e SKYNET_TEST_ADMIN_USERNAME -e SKYNET_TEST_USERNAME \
     -e KUBECONFIG=/tmp/kubeconfig \
     -e "KUBE_CONTEXT=${KUBE_CONTEXT:-}" \
     -e "BUILD_PROXY=${resolved_build_proxy:-off}" \

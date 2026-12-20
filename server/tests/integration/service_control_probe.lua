@@ -61,7 +61,7 @@ function M.run(config)
         return client:connect(headers)
     end
     local function login(username)
-        local client, snapshot = gateway.login(config.gateway_url, username)
+        local client, snapshot = gateway.login(config.gateway_url, username, config.user_password, true)
         clients[#clients + 1] = client
         support.equal(#snapshot.chat_sessions, 0)
         return client
@@ -101,9 +101,9 @@ function M.run(config)
         support.contains(database(18004, '"find_one", "name", { _id = "shared" }'), "version=1")
         local initial = agents(app_status)
         support.equal(#initial, 2)
-        local idle = gateway.open_account(config.gateway_url, "control-stream", gateway.fixture_password, true)
+        local idle = gateway.open_account(config.gateway_url, config.user_username, config.user_password, true)
         clients[#clients + 1] = idle
-        local streaming = login("control-stream")
+        local streaming = login(config.user_username)
         support.equal(idle:request("AgentSnapshotReq").ret, 1)
         local saved = streaming:send_message(nil, "[e2e:history-set]")
         support.equal(saved.messages[#saved.messages].content, "E2E 历史已保存")
@@ -120,7 +120,7 @@ function M.run(config)
         streaming:wait_for(function(event)
             return event.name == "AgentMessageDeltaNtf" and event.payload.delta ~= ""
         end)
-        local header_waiting = login("control-peer")
+        local header_waiting = login("skynet-test-user-2")
         assert(header_waiting:request("AgentChatReq", { session_id = saved.id, text = "跨用户" }).ret ~= 1)
         header_waiting:request("AgentChatReq",
             { cloud_project = header_waiting:cloud_project(), text = "[e2e:header-stall]" })
@@ -130,7 +130,7 @@ function M.run(config)
 
         -- 慢排空验证：启动需要超过 5 秒排空的 Echo，在 Gateway 在线时关闭 App Center，
         -- 确认单阶段 close 期间 directory 心跳不断、排空结束前的最后通知送达客户端。
-        local admin = gateway.open_account(config.gateway_url, "fixture-reviewer", gateway.fixture_password)
+        local admin = gateway.open_account(config.gateway_url, config.admin_username, config.admin_password)
         clients[#clients + 1] = admin
         support.until_true(function()
             local list = admin:request("AppCenterListReq")
@@ -142,8 +142,8 @@ function M.run(config)
 
         local echo_state = load_echo_state()
         local echo_auth_st, echo_auth = gateway.auth_post(config.gateway_url, "register", {
-            username = "drain-observer",
-            password = gateway.fixture_password,
+            username = "skynet-test-observer",
+            password = config.user_password,
         }, { bearer_mode = true })
         support.equal(echo_auth_st, 200)
         assert(echo_auth and echo_auth.ok == true and type(echo_auth.token) == "string")
