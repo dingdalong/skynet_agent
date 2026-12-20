@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
     Avatar,
     Badge,
@@ -442,21 +442,41 @@ function partKey(part: AssistantPart): string {
 function MessageImageAttachment({
     projectId,
     attachment,
+    online = true,
     onPreview,
 }: {
     projectId?: string;
     attachment: ChatAttachment;
+    online?: boolean;
     onPreview: (attachment: ChatAttachment, url: string) => void;
 }) {
     const previewPath = projectId
         ? buildFileContentUrl(projectId, attachment.path, "preview")
         : null;
-    const { url, loading, error } = useAppAssetUrl(previewPath);
+    const { url, loading, error, status, retry } = useAppAssetUrl(previewPath);
     const [imgBroken, setImgBroken] = useState(false);
+    const [reloadNonce, setReloadNonce] = useState(0);
+    const prevOnlineRef = useRef(online);
+
+    const handleRetry = useCallback(() => {
+        setImgBroken(false);
+        setReloadNonce((n) => n + 1);
+        retry();
+    }, [retry]);
 
     useEffect(() => {
         setImgBroken(false);
     }, [url]);
+
+    useEffect(() => {
+        const wasOnline = prevOnlineRef.current;
+        prevOnlineRef.current = online;
+        if (!wasOnline && online && !loading) {
+            if ((error && status !== 404) || imgBroken) {
+                handleRetry();
+            }
+        }
+    }, [online, loading, error, status, imgBroken, handleRetry]);
 
     if (loading) {
         return (
@@ -467,7 +487,7 @@ function MessageImageAttachment({
             />
         );
     }
-    if (!url || error || imgBroken) {
+    if (!previewPath || status === 404) {
         return (
             <Card
                 variant="muted"
@@ -488,9 +508,38 @@ function MessageImageAttachment({
             </Card>
         );
     }
+    if (!url || error || imgBroken) {
+        return (
+            <Card
+                variant="muted"
+                padding={2}
+                data-attachment-error={attachment.path}
+            >
+                <HStack gap={2} vAlign="center">
+                    <Icon icon={PhotoIcon} size="sm" color="secondary" />
+                    <VStack gap={0}>
+                        <Text type="supporting" color="primary" maxLines={1}>
+                            {attachment.name}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                            图片加载失败
+                        </Text>
+                    </VStack>
+                    <Button
+                        label="重试"
+                        size="sm"
+                        variant="secondary"
+                        icon={<Icon icon={ArrowPathIcon} size="sm" />}
+                        onClick={handleRetry}
+                    />
+                </HStack>
+            </Card>
+        );
+    }
     return (
         <VStack gap={0} onErrorCapture={() => setImgBroken(true)}>
             <Thumbnail
+                key={reloadNonce}
                 src={url}
                 alt={attachment.name}
                 label={attachment.name}
@@ -503,9 +552,11 @@ function MessageImageAttachment({
 function MessageAttachments({
     projectId,
     attachments,
+    online = true,
 }: {
     projectId?: string;
     attachments: ChatAttachment[];
+    online?: boolean;
 }) {
     const showToast = useToast();
     const [preview, setPreview] = useState<{
@@ -554,6 +605,7 @@ function MessageAttachments({
                             key={attachment.path}
                             projectId={projectId}
                             attachment={attachment}
+                            online={online}
                             onPreview={(item, url) =>
                                 setPreview({ attachment: item, url })
                             }
@@ -668,12 +720,14 @@ function MessageAttachments({
 export function MessageRow({
     message,
     projectId,
+    online = true,
     reduceMotion = false,
     canRetry,
     onRetry,
 }: {
     message: Message;
     projectId?: string;
+    online?: boolean;
     reduceMotion?: boolean;
     canRetry?: boolean;
     onRetry?: () => void;
@@ -767,6 +821,7 @@ export function MessageRow({
                             <MessageAttachments
                                 projectId={projectId}
                                 attachments={attachments}
+                                online={online}
                             />
                         )}
                         {message.content && (

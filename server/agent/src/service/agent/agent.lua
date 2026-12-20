@@ -282,6 +282,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     local current_user_msg = has_attachments
         and FilesHttp.build_user_message(project_root, user_input, attachments)
         or { role = "user", content = user_input, source = "user" }
+    current_user_msg._turn_run_id = run.id
     local latest_user_input = has_attachments
         and FilesHttp.summarize_attachments_text(user_input, attachments)
         or user_input
@@ -300,6 +301,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                 role = "user",
                 content = steer.text,
                 source = "user",
+                _turn_run_id = run.id,
             }
             latest_user_input = steer.text
             run.context_count = #messages
@@ -331,6 +333,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             tools_specs = tools_specs,
             request_options = request_options,
             extra_user_input = extra_user_input,
+            current_run_id = run.id,
         })
 
         if outcome.status == "completed" then

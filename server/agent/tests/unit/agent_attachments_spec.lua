@@ -413,6 +413,40 @@ describe("Agent 统一文件 HTTP 接口与锁外配额", function()
         Workspace.clean_tmp(root)
         assert.is_nil(lfs.symlinkattributes(tmp_dir .. "/stale.tmp"))
     end)
+
+    it("软配额 du 超时或失败时记日志降级放行，真实超限时仍返 413", function()
+        -- 1. Storage.measure 抛错/超时 -> 软配额放行并成功落盘
+        measure_hook = function()
+            error("du 超时")
+        end
+        local opened_ok = service:handle_http_open(endpoint_ctx, identity, "s-qskip", {
+            method = "POST",
+            path = "/files/upload",
+            query = "project_id=" .. project_id:gsub("/", "%%2F")
+                .. "&scope=project&dir=&filename=after-timeout.txt&overwrite=1",
+            content_length = 5,
+        })
+        assert.are.equal("upload", opened_ok.mode)
+        assert.is_true(service:handle_http_write(endpoint_ctx, "s-qskip", "hello").ok)
+        local fin_ok = service:handle_http_finish(endpoint_ctx, "s-qskip")
+        assert.are.equal(201, fin_ok.status)
+
+        -- 2. Storage.measure 返回真实超限 -> 仍返 413
+        storage_limit_mib = 1
+        measure_hook = function()
+            return 1024 * 1024
+        end
+        local opened_full = service:handle_http_open(endpoint_ctx, identity, "s-qfull", {
+            method = "POST",
+            path = "/files/upload",
+            query = "project_id=" .. project_id:gsub("/", "%%2F")
+                .. "&scope=project&dir=&filename=overflow.txt&overwrite=1",
+            content_length = 10,
+        })
+        assert.is_true(opened_full.done)
+        assert.are.equal(413, opened_full.status)
+        assert.matches("上限", cjson.decode(opened_full.body).error)
+    end)
 end)
 
 describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一致", function()
@@ -710,6 +744,8 @@ describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一
                 _text = "看图",
                 _image_bytes = 10,
                 _keep_images = true,
+                _turn_run_id = "run-abc",
+                _future_internal = "must-strip",
                 content = {
                     { type = "input_text", text = "看图" },
                     { type = "input_image", image_url = "data:image/png;base64,AAAA" },
@@ -718,16 +754,208 @@ describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一
             assert.are.equal("好", text_only_model:stream({ user_msg }, function() end, require("agent.run"):new()))
             local sent = cjson.decode(fake.requests[1].body)
             local m = sent.input[1]
+            for key in pairs(m) do
+                assert.is_false(type(key) == "string" and key:sub(1, 1) == "_", "模型请求泄露内部字段: " .. tostring(key))
+            end
             assert.is_nil(m.source)
             assert.is_nil(m.attachments)
-            assert.is_nil(m._text)
-            assert.is_nil(m._image_bytes)
-            assert.is_nil(m._keep_images)
             assert.are.equal("input_text", m.content[2].type)
             assert.are.equal("[已省略图片]", m.content[2].text)
+
+            -- strip_for_persistence 同样统一剥离所有 `_` 开头内部字段（普通消息与多模态消息均不泄露）
+            local stripped_plain = FilesHttp.strip_for_persistence({
+                role = "user",
+                source = "user",
+                content = "插话",
+                _turn_run_id = "run-abc",
+                _future_internal = 123,
+            })
+            assert.are.equal("插话", stripped_plain.content)
+            for key in pairs(stripped_plain) do
+                assert.is_false(type(key) == "string" and key:sub(1, 1) == "_", "落库泄露内部字段: " .. tostring(key))
+            end
         end)
         http_scope:restore()
         assert(ok_test, err_test)
+    end)
+
+    it("运行中插话后发生轮中压缩（含同轮二次压缩）保留本轮截图且更早轮次旧图转占位，落库与请求零 _* 泄露", function()
+        local p_old = write_att(string.rep("1", 32) .. "-old.png", PNG_BYTES)
+        local p_cur = write_att(string.rep("2", 32) .. "-cur.png", PNG_BYTES)
+        local old_atts = assert(FilesHttp.inspect_chat_attachments(project_root, { p_old }))
+        local cur_atts = assert(FilesHttp.inspect_chat_attachments(project_root, { p_cur }))
+
+        local recorded = {}
+        local committed_steers = {}
+        local owner = {
+            record = function(_, kind, payload)
+                recorded[#recorded + 1] = { kind = kind, payload = payload }
+            end,
+            _on_tool_update = function() end,
+            commit_steer = function(_, _, steer)
+                committed_steers[#committed_steers + 1] = steer
+            end,
+            begin_compaction = function(_, run_obj, before_tokens)
+                return {
+                    position = run_obj:next_position(),
+                    status = "running",
+                    before_tokens = before_tokens,
+                    after_tokens = 0,
+                }
+            end,
+            finish_compaction = function(_, run_obj, block, status, after_tokens, saved_context)
+                recorded[#recorded + 1] = {
+                    kind = "compaction",
+                    payload = {
+                        run = run_obj.id,
+                        status = status,
+                        before_tokens = block.before_tokens,
+                        after_tokens = after_tokens,
+                        context = saved_context,
+                    },
+                }
+            end,
+        }
+
+        local fake_tool_registry = {
+            specs = {},
+            by_name = {
+                dummy = {
+                    needs_permission = false,
+                    parallel = false,
+                    execute = function()
+                        return { ok = true, output = "ok" }
+                    end,
+                },
+            },
+        }
+        local templates = Prompts.load_templates()
+        local agent = Agent:new({
+            api_key = "k",
+            base_url = "http://localhost",
+            model = "vision-pro",
+            image_input = true,
+            context_window = 20000,
+        }, templates, {
+            workspace = "/workspace",
+            project_root = project_root,
+            tools = { workspace_root = root },
+            tool_registry = fake_tool_registry,
+            permission = { timeout_ticks = 100 },
+            owner = owner,
+            session_id = "sess-steer-compact",
+        })
+        agent.project_loaded = true
+
+        -- 先完成第 1 轮带图对话
+        fake_llm.response_handler = function() return "首轮完成" end
+        local run1 = require("agent.run"):new()
+        run1.id = "run-1"
+        run1.owner = owner
+        run1.assistant = { id = "a-1" }
+        assert.are.equal("首轮完成", assert(agent:chat("首轮图", function() end, run1, nil, old_atts)))
+
+        -- 第 2 轮带图提问 -> 调工具 1（上报高 usage 触线）-> 注入插话 -> 第 1 次轮中压缩 -> 调工具 2 -> 第 2 次轮中压缩 -> 最终回复
+        local run2 = require("agent.run"):new()
+        run2.id = "run-2"
+        run2.owner = owner
+        run2.assistant = { id = "a-2" }
+        local steer_enqueued = false
+        local main_step = 0
+        local inspected_after_compact_inputs = {}
+        fake_llm.response_handler = function(_, input)
+            -- 任何发往模型的消息都不能携带 `_` 开头内部字段
+            for _, item in ipairs(input) do
+                for key in pairs(item) do
+                    assert.is_false(type(key) == "string" and key:sub(1, 1) == "_", "LLM 输入泄露内部字段: " .. tostring(key))
+                end
+            end
+            local last_item = input[#input]
+            if type(last_item) == "table" and last_item.role == "user"
+                and type(last_item.content) == "string"
+                and last_item.content:sub(1, 22) ~= "<conversation_summary>"
+                and last_item.content:find("用户目标与要求", 1, true) then
+                return VALID_SUMMARY
+            end
+            main_step = main_step + 1
+            if main_step == 1 then
+                if not steer_enqueued then
+                    steer_enqueued = true
+                    run2:enqueue_steer({ id = "st-1", text = "顺便检查右上角图标" })
+                end
+                local call = { type = "function_call", call_id = "c1", name = "dummy", arguments = "{}" }
+                return "", nil, {
+                    output = { call },
+                    calls = { call },
+                    usage = { input_tokens = 18000 },
+                }
+            elseif main_step == 2 then
+                inspected_after_compact_inputs[#inspected_after_compact_inputs + 1] = table.deep_copy(input)
+                local call = { type = "function_call", call_id = "c2", name = "dummy", arguments = "{}" }
+                return "", nil, {
+                    output = { call },
+                    calls = { call },
+                    usage = { input_tokens = 18000 },
+                }
+            else
+                inspected_after_compact_inputs[#inspected_after_compact_inputs + 1] = table.deep_copy(input)
+                return "两轮压缩后依然看得到本轮截图"
+            end
+        end
+
+        local reply2 = assert(agent:chat("看这张本轮图", function() end, run2, nil, cur_atts))
+        assert.are.equal("两轮压缩后依然看得到本轮截图", reply2)
+        assert.are.equal(1, #committed_steers)
+        assert.are.equal(2, #inspected_after_compact_inputs)
+
+        -- 检查两次轮中压缩后的模型输入：均保留第 2 轮原图与插话，同时第 1 轮旧图已被压为文字占位
+        for idx, captured in ipairs(inspected_after_compact_inputs) do
+            local saw_cur_image = false
+            local saw_steer = false
+            local saw_old_compacted = false
+            for _, item in ipairs(captured) do
+                if item.role == "user" then
+                    if type(item.content) == "string" and item.content:find("顺便检查右上角图标", 1, true) then
+                        saw_steer = true
+                    elseif type(item.content) == "table" then
+                        local has_img = false
+                        local joined = ""
+                        for _, part in ipairs(item.content) do
+                            if part.type == "input_image" then has_img = true end
+                            if part.type == "input_text" then joined = joined .. (part.text or "") end
+                        end
+                        if joined:find("看这张本轮图", 1, true) then
+                            assert.is_true(has_img, "第 " .. idx .. " 次压缩后本轮截图被误转文字")
+                            saw_cur_image = true
+                        elseif joined:find("首轮图", 1, true) then
+                            assert.is_false(has_img, "更早轮次旧图应当在压缩后转为文字占位")
+                            assert.truthy(joined:find("上下文压缩后已省略图像", 1, true))
+                            saw_old_compacted = true
+                        end
+                    end
+                end
+            end
+            assert.is_true(saw_cur_image, "第 " .. idx .. " 次压缩后未保留当前轮截图")
+            assert.is_true(saw_steer, "第 " .. idx .. " 次压缩后未保留当前轮插话")
+            assert.is_true(saw_old_compacted, "第 " .. idx .. " 次压缩未将第 1 轮旧图转为文字占位")
+        end
+
+        -- 检查所有落库 compaction.context 与 response.items 均不含任何 `_` 开头字段
+        local comp_count = 0
+        for _, rec in ipairs(recorded) do
+            local items = rec.kind == "compaction" and rec.payload.context
+                or (rec.payload and rec.payload.items)
+            if rec.kind == "compaction" then comp_count = comp_count + 1 end
+            if type(items) == "table" then
+                for _, item in ipairs(items) do
+                    for key in pairs(item) do
+                        assert.is_false(type(key) == "string" and key:sub(1, 1) == "_",
+                            "落库记录泄露内部字段: " .. tostring(key))
+                    end
+                end
+            end
+        end
+        assert.is_true(comp_count >= 2, "预期至少触发 2 次轮中压缩")
     end)
 
     it("运行中插话携带附件显式报错拒绝，纯文本模型发送图片拒绝", function()

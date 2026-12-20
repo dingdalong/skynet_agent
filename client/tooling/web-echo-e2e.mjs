@@ -7,9 +7,13 @@ if (!username || !password) throw Error("缺少 K8s Web 验收账号");
 
 await browserTest(async ({ url, context, page }) => {
     const errors = [];
+    let allowExpected413Console = false;
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (msg) => {
-        if (msg.type() === "error") errors.push(msg.text());
+        if (msg.type() === "error") {
+            if (allowExpected413Console && msg.text().includes("413")) return;
+            errors.push(msg.text());
+        }
     });
 
     await login(page, url, username, password);
@@ -239,6 +243,42 @@ await browserTest(async ({ url, context, page }) => {
         .getByRole("heading", { name: "Echo 1.0.3", exact: true })
         .waitFor({ timeout: 20_000 });
     await echo.getByText("计数 2", { exact: true }).waitFor();
+
+    // 通过真实 Chromium + Nginx 向 /apps/echo 发送 20 MiB 提前拒收与中途拒收请求，验证 Gateway 排空后浏览器稳定读到 413 JSON（非网络重置）。
+    allowExpected413Console = true;
+    try {
+        const reject20m = await page.evaluate(async () => {
+            const payload = new Blob([new Uint8Array(20 * 1024 * 1024)], {
+                type: "application/octet-stream",
+            });
+            const earlyRes = await fetch("/apps/echo/stream/reject-early", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "X-Skynet-Auth": "1" },
+                body: payload,
+            });
+            const earlyJson = await earlyRes.json();
+            const midRes = await fetch("/apps/echo/stream/reject-mid", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "X-Skynet-Auth": "1" },
+                body: payload,
+            });
+            const midJson = await midRes.json();
+            return {
+                earlyStatus: earlyRes.status,
+                earlyError: earlyJson?.error ?? "",
+                midStatus: midRes.status,
+                midError: midJson?.error ?? "",
+            };
+        });
+        assert.equal(reject20m.earlyStatus, 413);
+        assert.equal(reject20m.earlyError, "测试提前拒收 413");
+        assert.equal(reject20m.midStatus, 413);
+        assert.equal(reject20m.midError, "测试流写中途拒收 413");
+    } finally {
+        allowExpected413Console = false;
+    }
 
     // 在应用中心清理测试槽。
     await page.getByRole("button", { name: "返回桌面", exact: true }).click();

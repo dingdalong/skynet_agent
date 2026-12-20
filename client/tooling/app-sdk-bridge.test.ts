@@ -265,5 +265,33 @@ describe("app-sdk page bridge timeout rules", () => {
             "skynet-app://agent/_http/files/content?path=a.png",
         );
         handle.revoke();
+
+        // Web host returns { status, error } on non-2xx asset responses -> AppHttpError with exact status.
+        const asset404 = http.assetUrl({
+            path: "/files/content?path=gone.png&mode=preview",
+        });
+        reply(sent[3].requestId, {
+            value: { status: 404, error: "目标文件不存在" },
+        });
+        await expect(asset404).rejects.toMatchObject({
+            name: "AppHttpError",
+            status: 404,
+            message: "目标文件不存在",
+        });
+        expect(await asset404.catch((e: unknown) => e)).toBeInstanceOf(
+            AppHttpError,
+        );
+
+        const asset429 = http.assetUrl({
+            path: "/files/content?path=busy.png&mode=preview",
+        });
+        reply(sent[4].requestId, {
+            value: { status: 429, error: "并发传输已达上限" },
+        });
+        await expect(asset429).rejects.toMatchObject({
+            name: "AppHttpError",
+            status: 429,
+            message: "并发传输已达上限",
+        });
     });
 });

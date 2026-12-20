@@ -237,6 +237,29 @@ function M.run(config)
         support.equal(poison_hdrs["x-frame-options"], "DENY")
         support.equal(poison_hdrs["referrer-policy"], "no-referrer")
 
+        -- 3c. 20 MiB 大体积提前拒收（opened.done 与流写中途 res.done）：Gateway 排空剩余请求体，客户端稳定读到 413 JSON 而非 TCP RST
+        local chunk_1m = string.rep("A", 1024 * 1024)
+        local big_chunks = {}
+        for i = 1, 20 do big_chunks[i] = chunk_1m end
+        local big_20m = table.concat(big_chunks)
+        local rej1_st, _, rej1_body = raw_http_request(host, port, "POST", "/apps/echo/stream/reject-early", {
+            Authorization = "Bearer " .. bearer_token,
+            ["X-Skynet-Auth"] = "1",
+            ["Content-Length"] = tostring(#big_20m),
+            ["Content-Type"] = "application/octet-stream",
+        }, big_20m)
+        support.equal(rej1_st, 413)
+        support.equal(cjson.decode(rej1_body).error, "测试提前拒收 413")
+
+        local rej2_st, _, rej2_body = raw_http_request(host, port, "POST", "/apps/echo/stream/reject-mid", {
+            Authorization = "Bearer " .. bearer_token,
+            ["X-Skynet-Auth"] = "1",
+            ["Content-Length"] = tostring(#big_20m),
+            ["Content-Type"] = "application/octet-stream",
+        }, big_20m)
+        support.equal(rej2_st, 413)
+        support.equal(cjson.decode(rej2_body).error, "测试流写中途拒收 413")
+
         -- 4. 真实跨节点 > 2 MiB 多分块流式上传（2.5 MiB = 10 块 256 KiB）
         local payload = string.rep("0123456789ABCDEF", (2560 * 1024) / 16)
         local expected_sha = crypto.sha256_hex(payload)

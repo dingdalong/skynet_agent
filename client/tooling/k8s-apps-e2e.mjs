@@ -3262,6 +3262,33 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                         200,
                     );
 
+                    // 4b) 20 MiB 大体积 PNG 上传到 Agent 附件接口（超 2 MiB 触发流写中途 413 拒收）：经 Nginx+Gateway 排空后稳定读到 413 JSON
+                    const hugePng20m = Buffer.alloc(20 * 1024 * 1024, 0x41);
+                    Buffer.from("89504e470d0a1a0a", "hex").copy(hugePng20m, 0);
+                    const hugePng20mRes = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=attachment&filename=huge20m.png`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "image/png",
+                            "Content-Length": String(hugePng20m.length),
+                        },
+                        hugePng20m,
+                    );
+                    assert.equal(
+                        hugePng20mRes.statusCode,
+                        413,
+                        `20 MiB PNG 附件拒收应稳定返回 413: ${hugePng20mRes.buffer.toString("utf8")}`,
+                    );
+                    assert.match(
+                        JSON.parse(hugePng20mRes.buffer.toString("utf8"))
+                            .error ?? "",
+                        /2 MiB/,
+                    );
+
                     // 5) 上传中途断连后 .skynet-tmp 零残留
                     await new Promise((resolveAbort) => {
                         const req = httpRequest({
@@ -3602,16 +3629,26 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         () => getAppPod("agent"),
         "下架前 Agent Pod",
     );
-    await kctl(
-        "-n",
-        appsNs,
-        "exec",
-        activeAgentPod,
-        "--",
-        "../skynet_base/bin/lua",
-        "-e",
-        openSbLua,
-    );
+    await until(async () => {
+        try {
+            await kctl(
+                "-n",
+                appsNs,
+                "exec",
+                activeAgentPod,
+                "--",
+                "../skynet_base/bin/lua",
+                "-e",
+                openSbLua,
+            );
+            return true;
+        } catch (err) {
+            if (String(err?.stderr || "").includes("应用未授权沙盒策略")) {
+                return false;
+            }
+            throw err;
+        }
+    }, "下架前沙盒策略同步并拉起活跃沙盒");
     await until(
         async () => (await getSandboxPods("agent")).length > 0,
         "下架前活跃沙盒 Pod 就绪",

@@ -289,7 +289,10 @@ try {
             assert.equal(uploadedImg.name, "retina-shot.jpg");
             assert(uploadedImg.size_bytes < 2 * 1024 * 1024);
 
-            // 点击发送按钮（纯图无文字发送），校验消息气泡缩略图渲染
+            // 1) 模拟缩略图首次遇到 429（非 404）：展示「图片加载失败」+「重试」按钮而非误报「原图已移除」，点击重试后恢复缩略图
+            gateway.failNextPreviewOnce(429);
+
+            // 点击发送按钮（纯图无文字发送），校验 429 可重试恢复与消息气泡缩略图渲染
             await appFrame
                 .getByRole("button", { name: "Send" })
                 .or(appFrame.getByRole("button", { name: "发送" }))
@@ -299,6 +302,21 @@ try {
                 .getByText("收到 1 个附件", { exact: false })
                 .first()
                 .waitFor({ timeout: 15_000 });
+            const retryCard = appFrame
+                .locator("[data-attachment-error]")
+                .first();
+            await retryCard.waitFor({ timeout: 15_000 });
+            await retryCard
+                .getByText("图片加载失败", { exact: true })
+                .waitFor({ timeout: 5_000 });
+            assert.equal(
+                await appFrame.locator("[data-attachment-missing]").count(),
+                0,
+                "429 临时限流绝不能误报为原图已移除",
+            );
+            await retryCard
+                .getByRole("button", { name: "重试", exact: true })
+                .click();
             const bubbleImg = appFrame
                 .locator('[data-message-attachments="true"] img')
                 .first();
@@ -494,6 +512,31 @@ try {
                 .waitFor({ state: "detached", timeout: 10_000 });
             await page.keyboard.press("Escape");
             await waitAgentAnimations();
+
+            // 2) 删除已发送附件文件后刷新：服务端返回 404 时才显示「原图已移除」（且不展示重试按钮）
+            gateway.deleteAgentFile(uploadedImg.projectId, uploadedImg.path);
+            await page.reload();
+            await launcher(page).waitFor();
+            await openAgent(page);
+            const reloadedFrame = frame(page);
+            await reloadedFrame
+                .getByText("Native Agent", { exact: true })
+                .first()
+                .click();
+            const missingCard = reloadedFrame
+                .locator(`[data-attachment-missing="${uploadedImg.path}"]`)
+                .first();
+            await missingCard.waitFor({ timeout: 15_000 });
+            await missingCard
+                .getByText("原图已移除", { exact: true })
+                .waitFor({ timeout: 5_000 });
+            assert.equal(
+                await missingCard
+                    .getByRole("button", { name: "重试", exact: true })
+                    .count(),
+                0,
+                "404 原图已移除不应显示重试按钮",
+            );
 
             const other = await context.newPage();
             watch(other);

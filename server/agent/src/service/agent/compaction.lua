@@ -277,12 +277,14 @@ function Compaction.split(messages, at_turn_start)
 end
 
 ---从未删减的原始可压缩历史中收集近期真实用户原话（按窗口预算从新往旧保留）。
----轮中应急压缩对当前这一轮最新用户消息保留原图（_keep_images=true），对其余更早历史统一转为文字占位。
+---轮中压缩对当前轮次（_turn_run_id == current_run_id）的全部用户消息与插话保留原文和原图（_keep_images=true），
+---对其余更早轮次统一转为文字占位，避免中途插话挤掉本轮截图。
 ---@param compactable_history llm.Message[]
 ---@param window integer
 ---@param keep_latest_full boolean
+---@param current_run_id string?
 ---@return llm.Message[]
-function Compaction.collect_recent_users(compactable_history, window, keep_latest_full)
+function Compaction.collect_recent_users(compactable_history, window, keep_latest_full, current_run_id)
     local FilesHttp = require("agent.files_http")
     local budget = math.min(USER_MESSAGE_MAX_TOKENS, math.floor(window * USER_MESSAGE_WINDOW_RATIO))
     local remaining = budget
@@ -292,7 +294,11 @@ function Compaction.collect_recent_users(compactable_history, window, keep_lates
     for index = #compactable_history, 1, -1 do
         local item = compactable_history[index]
         if item.role == "user" and item.source == "user" then
-            if keep_latest_full and not kept_latest then
+            local is_current_turn = keep_latest_full and (
+                (current_run_id ~= nil and item._turn_run_id == current_run_id)
+                or (current_run_id == nil and not kept_latest)
+            )
+            if is_current_turn then
                 kept_latest = true
                 local copy = table.deep_copy(item)
                 if type(copy.attachments) == "table" and #copy.attachments > 0 and copy._images_compacted ~= true then
@@ -514,7 +520,9 @@ function Compaction.run(agent, messages, opts)
         messages, opts.tools_specs, agent.last_input_tokens, agent.last_usage_count, opts.extra_user_input
     )
     -- 必须在任何超长裁剪之前从原始可压缩历史中收集近期用户原话，防止最早需求在输入和原话里同时丢失。
-    local recent_users = Compaction.collect_recent_users(compactable_history, window, not opts.at_turn_start)
+    local recent_users = Compaction.collect_recent_users(
+        compactable_history, window, not opts.at_turn_start, opts.current_run_id
+    )
     local base_prompt = Prompts.compaction_prompt(agent.templates)
     local stronger_prompt = base_prompt .. STRONGER_RETRY_NOTE
 

@@ -944,6 +944,7 @@ export function ProjectFilesDrawer({
             <FilePreviewDialog
                 projectId={projectId}
                 file={previewFile}
+                online={online}
                 onClose={() => setPreviewFile(null)}
             />
         </>

@@ -1,5 +1,6 @@
 import {
     Component,
+    useCallback,
     useEffect,
     useEffectEvent,
     useLayoutEffect,
@@ -28,6 +29,7 @@ import type { AppSnapshot, Json, PaneToolbarItem } from "@skynet/contracts";
 import { installNativeInteraction } from "../../tokens/native-interaction";
 import { installAutoHideScrollbars } from "../../tokens/scrollbars";
 import {
+    AppHttpError,
     getSnapshot,
     http,
     refreshSnapshot,
@@ -199,25 +201,33 @@ export function useAppAssetUrl(path: string | null | undefined): {
     url: string | null;
     loading: boolean;
     error: string | null;
+    status: number | null;
+    retry: () => void;
 } {
+    const [attempt, setAttempt] = useState(0);
     const [state, setState] = useState<{
         url: string | null;
         loading: boolean;
         error: string | null;
+        status: number | null;
     }>({
         url: null,
         loading: Boolean(path),
         error: null,
+        status: null,
     });
+    const retry = useCallback(() => {
+        setAttempt((n) => n + 1);
+    }, []);
 
     useEffect(() => {
         if (!path) {
-            setState({ url: null, loading: false, error: null });
+            setState({ url: null, loading: false, error: null, status: null });
             return;
         }
         let cancelled = false;
         let handle: AppAssetHandle | undefined;
-        setState({ url: null, loading: true, error: null });
+        setState({ url: null, loading: true, error: null, status: null });
         void http
             .assetUrl({ path })
             .then((resolved) => {
@@ -226,7 +236,12 @@ export function useAppAssetUrl(path: string | null | undefined): {
                     return;
                 }
                 handle = resolved;
-                setState({ url: resolved.url, loading: false, error: null });
+                setState({
+                    url: resolved.url,
+                    loading: false,
+                    error: null,
+                    status: null,
+                });
             })
             .catch((error: unknown) => {
                 if (cancelled) return;
@@ -235,13 +250,14 @@ export function useAppAssetUrl(path: string | null | undefined): {
                     loading: false,
                     error:
                         error instanceof Error ? error.message : String(error),
+                    status: error instanceof AppHttpError ? error.status : null,
                 });
             });
         return () => {
             cancelled = true;
             handle?.revoke();
         };
-    }, [path]);
+    }, [path, attempt]);
 
-    return state;
+    return { ...state, retry };
 }

@@ -219,6 +219,13 @@ export const http = {
 
     async assetUrl(options: { path: string }): Promise<AppAssetHandle> {
         const raw = await requestRaw("http.assetUrl", { path: options.path });
+        if (typeof raw.status === "number" && Number.isFinite(raw.status)) {
+            const msg =
+                typeof raw.error === "string" && raw.error
+                    ? raw.error
+                    : `资源加载失败（HTTP ${raw.status}）`;
+            throw new AppHttpError(raw.status, msg);
+        }
         if (raw.blob instanceof Blob) {
             const url = URL.createObjectURL(raw.blob);
             let revoked = false;

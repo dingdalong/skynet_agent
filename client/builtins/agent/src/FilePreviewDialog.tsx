@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
     Button,
     Center,
@@ -19,6 +19,7 @@ import {
 } from "@astryxdesign/core";
 import {
     ArrowDownTrayIcon,
+    ArrowPathIcon,
     DocumentIcon,
     ExclamationTriangleIcon,
 } from "@heroicons/react/24/outline";
@@ -37,16 +38,19 @@ const MAX_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024;
 export interface FilePreviewDialogProps {
     projectId: string | null;
     file: ProjectFileEntry | null;
+    online?: boolean;
     onClose: () => void;
 }
 
 function ImageFilePreview({
     projectId,
     file,
+    online = true,
     onClose,
 }: {
     projectId: string;
     file: ProjectFileEntry;
+    online?: boolean;
     onClose: () => void;
 }) {
     const showToast = useToast();
@@ -55,13 +59,31 @@ function ImageFilePreview({
         ? null
         : buildFileContentUrl(projectId, file.path, "preview");
     const downloadPath = buildFileContentUrl(projectId, file.path, "download");
-    const { url, loading, error } = useAppAssetUrl(previewPath);
+    const { url, loading, error, status, retry } = useAppAssetUrl(previewPath);
     const [imgBroken, setImgBroken] = useState(false);
+    const [reloadNonce, setReloadNonce] = useState(0);
     const [downloadError, setDownloadError] = useState("");
+    const prevOnlineRef = useRef(online);
+
+    const handleRetry = useCallback(() => {
+        setImgBroken(false);
+        setReloadNonce((n) => n + 1);
+        retry();
+    }, [retry]);
 
     useEffect(() => {
         setImgBroken(false);
     }, [file.path, url]);
+
+    useEffect(() => {
+        const wasOnline = prevOnlineRef.current;
+        prevOnlineRef.current = online;
+        if (!wasOnline && online && !oversized && !loading) {
+            if ((error && status !== 404 && status !== 415) || imgBroken) {
+                handleRetry();
+            }
+        }
+    }, [online, oversized, loading, error, status, imgBroken, handleRetry]);
 
     const triggerDownload = () => {
         setDownloadError("");
@@ -83,6 +105,7 @@ function ImageFilePreview({
         return (
             <VStack gap={0} onErrorCapture={() => setImgBroken(true)}>
                 <Lightbox
+                    key={reloadNonce}
                     isOpen
                     onOpenChange={(open) => {
                         if (!open) onClose();
@@ -149,27 +172,58 @@ function ImageFilePreview({
                                             size="lg"
                                         />
                                     }
-                                    title="无法在线预览该图片"
+                                    title={
+                                        status === 404
+                                            ? "原图已移除"
+                                            : !oversized &&
+                                                status !== 415 &&
+                                                (error || imgBroken)
+                                              ? "图片加载失败"
+                                              : "无法在线预览该图片"
+                                    }
                                     description={
                                         downloadError ||
                                         (oversized
                                             ? "图片超过 5 MiB 在线预览上限，请下载查看。"
                                             : undefined) ||
+                                        (status === 404
+                                            ? "原文件不存在或已被删除。"
+                                            : undefined) ||
                                         error ||
                                         "图片过大或格式不受支持，请下载查看。"
                                     }
                                     actions={
-                                        <Button
-                                            label="下载文件"
-                                            variant="primary"
-                                            icon={
-                                                <Icon
-                                                    icon={ArrowDownTrayIcon}
-                                                    size="sm"
-                                                />
-                                            }
-                                            onClick={triggerDownload}
-                                        />
+                                        <HStack gap={2}>
+                                            {!oversized &&
+                                                status !== 404 &&
+                                                status !== 415 &&
+                                                (error || imgBroken) && (
+                                                    <Button
+                                                        label="重试"
+                                                        variant="secondary"
+                                                        icon={
+                                                            <Icon
+                                                                icon={
+                                                                    ArrowPathIcon
+                                                                }
+                                                                size="sm"
+                                                            />
+                                                        }
+                                                        onClick={handleRetry}
+                                                    />
+                                                )}
+                                            <Button
+                                                label="下载文件"
+                                                variant="primary"
+                                                icon={
+                                                    <Icon
+                                                        icon={ArrowDownTrayIcon}
+                                                        size="sm"
+                                                    />
+                                                }
+                                                onClick={triggerDownload}
+                                            />
+                                        </HStack>
                                     }
                                 />
                             )}
@@ -195,6 +249,7 @@ function ImageFilePreview({
 export function FilePreviewDialog({
     projectId,
     file,
+    online = true,
     onClose,
 }: FilePreviewDialogProps) {
     const showToast = useToast();
@@ -264,6 +319,7 @@ export function FilePreviewDialog({
             <ImageFilePreview
                 projectId={projectId}
                 file={file}
+                online={online}
                 onClose={onClose}
             />
         );

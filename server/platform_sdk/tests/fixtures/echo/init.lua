@@ -96,6 +96,18 @@ function Echo:handle_http_open(_, identity, stream_id, meta)
             body = "<script>alert(1)</script>",
         }
     end
+    if meta.method == "POST" and meta.path == "/stream/reject-early" then
+        return json_response(413, { error = "测试提前拒收 413" })
+    end
+    if meta.method == "POST" and meta.path == "/stream/reject-mid" then
+        self.http_streams[stream_id] = {
+            kind = "upload",
+            reject_mid = true,
+            chunks = {},
+            bytes = 0,
+        }
+        return { mode = "upload" }
+    end
     if meta.method == "POST" and meta.path == "/stream/upload" then
         local key = query.key or "default"
         self.http_streams[stream_id] = {
@@ -157,6 +169,10 @@ function Echo:handle_http_write(_, stream_id, chunk)
     local stream = self.http_streams[stream_id]
     if not stream or stream.kind ~= "upload" then
         return json_response(404, { error = "上传流不存在" })
+    end
+    if stream.reject_mid then
+        self.http_streams[stream_id] = nil
+        return json_response(413, { error = "测试流写中途拒收 413" })
     end
     stream.chunks[#stream.chunks + 1] = chunk
     stream.bytes = stream.bytes + #chunk

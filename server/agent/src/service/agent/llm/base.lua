@@ -280,12 +280,13 @@ local function stream_responses(client, input, on_text_delta, request, options, 
     local messages = {}
     for index, item in ipairs(input) do
         local message = table.copy(item)
+        for key in pairs(message) do
+            if type(key) == "string" and key:sub(1, 1) == "_" then
+                message[key] = nil
+            end
+        end
         message.source = nil
         message.attachments = nil
-        message._text = nil
-        message._image_bytes = nil
-        message._keep_images = nil
-        message._images_compacted = nil
         message.keep_images = nil
         message.images_compacted = nil
         if message.type == "function_call_output" then

@@ -1248,6 +1248,21 @@ describe("browser host apps.openTest and test_scope", () => {
                     headers: { "content-type": "image/svg+xml" },
                 });
             }
+            if (reqUrl.pathname.endsWith("/img-404")) {
+                return new Response(JSON.stringify({ error: "原图不存在" }), {
+                    status: 404,
+                    headers: { "content-type": "application/json" },
+                });
+            }
+            if (reqUrl.pathname.endsWith("/img-429")) {
+                return new Response(
+                    JSON.stringify({ error: "并发数超限，请稍后重试" }),
+                    {
+                        status: 429,
+                        headers: { "content-type": "application/json" },
+                    },
+                );
+            }
             return new Response(JSON.stringify({ ok: true }), {
                 status: 200,
                 headers: { "content-type": "application/json" },
@@ -1322,12 +1337,24 @@ describe("browser host apps.openTest and test_scope", () => {
         expect(dl.filename).not.toContain("/");
         expect(dl.filename).not.toContain("?");
 
-        // 4. Asset preview downgrades non-raster SVG MIME to application/octet-stream.
+        // 4. Asset preview downgrades non-raster SVG MIME to application/octet-stream,
+        // and passes through non-2xx HTTP status (404 / 429) for UI retry vs missing handling.
         const asset = (await host.appRequest("agent", "http.assetUrl", {
             path: "/img",
         })) as { blob: Blob; contentType: string };
         expect(asset.contentType).toBe("application/octet-stream");
         expect(asset.blob.type).toBe("application/octet-stream");
+        const asset404 = (await host.appRequest("agent", "http.assetUrl", {
+            path: "/img-404",
+        })) as { status: number; error: string };
+        expect(asset404).toEqual({ status: 404, error: "原图不存在" });
+        const asset429 = (await host.appRequest("agent", "http.assetUrl", {
+            path: "/img-429",
+        })) as { status: number; error: string };
+        expect(asset429).toEqual({
+            status: 429,
+            error: "并发数超限，请稍后重试",
+        });
         host.gateway.close();
 
         // 5. App without gateway permission is rejected.

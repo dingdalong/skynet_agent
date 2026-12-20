@@ -688,4 +688,177 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         assert.are.equal("no-referrer", dl_headers["referrer-policy"])
         assert.is_nil(dl_headers["set-cookie"])
     end)
+
+    it("仅对已鉴权且已占名额后应用提前拒收排空剩余请求体，占名额前拒收直接关闭且受关服与 5s 空闲约束", function()
+        local token = make_token("9")
+        add_online_session(token, { username = "alice" })
+
+        -- 场景 1：opened.done 提前拒收 413（20 MiB 请求体，已有 1024 字节在 buffered）-> 写完 413 后排空剩余并占槽位，排空完归零
+        local total_20m = 20 * 1024 * 1024
+        local buffered_head = string.rep("h", 1024)
+        local drained = 0
+        local seen_active_during_drain = 0
+        rpc_handler = function(_, command)
+            if command == "http_open" then
+                return error_code.succ, {
+                    done = true,
+                    status = 413,
+                    headers = { ["content-type"] = "application/json; charset=utf-8" },
+                    body = cjson.encode({ error = "超出存储上限" }),
+                }
+            end
+        end
+        HttpApp.handle(gateway_stub, 70, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = tostring(total_20m),
+        }, buffered_head, function()
+            seen_active_during_drain = gateway_stub.http_stream_count
+            local step = math.min(1024 * 1024, (total_20m - #buffered_head) - drained)
+            if step <= 0 then error("eof") end
+            drained = drained + step
+            return string.rep("x", step)
+        end)
+        local st1, _, body1 = parse_http_response(socket_writes[70])
+        assert.are.equal(413, st1)
+        assert.are.equal("超出存储上限", cjson.decode(body1).error)
+        assert.are.equal(total_20m - #buffered_head, drained)
+        assert.are.equal(1, seen_active_during_drain)
+        assert.are.equal(0, gateway_stub.http_stream_count)
+        assert.is_true(socket_invalid_map[70])
+        assert.is_nil(socket_shutdowns[70])
+
+        -- 场景 2：流写中途 res.done 提前拒收 413（已读入 pending 12 KiB）-> 仅排空 remaining - #pending
+        local total_mid = 300 * 1024
+        local mid_chunks = {
+            string.rep("a", 268 * 1024), -- 超出 256 KiB 首批后在 pending 留 12 KiB
+            string.rep("b", 32 * 1024),  -- 剩余未读字节
+        }
+        local mid_idx = 0
+        local mid_drained = 0
+        rpc_handler = function(_, command)
+            if command == "http_open" then
+                return error_code.succ, { mode = "upload" }
+            elseif command == "http_write" then
+                return error_code.succ, {
+                    done = true,
+                    status = 413,
+                    headers = { ["content-type"] = "application/json; charset=utf-8" },
+                    body = cjson.encode({ error = "图片超过 2 MiB" }),
+                }
+            end
+        end
+        HttpApp.handle(gateway_stub, 71, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = tostring(total_mid),
+        }, "", function()
+            mid_idx = mid_idx + 1
+            local piece = mid_chunks[mid_idx]
+            if not piece then error("unexpected extra read beyond remaining - #pending") end
+            if mid_idx >= 2 then mid_drained = mid_drained + #piece end
+            return piece
+        end)
+        local st2, _, body2 = parse_http_response(socket_writes[71])
+        assert.are.equal(413, st2)
+        assert.are.equal("图片超过 2 MiB", cjson.decode(body2).error)
+        assert.are.equal(32 * 1024, mid_drained)
+        assert.are.equal(2, mid_idx)
+        assert.are.equal(0, gateway_stub.http_stream_count)
+
+        -- 场景 3：排空期间连续 5s 无新字节 -> 触发 socket.close（而非 socket.shutdown）唤醒读并保留 413 响应
+        timers = {}
+        rpc_handler = function(_, command)
+            if command == "http_open" then
+                return error_code.succ, {
+                    done = true,
+                    status = 413,
+                    headers = { ["content-type"] = "application/json; charset=utf-8" },
+                    body = cjson.encode({ error = "超时前已写出 413" }),
+                }
+            end
+        end
+        local co_drain = coroutine.create(function()
+            HttpApp.handle(gateway_stub, 72, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+                host = "127.0.0.1:18787",
+                authorization = "Bearer " .. token,
+                ["x-skynet-auth"] = "1",
+                ["content-length"] = tostring(10 * 1024 * 1024),
+            }, "", function()
+                coroutine.yield("blocking_read")
+                error("socket closed")
+            end)
+        end)
+        local ok_c, y_c = coroutine.resume(co_drain)
+        assert.is_true(ok_c)
+        assert.are.equal("blocking_read", y_c)
+        assert.are.equal(HttpApp.drain_idle_timeout_ticks, timers[#timers].ticks)
+        -- 模拟 5s 空闲定时器触发：必须调用 socket.close 而非 socket.shutdown
+        timers[#timers].fn()
+        assert.is_true(socket_invalid_map[72])
+        assert.is_nil(socket_shutdowns[72])
+        assert.is_true(coroutine.resume(co_drain))
+        assert.are.equal("dead", coroutine.status(co_drain))
+        assert.are.equal(0, gateway_stub.http_stream_count)
+
+        -- 场景 4：关服中立即停止排空
+        local reads_on_close = 0
+        rpc_handler = function(_, command)
+            if command == "http_open" then
+                gateway_stub.closing = true
+                return error_code.succ, {
+                    done = true,
+                    status = 413,
+                    headers = { ["content-type"] = "application/json; charset=utf-8" },
+                    body = cjson.encode({ error = "closing" }),
+                }
+            end
+        end
+        HttpApp.handle(gateway_stub, 73, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = tostring(10 * 1024 * 1024),
+        }, "", function()
+            reads_on_close = reads_on_close + 1
+            return "x"
+        end)
+        assert.are.equal(0, reads_on_close)
+        gateway_stub.closing = false
+
+        -- 场景 5：占名额前拒收（401、429、头判 >64 MiB 413）绝不排空，一次 readbytes 也不调
+        local pre_slot_reads = 0
+        local function forbid_read()
+            pre_slot_reads = pre_slot_reads + 1
+            return "x"
+        end
+        HttpApp.handle(gateway_stub, 74, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. make_token("0"),
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = tostring(10 * 1024 * 1024),
+        }, "", forbid_read)
+        assert.are.equal(401, parse_http_response(socket_writes[74]))
+
+        HttpApp.handle(gateway_stub, 75, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = tostring(64 * 1024 * 1024 + 1),
+        }, "", forbid_read)
+        assert.are.equal(413, parse_http_response(socket_writes[75]))
+
+        gateway_stub.http_stream_count = HttpApp.max_global_streams
+        HttpApp.handle(gateway_stub, 76, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = tostring(10 * 1024 * 1024),
+        }, "", forbid_read)
+        assert.are.equal(429, parse_http_response(socket_writes[76]))
+        gateway_stub.http_stream_count = 0
+        assert.are.equal(0, pre_slot_reads)
+    end)
 end)

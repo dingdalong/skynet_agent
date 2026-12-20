@@ -14,6 +14,7 @@ local CHUNK_BYTES = 256 * 1024
 local RPC_TIMEOUT_TICKS = 3000
 local ABORT_TIMEOUT_TICKS = 500
 local UPLOAD_IDLE_TIMEOUT_TICKS = 3000
+local DRAIN_IDLE_TIMEOUT_TICKS = 500
 local BACKPRESSURE_PAUSE_KB = 2048
 local BACKPRESSURE_STALL_TICKS = 3000
 local BACKPRESSURE_CHECK_INTERVAL_TICKS = 500
@@ -72,6 +73,7 @@ local HttpApp = {
     backpressure_stall_ticks = BACKPRESSURE_STALL_TICKS,
     backpressure_check_interval_ticks = BACKPRESSURE_CHECK_INTERVAL_TICKS,
     upload_idle_timeout_ticks = UPLOAD_IDLE_TIMEOUT_TICKS,
+    drain_idle_timeout_ticks = DRAIN_IDLE_TIMEOUT_TICKS,
 }
 
 ---@param path string?
@@ -264,6 +266,38 @@ local function query_socket_write_state(fd)
     return nil, nil
 end
 
+---在已鉴权且已占并发名额的写请求被应用提前拒收并写出错误响应后，
+---按单次读 5s 空闲超时排空剩余请求体至剩余 Content-Length 或对端主动关连（EOF），
+---避免尚未读完即关连触发内核 TCP RST 导致客户端丢失 413/409/400 JSON 错误体。
+---@param gateway gateway.Gateway
+---@param stream table
+---@param remaining integer
+---@param readbytes fun(sz?: integer): string
+local function drain_remaining_body(gateway, stream, remaining, readbytes)
+    local left = remaining
+    while left > 0 do
+        if stream.aborted or stream.closed or gateway.closing then
+            return
+        end
+        local idle_timer = { cancelled = false }
+        stream.idle_timer = idle_timer
+        skynet.timeout(HttpApp.drain_idle_timeout_ticks, function()
+            if idle_timer.cancelled or stream.aborted or stream.closed then return end
+            -- 使用 socket.close（而非 socket.shutdown）唤醒阻塞读并保留已入队的错误响应写缓冲。
+            close_fd_once(stream)
+        end)
+        local ok_read, chunk = pcall(readbytes)
+        idle_timer.cancelled = true
+        if stream.idle_timer == idle_timer then
+            stream.idle_timer = nil
+        end
+        if not ok_read or type(chunk) ~= "string" or #chunk == 0 then
+            return
+        end
+        left = left - #chunk
+    end
+end
+
 ---@param gateway gateway.Gateway
 ---@param stream table
 ---@param target table
@@ -334,7 +368,11 @@ local function run_upload(gateway, stream, target, content_length, buffered, rea
         end
         if res.done then
             stream.remote_opened = false
-            write_full_response(fd, res.status or 400, res.headers, res.body or "")
+            local ok_write = write_full_response(fd, res.status or 400, res.headers, res.body or "")
+            local unread = math.max(0, remaining - #pending)
+            if ok_write and unread > 0 then
+                drain_remaining_body(gateway, stream, unread, readbytes)
+            end
             return nil
         end
     end
@@ -638,7 +676,13 @@ function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readby
         end
         if opened.done then
             stream.remote_opened = false
-            write_full_response(fd, opened.status or 200, opened.headers, opened.body or "")
+            local ok_write = write_full_response(fd, opened.status or 200, opened.headers, opened.body or "")
+            if ok_write and (method == "POST" or method == "PUT") then
+                local unread = math.max(0, content_length - #(buffered or ""))
+                if unread > 0 then
+                    drain_remaining_body(gateway, stream, unread, readbytes)
+                end
+            end
             return
         end
         local download_meta

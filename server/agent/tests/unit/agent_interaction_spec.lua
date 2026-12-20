@@ -657,8 +657,10 @@ describe("Agent 阶段一交互：ask_user 提问与 steer 中途插话", functi
                 expected_saved[#expected_saved + 1] = expected_context[i]
             end
             assert.are.equal(#expected_saved, #replayed.saved_context)
+            local FilesHttp = require("agent.files_http")
             for i = 1, #expected_saved do
-                local exp, got = table.deep_copy(expected_saved[i]), table.deep_copy(replayed.saved_context[i])
+                local exp, got = FilesHttp.strip_for_persistence(expected_saved[i]),
+                    table.deep_copy(replayed.saved_context[i])
                 if exp.type == "function_call_output" and type(exp.output) == "string" then
                     exp.output = cjson.decode(exp.output)
                     got.output = cjson.decode(got.output)

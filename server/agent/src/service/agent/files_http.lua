@@ -428,16 +428,15 @@ local function open_upload(service, context, identity, stream_id, meta, query)
     end
 
     -- 阶段 2（完全锁外）：执行个人软配额检查，不阻塞该用户对话。
+    -- 配额本为软限制：du 超时或偶发统计失败时记日志放行，避免大项目用户被误伤为完全无法上传。
     local ok_quota, quota_or_err = pcall(function()
         local limit_mib = Storage.limit()
         local used_bytes = Storage.measure(prep.storage_entries)
         return used_bytes + expected_length <= limit_mib * 1024 * 1024
     end)
     if not ok_quota then
-        log.failure("agent.files_http", "quota user=" .. tostring(identity.user_id), quota_or_err)
-        return json_error(503, "云端存储用量检查失败，请稍后重试")
-    end
-    if not quota_or_err then
+        log.failure("agent.files_http", "quota_skip user=" .. tostring(identity.user_id), quota_or_err)
+    elseif not quota_or_err then
         return json_error(413, "上传后将超出个人云端存储上限")
     end
 
@@ -1345,10 +1344,11 @@ function FilesHttp.compact_user_message(item)
     copy._image_bytes = 0
     copy._images_compacted = true
     copy._keep_images = nil
+    copy._turn_run_id = nil
     return copy
 end
 
----剥离用户多模态消息里的 Base64 图片，仅落库纯文本与 ChatAttachment[] 元数据（数据库零 Base64）。
+---剥离用户多模态消息里的 Base64 图片与所有 `_` 开头运行期内部字段，仅落库纯文本与 ChatAttachment[] 元数据（数据库零 Base64）。
 ---@param item llm.Message
 ---@return table
 function FilesHttp.strip_for_persistence(item)
@@ -1366,10 +1366,13 @@ function FilesHttp.strip_for_persistence(item)
         }
     end
     local copy = table.deep_copy(item)
-    copy._text = nil
-    copy._image_bytes = nil
-    copy._keep_images = nil
-    copy._images_compacted = nil
+    if type(copy) == "table" then
+        for key in pairs(copy) do
+            if type(key) == "string" and key:sub(1, 1) == "_" then
+                copy[key] = nil
+            end
+        end
+    end
     return copy
 end
 

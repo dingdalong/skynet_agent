@@ -206,6 +206,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     };
     let appHttpActive = 0;
     let appHttpPeak = 0;
+    let failNextPreviewStatus = null;
 
     const sniffImageMime = (buf) => {
         if (
@@ -554,6 +555,17 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     const relPath = parsedUrl.searchParams.get("path") ?? "";
                     const mode =
                         parsedUrl.searchParams.get("mode") ?? "download";
+                    if (mode === "preview" && failNextPreviewStatus !== null) {
+                        const failCode = failNextPreviewStatus;
+                        failNextPreviewStatus = null;
+                        sendJson(res, failCode, {
+                            error:
+                                failCode === 429
+                                    ? "并发文件传输数已达上限，请稍后重试"
+                                    : "资源暂时不可用",
+                        });
+                        return;
+                    }
                     const entry = agentFiles.get(`${projectId}::${relPath}`);
                     if (!entry) {
                         sendJson(res, 404, { error: "目标文件或目录不存在" });
@@ -1488,6 +1500,12 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         agentHttpLog,
         advanceCalendar: () => {
             sharedCalendarVersion = 1;
+        },
+        failNextPreviewOnce: (status) => {
+            failNextPreviewStatus = status;
+        },
+        deleteAgentFile: (projectId, relPath) => {
+            agentFiles.delete(`${projectId}::${relPath}`);
         },
         expireSessions: () => sessions.clear(),
         close: async () => {

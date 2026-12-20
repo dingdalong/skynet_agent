@@ -620,6 +620,7 @@ function Agent() {
                                             <MessageRow
                                                 message={message}
                                                 projectId={currentProjectId}
+                                                online={online}
                                                 reduceMotion={reduceMotion}
                                                 canRetry={isRetryableLast}
                                                 onRetry={

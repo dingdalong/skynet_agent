@@ -1582,4 +1582,90 @@ final class ProcessTests: XCTestCase {
         wait(for: [stallDone], timeout: 8)
         XCTAssertEqual((stallError as? URLError)?.code, .timedOut)
     }
+
+    func testLargeUploadEarly413DrainReturnsJsonWithoutResetOnAppleURLSession() throws {
+        // 验证与网关一致的排空策略下，Apple URLSession.uploadTask 上传 20 MiB 临时文件触发提前 413 拒收时
+        // 稳定读到 HTTP 413 与 JSON 错误体，而不报 NSURLErrorNetworkConnectionLost。
+        let payloadBytes = 20 * 1024 * 1024
+        let uploadFile = directory.appendingPathComponent("reject-20m.bin")
+        try Data(repeating: 0x41, count: payloadBytes).write(to: uploadFile)
+
+        let listenFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFd, 0)
+        defer { Darwin.close(listenFd) }
+        var yes: Int32 = 1
+        setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(Darwin.listen(listenFd, 2), 0)
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFd, $0, &boundLen)
+            }
+        }
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let clientFd = Darwin.accept(listenFd, nil, nil)
+            guard clientFd >= 0 else { return }
+            defer { Darwin.close(clientFd) }
+            var headerBuf = Data()
+            var tmp = [UInt8](repeating: 0, count: 65536)
+            let sep = Data("\r\n\r\n".utf8)
+            var bufferedBody = 0
+            while true {
+                let n = Darwin.recv(clientFd, &tmp, tmp.count, 0)
+                if n <= 0 { return }
+                headerBuf.append(contentsOf: tmp[0..<n])
+                if let range = headerBuf.range(of: sep) {
+                    bufferedBody = headerBuf.count - range.upperBound
+                    break
+                }
+            }
+            let json = "{\"error\":\"上传后将超出个人云端存储上限\"}"
+            let resp =
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"
+            _ = resp.withCString { Darwin.send(clientFd, $0, strlen($0), 0) }
+            var left = max(0, payloadBytes - bufferedBody)
+            while left > 0 {
+                let n = Darwin.recv(clientFd, &tmp, tmp.count, 0)
+                if n <= 0 { break }
+                left -= n
+            }
+        }
+
+        let session = GatewaySession(builtins: builtins, queue: DispatchQueue(label: "test.http.413")) { _ in
+        }
+        defer { session.shutdown() }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/apps/agent/files/upload")!)
+        req.httpMethod = "POST"
+        req.setValue("1", forHTTPHeaderField: "X-Skynet-Auth")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let done = expectation(description: "20 MiB upload early 413 returns JSON cleanly")
+        var status = 0
+        var bodyData = Data()
+        var errOut: Error?
+        session.httpSession.uploadTask(with: req, fromFile: uploadFile) { data, response, error in
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            bodyData = data ?? Data()
+            errOut = error
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 15)
+        XCTAssertNil(errOut)
+        XCTAssertEqual(status, 413)
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(parsed["error"] as? String, "上传后将超出个人云端存储上限")
+    }
 }

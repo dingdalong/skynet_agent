@@ -916,7 +916,9 @@ export class GatewaySession {
     async appHttpAsset(
         appId: string,
         rawPath: string,
-    ): Promise<{ blob: Blob; contentType: string }> {
+    ): Promise<
+        { blob: Blob; contentType: string } | { status: number; error: string }
+    > {
         if (!this.isOnline) {
             throw new HostError("network", "网关连接不可用");
         }
@@ -975,7 +977,7 @@ export class GatewaySession {
                 } catch {
                     // ignore non-json error body
                 }
-                throw new HostError("http", msg);
+                return { status: response.status, error: msg };
             }
             const contentLengthHeader = response.headers.get("content-length");
             if (contentLengthHeader) {
