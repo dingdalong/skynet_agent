@@ -40,6 +40,19 @@ function AppCatalog.effective_test_quota(doc)
     return K8sCompiler.normalize_test_quota(type(doc) == "table" and doc.test_quota or nil)
 end
 
+---判断已下架应用是否仍有残留资源（正式库/版本、测试槽/测试库、待收回管理员权限）尚未清理完成。
+---@param doc table?
+---@return boolean
+function AppCatalog.has_pending_removal(doc)
+    return type(doc) == "table" and doc.removed == true and (
+        doc.database ~= nil
+        or doc.approved ~= nil
+        or doc.test_slot ~= nil
+        or doc.test_database ~= nil
+        or doc.revoke_admins_pending == true
+    )
+end
+
 function AppCatalog.is_created(doc)
     return type(doc) == "table" and not doc.removed and (doc.created == true or doc.approved ~= nil)
 end
@@ -228,7 +241,7 @@ function AppCatalog.reconcile_platform_app(center, spec, packaged)
         deploy = deploy,
     }
     local doc = table.deep_copy(center.documents[id] or { _id = id })
-    if doc.removed and (doc.database or doc.approved) then retryable_error("下架清理未完成，请重试") end
+    if AppCatalog.has_pending_removal(doc) then retryable_error("下架清理未完成，请重试") end
     if not doc.removed and same(doc.approved, candidate) then
         if not doc.created or doc.name ~= spec.name then
             doc.created = true
@@ -299,7 +312,7 @@ function AppCatalog.request_create(center, id, args, actor, grant_admin_fn)
         and type(actor.username) == "string" and actor.username ~= "", "申请人身份无效")
 
     local doc = table.deep_copy(center.documents[id] or { _id = id })
-    if doc.removed and (doc.database or doc.approved) then
+    if AppCatalog.has_pending_removal(doc) then
         retryable_error("下架清理未完成，请重试")
     end
     if AppCatalog.is_created(doc) and not doc.removed then
@@ -390,6 +403,9 @@ function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn)
         error("待审立项申请已变更", 0)
     end
     assert(doc.pending_create.request_id == args.request_id, "待审立项申请已变更")
+    if AppCatalog.has_pending_removal(doc) then
+        retryable_error("下架清理未完成，请重试")
+    end
     local pending = doc.pending_create
     if accepted then
         local granted, grant_err = grant_admin_fn(pending.applicant_user_id, id)
@@ -513,7 +529,7 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
     assert(not AppCatalog.is_platform_app(id), "平台内置应用不可部署测试槽")
     local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
     assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
-    if doc.removed and (doc.database or doc.approved) then
+    if AppCatalog.has_pending_removal(doc) then
         retryable_error("下架清理未完成，请重试")
     end
     assert(type(packaged) == "table" and type(packaged.image_id) == "string"
@@ -636,7 +652,7 @@ function AppCatalog.submit_release(center, id, args)
     assert(not AppCatalog.is_platform_app(id), "平台内置应用不可通过测试槽提交发布")
     local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
     assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
-    if doc.removed and (doc.database or doc.approved) then
+    if AppCatalog.has_pending_removal(doc) then
         retryable_error("下架清理未完成，请重试")
     end
     local slot = assert(doc.test_slot, "当前没有已部署的测试槽版本可供正式发布")
@@ -673,7 +689,7 @@ function AppCatalog.review(center, id, args, reviewer)
         return
     end
     assert(doc.pending and doc.pending.request_id == args.request_id, "待审申请已变更")
-    if doc.removed and (doc.database or doc.approved) then retryable_error("下架清理未完成，请重试") end
+    if AppCatalog.has_pending_removal(doc) then retryable_error("下架清理未完成，请重试") end
     local pending = doc.pending
     if accepted then
         local base_settings = doc.removed and {} or doc.settings

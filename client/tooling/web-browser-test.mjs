@@ -299,6 +299,23 @@ try {
                 await cal
                     .getByRole("heading", { name: "日历 1.0.0", exact: true })
                     .waitFor();
+                // 校验目录应用在独立 iframe 中保留了 <head><style>、<html>/<body style> 并补发了 DOMContentLoaded/load。
+                await cal
+                    .locator('body[data-loaded="yes"]')
+                    .waitFor({ timeout: 5_000 });
+                const calStyleCheck = await cal.locator("h1").evaluate((h1) => {
+                    const doc = h1.ownerDocument;
+                    return {
+                        htmlClass: doc.documentElement.className,
+                        htmlData: doc.documentElement.dataset.cal ?? "",
+                        h1Color: getComputedStyle(h1).color,
+                        bodyPaddingTop: getComputedStyle(doc.body).paddingTop,
+                    };
+                });
+                assert.equal(calStyleCheck.htmlClass, "cal-theme");
+                assert.equal(calStyleCheck.htmlData, "1");
+                assert.equal(calStyleCheck.h1Color, "rgb(18, 52, 86)");
+                assert.equal(calStyleCheck.bodyPaddingTop, "12px");
                 await cal
                     .getByRole("button", { name: "计数 0", exact: true })
                     .click();

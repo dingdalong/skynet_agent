@@ -1947,6 +1947,15 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         ).stdout;
         return JSON.parse(raw).items || [];
     };
+    const parseAppSecret = (doc) => ({
+        name: doc.metadata.name,
+        envHash: doc.metadata.labels["skynet.io/env-hash"],
+        immutable: doc.immutable === true,
+        key: Buffer.from(doc.data.APP_REGISTRATION_KEY, "base64").toString(
+            "utf8",
+        ),
+        data: doc.data || {},
+    });
     const readSingleAppSecret = async (hash) => {
         const items = await readAppSecrets(hash);
         assert.equal(
@@ -1954,16 +1963,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
             1,
             `应用 ${hash} 应仅保留 1 份当前 Secret，实际=${items.map((x) => x.metadata.name).join(",")}`,
         );
-        const doc = items[0];
-        return {
-            name: doc.metadata.name,
-            envHash: doc.metadata.labels["skynet.io/env-hash"],
-            immutable: doc.immutable === true,
-            key: Buffer.from(doc.data.APP_REGISTRATION_KEY, "base64").toString(
-                "utf8",
-            ),
-            data: doc.data || {},
-        };
+        return parseAppSecret(items[0]);
     };
     const sec1 = await readSingleAppSecret(agentHash);
     assert.equal(sec1.immutable, true, "应用 Secret 应标记 immutable: true");
@@ -2048,7 +2048,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     const echoSecBefore = await until(async () => {
         const items = await readAppSecrets(echoHash);
         if (items.length !== 1) return false;
-        const sec = await readSingleAppSecret(echoHash);
+        const sec = parseAppSecret(items[0]);
         return sec.data.OPTIONAL_NOTE &&
             Buffer.from(sec.data.OPTIONAL_NOTE, "base64").toString("utf8") ===
                 "must-vanish"
@@ -2265,7 +2265,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         ) {
             return false;
         }
-        return readSingleAppSecret(echoHash);
+        return parseAppSecret(items[0]);
     }, "清空 OPTIONAL_NOTE 后 Echo 切换为新哈希 Secret 并清理旧 Secret");
     assert.equal(
         Object.prototype.hasOwnProperty.call(

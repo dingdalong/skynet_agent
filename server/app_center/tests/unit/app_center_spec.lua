@@ -945,6 +945,7 @@ describe("应用中心审批与写入边界", function()
     it("立项幂等审批、build_ticket 防伪造与重放、双槽隔离、资源审批与彻底下架清理", function()
         local granted_admins = {}
         local revoked_apps = {}
+        local fail_revoke = false
         local managed_calls = {}
         local packaged_deploy = { schema = "notes/schema.proto" }
         local user_admins = { ["u-admin"] = { is_center_admin = true, is_app_admin = true } }
@@ -1020,6 +1021,9 @@ describe("应用中心审批与写入边界", function()
                             user_admins[arg2].is_app_admin = true
                             return error_code.succ, true
                         elseif command == "revoke_all_app_admins" then
+                            if fail_revoke then
+                                return error_code.call_fail, "网关暂时不可用"
+                            end
                             revoked_apps[#revoked_apps + 1] = arg2
                             if user_admins["u-dev"] then user_admins["u-dev"].is_app_admin = false end
                             return error_code.succ, true
@@ -1321,8 +1325,61 @@ describe("应用中心审批与写入边界", function()
             { key = "TEST_API_KEY", value = "", configured = true },
         }, notes_svc.test_settings)
 
-        -- 10. 彻底下架应用时一并清理测试槽、独立测试参数、立项状态、资源额度，并收回所有用户的该应用管理员权限
+        -- 10. 彻底下架若收回管理员权限暂败（revoke_admins_pending=true），在清理完成前必须拦截重新立项与审批，不得提前清除 removed
         managed_calls = {}
+        fail_revoke = true
+        local partial_rm = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterRemoveReq", { app_id = "notes" })
+        assert.are.equal(error_code.fail, partial_rm.ret)
+        assert.is_true(partial_rm.error.retryable)
+        assert.is_true(center.documents.notes.removed)
+        assert.is_true(center.documents.notes.revoke_admins_pending)
+        assert.is_nil(center.documents.notes.approved)
+        assert.is_nil(center.documents.notes.database)
+        assert.is_nil(center.documents.notes.test_slot)
+
+        local AppCatalog = require("app_center.app_catalog")
+        assert.is_true(AppCatalog.has_pending_removal({ removed = true, test_slot = {} }))
+        assert.is_true(AppCatalog.has_pending_removal({ removed = true, test_database = { name = "t" } }))
+        assert.is_true(AppCatalog.has_pending_removal({ removed = true, revoke_admins_pending = true }))
+
+        local blocked_recreate = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterCreateAppReq", { app_id = "notes", name = "Notes" })
+        assert.are.equal(error_code.fail, blocked_recreate.ret)
+        assert.is_true(blocked_recreate.error.retryable)
+        assert.is_truthy(blocked_recreate.error.message:find("下架清理未完成", 1, true))
+        assert.is_true(center.documents.notes.removed)
+        assert.is_true(center.documents.notes.revoke_admins_pending)
+
+        -- 即使文档上残留待审立项记录，review_create 也必须拦截直至下架清理完毕
+        center.documents.notes.pending_create = {
+            request_id = "stale-create",
+            name = "Notes",
+            applicant_user_id = "u-dev",
+            applicant_username = "dev",
+        }
+        local blocked_review_create = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterReviewCreateReq", {
+            app_id = "notes",
+            request_id = "stale-create",
+            approve = true,
+        })
+        assert.are.equal(error_code.fail, blocked_review_create.ret)
+        assert.is_true(blocked_review_create.error.retryable)
+        assert.is_truthy(blocked_review_create.error.message:find("下架清理未完成", 1, true))
+        center.documents.notes.pending_create = nil
+
+        -- Gateway 恢复后重试下架收敛，收回管理员权限并清除 revoke_admins_pending，随后允许重新立项
+        fail_revoke = false
         local rm_res = center:handle_request({
             user_id = "u-admin",
             username = "admin",
@@ -1330,6 +1387,7 @@ describe("应用中心审批与写入边界", function()
         }, "AppCenterRemoveReq", { app_id = "notes" })
         assert.are.equal(error_code.succ, rm_res.ret)
         assert.is_true(center.documents.notes.removed)
+        assert.is_nil(center.documents.notes.revoke_admins_pending)
         assert.is_nil(center.documents.notes.created)
         assert.is_nil(center.documents.notes.test_slot)
         assert.is_nil(center.documents.notes.test_settings)

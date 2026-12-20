@@ -65,10 +65,25 @@
             );
             stripUnsafeNodes(parsed);
 
-            const lang = parsed.documentElement?.getAttribute("lang");
-            if (lang) document.documentElement.setAttribute("lang", lang);
-            const dir = parsed.documentElement?.getAttribute("dir");
-            if (dir) document.documentElement.setAttribute("dir", dir);
+            if (parsed.documentElement) {
+                for (const attr of Array.from(
+                    parsed.documentElement.attributes,
+                )) {
+                    const name = attr.name.toLowerCase();
+                    if (
+                        name === "lang" ||
+                        name === "dir" ||
+                        name === "class" ||
+                        name === "style" ||
+                        name.startsWith("data-")
+                    ) {
+                        document.documentElement.setAttribute(
+                            attr.name,
+                            attr.value,
+                        );
+                    }
+                }
+            }
             if (parsed.title) document.title = parsed.title;
 
             for (const link of parsed.head.querySelectorAll("link")) {
@@ -106,6 +121,13 @@
                 style.textContent = payload.styles;
                 document.head.append(style);
             }
+            for (const styleEl of parsed.head.querySelectorAll("style")) {
+                const next = document.createElement("style");
+                const media = styleEl.getAttribute("media");
+                if (media) next.setAttribute("media", media);
+                next.textContent = styleEl.textContent ?? "";
+                document.head.append(next);
+            }
 
             document.body.replaceChildren();
             if (parsed.body) {
@@ -116,6 +138,7 @@
                         name === "id" ||
                         name === "dir" ||
                         name === "lang" ||
+                        name === "style" ||
                         name.startsWith("data-")
                     ) {
                         document.body.setAttribute(attr.name, attr.value);
@@ -138,12 +161,36 @@
             });
             document.head.append(bootstrapData);
 
+            const dispatchReadyEvents = () => {
+                document.dispatchEvent(
+                    new Event("DOMContentLoaded", {
+                        bubbles: true,
+                        cancelable: false,
+                    }),
+                );
+                window.dispatchEvent(new Event("load"));
+            };
+
             const bootstrapScript = document.createElement("script");
             bootstrapScript.src = "/app-bootstrap.js";
             bootstrapScript.async = false;
             bootstrapScript.onload = () => {
-                for (const item of payload.scripts) {
-                    if (typeof item !== "string" || !item) continue;
+                const scripts = payload.scripts.filter(
+                    (item: unknown): item is string =>
+                        typeof item === "string" && item.length > 0,
+                );
+                if (scripts.length === 0) {
+                    dispatchReadyEvents();
+                    return;
+                }
+                let remaining = scripts.length;
+                const finishOne = () => {
+                    remaining -= 1;
+                    if (remaining === 0) {
+                        dispatchReadyEvents();
+                    }
+                };
+                for (const item of scripts) {
                     const blobUrl = URL.createObjectURL(
                         new Blob([decodeBase64(item)], {
                             type: "text/javascript",
@@ -152,7 +199,10 @@
                     const script = document.createElement("script");
                     script.src = blobUrl;
                     script.async = false;
-                    const cleanup = () => URL.revokeObjectURL(blobUrl);
+                    const cleanup = () => {
+                        URL.revokeObjectURL(blobUrl);
+                        finishOne();
+                    };
                     script.onload = cleanup;
                     script.onerror = cleanup;
                     document.body.append(script);

@@ -32,36 +32,41 @@ function clientPackage(id, version, origins, broken = false) {
     const title = id === "calendar" ? "日历" : "损坏的包";
     const files = {
         "ui/index.html": Buffer.from(
-            `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><link rel="stylesheet" href="./style.css"></head><body><h1>${title} ${version}</h1><button id="inc" type="button">计数 0</button><script defer src="./app.js"></script></body></html>`,
+            `<!doctype html><html class="cal-theme" data-cal="1" style="--cal-accent: rgb(18, 52, 86)"><head><meta charset="utf-8"><title>${title}</title><link rel="stylesheet" href="./style.css"><style>html.cal-theme h1 { color: var(--cal-accent); }</style></head><body style="padding-top: 12px"><h1>${title} ${version}</h1><button id="inc" type="button">计数 0</button><script defer src="./app.js"></script></body></html>`,
         ),
         "ui/style.css": Buffer.from(
             "body { margin: 16px; font-family: system-ui, sans-serif; }\n",
         ),
         "ui/app.js": Buffer.from(
             `(() => {
-    const transport = window.__skynetTransport;
-    let snapshot = window.__skynetInitialSnapshot;
-    let seq = 0;
-    const render = () => {
-        const count = snapshot?.state?.count ?? 0;
-        const btn = document.getElementById("inc");
-        if (btn) btn.textContent = "计数 " + count;
-    };
-    window.addEventListener("skynet:message", (event) => {
-        if (event.detail?.kind === "snapshot") {
-            snapshot = event.detail.value;
-            render();
-        }
+    window.addEventListener("load", () => {
+        document.body.dataset.loaded = "yes";
     });
-    document.getElementById("inc")?.addEventListener("click", () => {
-        transport.postMessage({
-            kind: "command",
-            requestId: "r-" + ++seq,
-            input: { name: "increment" },
+    document.addEventListener("DOMContentLoaded", () => {
+        const transport = window.__skynetTransport;
+        let snapshot = window.__skynetInitialSnapshot;
+        let seq = 0;
+        const render = () => {
+            const count = snapshot?.state?.count ?? 0;
+            const btn = document.getElementById("inc");
+            if (btn) btn.textContent = "计数 " + count;
+        };
+        window.addEventListener("skynet:message", (event) => {
+            if (event.detail?.kind === "snapshot") {
+                snapshot = event.detail.value;
+                render();
+            }
         });
+        document.getElementById("inc")?.addEventListener("click", () => {
+            transport.postMessage({
+                kind: "command",
+                requestId: "r-" + ++seq,
+                input: { name: "increment" },
+            });
+        });
+        render();
+        transport.postMessage({ kind: "view.ready", requestId: "ready", input: {} });
     });
-    render();
-    transport.postMessage({ kind: "view.ready", requestId: "ready", input: {} });
 })();\n`,
         ),
         "runtime.js": Buffer.from(

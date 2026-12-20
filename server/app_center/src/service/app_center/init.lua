@@ -92,6 +92,11 @@ local function extract_error_message(err, fallback)
     return msg, false
 end
 
+local function failure(message, retryable)
+    log.info("app_center", "request", "%s", message)
+    return { ret = error_code.fail, error = { message = message, retryable = retryable } }
+end
+
 function Center:_call_gateway(command, ...)
     if not self.gateway then
         local ok, proxy = pcall(cluster.proxy, "gateway", "@gateway")
@@ -298,7 +303,7 @@ function Center:_reconcile(id)
         if needs_revoke then
             local revoked, revoke_err = self:_revoke_all_app_admins(id)
             if not revoked then
-                return failure(revoke_err or "收回应用管理员权限未完成，请重试", error_code.call_fail, true)
+                return failure(revoke_err or "收回应用管理员权限未完成，请重试", true)
             end
             AppCatalog.clear_revoke_admins_pending(self, id)
         end
@@ -609,11 +614,6 @@ function Center:_set(app, enabled)
     self:_sync()
 end
 
-local function failure(message, retryable)
-    log.info("app_center", "request", "%s", message)
-    return { ret = error_code.fail, error = { message = message, retryable = retryable } }
-end
-
 function Center:_manage(id, operation, ...)
     if not Frame.valid_app(id) or Frame.is_reserved_app(id) then return failure("应用 ID 无效") end
     local ok, result = pcall(AppCatalog.lock(self, id), function(...)
@@ -626,7 +626,7 @@ function Center:_manage(id, operation, ...)
         log.failure("app_center", "manage " .. id, detail)
         local message, retryable = extract_error_message(result, "应用管理失败")
         local doc = self.documents[id]
-        local revoking = doc and doc.removed == true and (doc.database ~= nil or doc.approved ~= nil)
+        local revoking = AppCatalog.has_pending_removal(doc)
         return failure(message, retryable or self.uncertain[id] == true or revoking == true)
     end
     return type(result) == "table" and result or { ret = error_code.succ, request_id = result }
