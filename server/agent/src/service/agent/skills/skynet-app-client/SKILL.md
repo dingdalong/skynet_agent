@@ -39,7 +39,7 @@ client/
 - `id` 必须与服务端 `app_id` 完全一致；`version` 必须为 `X.Y.Z` 语义化版本；`description` ≤ 120 字符。
 - 仅按需声明最小权限：
   - `gateway`：通过宿主唯一 WebSocket 连接向本应用服务端发送 Protobuf 请求并接收实时推送，同时复用宿主代理的 `/apps/<app_id>/...` 流式 HTTP 文件与媒体通道（推荐，无需额外鉴权）。
-  - `user.identity`：读取当前登录用户的 `userId`、`username`、`url` 和 `systemRole`。
+  - `user.identity`：读取当前登录用户的 `userId`、`username` 和 `url`。
   - `network`：仅当需要直连外部精确 `wss://` 域名时声明，并配合 `networkOrigins`。
 - **禁止**在普通业务应用中声明 `host.*` 宿主保留权限。
 - 如声明导出 `actions`，每个 `input`/`output` JSON Schema 若为 `object` 必须显式设置 `"additionalProperties": false`。
@@ -85,7 +85,7 @@ client/
 ## 4. Astryx UI、常用能力与交互规范（`src/view.tsx`）
 
 - 视图层通过 `@skynet/app-sdk` 的 `app.command(type, payload)` 向 `runtime.ts` 发指令，通过 `@skynet/app-sdk/react` 的 `useAppSnapshot<State>()` 订阅状态，并用 `<AppBoundary>` 包裹根组件（`AppBoundary` 已自动注入 Astryx 样式、中文语言包与深浅色主题）。
-- **读取用户身份**：声明 `user.identity` 后，视图层可从 `useAppSnapshot()` 读取 `snapshot?.user`（`{ userId, username, url }`）和 `snapshot?.systemRole`（`"user" | "admin" | "super_admin"`）。
+- **读取用户身份与管理权限**：声明 `user.identity` 后，视图层可从 `useAppSnapshot()` 读取 `snapshot?.user`（`{ userId, username, url }`）；不要依赖 `snapshot?.systemRole`（macOS 宿主仅下发给内置设置应用），若界面需要区分本应用管理员身份，由服务端根据 `identity.administrator` 在业务接口返回。
 - **文件上传、下载与图片预览（复用 `gateway` 权限）**：
   - 视图层使用 `@skynet/app-sdk` 的 `http.request`、`http.upload`、`http.download`、`http.assetUrl` 与 `AppHttpError`：`path` 必须以 `/` 开头、不能含 `..` 或非法编码，宿主自动代理到 `/apps/<app_id><path>`，单次上传上限 `64 MiB`。
   - 渲染服务端图片使用 `@skynet/app-sdk/react` 的 `useAppAssetUrl(path)`，返回 `{ url, loading, error, status, retry }`（自动管理资源释放；加载失败时可用 `retry` 实现“重新加载”按钮）。
