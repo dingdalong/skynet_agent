@@ -61,9 +61,12 @@ export async function verifyWorkspace(page) {
         .waitFor();
     await box.fill("");
     const palette = page.getByPlaceholder("搜索应用、分屏或工作区命令…");
+    const paletteDialog = page.locator("dialog[data-command-palette]:modal");
     await editor(page).click();
     await page.keyboard.press("Control+k");
+    await paletteDialog.waitFor();
     await palette.waitFor();
+    await paletteDialog.locator('[role="option"]').first().waitFor();
     // The modal is above the iframe. Clicking its backdrop closes it.
     await page.mouse.click(8, 8);
     await palette.waitFor({ state: "hidden" });

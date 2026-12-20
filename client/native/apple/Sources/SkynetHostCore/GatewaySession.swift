@@ -674,8 +674,9 @@ final class GatewaySession {
                 guard self.socketToken == tokenId, self.activeTask === task else { return }
                 self.writing = false
                 if let error {
-                    self.pending.removeValue(forKey: entry.id)?.fail(error)
-                    self.handleSocketDisconnected(task: task, closeCode: .goingAway, error: error)
+                    let hostError = (error as? HostError) ?? failure("gateway", error.localizedDescription)
+                    self.pending.removeValue(forKey: entry.id)?.fail(hostError)
+                    self.handleSocketDisconnected(task: task, closeCode: .goingAway, error: hostError)
                     return
                 }
                 if !self.writeQueue.isEmpty {
