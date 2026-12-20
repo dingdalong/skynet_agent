@@ -93,12 +93,19 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径
 | `application.instances`             | 每个应用节点的业务实例数，范围 1–32。可在镜像 `/opt/skynet/deploy.json` 的 `settings` 声明 `APP_INSTANCES` 并在应用中心调整 |
 | `agent_gateway.handshake_timeout_ticks` | 正整数；HTTP 请求头读取超时时间 |
 
-平台 `<project>-core` Namespace 运行 MongoDB（StatefulSet）、App Center、App Builder（零 RBAC、零数据库）、Sandbox Manager、Gateway、普通 ClusterIP Pod `web-client` 与极薄本机回环入口转发 `local-entry`（`local` overlay）。MongoDB 数据与客户端包分别使用 PVC 持久化，`skynet-mongo-root` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载。
+### 应用部署清单与双槽编排
+
+平台 `<project>-core` Namespace 在 `base` 清单中运行 MongoDB（StatefulSet）、App Center、App Builder（零 RBAC、零数据库）、Sandbox Manager、Gateway 与普通 ClusterIP Pod `web-client`，`local` overlay 附加极薄本机回环入口转发 `local-entry`。MongoDB 数据与客户端包分别使用 PVC 持久化，`skynet-mongo-root` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载。
 WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
-应用协议入口、资源能力、运行参数与沙盒模板统一由镜像内必填只读文件 `/opt/skynet/deploy.json` 声明（必填 `main.schema`、内存上限、是否出网、单私有 PVC 挂载路径、纯字符串运行参数含 `secret` / `required`，以及仅允许 `platform_apps` 声明的 `sandboxes` 同生共死沙盒模板）：App Center 通过 `crane` 锁定主镜像与全部沙盒镜像的不可变 `@sha256` 摘要，在 `<project>-apps` Namespace 编译 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC `vol-<app-hash>`、不可变内容哈希 `Secret`（`app-<app-hash>-env-<sha256_10>`，`immutable: true`，统一注入 `APP_ID` 与 `APP_SCHEMA`）与全出网 `NetworkPolicy`。独立测试槽默认仅允许 `512 MiB` 内存、禁止出网、无持久化卷，超出基线须经应用中心管理员批准 `test_quota`（构建器在推镜前即预检拦截，编排器同步硬兜底）；测试槽使用独立的 `test_settings` 参数存储，绝不读取正式槽参数与密钥，可在应用中心测试槽详情中由应用管理员单独配置并在清槽或下架时一并清空。修改运行参数会生成新哈希 `Secret`、切换 Deployment 引用触发平滑重建并自动清理旧 `Secret`；停用按 `drain` → 缩容 0（沙盒随应用 Pod 经 `ownerReferences` 由 K8s GC 自动回收），保留库、PVC 与参数；下架经管理员二次确认后按标签一次删除正式槽与测试槽全部 K8s 资源（PVC 保护机制自动等待沙盒退出）、撤销账号、删库并清空正式与测试参数、立项状态、测试额度及所有用户的该应用管理员权限。所有业务应用均零特权且不持有任何宿主机或集群编排权限，详见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
+应用协议入口、资源能力、运行参数与沙盒模板统一由镜像内必填只读文件 `/opt/skynet/deploy.json` 按严格白名单声明：
+- **主容器与卷**：必填 `main.schema`（由 App Center 统一注入 `APP_SCHEMA`）、单主容器内存上限、是否出网（`egress`）、最多一个私有 PVC 挂载路径（正式槽 `vol-<app-hash>` / 测试槽 `vol-test-<app-hash>`）；
+- **运行参数（`settings`）**：纯字符串参数，支持 `title`、`default`、`secret`、`required`（审批时填齐缺失必填项，`secret` 永不回显明文；参数白名单拦截平台保留键与 `LD_` 前缀）；
+- **沙盒模板（`sandboxes`，仅限 `platform_apps` 声明）**：同生共死沙盒模板，含 `@sha256` 锁定镜像、非 root `65532:65532`、出网端口 `egressPorts`、逻辑内部目标 `internalTargets`（如 `["platform_web"]`，由 App Center 按自身配置单源解析并同时下发给沙盒 `NetworkPolicy` 与 `Sandbox Manager` 环境变量）与通道命令。
 
-业务应用的数据库连接、注册凭据与运行参数统一经 `<project>-apps` 专属 `Secret` 注入，业务节点从 `config.database` 读取。专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限。审批时如何分配和撤销专属库，见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)。
+App Center 通过 `crane` 锁定主镜像与全部沙盒镜像的不可变 `@sha256` 摘要，在 `<project>-apps` Namespace（启用 `pod-security.kubernetes.io/enforce: baseline` 与默认拒绝兜底 `apps-default-deny`）编译 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC、不可变内容哈希 `Secret`（`app-<app-hash>-env-<sha256_10>`，`immutable: true`，统一注入 `APP_ID`、`APP_SCHEMA`、运行参数、按键排序的 `APP_DATABASE_CONFIG` 与 `registration_key`）及全出网 `NetworkPolicy`（应用仅允许访问 Gateway 集群端口 `18082`，无法触达明文 HTTP/WS 端口；主 Pod 与各沙盒模板 `sb-<app-hash>-<template>` 分别按标签放行 DNS、平台端口与 `egressPorts`，统一按 `isBlockedIp` 封禁内网与云元数据 `169.254.0.0/16`，`egress: false` 仅放行 DNS）。
+
+独立测试槽默认基线仅允许 `512 MiB` 内存、禁止出网、无持久化卷，超出基线须经应用中心管理员批准 `test_quota`（构建器在推镜前即预检拦截，编排器同步硬兜底）；测试槽使用独立的 `test_settings` 参数存储，绝不继承正式槽参数与密钥，可在应用中心测试槽详情中由应用管理员单独配置并在清槽或下架时一并清空。业务应用的数据库连接、注册凭据与运行参数统一经 `<project>-apps` 专属 `Secret` 注入（业务节点从 `config.database` 读取，专属账号在 `app_credentials` 认证，仅有自己数据库的 `readWrite` 权限）。编排生命周期、热更新参数重建、停用与下架清理及沙盒零特权边界见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)和[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
 ### MongoDB 账号关系
 
