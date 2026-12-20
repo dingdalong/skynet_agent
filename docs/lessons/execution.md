@@ -65,3 +65,11 @@ Verified · Seen: 1× (2026-12-09)
 仅在 CEL 中排除 `!has(v.secret) && !has(v.hostPath)` 会遗漏 `projected`、`csi`、`configMap` 等卷类型，攻击者仍可通过 `projected.sources[].secret` 挂载目标 Secret。须改为卷源白名单（仅允许 `emptyDir` 与精确匹配 `vol-<app-hash>` 的 PVC）并实测拒绝 `projected` Secret 卷。 [admission-policy.yaml](../../deploy/k8s/base/admission-policy.yaml)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
 
 Verified · Seen: 1× (2026-12-09)
+
+<a id="l-162"></a>
+
+### L-162 Linux 下 `openat(..., O_DIRECTORY | O_NOFOLLOW)` 遇符号链接返回 `ENOTDIR` 而非 macOS 的 `ELOOP`
+
+POSIX 允许同时带 `O_DIRECTORY | O_NOFOLLOW` 打开符号链接时返回 `ELOOP` 或 `ENOTDIR`：macOS 返回 `ELOOP`（本机 C 单测通过），Linux 容器内返回 `ENOTDIR`，会令按 `ELOOP` 判 `403` 拒访的接口在 K8s 误返 `400`。封装 `openat_dir_nofollow` 在 `errno == ENOTDIR` 时用 `fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW)` 复核 `S_ISLNK` 并归一化为 `ELOOP`，并在 Linux 容器单测与 K8s E2E 中实测符号链接目录拒访。 [filesystem.c](../../common/native/agent_runtime/filesystem.c)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-20)

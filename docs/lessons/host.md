@@ -73,3 +73,19 @@ Verified · Seen: 1× (2026-12-02)
 macOS `SkynetAppRuntime` 在严格沙盒化的 JavaScriptCore 中执行 `runtime.js`，顶层调用 `new Intl.Segmenter(...)` 会因无法读取 ICU 数据抛出 `TypeError: failed to initialize Segmenter` 并直接终止运行时。供业务运行时引用的共享工具模块对 UTF-8 字节计数使用纯 JS 计算，对 `Intl.Segmenter` 采用懒加载加 `try/catch` 回退到码点遍历，并在打包态 `ProcessTests` 与 `WebViewTests` 回归验证。 [selectors.ts](../../client/packages/agent-client/src/selectors.ts)、[format.ts](../../client/builtins/agent/src/format.ts)
 
 Verified · Seen: 1× (2026-12-07)
+
+<a id="l-163"></a>
+
+### L-163 Nginx `proxy_pass` 会静默反分块小体积 `Transfer-Encoding: chunked` 请求
+
+Nginx 默认开启请求体缓冲，收到小体积分块上传后会整包收齐并改写为普通 `Content-Length` 转发给上游，令直连网关集成测试通过的 `411` 分块拒绝逻辑在经由 Web 入口后静默失效。对禁止分块上传的反向代理路径须在 Nginx `location` 层显式拦截非 `identity` 的 `$http_transfer_encoding`（返回 `411`），并在经由 `web-client` 的 K8s E2E 中实测小分块体拒收。 [default.conf.template](../../client/apps/host/web/nginx/default.conf.template)、[k8s-apps-e2e.mjs](../../client/tooling/k8s-apps-e2e.mjs)
+
+Verified · Seen: 1× (2026-12-20)
+
+<a id="l-164"></a>
+
+### L-164 Web Worker 中以 `this.fetcher(...)` 形式调用 `globalThis.fetch` 会抛 `Illegal invocation`
+
+Vitest 假 `fetcher` 不检查 `this` 绑定，单测全部通过；进入真实浏览器 `WorkerGlobalScope` 后，把 `globalThis.fetch` 存为实例属性再以 `this.fetcher(...)` 调用会因接收者不是全局对象而抛出 `TypeError: Failed to execute 'fetch' on 'WorkerGlobalScope': Illegal invocation`。默认 `fetcher` 须包裹为 `(input, init) => globalThis.fetch(input, init)` 并在调用处解绑成局部变量 `const fetcher = this.fetcher`，单测中用检查 `this` 的严格桩函数回归防护。 [gateway-session.ts](../../client/packages/web-host/src/gateway-session.ts)、[web-host-core.test.ts](../../client/tooling/web-host-core.test.ts)
+
+Verified · Seen: 1× (2026-12-20)
