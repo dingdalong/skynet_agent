@@ -11,6 +11,7 @@ build/
 coverage/
 dist/
 .agents/experience/
+.plan/
 /.tools/
 /client/test-artifacts/
 /client/vendor/
