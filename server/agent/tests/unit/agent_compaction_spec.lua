@@ -557,7 +557,9 @@ describe("Agent 上下文自动压缩", function()
             end
             return "连续上限通过"
         end
-        assert.are.equal("连续上限通过", agent2:chat("连续测试", function() end, require("agent.run"):new()))
+        local run2 = require("agent.run"):new()
+        run2.id = "run-compact-loop"
+        assert.are.equal("连续上限通过", agent2:chat("连续测试", function() end, run2))
         assert.are.equal(3, compaction_count)
         assert.are.equal(5, main_step)
     end)
@@ -613,6 +615,9 @@ describe("Agent 上下文自动压缩", function()
         for _, item in ipairs(kept) do
             assert.is_true(item.content ~= "" and item.content ~= "\n…（已截断）")
         end
+        assert.has_error(function()
+            Compaction.collect_recent_users(edge_history, 10000, true, nil)
+        end, "保留当前轮原文时必须提供 current_run_id")
 
         -- M3 + 跨轮保摘要：压缩请求超长裁剪时，即使上一份摘要夹在多轮历史中，也必须跳过保护、不删旧摘要。
         local multi_turn_history = {

@@ -285,21 +285,20 @@ end
 ---@param current_run_id string?
 ---@return llm.Message[]
 function Compaction.collect_recent_users(compactable_history, window, keep_latest_full, current_run_id)
+    if keep_latest_full then
+        assert(type(current_run_id) == "string" and current_run_id ~= "",
+            "保留当前轮原文时必须提供 current_run_id")
+    end
     local FilesHttp = require("agent.files_http")
     local budget = math.min(USER_MESSAGE_MAX_TOKENS, math.floor(window * USER_MESSAGE_WINDOW_RATIO))
     local remaining = budget
     local reversed = {}
-    local kept_latest = false
 
     for index = #compactable_history, 1, -1 do
         local item = compactable_history[index]
         if item.role == "user" and item.source == "user" then
-            local is_current_turn = keep_latest_full and (
-                (current_run_id ~= nil and item._turn_run_id == current_run_id)
-                or (current_run_id == nil and not kept_latest)
-            )
+            local is_current_turn = keep_latest_full and item._turn_run_id == current_run_id
             if is_current_turn then
-                kept_latest = true
                 local copy = table.deep_copy(item)
                 if type(copy.attachments) == "table" and #copy.attachments > 0 and copy._images_compacted ~= true then
                     copy._keep_images = true

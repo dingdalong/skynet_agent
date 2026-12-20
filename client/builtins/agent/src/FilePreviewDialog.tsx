@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
     Button,
     Center,
@@ -24,7 +24,7 @@ import {
     ExclamationTriangleIcon,
 } from "@heroicons/react/24/outline";
 import { AppHttpError, http } from "@skynet/app-sdk";
-import { useAppAssetUrl } from "@skynet/app-sdk/react";
+import { useOnlineImageAsset } from "./useOnlineImageAsset";
 import {
     buildFileContentUrl,
     formatStorageBytes,
@@ -59,52 +59,18 @@ function ImageFilePreview({
         ? null
         : buildFileContentUrl(projectId, file.path, "preview");
     const downloadPath = buildFileContentUrl(projectId, file.path, "download");
-    const { url, loading, error, status, retry } = useAppAssetUrl(previewPath);
-    const [imgBroken, setImgBroken] = useState(false);
-    const [imgLoaded, setImgLoaded] = useState(false);
-    const [reloadNonce, setReloadNonce] = useState(0);
-    const [downloadError, setDownloadError] = useState("");
-    const pendingOnlineRetryRef = useRef(false);
-
-    const handleRetry = useCallback(() => {
-        setImgBroken(false);
-        setImgLoaded(false);
-        setReloadNonce((n) => n + 1);
-        retry();
-    }, [retry]);
-
-    useEffect(() => {
-        setImgBroken(false);
-        setImgLoaded(false);
-    }, [file.path, url]);
-
-    useEffect(() => {
-        if (oversized || imgLoaded) {
-            pendingOnlineRetryRef.current = false;
-            return;
-        }
-        if (!online) {
-            pendingOnlineRetryRef.current = true;
-            return;
-        }
-        if (!loading && pendingOnlineRetryRef.current) {
-            if ((error && status !== 404 && status !== 415) || imgBroken) {
-                pendingOnlineRetryRef.current = false;
-                handleRetry();
-            } else if (status === 404 || status === 415) {
-                pendingOnlineRetryRef.current = false;
-            }
-        }
-    }, [
-        online,
-        oversized,
+    const {
+        url,
         loading,
         error,
         status,
         imgBroken,
-        imgLoaded,
+        reloadNonce,
         handleRetry,
-    ]);
+        onLoadCapture,
+        onErrorCapture,
+    } = useOnlineImageAsset(previewPath, online);
+    const [downloadError, setDownloadError] = useState("");
 
     const triggerDownload = () => {
         setDownloadError("");
@@ -126,11 +92,8 @@ function ImageFilePreview({
         return (
             <VStack
                 gap={0}
-                onLoadCapture={() => setImgLoaded(true)}
-                onErrorCapture={() => {
-                    setImgLoaded(false);
-                    setImgBroken(true);
-                }}
+                onLoadCapture={onLoadCapture}
+                onErrorCapture={onErrorCapture}
             >
                 <Lightbox
                     key={reloadNonce}

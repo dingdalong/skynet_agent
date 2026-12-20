@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import {
     Avatar,
     Badge,
@@ -38,7 +38,7 @@ import {
     XCircleIcon,
 } from "@heroicons/react/24/outline";
 import { http } from "@skynet/app-sdk";
-import { useAppAssetUrl } from "@skynet/app-sdk/react";
+import { useOnlineImageAsset } from "./useOnlineImageAsset";
 import type {
     ChatAttachment,
     ChatMessage as Message,
@@ -453,51 +453,17 @@ function MessageImageAttachment({
     const previewPath = projectId
         ? buildFileContentUrl(projectId, attachment.path, "preview")
         : null;
-    const { url, loading, error, status, retry } = useAppAssetUrl(previewPath);
-    const [imgBroken, setImgBroken] = useState(false);
-    const [imgLoaded, setImgLoaded] = useState(false);
-    const [reloadNonce, setReloadNonce] = useState(0);
-    const pendingOnlineRetryRef = useRef(false);
-
-    const handleRetry = useCallback(() => {
-        setImgBroken(false);
-        setImgLoaded(false);
-        setReloadNonce((n) => n + 1);
-        retry();
-    }, [retry]);
-
-    useEffect(() => {
-        setImgBroken(false);
-        setImgLoaded(false);
-    }, [url]);
-
-    useEffect(() => {
-        if (!previewPath || imgLoaded) {
-            pendingOnlineRetryRef.current = false;
-            return;
-        }
-        if (!online) {
-            pendingOnlineRetryRef.current = true;
-            return;
-        }
-        if (!loading && pendingOnlineRetryRef.current) {
-            if ((error && status !== 404 && status !== 415) || imgBroken) {
-                pendingOnlineRetryRef.current = false;
-                handleRetry();
-            } else if (status === 404 || status === 415) {
-                pendingOnlineRetryRef.current = false;
-            }
-        }
-    }, [
-        previewPath,
-        online,
+    const {
+        url,
         loading,
         error,
         status,
         imgBroken,
-        imgLoaded,
+        reloadNonce,
         handleRetry,
-    ]);
+        onLoadCapture,
+        onErrorCapture,
+    } = useOnlineImageAsset(previewPath, online);
 
     if (loading) {
         return (
@@ -523,6 +489,27 @@ function MessageImageAttachment({
                         </Text>
                         <Text type="supporting" color="secondary">
                             原图已移除
+                        </Text>
+                    </VStack>
+                </HStack>
+            </Card>
+        );
+    }
+    if (status === 415) {
+        return (
+            <Card
+                variant="muted"
+                padding={2}
+                data-attachment-unsupported={attachment.path}
+            >
+                <HStack gap={1.5} vAlign="center">
+                    <Icon icon={PhotoIcon} size="sm" color="secondary" />
+                    <VStack gap={0}>
+                        <Text type="supporting" color="primary" maxLines={1}>
+                            {attachment.name}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                            无法在线预览
                         </Text>
                     </VStack>
                 </HStack>
@@ -560,11 +547,8 @@ function MessageImageAttachment({
     return (
         <VStack
             gap={0}
-            onLoadCapture={() => setImgLoaded(true)}
-            onErrorCapture={() => {
-                setImgLoaded(false);
-                setImgBroken(true);
-            }}
+            onLoadCapture={onLoadCapture}
+            onErrorCapture={onErrorCapture}
         >
             <Thumbnail
                 key={reloadNonce}

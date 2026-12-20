@@ -513,7 +513,32 @@ try {
             await page.keyboard.press("Escape");
             await waitAgentAnimations();
 
-            // 2) 删除已发送附件文件后刷新：服务端返回 404 时才显示「原图已移除」（且不展示重试按钮）
+            // 2) 遇到 415（格式不受支持）时显示「无法在线预览」且不展示重试按钮
+            gateway.failNextPreviewOnce(415);
+            await page.reload();
+            await launcher(page).waitFor();
+            await openAgent(page);
+            const unsupportedFrame = frame(page);
+            await unsupportedFrame
+                .getByText("Native Agent", { exact: true })
+                .first()
+                .click();
+            const unsupportedCard = unsupportedFrame
+                .locator(`[data-attachment-unsupported="${uploadedImg.path}"]`)
+                .first();
+            await unsupportedCard.waitFor({ timeout: 15_000 });
+            await unsupportedCard
+                .getByText("无法在线预览", { exact: true })
+                .waitFor({ timeout: 5_000 });
+            assert.equal(
+                await unsupportedCard
+                    .getByRole("button", { name: "重试", exact: true })
+                    .count(),
+                0,
+                "415 不支持在线预览不应显示重试按钮",
+            );
+
+            // 3) 删除已发送附件文件后刷新：服务端返回 404 时才显示「原图已移除」（且不展示重试按钮）
             gateway.deleteAgentFile(uploadedImg.projectId, uploadedImg.path);
             await page.reload();
             await launcher(page).waitFor();
