@@ -14,9 +14,9 @@ local CHUNK_BYTES = 256 * 1024
 local RPC_TIMEOUT_TICKS = 3000
 local ABORT_TIMEOUT_TICKS = 500
 local UPLOAD_IDLE_TIMEOUT_TICKS = 3000
-local TOTAL_STREAM_TIMEOUT_TICKS = 30000
 local BACKPRESSURE_PAUSE_KB = 2048
 local BACKPRESSURE_STALL_TICKS = 3000
+local BACKPRESSURE_CHECK_INTERVAL_TICKS = 500
 local MAX_FORWARDED_HEADER_BYTES = 1024
 local MAX_RESPONSE_HEADER_BYTES = 4096
 
@@ -70,8 +70,8 @@ local HttpApp = {
     chunk_bytes = CHUNK_BYTES,
     backpressure_pause_kb = BACKPRESSURE_PAUSE_KB,
     backpressure_stall_ticks = BACKPRESSURE_STALL_TICKS,
+    backpressure_check_interval_ticks = BACKPRESSURE_CHECK_INTERVAL_TICKS,
     upload_idle_timeout_ticks = UPLOAD_IDLE_TIMEOUT_TICKS,
-    total_stream_timeout_ticks = TOTAL_STREAM_TIMEOUT_TICKS,
 }
 
 ---@param path string?
@@ -236,10 +236,8 @@ end
 local function abort_stream_local(stream)
     stream.aborted = true
     stream.force_close = true
-    cancel_timer(stream.total_timer)
     cancel_timer(stream.idle_timer)
     cancel_timer(stream.stall_timer)
-    stream.total_timer = nil
     stream.idle_timer = nil
     stream.stall_timer = nil
     wake_backpressure(stream)
@@ -248,6 +246,22 @@ local function abort_stream_local(stream)
         stream.fd_shutdown = true
         pcall(socket.shutdown, stream.fd)
     end
+end
+
+---@param fd integer
+---@return integer? write_bytes
+---@return integer? wbuffer_bytes
+local function query_socket_write_state(fd)
+    local ok, stats = pcall(socket.netstat)
+    if not ok or type(stats) ~= "table" then
+        return nil, nil
+    end
+    for _, info in ipairs(stats) do
+        if info.id == fd then
+            return math.tointeger(info.write) or 0, math.tointeger(info.wbuffer) or 0
+        end
+    end
+    return nil, nil
 end
 
 ---@param gateway gateway.Gateway
@@ -383,11 +397,42 @@ local function run_download(gateway, stream, target, download_meta)
                 paused = true
                 local stall_timer = { cancelled = false }
                 stream.stall_timer = stall_timer
-                skynet.timeout(HttpApp.backpressure_stall_ticks, function()
-                    if stall_timer.cancelled or stream.aborted or stream.closed or not paused then return end
-                    stalled = true
-                    abort_stream_local(stream)
-                end)
+                local last_progress_at = skynet.now()
+                local last_write, last_wbuffer = query_socket_write_state(fd)
+                local interval = math.min(HttpApp.backpressure_check_interval_ticks, HttpApp.backpressure_stall_ticks)
+                local function check_progress()
+                    if stall_timer.cancelled or stream.aborted or stream.closed or not paused then
+                        return
+                    end
+                    local cur_write, cur_wbuffer = query_socket_write_state(fd)
+                    if cur_write == nil then
+                        stalled = true
+                        abort_stream_local(stream)
+                        return
+                    end
+                    if cur_wbuffer == 0 then
+                        paused = false
+                        stall_timer.cancelled = true
+                        if stream.stall_timer == stall_timer then
+                            stream.stall_timer = nil
+                        end
+                        wake_backpressure(stream)
+                        return
+                    end
+                    local progressed = (last_write ~= nil and cur_write > last_write)
+                        or (last_wbuffer ~= nil and cur_wbuffer < last_wbuffer)
+                    if progressed then
+                        last_progress_at = skynet.now()
+                        last_write = cur_write
+                        last_wbuffer = cur_wbuffer
+                    elseif skynet.now() - last_progress_at >= HttpApp.backpressure_stall_ticks then
+                        stalled = true
+                        abort_stream_local(stream)
+                        return
+                    end
+                    skynet.timeout(interval, check_progress)
+                end
+                skynet.timeout(interval, check_progress)
             end
         end
     end)
@@ -551,7 +596,6 @@ function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readby
         fd_closing = false,
         remote_opened = false,
         wait_co = nil,
-        total_timer = nil,
         idle_timer = nil,
         stall_timer = nil,
     }
@@ -562,13 +606,6 @@ function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readby
     gateway.http_streams[fd] = stream
     gateway.http_stream_count = gateway.http_stream_count + 1
     gateway.http_user_stream_counts[username] = user_count + 1
-
-    local total_timer = { cancelled = false }
-    stream.total_timer = total_timer
-    skynet.timeout(HttpApp.total_stream_timeout_ticks, function()
-        if total_timer.cancelled or stream.aborted or stream.closed then return end
-        abort_stream_local(stream)
-    end)
 
     local ok, err = xpcall(function()
         local query = url:match("%?(.*)$") or ""
@@ -623,10 +660,8 @@ function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readby
     end
 
     stream.closed = true
-    cancel_timer(stream.total_timer)
     cancel_timer(stream.idle_timer)
     cancel_timer(stream.stall_timer)
-    stream.total_timer = nil
     stream.idle_timer = nil
     stream.stall_timer = nil
 

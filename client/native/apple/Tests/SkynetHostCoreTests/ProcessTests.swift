@@ -1462,4 +1462,124 @@ final class ProcessTests: XCTestCase {
         host.detach(reloaded)
         host.detach(target)
     }
+
+    func testHttpSessionUsesNoProgressTimeoutWithoutTotal300sCap() throws {
+        let session = GatewaySession(builtins: builtins, queue: DispatchQueue(label: "test.http.timeout")) {
+            _ in
+        }
+        defer { session.shutdown() }
+        XCTAssertEqual(session.httpSession.configuration.timeoutIntervalForRequest, 35)
+        XCTAssertGreaterThanOrEqual(session.httpSession.configuration.timeoutIntervalForResource, 86400)
+
+        // 用本地限速 TCP 服务端验证：URLSession.uploadTask 在持续发送数据跨过 timeoutIntervalForRequest 时不会误断，
+        // 而在服务端完全停滞无进展时按 timeoutIntervalForRequest 正常超时。
+        func startServer(mode: String, expectedBodyBytes: Int) throws -> (port: UInt16, close: () -> Void) {
+            let listenFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(listenFd, 0)
+            var yes: Int32 = 1
+            setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var rcvBuf: Int32 = 16384
+            setsockopt(listenFd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(listenFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            XCTAssertEqual(bound, 0)
+            XCTAssertEqual(Darwin.listen(listenFd, 4), 0)
+            var boundAddr = sockaddr_in()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &boundAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(listenFd, $0, &boundLen)
+                }
+            }
+            let port = UInt16(bigEndian: boundAddr.sin_port)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let clientFd = Darwin.accept(listenFd, nil, nil)
+                guard clientFd >= 0 else { return }
+                defer { Darwin.close(clientFd) }
+                if mode == "stall" {
+                    Thread.sleep(forTimeInterval: 4.0)
+                    return
+                }
+                var headerBuf = Data()
+                var tmp = [UInt8](repeating: 0, count: 65536)
+                var bodyReceived = 0
+                let separator = Data("\r\n\r\n".utf8)
+                var headersDone = false
+                // 恒速 2 MiB/s 读取 8 MiB（总耗时约 4s，远超 timeoutIntervalForRequest=2s；
+                // macOS loopback 约 2 MiB 内核缓冲在尾部以同速约 1s 排空，不会误触发尾部等头超时）。
+                while !headersDone || bodyReceived < expectedBodyBytes {
+                    let n = Darwin.recv(clientFd, &tmp, tmp.count, 0)
+                    if n <= 0 { break }
+                    if !headersDone {
+                        headerBuf.append(contentsOf: tmp[0..<n])
+                        if let range = headerBuf.range(of: separator) {
+                            headersDone = true
+                            bodyReceived += headerBuf.count - range.upperBound
+                        }
+                    } else {
+                        bodyReceived += n
+                    }
+                    if headersDone && bodyReceived < expectedBodyBytes {
+                        Thread.sleep(forTimeInterval: 0.031)
+                    }
+                }
+                let json = "{\"received\":\(bodyReceived)}"
+                let resp =
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"
+                _ = resp.withCString { Darwin.send(clientFd, $0, strlen($0), 0) }
+            }
+            return (port, { Darwin.close(listenFd) })
+        }
+
+        let shortSession = GatewaySession(
+            builtins: builtins, queue: DispatchQueue(label: "test.http.short"),
+            httpRequestTimeout: 2, httpResourceTimeout: 86400
+        ) { _ in }
+        defer { shortSession.shutdown() }
+
+        let payloadBytes = 8 * 1024 * 1024
+        let uploadFile = directory.appendingPathComponent("throttled.bin")
+        try Data(repeating: 0x5A, count: payloadBytes).write(to: uploadFile)
+
+        let slowServer = try startServer(mode: "slow", expectedBodyBytes: payloadBytes)
+        defer { slowServer.close() }
+        var slowReq = URLRequest(url: URL(string: "http://127.0.0.1:\(slowServer.port)/upload")!)
+        slowReq.httpMethod = "POST"
+        slowReq.timeoutInterval = 2
+        let slowDone = expectation(description: "slow upload crosses request timeout without aborting")
+        let startedAt = Date()
+        var slowStatus: Int?
+        var slowError: Error?
+        shortSession.httpSession.uploadTask(with: slowReq, fromFile: uploadFile) { _, response, error in
+            slowStatus = (response as? HTTPURLResponse)?.statusCode
+            slowError = error
+            slowDone.fulfill()
+        }.resume()
+        wait(for: [slowDone], timeout: 15)
+        XCTAssertNil(slowError)
+        XCTAssertEqual(slowStatus, 201)
+        XCTAssertGreaterThan(Date().timeIntervalSince(startedAt), 2.5)
+
+        let stallServer = try startServer(mode: "stall", expectedBodyBytes: payloadBytes)
+        defer { stallServer.close() }
+        var stallReq = URLRequest(url: URL(string: "http://127.0.0.1:\(stallServer.port)/stall")!)
+        stallReq.httpMethod = "GET"
+        stallReq.timeoutInterval = 2
+        let stallDone = expectation(description: "stalled request times out at request timeout")
+        var stallError: Error?
+        shortSession.httpSession.dataTask(with: stallReq) { _, _, error in
+            stallError = error
+            stallDone.fulfill()
+        }.resume()
+        wait(for: [stallDone], timeout: 8)
+        XCTAssertEqual((stallError as? URLError)?.code, .timedOut)
+    }
 }

@@ -26,6 +26,7 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
     local scope, HttpAuth, HttpApp, AuthStore, AppRouter
     local gateway_stub, auth_store, app_router
     local socket_writes, socket_closed, socket_shutdowns, socket_warnings, socket_oncloses, socket_invalid_map
+    local socket_netstats, now_ticks
     local rpc_handler, rpc_calls, timers, db_calls, wait_calls, wake_calls
 
     local function make_token(ch)
@@ -82,6 +83,7 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
     before_each(function()
         socket_writes, socket_closed, socket_shutdowns, socket_warnings, socket_oncloses, socket_invalid_map =
             {}, {}, {}, {}, {}, {}
+        socket_netstats, now_ticks = {}, 100
         rpc_calls, timers, db_calls, wait_calls, wake_calls = {}, {}, {}, {}, {}
         rpc_handler = nil
 
@@ -96,7 +98,7 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
             ["platform.nodes"] = { key = function() return "cluster-key" end },
             ["network.protocol"] = { new = function() return { init = function() end } end },
             skynet = {
-                now = function() return 100 end,
+                now = function() return now_ticks end,
                 timeout = function(ticks, fn)
                     timers[#timers + 1] = { ticks = ticks, fn = fn }
                 end,
@@ -136,6 +138,17 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
                 end,
                 disconnected = function(fd)
                     return socket_invalid_map[fd] == true
+                end,
+                netstat = function()
+                    local list = {}
+                    for id, info in pairs(socket_netstats) do
+                        list[#list + 1] = {
+                            id = id,
+                            write = info.write or 0,
+                            wbuffer = info.wbuffer or 0,
+                        }
+                    end
+                    return list
                 end,
             },
             rpc = {
@@ -374,13 +387,14 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         assert.are.equal(429, parse_http_response(socket_writes[23]))
     end)
 
-    it("下行背压：>= 2 MiB 暂停 http_read，size=0 唤醒恢复；停滞超 30s 断连并触发 http_abort", function()
+    it("下行背压：>= 2 MiB 暂停，慢速有进展跨过 30s 与 300s 仍完成；连续 30s 无进展才断连并 http_abort", function()
         local token = make_token("e")
         add_online_session(token, { username = "alice" })
 
-        -- 场景 1：触发 2048 KiB 暂停后，size=0 唤醒并完整传完固定长度下载
+        -- 场景 1：触发 2048 KiB 暂停后，期间每 5s 持续有字节发出，累计暂停 40s（跨 30s）且总时钟超 300s 仍不被误断
         local reads = 0
         local aborted = false
+        socket_netstats[30] = { write = 0, wbuffer = 2048 * 1024 }
         rpc_handler = function(_, command)
             if command == "http_open" then
                 return error_code.succ, {
@@ -414,7 +428,19 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         assert.is_true(ok)
         assert.are.equal("wait", yielded)
         assert.are.equal(1, reads)
+        -- 连续推进 70 次 5s（合计 350s > 300s），每次有 20 KiB 进展 -> 不触发停滞断连
+        for _ = 1, 70 do
+            now_ticks = now_ticks + 500
+            socket_netstats[30].write = socket_netstats[30].write + 20 * 1024
+            socket_netstats[30].wbuffer = math.max(1024, socket_netstats[30].wbuffer - 20 * 1024)
+            local latest = timers[#timers]
+            assert.is_not_nil(latest)
+            latest.fn()
+            assert.are.equal("suspended", coroutine.status(co))
+            assert.is_false(aborted)
+        end
         -- 收到 size=0 唤醒后拉取第二块并完成
+        socket_netstats[30].wbuffer = 0
         socket_warnings[30](30, 0)
         assert.are.equal("dead", coroutine.status(co))
         assert.is_false(aborted)
@@ -423,8 +449,9 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         assert.are.equal("8", headers["content-length"])
         assert.are.equal("12345678", body)
 
-        -- 场景 2：暂停超过 30s -> 断连并触发 http_abort，且不写 chunked 结束帧
-        reads, aborted, timers = 0, false, {}
+        -- 场景 2：暂停期间 write / wbuffer 纹丝不动连续满 30s -> 断连并触发 http_abort，且不写 chunked 结束帧
+        reads, aborted, timers, now_ticks = 0, false, {}, 100
+        socket_netstats[31] = { write = 1024, wbuffer = 4096 * 1024 }
         rpc_handler = function(_, command)
             if command == "http_open" then
                 return error_code.succ, {
@@ -452,7 +479,14 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         ok, yielded = coroutine.resume(co2)
         assert.is_true(ok)
         assert.are.equal("wait", yielded)
-        -- 触发 30s stall timer（最后一个注册的 timer）：使用非让出 socket.shutdown 立即释放发送缓冲
+        -- 25s 时尚未达到 30s 停滞阈值 -> 仍保持挂起
+        for _ = 1, 5 do
+            now_ticks = now_ticks + 500
+            timers[#timers].fn()
+            assert.are.equal("suspended", coroutine.status(co2))
+        end
+        -- 第 30s 仍零进展 -> 触发非让出 socket.shutdown 立即释放发送缓冲并 http_abort
+        now_ticks = now_ticks + 500
         timers[#timers].fn()
         assert.are.equal("dead", coroutine.status(co2))
         assert.is_true(aborted)
@@ -539,6 +573,29 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         assert.are.equal(#payload, cjson.decode(body).bytes)
         assert.are.equal(2, #received)
         assert.are.equal(256 * 1024, #received[1])
+        assert.is_false(aborted)
+
+        -- 慢速持续上传跨过 300s（无总时长帽）：每次读间隔 15s（< 30s 空闲）累计 360s 仍成功完成
+        received, aborted, timers, now_ticks = {}, false, {}, 100
+        local slow_chunks = {}
+        for _ = 1, 24 do
+            slow_chunks[#slow_chunks + 1] = string.rep("s", 16 * 1024)
+        end
+        local slow_idx = 0
+        HttpApp.handle(gateway_stub, 52, "POST", "/apps/agent/upload", "/apps/agent/upload", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+            ["x-skynet-auth"] = "1",
+            ["content-length"] = tostring(24 * 16 * 1024),
+        }, "", function()
+            slow_idx = slow_idx + 1
+            now_ticks = now_ticks + 1500
+            if slow_idx > #slow_chunks then error("eof") end
+            return slow_chunks[slow_idx]
+        end)
+        local slow_status, _, slow_body = parse_http_response(socket_writes[52])
+        assert.are.equal(201, slow_status)
+        assert.are.equal(24 * 16 * 1024, cjson.decode(slow_body).bytes)
         assert.is_false(aborted)
 
         -- 中途断连 -> 触发 http_abort 且计数归零

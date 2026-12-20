@@ -191,7 +191,8 @@ final class GatewaySession {
     private let queue: DispatchQueue
     private let event: (GatewayEvent) -> Void
     private let authSession: URLSession
-    private let httpSession: URLSession
+    let httpSession: URLSession
+    private let httpRequestTimeout: TimeInterval
     private let wsSession: URLSession
     private let wsDelegate = GatewaySocketDelegate()
     private var codec: JSContext?
@@ -217,9 +218,15 @@ final class GatewaySession {
     private var resumeToken: String?
     var currentResumeToken: String? { resumeToken }
 
-    init(builtins: URL, queue: DispatchQueue, event: @escaping (GatewayEvent) -> Void) {
+    init(
+        builtins: URL, queue: DispatchQueue,
+        httpRequestTimeout: TimeInterval = 35,
+        httpResourceTimeout: TimeInterval = 60 * 60 * 24,
+        event: @escaping (GatewayEvent) -> Void
+    ) {
         self.codecURL = builtins.appendingPathComponent("gateway.js")
         self.queue = queue
+        self.httpRequestTimeout = httpRequestTimeout
         self.event = event
         let authConfig = URLSessionConfiguration.ephemeral
         authConfig.httpCookieStorage = nil
@@ -230,8 +237,8 @@ final class GatewaySession {
         let httpConfig = URLSessionConfiguration.ephemeral
         httpConfig.httpCookieStorage = nil
         httpConfig.urlCredentialStorage = nil
-        httpConfig.timeoutIntervalForRequest = 300
-        httpConfig.timeoutIntervalForResource = 300
+        httpConfig.timeoutIntervalForRequest = httpRequestTimeout
+        httpConfig.timeoutIntervalForResource = httpResourceTimeout
         self.httpSession = URLSession(
             configuration: httpConfig, delegate: AuthRedirectPolicy(), delegateQueue: nil)
         let wsConfig = URLSessionConfiguration.ephemeral
@@ -827,7 +834,7 @@ final class GatewaySession {
         }
         var request = URLRequest(url: url)
         request.httpMethod = upper
-        request.timeoutInterval = 300
+        request.timeoutInterval = httpRequestTimeout
         if let headers {
             for (rawKey, rawValue) in headers {
                 guard let value = rawValue as? String else { continue }
@@ -1003,9 +1010,8 @@ final class GatewaySession {
         completion: @escaping (Result<(Data, String), Error>) -> Void
     ) {
         do {
-            var request = try buildAppHttpRequest(
+            let request = try buildAppHttpRequest(
                 appId: appId, method: "GET", rawPath: path, headers: nil)
-            request.timeoutInterval = 60
             let taskId = UUID()
             let task = httpSession.dataTask(with: request) { [weak self] data, response, error in
                 guard let self else { return }

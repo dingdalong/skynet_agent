@@ -1351,4 +1351,127 @@ describe("browser host apps.openTest and test_scope", () => {
         ).rejects.toThrow();
         noPerm.host.gateway.close();
     });
+
+    it("streams slow responses past idle timeout when chunks progress, aborts on stall, preserves uploads across WS reconnect, and aborts on close()", async () => {
+        const uploadSignals: AbortSignal[] = [];
+        const uploadFinishers: Array<() => void> = [];
+        const slowFetch = (async (
+            input: RequestInfo | URL,
+            init?: RequestInit,
+        ) => {
+            const reqUrl = new URL(String(input));
+            if (reqUrl.pathname.endsWith("/slow-stream")) {
+                const stream = new ReadableStream<Uint8Array>({
+                    async start(controller) {
+                        for (let i = 0; i < 4; i += 1) {
+                            await new Promise((r) => setTimeout(r, 30));
+                            controller.enqueue(
+                                new TextEncoder().encode(String(i)),
+                            );
+                        }
+                        controller.close();
+                    },
+                });
+                return new Response(stream, {
+                    status: 200,
+                    headers: { "content-type": "text/plain" },
+                });
+            }
+            if (reqUrl.pathname.endsWith("/stall-stream")) {
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(new TextEncoder().encode("head"));
+                    },
+                });
+                return new Response(stream, {
+                    status: 200,
+                    headers: { "content-type": "text/plain" },
+                });
+            }
+            if (reqUrl.pathname.endsWith("/slow-upload")) {
+                if (init?.signal) uploadSignals.push(init.signal);
+                await new Promise<void>((resolve, reject) => {
+                    uploadFinishers.push(resolve);
+                    init?.signal?.addEventListener(
+                        "abort",
+                        () => reject(new Error("aborted")),
+                        { once: true },
+                    );
+                });
+                return new Response(JSON.stringify({ ok: true }), {
+                    status: 201,
+                    headers: { "content-type": "application/json" },
+                });
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof fetch;
+
+        const { host, sockets } = await harness(
+            (input) => ({ state: input.state }),
+            {
+                fetcher: slowFetch,
+                auth: {
+                    ...defaultAuth(),
+                    resume: async () => ({
+                        ok: true,
+                        username: "alice",
+                        userId: "u-alice",
+                        gatewayVersion: "1.8.3",
+                    }),
+                },
+            },
+        );
+        host.gateway.httpHeaderTimeoutMs = 150;
+        host.gateway.httpBodyIdleTimeoutMs = 80;
+        await host.command("login", {
+            url,
+            username: "alice",
+            password: "secret",
+            rememberMe: false,
+        });
+        await host.command("open", { appId: "agent" });
+        host.presentation("agent");
+
+        // 1. Slow chunked response totaling ~120ms (> 80ms bodyIdleMs) succeeds because every gap is 30ms < 80ms.
+        const slowRes = (await host.appRequest("agent", "http.request", {
+            method: "GET",
+            path: "/slow-stream",
+        })) as { status: number; body: string };
+        expect(slowRes.status).toBe(200);
+        expect(slowRes.body).toBe("0123");
+
+        // 2. Stalled response stream with zero progress for 80ms aborts with timeout.
+        await expect(
+            host.appRequest("agent", "http.request", {
+                method: "GET",
+                path: "/stall-stream",
+            }),
+        ).rejects.toThrow("超时");
+
+        // 3. Transient WebSocket disconnect does NOT abort in-flight upload; upload finishes cleanly.
+        const inFlight = host.appRequest("agent", "http.upload", {
+            path: "/slow-upload",
+            file: new Blob(["hello"], { type: "text/plain" }),
+        });
+        await vi.waitFor(() => expect(uploadSignals.length).toBe(1));
+        sockets[0].onclose?.({ code: 1006, reason: "" } as CloseEvent);
+        expect(uploadSignals[0].aborted).toBe(false);
+        uploadFinishers[0]();
+        const uploaded = (await inFlight) as { status: number };
+        expect(uploaded.status).toBe(201);
+
+        // 4. Reconnect WS, start another upload, then call gateway.close() (logout/session end) -> immediately aborts.
+        await vi.waitFor(() => expect(host.gateway.isOnline).toBe(true));
+        const doomed = host.appRequest("agent", "http.upload", {
+            path: "/slow-upload",
+            file: new Blob(["bye"], { type: "text/plain" }),
+        });
+        await vi.waitFor(() => expect(uploadSignals.length).toBe(2));
+        host.gateway.close();
+        expect(uploadSignals[1].aborted).toBe(true);
+        await expect(doomed).rejects.toThrow("网关连接已关闭");
+    });
 });

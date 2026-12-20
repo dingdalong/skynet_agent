@@ -53,6 +53,8 @@ const MAX_APP_HTTP_PATH_BYTES = 2048;
 const MAX_APP_HTTP_UPLOAD_BYTES = 64 * 1024 * 1024;
 const MAX_APP_HTTP_ASSET_BYTES = 5 * 1024 * 1024;
 const MAX_APP_HTTP_TEXT_RESPONSE_BYTES = 4 * 1024 * 1024;
+const APP_HTTP_HEADER_TIMEOUT_MS = 45_000;
+const APP_HTTP_BODY_IDLE_TIMEOUT_MS = 30_000;
 const SAFE_ASSET_IMAGE_MIMES = new Set([
     "image/png",
     "image/jpeg",
@@ -409,10 +411,13 @@ export class GatewaySession {
     #reconnectTimer?: ReturnType<typeof setTimeout>;
     #id = 0;
     #pending = new Map<number, PendingEntry>();
+    #httpControllers = new Set<AbortController>();
 
     readonly socketUrl: string;
     private readonly origin: string;
     private readonly fetcher: typeof fetch;
+    httpHeaderTimeoutMs = APP_HTTP_HEADER_TIMEOUT_MS;
+    httpBodyIdleTimeoutMs = APP_HTTP_BODY_IDLE_TIMEOUT_MS;
 
     constructor(
         readonly url: string,
@@ -725,6 +730,87 @@ export class GatewaySession {
         return validateAppHttpPath(appId, rawPath);
     }
 
+    private async readResponseBytesWithIdleTimeout(
+        response: Response,
+        controller: AbortController,
+        maxBytes: number,
+        tooLargeMessage: string,
+    ): Promise<Uint8Array<ArrayBuffer>> {
+        const body = response.body;
+        if (!body || typeof body.getReader !== "function") {
+            const buf = new Uint8Array(await response.arrayBuffer());
+            if (buf.byteLength > maxBytes) {
+                throw new HostError("size", tooLargeMessage);
+            }
+            return buf;
+        }
+        const reader = body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const onAbort = () => {
+            void reader.cancel().catch(() => {});
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        const resetTimer = () => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+                controller.abort(
+                    new HostError("timeout", "应用响应持续无进展，已超时中断"),
+                );
+            }, this.httpBodyIdleTimeoutMs);
+        };
+        try {
+            for (;;) {
+                resetTimer();
+                let step: ReadableStreamReadResult<Uint8Array>;
+                try {
+                    step = await reader.read();
+                } catch (error) {
+                    if (controller.signal.aborted) {
+                        const reason = controller.signal.reason;
+                        if (reason instanceof HostError) throw reason;
+                        throw new HostError(
+                            "network",
+                            error instanceof Error
+                                ? error.message
+                                : "应用响应读取已中断",
+                        );
+                    }
+                    throw error;
+                }
+                if (controller.signal.aborted) {
+                    const reason = controller.signal.reason;
+                    if (reason instanceof HostError) throw reason;
+                    throw new HostError("network", "应用响应读取已中断");
+                }
+                if (step.done) break;
+                const value = step.value;
+                if (value && value.byteLength > 0) {
+                    total += value.byteLength;
+                    if (total > maxBytes) {
+                        controller.abort(
+                            new HostError("size", tooLargeMessage),
+                        );
+                        throw new HostError("size", tooLargeMessage);
+                    }
+                    chunks.push(value);
+                }
+            }
+        } finally {
+            if (timer) clearTimeout(timer);
+            controller.signal.removeEventListener("abort", onAbort);
+            reader.releaseLock();
+        }
+        const out = new Uint8Array(new ArrayBuffer(total));
+        let offset = 0;
+        for (const chunk of chunks) {
+            out.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        return out;
+    }
+
     async appHttpRequest(
         appId: string,
         options: {
@@ -743,59 +829,88 @@ export class GatewaySession {
         }
         const scopedPath = validateAppHttpPath(appId, options.path);
         const body = options.body;
-        if (body instanceof Blob && body.size > MAX_APP_HTTP_UPLOAD_BYTES) {
+        const isBlobUpload = body instanceof Blob;
+        if (isBlobUpload && body.size > MAX_APP_HTTP_UPLOAD_BYTES) {
             throw new HostError("size", "上传文件超过 64 MiB 上限");
         }
         const mutating =
             method === "POST" || method === "PUT" || method === "DELETE";
         const headers = sanitizeAppHttpHeaders(options.headers, mutating);
         if (
-            body instanceof Blob &&
+            isBlobUpload &&
             !Object.keys(headers).some(
                 (key) => key.toLowerCase() === "content-type",
             )
         ) {
             headers["Content-Type"] = body.type || "application/octet-stream";
         }
-        let response: Response;
+        const controller = new AbortController();
+        this.#httpControllers.add(controller);
+        let headerTimer: ReturnType<typeof setTimeout> | undefined;
         try {
-            const fetcher = this.fetcher;
-            response = await fetcher(`${this.origin}${scopedPath}`, {
-                method,
-                credentials: "same-origin",
-                redirect: "error",
-                headers,
-                ...(body !== undefined ? { body } : {}),
-                signal: AbortSignal.timeout(300_000),
-            });
-        } catch (error) {
-            throw new HostError(
-                "network",
-                error instanceof Error ? error.message : "应用 HTTP 请求失败",
-            );
-        }
-        const contentLengthHeader = response.headers.get("content-length");
-        if (contentLengthHeader) {
-            const declared = Number(contentLengthHeader);
-            if (
-                Number.isFinite(declared) &&
-                declared > MAX_APP_HTTP_TEXT_RESPONSE_BYTES
-            ) {
-                throw new HostError("size", "应用响应体超过文本读取上限");
+            if (!isBlobUpload) {
+                headerTimer = setTimeout(() => {
+                    controller.abort(
+                        new HostError("timeout", "应用请求等待响应超时"),
+                    );
+                }, this.httpHeaderTimeoutMs);
             }
+            let response: Response;
+            try {
+                const fetcher = this.fetcher;
+                response = await fetcher(`${this.origin}${scopedPath}`, {
+                    method,
+                    credentials: "same-origin",
+                    redirect: "error",
+                    headers,
+                    ...(body !== undefined ? { body } : {}),
+                    signal: controller.signal,
+                });
+            } catch (error) {
+                if (
+                    controller.signal.aborted &&
+                    controller.signal.reason instanceof HostError
+                ) {
+                    throw controller.signal.reason;
+                }
+                throw new HostError(
+                    "network",
+                    error instanceof Error
+                        ? error.message
+                        : "应用 HTTP 请求失败",
+                );
+            } finally {
+                if (headerTimer) {
+                    clearTimeout(headerTimer);
+                    headerTimer = undefined;
+                }
+            }
+            const contentLengthHeader = response.headers.get("content-length");
+            if (contentLengthHeader) {
+                const declared = Number(contentLengthHeader);
+                if (
+                    Number.isFinite(declared) &&
+                    declared > MAX_APP_HTTP_TEXT_RESPONSE_BYTES
+                ) {
+                    throw new HostError("size", "应用响应体超过文本读取上限");
+                }
+            }
+            const bytes = await this.readResponseBytesWithIdleTimeout(
+                response,
+                controller,
+                MAX_APP_HTTP_TEXT_RESPONSE_BYTES,
+                "应用响应体超过文本读取上限",
+            );
+            const text = new TextDecoder().decode(bytes);
+            return {
+                status: response.status,
+                contentType: response.headers.get("content-type") ?? "",
+                body: text,
+            };
+        } finally {
+            if (headerTimer) clearTimeout(headerTimer);
+            this.#httpControllers.delete(controller);
         }
-        const text = await response.text();
-        if (
-            new TextEncoder().encode(text).length >
-            MAX_APP_HTTP_TEXT_RESPONSE_BYTES
-        ) {
-            throw new HostError("size", "应用响应体超过文本读取上限");
-        }
-        return {
-            status: response.status,
-            contentType: response.headers.get("content-type") ?? "",
-            body: text,
-        };
     }
 
     async appHttpAsset(
@@ -806,62 +921,91 @@ export class GatewaySession {
             throw new HostError("network", "网关连接不可用");
         }
         const scopedPath = validateAppHttpPath(appId, rawPath);
-        let response: Response;
+        const controller = new AbortController();
+        this.#httpControllers.add(controller);
+        let headerTimer: ReturnType<typeof setTimeout> | undefined;
         try {
-            const fetcher = this.fetcher;
-            response = await fetcher(`${this.origin}${scopedPath}`, {
-                method: "GET",
-                credentials: "same-origin",
-                redirect: "error",
-                signal: AbortSignal.timeout(60_000),
-            });
-        } catch (error) {
-            throw new HostError(
-                "network",
-                error instanceof Error ? error.message : "资源加载失败",
-            );
-        }
-        if (!response.ok) {
-            let msg = `资源加载失败（HTTP ${response.status}）`;
+            headerTimer = setTimeout(() => {
+                controller.abort(
+                    new HostError("timeout", "资源加载等待响应超时"),
+                );
+            }, this.httpHeaderTimeoutMs);
+            let response: Response;
             try {
-                const payload = (await response.json()) as Record<
-                    string,
-                    unknown
-                >;
-                if (typeof payload?.error === "string" && payload.error) {
-                    msg = payload.error;
+                const fetcher = this.fetcher;
+                response = await fetcher(`${this.origin}${scopedPath}`, {
+                    method: "GET",
+                    credentials: "same-origin",
+                    redirect: "error",
+                    signal: controller.signal,
+                });
+            } catch (error) {
+                if (
+                    controller.signal.aborted &&
+                    controller.signal.reason instanceof HostError
+                ) {
+                    throw controller.signal.reason;
                 }
-            } catch {
-                // ignore non-json error body
+                throw new HostError(
+                    "network",
+                    error instanceof Error ? error.message : "资源加载失败",
+                );
+            } finally {
+                if (headerTimer) {
+                    clearTimeout(headerTimer);
+                    headerTimer = undefined;
+                }
             }
-            throw new HostError("http", msg);
-        }
-        const contentLengthHeader = response.headers.get("content-length");
-        if (contentLengthHeader) {
-            const declared = Number(contentLengthHeader);
-            if (
-                Number.isFinite(declared) &&
-                declared > MAX_APP_HTTP_ASSET_BYTES
-            ) {
-                throw new HostError("size", "预览资源超过 5 MiB 上限");
+            if (!response.ok) {
+                let msg = `资源加载失败（HTTP ${response.status}）`;
+                try {
+                    const errBytes =
+                        await this.readResponseBytesWithIdleTimeout(
+                            response,
+                            controller,
+                            64 * 1024,
+                            "错误响应体过大",
+                        );
+                    const payload = JSON.parse(
+                        new TextDecoder().decode(errBytes),
+                    ) as Record<string, unknown>;
+                    if (typeof payload?.error === "string" && payload.error) {
+                        msg = payload.error;
+                    }
+                } catch {
+                    // ignore non-json error body
+                }
+                throw new HostError("http", msg);
             }
+            const contentLengthHeader = response.headers.get("content-length");
+            if (contentLengthHeader) {
+                const declared = Number(contentLengthHeader);
+                if (
+                    Number.isFinite(declared) &&
+                    declared > MAX_APP_HTTP_ASSET_BYTES
+                ) {
+                    throw new HostError("size", "预览资源超过 5 MiB 上限");
+                }
+            }
+            const rawBytes = await this.readResponseBytesWithIdleTimeout(
+                response,
+                controller,
+                MAX_APP_HTTP_ASSET_BYTES,
+                "预览资源超过 5 MiB 上限",
+            );
+            const rawMime = (response.headers.get("content-type") ?? "")
+                .split(";")[0]
+                .trim()
+                .toLowerCase();
+            const safeMime = SAFE_ASSET_IMAGE_MIMES.has(rawMime)
+                ? rawMime
+                : "application/octet-stream";
+            const blob = new Blob([rawBytes], { type: safeMime });
+            return { blob, contentType: safeMime };
+        } finally {
+            if (headerTimer) clearTimeout(headerTimer);
+            this.#httpControllers.delete(controller);
         }
-        const rawBlob = await response.blob();
-        if (rawBlob.size > MAX_APP_HTTP_ASSET_BYTES) {
-            throw new HostError("size", "预览资源超过 5 MiB 上限");
-        }
-        const rawMime = (response.headers.get("content-type") ?? "")
-            .split(";")[0]
-            .trim()
-            .toLowerCase();
-        const safeMime = SAFE_ASSET_IMAGE_MIMES.has(rawMime)
-            ? rawMime
-            : "application/octet-stream";
-        const blob =
-            rawBlob.type === safeMime
-                ? rawBlob
-                : new Blob([rawBlob], { type: safeMime });
-        return { blob, contentType: safeMime };
     }
 
     close() {
@@ -869,6 +1013,11 @@ export class GatewaySession {
             clearTimeout(this.#reconnectTimer);
             this.#reconnectTimer = undefined;
         }
+        // 仅在会话关闭（登出、失效、切换账号）时取消在途 HTTP 传输，不在 WebSocket 瞬时重连时中断。
+        for (const controller of this.#httpControllers) {
+            controller.abort(new HostError("network", "网关连接已关闭"));
+        }
+        this.#httpControllers.clear();
         const connection = this.#connection;
         this.#connection = undefined;
         this.#online = false;
