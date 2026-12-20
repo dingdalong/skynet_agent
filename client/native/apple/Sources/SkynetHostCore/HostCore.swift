@@ -331,7 +331,8 @@ public final class HostCore {
                     self.gateway.request(messages[kind]!, input: input, completion: reply)
                 case "app-center.list", "app-center.createApp", "app-center.reviewCreate",
                     "app-center.reviewTestQuota", "app-center.removeTest", "app-center.set",
-                    "app-center.review", "app-center.remove", "app-center.settingsSet":
+                    "app-center.review", "app-center.remove", "app-center.settingsSet",
+                    "app-center.testSettingsSet":
                     guard appId == "app-center", self.appCatalog.entries[appId]?.builtin == true,
                         self.gateway.user != nil
                     else { throw failure("permission", "需要登录应用中心") }
@@ -347,6 +348,7 @@ public final class HostCore {
                         "app-center.set": "AppCenterSetReq", "app-center.review": "AppCenterReviewReq",
                         "app-center.remove": "AppCenterRemoveReq",
                         "app-center.settingsSet": "AppCenterSettingsSetReq",
+                        "app-center.testSettingsSet": "AppCenterTestSettingsSetReq",
                     ]
                     self.gateway.request(messages[kind]!, input: input, completion: reply)
                 case "view.error":

@@ -346,6 +346,21 @@ function AppCenter() {
         );
     }
 
+    function saveTestSettings(service: Service, settings: SettingInput[]) {
+        void perform(
+            service.app_id,
+            serviceRequest(service, "testSettingsSet", {
+                settings: settings.map((item) => ({
+                    key: item.key,
+                    ...(item.value !== undefined ? { value: item.value } : {}),
+                    ...(item.clear ? { clear: true } : {}),
+                })),
+            }),
+            "remote",
+            "测试槽运行参数已保存",
+        );
+    }
+
     function toggle(service: Service, enabled: boolean) {
         const run = serviceRequest(service, "set", { enabled });
         if (enabled) void perform(service.app_id, run, "remote", "已提交启用");
@@ -683,6 +698,7 @@ function AppCenter() {
                     onOpenTest={openTest}
                     onRemoveTest={removeTest}
                     onSaveSettings={saveSettings}
+                    onSaveTestSettings={saveTestSettings}
                     onRequestRemove={removeService}
                 />
                 <Dialog

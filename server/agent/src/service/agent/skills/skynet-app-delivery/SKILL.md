@@ -66,8 +66,9 @@ skynet-app pack
 使用内置的 3 个受控工具完成真实隔离验收与上架：
 1. **立项、资源审批与部署测试槽**：调用 `deploy_test_app(app_id, name?, description?, app_dir?, reset?, as_admin?)`：
    - 若 `app_id` 尚未立项，会幂等提交立项申请并返回 `pending_create`；提醒用户在应用中心批准立项（即使发起者是管理员也须在应用中心人工批准）；
-   - 测试槽默认额度为 `512 MiB` 内存、关闭出网、无持久化存储卷；若 `deploy.json` 申请超出已批准额度，会幂等提交测试资源额度审批并返回 `pending_test_quota`，须等应用中心管理员批准后再调用 `deploy_test_app`；
-   - 立项与额度均就绪且当前用户为该应用管理员时，自动执行 `skynet-app pack`、向独立构建器推镜并拉起隔离测试槽（含独立测试库、仅非敏感默认参数与测试 `.skapp`，绝不读取正式槽机密参数或影响正式版）；
+   - 测试槽默认额度为 `512 MiB` 内存、关闭出网、无持久化存储卷；若 `deploy.json` 申请超出已批准额度，构建器会在推镜前直接拦截并提交测试资源额度审批、返回 `pending_test_quota`（不会推送无用镜像），须等应用中心管理员批准后再调用 `deploy_test_app`；
+   - 测试槽使用与正式版完全隔离的独立运行参数 `test_settings`（绝不读取正式槽机密参数）。若 `deploy.json` 声明了尚未配置的必填或机密参数，`deploy_test_app` 会先登记测试镜像并返回 `needs_test_settings`，提醒用户前往「应用中心 → 服务管理 → 应用详情 → 隔离测试槽」填写并保存测试参数后自动启动；
+   - 立项、额度与必填测试参数均就绪且当前用户为该应用管理员时，自动执行 `skynet-app pack`、向独立构建器推镜并拉起隔离测试槽（含独立测试库、独立测试参数与测试 `.skapp`，绝不影响正式版）；
    - 如需清库重置测试数据，传入 `reset: true`；如需以普通用户视角验收权限隔离，传入 `as_admin: false`；
    - 成功时返回不可变 `@sha256` 摘要与一次性测试子域链接（`http://skynet-test-<hash>-<port>.localhost:<port>/#test-ticket=...`）。
 2. **真实浏览器端到端验收**：

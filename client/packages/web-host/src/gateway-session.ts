@@ -558,6 +558,7 @@ export class GatewaySession {
             "AppCenterRemoveReq",
             "AppCenterRemoveTestReq",
             "AppCenterSettingsSetReq",
+            "AppCenterTestSettingsSetReq",
         ].includes(name);
         const timer = managed
             ? undefined

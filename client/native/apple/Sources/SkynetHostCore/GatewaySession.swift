@@ -688,7 +688,8 @@ final class GatewaySession {
             let (app, bytes) = try encodePlatform(name, id: id, input: input)
             pending[id] = .platform(app: app, expected: String(name.dropLast(3)) + "Res", reply: completion)
             let managed = [
-                "AppCenterSetReq", "AppCenterRemoveReq", "AppCenterRemoveTestReq", "AppCenterSettingsSetReq",
+                "AppCenterSetReq", "AppCenterRemoveReq", "AppCenterRemoveTestReq",
+                "AppCenterSettingsSetReq", "AppCenterTestSettingsSetReq",
             ].contains(name)
             let timeout: TimeInterval? = managed ? nil : (name == "AppCenterReviewReq" ? 120 : 15)
             try sendBytes(bytes, id: id, timeout: timeout, tokenId: tokenId, task: task)

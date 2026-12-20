@@ -8,6 +8,7 @@ local usernames = require("username")
 local error_code = require("error_code")
 local Frame = require("network.frame")
 local names = require("k8s.names")
+local Permissions = require("gateway.permissions")
 
 local ACCOUNT = "user_accounts"
 local SESSIONS = "user_sessions"
@@ -530,15 +531,6 @@ function AuthStore:_find_session_doc(hash)
     return doc and hydrate_session(doc) or nil, false
 end
 
-local function can_access_test_slot(permissions, app_id)
-    if type(permissions) ~= "table" then return false end
-    if permissions.system_role == "super_admin" then return true end
-    for _, granted in ipairs(permissions.app_admin_ids or {}) do
-        if granted == app_id or granted == "app-center" then return true end
-    end
-    return false
-end
-
 function AuthStore:_resume_token(raw_token, test_app_hash)
     local expired_msg = test_app_hash and "测试会话已失效，请回应用中心重新打开测试版" or "登录会话已过期，请重新登录"
     if not valid_token(raw_token) then
@@ -566,7 +558,7 @@ function AuthStore:_resume_token(raw_token, test_app_hash)
         return failure("账号不存在或状态无效")
     end
     if type(session.test_scope) == "table"
-        and not can_access_test_slot(permission_snapshot(doc), session.test_scope.app_id) then
+        and not Permissions.can_access_test_slot(permission_snapshot(doc), session.test_scope.app_id) then
         self:_revoke_session(session.id, session.identity.username)
         return failure(expired_msg)
     end
@@ -613,7 +605,7 @@ function AuthStore:_redeem_test_ticket(raw_ticket, test_app_hash)
     if not doc or not ROLES[doc.system_role] then
         return failure("账号不存在或状态无效")
     end
-    if not can_access_test_slot(permission_snapshot(doc), entry.app_id) then
+    if not Permissions.can_access_test_slot(permission_snapshot(doc), entry.app_id) then
         return failure("应用管理权限已收回，测试链接已失效")
     end
     return self:_issue_session(doc, false, {
@@ -716,7 +708,7 @@ function AuthStore:_open_connection(raw_token, test_app_hash)
     end
     local permissions = permission_snapshot(account_doc)
     if type(session.test_scope) == "table"
-        and not can_access_test_slot(permissions, session.test_scope.app_id) then
+        and not Permissions.can_access_test_slot(permissions, session.test_scope.app_id) then
         self:_revoke_session(session.id, session.identity.username)
         return failure(expired_msg)
     end
@@ -1011,13 +1003,13 @@ function AuthStore:_sync_permissions(doc)
         if online.identity.username == doc._id then
             online.permissions = updated
             if type(online.test_scope) == "table"
-                and not can_access_test_slot(updated, online.test_scope.app_id) then
+                and not Permissions.can_access_test_slot(updated, online.test_scope.app_id) then
                 revoked_test_sessions[#revoked_test_sessions + 1] = online
             end
         end
     end
     for ticket_hash, item in pairs(self.test_tickets) do
-        if item.user_id == doc.user_id and not can_access_test_slot(updated, item.app_id) then
+        if item.user_id == doc.user_id and not Permissions.can_access_test_slot(updated, item.app_id) then
             self.test_tickets[ticket_hash] = nil
         end
     end

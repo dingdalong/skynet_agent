@@ -1047,6 +1047,7 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
         local center = require("app_center"):new()
         center.codec:init("app-center")
+        center.apps["app-center"] = { app_id = "app-center", enabled = true, version = "1.10.0" }
         center.key, center.epoch, center.gateway = "cluster-k", "ep-1", 999
         local agent_key = string.rep("a", 64)
         center.documents.agent = {
@@ -1193,30 +1194,29 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(rel.ok)
         assert.are.equal(pinned, center.documents.notes.pending.image_id)
 
-        -- 9. 测试槽申请超出默认基线的资源（如出网+大内存+数据卷）必须进入 pending_test_quota，人工批准后才能启动
+        -- 9. 推镜前 precheck_build 拦截超基线资源并核销票据（避免白推镜像）；人工批准后可启动
         packaged_deploy = {
             schema = "notes/schema.proto",
             memory_mib = 1024,
             egress = true,
             volume_mount_path = "/data",
         }
-        local quota_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        local precheck_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
             app_id = "notes",
             name = "Notes",
             user_id = "u-dev",
         })
-        assert.is_true(quota_ticket.ok)
-        assert.is_true(center:verify_build_ticket({}, center.key, quota_ticket.build_ticket, "notes").ok)
-        local blocked_quota = center:complete_build({}, center.key, quota_ticket.build_ticket, {
-            app_id = "notes",
-            build_id = quota_ticket.build_id,
-            image = "registry.local/notes:build-" .. quota_ticket.build_id,
-            image_id = pinned,
-            version = "0.2.0",
-            name = "Notes",
+        assert.is_true(precheck_ticket.ok)
+        assert.is_true(center:verify_build_ticket({}, center.key, precheck_ticket.build_ticket, "notes").ok)
+        local precheck_blocked = center:precheck_build({}, center.key, precheck_ticket.build_ticket, "notes", {
+            schema = "notes/schema.proto",
+            memory_mib = 1024,
+            egress = true,
+            volume_mount_path = "/data",
         })
-        assert.is_true(blocked_quota.ok)
-        assert.are.equal("pending_test_quota", blocked_quota.status)
+        assert.is_true(precheck_blocked.ok)
+        assert.are.equal("pending_test_quota", precheck_blocked.status)
+        assert.is_nil(center.build_tickets[precheck_ticket.build_ticket])
         assert.is_truthy(center.documents.notes.pending_test_quota)
         assert.are.equal(1024, center.documents.notes.pending_test_quota.max_memory_mib)
         assert.is_true(center.documents.notes.pending_test_quota.allow_egress)
@@ -1237,13 +1237,34 @@ describe("应用中心审批与写入边界", function()
         assert.same({ max_memory_mib = 1024, allow_egress = true, allow_volume = true },
             center.documents.notes.test_quota)
 
+        -- 9b. 测试槽声明必填机密参数时进入 needs_test_settings，支持应用管理员独立配置测试参数且不触碰正式参数
+        center.documents.notes.settings = { TEST_API_KEY = "prod-live-secret" }
+        center.documents.notes.secret_keys = { TEST_API_KEY = true }
+        packaged_deploy = {
+            schema = "notes/schema.proto",
+            memory_mib = 1024,
+            egress = true,
+            volume_mount_path = "/data",
+            settings = {
+                { key = "TEST_API_KEY", title = "测试密钥", secret = true, required = true },
+                { key = "MODE", title = "模式", default_value = "dev", secret = false, required = false },
+            },
+        }
         local after_quota_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
             app_id = "notes",
             name = "Notes",
             user_id = "u-dev",
         })
         assert.is_true(center:verify_build_ticket({}, center.key, after_quota_ticket.build_ticket, "notes").ok)
-        local after_quota_built = center:complete_build({}, center.key, after_quota_ticket.build_ticket, {
+        local precheck_ok = center:precheck_build({}, center.key, after_quota_ticket.build_ticket, "notes", {
+            schema = "notes/schema.proto",
+            memory_mib = 1024,
+            egress = true,
+            volume_mount_path = "/data",
+        })
+        assert.is_true(precheck_ok.ok)
+        assert.are.equal("allowed", precheck_ok.status)
+        local missing_built = center:complete_build({}, center.key, after_quota_ticket.build_ticket, {
             app_id = "notes",
             build_id = after_quota_ticket.build_id,
             image = "registry.local/notes:build-" .. after_quota_ticket.build_id,
@@ -1251,10 +1272,56 @@ describe("应用中心审批与写入边界", function()
             version = "0.2.0",
             name = "Notes",
         })
-        assert.is_true(after_quota_built.ok)
-        assert.are.equal("running", after_quota_built.status)
+        assert.is_true(missing_built.ok)
+        assert.are.equal("needs_test_settings", missing_built.status)
+        assert.same({ "TEST_API_KEY" }, missing_built.missing_keys)
+        assert.is_false(center.documents.notes.test_desired)
 
-        -- 10. 彻底下架应用时一并清理测试槽、立项状态、资源额度，并收回所有用户的该应用管理员权限
+        -- 非管理员配置测试参数被拒；应用管理员配置后自动启动，正式参数不受影响且列表接口对机密脱敏
+        local denied_test_cfg = center:handle_request({
+            user_id = "u-other",
+            username = "other",
+            administrator = false,
+            app_admin_ids = {},
+        }, "AppCenterTestSettingsSetReq", {
+            app_id = "notes",
+            settings = { { key = "TEST_API_KEY", value = "stolen" } },
+        })
+        assert.are.equal(error_code.fail, denied_test_cfg.ret)
+
+        local dev_test_cfg = center:handle_request({
+            user_id = "u-dev",
+            username = "dev",
+            administrator = false,
+            app_admin_ids = { "notes" },
+        }, "AppCenterTestSettingsSetReq", {
+            app_id = "notes",
+            settings = { { key = "TEST_API_KEY", value = "test-only-secret" } },
+        })
+        assert.are.equal(error_code.succ, dev_test_cfg.ret)
+        assert.are.equal("test-only-secret", center.documents.notes.test_settings.TEST_API_KEY)
+        assert.are.equal("prod-live-secret", center.documents.notes.settings.TEST_API_KEY)
+        assert.is_true(center.documents.notes.test_desired)
+        assert.is_true(center.test_apps.notes.enabled)
+
+        local dev_page = center:handle_request({
+            user_id = "u-dev",
+            username = "dev",
+            administrator = false,
+            app_admin_ids = { "notes" },
+        }, "AppCenterListReq", {})
+        assert.are.equal(error_code.succ, dev_page.ret)
+        local notes_svc
+        for _, svc in ipairs(dev_page.services) do
+            if svc.app_id == "notes" then notes_svc = svc end
+        end
+        assert.is_truthy(notes_svc)
+        assert.same({
+            { key = "MODE",         value = "", configured = false },
+            { key = "TEST_API_KEY", value = "", configured = true },
+        }, notes_svc.test_settings)
+
+        -- 10. 彻底下架应用时一并清理测试槽、独立测试参数、立项状态、资源额度，并收回所有用户的该应用管理员权限
         managed_calls = {}
         local rm_res = center:handle_request({
             user_id = "u-admin",
@@ -1265,6 +1332,8 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(center.documents.notes.removed)
         assert.is_nil(center.documents.notes.created)
         assert.is_nil(center.documents.notes.test_slot)
+        assert.is_nil(center.documents.notes.test_settings)
+        assert.is_nil(center.documents.notes.test_secret_keys)
         assert.is_nil(center.documents.notes.test_quota)
         assert.is_nil(center.test_apps.notes)
         assert.same({ "notes" }, revoked_apps)

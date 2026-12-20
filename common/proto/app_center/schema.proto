@@ -100,6 +100,7 @@ message AppCenterService {
   bool created = 17;
   AppCenterTestQuota test_quota = 18;
   AppCenterTestQuotaPending pending_test_quota = 19;
+  repeated AppCenterSettingValue test_settings = 20;
 }
 message AppCenterCatalogEntry {
   string app_id = 1;
@@ -198,6 +199,14 @@ message AppCenterSettingsSetReq {
   repeated AppCenterSettingInput settings = 2;
 }
 message AppCenterSettingsSetRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+message AppCenterTestSettingsSetReq {
+  string app_id = 1;
+  repeated AppCenterSettingInput settings = 2;
+}
+message AppCenterTestSettingsSetRes {
   int32 ret = 1;
   ErrorInfo error = 2;
 }

@@ -24,6 +24,7 @@ defaults.cluster = {
                 platform_get_test_logs = true,
                 platform_submit_release = true,
                 verify_build_ticket = true,
+                precheck_build = true,
                 complete_build = true,
             },
         },

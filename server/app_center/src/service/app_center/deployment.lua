@@ -8,6 +8,7 @@ local rpc = require("rpc")
 local error_code = require("error_code")
 local log = require("log")
 local AppEnvironment = require("app_environment")
+local K8sCompiler = require("k8s_compiler")
 local Deployment = {}
 
 local ACTION_TIMEOUT_TICKS = {
@@ -165,14 +166,9 @@ function Deployment.start(center, app)
         assert(type(registration_key) == "string" and #registration_key == 64, "测试槽注册凭据未就绪")
         local test_slot = doc and doc.test_slot
         deploy = test_slot and test_slot.deploy or nil
-        -- 测试槽严禁读取正式槽已保存参数（含机密参数），仅使用清单声明的非敏感默认值。
-        saved_settings = nil
-        local q = doc and doc.test_quota
-        test_quota = {
-            max_memory_mib = (type(q) == "table" and math.tointeger(q.max_memory_mib)) or 512,
-            allow_egress = type(q) == "table" and q.allow_egress == true or false,
-            allow_volume = type(q) == "table" and q.allow_volume == true or false,
-        }
+        -- 测试槽严禁读取正式槽已保存参数（含机密参数），仅使用独立测试参数 test_settings 与非机密默认值。
+        saved_settings = doc and doc.test_settings or nil
+        test_quota = K8sCompiler.normalize_test_quota(doc and doc.test_quota)
     else
         database = doc and not doc.removed and doc.database
         assert(database, "应用专属数据库未就绪")
@@ -203,7 +199,7 @@ function Deployment.start(center, app)
         app_builder_addr = app_builder_addr,
         internal_targets = internal_targets,
         registration_key = registration_key,
-        app_env = AppEnvironment.resolve_env(deploy, saved_settings, { omit_secrets = is_test }),
+        app_env = AppEnvironment.resolve_env(deploy, saved_settings, { omit_secret_defaults = is_test }),
         database = {
             host = config.database.host,
             port = config.database.port,

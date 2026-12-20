@@ -571,5 +571,38 @@ describe("app-center presentation helpers", () => {
         expect(filterServices([quotaPending], "dev", "pending")).toHaveLength(
             1,
         );
+
+        const missingTestSettings = makeService({
+            app_id: "notes",
+            created: true,
+            test_slot: {
+                image: "notes:build-1",
+                image_id: "notes@sha256:1",
+                version: "0.1.0",
+                enabled: false,
+                instances: 0,
+                deploy,
+            },
+            test_settings: [],
+        });
+        expect(serviceStatusMeta(missingTestSettings)).toMatchObject({
+            label: "测试缺参数",
+            badgeVariant: "warning",
+            attention: true,
+        });
+
+        const readyTestSettings = makeService({
+            ...missingTestSettings,
+            test_slot: { ...missingTestSettings.test_slot!, enabled: true },
+            test_settings: [
+                { key: "API_KEY", value: "", configured: true },
+                {
+                    key: "ENDPOINT",
+                    value: "https://test.local",
+                    configured: true,
+                },
+            ],
+        });
+        expect(serviceStatusMeta(readyTestSettings).label).toBe("测试中");
     });
 });

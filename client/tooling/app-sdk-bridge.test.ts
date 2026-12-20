@@ -41,7 +41,7 @@ describe("app-sdk page bridge timeout rules", () => {
         return { request: mod.request, app: mod.app, sent, reply };
     }
 
-    it("keeps app-center.set, app-center.remove, app-center.removeTest, and app-center.settingsSet waiting beyond 15s until host replies", async () => {
+    it("keeps app-center.set, app-center.remove, app-center.removeTest, app-center.settingsSet, and app-center.testSettingsSet waiting beyond 15s until host replies", async () => {
         vi.useFakeTimers();
         const { request, sent, reply } = await loadBridge();
 
@@ -57,18 +57,24 @@ describe("app-sdk page bridge timeout rules", () => {
             app_id: "echo",
             settings: [{ key: "MODE", value: "fast" }],
         });
-        expect(sent).toHaveLength(4);
+        const testSettingsPromise = request("app-center.testSettingsSet", {
+            app_id: "echo",
+            settings: [{ key: "TEST_SECRET", value: "sec" }],
+        });
+        expect(sent).toHaveLength(5);
 
         await vi.advanceTimersByTimeAsync(60_000);
         reply(sent[0].requestId, { value: { ret: 1 } });
         reply(sent[1].requestId, { value: { ret: 1 } });
         reply(sent[2].requestId, { value: { ret: 1 } });
         reply(sent[3].requestId, { value: { ret: 1 } });
+        reply(sent[4].requestId, { value: { ret: 1 } });
 
         await expect(setPromise).resolves.toEqual({ ret: 1 });
         await expect(removePromise).resolves.toEqual({ ret: 1 });
         await expect(removeTestPromise).resolves.toEqual({ ret: 1 });
         await expect(settingsPromise).resolves.toEqual({ ret: 1 });
+        await expect(testSettingsPromise).resolves.toEqual({ ret: 1 });
     });
 
     it("forwards app.openTest with appId and asAdmin through apps.openTest bridge kind", async () => {

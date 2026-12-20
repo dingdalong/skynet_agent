@@ -2106,6 +2106,11 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         "pending_test_quota",
         `超基线测试槽资源应返回 pending_test_quota: ${JSON.stringify(echoQuotaBlocked)}`,
     );
+    assert.equal(
+        echoQuotaBlocked.image_id,
+        undefined,
+        "推镜前额度预检拦截时不应推送并产出镜像摘要",
+    );
     assert.ok(echoQuotaBlocked.request_id, "应返回测试资源申请编号");
     assert.equal(
         (
@@ -2123,6 +2128,89 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         echoQuotaOk.status,
         "running",
         `批准资源额度后测试槽应正常启动: ${JSON.stringify(echoQuotaOk)}`,
+    );
+
+    // 5c-2. 测试槽必填机密参数返回 needs_test_settings，应用管理员可独立配置并自动启动，严禁泄露或影响正式槽
+    const echoTestSecretBundle = await packEchoBundle({
+        version: "1.0.1",
+        deployJson: `${JSON.stringify({
+            schemaVersion: 1,
+            main: {
+                schema: "echo.proto",
+                memoryMiB: 512,
+                egress: false,
+            },
+            settings: {
+                OPTIONAL_NOTE: {
+                    title: "可选备注",
+                    secret: false,
+                    required: false,
+                },
+                TEST_SECRET: {
+                    title: "测试专用密钥",
+                    secret: true,
+                    required: true,
+                },
+            },
+        })}\n`,
+    });
+    const echoNeedsSettings = await deployTestBundle(
+        "echo",
+        "Echo",
+        echoTestSecretBundle,
+    );
+    assert.equal(
+        echoNeedsSettings.status,
+        "needs_test_settings",
+        `测试槽缺少必填参数应返回 needs_test_settings: ${JSON.stringify(echoNeedsSettings)}`,
+    );
+    assert.deepEqual(echoNeedsSettings.missing_keys, ["TEST_SECRET"]);
+    assert.equal(
+        (
+            await devAlice.send("AppCenterTestSettingsSetReq", {
+                app_id: "echo",
+                settings: [
+                    { key: "TEST_SECRET", value: "e2e-test-only-secret" },
+                ],
+            })
+        ).ret,
+        1,
+        "应用管理员配置测试槽独立参数失败",
+    );
+    const testSecretVal = await until(async () => {
+        const secs = await readAppSecrets(echoHash, "app-test");
+        if (secs.length !== 1) return false;
+        const raw = secs[0].data?.TEST_SECRET;
+        if (!raw) return false;
+        return Buffer.from(raw, "base64").toString("utf8");
+    }, "Echo 测试槽注入独立 TEST_SECRET");
+    assert.equal(testSecretVal, "e2e-test-only-secret");
+    const echoTestSecsWithSecret = await readAppSecrets(echoHash, "app-test");
+    assert.equal(
+        Object.prototype.hasOwnProperty.call(
+            echoTestSecsWithSecret[0].data || {},
+            "OPTIONAL_NOTE",
+        ),
+        false,
+        "配置独立测试参数后仍绝不应继承正式槽 OPTIONAL_NOTE",
+    );
+    const devAliceCatalog = await devAlice.send("AppCenterListReq", {});
+    assert.equal(devAliceCatalog.ret, 1);
+    const devEchoSvc = (devAliceCatalog.services || []).find(
+        (s) => s.app_id === "echo",
+    );
+    assert.ok(devEchoSvc, "应用管理员应在服务列表中看到 echo");
+    const maskedTestSecret = (devEchoSvc.test_settings || []).find(
+        (item) => item.key === "TEST_SECRET",
+    );
+    assert.deepEqual(
+        {
+            key: maskedTestSecret?.key,
+            value: maskedTestSecret?.value ?? "",
+            configured: maskedTestSecret?.configured === true,
+        },
+        { key: "TEST_SECRET", value: "", configured: true },
+        "测试槽机密参数在目录接口中必须脱敏，不得回显明文",
     );
 
     // 参数不变停启一次，Secret 哈希名不应变化

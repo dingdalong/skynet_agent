@@ -427,20 +427,65 @@ local function public_internet_ipblock()
     }
 end
 
+M.DEFAULT_TEST_QUOTA = {
+    max_memory_mib = 512,
+    allow_egress = false,
+    allow_volume = false,
+}
+
+---归一化测试槽资源额度（单一真源，供 AppCatalog / Deployment / k8s_deployer 共用）。
+---@param test_quota table?
+---@return { max_memory_mib: integer, allow_egress: boolean, allow_volume: boolean }
+function M.normalize_test_quota(test_quota)
+    local q = type(test_quota) == "table" and test_quota or nil
+    local max_mem = q and math.tointeger(q.max_memory_mib) or M.DEFAULT_TEST_QUOTA.max_memory_mib
+    if not max_mem or max_mem < 64 then
+        max_mem = M.DEFAULT_TEST_QUOTA.max_memory_mib
+    end
+    return {
+        max_memory_mib = max_mem,
+        allow_egress = q and q.allow_egress == true or false,
+        allow_volume = q and q.allow_volume == true or false,
+    }
+end
+
+---校验测试槽部署清单是否满足已批准额度，返回通过标记、超限原因与目标/已批额度。
+---@param deploy table?
+---@param test_quota table?
+---@return boolean ok
+---@return string? reason
+---@return { max_memory_mib: integer, allow_egress: boolean, allow_volume: boolean } desired
+---@return { max_memory_mib: integer, allow_egress: boolean, allow_volume: boolean } approved
+function M.check_test_quota(deploy, test_quota)
+    local approved = M.normalize_test_quota(test_quota)
+    local d = type(deploy) == "table" and deploy or {}
+    local req_mem = math.tointeger(d.memory_mib) or M.DEFAULT_TEST_QUOTA.max_memory_mib
+    local req_egress = d.egress == true
+    local req_vol = type(d.volume_mount_path) == "string" and d.volume_mount_path ~= ""
+    local desired = {
+        max_memory_mib = math.max(approved.max_memory_mib, req_mem),
+        allow_egress = approved.allow_egress or req_egress,
+        allow_volume = approved.allow_volume or req_vol,
+    }
+    if req_mem > approved.max_memory_mib then
+        return false, string.format("测试槽内存申请 %dMi 超出已批准额度 %dMi", req_mem, approved.max_memory_mib),
+            desired, approved
+    end
+    if req_egress and not approved.allow_egress then
+        return false, "测试槽出网权限尚未获得管理员批准", desired, approved
+    end
+    if req_vol and not approved.allow_volume then
+        return false, "测试槽持久化存储卷尚未获得管理员批准", desired, approved
+    end
+    return true, nil, desired, approved
+end
+
 ---测试槽编排兜底校验：禁止任何未经审批的超额内存、出网或持久化卷生效。
 ---@param deploy table?
 ---@param test_quota table?
 function M.assert_test_quota(deploy, test_quota)
-    local q = type(test_quota) == "table" and test_quota or {}
-    local max_mem = math.tointeger(q.max_memory_mib) or 512
-    local allow_egress = q.allow_egress == true
-    local allow_volume = q.allow_volume == true
-    local d = type(deploy) == "table" and deploy or {}
-    local req_mem = math.tointeger(d.memory_mib) or 512
-    assert(req_mem <= max_mem, string.format("测试槽内存申请 %dMi 超出已批准额度 %dMi", req_mem, max_mem))
-    assert(d.egress ~= true or allow_egress, "测试槽出网权限尚未获得管理员批准")
-    assert(not (type(d.volume_mount_path) == "string" and d.volume_mount_path ~= "") or allow_volume,
-        "测试槽持久化存储卷尚未获得管理员批准")
+    local ok, reason = M.check_test_quota(deploy, test_quota)
+    assert(ok, reason)
 end
 
 ---@param opts table

@@ -9,6 +9,7 @@ local error_code = require("error_code")
 local Frame = require("network.frame")
 local Protocol = require("network.protocol")
 local hashing = require("helper.hash")
+local Permissions = require("gateway.permissions")
 
 local APP_REQUEST_TIMEOUT_TICKS = 1500
 local ALLOWED_TEST_APP_CENTER_HASHES = {
@@ -40,15 +41,6 @@ local PLATFORM_REQUESTS = {
 ---@field apply_queue function 串行应用路由快照的队列
 ---@field codec network.Protocol 用户管理平台协议编解码器
 local AppRouter = class()
-
-local function is_app_admin(permissions, app_id)
-    if not permissions then return false end
-    if permissions.system_role == "super_admin" then return true end
-    for _, granted in ipairs(permissions.app_admin_ids or {}) do
-        if granted == app_id then return true end
-    end
-    return false
-end
 
 function AppRouter:ctor(gateway)
     self.gateway = gateway
@@ -273,9 +265,8 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
             return failed(error_code.call_fail, "用户权限尚未同步，请稍后重试")
         end
     end
-    local current_admin = is_app_admin(user.permissions, app_id)
-    local can_test = test_scope ~= nil
-        and (is_app_admin(user.permissions, test_scope.app_id) or is_app_admin(user.permissions, "app-center"))
+    local current_admin = Permissions.is_app_admin(user.permissions, app_id)
+    local can_test = test_scope ~= nil and Permissions.can_access_test_slot(user.permissions, test_scope.app_id)
     if test_scope and not can_test then
         return failed(error_code.invalid_param, "当前用户已失去该应用管理权限，测试会话已失效")
     end

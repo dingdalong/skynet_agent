@@ -52,6 +52,7 @@ Center.commands = {
     platform_get_test_logs = true,
     platform_submit_release = true,
     verify_build_ticket = true,
+    precheck_build = true,
     complete_build = true,
 }
 Center.closing_commands = {
@@ -187,6 +188,7 @@ function Center:_reconcile_test(id)
             image = slot.image_id,
             build_id = slot.build_id,
             reset_revision = slot.reset_revision or 0,
+            settings_revision = doc.test_settings_revision or 0,
             count = 0,
             enabled = false,
         }
@@ -201,9 +203,11 @@ function Center:_reconcile_test(id)
     end
     if self.freezing then return end
     local target_reset_rev = slot.reset_revision or 0
+    local target_settings_rev = doc.test_settings_revision or 0
     if app.image ~= slot.image_id
         or app.build_id ~= slot.build_id
-        or (app.reset_revision or 0) ~= target_reset_rev then
+        or (app.reset_revision or 0) ~= target_reset_rev
+        or (app.settings_revision or 0) ~= target_settings_rev then
         if app.enabled or app.address or not app.checked or app.transition then
             local stopped = self:_change(app, false)
             if stopped.ret ~= error_code.succ then return stopped end
@@ -212,6 +216,7 @@ function Center:_reconcile_test(id)
         app.image = slot.image_id
         app.build_id = slot.build_id
         app.reset_revision = target_reset_rev
+        app.settings_revision = target_settings_rev
     end
     local desired = doc.test_desired == true
     if app.enabled ~= desired or not app.checked or (app.transition and app.transition ~= "unavailable") then
@@ -221,6 +226,29 @@ function Center:_reconcile_test(id)
         end
         return self:_change(app, desired)
     end
+end
+
+---统一拆除并清理指定应用的隔离测试槽（下架与手动清槽共用同一流程）。
+---@param id string
+---@return table? err_res
+function Center:_teardown_test_slot(id)
+    local doc = self.documents[id]
+    if not doc or (not doc.test_slot and not doc.test_database and not self.test_apps[id]) then
+        return nil
+    end
+    local running = self.test_apps[id]
+    if running then
+        local stopped = self:_change(running, false)
+        if stopped.ret ~= error_code.succ then return stopped end
+        if self.freezing then return nil end
+        self.test_apps[id] = nil
+    end
+    local test_img = (doc.test_slot and doc.test_slot.image_id)
+        or "placeholder@sha256:" .. string.rep("0", 64)
+    Deployment.manage({ app_id = id, image = test_img, slot = "test" }, "remove")
+    if self.freezing then return nil end
+    AppCatalog.purge_test_slot(self, id)
+    return nil
 end
 
 function Center:_reconcile(id)
@@ -238,18 +266,9 @@ function Center:_reconcile(id)
             return
         end
         if has_test then
-            local running_test = self.test_apps[id]
-            if running_test then
-                local stopped = self:_change(running_test, false)
-                if stopped.ret ~= error_code.succ then return stopped end
-                if self.freezing then return end
-                self.test_apps[id] = nil
-            end
-            local test_img = (doc.test_slot and doc.test_slot.image_id)
-                or "placeholder@sha256:" .. string.rep("0", 64)
-            Deployment.manage({ app_id = id, image = test_img, slot = "test" }, "remove")
+            local err_res = self:_teardown_test_slot(id)
+            if err_res then return err_res end
             if self.freezing then return end
-            AppCatalog.purge_test_slot(self, id)
         end
         if has_prod then
             local app = self.apps[id]
@@ -650,7 +669,8 @@ function Center:platform_create_app(_, caller_app_id, caller_key, args)
         }, {
             user_id = perm.user_id,
             username = perm.username,
-            is_center_admin = perm.is_center_admin,
+            -- Agent 侧入口绝不自动批准新建应用立项，须经人工在应用中心审批。
+            is_center_admin = false,
         }, function(uid, aid)
             return self:_grant_app_admin(uid, aid)
         end)
@@ -768,6 +788,52 @@ function Center:verify_build_ticket(_, key, ticket, app_id)
     return { ok = true, build_id = info.build_id, app_id = info.app_id }
 end
 
+---App Builder 内部 RPC：在 crane append 推镜之前预检测试槽资源额度，超额直接提交审批并核销票据，避免推送废镜像。
+function Center:precheck_build(_, key, ticket, app_id, deploy)
+    assert(key == self.key, "无效的集群凭据")
+    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
+    if type(ticket) ~= "string" or type(app_id) ~= "string" then
+        return { ok = false, error = "无效构建预检参数" }
+    end
+    local info = self.build_tickets[ticket]
+    if not info or not info.verified or info.completing then
+        return { ok = false, error = "构建票据未校验或已核销" }
+    end
+    if os.time() >= info.expires_at then
+        self.build_tickets[ticket] = nil
+        return { ok = false, error = "构建票据已过期" }
+    end
+    if info.app_id ~= app_id then
+        return { ok = false, error = "构建票据与应用 ID 不匹配" }
+    end
+    local ok_check, result = pcall(AppCatalog.lock(self, app_id), function()
+        assert(not self.freezing and not self.closed, "节点正在关闭")
+        AppCatalog.refresh(self, app_id)
+        local quota_pending = AppCatalog.check_or_request_test_quota(self, app_id, deploy, {
+            user_id = info.user_id,
+            username = info.username,
+        })
+        if quota_pending then
+            self.build_tickets[ticket] = nil
+            self:_sync()
+            return {
+                ok = true,
+                status = "pending_test_quota",
+                app_id = app_id,
+                request_id = quota_pending.request_id,
+                requested = quota_pending.requested,
+                approved = quota_pending.approved,
+            }
+        end
+        return { ok = true, status = "allowed" }
+    end)
+    if not ok_check then
+        local msg = extract_error_message(result, "测试槽资源额度预检失败")
+        return { ok = false, error = msg }
+    end
+    return result
+end
+
 ---App Builder 内部 RPC：持同一 build_ticket 直报不可变 @sha256 镜像摘要、核销票据并启动测试槽。
 function Center:complete_build(_, key, ticket, report)
     assert(key == self.key, "无效的集群凭据")
@@ -847,11 +913,12 @@ function Center:complete_build(_, key, ticket, report)
         if not merged_report.name and info.name then
             merged_report.name = info.name
         end
-        local slot, pending_quota = AppCatalog.apply_test_build(self, app_id, merged_report, packaged, {
-            reset = info.reset,
-            updated_by = info.username,
-            user_id = info.user_id,
-        })
+        local slot, pending_quota, missing_required = AppCatalog.apply_test_build(self, app_id, merged_report, packaged,
+            {
+                reset = info.reset,
+                updated_by = info.username,
+                user_id = info.user_id,
+            })
         if not slot and pending_quota then
             self:_sync()
             return {
@@ -864,6 +931,23 @@ function Center:complete_build(_, key, ticket, report)
             }
         end
         AppCatalog.prune_packages(self, app_id)
+        if missing_required and #missing_required > 0 then
+            if self.test_apps[app_id] and self.test_apps[app_id].enabled then
+                self:_change(self.test_apps[app_id], false)
+            end
+            self:_sync()
+            return {
+                ok = true,
+                status = "needs_test_settings",
+                app_id = app_id,
+                build_id = info.build_id,
+                image = slot.image,
+                image_id = slot.image_id,
+                version = slot.version,
+                name = slot.name,
+                missing_keys = missing_required,
+            }
+        end
         if self.test_apps[app_id] then
             self.test_apps[app_id].retry_at = nil
         end
@@ -1063,6 +1147,12 @@ function Center:_catalog_page(identity, after)
                             doc.settings,
                             doc.secret_keys
                         ),
+                        test_settings = AppEnvironment.mask_settings(
+                            doc.test_slot and doc.test_slot.deploy,
+                            nil,
+                            doc.test_settings,
+                            doc.test_secret_keys
+                        ),
                     }
                 end
             end
@@ -1190,20 +1280,31 @@ function Center:handle_request(identity, name, args)
             return failure("需要该应用管理员或应用中心管理员权限")
         end
         return self:_manage(args.app_id, function(center, id)
-            local doc = center.documents[id]
-            if not doc or (not doc.test_slot and not doc.test_database and not center.test_apps[id]) then
-                return { ret = error_code.succ }
-            end
-            local running = center.test_apps[id]
-            if running then
-                local stopped = center:_change(running, false)
-                if stopped.ret ~= error_code.succ then return stopped end
-                center.test_apps[id] = nil
-            end
-            local img = (doc.test_slot and doc.test_slot.image_id) or "placeholder@sha256:" .. string.rep("0", 64)
-            Deployment.manage({ app_id = id, image = img, slot = "test" }, "remove")
-            AppCatalog.purge_test_slot(center, id)
+            local err_res = center:_teardown_test_slot(id)
+            if err_res then return err_res end
             center:_sync()
+            return { ret = error_code.succ }
+        end)
+    end
+
+    if name == "AppCenterTestSettingsSetReq" then
+        if not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+            return failure("应用 ID 无效")
+        end
+        if not administrator and not is_identity_app_admin(identity, args.app_id) then
+            return failure("需要该应用管理员或应用中心管理员权限")
+        end
+        return self:_manage(args.app_id, function(center, id)
+            local test_app = center.test_apps[id]
+            assert(not (test_app and test_app.transition == "disable_failed"), "请先完成测试槽下线")
+            local changed = AppCatalog.set_test_settings(center, id, args.settings)
+            if not changed then return { ret = error_code.succ } end
+            if test_app then test_app.retry_at = nil end
+            local start_res = center:_reconcile_test(id)
+            center:_sync()
+            if type(start_res) == "table" and start_res.ret ~= error_code.succ then
+                return start_res
+            end
             return { ret = error_code.succ }
         end)
     end

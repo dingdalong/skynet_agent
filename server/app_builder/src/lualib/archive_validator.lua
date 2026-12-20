@@ -309,7 +309,12 @@ local function validate_deploy_json(raw)
             end
         end
     end
-    return schema
+    return schema, {
+        schema = schema,
+        memory_mib = doc.main.memoryMiB or 512,
+        egress = doc.main.egress == true,
+        volume_mount_path = type(doc.main.volume) == "table" and doc.main.volume.mountPath or nil,
+    }
 end
 
 local function valid_client_permission(permission)
@@ -447,7 +452,7 @@ end
 ---@param app_id string
 ---@param sdk_app_root string
 ---@param opts table?
----@return { app_id: string, version: string, schema: string, name: string? }
+---@return { app_id: string, version: string, schema: string, name: string?, deploy: table }
 function M.validate_archive(archive_path, bundle_dir, app_id, sdk_app_root, opts)
     assert(Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id), "应用 ID 无效")
     M.extract_archive(archive_path, bundle_dir)
@@ -456,7 +461,7 @@ function M.validate_archive(archive_path, bundle_dir, app_id, sdk_app_root, opts
     assert(version:match("^%d+%.%d+%.%d+$"), "VERSION 必须是 X.Y.Z 语义化版本")
 
     local deploy_raw = read_regular(bundle_dir .. "/deploy.json", M.MAX_DEPLOY_BYTES, "deploy.json")
-    local schema = validate_deploy_json(deploy_raw)
+    local schema, deploy_summary = validate_deploy_json(deploy_raw)
 
     local proto_file = bundle_dir .. "/proto/" .. schema
     assert(lfs.symlinkattributes(proto_file, "mode") == "file", "缺少 main.schema 指定的协议文件: " .. schema)
@@ -480,6 +485,7 @@ function M.validate_archive(archive_path, bundle_dir, app_id, sdk_app_root, opts
         version = version,
         schema = schema,
         name = client_name,
+        deploy = deploy_summary,
     }
 end
 

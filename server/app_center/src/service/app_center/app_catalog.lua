@@ -6,6 +6,7 @@ local crypto = require("helper.crypto")
 local Deployment = require("app_center.deployment")
 local Packages = require("app_center.client_package_store")
 local AppEnvironment = require("app_environment")
+local K8sCompiler = require("k8s_compiler")
 local config = require("etc.cfg")
 local log = require("log")
 local AppCatalog = {}
@@ -35,21 +36,8 @@ local function valid_description(desc)
     return len and len <= 256 and not desc:find("%c")
 end
 
-local DEFAULT_TEST_QUOTA = {
-    max_memory_mib = 512,
-    allow_egress = false,
-    allow_volume = false,
-}
-
 function AppCatalog.effective_test_quota(doc)
-    local q = type(doc) == "table" and type(doc.test_quota) == "table" and doc.test_quota or nil
-    local max_mem = q and math.tointeger(q.max_memory_mib) or DEFAULT_TEST_QUOTA.max_memory_mib
-    if not max_mem or max_mem < 64 then max_mem = DEFAULT_TEST_QUOTA.max_memory_mib end
-    return {
-        max_memory_mib = max_mem,
-        allow_egress = q and q.allow_egress == true or false,
-        allow_volume = q and q.allow_volume == true or false,
-    }
+    return K8sCompiler.normalize_test_quota(type(doc) == "table" and doc.test_quota or nil)
 end
 
 function AppCatalog.is_created(doc)
@@ -136,6 +124,7 @@ function AppCatalog.purge_database(center, id)
     doc.approved, doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil, nil
     doc.created, doc.creator_user_id, doc.creator_username = nil, nil, nil
     doc.test_slot, doc.test_desired, doc.test_registration_key = nil, nil, nil
+    doc.test_settings, doc.test_secret_keys, doc.test_settings_revision = nil, nil, nil
     doc.test_quota, doc.pending_test_quota = nil, nil
     save(center, doc)
 end
@@ -441,21 +430,10 @@ end
 function AppCatalog.check_or_request_test_quota(center, id, deploy, actor)
     local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
     assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
-    local quota = AppCatalog.effective_test_quota(doc)
-    local req_mem = (type(deploy) == "table" and math.tointeger(deploy.memory_mib)) or 512
-    local req_egress = type(deploy) == "table" and deploy.egress == true
-    local req_vol = type(deploy) == "table" and type(deploy.volume_mount_path) == "string"
-        and deploy.volume_mount_path ~= ""
-    if req_mem <= quota.max_memory_mib
-        and (not req_egress or quota.allow_egress)
-        and (not req_vol or quota.allow_volume) then
+    local ok_quota, _, desired, quota = K8sCompiler.check_test_quota(deploy, doc.test_quota)
+    if ok_quota then
         return nil
     end
-    local desired = {
-        max_memory_mib = math.max(quota.max_memory_mib, req_mem),
-        allow_egress = quota.allow_egress or req_egress,
-        allow_volume = quota.allow_volume or req_vol,
-    }
     local existing = doc.pending_test_quota
     if type(existing) == "table"
         and existing.max_memory_mib == desired.max_memory_mib
@@ -580,6 +558,15 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
         Packages.commit_stage(config.app_center.client_package_root, id, client.digest, packaged.stage)
         packaged.stage = nil
     end
+    local next_test_settings, next_test_secrets, test_settings_changed = AppEnvironment.apply_settings(
+        deploy, doc.test_settings, doc.test_secret_keys, nil, { allow_missing_required = true }
+    )
+    local missing_required = AppEnvironment.missing_required(deploy, next_test_settings)
+    doc.test_settings = next_test_settings
+    doc.test_secret_keys = next_test_secrets
+    if test_settings_changed or not doc.test_settings_revision then
+        doc.test_settings_revision = (doc.test_settings_revision or 0) + 1
+    end
     local prev_reset = doc.test_slot and doc.test_slot.reset_revision or 0
     doc.test_slot = {
         build_id = report.build_id,
@@ -594,13 +581,36 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
         updated_at = os.time(),
         reset_revision = prev_reset + ((type(opts) == "table" and opts.reset == true) and 1 or 0),
     }
-    doc.test_desired = true
+    doc.test_desired = #missing_required == 0
     doc.name = doc.name or name
     save(center, doc)
-    return doc.test_slot
+    return doc.test_slot, nil, (#missing_required > 0 and missing_required or nil)
 end
 
----彻底清理测试槽元数据与测试库（不影响正式槽）。
+---配置隔离测试槽的独立运行参数（与正式槽 settings 彻底隔离），满足全部必填参数后自动拉起或重启测试槽。
+---@param center app_center.Service
+---@param id string
+---@param inputs table[]?
+---@return boolean changed
+function AppCatalog.set_test_settings(center, id, inputs)
+    local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
+    assert(not doc.removed and doc.test_slot ~= nil, "该应用当前没有隔离测试槽")
+    local next_settings, next_secrets, changed = AppEnvironment.apply_settings(
+        doc.test_slot.deploy, doc.test_settings, doc.test_secret_keys, inputs
+    )
+    local was_paused = doc.test_desired ~= true
+    if not changed and not was_paused then return false end
+    doc.test_settings = next_settings
+    doc.test_secret_keys = next_secrets
+    if changed then
+        doc.test_settings_revision = (doc.test_settings_revision or 0) + 1
+    end
+    doc.test_desired = true
+    save(center, doc)
+    return true
+end
+
+---彻底清理测试槽元数据、独立测试参数与测试库（不影响正式槽）。
 ---@param center app_center.Service
 ---@param id string
 function AppCatalog.purge_test_slot(center, id)
@@ -613,6 +623,7 @@ function AppCatalog.purge_test_slot(center, id)
         doc.test_database = nil
     end
     doc.test_slot, doc.test_desired, doc.test_registration_key = nil, nil, nil
+    doc.test_settings, doc.test_secret_keys, doc.test_settings_revision = nil, nil, nil
     save(center, doc)
 end
 
@@ -733,6 +744,7 @@ function AppCatalog.remove(center, id)
     doc.removed, doc.desired, doc.pending, doc.pending_create = true, false, nil, nil
     doc.created, doc.creator_user_id, doc.creator_username = nil, nil, nil
     doc.test_desired = false
+    doc.test_settings, doc.test_secret_keys, doc.test_settings_revision = nil, nil, nil
     doc.test_quota, doc.pending_test_quota = nil, nil
     doc.revoke_admins_pending = true
     doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil

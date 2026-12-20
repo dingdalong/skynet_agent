@@ -78,13 +78,37 @@ function M.setting_defs_by_key(deploy)
 end
 
 ---@param deploy table?
+---@param saved_values table<string, string>?
+---@return string[]
+function M.missing_required(deploy, saved_values)
+    local missing = {}
+    if type(deploy) ~= "table" or type(deploy.settings) ~= "table" then
+        return missing
+    end
+    local values = type(saved_values) == "table" and saved_values or {}
+    for _, def in ipairs(deploy.settings) do
+        if def.required then
+            local resolved = values[def.key]
+            if resolved == nil and not def.secret then
+                resolved = def.default_value
+            end
+            if type(resolved) ~= "string" or resolved == "" then
+                missing[#missing + 1] = def.key
+            end
+        end
+    end
+    return missing
+end
+
+---@param deploy table?
 ---@param current_values table<string, string>?
 ---@param current_secrets table<string, boolean>?
 ---@param inputs table[]?
+---@param opts { allow_missing_required?: boolean }?
 ---@return table<string, string> next_values
 ---@return table<string, boolean> next_secrets
 ---@return boolean changed
-function M.apply_settings(deploy, current_values, current_secrets, inputs)
+function M.apply_settings(deploy, current_values, current_secrets, inputs, opts)
     local defs = M.setting_defs_by_key(deploy)
     local next_values = {}
     local next_secrets = {}
@@ -131,16 +155,9 @@ function M.apply_settings(deploy, current_values, current_secrets, inputs)
         end
     end
 
-    if type(deploy) == "table" and type(deploy.settings) == "table" then
-        for _, def in ipairs(deploy.settings) do
-            if def.required then
-                local resolved = next_values[def.key]
-                if resolved == nil then
-                    resolved = def.default_value
-                end
-                assert(type(resolved) == "string" and resolved ~= "", "缺少必填参数: " .. def.key)
-            end
-        end
+    if not (type(opts) == "table" and opts.allow_missing_required == true) then
+        local missing = M.missing_required(deploy, next_values)
+        assert(#missing == 0, "缺少必填参数: " .. tostring(missing[1]))
     end
 
     local changed = false
@@ -166,26 +183,24 @@ end
 
 ---@param deploy table?
 ---@param saved_values table<string, string>?
----@param opts { omit_secrets?: boolean }?
+---@param opts { omit_secret_defaults?: boolean }?
 ---@return table<string, string>
 function M.resolve_env(deploy, saved_values, opts)
     local result = {}
     if type(deploy) ~= "table" or type(deploy.settings) ~= "table" then
         return result
     end
-    local omit_secrets = type(opts) == "table" and opts.omit_secrets == true
+    local omit_secret_defaults = type(opts) == "table" and opts.omit_secret_defaults == true
     local values = type(saved_values) == "table" and saved_values or {}
     for _, def in ipairs(deploy.settings) do
         local key = def.key
         assert(M.valid_env_key(key) and not M.is_reserved(key), "运行参数名无效或属于平台保留键: " .. tostring(key))
-        if not (omit_secrets and def.secret) then
-            local value = values[key]
-            if value == nil then
-                value = def.default_value
-            end
-            if type(value) == "string" then
-                result[key] = value
-            end
+        local value = values[key]
+        if value == nil and not (omit_secret_defaults and def.secret) then
+            value = def.default_value
+        end
+        if type(value) == "string" then
+            result[key] = value
         end
     end
     return result

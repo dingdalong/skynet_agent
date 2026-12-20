@@ -199,7 +199,7 @@ describe("应用容器操作", function()
         assert.is_true(rotated.enabled)
     end)
 
-    it("测试槽启动严禁注入正式版机密与已保存参数，仅使用非机密默认值并透传 test_quota", function()
+    it("测试槽仅读取独立 test_settings，严禁继承正式版参数或机密默认值，且统一归一化 test_quota", function()
         local deploy = {
             schema_version = 1,
             schema = "demo/schema.proto",
@@ -219,7 +219,7 @@ describe("应用容器操作", function()
                     approved = { deploy = deploy },
                     settings = { NOTE = "prod-override", TOKEN = "prod-secret-token" },
                     test_slot = { deploy = deploy },
-                    test_quota = { max_memory_mib = 512, allow_egress = false, allow_volume = false },
+                    test_quota = { max_memory_mib = 32, allow_egress = false, allow_volume = false },
                     test_registration_key = reg_key,
                     test_database = { name = "app_test_db", username = "app_test_db", password = "test-db-pw" },
                 },
@@ -240,6 +240,13 @@ describe("应用容器操作", function()
         assert.is_nil(spawned[1].req.app_env.TOKEN)
         assert.is_nil(spawned[1].req.app_env.SECRET_DEFAULT)
         assert.same({ max_memory_mib = 512, allow_egress = false, allow_volume = false }, spawned[1].req.test_quota)
+
+        -- 显式配置 test_settings 后，测试槽获得独立测试参数与测试机密，仍绝不泄露正式槽与机密默认值
+        center.documents.demo.test_settings = { NOTE = "test-override", TOKEN = "test-secret-token" }
+        Deployment.start(center, test_app)
+        assert.are.equal(2, #spawned)
+        assert.same({ NOTE = "test-override", TOKEN = "test-secret-token" }, spawned[2].req.app_env)
+        assert.is_nil(spawned[2].req.app_env.SECRET_DEFAULT)
     end)
 
     it("等待应用注册期间 freezing 置位后立即失败退出，不再等到 60 秒超时", function()

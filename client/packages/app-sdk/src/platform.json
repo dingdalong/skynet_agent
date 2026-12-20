@@ -218,6 +218,11 @@
                       "type": "AppCenterSettingValue"
                     },
                     "test_quota": { "id": 18, "type": "AppCenterTestQuota" },
+                    "test_settings": {
+                      "id": 20,
+                      "rule": "repeated",
+                      "type": "AppCenterSettingValue"
+                    },
                     "test_slot": { "id": 14, "type": "AppCenterTestSlot" },
                     "transition": { "id": 6, "type": "string" }
                   },
@@ -289,6 +294,22 @@
                     "applicant_username": { "id": 6, "type": "string" },
                     "max_memory_mib": { "id": 2, "type": "uint32" },
                     "request_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AppCenterTestSettingsSetReq": {
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "settings": {
+                      "id": 2,
+                      "rule": "repeated",
+                      "type": "AppCenterSettingInput"
+                    }
+                  }
+                },
+                "AppCenterTestSettingsSetRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
                   }
                 },
                 "AppCenterTestSlot": {

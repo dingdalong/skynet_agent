@@ -134,6 +134,14 @@ function AppBuilder:process_build(handshake, receive_archive, opts)
         }
     )
 
+    -- 3.5 推镜前先向 App Center 预检测试槽资源额度，超额直接提交审批并结束，避免向仓库推送无用镜像标签。
+    local pre_code, pre_res = self:_call_center("precheck_build", ticket, app_id, validated.deploy)
+    assert(pre_code == error_code.succ and type(pre_res) == "table" and pre_res.ok == true,
+        type(pre_res) == "table" and pre_res.error or "测试槽资源额度预检失败")
+    if pre_res.status == "pending_test_quota" then
+        return pre_res
+    end
+
     -- 4. 打包无特权叠层 tar 并调用 crane append 推镜，获取不可变 @sha256 摘要（无需 crane mutate）。
     local layer_tar = work_dir .. "/layer.tar"
     LayerBuilder.build_layer(bundle_dir, layer_tar)

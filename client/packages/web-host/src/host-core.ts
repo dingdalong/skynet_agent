@@ -1186,7 +1186,8 @@ export class HostCore {
             case "app-center.set":
             case "app-center.review":
             case "app-center.remove":
-            case "app-center.settingsSet": {
+            case "app-center.settingsSet":
+            case "app-center.testSettingsSet": {
                 this.requireApp(actor, "app-center");
                 if (kind === "app-center.list") return this.catalog();
                 const name = kind.slice("app-center.".length);

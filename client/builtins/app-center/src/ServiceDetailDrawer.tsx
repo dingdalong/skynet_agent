@@ -290,6 +290,7 @@ export function ServiceDetailDrawer({
     onOpenTest,
     onRemoveTest,
     onSaveSettings,
+    onSaveTestSettings,
     onRequestRemove,
 }: {
     service: Service | null;
@@ -308,6 +309,7 @@ export function ServiceDetailDrawer({
     onOpenTest: (service: Service, asAdmin: boolean) => void;
     onRemoveTest: (service: Service) => void;
     onSaveSettings: (service: Service, settings: SettingInput[]) => void;
+    onSaveTestSettings: (service: Service, settings: SettingInput[]) => void;
     onRequestRemove: (service: Service) => void;
 }) {
     const [cached, setCached] = useState<Service | null>(service);
@@ -325,6 +327,8 @@ export function ServiceDetailDrawer({
     );
     const [editDrafts, setEditDrafts] = useState<Record<string, string>>({});
     const [editClears, setEditClears] = useState<Record<string, boolean>>({});
+    const [testDrafts, setTestDrafts] = useState<Record<string, string>>({});
+    const [testClears, setTestClears] = useState<Record<string, boolean>>({});
 
     const pendingKey = `${active?.app_id ?? ""}:${active?.pending?.request_id ?? ""}`;
     useEffect(() => {
@@ -337,11 +341,20 @@ export function ServiceDetailDrawer({
         setEditClears({});
     }, [settingsKey]);
 
+    const testSettingsKey = `${active?.app_id ?? ""}:${active?.test_slot?.image_id ?? ""}:${JSON.stringify(active?.test_settings ?? [])}`;
+    useEffect(() => {
+        setTestDrafts({});
+        setTestClears({});
+    }, [testSettingsKey]);
+
     const status = active ? serviceStatusMeta(active) : null;
     const displayName = active ? serviceDisplayName(active) : "服务详情";
     const cover = active ? coverForApp(active.app_id) : undefined;
     const savedByKey = new Map(
         (active?.settings ?? []).map((item) => [item.key, item]),
+    );
+    const testSavedByKey = new Map(
+        (active?.test_settings ?? []).map((item) => [item.key, item]),
     );
     const pendingDefs = active?.pending?.deploy?.settings ?? [];
     const pendingMissing = active?.pending
@@ -361,6 +374,16 @@ export function ServiceDetailDrawer({
           )
         : [];
     const editInputs = buildSettingInputs(approvedDefs, editDrafts, editClears);
+    const testDefs = active?.test_slot?.deploy?.settings ?? [];
+    const testMissing = active?.test_slot
+        ? missingRequiredSettings(
+              active.test_slot.deploy,
+              active.test_settings,
+              testDrafts,
+              testClears,
+          )
+        : [];
+    const testInputs = buildSettingInputs(testDefs, testDrafts, testClears);
 
     return (
         <Drawer
@@ -672,6 +695,130 @@ export function ServiceDetailDrawer({
                                                     }
                                                 />
                                             </MetadataList>
+                                            {(administrator ||
+                                                active.is_app_admin) &&
+                                                testDefs.length > 0 && (
+                                                    <VStack
+                                                        gap={3}
+                                                        width="100%"
+                                                    >
+                                                        <Heading level={4}>
+                                                            测试槽运行参数
+                                                        </Heading>
+                                                        <Text
+                                                            type="supporting"
+                                                            color="secondary"
+                                                        >
+                                                            仅用于隔离测试槽，与正式版运行参数完全隔离；清理测试槽或下架时一并清空。保存后自动启动或重启测试槽。
+                                                        </Text>
+                                                        {testDefs.map((def) => (
+                                                            <SettingField
+                                                                key={def.key}
+                                                                def={def}
+                                                                saved={testSavedByKey.get(
+                                                                    def.key,
+                                                                )}
+                                                                draft={
+                                                                    testDrafts[
+                                                                        def.key
+                                                                    ]
+                                                                }
+                                                                cleared={
+                                                                    testClears[
+                                                                        def.key
+                                                                    ]
+                                                                }
+                                                                disabled={busy}
+                                                                onChange={(
+                                                                    value,
+                                                                ) => {
+                                                                    setTestClears(
+                                                                        (
+                                                                            prev,
+                                                                        ) => ({
+                                                                            ...prev,
+                                                                            [def.key]: false,
+                                                                        }),
+                                                                    );
+                                                                    setTestDrafts(
+                                                                        (
+                                                                            prev,
+                                                                        ) => ({
+                                                                            ...prev,
+                                                                            [def.key]:
+                                                                                value,
+                                                                        }),
+                                                                    );
+                                                                }}
+                                                                onToggleClear={() => {
+                                                                    setTestClears(
+                                                                        (
+                                                                            prev,
+                                                                        ) => ({
+                                                                            ...prev,
+                                                                            [def.key]:
+                                                                                !prev[
+                                                                                    def
+                                                                                        .key
+                                                                                ],
+                                                                        }),
+                                                                    );
+                                                                    setTestDrafts(
+                                                                        (
+                                                                            prev,
+                                                                        ) => {
+                                                                            const next =
+                                                                                {
+                                                                                    ...prev,
+                                                                                };
+                                                                            delete next[
+                                                                                def
+                                                                                    .key
+                                                                            ];
+                                                                            return next;
+                                                                        },
+                                                                    );
+                                                                }}
+                                                            />
+                                                        ))}
+                                                        {testMissing.length >
+                                                            0 && (
+                                                            <Banner
+                                                                status="warning"
+                                                                container="card"
+                                                                title="请先填齐测试槽必填参数"
+                                                                description={`缺少必填项：${testMissing.map((item) => item.title || item.key).join("、")}`}
+                                                            />
+                                                        )}
+                                                        <HStack
+                                                            hAlign="end"
+                                                            width="100%"
+                                                        >
+                                                            <Button
+                                                                label="保存测试参数"
+                                                                variant="primary"
+                                                                size="sm"
+                                                                isLoading={busy}
+                                                                isDisabled={
+                                                                    busy ||
+                                                                    testMissing.length >
+                                                                        0 ||
+                                                                    (testInputs.length ===
+                                                                        0 &&
+                                                                        active
+                                                                            .test_slot
+                                                                            .enabled)
+                                                                }
+                                                                onClick={() =>
+                                                                    onSaveTestSettings(
+                                                                        active,
+                                                                        testInputs,
+                                                                    )
+                                                                }
+                                                            />
+                                                        </HStack>
+                                                    </VStack>
+                                                )}
                                             {(administrator ||
                                                 active.is_app_admin) && (
                                                 <VStack gap={2} width="100%">

@@ -219,6 +219,23 @@ describe("Agent 独立应用发布内置工具", function()
         assert.is_true(quota_res.ok)
         assert.are.equal("pending_test_quota", quota_res.status)
         assert.are.equal("quota-1", quota_res.request_id)
+
+        release_mock.upload_to_builder = function()
+            return {
+                ok = true,
+                status = "needs_test_settings",
+                missing_keys = { "API_KEY" },
+                message = "测试槽缺少必填参数",
+            }
+        end
+        local settings_res = tools:execute({
+            id = "d4",
+            name = "deploy_test_app",
+            arguments = cjson.encode({ app_id = "notes", name = "Notes" }),
+        }, {}, {}, { id = "d4", name = "deploy_test_app" })
+        assert.is_true(settings_res.ok)
+        assert.are.equal("needs_test_settings", settings_res.status)
+        assert.same({ "API_KEY" }, settings_res.missing_keys)
     end)
 
     it("get_test_logs 与 submit_release 正常调用且 get_test_logs 免审支持并发", function()

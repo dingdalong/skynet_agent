@@ -111,6 +111,7 @@ export interface Service {
     desired: boolean;
     can_set_enabled: boolean;
     settings?: SettingValue[];
+    test_settings?: SettingValue[];
 }
 
 export interface Directory {
@@ -506,6 +507,25 @@ export function serviceStatusMeta(service: Service): ServiceStatusMeta {
         };
     }
     if (service.test_slot && !service.approved) {
+        const missingTest = missingRequiredSettings(
+            service.test_slot.deploy,
+            service.test_settings,
+        );
+        if (missingTest.length > 0) {
+            return {
+                label: "测试缺参数",
+                description:
+                    "测试槽存在未配置的必填参数，请前往服务详情填写并保存后自动启动。",
+                badgeVariant: "warning",
+                dotVariant: "warning",
+                pulsing: false,
+                failed: false,
+                changing: false,
+                attention: true,
+                nextEnabled,
+                toggleLabel,
+            };
+        }
         return {
             label: service.test_slot.enabled ? "测试中" : "测试槽待就绪",
             description: "应用已在隔离测试槽部署，尚未正式发布。",

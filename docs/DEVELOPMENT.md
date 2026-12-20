@@ -147,7 +147,7 @@ Agent 已在 `deploy/k8s/base/app-center.yaml` 中通过 `APP_CENTER_PLATFORM_AP
 ### 停用与下架
 
 - **停用后再启用**将 Deployment 缩容为 0 并清空沙盒，保留数据库账号、库数据、PVC 及运行参数（含密钥）。Agent 恢复已保存的会话历史，不续跑被中断的任务。
-- **下架**经管理员二次确认后彻底清理：排空并删除关联 Deployment、Service、Secret、NetworkPolicy、沙盒 Pod 与 PVC、撤销账号并删除专属数据库、清空所有已保存运行参数（含密钥）。重新上架批准后会分配全新的空库与新 PVC。
+- **下架**经管理员二次确认后彻底清理：排空并删除正式槽与测试槽关联的 Deployment、Service、Secret、NetworkPolicy、沙盒 Pod 与 PVC、撤销账号并删除正式库与测试库、清空正式参数与独立测试参数（含密钥），并同步清除立项状态、测试资源额度与所有用户的该应用管理员权限（同时吊销相关测试会话）。重新立项与上架批准后会分配全新的空库与新 PVC。
 
 Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
@@ -159,10 +159,10 @@ Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](ar
 
 新应用的目录布局、三检规范以及平台配置入口见 [通用底座使用指南](../server/skynet_base/README.md) 与 [平台扩展层说明](../server/platform_sdk/README.md)（`/opt/skynet/deploy.json` 字段规范见[配置说明](CONFIGURATION.md)）。外部手工镜像导入通道已移除，所有独立业务应用统一经以下平台闭环交付：
 
-1. **立项审批（双入口同通道）**：在「应用中心 → 服务管理 → 新建应用」填写 `app_id`、名称与简介，或由 Agent 调用 `deploy_test_app` 自动触发立项申请（同一待审申请幂等复用）。应用中心管理员批准立项后，App Center 经内部通道向 Gateway 为申请人授予该应用管理员权限（应用中心管理员自己立项时自动批准）。
+1. **立项审批（双入口同通道）**：在「应用中心 → 服务管理 → 新建应用」填写 `app_id`、名称与简介，或由 Agent 调用 `deploy_test_app`（须过独立权限裁判）自动触发立项申请（同一待审申请幂等复用）。应用中心管理员批准立项后，App Center 经内部通道向 Gateway 为申请人授予该应用管理员权限（仅管理员在应用中心 UI 手动新建时自动批准；经 Agent 发起的新建立项一律须人工在应用中心批准）。
 2. **工作区开发与离线自检**：在 Agent 云端项目工作区中使用内置 `skynet-app` 命令（`skynet-app init` / `skynet-app check` / `skynet-app pack`）基于只读 `skynet-platform-sdk-app` 底座树与 `skynet-client-toolchain` 离线完成脚手架初始化、协议/模块/Busted/TS/Astryx 自检与归档打包。
-3. **无特权构建与测试槽验证**：Agent 调用 `deploy_test_app` 向 App Center 申请一次性 `build_ticket`，将 `.tar.gz` 产物归档流式上传至独立零 RBAC / 零数据库的 `App Builder`（`:18095`）。构建器回查验证票据、基于 `skynet-platform-sdk-app` 底座树复验归档与 `.skapp` 清单、通过 `crane append` 叠层推镜并持同一票据将不可变 `@sha256` 摘要直报 App Center（绝不经模型转交）。App Center 在独立测试槽（`app-test-<hash>`、`app_test_<hex>` 专属库、独立 PVC 与 Secret）拉起测试服务并返回一次性测试子域链接 `http://skynet-test-<12-hex>-<port>.localhost:<port>/#test-ticket=...`：Agent 浏览器沙盒经单源 `internalTargets: ["platform_web"]` 直连测试子域验收；开发者也可在「应用中心 → 服务管理 → 应用详情」点击「打开测试版」（经宿主动作 `apps.openTest` 现签票据打开独立测试子域，不顶掉主站登录与正式版数据），通过 `get_test_logs` 查看测试槽日志或带 `reset: true` 清库重测。
-4. **晋升正式发布审批**：测试通过后调用 `submit_release` 将测试槽已验证的不可变 `@sha256` 镜像提交为正式发布待审申请。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、仓库 `@sha256` 摘要、`deploy.json` 摘要和可选客户端包；若有必填运行参数需在审批页填齐后才能点击批准。首次获批时分配正式专属库和账号，默认启用；运行中修改参数会自动生成新的不可变内容哈希 Secret、切换 Deployment 引用触发重建并清理旧 Secret。更新审批期间原正式版本与测试槽互不干扰，批准后沿用正式库、PVC 与既有参数。
+3. **无特权构建、测试额度审批与测试槽验证**：Agent 调用 `deploy_test_app`（须过独立权限裁判）向 App Center 申请一次性 `build_ticket`，将 `.tar.gz` 产物归档流式上传至独立零 RBAC / 零数据库的 `App Builder`（`:18095`）。构建器回查验证票据、基于 `skynet-platform-sdk-app` 底座树复验归档与 `.skapp` 清单，并在 `crane append` 推镜之前先向 App Center 预检测试槽资源额度（默认基线 `512 MiB` 内存、禁止出网、无持久化卷；超额时立即提交 `test_quota` 待审申请并返回 `pending_test_quota`，不向仓库推送无用镜像，等管理员在应用中心批准后再重试）。额度通过后构建器通过 `crane append` 叠层推镜并持同一票据将不可变 `@sha256` 摘要直报 App Center（绝不经模型转交）。测试槽拥有与正式槽完全隔离的独立参数 `test_settings`（绝不读取正式槽参数或密钥，清理测试槽或下架时一并清空）；若存在尚未配置的必填/机密测试参数，测试槽会先登记镜像并返回 `needs_test_settings`，由应用管理员在「应用中心 → 服务管理 → 应用详情 → 隔离测试槽」填写并保存测试参数后自动启动。App Center 在独立测试槽（`app-test-<hash>`、`app_test_<hex>` 专属库、独立 PVC 与 Secret）拉起测试服务并返回一次性测试子域链接 `http://skynet-test-<12-hex>-<port>.localhost:<port>/#test-ticket=...`：Agent 浏览器沙盒经单源 `internalTargets: ["platform_web"]` 直连测试子域验收；开发者也可在「应用中心 → 服务管理 → 应用详情」点击「打开测试版」（经宿主动作 `apps.openTest` 现签票据打开独立测试子域，不顶掉主站登录与正式版数据；撤权或下架时测试会话立即失效），通过 `get_test_logs` 查看测试槽日志或带 `reset: true` 清库重测。
+4. **晋升正式发布审批**：测试通过后调用 `submit_release`（须过独立权限裁判）将测试槽已验证的不可变 `@sha256` 镜像提交为正式发布待审申请。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、仓库 `@sha256` 摘要、`deploy.json` 摘要和可选客户端包；若有必填运行参数需在审批页填齐后才能点击批准。首次获批时分配正式专属库和账号，默认启用；运行中修改参数会自动生成新的不可变内容哈希 Secret、切换 Deployment 引用触发重建并清理旧 Secret。更新审批期间原正式版本与测试槽互不干扰，批准后沿用正式库、PVC 与既有参数。
 
 如需同时分发客户端，将编译后的 `.skapp` 目录放入归档的 `client/`（叠层映射到镜像 `/opt/skynet/client/`），确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载，前 12 位是界面显示的构建短码。
 构建器与 App Center 按宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。

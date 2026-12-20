@@ -251,9 +251,11 @@ describe("App Builder 独立构建器", function()
         local attr = assert(lfs.attributes(tar_path))
 
         local valid_ticket = string.rep("b", 64)
+        local quota_ticket = string.rep("c", 64)
         local redeemed = false
         local reported_artifact = nil
         local crane_called = false
+        local precheck_calls = 0
 
         local builder = AppBuilder:new({
             key = string.rep("k", 64),
@@ -265,12 +267,32 @@ describe("App Builder 独立构建器", function()
                 return "registry.local/skynet-agent-notes@sha256:" .. string.rep("9", 64),
                     "sha256:" .. string.rep("9", 64)
             end,
-            center_call = function(_, cmd, ticket, arg2)
+            center_call = function(_, cmd, ticket, arg2, arg3)
                 if cmd == "verify_build_ticket" then
+                    if ticket == quota_ticket and arg2 == "notes" then
+                        return error_code.succ, { ok = true, build_id = "b2", app_id = "notes", user_id = "u1" }
+                    end
                     if ticket ~= valid_ticket or redeemed or arg2 ~= "notes" then
                         return error_code.succ, { ok = false, error = "构建票据无效或已使用" }
                     end
                     return error_code.succ, { ok = true, build_id = "b1", app_id = "notes", user_id = "u1" }
+                end
+                if cmd == "precheck_build" then
+                    precheck_calls = precheck_calls + 1
+                    assert.are.equal("notes", arg2)
+                    assert.are.equal("notes/schema.proto", arg3.schema)
+                    if ticket == quota_ticket then
+                        assert.are.equal(1024, arg3.memory_mib)
+                        assert.is_true(arg3.egress)
+                        return error_code.succ, {
+                            ok = true,
+                            status = "pending_test_quota",
+                            request_id = "quota-pre-1",
+                            message = "超出测试槽资源基线",
+                            requested = { max_memory_mib = 1024, allow_egress = true, allow_volume = false },
+                        }
+                    end
+                    return error_code.succ, { ok = true, status = "allowed" }
                 end
                 if cmd == "complete_build" then
                     if ticket ~= valid_ticket or redeemed then
@@ -339,5 +361,39 @@ describe("App Builder 独立构建器", function()
             archive_bytes = attr.size,
         }, copy_archive, { config = test_cfg })
         assert.is_false(ok_replay)
+        assert.are.equal(1, precheck_calls)
+
+        -- 4. 推镜前 precheck_build 拦截超基线资源时直接返回 pending_test_quota，绝不调用 crane_append 白推镜像。
+        local quota_tar = tmp .. "/quota.tar"
+        build_tar_from_entries(quota_tar, sample_entries({
+            deploy = {
+                schemaVersion = 1,
+                main = {
+                    schema = "notes/schema.proto",
+                    memoryMiB = 1024,
+                    egress = true,
+                },
+            },
+        }))
+        local quota_attr = assert(lfs.attributes(quota_tar))
+        crane_called = false
+        local quota_res = builder:process_build({
+            build_ticket = quota_ticket,
+            app_id = "notes",
+            archive_bytes = quota_attr.size,
+        }, function(dest)
+            local inf <close> = assert(io.open(quota_tar, "rb"))
+            local content = assert(inf:read("a"))
+            local outf <close> = assert(io.open(dest, "wb"))
+            assert(outf:write(content))
+        end, {
+            config = test_cfg,
+            skip_sdk_checks = lfs.attributes("/opt/skynet-sdk-app/server/skynet_base/bin/lua", "mode") ~= "file",
+        })
+        assert.is_true(quota_res.ok)
+        assert.are.equal("pending_test_quota", quota_res.status)
+        assert.are.equal("quota-pre-1", quota_res.request_id)
+        assert.is_false(crane_called)
+        assert.are.equal(2, precheck_calls)
     end)
 end)

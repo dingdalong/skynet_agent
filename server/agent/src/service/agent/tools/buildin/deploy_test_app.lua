@@ -172,6 +172,30 @@ function DeployTestApp.execute(action, runtime, run, record)
         }
     end
 
+    if built.status == "needs_test_settings" then
+        local keys = type(built.missing_keys) == "table" and table.concat(built.missing_keys, "、") or ""
+        local message = string.format(
+            "测试槽镜像已登记，但存在尚未配置的必填测试运行参数（%s）。请前往「应用中心 → 服务管理 → %s 详情 → 隔离测试槽」填写并保存测试参数（与正式版完全隔离），保存后测试槽将自动启动。",
+            keys,
+            tostring(built.name or args.app_id)
+        )
+        record.status = "completed"
+        record.error = nil
+        record.output = message .. "\nimage_id=" .. tostring(built.image_id or "")
+        return {
+            ok = true,
+            status = "needs_test_settings",
+            app_id = args.app_id,
+            build_id = built.build_id,
+            name = built.name,
+            version = built.version,
+            image = built.image,
+            image_id = built.image_id,
+            missing_keys = built.missing_keys,
+            message = message,
+        }
+    end
+
     if built.status == "start_failed" then
         local msg = built.error or "测试槽启动未就绪"
         record.status = "failed"
