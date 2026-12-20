@@ -14,6 +14,7 @@ import {
     ChatLayout,
     ChatMessageList,
     ChatSystemMessage,
+    Divider,
     EmptyState,
     HStack,
     Icon,
@@ -21,10 +22,15 @@ import {
     Layout,
     LayoutHeader,
     Spinner,
+    Text,
     VStack,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
-import { ExclamationTriangleIcon } from "@heroicons/react/24/outline";
+import {
+    ExclamationTriangleIcon,
+    FolderIcon,
+    FolderOpenIcon,
+} from "@heroicons/react/24/outline";
 import {
     AppBoundary,
     useAppSnapshot,
@@ -46,6 +52,7 @@ import { Composer, type ComposerHandle, type Send } from "./Composer";
 import { AgentSettings } from "./AgentSettings";
 import { Connection } from "./Connection";
 import { MessageRow } from "./Messages";
+import { ProjectFilesDrawer } from "./ProjectFilesDrawer";
 import { QuestionCard } from "./QuestionCard";
 import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
 import { WelcomeView } from "./WelcomeView";
@@ -63,6 +70,11 @@ function Agent() {
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
+    const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
+    const [filesTarget, setFilesTarget] = useState<{
+        projectId: string;
+        projectName: string;
+    } | null>(null);
     const [bridgeError, setBridgeError] = useState("");
     const wide = useMediaQuery("(min-width: 720px)");
     const shortViewport = useMediaQuery("(max-height: 240px)");
@@ -158,6 +170,13 @@ function Agent() {
     const selectSession = (sessionId: string) => {
         void send("session.select", { id: sessionId });
     };
+    const openProjectFiles = useCallback(
+        (projectId: string, projectName: string) => {
+            setFilesTarget({ projectId, projectName });
+            setFilesDrawerOpen(true);
+        },
+        [],
+    );
     usePaneToolbar(
         state?.version === 1
             ? [
@@ -231,6 +250,21 @@ function Agent() {
     const answeringQuestion = isAnsweringQuestion(state, state.selectedId);
     const cancellingRun = isCancellingRun(state, state.selectedId);
     const currentProjectId = activeProjectId(state, session);
+    const currentProject = currentProjectId
+        ? state.projects?.find(
+              (item) => item.id === currentProjectId && !item.removed,
+          )
+        : undefined;
+    const currentProjectName =
+        currentProject?.display_name ||
+        session?.cloud_project ||
+        (currentProjectId ? "云端项目" : "");
+    const showProjectTopBar = Boolean(
+        currentProjectId &&
+        !shortViewport &&
+        !session?.needs_workspace &&
+        (session || currentProject),
+    );
     const canRetryLast =
         !!last &&
         canRetryUserMessage(previousUser) &&
@@ -274,6 +308,7 @@ function Agent() {
                             onCollapsedChange={setSidebarCollapsed}
                             onSelectSession={selectSession}
                             onCreateSessionInProject={createSessionInProject}
+                            onOpenProjectFiles={openProjectFiles}
                             onOpenConnection={() => setConnectionOpen(true)}
                             onOpenSettings={() => setSettingsOpen(true)}
                         />
@@ -284,6 +319,53 @@ function Agent() {
                     padding={0}
                     header={
                         <LayoutHeader padding={0}>
+                            {showProjectTopBar && currentProjectId && (
+                                <VStack gap={0} width="100%">
+                                    <HStack
+                                        hAlign="between"
+                                        vAlign="center"
+                                        gap={2}
+                                        width="100%"
+                                        paddingInline={wide ? 5 : 3}
+                                        paddingBlock={2}
+                                    >
+                                        <HStack gap={1.5} vAlign="center">
+                                            <Icon
+                                                icon={FolderIcon}
+                                                size="sm"
+                                                color="secondary"
+                                            />
+                                            <Text
+                                                size="sm"
+                                                weight="medium"
+                                                color="primary"
+                                                maxLines={1}
+                                            >
+                                                {currentProjectName}
+                                            </Text>
+                                        </HStack>
+                                        <Button
+                                            label="项目文件"
+                                            size="sm"
+                                            variant="secondary"
+                                            icon={
+                                                <Icon
+                                                    icon={FolderOpenIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            isDisabled={!online}
+                                            onClick={() =>
+                                                openProjectFiles(
+                                                    currentProjectId,
+                                                    currentProjectName,
+                                                )
+                                            }
+                                        />
+                                    </HStack>
+                                    <Divider />
+                                </VStack>
+                            )}
                             {showOfflineBanner && (
                                 <Banner
                                     status={
@@ -545,10 +627,18 @@ function Agent() {
                     onOpenChange={setDrawerOpen}
                     onSelectSession={selectSession}
                     onCreateSessionInProject={createSessionInProject}
+                    onOpenProjectFiles={openProjectFiles}
                     onOpenConnection={() => setConnectionOpen(true)}
                     onOpenSettings={() => setSettingsOpen(true)}
                 />
             )}
+            <ProjectFilesDrawer
+                isOpen={filesDrawerOpen}
+                onOpenChange={setFilesDrawerOpen}
+                projectId={filesTarget?.projectId ?? currentProjectId ?? null}
+                projectName={filesTarget?.projectName ?? currentProjectName}
+                online={online}
+            />
             {connectionOpen && (
                 <Connection
                     state={state}

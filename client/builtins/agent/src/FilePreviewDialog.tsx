@@ -1,0 +1,365 @@
+import { useEffect, useState } from "react";
+import {
+    Button,
+    Center,
+    CodeBlock,
+    Dialog,
+    DialogHeader,
+    EmptyState,
+    HStack,
+    Icon,
+    Layout,
+    LayoutContent,
+    LayoutFooter,
+    Lightbox,
+    Spinner,
+    Text,
+    VStack,
+} from "@astryxdesign/core";
+import {
+    ArrowDownTrayIcon,
+    DocumentIcon,
+    ExclamationTriangleIcon,
+} from "@heroicons/react/24/outline";
+import { AppHttpError, http } from "@skynet/app-sdk";
+import { useAppAssetUrl } from "@skynet/app-sdk/react";
+import {
+    buildFileContentUrl,
+    formatStorageBytes,
+    inferCodeLanguage,
+    isPreviewableImageName,
+    type ProjectFileEntry,
+} from "./format";
+
+export interface FilePreviewDialogProps {
+    projectId: string | null;
+    file: ProjectFileEntry | null;
+    onClose: () => void;
+}
+
+function ImageFilePreview({
+    projectId,
+    file,
+    onClose,
+}: {
+    projectId: string;
+    file: ProjectFileEntry;
+    onClose: () => void;
+}) {
+    const previewPath = buildFileContentUrl(projectId, file.path, "preview");
+    const downloadPath = buildFileContentUrl(projectId, file.path, "download");
+    const { url, loading, error } = useAppAssetUrl(previewPath);
+    const [downloadError, setDownloadError] = useState("");
+
+    const triggerDownload = () => {
+        setDownloadError("");
+        void http
+            .download({ path: downloadPath, filename: file.name })
+            .catch((err) => {
+                setDownloadError(
+                    err instanceof Error ? err.message : "下载文件失败",
+                );
+            });
+    };
+
+    if (url && !loading && !error) {
+        return (
+            <Lightbox
+                isOpen
+                onOpenChange={(open) => {
+                    if (!open) onClose();
+                }}
+                hasZoom
+                media={{
+                    src: url,
+                    alt: file.name,
+                    caption: (
+                        <HStack gap={2} vAlign="center" hAlign="between">
+                            <Text type="supporting" color="primary">
+                                {file.name}（
+                                {formatStorageBytes(file.size_bytes)}）
+                            </Text>
+                            <Button
+                                label="下载原图"
+                                size="sm"
+                                variant="secondary"
+                                icon={
+                                    <Icon icon={ArrowDownTrayIcon} size="sm" />
+                                }
+                                onClick={triggerDownload}
+                            />
+                        </HStack>
+                    ),
+                }}
+            />
+        );
+    }
+
+    return (
+        <Dialog
+            isOpen
+            width="min(520px, 92vw)"
+            onOpenChange={(open) => {
+                if (!open) onClose();
+            }}
+        >
+            <Layout
+                header={
+                    <DialogHeader
+                        title={file.name}
+                        subtitle={formatStorageBytes(file.size_bytes)}
+                        onOpenChange={(open) => {
+                            if (!open) onClose();
+                        }}
+                    />
+                }
+                content={
+                    <LayoutContent>
+                        <Center axis="both" padding={4}>
+                            {loading ? (
+                                <Spinner label="正在加载图片预览…" />
+                            ) : (
+                                <EmptyState
+                                    isCompact
+                                    icon={
+                                        <Icon
+                                            icon={ExclamationTriangleIcon}
+                                            size="lg"
+                                        />
+                                    }
+                                    title="无法在线预览该图片"
+                                    description={
+                                        downloadError ||
+                                        error ||
+                                        "图片过大或格式不受支持，请下载查看。"
+                                    }
+                                    actions={
+                                        <Button
+                                            label="下载文件"
+                                            variant="primary"
+                                            icon={
+                                                <Icon
+                                                    icon={ArrowDownTrayIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={triggerDownload}
+                                        />
+                                    }
+                                />
+                            )}
+                        </Center>
+                    </LayoutContent>
+                }
+                footer={
+                    <LayoutFooter>
+                        <HStack gap={2} hAlign="end">
+                            <Button
+                                label="关闭"
+                                variant="secondary"
+                                onClick={onClose}
+                            />
+                        </HStack>
+                    </LayoutFooter>
+                }
+            />
+        </Dialog>
+    );
+}
+
+export function FilePreviewDialog({
+    projectId,
+    file,
+    onClose,
+}: FilePreviewDialogProps) {
+    const [loading, setLoading] = useState(false);
+    const [textContent, setTextContent] = useState<string | null>(null);
+    const [unsupportedMessage, setUnsupportedMessage] = useState<string | null>(
+        null,
+    );
+    const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [downloading, setDownloading] = useState(false);
+
+    const isImage = Boolean(file && isPreviewableImageName(file.name));
+
+    useEffect(() => {
+        if (!projectId || !file || isImage) {
+            setLoading(false);
+            setTextContent(null);
+            setUnsupportedMessage(null);
+            setErrorMessage(null);
+            return;
+        }
+        let cancelled = false;
+        setLoading(true);
+        setTextContent(null);
+        setUnsupportedMessage(null);
+        setErrorMessage(null);
+        void http
+            .request<string>({
+                method: "GET",
+                path: buildFileContentUrl(projectId, file.path, "preview"),
+                responseType: "text",
+            })
+            .then((text) => {
+                if (cancelled) return;
+                if (text.includes("\0")) {
+                    setUnsupportedMessage(
+                        "二进制文件不支持在线预览，请下载查看",
+                    );
+                } else {
+                    setTextContent(text);
+                }
+            })
+            .catch((err: unknown) => {
+                if (cancelled) return;
+                if (err instanceof AppHttpError && err.status === 415) {
+                    setUnsupportedMessage(
+                        err.message || "该文件不支持在线预览，请下载查看",
+                    );
+                } else {
+                    setErrorMessage(
+                        err instanceof Error ? err.message : "加载文件预览失败",
+                    );
+                }
+            })
+            .finally(() => {
+                if (!cancelled) setLoading(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [file, isImage, projectId]);
+
+    if (!projectId || !file) return null;
+
+    if (isImage) {
+        return (
+            <ImageFilePreview
+                projectId={projectId}
+                file={file}
+                onClose={onClose}
+            />
+        );
+    }
+
+    const downloadPath = buildFileContentUrl(projectId, file.path, "download");
+    const triggerDownload = () => {
+        setDownloading(true);
+        setErrorMessage(null);
+        void http
+            .download({ path: downloadPath, filename: file.name })
+            .catch((err: unknown) => {
+                setErrorMessage(
+                    err instanceof Error ? err.message : "下载文件失败",
+                );
+            })
+            .finally(() => setDownloading(false));
+    };
+
+    return (
+        <Dialog
+            isOpen
+            width="min(760px, 92vw)"
+            maxHeight="82dvh"
+            onOpenChange={(open) => {
+                if (!open) onClose();
+            }}
+        >
+            <Layout
+                header={
+                    <DialogHeader
+                        title={file.name}
+                        subtitle={`${file.path} · ${formatStorageBytes(file.size_bytes)}`}
+                        onOpenChange={(open) => {
+                            if (!open) onClose();
+                        }}
+                    />
+                }
+                content={
+                    <LayoutContent isScrollable>
+                        <VStack gap={3} width="100%">
+                            {loading ? (
+                                <Center axis="both" padding={6}>
+                                    <Spinner label="正在加载文件内容…" />
+                                </Center>
+                            ) : unsupportedMessage ? (
+                                <Center axis="both" padding={4}>
+                                    <EmptyState
+                                        isCompact
+                                        icon={
+                                            <Icon
+                                                icon={DocumentIcon}
+                                                size="lg"
+                                            />
+                                        }
+                                        title="不支持在线预览"
+                                        description={unsupportedMessage}
+                                        actions={
+                                            <Button
+                                                label="下载文件"
+                                                variant="primary"
+                                                isLoading={downloading}
+                                                icon={
+                                                    <Icon
+                                                        icon={ArrowDownTrayIcon}
+                                                        size="sm"
+                                                    />
+                                                }
+                                                onClick={triggerDownload}
+                                            />
+                                        }
+                                    />
+                                </Center>
+                            ) : errorMessage ? (
+                                <Center axis="both" padding={4}>
+                                    <EmptyState
+                                        isCompact
+                                        icon={
+                                            <Icon
+                                                icon={ExclamationTriangleIcon}
+                                                size="lg"
+                                            />
+                                        }
+                                        title="无法加载预览"
+                                        description={errorMessage}
+                                    />
+                                </Center>
+                            ) : (
+                                <CodeBlock
+                                    code={textContent ?? ""}
+                                    language={inferCodeLanguage(file.name)}
+                                    width="100%"
+                                    container="section"
+                                    maxHeight="58dvh"
+                                    hasCopyButton
+                                    data-testid="project-file-preview-code"
+                                />
+                            )}
+                        </VStack>
+                    </LayoutContent>
+                }
+                footer={
+                    <LayoutFooter>
+                        <HStack gap={2} hAlign="between" width="100%">
+                            <Button
+                                label="下载文件"
+                                variant="secondary"
+                                isLoading={downloading}
+                                icon={
+                                    <Icon icon={ArrowDownTrayIcon} size="sm" />
+                                }
+                                onClick={triggerDownload}
+                            />
+                            <Button
+                                label="关闭"
+                                variant="primary"
+                                onClick={onClose}
+                            />
+                        </HStack>
+                    </LayoutFooter>
+                }
+            />
+        </Dialog>
+    );
+}

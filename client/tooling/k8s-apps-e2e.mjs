@@ -2722,9 +2722,576 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 console.log(
                     "K8s web-client Nginx /apps/<app_id>/... 通用流式 HTTP 通道与同源鉴权验收通过",
                 );
+
+                // 阶段三全链路真实 K8s 验收：Agent 聊天附件 + 项目文件 CRUD + .tar.gz 解压逐字节核对 + 全套安全负面用例
+                const createdProj = await admin.send(
+                    "AgentCloudProjectCreateReq",
+                    { name: "files-e2e" },
+                );
+                assert.equal(
+                    createdProj.ret,
+                    1,
+                    `创建云端项目失败: ${JSON.stringify(createdProj)}`,
+                );
+                const e2eProjectId = createdProj.project?.id;
+                assert.ok(
+                    e2eProjectId && e2eProjectId.startsWith("project/"),
+                    `项目 ID 无效: ${JSON.stringify(createdProj)}`,
+                );
+                const e2eStorageKey = e2eProjectId.slice("project/".length);
+                const encProj = encodeURIComponent(e2eProjectId);
+
+                try {
+                    // 1) 聊天附件：PNG 正常识别、SVG 伪装 .png 强制降级 file、超 2 MiB 图片 413、安全响应头与字节一致
+                    const png1x1 = Buffer.from(
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                        "base64",
+                    );
+                    const pngUp = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=attachment&filename=shot.png`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "image/png",
+                            "Content-Length": String(png1x1.length),
+                        },
+                        png1x1,
+                    );
+                    assert.equal(
+                        pngUp.statusCode,
+                        201,
+                        pngUp.buffer.toString("utf8"),
+                    );
+                    const pngMeta = JSON.parse(pngUp.buffer.toString("utf8"));
+                    assert.equal(pngMeta.kind, "image");
+                    assert.equal(pngMeta.mime_type, "image/png");
+                    assert.ok(pngMeta.path.startsWith(".skynet-attachments/"));
+
+                    const svgFake = Buffer.from(
+                        '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+                        "utf8",
+                    );
+                    const svgUp = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=attachment&filename=evil.png`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "image/png",
+                            "Content-Length": String(svgFake.length),
+                        },
+                        svgFake,
+                    );
+                    assert.equal(svgUp.statusCode, 201);
+                    const svgMeta = JSON.parse(svgUp.buffer.toString("utf8"));
+                    assert.equal(svgMeta.kind, "file");
+                    assert.equal(svgMeta.mime_type, "application/octet-stream");
+
+                    const hugePng = Buffer.concat([
+                        png1x1,
+                        Buffer.alloc(2 * 1024 * 1024 + 64, 0x41),
+                    ]);
+                    const hugeRes = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=attachment&filename=huge.png`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "image/png",
+                            "Content-Length": String(hugePng.length),
+                        },
+                        hugePng,
+                    );
+                    assert.equal(
+                        hugeRes.statusCode,
+                        413,
+                        `超 2 MiB 聊天图片应返 413: ${hugeRes.statusCode}`,
+                    );
+
+                    const pvImg = await rawWebHttp(
+                        `/apps/agent/files/content?project_id=${encProj}&path=${encodeURIComponent(pngMeta.path)}&mode=preview`,
+                        "GET",
+                        {
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    );
+                    assert.equal(pvImg.statusCode, 200);
+                    assert.equal(pvImg.headers["content-type"], "image/png");
+                    assert.equal(
+                        pvImg.headers["x-content-type-options"],
+                        "nosniff",
+                    );
+                    assert.equal(
+                        pvImg.headers["content-security-policy"],
+                        "sandbox",
+                    );
+                    assert.equal(
+                        pvImg.headers["cache-control"],
+                        "private, no-store",
+                    );
+                    assert.deepEqual(pvImg.buffer, png1x1);
+
+                    // 2) 项目文件 CRUD：新建目录/重名 409、原文件上传/重名 409/覆盖、文本预览、二进制 415、原生下载
+                    const mkBody = Buffer.from(
+                        JSON.stringify({ dir: "", name: "src" }),
+                        "utf8",
+                    );
+                    const mk1 = await rawWebHttp(
+                        `/apps/agent/files/mkdir?project_id=${encProj}`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "application/json",
+                            "Content-Length": String(mkBody.length),
+                        },
+                        mkBody,
+                    );
+                    assert.equal(mk1.statusCode, 201);
+                    const mkDup = await rawWebHttp(
+                        `/apps/agent/files/mkdir?project_id=${encProj}`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "application/json",
+                            "Content-Length": String(mkBody.length),
+                        },
+                        mkBody,
+                    );
+                    assert.equal(mkDup.statusCode, 409);
+
+                    const luaV1 = Buffer.from("return 'v1'\n", "utf8");
+                    const luaV2 = Buffer.from("return 'v2-updated'\n", "utf8");
+                    const upLua1 = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=project&dir=src&filename=main.lua&overwrite=0`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "text/plain",
+                            "Content-Length": String(luaV1.length),
+                        },
+                        luaV1,
+                    );
+                    assert.equal(upLua1.statusCode, 201);
+                    const upLuaConflict = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=project&dir=src&filename=main.lua&overwrite=0`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "text/plain",
+                            "Content-Length": String(luaV2.length),
+                        },
+                        luaV2,
+                    );
+                    assert.equal(upLuaConflict.statusCode, 409);
+                    const upLuaOverwrite = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=project&dir=src&filename=main.lua&overwrite=1`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "text/plain",
+                            "Content-Length": String(luaV2.length),
+                        },
+                        luaV2,
+                    );
+                    assert.equal(upLuaOverwrite.statusCode, 201);
+
+                    const binBytes = Buffer.from([
+                        0x00, 0x01, 0x02, 0xff, 0xfe, 0x42, 0x99,
+                    ]);
+                    const upBin = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=project&dir=&filename=bin.dat&overwrite=0`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(binBytes.length),
+                        },
+                        binBytes,
+                    );
+                    assert.equal(upBin.statusCode, 201);
+
+                    const pvTxt = await rawWebHttp(
+                        `/apps/agent/files/content?project_id=${encProj}&path=src%2Fmain.lua&mode=preview`,
+                        "GET",
+                        {
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    );
+                    assert.equal(pvTxt.statusCode, 200);
+                    assert.deepEqual(pvTxt.buffer, luaV2);
+
+                    const pvBin = await rawWebHttp(
+                        `/apps/agent/files/content?project_id=${encProj}&path=bin.dat&mode=preview`,
+                        "GET",
+                        {
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    );
+                    assert.equal(
+                        pvBin.statusCode,
+                        415,
+                        "二进制文件在线预览应返 415",
+                    );
+
+                    const dlBin = await rawWebHttp(
+                        `/apps/agent/files/content?project_id=${encProj}&path=bin.dat&mode=download`,
+                        "GET",
+                        {
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    );
+                    assert.equal(dlBin.statusCode, 200);
+                    assert.equal(
+                        dlBin.headers["content-length"],
+                        String(binBytes.length),
+                    );
+                    assert.deepEqual(dlBin.buffer, binBytes);
+
+                    // 3) 符号链接越界拦截 + 真实 .tar.gz 流式导出并逐字节核对解压结果
+                    const activeAgentPod = await getAppPod("agent");
+                    assert.ok(activeAgentPod);
+                    const encodedUserId = Buffer.from(
+                        admin.userId,
+                        "utf8",
+                    ).toString("hex");
+                    const podProjDir = `/work/${encodedUserId}/projects-by-id/${e2eStorageKey}`;
+                    await kctl(
+                        "-n",
+                        appsNs,
+                        "exec",
+                        activeAgentPod,
+                        "--",
+                        "sh",
+                        "-c",
+                        `ln -sf /etc/passwd "${podProjDir}/escape.txt" && ln -sfn /etc "${podProjDir}/escape_dir"`,
+                    );
+                    try {
+                        const listRoot = await rawWebHttp(
+                            `/apps/agent/files?project_id=${encProj}&path=`,
+                            "GET",
+                            {
+                                Cookie: webCookie,
+                                "Sec-Fetch-Site": "same-origin",
+                            },
+                        );
+                        assert.equal(listRoot.statusCode, 200);
+                        const listData = JSON.parse(
+                            listRoot.buffer.toString("utf8"),
+                        );
+                        const byName = Object.fromEntries(
+                            listData.entries.map((e) => [e.name, e]),
+                        );
+                        assert.equal(byName.src?.kind, "dir");
+                        assert.equal(byName["bin.dat"]?.kind, "file");
+                        assert.equal(byName["escape.txt"]?.kind, "link");
+                        assert.equal(byName.escape_dir?.kind, "link");
+
+                        assert.equal(
+                            (
+                                await rawWebHttp(
+                                    `/apps/agent/files?project_id=${encProj}&path=escape_dir`,
+                                    "GET",
+                                    {
+                                        Cookie: webCookie,
+                                        "Sec-Fetch-Site": "same-origin",
+                                    },
+                                )
+                            ).statusCode,
+                            403,
+                            "符号链接目录列举应返 403",
+                        );
+                        assert.equal(
+                            (
+                                await rawWebHttp(
+                                    `/apps/agent/files/content?project_id=${encProj}&path=escape.txt&mode=download`,
+                                    "GET",
+                                    {
+                                        Cookie: webCookie,
+                                        "Sec-Fetch-Site": "same-origin",
+                                    },
+                                )
+                            ).statusCode,
+                            403,
+                            "符号链接文件读取应返 403",
+                        );
+                        assert.equal(
+                            (
+                                await rawWebHttp(
+                                    `/apps/agent/files/content?project_id=${encProj}&path=..%2Fetc%2Fpasswd&mode=download`,
+                                    "GET",
+                                    {
+                                        Cookie: webCookie,
+                                        "Sec-Fetch-Site": "same-origin",
+                                    },
+                                )
+                            ).statusCode,
+                            400,
+                            "越界 ../ 路径应返 400",
+                        );
+
+                        const archiveRes = await rawWebHttp(
+                            `/apps/agent/files/archive?project_id=${encProj}&path=`,
+                            "GET",
+                            {
+                                Cookie: webCookie,
+                                "Sec-Fetch-Site": "same-origin",
+                            },
+                        );
+                        assert.equal(
+                            archiveRes.statusCode,
+                            200,
+                            archiveRes.buffer.toString("utf8"),
+                        );
+                        assert.equal(
+                            archiveRes.headers["content-type"],
+                            "application/gzip",
+                        );
+                        assert.equal(
+                            archiveRes.headers["content-security-policy"],
+                            "sandbox",
+                        );
+                        const tmpExtract = await mkdtemp(
+                            join(tmpdir(), "skynet-e2e-tar-"),
+                        );
+                        try {
+                            const tgzPath = join(tmpExtract, "out.tar.gz");
+                            const destDir = join(tmpExtract, "extracted");
+                            await mkdir(destDir, { recursive: true });
+                            await writeFile(tgzPath, archiveRes.buffer);
+                            await run("tar", ["-xzf", tgzPath, "-C", destDir]);
+                            assert.deepEqual(
+                                await readFile(
+                                    join(destDir, "src", "main.lua"),
+                                ),
+                                luaV2,
+                            );
+                            assert.deepEqual(
+                                await readFile(join(destDir, "bin.dat")),
+                                binBytes,
+                            );
+                            await assert.rejects(() =>
+                                readFile(join(destDir, "escape.txt")),
+                            );
+                            await assert.rejects(() =>
+                                readFile(join(destDir, "escape_dir", "passwd")),
+                            );
+                        } finally {
+                            await rm(tmpExtract, {
+                                recursive: true,
+                                force: true,
+                            });
+                        }
+                    } finally {
+                        await kctl(
+                            "-n",
+                            appsNs,
+                            "exec",
+                            activeAgentPod,
+                            "--",
+                            "sh",
+                            "-c",
+                            `rm -f "${podProjDir}/escape.txt" "${podProjDir}/escape_dir"`,
+                        );
+                    }
+
+                    // 4) 软配额 413、Transfer-Encoding: chunked 上传 411、删非空目录 409 与删空目录 200
+                    assert.equal(
+                        (
+                            await admin.send("AgentStoragePolicySetReq", {
+                                limit_mib: 1,
+                            })
+                        ).ret,
+                        1,
+                    );
+                    try {
+                        const overQuotaBuf = Buffer.alloc(1200 * 1024, 0x51);
+                        const quotaRes = await rawWebHttp(
+                            `/apps/agent/files/upload?project_id=${encProj}&scope=project&dir=&filename=too-big.bin&overwrite=0`,
+                            "POST",
+                            {
+                                Origin: `http://${mainHost}`,
+                                Cookie: webCookie,
+                                "Sec-Fetch-Site": "same-origin",
+                                "X-Skynet-Auth": "1",
+                                "Content-Type": "application/octet-stream",
+                                "Content-Length": String(overQuotaBuf.length),
+                            },
+                            overQuotaBuf,
+                        );
+                        assert.equal(
+                            quotaRes.statusCode,
+                            413,
+                            `超个人软配额应返 413: ${quotaRes.statusCode}`,
+                        );
+                    } finally {
+                        assert.equal(
+                            (
+                                await admin.send("AgentStoragePolicySetReq", {
+                                    use_default: true,
+                                })
+                            ).ret,
+                            1,
+                        );
+                    }
+
+                    const chunked411 = await rawWebHttp(
+                        `/apps/agent/files/upload?project_id=${encProj}&scope=project&dir=&filename=chunked.txt&overwrite=0`,
+                        "POST",
+                        {
+                            Origin: `http://${mainHost}`,
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Skynet-Auth": "1",
+                            "Transfer-Encoding": "chunked",
+                        },
+                        Buffer.from("chunked-body"),
+                    );
+                    assert.equal(
+                        chunked411.statusCode,
+                        411,
+                        "分块上传缺 Content-Length 应返 411",
+                    );
+
+                    assert.equal(
+                        (
+                            await rawWebHttp(
+                                `/apps/agent/files?project_id=${encProj}&path=src`,
+                                "DELETE",
+                                {
+                                    Origin: `http://${mainHost}`,
+                                    Cookie: webCookie,
+                                    "Sec-Fetch-Site": "same-origin",
+                                    "X-Skynet-Auth": "1",
+                                },
+                            )
+                        ).statusCode,
+                        409,
+                        "删除非空目录应返 409",
+                    );
+                    assert.equal(
+                        (
+                            await rawWebHttp(
+                                `/apps/agent/files?project_id=${encProj}&path=src%2Fmain.lua`,
+                                "DELETE",
+                                {
+                                    Origin: `http://${mainHost}`,
+                                    Cookie: webCookie,
+                                    "Sec-Fetch-Site": "same-origin",
+                                    "X-Skynet-Auth": "1",
+                                },
+                            )
+                        ).statusCode,
+                        200,
+                    );
+                    assert.equal(
+                        (
+                            await rawWebHttp(
+                                `/apps/agent/files?project_id=${encProj}&path=src`,
+                                "DELETE",
+                                {
+                                    Origin: `http://${mainHost}`,
+                                    Cookie: webCookie,
+                                    "Sec-Fetch-Site": "same-origin",
+                                    "X-Skynet-Auth": "1",
+                                },
+                            )
+                        ).statusCode,
+                        200,
+                    );
+
+                    // 5) 上传中途断连后 .skynet-tmp 零残留
+                    await new Promise((resolveAbort) => {
+                        const req = httpRequest({
+                            hostname: "127.0.0.1",
+                            port: webPort,
+                            path: `/apps/agent/files/upload?project_id=${encProj}&scope=project&dir=&filename=aborted.bin&overwrite=0`,
+                            method: "POST",
+                            headers: {
+                                Host: mainHost,
+                                Origin: `http://${mainHost}`,
+                                Cookie: webCookie,
+                                "Sec-Fetch-Site": "same-origin",
+                                "X-Skynet-Auth": "1",
+                                "Content-Type": "application/octet-stream",
+                                "Content-Length": String(1024 * 1024),
+                            },
+                        });
+                        req.on("error", () => resolveAbort());
+                        req.write(Buffer.alloc(4096, 0x33));
+                        setTimeout(() => {
+                            req.destroy();
+                            resolveAbort();
+                        }, 150);
+                    });
+                    await until(async () => {
+                        const out = (
+                            await kctl(
+                                "-n",
+                                appsNs,
+                                "exec",
+                                activeAgentPod,
+                                "--",
+                                "sh",
+                                "-c",
+                                "ls -A /work/.skynet-tmp 2>/dev/null || true",
+                            )
+                        ).stdout.trim();
+                        return out === "";
+                    }, "中断上传后 /work/.skynet-tmp 零残留");
+
+                    console.log(
+                        "K8s Agent 聊天附件、项目文件 CRUD、.tar.gz 导出与全套安全边界验收通过",
+                    );
+                } finally {
+                    await admin.send("AgentProjectDeleteReq", {
+                        project_id: e2eProjectId,
+                        session_count: 0,
+                    });
+                }
             } finally {
                 webWs.close();
             }
+            // 6) WebSocket 断开（离线会话）调用 /apps/agent/files 必须返回 401
+            await until(async () => {
+                const offlineRes = await rawWebHttp(
+                    "/apps/agent/files?project_id=project%2F00000000000000000000000000000000&path=",
+                    "GET",
+                    {
+                        Cookie: webCookie,
+                        "Sec-Fetch-Site": "same-origin",
+                    },
+                );
+                return offlineRes.statusCode === 401;
+            }, "离线会话访问 /apps/agent/files 返回 401");
         }
 
         // web-echo-e2e 已清理过测试槽，重新部署一次用于验证撤权吊销与彻底下架联动清理
@@ -2802,6 +3369,48 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
             1,
         );
         const removeSession = await openAndRedeem();
+        // Echo 测试子域会话仅允许访问 echo，越界访问 /apps/agent/... 必须返回 403
+        {
+            const testWs = new WebSocket(`ws://127.0.0.1:${webPort}/agent`, {
+                headers: {
+                    Host: removeSession.host,
+                    Origin: `http://${removeSession.host}`,
+                    "Sec-Fetch-Site": "same-origin",
+                    Cookie: removeSession.cookie,
+                },
+            });
+            await once(testWs, "open");
+            try {
+                const crossAppRes = await new Promise((resolve, reject) => {
+                    const req = httpRequest(
+                        {
+                            hostname: "127.0.0.1",
+                            port: webPort,
+                            path: "/apps/agent/files?project_id=project%2F00000000000000000000000000000000&path=",
+                            method: "GET",
+                            headers: {
+                                Host: removeSession.host,
+                                Cookie: removeSession.cookie,
+                                "Sec-Fetch-Site": "same-origin",
+                            },
+                        },
+                        (res) => {
+                            res.resume();
+                            res.on("end", () => resolve(res.statusCode ?? 0));
+                        },
+                    );
+                    req.on("error", reject);
+                    req.end();
+                });
+                assert.equal(
+                    crossAppRes,
+                    403,
+                    `Echo 测试会话越界访问 /apps/agent/files 应返 403，实际=${crossAppRes}`,
+                );
+            } finally {
+                testWs.close();
+            }
+        }
         assert.equal(
             (await admin.send("AppCenterRemoveReq", { app_id: "echo" })).ret,
             1,

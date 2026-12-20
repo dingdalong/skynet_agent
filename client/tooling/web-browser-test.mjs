@@ -330,6 +330,171 @@ try {
                 timeout: 10_000,
             });
 
+            // 阶段三浏览器实测：打开项目文件抽屉（遵守 LC-051 等有限过渡动画完成）→ 新建目录 → 上传与代码预览 → 前置重名确认覆盖 → 导出 .tar.gz → 删非空报错与删空目录。
+            const waitAgentAnimations = async () => {
+                await agentFrame.evaluate(async () => {
+                    const anims = document
+                        .getAnimations()
+                        .filter(
+                            (anim) =>
+                                anim.effect?.getTiming().iterations !==
+                                Infinity,
+                        );
+                    await Promise.allSettled(
+                        anims.map((anim) => anim.finished),
+                    );
+                });
+            };
+            await appFrame
+                .getByRole("button", { name: "项目文件", exact: true })
+                .click();
+            const drawerBody = appFrame.locator(
+                '[data-project-files-drawer="true"]',
+            );
+            await drawerBody.waitFor({ timeout: 10_000 });
+            await waitAgentAnimations();
+            await appFrame
+                .getByRole("button", { name: "新建目录", exact: true })
+                .click();
+            await waitAgentAnimations();
+            await appFrame
+                .getByRole("textbox", { name: "目录名称", exact: true })
+                .fill("docs");
+            await appFrame
+                .getByRole("button", { name: "创建", exact: true })
+                .click();
+            await appFrame
+                .getByRole("button", { name: "docs", exact: true })
+                .waitFor({ timeout: 10_000 });
+            await appFrame
+                .getByRole("button", { name: "docs", exact: true })
+                .click();
+            await appFrame
+                .getByText("当前目录为空", { exact: true })
+                .waitFor({ timeout: 10_000 });
+
+            const projectFileInput = drawerBody.locator('input[type="file"]');
+            await projectFileInput.setInputFiles({
+                name: "notes.txt",
+                mimeType: "text/plain",
+                buffer: Buffer.from("hello-v1\n", "utf8"),
+            });
+            await appFrame
+                .getByRole("button", { name: "notes.txt", exact: true })
+                .waitFor({ timeout: 10_000 });
+
+            // 预览代码弹窗
+            await appFrame
+                .getByRole("button", { name: "notes.txt", exact: true })
+                .click();
+            await waitAgentAnimations();
+            await appFrame
+                .getByText("hello-v1", { exact: false })
+                .first()
+                .waitFor({ timeout: 10_000 });
+            await appFrame
+                .getByRole("dialog", { name: "notes.txt" })
+                .getByRole("button", { name: "关闭", exact: true })
+                .last()
+                .click();
+            await waitAgentAnimations();
+
+            // 前置重名检查：再次选择同名 notes.txt 应先弹 AlertDialog 选「覆盖」再覆盖上传
+            await projectFileInput.setInputFiles({
+                name: "notes.txt",
+                mimeType: "text/plain",
+                buffer: Buffer.from("hello-v2-overwrite\n", "utf8"),
+            });
+            await appFrame
+                .getByText("检测到同名文件", { exact: true })
+                .waitFor({ timeout: 10_000 });
+            await waitAgentAnimations();
+            await appFrame
+                .getByRole("button", { name: "覆盖", exact: true })
+                .click();
+            await appFrame
+                .getByText("上传完成", { exact: true })
+                .waitFor({ timeout: 10_000 });
+            await appFrame
+                .getByRole("button", { name: "notes.txt", exact: true })
+                .click();
+            await waitAgentAnimations();
+            await appFrame
+                .getByText("hello-v2-overwrite", { exact: false })
+                .first()
+                .waitFor({ timeout: 10_000 });
+            await appFrame
+                .getByRole("dialog", { name: "notes.txt" })
+                .getByRole("button", { name: "关闭", exact: true })
+                .last()
+                .click();
+            await waitAgentAnimations();
+
+            // 导出 .tar.gz 触发浏览器原生下载
+            const archiveDownloadPromise = page.waitForEvent("download");
+            await appFrame
+                .getByRole("button", { name: "导出 .tar.gz", exact: true })
+                .click();
+            const archiveDownload = await archiveDownloadPromise;
+            assert.equal(archiveDownload.suggestedFilename(), "docs.tar.gz");
+            assert.equal(gateway.agentHttpLog.archives.length, 1);
+
+            // 返回根目录，先删非空目录验证 409 提示，再删文件后删空目录
+            await appFrame.getByText("根目录", { exact: true }).first().click();
+            await appFrame
+                .getByRole("button", { name: "docs", exact: true })
+                .waitFor({ timeout: 10_000 });
+            await appFrame
+                .getByRole("button", { name: "删除目录 docs", exact: true })
+                .click();
+            await waitAgentAnimations();
+            await appFrame
+                .getByRole("button", { name: "删除", exact: true })
+                .click();
+            await appFrame
+                .getByText("目录非空，请先删除目录内文件", { exact: false })
+                .waitFor({ timeout: 10_000 });
+
+            await appFrame
+                .getByRole("button", { name: "docs", exact: true })
+                .click();
+            await appFrame
+                .getByRole("button", {
+                    name: "删除文件 notes.txt",
+                    exact: true,
+                })
+                .waitFor({ timeout: 10_000 });
+            await appFrame
+                .getByRole("button", {
+                    name: "删除文件 notes.txt",
+                    exact: true,
+                })
+                .click();
+            await waitAgentAnimations();
+            await appFrame
+                .getByRole("button", { name: "删除", exact: true })
+                .click();
+            await appFrame
+                .getByText("当前目录为空", { exact: true })
+                .waitFor({ timeout: 10_000 });
+
+            await appFrame.getByText("根目录", { exact: true }).first().click();
+            await appFrame
+                .getByRole("button", { name: "删除目录 docs", exact: true })
+                .waitFor({ timeout: 10_000 });
+            await appFrame
+                .getByRole("button", { name: "删除目录 docs", exact: true })
+                .click();
+            await waitAgentAnimations();
+            await appFrame
+                .getByRole("button", { name: "删除", exact: true })
+                .click();
+            await appFrame
+                .getByRole("button", { name: "docs", exact: true })
+                .waitFor({ state: "detached", timeout: 10_000 });
+            await page.keyboard.press("Escape");
+            await waitAgentAnimations();
+
             const other = await context.newPage();
             watch(other);
             await other.goto(url);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "agent_runtime.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -12,6 +13,17 @@
 static atomic_ulong temp_sequence = 0;
 void ar_free(void *buffer) { free(buffer); }
 char *ar_realpath(const char *path) { return realpath(path, NULL); }
+static int openat_dir_nofollow(int parent, const char *name, int flags) {
+    int fd = openat(parent, name, flags | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOTDIR) {
+        struct stat st;
+        if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode))
+            errno = ELOOP;
+        else
+            errno = ENOTDIR;
+    }
+    return fd;
+}
 /* Walk each parent through descriptors so a swapped symlink cannot redirect file access. */
 static int parent_directory(const char *path, char **storage, char **name) {
     if (path[0] != '/') {
@@ -30,7 +42,7 @@ static int parent_directory(const char *path, char **storage, char **name) {
     char *part = *storage, *slash;
     while (fd >= 0 && (slash = strchr(part, '/'))) {
         *slash = '\0';
-        int next = openat(fd, part, directory_flags | O_NOFOLLOW);
+        int next = openat_dir_nofollow(fd, part, directory_flags);
         int saved = errno;
         close(fd);
         fd = next;
@@ -104,7 +116,7 @@ static int open_rel_dir_in_root(const char *root, const char *rel_dir) {
             errno = EINVAL;
             return -1;
         }
-        int next = openat(fd, part, directory_flags | O_NOFOLLOW);
+        int next = openat_dir_nofollow(fd, part, directory_flags);
         int saved = errno;
         close(fd);
         fd = next;
@@ -125,6 +137,161 @@ static int open_rel_dir_in_root(const char *root, const char *rel_dir) {
     if (fd < 0)
         errno = saved;
     return fd;
+}
+
+int ar_open_dir_in_root(const char *root, const char *rel_dir) {
+    if (!root || root[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!rel_dir || !*rel_dir) {
+        return open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (rel_dir[0] == '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    char *dir_part = NULL, *leaf = NULL;
+    const char *slash = strrchr(rel_dir, '/');
+    if (!slash) {
+        if (!valid_single_name(rel_dir)) {
+            errno = EINVAL;
+            return -1;
+        }
+        int parent = open_rel_dir_in_root(root, "");
+        if (parent < 0)
+            return -1;
+        int fd = openat_dir_nofollow(parent, rel_dir, O_RDONLY);
+        int saved = errno;
+        close(parent);
+        if (fd < 0)
+            errno = saved;
+        return fd;
+    }
+    if (slash == rel_dir || !valid_single_name(slash + 1)) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t dlen = (size_t)(slash - rel_dir);
+    dir_part = malloc(dlen + 1);
+    if (!dir_part)
+        return -1;
+    memcpy(dir_part, rel_dir, dlen);
+    dir_part[dlen] = '\0';
+    leaf = (char *)(slash + 1);
+    int parent = open_rel_dir_in_root(root, dir_part);
+    int saved = errno;
+    free(dir_part);
+    if (parent < 0) {
+        errno = saved;
+        return -1;
+    }
+    int fd = openat_dir_nofollow(parent, leaf, O_RDONLY);
+    saved = errno;
+    close(parent);
+    if (fd < 0)
+        errno = saved;
+    return fd;
+}
+
+void ar_free_dir_entries(ar_dir_entry *entries, size_t count) {
+    if (!entries)
+        return;
+    for (size_t i = 0; i < count; ++i)
+        free(entries[i].name);
+    free(entries);
+}
+
+int ar_list_dir_in_root(const char *root, const char *rel_dir, size_t max_entries,
+                        ar_dir_entry **entries_out, size_t *count_out, int *truncated_out) {
+    if (!entries_out || !count_out || max_entries == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    *entries_out = NULL;
+    *count_out = 0;
+    if (truncated_out)
+        *truncated_out = 0;
+    int fd = ar_open_dir_in_root(root, rel_dir);
+    if (fd < 0)
+        return -1;
+    DIR *dp = fdopendir(fd);
+    if (!dp) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    int dfd = dirfd(dp);
+    ar_dir_entry *list = NULL;
+    size_t count = 0, cap = 0;
+    int truncated = 0;
+    int code = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dp);
+        if (!ent) {
+            if (errno != 0)
+                code = errno;
+            break;
+        }
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        if (count >= max_entries) {
+            truncated = 1;
+            break;
+        }
+        struct stat st;
+        if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (errno == ENOENT)
+                continue;
+            code = errno;
+            break;
+        }
+        if (count == cap) {
+            size_t next_cap = cap ? cap * 2 : 32;
+            if (next_cap > max_entries)
+                next_cap = max_entries;
+            ar_dir_entry *grown = realloc(list, next_cap * sizeof(*list));
+            if (!grown) {
+                code = ENOMEM;
+                break;
+            }
+            list = grown;
+            cap = next_cap;
+        }
+        char *name_copy = strdup(ent->d_name);
+        if (!name_copy) {
+            code = ENOMEM;
+            break;
+        }
+        char kind = 'o';
+        uint64_t size_bytes = 0;
+        if (S_ISLNK(st.st_mode)) {
+            kind = 'l';
+        } else if (S_ISDIR(st.st_mode)) {
+            kind = 'd';
+        } else if (S_ISREG(st.st_mode)) {
+            kind = 'f';
+            size_bytes = st.st_size >= 0 ? (uint64_t)st.st_size : 0;
+        }
+        list[count].name = name_copy;
+        list[count].kind = kind;
+        list[count].size_bytes = size_bytes;
+        list[count].mtime = (int64_t)st.st_mtime;
+        count += 1;
+    }
+    closedir(dp);
+    if (code) {
+        ar_free_dir_entries(list, count);
+        errno = code;
+        return -1;
+    }
+    *entries_out = list;
+    *count_out = count;
+    if (truncated_out)
+        *truncated_out = truncated;
+    return 0;
 }
 
 static int split_rel_path(const char *rel_path, char **dir_out, char **leaf_out) {

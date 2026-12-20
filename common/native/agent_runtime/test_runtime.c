@@ -134,6 +134,48 @@ int main(int argc, char **argv) {
         CHECK(ar_open_read_in_root(proj, "sub/leaf-link", &rsize) == -1);
         CHECK(ar_commit_file_in_root(tmp_file, proj, "sub", "leaf-link", 0) == -1);
         CHECK(ar_remove_in_root(proj, "sub/leaf-link") == -1);
+
+        /* list_dir_in_root: 识别目录/普通文件/符号链接，支持截断标记并拒绝符号链接目录与越界路径。 */
+        {
+            ar_dir_entry *entries = NULL;
+            size_t count = 0;
+            int truncated = 0;
+            CHECK(!ar_list_dir_in_root(proj, "", 100, &entries, &count, &truncated));
+            CHECK(count == 3 && truncated == 0);
+            int saw_att = 0, saw_sub = 0, saw_link = 0;
+            for (size_t i = 0; i < count; ++i) {
+                if (strcmp(entries[i].name, ".skynet-attachments") == 0) {
+                    CHECK(entries[i].kind == 'd');
+                    saw_att = 1;
+                } else if (strcmp(entries[i].name, "sub") == 0) {
+                    CHECK(entries[i].kind == 'd');
+                    saw_sub = 1;
+                } else if (strcmp(entries[i].name, "escape-dir") == 0) {
+                    CHECK(entries[i].kind == 'l');
+                    saw_link = 1;
+                }
+            }
+            CHECK(saw_att && saw_sub && saw_link);
+            ar_free_dir_entries(entries, count);
+
+            /* 截断上限测试。 */
+            CHECK(!ar_list_dir_in_root(proj, "", 2, &entries, &count, &truncated));
+            CHECK(count == 2 && truncated == 1);
+            ar_free_dir_entries(entries, count);
+
+            /* 子目录包含普通文件与符号链接。 */
+            CHECK(!ar_list_dir_in_root(proj, ".skynet-attachments", 10, &entries, &count, &truncated));
+            CHECK(count == 1 && truncated == 0 && strcmp(entries[0].name, "a1-note.txt") == 0 &&
+                  entries[0].kind == 'f' && entries[0].size_bytes == 6);
+            ar_free_dir_entries(entries, count);
+
+            /* 拒绝打开符号链接目录与 .. 路径。 */
+            errno = 0;
+            CHECK(ar_list_dir_in_root(proj, "escape-dir", 10, &entries, &count, &truncated) == -1 &&
+                  (errno == ELOOP || errno == ENOTDIR));
+            CHECK(ar_list_dir_in_root(proj, "../outside", 10, &entries, &count, &truncated) == -1);
+        }
+
         unlink(sym_leaf);
         unlink(sym_dir);
         unlink(tmp_file);

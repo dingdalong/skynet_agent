@@ -10,6 +10,14 @@ local MAX_CHAT_ATTACHMENTS = 6
 local MAX_CHAT_IMAGES = 4
 local MAX_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024
 local MAX_PREVIEW_TEXT_BYTES = 256 * 1024
+local MAX_LIST_ENTRIES = 1000
+local MAX_JSON_BODY_BYTES = 16 * 1024
+local MAX_ARCHIVE_FILES = 10000
+local MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+local ARCHIVE_SCAN_STEP_ENTRIES = 64
+local ARCHIVE_READ_MAX_OUTPUT_BYTES = 256 * 1024
+local ARCHIVE_READ_MAX_INPUT_BYTES = 512 * 1024
+local ARCHIVE_READ_MAX_ENTRIES = 64
 local READ_CHUNK_BYTES = 256 * 1024
 local IDLE_TIMEOUT_TICKS = 3000
 local IDLE_CHECK_INTERVAL_TICKS = 500
@@ -24,6 +32,9 @@ local FilesHttp = {
     MAX_CHAT_IMAGES = MAX_CHAT_IMAGES,
     MAX_PREVIEW_IMAGE_BYTES = MAX_PREVIEW_IMAGE_BYTES,
     MAX_PREVIEW_TEXT_BYTES = MAX_PREVIEW_TEXT_BYTES,
+    MAX_LIST_ENTRIES = MAX_LIST_ENTRIES,
+    MAX_ARCHIVE_FILES = MAX_ARCHIVE_FILES,
+    MAX_ARCHIVE_BYTES = MAX_ARCHIVE_BYTES,
     READ_CHUNK_BYTES = READ_CHUNK_BYTES,
     IDLE_TIMEOUT_TICKS = IDLE_TIMEOUT_TICKS,
     ATTACHMENTS_DIR = ATTACHMENTS_DIR,
@@ -250,6 +261,10 @@ local function cleanup_stream_resources(stream)
     if stream.reader then
         pcall(stream.reader.close, stream.reader)
         stream.reader = nil
+    end
+    if stream.writer then
+        pcall(stream.writer.close, stream.writer)
+        stream.writer = nil
     end
 end
 
@@ -641,6 +656,235 @@ local function handle_delete(service, context, identity, query)
     end)
 end
 
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param query table<string, string>
+---@return table
+local function handle_list(service, context, identity, query)
+    local filesystem = require("agent_filesystem")
+    local Projects = require("agent.projects")
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local rel_dir = normalize_rel_path(query.path or "", true)
+    if not rel_dir then
+        return json_error(400, "目录路径无效")
+    end
+    return service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return json_error(err_status or 503, err_msg or "应用服务暂不可用")
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj then
+            return json_error(404, "项目不存在或已删除")
+        end
+        local listed, _, fs_code = filesystem.list_dir_in_root(project_root, rel_dir, FilesHttp.MAX_LIST_ENTRIES)
+        if not listed then
+            local st, msg = map_fs_error(fs_code)
+            return json_error(st, msg)
+        end
+        local entries = {}
+        for _, raw in ipairs(listed.entries or {}) do
+            local entry_path = rel_dir ~= "" and (rel_dir .. "/" .. raw.name) or raw.name
+            entries[#entries + 1] = {
+                name = raw.name,
+                path = entry_path,
+                kind = raw.kind,
+                size_bytes = raw.size_bytes or 0,
+                mtime = raw.mtime or 0,
+            }
+        end
+        table.sort(entries, function(a, b)
+            local a_dir = a.kind == "dir"
+            local b_dir = b.kind == "dir"
+            if a_dir ~= b_dir then
+                return a_dir
+            end
+            local al, bl = a.name:lower(), b.name:lower()
+            if al ~= bl then
+                return al < bl
+            end
+            return a.name < b.name
+        end)
+        return json_response(200, {
+            project_id = item.id,
+            path = rel_dir,
+            entries = entries,
+            truncated = listed.truncated == true,
+        })
+    end)
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param stream_id string
+---@param meta table
+---@param query table<string, string>
+---@return table
+local function open_mkdir(service, context, identity, stream_id, meta, query)
+    local Projects = require("agent.projects")
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local expected_length = math.tointeger(meta.content_length) or 0
+    if expected_length < 0 then
+        return json_error(400, "无效的请求大小")
+    end
+    if expected_length > MAX_JSON_BODY_BYTES then
+        return json_error(413, "新建目录请求体过大")
+    end
+    return service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return json_error(err_status or 503, err_msg or "应用服务暂不可用")
+        end
+        local ok_proj, _, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj then
+            return json_error(404, "项目不存在或已删除")
+        end
+        register_stream(service, app, {
+            id = stream_id,
+            kind = "json_mkdir",
+            user_id = identity.user_id,
+            username = identity.username,
+            project_id = item.id,
+            storage_key = item.storage_key,
+            chunks = {},
+            bytes = 0,
+        })
+        return { mode = "upload" }
+    end)
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param stream_id string
+---@param query table<string, string>
+---@return table
+local function open_archive(service, context, identity, stream_id, query)
+    local archive = require("agent_archive")
+    local Projects = require("agent.projects")
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local rel_dir = normalize_rel_path(query.path or "", true)
+    if not rel_dir then
+        return json_error(400, "导出目录路径无效")
+    end
+
+    -- 阶段 1（短锁）：校验项目并拿到目录快照。
+    local prep = service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return { err = json_error(err_status or 503, err_msg or "应用服务暂不可用") }
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj then
+            return { err = json_error(404, "项目不存在或已删除") }
+        end
+        return {
+            project_id = item.id,
+            storage_key = item.storage_key,
+            project_root = project_root,
+            display_name = item.display_name,
+        }
+    end)
+    if prep.err then
+        return prep.err
+    end
+
+    -- 阶段 2（完全锁外）：按每批 64 项增量扫描并步间 yield，超限直接返回 413。
+    local scanner, _, open_code = archive.open_tree_scanner(
+        prep.project_root,
+        rel_dir,
+        FilesHttp.MAX_ARCHIVE_FILES,
+        FilesHttp.MAX_ARCHIVE_BYTES
+    )
+    if not scanner then
+        local st, msg = map_fs_error(open_code)
+        return json_error(st, msg)
+    end
+    while true do
+        if not service.available then
+            pcall(scanner.close, scanner)
+            return json_error(503, "应用服务已下线")
+        end
+        local state, _, step_code = scanner:step(ARCHIVE_SCAN_STEP_ENTRIES)
+        if not state then
+            pcall(scanner.close, scanner)
+            if step_code == "TOO_MANY_FILES" then
+                return json_error(413, "导出目录文件数量超过上限（最多 10000 个文件）")
+            end
+            if step_code == "TOO_LARGE" then
+                return json_error(413, "导出目录总大小超过上限（最大 256 MiB）")
+            end
+            local st, msg = map_fs_error(step_code)
+            return json_error(st, msg)
+        end
+        if state.done then
+            break
+        end
+        skynet.yield()
+    end
+    pcall(scanner.close, scanner)
+
+    -- 阶段 3（短锁）：复核项目仍存在并打开增量 .tar.gz 写入器登记在途流。
+    return service:_run_locked(identity.user_id, function()
+        if not service.available then
+            return json_error(503, "应用服务已下线")
+        end
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return json_error(err_status or 503, err_msg or "应用服务暂不可用")
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj or item.storage_key ~= prep.storage_key then
+            return json_error(404, "项目已删除，导出已取消")
+        end
+        local writer, _, writer_code = archive.open_tar_gz_writer(project_root, rel_dir, {
+            max_files = FilesHttp.MAX_ARCHIVE_FILES,
+            max_total_bytes = FilesHttp.MAX_ARCHIVE_BYTES,
+        })
+        if not writer then
+            local st, msg = map_fs_error(writer_code)
+            return json_error(st, msg)
+        end
+        local base_name
+        if rel_dir ~= "" then
+            base_name = rel_dir:match("([^/]+)$") or "archive"
+        else
+            base_name = sanitize_attachment_name(item.display_name or "project")
+        end
+        local archive_filename = base_name .. ".tar.gz"
+        register_stream(service, app, {
+            id = stream_id,
+            kind = "archive",
+            user_id = identity.user_id,
+            username = identity.username,
+            project_id = item.id,
+            writer = writer,
+        })
+        return {
+            mode = "download",
+            status = 200,
+            headers = {
+                ["content-type"] = "application/gzip",
+                ["content-disposition"] = build_content_disposition(archive_filename),
+                ["x-content-type-options"] = "nosniff",
+                ["cache-control"] = "private, no-store",
+                ["content-security-policy"] = "sandbox",
+            },
+        }
+    end)
+end
+
 ---处理 Gateway 转发的统一文件 HTTP 开启请求。
 ---@param service agent.Service
 ---@param context base.CommandContext
@@ -657,11 +901,20 @@ function FilesHttp.open(service, context, identity, stream_id, meta)
         return json_error(400, "请求查询参数编码无效")
     end
     local method, path = meta.method, meta.path
+    if method == "GET" and path == "/files" then
+        return handle_list(service, context, identity, query)
+    end
+    if method == "POST" and path == "/files/mkdir" then
+        return open_mkdir(service, context, identity, stream_id, meta, query)
+    end
     if method == "POST" and path == "/files/upload" then
         return open_upload(service, context, identity, stream_id, meta, query)
     end
     if method == "GET" and path == "/files/content" then
         return open_content(service, context, identity, stream_id, query)
+    end
+    if method == "GET" and path == "/files/archive" then
+        return open_archive(service, context, identity, stream_id, query)
     end
     if method == "DELETE" and path == "/files" then
         return handle_delete(service, context, identity, query)
@@ -676,11 +929,20 @@ end
 ---@return table
 function FilesHttp.write(service, stream_id, chunk)
     local stream = service.http_streams[stream_id]
-    if not stream or stream.kind ~= "upload" or stream.aborted or not service.available then
+    if not stream or (stream.kind ~= "upload" and stream.kind ~= "json_mkdir") or stream.aborted or not service.available then
         if stream then abort_stream(service, stream) end
         return json_error(404, "上传任务已中止或不存在")
     end
     stream.last_active = skynet.now()
+    if stream.kind == "json_mkdir" then
+        stream.bytes = stream.bytes + #chunk
+        if stream.bytes > MAX_JSON_BODY_BYTES then
+            abort_stream(service, stream)
+            return json_error(413, "新建目录请求体过大")
+        end
+        stream.chunks[#stream.chunks + 1] = chunk
+        return { ok = true }
+    end
     stream.bytes = stream.bytes + #chunk
     if stream.bytes > FilesHttp.MAX_UPLOAD_BYTES then
         abort_stream(service, stream)
@@ -712,9 +974,51 @@ end
 function FilesHttp.finish(service, stream_id)
     local filesystem = require("agent_filesystem")
     local Projects = require("agent.projects")
+    local Workspace = require("agent.workspace")
     local stream = service.http_streams[stream_id]
-    if not stream or stream.kind ~= "upload" then
+    if not stream or (stream.kind ~= "upload" and stream.kind ~= "json_mkdir") then
         return json_error(404, "上传任务已中止或不存在")
+    end
+    if stream.kind == "json_mkdir" then
+        return service:_run_locked(stream.user_id, function()
+            if service.http_streams[stream_id] ~= stream or stream.aborted or not service.available or stream.app.closed then
+                abort_stream(service, stream)
+                return json_error(404, "目标项目已删除或请求已中止")
+            end
+            unregister_stream(service, stream)
+            stream.aborted = true
+            local body = table.concat(stream.chunks)
+            local ok_json, payload = pcall(cjson.decode, body)
+            if not ok_json or type(payload) ~= "table" then
+                return json_error(400, "新建目录参数不是合法 JSON")
+            end
+            local rel_dir = normalize_rel_path(payload.dir or "", true)
+            if not rel_dir then
+                return json_error(400, "父目录路径无效")
+            end
+            local name = payload.name
+            if not Workspace.valid_name(name) then
+                return json_error(400, "目录名无效")
+            end
+            local ok_proj, project_root, item = pcall(Projects.by_id, stream.app, stream.project_id)
+            if not ok_proj or item.storage_key ~= stream.storage_key then
+                return json_error(404, "目标项目已删除")
+            end
+            local ok_mk, _, fs_code = filesystem.mkdir_in_root(project_root, rel_dir, name, { exist_ok = false })
+            if not ok_mk then
+                if fs_code == "EEXIST" then
+                    return json_error(409, "目标目录或文件已存在")
+                end
+                local st, msg = map_fs_error(fs_code)
+                return json_error(st, msg)
+            end
+            local created_path = rel_dir ~= "" and (rel_dir .. "/" .. name) or name
+            return json_response(201, {
+                created = true,
+                name = name,
+                path = created_path,
+            })
+        end)
     end
     return service:_run_locked(stream.user_id, function()
         if service.http_streams[stream_id] ~= stream or stream.aborted or not service.available or stream.app.closed then
@@ -768,15 +1072,41 @@ function FilesHttp.finish(service, stream_id)
     end)
 end
 
----处理下行文件分块读取（完全在用户锁外执行）。
+---处理下行文件与增量归档分块读取（完全在用户锁外执行）。
 ---@param service agent.Service
 ---@param stream_id string
 ---@return table
 function FilesHttp.read(service, stream_id)
     local stream = service.http_streams[stream_id]
-    if not stream or stream.kind ~= "download" or stream.aborted or not service.available then
+    if not stream or (stream.kind ~= "download" and stream.kind ~= "archive") or stream.aborted or not service.available then
         if stream then abort_stream(service, stream) end
         return { error = "下载任务已中止或不存在" }
+    end
+    if stream.kind == "archive" then
+        while true do
+            if stream.aborted or not service.available then
+                abort_stream(service, stream)
+                return { error = "导出任务已中止" }
+            end
+            stream.last_active = skynet.now()
+            local chunk, eof_or_err, code = stream.writer:read_chunk(
+                ARCHIVE_READ_MAX_OUTPUT_BYTES,
+                ARCHIVE_READ_MAX_INPUT_BYTES,
+                ARCHIVE_READ_MAX_ENTRIES
+            )
+            if chunk == nil then
+                abort_stream(service, stream)
+                return { error = tostring(eof_or_err or code or "归档导出失败") }
+            end
+            if eof_or_err == true then
+                abort_stream(service, stream)
+                return { chunk = chunk, eof = true }
+            end
+            if #chunk > 0 then
+                return { chunk = chunk, eof = false }
+            end
+            skynet.yield()
+        end
     end
     stream.last_active = skynet.now()
     local prefix = stream.prefetched

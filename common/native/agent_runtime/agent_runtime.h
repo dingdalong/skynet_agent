@@ -4,10 +4,20 @@
 #include <stdint.h>
 #include <sys/types.h>
 typedef struct ar_process ar_process;
+typedef struct {
+    char *name;
+    char kind;
+    uint64_t size_bytes;
+    int64_t mtime;
+} ar_dir_entry;
 /* Returned buffers belong to the caller and must be released with ar_free. */
 void ar_free(void *buffer);
 char *ar_realpath(const char *path);
 char *ar_read_file(const char *path, size_t limit, size_t *length);
+int ar_open_dir_in_root(const char *root, const char *rel_dir);
+int ar_list_dir_in_root(const char *root, const char *rel_dir, size_t max_entries,
+                        ar_dir_entry **entries_out, size_t *count_out, int *truncated_out);
+void ar_free_dir_entries(ar_dir_entry *entries, size_t count);
 int ar_open_read_in_root(const char *root, const char *rel_path, uint64_t *out_size);
 int ar_commit_file_in_root(const char *tmp_path, const char *root, const char *rel_dir, const char *filename,
                            int create_only);

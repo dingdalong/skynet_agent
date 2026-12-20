@@ -18,14 +18,21 @@ import {
     assistantParts,
     assistantSteps,
     buildAttachmentUploadUrl,
+    buildFileArchiveUrl,
     buildFileContentUrl,
     buildFileDeleteUrl,
+    buildFileListUrl,
+    buildFileMkdirUrl,
+    buildProjectUploadUrl,
     connectionStatusMeta,
     directoryBasename,
     formatAttachmentMeta,
     formatCompactionLabel,
+    formatFileMtime,
     formatStorageBytes,
     groupSessionsByProject,
+    inferCodeLanguage,
+    isPreviewableImageName,
     isValidTimestampMs,
     messageDateLabel,
     presentToolCall,
@@ -1614,5 +1621,36 @@ describe("agent UI presentation helpers", () => {
             }),
         );
         expect(missingHtml).toContain("原图已移除");
+    });
+
+    it("formats project file endpoints, code languages, image detection, and mtime", () => {
+        expect(buildFileListUrl("project/abc", "src/utils")).toBe(
+            "/files?project_id=project%2Fabc&path=src%2Futils",
+        );
+        expect(buildFileMkdirUrl("project/abc")).toBe(
+            "/files/mkdir?project_id=project%2Fabc",
+        );
+        expect(
+            buildProjectUploadUrl("project/abc", "src", "main.lua", false),
+        ).toBe(
+            "/files/upload?project_id=project%2Fabc&scope=project&dir=src&filename=main.lua&overwrite=0",
+        );
+        expect(
+            buildProjectUploadUrl("project/abc", "src", "main.lua", true),
+        ).toBe(
+            "/files/upload?project_id=project%2Fabc&scope=project&dir=src&filename=main.lua&overwrite=1",
+        );
+        expect(buildFileArchiveUrl("project/abc", "src")).toBe(
+            "/files/archive?project_id=project%2Fabc&path=src",
+        );
+        expect(isPreviewableImageName("diagram.PNG")).toBe(true);
+        expect(isPreviewableImageName("icon.svg")).toBe(false);
+        expect(inferCodeLanguage("init.lua")).toBe("lua");
+        expect(inferCodeLanguage("Dockerfile")).toBe("dockerfile");
+        expect(inferCodeLanguage("notes.unknown")).toBe("text");
+        expect(formatFileMtime(0)).toBe("—");
+        expect(formatFileMtime(1_700_000_000)).toMatch(
+            /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/,
+        );
     });
 });

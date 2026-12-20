@@ -19,8 +19,9 @@ process filesystem: native | luaclib
 	@$(CC) $(MODULE_FLAGS) -Wextra -I"$(NATIVE_DIR)" "native/$@.c" \
 		"$(NATIVE_BUILD)/libagent_runtime.a" -o "luaclib/agent_$@.so"
 
-archive: | luaclib
-	@$(CC) $(MODULE_FLAGS) -Wextra -Werror native/archive.c -o luaclib/agent_archive.so -larchive
+archive: native | luaclib
+	@$(CC) $(MODULE_FLAGS) -Wextra -Werror -I"$(NATIVE_DIR)" native/archive.c \
+		"$(NATIVE_BUILD)/libagent_runtime.a" -o luaclib/agent_archive.so -larchive
 
 test-native:
 	@$(MAKE) -C "$(NATIVE_DIR)" BUILD_DIR="$(NATIVE_BUILD)" CC="$(CC)" test

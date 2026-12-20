@@ -68,6 +68,128 @@ export function buildFileDeleteUrl(projectId: string, path: string): string {
     return `/files?${params.toString()}`;
 }
 
+export interface ProjectFileEntry {
+    readonly name: string;
+    readonly path: string;
+    readonly kind: "dir" | "file" | "link" | "other";
+    readonly size_bytes: number;
+    readonly mtime: number;
+}
+
+export interface ProjectFileListResponse {
+    readonly project_id: string;
+    readonly path: string;
+    readonly entries: ProjectFileEntry[];
+    readonly truncated: boolean;
+}
+
+export function buildFileListUrl(projectId: string, path = ""): string {
+    const params = new URLSearchParams({
+        project_id: projectId,
+        path,
+    });
+    return `/files?${params.toString()}`;
+}
+
+export function buildFileMkdirUrl(projectId: string): string {
+    const params = new URLSearchParams({
+        project_id: projectId,
+    });
+    return `/files/mkdir?${params.toString()}`;
+}
+
+export function buildProjectUploadUrl(
+    projectId: string,
+    dir: string,
+    filename: string,
+    overwrite: boolean,
+): string {
+    const params = new URLSearchParams({
+        project_id: projectId,
+        scope: "project",
+        dir,
+        filename,
+        overwrite: overwrite ? "1" : "0",
+    });
+    return `/files/upload?${params.toString()}`;
+}
+
+export function buildFileArchiveUrl(projectId: string, path = ""): string {
+    const params = new URLSearchParams({
+        project_id: projectId,
+        path,
+    });
+    return `/files/archive?${params.toString()}`;
+}
+
+export function isPreviewableImageName(filename: string): boolean {
+    return /\.(?:png|jpe?g|webp|gif)$/i.test(filename.trim());
+}
+
+const CODE_LANGUAGE_BY_EXT: Record<string, string> = {
+    ts: "typescript",
+    tsx: "tsx",
+    mts: "typescript",
+    cts: "typescript",
+    js: "javascript",
+    jsx: "jsx",
+    mjs: "javascript",
+    cjs: "javascript",
+    lua: "lua",
+    json: "json",
+    md: "markdown",
+    markdown: "markdown",
+    css: "css",
+    scss: "scss",
+    html: "html",
+    htm: "html",
+    xml: "xml",
+    svg: "xml",
+    sh: "bash",
+    bash: "bash",
+    zsh: "bash",
+    yaml: "yaml",
+    yml: "yaml",
+    toml: "toml",
+    py: "python",
+    go: "go",
+    rs: "rust",
+    c: "c",
+    h: "c",
+    cc: "cpp",
+    cpp: "cpp",
+    hpp: "cpp",
+    swift: "swift",
+    sql: "sql",
+    proto: "protobuf",
+    dockerfile: "dockerfile",
+};
+
+export function inferCodeLanguage(filename: string): string {
+    const lower = filename.trim().toLowerCase();
+    if (lower === "dockerfile" || lower.endsWith(".dockerfile")) {
+        return "dockerfile";
+    }
+    if (lower === "makefile") {
+        return "makefile";
+    }
+    const ext = lower.match(/\.([a-z0-9]+)$/)?.[1];
+    return (ext && CODE_LANGUAGE_BY_EXT[ext]) || "text";
+}
+
+export function formatFileMtime(mtimeSeconds: number): string {
+    if (!Number.isFinite(mtimeSeconds) || mtimeSeconds <= 0) return "—";
+    const ms = mtimeSeconds * 1000;
+    if (!isValidTimestampMs(ms)) return "—";
+    const date = new Date(ms);
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, "0");
+    const d = String(date.getDate()).padStart(2, "0");
+    const hh = String(date.getHours()).padStart(2, "0");
+    const mm = String(date.getMinutes()).padStart(2, "0");
+    return `${y}/${m}/${d} ${hh}:${mm}`;
+}
+
 export function formatAttachmentMeta(attachment: {
     kind: string;
     size_bytes: number;

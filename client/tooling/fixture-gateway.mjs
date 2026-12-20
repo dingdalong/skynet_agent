@@ -197,7 +197,13 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
 
     const fixtureBlobs = new Map();
     const agentFiles = new Map();
-    const agentHttpLog = { uploads: [], downloads: [], deletes: [] };
+    const agentDirs = new Set();
+    const agentHttpLog = {
+        uploads: [],
+        downloads: [],
+        deletes: [],
+        archives: [],
+    };
     let appHttpActive = 0;
     let appHttpPeak = 0;
 
@@ -351,6 +357,114 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     res.end(png);
                     return;
                 }
+                if (subpath === "/files" && method === "GET") {
+                    const projectId =
+                        parsedUrl.searchParams.get("project_id") ?? "";
+                    const relDir = (
+                        parsedUrl.searchParams.get("path") ?? ""
+                    ).replace(/^\/+|\/+$/g, "");
+                    const prefix = `${projectId}::`;
+                    const byName = new Map();
+                    for (const key of agentDirs) {
+                        if (!key.startsWith(prefix)) continue;
+                        const p = key.slice(prefix.length);
+                        const parent = p.includes("/")
+                            ? p.slice(0, p.lastIndexOf("/"))
+                            : "";
+                        if (parent !== relDir) continue;
+                        const name = p.includes("/")
+                            ? p.slice(p.lastIndexOf("/") + 1)
+                            : p;
+                        byName.set(name, {
+                            name,
+                            path: p,
+                            kind: "dir",
+                            size_bytes: 0,
+                            mtime: Math.floor(Date.now() / 1000),
+                        });
+                    }
+                    for (const [key, entry] of agentFiles.entries()) {
+                        if (!key.startsWith(prefix)) continue;
+                        const p = entry.path;
+                        const parent = p.includes("/")
+                            ? p.slice(0, p.lastIndexOf("/"))
+                            : "";
+                        if (parent !== relDir) {
+                            if (
+                                relDir === "" &&
+                                p.includes("/") &&
+                                !byName.has(p.split("/")[0])
+                            ) {
+                                const top = p.split("/")[0];
+                                byName.set(top, {
+                                    name: top,
+                                    path: top,
+                                    kind: "dir",
+                                    size_bytes: 0,
+                                    mtime: Math.floor(Date.now() / 1000),
+                                });
+                            }
+                            continue;
+                        }
+                        byName.set(entry.name, {
+                            name: entry.name,
+                            path: entry.path,
+                            kind: "file",
+                            size_bytes: entry.size_bytes,
+                            mtime: Math.floor(Date.now() / 1000),
+                        });
+                    }
+                    const entries = [...byName.values()].sort((a, b) => {
+                        if ((a.kind === "dir") !== (b.kind === "dir")) {
+                            return a.kind === "dir" ? -1 : 1;
+                        }
+                        return a.name.localeCompare(b.name);
+                    });
+                    sendJson(res, 200, {
+                        project_id: projectId,
+                        path: relDir,
+                        entries,
+                        truncated: false,
+                    });
+                    return;
+                }
+                if (subpath === "/files/mkdir" && method === "POST") {
+                    const chunks = [];
+                    for await (const chunk of req) chunks.push(chunk);
+                    const projectId =
+                        parsedUrl.searchParams.get("project_id") ?? "";
+                    let payload = {};
+                    try {
+                        payload = JSON.parse(
+                            Buffer.concat(chunks).toString("utf8"),
+                        );
+                    } catch {
+                        sendJson(res, 400, { error: "无效 JSON" });
+                        return;
+                    }
+                    const dir = String(payload.dir ?? "").replace(
+                        /^\/+|\/+$/g,
+                        "",
+                    );
+                    const name = String(payload.name ?? "").trim();
+                    if (!name || name.includes("/") || name === "..") {
+                        sendJson(res, 400, { error: "目录名无效" });
+                        return;
+                    }
+                    const relPath = dir ? `${dir}/${name}` : name;
+                    const key = `${projectId}::${relPath}`;
+                    if (agentDirs.has(key) || agentFiles.has(key)) {
+                        sendJson(res, 409, { error: "目标目录或文件已存在" });
+                        return;
+                    }
+                    agentDirs.add(key);
+                    sendJson(res, 201, {
+                        created: true,
+                        name,
+                        path: relPath,
+                    });
+                    return;
+                }
                 if (subpath === "/files/upload" && method === "POST") {
                     const chunks = [];
                     for await (const chunk of req) chunks.push(chunk);
@@ -362,6 +476,8 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     const filename =
                         parsedUrl.searchParams.get("filename") || "attachment";
                     const dir = parsedUrl.searchParams.get("dir") || "";
+                    const overwrite =
+                        parsedUrl.searchParams.get("overwrite") === "1";
                     const imgMime = sniffImageMime(data);
                     const kind = imgMime ? "image" : "file";
                     const mimeType = imgMime ?? "application/octet-stream";
@@ -371,6 +487,15 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                             : dir
                               ? `${dir}/${filename}`
                               : filename;
+                    const fileKey = `${projectId}::${relPath}`;
+                    if (
+                        scope === "project" &&
+                        !overwrite &&
+                        agentFiles.has(fileKey)
+                    ) {
+                        sendJson(res, 409, { error: "目标文件已存在" });
+                        return;
+                    }
                     const entry = {
                         name: filename,
                         path: relPath,
@@ -379,9 +504,11 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                         size_bytes: data.length,
                         data,
                     };
-                    agentFiles.set(`${projectId}::${relPath}`, entry);
+                    agentFiles.set(fileKey, entry);
                     agentHttpLog.uploads.push({
                         projectId,
+                        scope,
+                        overwrite,
                         name: filename,
                         path: relPath,
                         kind,
@@ -395,6 +522,30 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                         mime_type: entry.mime_type,
                         size_bytes: entry.size_bytes,
                     });
+                    return;
+                }
+                if (subpath === "/files/archive" && method === "GET") {
+                    const projectId =
+                        parsedUrl.searchParams.get("project_id") ?? "";
+                    const relDir = (
+                        parsedUrl.searchParams.get("path") ?? ""
+                    ).replace(/^\/+|\/+$/g, "");
+                    const base = relDir
+                        ? relDir.split("/").pop() || "archive"
+                        : "project";
+                    const payload = Buffer.from(
+                        "1f8b080000000000000303000000000000000000",
+                        "hex",
+                    );
+                    agentHttpLog.archives.push({ projectId, path: relDir });
+                    res.writeHead(200, {
+                        "content-type": "application/gzip",
+                        "content-disposition": `attachment; filename="${base.replace(/[^A-Za-z0-9._-]/g, "_")}.tar.gz"`,
+                        "x-content-type-options": "nosniff",
+                        "cache-control": "private, no-store",
+                        "content-security-policy": "sandbox",
+                    });
+                    res.end(payload);
                     return;
                 }
                 if (subpath === "/files/content" && method === "GET") {
@@ -437,7 +588,28 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     const projectId =
                         parsedUrl.searchParams.get("project_id") ?? "";
                     const relPath = parsedUrl.searchParams.get("path") ?? "";
-                    agentFiles.delete(`${projectId}::${relPath}`);
+                    const key = `${projectId}::${relPath}`;
+                    if (agentDirs.has(key)) {
+                        const childPrefix = `${projectId}::${relPath}/`;
+                        const hasChild =
+                            [...agentFiles.keys()].some((k) =>
+                                k.startsWith(childPrefix),
+                            ) ||
+                            [...agentDirs].some((k) =>
+                                k.startsWith(childPrefix),
+                            );
+                        if (hasChild) {
+                            sendJson(res, 409, {
+                                error: "目录非空，请先删除目录内文件",
+                            });
+                            return;
+                        }
+                        agentDirs.delete(key);
+                        agentHttpLog.deletes.push({ projectId, path: relPath });
+                        sendJson(res, 200, { deleted: true, path: relPath });
+                        return;
+                    }
+                    agentFiles.delete(key);
                     agentHttpLog.deletes.push({ projectId, path: relPath });
                     sendJson(res, 200, { deleted: true, path: relPath });
                     return;

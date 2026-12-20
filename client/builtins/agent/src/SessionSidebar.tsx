@@ -79,6 +79,7 @@ interface SidebarSharedProps {
     sessions: ChatSession[];
     onSelectSession: (sessionId: string) => void;
     onCreateSessionInProject: (project: string) => void;
+    onOpenProjectFiles: (projectId: string, projectName: string) => void;
     onOpenConnection: () => void;
     onOpenSettings: () => void;
 }
@@ -125,6 +126,7 @@ function SessionGroups({
     onClearQuery,
     onSelectSession,
     onCreateSessionInProject,
+    onOpenProjectFiles,
     onExpandSidebar,
     isCollapsed,
 }: {
@@ -136,6 +138,7 @@ function SessionGroups({
     onClearQuery: () => void;
     onSelectSession: (sessionId: string) => void;
     onCreateSessionInProject: (project: string) => void;
+    onOpenProjectFiles: (projectId: string, projectName: string) => void;
     onExpandSidebar?: () => void;
     isCollapsed: boolean;
 }) {
@@ -334,6 +337,7 @@ function SessionGroups({
                                         !state.syncing
                                     }
                                     onCreate={onCreateSessionInProject}
+                                    onOpenFiles={onOpenProjectFiles}
                                 />
                             ) : undefined
                         }
@@ -614,6 +618,7 @@ export function SessionSideNav({
     onCollapsedChange,
     onSelectSession,
     onCreateSessionInProject,
+    onOpenProjectFiles,
     onOpenConnection,
     onOpenSettings,
 }: SidebarSharedProps & {
@@ -718,6 +723,7 @@ export function SessionSideNav({
                 }}
                 onSelectSession={onSelectSession}
                 onCreateSessionInProject={onCreateSessionInProject}
+                onOpenProjectFiles={onOpenProjectFiles}
                 onExpandSidebar={() => onCollapsedChange(false)}
                 isCollapsed={isCollapsed}
             />
@@ -732,6 +738,7 @@ export function SessionDrawer({
     onOpenChange,
     onSelectSession,
     onCreateSessionInProject,
+    onOpenProjectFiles,
     onOpenConnection,
     onOpenSettings,
 }: SidebarSharedProps & {
@@ -815,6 +822,16 @@ export function SessionDrawer({
                                             onOpenChange(false);
                                         } else
                                             onCreateSessionInProject(project);
+                                    }}
+                                    onOpenProjectFiles={(
+                                        projectId,
+                                        projectName,
+                                    ) => {
+                                        onOpenChange(false);
+                                        onOpenProjectFiles(
+                                            projectId,
+                                            projectName,
+                                        );
                                     }}
                                     isCollapsed={false}
                                 />

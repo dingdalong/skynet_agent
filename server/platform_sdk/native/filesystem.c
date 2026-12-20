@@ -147,6 +147,45 @@ static int remove_in_root(lua_State *L) {
     return 1;
 }
 
+static int list_dir_in_root(lua_State *L) {
+    const char *root = luaL_checkstring(L, 1);
+    const char *rel_dir = luaL_optstring(L, 2, "");
+    lua_Integer max_entries = luaL_optinteger(L, 3, 1000);
+    luaL_argcheck(L, max_entries > 0 && max_entries <= 10000, 3, "invalid max_entries");
+    ar_dir_entry *entries = NULL;
+    size_t count = 0;
+    int truncated = 0;
+    if (ar_list_dir_in_root(root, rel_dir, (size_t)max_entries, &entries, &count, &truncated) < 0)
+        return push_errno_error(L, errno);
+
+    lua_createtable(L, 0, 2);
+    lua_createtable(L, (int)count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        const char *kind = "other";
+        if (entries[i].kind == 'd')
+            kind = "dir";
+        else if (entries[i].kind == 'f')
+            kind = "file";
+        else if (entries[i].kind == 'l')
+            kind = "link";
+        lua_createtable(L, 0, 4);
+        lua_pushstring(L, entries[i].name);
+        lua_setfield(L, -2, "name");
+        lua_pushstring(L, kind);
+        lua_setfield(L, -2, "kind");
+        lua_pushinteger(L, (lua_Integer)entries[i].size_bytes);
+        lua_setfield(L, -2, "size_bytes");
+        lua_pushinteger(L, (lua_Integer)entries[i].mtime);
+        lua_setfield(L, -2, "mtime");
+        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+    }
+    ar_free_dir_entries(entries, count);
+    lua_setfield(L, -2, "entries");
+    lua_pushboolean(L, truncated != 0);
+    lua_setfield(L, -2, "truncated");
+    return 1;
+}
+
 static int real_path(lua_State *L) {
     char *value = ar_realpath(luaL_checkstring(L, 1));
     if (!value) {
@@ -249,6 +288,7 @@ int luaopen_agent_filesystem(lua_State *L) {
         {"commit_file", commit_file},
         {"mkdir_in_root", mkdir_in_root},
         {"remove_in_root", remove_in_root},
+        {"list_dir_in_root", list_dir_in_root},
         {"make_directory_removable", make_directory_removable},
         {"prepare_patch", prepare_patch},
         {"apply_patch", apply_patch},

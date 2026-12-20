@@ -215,6 +215,9 @@ function M.run(config)
         }), 404)
         support.equal(raw_http_request(host, port, "GET", "/apps/agent/files", {
             Authorization = "Bearer " .. bearer_token,
+        }), 400)
+        support.equal(raw_http_request(host, port, "GET", "/apps/agent/unknown-route", {
+            Authorization = "Bearer " .. bearer_token,
         }), 404)
 
         -- 4. 真实跨节点 > 2 MiB 多分块流式上传（2.5 MiB = 10 块 256 KiB）

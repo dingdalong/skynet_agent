@@ -16,6 +16,7 @@ import {
 } from "@astryxdesign/core";
 import {
     EllipsisHorizontalIcon,
+    FolderOpenIcon,
     PencilIcon,
     PencilSquareIcon,
     TrashIcon,
@@ -96,10 +97,12 @@ export function ProjectActions({
     group,
     online,
     onCreate,
+    onOpenFiles,
 }: {
     group: ProjectGroup;
     online: boolean;
     onCreate: (project: string) => void;
+    onOpenFiles?: (projectId: string, projectName: string) => void;
 }) {
     const [dialog, setDialog] = useState<"edit" | "remove" | null>(null);
     const [name, setName] = useState("");
@@ -114,6 +117,17 @@ export function ProjectActions({
     const createLabel =
         group.project && online ? `在「${group.name}」中新建会话` : unavailable;
     const items: DropdownMenuOption[] = [
+        {
+            label: "查看项目文件",
+            icon: FolderOpenIcon,
+            isDisabled: disabled || !onOpenFiles,
+            onClick: () => {
+                if (project && onOpenFiles) {
+                    onOpenFiles(project.id, group.name);
+                }
+            },
+        },
+        { type: "divider" },
         {
             label: project?.pinned ? "取消置顶" : "置顶",
             icon: BookmarkIcon,

@@ -78,5 +78,23 @@ describe("agent_filesystem 描述符级防 TOCTOU 文件操作", function()
         local ok_file_dir, _, fd_code = filesystem.mkdir_in_root(proj, "", "plain.txt", { exist_ok = true })
         assert.is_nil(ok_file_dir)
         assert.are.equal("ENOTDIR", fd_code)
+
+        local listed = assert(filesystem.list_dir_in_root(proj, "", 10))
+        assert.is_false(listed.truncated)
+        local by_name = {}
+        for _, entry in ipairs(listed.entries) do
+            by_name[entry.name] = entry
+        end
+        assert.are.equal("link", by_name["symdir"].kind)
+        assert.are.equal("file", by_name["plain.txt"].kind)
+        assert.are.equal(4, by_name["plain.txt"].size_bytes)
+
+        local truncated_list = assert(filesystem.list_dir_in_root(proj, "", 1))
+        assert.is_true(truncated_list.truncated)
+        assert.are.equal(1, #truncated_list.entries)
+
+        local ok_sym_list, _, sym_code = filesystem.list_dir_in_root(proj, "symdir", 10)
+        assert.is_nil(ok_sym_list)
+        assert.is_true(sym_code == "ELOOP" or sym_code == "ENOTDIR")
     end)
 end)
