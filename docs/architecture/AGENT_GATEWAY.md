@@ -65,7 +65,7 @@ App Center 从 MongoDB 加载审批、测试槽记录与期望启停状态，在
 
 App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校验 SHA-256 的静态 `kubectl`（App Center 另带 `crane`），经 `process_launcher` 非阻塞调用 Kubernetes API 与 `kubectl exec -i`（所有业务应用零特权、不持有集群凭证或 `docker.sock`）。`Sandbox Manager` 按 `epoch + revision` 与 App Center 拉推对账沙盒策略，在 `<project>-apps` 按同生共死模板创建 `sb-` 沙盒 Pod，并受集群级 `ValidatingAdmissionPolicy` 强制约束边界。
 
-提交镜像时，应用中心在应用锁外经路径过滤的 `crane export` 提取可选的客户端包到 `<root>/.tmp/`，不阻塞目录查询与关服。归档总量、逐项大小、条目数和提取时间均受限，校验完成后核对摘要，进入应用锁原子落盘至 `<root>/<app_id>/<digest>`，并通过同一份申请记录审批镜像摘要和客户端包。目录按应用 ID 分页。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
+提交镜像时，应用中心在应用锁外经路径过滤的 `crane export` 提取可选的客户端包到 `<root>/.tmp/`，不阻塞目录查询与关服。归档总量、逐项大小、条目数和提取时间均受限，校验完成后核对摘要，进入应用锁原子落盘至 `<root>/<app_id>/<digest>`，并通过同一份申请记录审批镜像摘要和客户端包。目录按应用 ID 分页：公开目录 `catalog` 仅返回已批准未下架应用的公开摘要（`app_id`、名称、在线状态、运行版本与可选客户端包摘要），不暴露镜像、部署参数、测试槽或审批详情；完整管理视图 `services` 仅返回给应用中心管理员、该应用管理员或待审立项的申请人本人。即使服务暂停，已批准且未下架的客户端包仍可由已登录账号按摘要、路径和偏移分块读取。
 
 落盘、提交和运行期清理按应用加锁；启动时清理残留的 `<root>/.tmp/`。已下架应用的新待审包与未下架的已批准包都要保留。数据库写入未确认时暂停清理，直到可以重新核对记录。
 正常关服时，`Node:close` 按逆序逐个关闭业务服务：服务进入关服状态后先拒绝新业务（放行 `closing_commands` 声明的收尾与协调命令，如 App Center 的 `directory` 心跳与 `register`），调用可选的 `begin_close` 通知在途长命令尽快退出，等待在途命令结束后再调用单阶段 `close`。App Center 在 `begin_close` 中冻结运维变更（令等待应用注册的请求立即失败退出），在 `close` 中并发排空并缩容应用，将最后通知送达在线的 Gateway，随后逆序关闭 `.database`。
