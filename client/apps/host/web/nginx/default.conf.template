@@ -139,8 +139,13 @@ server {
         if ($http_origin = "$scheme://$http_host") { set $apps_origin_bad 0; }
         if ($apps_origin_bad = 1) { return 403; }
         if ($http_transfer_encoding !~* "^(|identity)$") { return 411; }
-        # /apps/ 透传应用自有 Cache-Control 与 Content-Security-Policy: sandbox，避免叠加宿主页面头导致重复或冲突。
+        # /apps/ 隐藏上游 Set-Cookie 及安全头后统一单次补发，防止第三方应用覆写 Cookie/CSP 并避免头重复。
+        proxy_hide_header Set-Cookie;
+        proxy_hide_header Content-Security-Policy;
         proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Referrer-Policy;
+        add_header Content-Security-Policy "sandbox" always;
         add_header X-Content-Type-Options nosniff always;
         add_header X-Frame-Options DENY always;
         add_header Referrer-Policy no-referrer always;

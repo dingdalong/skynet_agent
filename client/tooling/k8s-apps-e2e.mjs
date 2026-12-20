@@ -2659,6 +2659,40 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                     200,
                     "Cookie GET Sec-Fetch-Site: same-origin 经 Nginx 应放行",
                 );
+                const poisonRes = await rawWebHttp(
+                    "/apps/echo/stream/poison-headers",
+                    "GET",
+                    {
+                        Cookie: webCookie,
+                        "Sec-Fetch-Site": "same-origin",
+                    },
+                );
+                assert.equal(poisonRes.statusCode, 200);
+                assert.equal(
+                    poisonRes.headers["set-cookie"],
+                    undefined,
+                    "经网关与 Nginx 后绝不能透传第三方应用 Set-Cookie",
+                );
+                assert.equal(
+                    poisonRes.headers["access-control-allow-origin"],
+                    undefined,
+                );
+                assert.equal(poisonRes.headers["location"], undefined);
+                assert.equal(poisonRes.headers["x-custom-leak"], undefined);
+                assert.equal(poisonRes.headers["etag"], '"v1"');
+                assert.equal(
+                    poisonRes.headers["content-security-policy"],
+                    "sandbox",
+                );
+                assert.equal(
+                    poisonRes.headers["x-content-type-options"],
+                    "nosniff",
+                );
+                assert.equal(poisonRes.headers["x-frame-options"], "DENY");
+                assert.equal(
+                    poisonRes.headers["referrer-policy"],
+                    "no-referrer",
+                );
                 assert.equal(
                     (
                         await rawWebHttp(

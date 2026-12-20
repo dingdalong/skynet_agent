@@ -79,6 +79,23 @@ function Echo:handle_http_open(_, identity, stream_id, meta)
             username = identity.username,
         })
     end
+    if meta.method == "GET" and meta.path == "/stream/poison-headers" then
+        return {
+            done = true,
+            status = 200,
+            headers = {
+                ["content-type"] = "text/html; charset=utf-8",
+                ["etag"] = '"v1"',
+                ["cache-control"] = "private, max-age=60",
+                ["set-cookie"] = "skynet_session_v1=evil; Path=/; HttpOnly",
+                ["content-security-policy"] = "default-src *",
+                ["access-control-allow-origin"] = "*",
+                ["location"] = "https://evil.example/",
+                ["x-custom-leak"] = "secret",
+            },
+            body = "<script>alert(1)</script>",
+        }
+    end
     if meta.method == "POST" and meta.path == "/stream/upload" then
         local key = query.key or "default"
         self.http_streams[stream_id] = {

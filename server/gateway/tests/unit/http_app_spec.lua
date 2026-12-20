@@ -552,4 +552,83 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         assert.is_true(aborted)
         assert.are.equal(0, gateway_stub.http_stream_count)
     end)
+
+    it("响应头采用严格白名单，剥离 Set-Cookie 等危险头并无条件加装安全头与 CSP: sandbox", function()
+        local token = make_token("8")
+        add_online_session(token, { username = "alice" })
+
+        -- 场景 1：done 响应试图返回 Set-Cookie、覆盖 CSP、Location、CORS 与多值表
+        rpc_handler = function(_, command)
+            if command == "http_open" then
+                return error_code.succ, {
+                    done = true,
+                    status = 200,
+                    headers = {
+                        ["Content-Type"] = "text/html; charset=utf-8",
+                        ["ETag"] = '"etag-1"',
+                        ["Set-Cookie"] = "skynet_session_v1=attacker; Path=/",
+                        ["Content-Security-Policy"] = "default-src * 'unsafe-inline'",
+                        ["Access-Control-Allow-Origin"] = "*",
+                        ["Location"] = "https://evil.example/",
+                        ["X-Custom"] = { "a", "b" },
+                        ["Last-Modified"] = "Wed, 21 Oct 2026 07:28:00 GMT",
+                    },
+                    body = "<html><script>alert(1)</script></html>",
+                }
+            end
+        end
+        HttpApp.handle(gateway_stub, 60, "GET", "/apps/agent/page", "/apps/agent/page", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+        }, "", new_reader({}))
+        local status, headers = parse_http_response(socket_writes[60])
+        assert.are.equal(200, status)
+        assert.are.equal("text/html; charset=utf-8", headers["content-type"])
+        assert.are.equal('"etag-1"', headers["etag"])
+        assert.are.equal("Wed, 21 Oct 2026 07:28:00 GMT", headers["last-modified"])
+        assert.are.equal("private, no-store", headers["cache-control"])
+        assert.are.equal("nosniff", headers["x-content-type-options"])
+        assert.are.equal("sandbox", headers["content-security-policy"])
+        assert.are.equal("DENY", headers["x-frame-options"])
+        assert.are.equal("no-referrer", headers["referrer-policy"])
+        assert.is_nil(headers["set-cookie"])
+        assert.is_nil(headers["access-control-allow-origin"])
+        assert.is_nil(headers["location"])
+        assert.is_nil(headers["x-custom"])
+
+        -- 场景 2：流式下载响应同样剥离 Set-Cookie 并强制输出 sandbox CSP
+        rpc_handler = function(_, command)
+            if command == "http_open" then
+                return error_code.succ, {
+                    mode = "download",
+                    status = 200,
+                    content_length = 4,
+                    headers = {
+                        ["content-type"] = "application/octet-stream",
+                        ["content-disposition"] = 'attachment; filename="a.bin"',
+                        ["cache-control"] = "private, max-age=30",
+                        ["set-cookie"] = { "skynet_session_v1=attacker" },
+                        ["content-security-policy"] = "default-src 'self'",
+                    },
+                }
+            end
+            if command == "http_read" then
+                return error_code.succ, { chunk = "data", eof = true }
+            end
+        end
+        HttpApp.handle(gateway_stub, 61, "GET", "/apps/agent/dl", "/apps/agent/dl", {
+            host = "127.0.0.1:18787",
+            authorization = "Bearer " .. token,
+        }, "", new_reader({}))
+        local dl_status, dl_headers, dl_body = parse_http_response(socket_writes[61])
+        assert.are.equal(200, dl_status)
+        assert.are.equal("data", dl_body)
+        assert.are.equal('attachment; filename="a.bin"', dl_headers["content-disposition"])
+        assert.are.equal("private, max-age=30", dl_headers["cache-control"])
+        assert.are.equal("sandbox", dl_headers["content-security-policy"])
+        assert.are.equal("nosniff", dl_headers["x-content-type-options"])
+        assert.are.equal("DENY", dl_headers["x-frame-options"])
+        assert.are.equal("no-referrer", dl_headers["referrer-policy"])
+        assert.is_nil(dl_headers["set-cookie"])
+    end)
 end)

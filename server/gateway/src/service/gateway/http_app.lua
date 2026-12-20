@@ -18,6 +18,7 @@ local TOTAL_STREAM_TIMEOUT_TICKS = 30000
 local BACKPRESSURE_PAUSE_KB = 2048
 local BACKPRESSURE_STALL_TICKS = 3000
 local MAX_FORWARDED_HEADER_BYTES = 1024
+local MAX_RESPONSE_HEADER_BYTES = 4096
 
 local ALLOWED_METHODS = {
     GET = true,
@@ -33,15 +34,12 @@ local FORWARDED_REQUEST_HEADERS = {
     ["if-modified-since"] = true,
 }
 
-local HOP_BY_HOP_HEADERS = {
-    ["content-length"] = true,
-    ["transfer-encoding"] = true,
-    ["connection"] = true,
-    ["keep-alive"] = true,
-    ["upgrade"] = true,
-    ["te"] = true,
-    ["trailer"] = true,
-    ["proxy-connection"] = true,
+local ALLOWED_RESPONSE_HEADERS = {
+    ["content-type"] = true,
+    ["content-disposition"] = true,
+    ["cache-control"] = true,
+    ["etag"] = true,
+    ["last-modified"] = true,
 }
 
 local STATUS_TEXT = {
@@ -94,23 +92,28 @@ end
 ---@param headers table?
 ---@param lines string[]
 local function append_safe_headers(headers, lines)
-    if type(headers) ~= "table" then return end
-    for raw_name, raw_value in pairs(headers) do
-        if type(raw_name) == "string" and raw_name:match("^[A-Za-z0-9%-]+$") then
-            local lower = raw_name:lower()
-            if not HOP_BY_HOP_HEADERS[lower] then
-                if type(raw_value) == "string" and not raw_value:find("[\r\n]") then
+    local seen = {}
+    if type(headers) == "table" then
+        for raw_name, raw_value in pairs(headers) do
+            if type(raw_name) == "string" and raw_name:match("^[A-Za-z0-9%-]+$") then
+                local lower = raw_name:lower()
+                if ALLOWED_RESPONSE_HEADERS[lower] and not seen[lower]
+                    and type(raw_value) == "string"
+                    and #raw_value <= MAX_RESPONSE_HEADER_BYTES
+                    and not raw_value:find("[\r\n]") then
+                    seen[lower] = true
                     lines[#lines + 1] = lower .. ": " .. raw_value .. "\r\n"
-                elseif type(raw_value) == "table" then
-                    for _, item in ipairs(raw_value) do
-                        if type(item) == "string" and not item:find("[\r\n]") then
-                            lines[#lines + 1] = lower .. ": " .. item .. "\r\n"
-                        end
-                    end
                 end
             end
         end
     end
+    if not seen["cache-control"] then
+        lines[#lines + 1] = "cache-control: private, no-store\r\n"
+    end
+    lines[#lines + 1] = "x-content-type-options: nosniff\r\n"
+    lines[#lines + 1] = "content-security-policy: sandbox\r\n"
+    lines[#lines + 1] = "x-frame-options: DENY\r\n"
+    lines[#lines + 1] = "referrer-policy: no-referrer\r\n"
 end
 
 ---@param status integer
@@ -154,7 +157,6 @@ local function write_json_error(fd, status, message)
     write_full_response(fd, status, {
         ["content-type"] = "application/json; charset=utf-8",
         ["cache-control"] = "no-store",
-        ["x-content-type-options"] = "nosniff",
     }, cjson.encode({ error = message }))
 end
 

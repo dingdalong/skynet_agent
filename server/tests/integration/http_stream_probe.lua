@@ -220,6 +220,23 @@ function M.run(config)
             Authorization = "Bearer " .. bearer_token,
         }), 404)
 
+        -- 3b. 响应头白名单与统一 CSP: sandbox（剥离上游 Set-Cookie / 覆盖 CSP / CORS / Location）
+        local poison_st, poison_hdrs = raw_http_request(host, port, "GET", "/apps/echo/stream/poison-headers", {
+            Authorization = "Bearer " .. bearer_token,
+        })
+        support.equal(poison_st, 200)
+        assert(poison_hdrs["set-cookie"] == nil, "网关绝不能透传上游 Set-Cookie")
+        assert(poison_hdrs["access-control-allow-origin"] == nil, "网关绝不能透传非白名单 CORS 头")
+        assert(poison_hdrs["location"] == nil, "网关绝不能透传非白名单 Location 头")
+        assert(poison_hdrs["x-custom-leak"] == nil, "网关绝不能透传非白名单自定义头")
+        support.equal(poison_hdrs["content-type"], "text/html; charset=utf-8")
+        support.equal(poison_hdrs["etag"], '"v1"')
+        support.equal(poison_hdrs["cache-control"], "private, max-age=60")
+        support.equal(poison_hdrs["content-security-policy"], "sandbox")
+        support.equal(poison_hdrs["x-content-type-options"], "nosniff")
+        support.equal(poison_hdrs["x-frame-options"], "DENY")
+        support.equal(poison_hdrs["referrer-policy"], "no-referrer")
+
         -- 4. 真实跨节点 > 2 MiB 多分块流式上传（2.5 MiB = 10 块 256 KiB）
         local payload = string.rep("0123456789ABCDEF", (2560 * 1024) / 16)
         local expected_sha = crypto.sha256_hex(payload)
