@@ -35,7 +35,7 @@ FORMAT_TARGETS := format format-changed check-format
 	export-env import-env dev-shell \
 	test test-native test-protobuf-shared test-probe-support test-three-layer-hotfix test-hotfix-runtime test-service-runtime \
 	test-shutdown-runtime test-hotfix-watch test-cluster-auth test-http-metrics test-console-runtime test-dns \
-	test-tool-process test-agent-gateway test-service-control \
+	test-tool-process test-agent-gateway test-service-control test-http-stream \
 	test-integration check-basic check test-live $(FORMAT_TARGETS)
 
 help:
@@ -162,6 +162,10 @@ test-service-control: $(DEV_IMAGE_DEP)
 	@sh tests/integration/with_test_mongo.sh \
 		"$(DEV_IMAGE)" sh integration/run_with_fake_gateway.sh service_control_probe
 
+test-http-stream: $(DEV_IMAGE_DEP)
+	@sh tests/integration/with_test_mongo.sh \
+		"$(DEV_IMAGE)" sh integration/run_with_fake_gateway.sh http_stream_probe
+
 test-integration: dev-image
 	@sh tests/run_parallel.sh \
 		"agent:tool-process=$(MAKE) -C agent TEST_DEV_IMAGE_DEP= test-tool-process" \
@@ -177,7 +181,8 @@ test-integration: dev-image
 		"platform_sdk:probe-support=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-probe-support" \
 		"platform_sdk:three-layer-hotfix=$(MAKE) -C platform_sdk DEV_IMAGE_DEP= test-three-layer-hotfix" \
 		"agent-gateway=$(MAKE) DEV_IMAGE_DEP= test-agent-gateway" \
-		"service-control=$(MAKE) DEV_IMAGE_DEP= test-service-control"
+		"service-control=$(MAKE) DEV_IMAGE_DEP= test-service-control" \
+		"http-stream=$(MAKE) DEV_IMAGE_DEP= test-http-stream"
 
 check-basic: format-changed check-format
 	@python3 "$(REPOSITORY)/server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py"

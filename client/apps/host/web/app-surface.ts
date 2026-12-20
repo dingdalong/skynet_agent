@@ -375,6 +375,12 @@ export class AppSurface {
         };
         try {
             if (
+                kind === "http.upload" &&
+                (!(input?.file instanceof Blob) ||
+                    input.file.size > 64 * 1024 * 1024)
+            )
+                throw Error("上传文件无效或超过 64 MiB 上限");
+            if (
                 new TextEncoder().encode(JSON.stringify(input ?? {})).length >
                 1_048_576
             )
@@ -457,6 +463,53 @@ export class AppSurface {
                                     return;
                                 } catch {
                                     reply(null, "无效的测试子域链接");
+                                    return;
+                                }
+                            }
+                            if (
+                                kind === "http.download" &&
+                                value &&
+                                typeof value === "object" &&
+                                "__hostDownloadPath" in value &&
+                                typeof (
+                                    value as { __hostDownloadPath?: unknown }
+                                ).__hostDownloadPath === "string"
+                            ) {
+                                const downloadPayload = value as {
+                                    __hostDownloadPath: string;
+                                    filename?: unknown;
+                                };
+                                const downloadPath =
+                                    downloadPayload.__hostDownloadPath;
+                                const filename =
+                                    typeof downloadPayload.filename === "string"
+                                        ? downloadPayload.filename
+                                        : "download";
+                                const prefix = `/apps/${encodeURIComponent(this.appId)}/`;
+                                try {
+                                    const parsed = new URL(
+                                        downloadPath,
+                                        location.origin,
+                                    );
+                                    if (
+                                        parsed.origin !== location.origin ||
+                                        !parsed.pathname.startsWith(prefix)
+                                    ) {
+                                        reply(null, "无效的下载路径");
+                                        return;
+                                    }
+                                    const link = document.createElement("a");
+                                    link.href = parsed.href;
+                                    link.download = filename;
+                                    link.rel = "noopener";
+                                    link.style.display = "none";
+                                    document.body.append(link);
+                                    link.click();
+                                    link.remove();
+                                    reply({});
+                                    return;
+                                } catch {
+                                    reply(null, "无效的下载路径");
                                     return;
                                 }
                             }

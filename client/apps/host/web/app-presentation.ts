@@ -194,7 +194,7 @@ export function appPresentation(
         "default-src 'none'",
         "script-src " + origin,
         "style-src " + origin + " 'unsafe-inline'",
-        "img-src " + origin + " data:",
+        "img-src " + origin + " data: blob:",
         "font-src " + origin + " data:",
         "connect-src 'none'",
         "base-uri " + origin,

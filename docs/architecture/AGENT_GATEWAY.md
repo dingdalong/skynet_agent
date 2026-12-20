@@ -80,7 +80,7 @@ App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校�
 
 | 目录 / 服务                                     | 职责                                                        |
 | ----------------------------------------------- | ----------------------------------------------------------- |
-| `gateway/src/main.lua`、`gateway/src/service/{database,scrypt,gateway}/` | 账号库命令、无状态密码派生服务、单 VM 网关服务（监听、HTTP `/auth/*`、WS Upgrade 鉴权、会话与权限管理、应用路由） |
+| `gateway/src/main.lua`、`gateway/src/service/{database,scrypt,gateway}/` | 账号库命令、无状态密码派生服务、单 VM 网关服务（监听、HTTP `/auth/*`、应用流式 HTTP `/apps/*`、WS Upgrade 鉴权、会话与权限管理、应用路由） |
 | `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用 K8s 编排启停、心跳判活、路由发布与专属库分配/撤销 |
 | `app_builder/src/main.lua`、`app_builder/src/service/app_builder/` | 零 RBAC/零数据库的独立构建服务：核验 `build_ticket`、校验归档与 `.skapp` 清单、预检测试槽额度、`crane append` 叠层推镜并直报 `@sha256` 摘要 |
 | `sandbox_manager/src/main.lua`、`sandbox_manager/src/service/sandbox_manager/` | 平台级沙盒策略对账、TCP 自有帧代理、租约池管理与受 VAP 约束的沙盒 Pod 生命周期 |
@@ -151,7 +151,7 @@ sequenceDiagram
     G-->>C: AgentMessageDeltaNtf / AgentSessionUpdatedNtf
 ```
 
-`.gateway` 在单端口上按路径分流 HTTP `/auth/*` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖 HTTP 读头；具体鉴权端点、令牌与会话过期策略见[外部消息格式](#外部消息格式)。回环 `web-client` Nginx 对 `/auth/` 与 `/agent` 提供本机 Web 入口频率保护（超限返 `429`），`.gateway` 内保留宽松全局 `resume` 兜底限流保护认证队列，对外按客户端 IP 的细粒度限流由外部反向代理承担。
+`.gateway` 在单端口上先只读 ≤ 8 KiB 请求头，按路径分流 HTTP `/auth/*`、应用流式 HTTP `/apps/<app_id>/...` 与 WebSocket Upgrade `/agent`，通过 `handshake_timeout_ticks` 单阶段超时覆盖请求头读取；具体鉴权端点、令牌与会话过期策略见[外部消息格式](#外部消息格式)。回环 `web-client` Nginx 对 `/auth/` 与 `/agent` 提供本机 Web 入口频率保护（超限返 `429`），`.gateway` 内保留宽松全局 `resume` 兜底限流保护认证队列，对外按客户端 IP 的细粒度限流由外部反向代理承担。
 
 普通登录不会自动创建账号。`.gateway` 内部不设后台定时协程：WS Upgrade 上线时若持久化会话距上次写库超 1 小时则顺延 `expires_at`（`POST /auth/resume` 仅只读校验，不写库）；在线热路径仅读内存会话与权限，不中断已在线活跃连接，该会话最后一条连接断开或正常关服时回写一次最新 `expires_at` 并立刻释放内存（离线 0 残留）。登出、淘汰、改权限在写库后于同一 VM 内同步踢出连接或更新 `user.permissions` 并推送 `UserManagementChangedNtf`；若首次超管、公开注册开关或权限写入遇数据库超时结果未知，则记录脏标记并在数据库恢复后的下一次访问自动回读对账。系统角色有普通用户、系统管理员和超级管理员；应用中心和 Agent 的管理权限按应用单独授予，超级管理员自动拥有两项权限。
 
@@ -227,6 +227,14 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 Web 端通过带版本后缀的 `skynet_session_v1`（`Path=/; HttpOnly; SameSite=Strict`，HTTPS 下附带 `Secure`；后续变更 Path/Domain 须递增版本后缀）Cookie 持有会话，响应体返回 `gateway_version` 而不返回原始令牌；原生端通过 `X-Skynet-Auth-Mode: bearer`（登录/注册）与 `Authorization: Bearer <token>`（续期/退出/WS Upgrade）收发令牌，浏览器请求（含 `Origin` 或 `Sec-Fetch-*` 头）禁止使用 Bearer 模式。
 所有登录会话（含勾选与未勾选「保持登录状态」，由 `persistent` 字段区分）统一持久化在平台库 `user_sessions`（仅保存 32 字节不透明令牌的 SHA-256 摘要，不轮换）；持久化会话 7 天空闲过期、30 天重新认证上限，临时会话 24 小时重新认证上限（均只在重连或续期时校验，不中断已在线活跃连接）；单账号统一保留最多 32 条会话，优先淘汰离线会话、再按最近活跃时间最老淘汰，Gateway 重启后均保持有效直至自然过期或显式退出。
 WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身份，用户管理请求直接由已认证的宿主连接发送，接口见[用户管理协议](../../common/proto/user_management/schema.proto)。
+
+### 应用流式 HTTP 文件通道
+
+面向大文件、图片与流式归档，Gateway 开放零具体应用逻辑的通用流式 HTTP 通道 `/apps/<app_id>/<subpath>`（拒绝 `app-center`、`user-management`），复用现有集群口 `18082` 经 `app_endpoint` 的 `http_open` / `http_write` / `http_finish` / `http_read` / `http_abort` 按 `256 KiB` 分块流式转发至目标用户所属业务工作服务（未实现 `handle_http_open` 的应用直接返回 `404` JSON）：
+
+- **通用鉴权与纯内存在线直查**：所有写操作（`POST` / `PUT` / `DELETE`）强制要求同源及 `X-Skynet-Auth: 1`；浏览器及测试子域禁用 Bearer；Cookie 认证的 `GET` 仅放行 `Sec-Fetch-Site: same-origin`（拒绝 `none`、缺失与跨站，一律 `403`）；原生端经 `Authorization: Bearer <token>` 认证。Gateway 仅按令牌纯内存检索当前已通过 WebSocket 在线的会话（零 DB 查询、零登录限流消耗、不修改连接引用计数；离线返回 `401`），按 `test_scope` 自动路由正式槽或测试槽并实时校验管理权限（撤权立刻 `403`）。
+- **上传边界与并发上限**：仅支持 `GET` / `POST` / `PUT` / `DELETE`；带请求体的上传必须提供明确 `Content-Length`（上限 `64 MiB`，超限在读体前返 `413`），拒绝 `Transfer-Encoding: chunked` 或缺失长度（返 `411`）。活跃 HTTP 流全局上限 `32`、单用户上限 `4`（超限返 `429`），单块读空闲超时 `30s`、单次请求总时长上限 `300s`，会话退出或关服时立即中止在途流并发送 `http_abort`。
+- **事件驱动下行背压与断连保护**：响应头由网关直接按 HTTP/1.1 输出（已知 `content_length` 输出精确 `Content-Length`，未知长度如流式归档输出 `Transfer-Encoding: chunked`）。下行注册 `socket.warning` 与 `socket.onclose`：写缓冲达到 `2 MiB` 时暂停 `http_read`，缓冲排空收到 `size = 0` 立即唤醒恢复，停滞超过 `30s` 主动断连并调用 `http_abort`；若下行中途发生业务或 RPC 错误，直接关闭底层 socket 且绝不输出 chunked 结束帧 `0\r\n\r\n`。
 
 `AgentSnapshot` 按 192 KiB 真实 protobuf 编码字节预算分页返回 `projects` 与 `chat_sessions`：首页附带 `models`、`default_model_id`、`permission_model_id` 与 `max_message_length`（UTF-8 字节上限），未返回完时通过 `next_cursor` 指向下一页，客户端透明续拉并合并期间缓冲的推送。`chat_sessions` 是 `ChatSession` 列表，允许为空；每项的 `session` 为 `SessionState`，
 包含会话身份、标题、revision 和运行状态，摘要的消息列表为空；完整历史加载后，`model_id`、`permission_model_id` 为该会话的实际模型 ID。

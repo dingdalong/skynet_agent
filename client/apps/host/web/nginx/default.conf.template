@@ -122,4 +122,31 @@ server {
         proxy_read_timeout 86400s;
         proxy_buffering off;
     }
+
+    location ^~ /apps/ {
+        set $apps_host_ok 0;
+        if ($host = "skynet-${web_entry_port}.localhost") { set $apps_host_ok 1; }
+        if ($valid_test_host = 1) { set $apps_host_ok 1; }
+        if ($apps_host_ok = 0) { return 403; }
+        set $apps_method_ok 0;
+        if ($request_method = GET) { set $apps_method_ok 1; }
+        if ($request_method = POST) { set $apps_method_ok 1; }
+        if ($request_method = PUT) { set $apps_method_ok 1; }
+        if ($request_method = DELETE) { set $apps_method_ok 1; }
+        if ($apps_method_ok = 0) { return 405; }
+        set $apps_origin_bad 0;
+        if ($http_origin != "") { set $apps_origin_bad 1; }
+        if ($http_origin = "$scheme://$http_host") { set $apps_origin_bad 0; }
+        if ($apps_origin_bad = 1) { return 403; }
+        client_max_body_size 64m;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_pass http://$gateway_upstream;
+    }
 }

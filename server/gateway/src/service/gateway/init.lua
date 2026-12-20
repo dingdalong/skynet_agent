@@ -3,10 +3,12 @@ local skynet = require("skynet")
 local socket = require("skynet.socket")
 local websocket = require("http.websocket")
 local httpd = require("http.httpd")
+local http_internal = require("http.internal")
 local sockethelper = require("http.sockethelper")
 local Frame = require("network.frame")
 local Fragments = require("network.fragments")
 local HttpAuth = require("gateway.http_auth")
+local HttpApp = require("gateway.http_app")
 local AuthStore = require("gateway.auth_store")
 local AppRouter = require("gateway.app_router")
 local log = require("log")
@@ -38,7 +40,11 @@ local MAX_WRITE_BUFFER_KB = 16 * 1024
 ---@field listen_id integer?
 ---@field version string? Gateway 版本号
 ---@field next_connection_id integer
+---@field next_http_stream_id integer
 ---@field handshakes table<integer, table> 正在读取 HTTP 请求头的 fd
+---@field http_streams table<integer, table> 在途应用 HTTP 流
+---@field http_stream_count integer 当前活跃应用 HTTP 流总数
+---@field http_user_stream_counts table<string, integer> 按用户名统计的活跃应用 HTTP 流数
 ---@field connections table<string, gateway.Connection> 握手完成后的活跃连接
 ---@field users table<string, gateway.UserState> 按 username 隔离的在线用户状态
 ---@field auth_store gateway.AuthStore
@@ -59,7 +65,11 @@ function Gateway:ctor()
     self.listen_id = nil
     self.version = nil
     self.next_connection_id = 0
+    self.next_http_stream_id = 0
     self.handshakes = {}
+    self.http_streams = {}
+    self.http_stream_count = 0
+    self.http_user_stream_counts = {}
     self.connections = {}
     self.users = {}
     self.auth_store = AuthStore:new(self)
@@ -86,6 +96,11 @@ end
 function Gateway:_next_connection_id()
     self.next_connection_id = self.next_connection_id + 1
     return tostring(self.next_connection_id)
+end
+
+function Gateway:_next_http_stream_id()
+    self.next_http_stream_id = self.next_http_stream_id + 1
+    return "http-" .. tostring(self.next_http_stream_id)
 end
 
 ---@param username string
@@ -121,6 +136,15 @@ end
 ---@param session_id string
 ---@param reason string
 function Gateway:close_session_connections(username, session_id, reason)
+    local doomed_streams = {}
+    for _, stream in pairs(self.http_streams) do
+        if stream.session_id == session_id then
+            doomed_streams[#doomed_streams + 1] = stream
+        end
+    end
+    for _, stream in ipairs(doomed_streams) do
+        stream:abort()
+    end
     local user = self.users[username]
     if not user then return end
     local doomed = {}
@@ -297,6 +321,88 @@ function Gateway:accept(fd, addr)
     end)
 end
 
+---@param readbytes fun(sz?: integer): string
+---@return integer? code
+---@return string? url
+---@return string? method
+---@return table? header
+---@return string? buffered
+local function read_request_header(readbytes)
+    local ok, code, url, method, header, buffered = pcall(function()
+        local tmpline = {}
+        local rest = http_internal.recvheader(readbytes, tmpline, "")
+        if not rest then
+            return 413
+        end
+        local request = tmpline[1]
+        if not request then
+            return 400
+        end
+        local req_method, req_url, raw_ver = request:match("^(%a+)%s+(.-)%s+HTTP/([%d%.]+)$")
+        if not req_method or not req_url or not raw_ver then
+            return 400
+        end
+        local httpver = tonumber(raw_ver)
+        if not httpver or httpver < 1.0 or httpver > 1.1 then
+            return 505
+        end
+        local parsed_header = http_internal.parseheader(tmpline, 2, {})
+        if not parsed_header then
+            return 400
+        end
+        return 200, req_url, req_method, parsed_header, rest
+    end)
+    if not ok then
+        return nil
+    end
+    return code, url, method, header, buffered
+end
+
+---@param readbytes fun(sz?: integer): string
+---@param header table<string, any>
+---@param buffered string
+---@param bodylimit integer
+---@return integer? code
+---@return string? body
+---@return table? updated_header
+local function read_small_body(readbytes, header, buffered, bodylimit)
+    local ok, code, body, updated = pcall(function()
+        local mode = header["transfer-encoding"]
+        if mode ~= nil then
+            if mode ~= "identity" and mode ~= "chunked" then
+                return 501
+            end
+        end
+        if mode == "chunked" then
+            local decoded, next_header = http_internal.recvchunkedbody(readbytes, bodylimit, header, buffered)
+            if not decoded then
+                return 413
+            end
+            return 200, decoded, next_header
+        end
+        local raw_length = header["content-length"]
+        local length = raw_length and tonumber(raw_length) or nil
+        if length ~= nil then
+            if length < 0 then
+                return 400
+            end
+            if length > bodylimit then
+                return 413
+            end
+            if #buffered >= length then
+                return 200, buffered:sub(1, length), header
+            end
+            local padding = readbytes(length - #buffered)
+            return 200, buffered .. padding, header
+        end
+        return 200, buffered, header
+    end)
+    if not ok then
+        return nil
+    end
+    return code, body, updated
+end
+
 ---@param fd integer
 ---@param addr string
 function Gateway:_serve(fd, addr)
@@ -317,7 +423,7 @@ function Gateway:_serve(fd, addr)
         socket.close(fd)
         return
     end
-    -- 单阶段超时仅覆盖 HTTP 请求头读取；WS Upgrade 鉴权通过后即已登录。
+    -- 先只读 <= 8 KiB HTTP 请求头，/apps/<app_id>/... 直接转交应用流式通道，不提前缓存大请求体。
     local timer = { fd = fd, done = false }
     self.handshakes[fd] = timer
     skynet.timeout(config.handshake_timeout_ticks, function()
@@ -328,22 +434,52 @@ function Gateway:_serve(fd, addr)
             socket.close(fd)
         end
     end)
-    local code, url, method, header, body = httpd.read_request(sockethelper.readfunc(fd), HttpAuth.max_body_bytes)
-    local timed_out = timer.done or self.handshakes[fd] ~= timer
-    timer.done = true
-    if self.handshakes[fd] == timer then
-        self.handshakes[fd] = nil
+    local function finish_handshake_timer()
+        local timed_out = timer.done or self.handshakes[fd] ~= timer
+        timer.done = true
+        if self.handshakes[fd] == timer then
+            self.handshakes[fd] = nil
+        end
+        return timed_out
     end
-    if timed_out or not code or self.closing then
+    local readbytes = sockethelper.readfunc(fd)
+    local code, url, method, header, buffered = read_request_header(readbytes)
+    if timer.done or self.handshakes[fd] ~= timer or not code or self.closing then
+        finish_handshake_timer()
         socket.close(fd)
         return
     end
     if code ~= 200 then
+        finish_handshake_timer()
         pcall(httpd.write_response, sockethelper.writefunc(fd), code)
         socket.close(fd)
         return
     end
     local path = tostring(url):match("^([^?]*)")
+    if HttpApp.is_route(path) then
+        if finish_handshake_timer() or self.closing then
+            socket.close(fd)
+            return
+        end
+        local ok, err = pcall(HttpApp.handle, self, fd, method, url, path, header, buffered, readbytes)
+        if not ok then
+            log.failure("gateway", "http_app path=" .. path, err)
+            pcall(socket.close, fd)
+        end
+        return
+    end
+    local body_code, body, next_header = read_small_body(readbytes, header, buffered, HttpAuth.max_body_bytes)
+    local timed_out = finish_handshake_timer()
+    if timed_out or not body_code or self.closing then
+        socket.close(fd)
+        return
+    end
+    if body_code ~= 200 then
+        pcall(httpd.write_response, sockethelper.writefunc(fd), body_code)
+        socket.close(fd)
+        return
+    end
+    header = next_header or header
     if HttpAuth.is_route(path) then
         local ok, err = pcall(HttpAuth.handle, self, fd, method, path, header, body)
         if not ok then
@@ -492,6 +628,13 @@ function Gateway:close()
         timer.done = true
         self.handshakes[fd] = nil
         socket.close(fd)
+    end
+    local active_streams = {}
+    for _, stream in pairs(self.http_streams) do
+        active_streams[#active_streams + 1] = stream
+    end
+    for _, stream in ipairs(active_streams) do
+        stream:abort()
     end
     -- 先原子取走在途活跃会话并立即向所有连接发 1001 关闭帧，再统一刷回持久化会话离线时间。
     local active_sessions = self.auth_store:take_active_sessions()

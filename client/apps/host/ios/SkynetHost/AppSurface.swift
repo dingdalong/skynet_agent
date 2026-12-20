@@ -107,7 +107,15 @@ final class AppSurface: UIView, WKNavigationDelegate {
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = controller
         configuration.websiteDataStore = .nonPersistent()
-        configuration.setURLSchemeHandler(AppAssets(entry: entry), forURLScheme: "skynet-app")
+        let currentAppId = appId
+        let assets = AppAssets(entry: entry) { [weak core] path, completion in
+            guard let core else {
+                completion(.failure(HostError("host", "宿主不可用")))
+                return
+            }
+            core.fetchAsset(appId: currentAppId, path: path, completion: completion)
+        }
+        configuration.setURLSchemeHandler(assets, forURLScheme: "skynet-app")
         configuration.suppressesIncrementalRendering = true
         let web = AppWebView(frame: bounds, configuration: configuration)
         web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -194,6 +202,29 @@ final class AppSurface: UIView, WKNavigationDelegate {
         if kind == "apps.openTest" {
             reply(.failure(HostError("capability", "iOS 暂不支持打开独立测试版，请在 Web 或 macOS 客户端打开")))
             return
+        }
+        if kind == "http.download" {
+            core.presentDownloadedFile = { [weak self] fileURL, _, done in
+                DispatchQueue.main.async {
+                    guard let presenter = self?.window?.rootViewController else {
+                        done(.failure(HostError("capability", "无法展示系统导出面板")))
+                        return
+                    }
+                    var top = presenter
+                    while let presented = top.presentedViewController { top = presented }
+                    let activity = UIActivityViewController(
+                        activityItems: [fileURL], applicationActivities: nil)
+                    activity.popoverPresentationController?.sourceView = self
+                    activity.completionWithItemsHandler = { _, _, _, error in
+                        if let error {
+                            done(.failure(error))
+                        } else {
+                            done(.success(()))
+                        }
+                    }
+                    top.present(activity, animated: true)
+                }
+            }
         }
         if kind == "view.ready" {
             guard body["presentationId"] as? String == presentationId else { return }

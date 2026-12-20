@@ -25,7 +25,7 @@ function acceptSnapshot(next: AppSnapshot) {
 const pending = new Map<
     string,
     {
-        resolve(value: Record<string, Json>): void;
+        resolve(value: Record<string, unknown>): void;
         reject(error: Error): void;
         timer?: ReturnType<typeof setTimeout>;
     }
@@ -39,6 +39,14 @@ const hostTransaction = new Set([
     "app-center.removeTest",
     "app-center.settingsSet",
     "app-center.testSettingsSet",
+    "http.request",
+    "http.upload",
+    "http.uploadBegin",
+    "http.uploadChunk",
+    "http.uploadCommit",
+    "http.uploadAbort",
+    "http.download",
+    "http.assetUrl",
 ]);
 // 页面等待略长于宿主上限（目录 45s、审批 120s），避免宿主尚未返回前页面抢先报超时。
 const longRequests = new Map([
@@ -70,10 +78,10 @@ window.addEventListener("skynet:message", (event) => {
     }
 });
 
-export function request(
+export function requestRaw(
     kind: string,
-    input: Record<string, Json> = {},
-): Promise<Record<string, Json>> {
+    input: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
         const handler = window.__skynetTransport;
         if (!handler) {
@@ -108,6 +116,13 @@ export function request(
             reject(error instanceof Error ? error : new Error(String(error)));
         }
     });
+}
+
+export function request(
+    kind: string,
+    input: Record<string, Json> = {},
+): Promise<Record<string, Json>> {
+    return requestRaw(kind, input) as Promise<Record<string, Json>>;
 }
 
 export function subscribe(listener: Listener): () => void {
@@ -150,3 +165,12 @@ export async function refreshSnapshot(): Promise<void> {
     const value = await request("snapshot");
     acceptSnapshot(value as unknown as AppSnapshot);
 }
+
+export {
+    AppHttpError,
+    http,
+    type AppAssetHandle,
+    type AppHttpDownloadOptions,
+    type AppHttpRequestOptions,
+    type AppHttpUploadOptions,
+} from "./http";

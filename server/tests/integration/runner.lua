@@ -7,6 +7,7 @@ local probes = {
     local_agent_probe = true,
     fake_llm_server = true,
     service_control_probe = true,
+    http_stream_probe = true,
 }
 
 skynet.start(function()

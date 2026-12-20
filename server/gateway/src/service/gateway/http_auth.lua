@@ -157,6 +157,42 @@ function HttpAuth.authenticate_upgrade(header)
     return true, token, nil, test_app_hash
 end
 
+---通用应用 HTTP 通道（/apps/<app_id>/...）鉴权规则（零具体应用判断）：
+---写操作强制 X-Skynet-Auth: 1 + 同源校验；Cookie 认证 GET 仅放行 Sec-Fetch-Site: same-origin；浏览器及测试子域禁用 Bearer。
+---@param method string
+---@param header table<string, any>
+---@return boolean ok
+---@return string|integer token_or_status
+---@return string? message
+---@return string? test_app_hash
+function HttpAuth.authenticate_http(method, header)
+    header = type(header) == "table" and header or {}
+    local same_origin, origin_err, is_browser = check_same_origin(header)
+    if not same_origin then
+        return false, 403, origin_err
+    end
+    local test_app_hash = HttpAuth.parse_test_app_hash(header["host"])
+    local bearer_token = extract_bearer(header["authorization"])
+    if bearer_token ~= nil and (is_browser or test_app_hash ~= nil) then
+        return false, 403, "浏览器及测试子域请求必须使用 Cookie 认证"
+    end
+    local is_mutating = method == "POST" or method == "PUT" or method == "DELETE"
+    if is_mutating and header["x-skynet-auth"] ~= "1" then
+        return false, 403, "缺少认证请求头"
+    end
+    if type(bearer_token) == "string" and bearer_token ~= "" then
+        return true, bearer_token, nil, test_app_hash
+    end
+    local cookie_token = extract_cookie(header["cookie"], COOKIE_NAME)
+    if type(cookie_token) == "string" and cookie_token ~= "" then
+        if method == "GET" and header["sec-fetch-site"] ~= "same-origin" then
+            return false, 403, "拒绝非同源的 Cookie GET 请求"
+        end
+        return true, cookie_token, nil, test_app_hash
+    end
+    return false, 401, "缺少登录凭证"
+end
+
 ---@param gateway gateway.Gateway
 ---@param fd integer
 ---@param method string

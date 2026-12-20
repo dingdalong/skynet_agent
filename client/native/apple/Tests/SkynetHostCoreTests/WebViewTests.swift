@@ -1573,6 +1573,11 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(checks?["dragBlocked"] as? Bool, true)
         XCTAssertEqual(checks?["saveBlocked"] as? Bool, true)
         XCTAssertEqual(checks?["selectAllBlocked"] as? Bool, true)
+
+        // macOS AppWebView 必须实现 runOpenPanelWith 以便网页 FileInput 打开原生文件选择框。
+        let openPanelSelector = #selector(
+            WKUIDelegate.webView(_:runOpenPanelWith:initiatedByFrame:completionHandler:))
+        XCTAssertEqual(web.uiDelegate?.responds(to: openPanelSelector), true)
     }
 }
 

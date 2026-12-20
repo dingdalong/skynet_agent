@@ -87,9 +87,25 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             end,
         }
 
+        local function build_raw_http(req)
+            local lines = { string.format("%s %s HTTP/1.1", req.method or "GET", req.url or "/") }
+            local headers = req.header or {}
+            local has_cl = false
+            for name, value in pairs(headers) do
+                if tostring(name):lower() == "content-length" then has_cl = true end
+                lines[#lines + 1] = string.format("%s: %s", name, tostring(value))
+            end
+            local body = req.body or ""
+            if #body > 0 and not has_cl then
+                lines[#lines + 1] = "Content-Length: " .. tostring(#body)
+            end
+            return table.concat(lines, "\r\n") .. "\r\n\r\n" .. body
+        end
+
         scope = Scope.new({
             gateway = false,
             ["gateway.http_auth"] = false,
+            ["gateway.http_app"] = false,
             ["gateway.auth_store"] = { new = function() return auth_store_mock end },
             ["gateway.app_router"] = { new = function() return router_mock end },
             ["helper.node_version"] = { read = function() return "1.5.2" end },
@@ -119,16 +135,32 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
                 end,
                 close = function(fd) socket_closes[#socket_closes + 1] = fd end,
                 close_fd = function(fd) socket_closes[#socket_closes + 1] = fd end,
+                write = function() return true end,
+                warning = function() end,
+                onclose = function() end,
+                invalid = function() return false end,
+                disconnected = function() return false end,
             },
             ["http.sockethelper"] = {
-                readfunc = function(fd) return fd end,
+                readfunc = function()
+                    local buf = build_raw_http(http_request)
+                    local pos = 1
+                    return function(sz)
+                        if pos > #buf then error("eof") end
+                        if sz then
+                            local out = buf:sub(pos, pos + sz - 1)
+                            pos = pos + #out
+                            if #out < sz then error("short read") end
+                            return out
+                        end
+                        local out = buf:sub(pos)
+                        pos = #buf + 1
+                        return out
+                    end
+                end,
                 writefunc = function(fd) return fd end,
             },
             ["http.httpd"] = {
-                read_request = function()
-                    return http_request.code, http_request.url, http_request.method, http_request.header,
-                        http_request.body
-                end,
                 write_response = function(fd, status, body, headers)
                     http_responses[#http_responses + 1] = {
                         fd = fd,

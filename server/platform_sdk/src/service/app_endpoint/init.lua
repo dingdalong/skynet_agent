@@ -44,6 +44,20 @@ Endpoint.commands = {
     publish = true,
     drain = true,
     finish = true,
+    http_open = true,
+    http_write = true,
+    http_finish = true,
+    http_read = true,
+    http_abort = true,
+}
+
+local HTTP_UNSUPPORTED_RESPONSE = {
+    done = true,
+    status = 404,
+    headers = {
+        ["content-type"] = "application/json; charset=utf-8",
+    },
+    body = '{"error":"该应用未启用 HTTP 文件接口"}',
 }
 
 ---@param key any
@@ -227,6 +241,123 @@ function Endpoint:request(_, key, generation, identity, body)
         identity, name, args)
     assert(code == error_code.succ and type(result) == "table", "应用请求处理失败")
     return self.codec:encode_body(name:gsub("Req$", "Res"), result)
+end
+
+---开启应用流式 HTTP 请求；未实现 `handle_http_open` 的业务应用直接返回 404 JSON。
+---@param _ base.CommandContext
+---@param key string
+---@param generation string
+---@param identity table
+---@param stream_id string
+---@param meta table
+---@return table? result
+---@return error_code? err_code
+function Endpoint:http_open(_, key, generation, identity, stream_id, meta)
+    check_key(key)
+    if generation ~= self.generation or self.draining or self.closed then
+        return nil, error_code.server_busy
+    end
+    assert(type(identity) == "table" and type(identity.username) == "string" and identity.username ~= "",
+        "缺少 HTTP 请求用户身份")
+    assert(type(stream_id) == "string" and stream_id ~= "", "缺少 HTTP 流标识")
+    assert(type(meta) == "table", "缺少 HTTP 请求元数据")
+    local code, result = rpc.call_no_timeout(self.workers:select(identity.username), "handle_http_open",
+        identity, stream_id, meta)
+    if code == error_code.invalid_command then
+        return HTTP_UNSUPPORTED_RESPONSE
+    end
+    assert(code == error_code.succ and type(result) == "table", "应用 HTTP 请求初始化失败")
+    return result
+end
+
+---向业务工作服务追加一块上行 HTTP 流数据。
+---@param _ base.CommandContext
+---@param key string
+---@param generation string
+---@param username string
+---@param stream_id string
+---@param chunk string
+---@return table? result
+---@return error_code? err_code
+function Endpoint:http_write(_, key, generation, username, stream_id, chunk)
+    check_key(key)
+    if generation ~= self.generation or self.draining or self.closed then
+        return nil, error_code.server_busy
+    end
+    assert(type(username) == "string" and username ~= "", "缺少 HTTP 写入用户名")
+    assert(type(stream_id) == "string" and stream_id ~= "", "缺少 HTTP 流标识")
+    assert(type(chunk) == "string", "无效的 HTTP 写入分块")
+    local code, result = rpc.call_no_timeout(self.workers:select(username), "handle_http_write", stream_id, chunk)
+    if code == error_code.invalid_command then
+        return HTTP_UNSUPPORTED_RESPONSE
+    end
+    assert(code == error_code.succ and type(result) == "table", "应用 HTTP 流写入失败")
+    return result
+end
+
+---通知业务工作服务上行 HTTP 请求体已发送完毕并提交处理。
+---@param _ base.CommandContext
+---@param key string
+---@param generation string
+---@param username string
+---@param stream_id string
+---@return table? result
+---@return error_code? err_code
+function Endpoint:http_finish(_, key, generation, username, stream_id)
+    check_key(key)
+    if generation ~= self.generation or self.draining or self.closed then
+        return nil, error_code.server_busy
+    end
+    assert(type(username) == "string" and username ~= "", "缺少 HTTP 提交用户名")
+    assert(type(stream_id) == "string" and stream_id ~= "", "缺少 HTTP 流标识")
+    local code, result = rpc.call_no_timeout(self.workers:select(username), "handle_http_finish", stream_id)
+    if code == error_code.invalid_command then
+        return HTTP_UNSUPPORTED_RESPONSE
+    end
+    assert(code == error_code.succ and type(result) == "table", "应用 HTTP 流提交失败")
+    return result
+end
+
+---从业务工作服务拉取下一块下行 HTTP 响应流数据。
+---@param _ base.CommandContext
+---@param key string
+---@param generation string
+---@param username string
+---@param stream_id string
+---@return table? result
+---@return error_code? err_code
+function Endpoint:http_read(_, key, generation, username, stream_id)
+    check_key(key)
+    if generation ~= self.generation or self.draining or self.closed then
+        return nil, error_code.server_busy
+    end
+    assert(type(username) == "string" and username ~= "", "缺少 HTTP 读取用户名")
+    assert(type(stream_id) == "string" and stream_id ~= "", "缺少 HTTP 流标识")
+    local code, result = rpc.call_no_timeout(self.workers:select(username), "handle_http_read", stream_id)
+    if code == error_code.invalid_command then
+        return { error = "该应用未启用 HTTP 文件接口" }
+    end
+    assert(code == error_code.succ and type(result) == "table", "应用 HTTP 流读取失败")
+    return result
+end
+
+---尽力中止并清理指定 HTTP 流的在途句柄或临时文件（排空期间也放行）。
+---@param _ base.CommandContext
+---@param key string
+---@param generation string
+---@param username string
+---@param stream_id string
+---@return boolean
+function Endpoint:http_abort(_, key, generation, username, stream_id)
+    check_key(key)
+    if generation ~= self.generation or self.closed then
+        return false
+    end
+    if type(username) ~= "string" or username == "" or type(stream_id) ~= "string" or stream_id == "" then
+        return false
+    end
+    local code = rpc.call_no_timeout(self.workers:select(username), "handle_http_abort", stream_id)
+    return code == error_code.succ
 end
 
 function Endpoint:publish(context, username, name, args)

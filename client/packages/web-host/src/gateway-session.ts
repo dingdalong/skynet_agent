@@ -49,6 +49,101 @@ export type GatewayEvent =
     | { kind: "platform"; name: string; app: string; data: string }
     | { kind: "notification"; app: string; data: string };
 
+const MAX_APP_HTTP_PATH_BYTES = 2048;
+const MAX_APP_HTTP_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_APP_HTTP_ASSET_BYTES = 5 * 1024 * 1024;
+const MAX_APP_HTTP_TEXT_RESPONSE_BYTES = 4 * 1024 * 1024;
+const SAFE_ASSET_IMAGE_MIMES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+]);
+const ALLOWED_APP_HTTP_METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
+const FORBIDDEN_APP_HTTP_HEADERS = new Set([
+    "authorization",
+    "cookie",
+    "host",
+    "origin",
+    "referer",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "upgrade",
+]);
+
+export function validateAppHttpPath(appId: string, rawPath: string): string {
+    if (
+        typeof rawPath !== "string" ||
+        !rawPath.startsWith("/") ||
+        rawPath.startsWith("//") ||
+        rawPath.length > MAX_APP_HTTP_PATH_BYTES ||
+        rawPath.includes("\\") ||
+        rawPath.includes("#") ||
+        /[\x00-\x1f\x7f]/.test(rawPath)
+    ) {
+        throw new HostError("http", "应用 HTTP 路径无效");
+    }
+    const queryIndex = rawPath.indexOf("?");
+    const pathname = queryIndex >= 0 ? rawPath.slice(0, queryIndex) : rawPath;
+    for (const segment of pathname.split("/")) {
+        let decoded: string;
+        try {
+            decoded = decodeURIComponent(segment);
+        } catch {
+            throw new HostError("http", "应用 HTTP 路径编码无效");
+        }
+        if (
+            segment === ".." ||
+            decoded === ".." ||
+            decoded.includes("/") ||
+            decoded.includes("\\") ||
+            /[\x00-\x1f\x7f]/.test(decoded)
+        ) {
+            throw new HostError("http", "应用 HTTP 路径包含非法目录跳转");
+        }
+    }
+    const encodedAppId = encodeURIComponent(appId);
+    const probeOrigin = "http://skynet.invalid";
+    const parsed = new URL(`/apps/${encodedAppId}${rawPath}`, probeOrigin);
+    if (
+        parsed.origin !== probeOrigin ||
+        !parsed.pathname.startsWith(`/apps/${encodedAppId}/`)
+    ) {
+        throw new HostError("http", "应用 HTTP 路径越界");
+    }
+    return `${parsed.pathname}${parsed.search}`;
+}
+
+function sanitizeAppHttpHeaders(
+    headers: Record<string, unknown> | undefined,
+    mutating: boolean,
+): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+        for (const [rawKey, rawValue] of Object.entries(headers)) {
+            if (typeof rawValue !== "string") continue;
+            const key = rawKey.trim();
+            const lower = key.toLowerCase();
+            if (
+                !key ||
+                !/^[A-Za-z0-9-]+$/.test(key) ||
+                FORBIDDEN_APP_HTTP_HEADERS.has(lower) ||
+                lower.startsWith("sec-") ||
+                lower.startsWith("x-skynet-") ||
+                /[\r\n]/.test(rawValue)
+            ) {
+                continue;
+            }
+            out[key] = rawValue;
+        }
+    }
+    if (mutating) {
+        out["X-Skynet-Auth"] = "1";
+    }
+    return out;
+}
+
 export function gatewaySocketUrl(serverUrl: string): string {
     const target = new URL("/agent", serverUrl);
     if (target.protocol === "https:") target.protocol = "wss:";
@@ -316,14 +411,19 @@ export class GatewaySession {
     #pending = new Map<number, PendingEntry>();
 
     readonly socketUrl: string;
+    private readonly origin: string;
+    private readonly fetcher: typeof fetch;
 
     constructor(
         readonly url: string,
         private readonly factory: SocketFactory,
         private readonly auth: Pick<AuthClient, "resume">,
         private readonly event: (event: GatewayEvent) => void,
+        fetcher: typeof fetch = fetch,
     ) {
         this.socketUrl = gatewaySocketUrl(url);
+        this.origin = new URL(url).origin;
+        this.fetcher = fetcher;
     }
 
     get isOnline(): boolean {
@@ -616,6 +716,150 @@ export class GatewaySession {
             reply.reject(error);
         });
         return reply.promise;
+    }
+
+    appHttpDownloadPath(appId: string, rawPath: string): string {
+        if (!this.isOnline) {
+            throw new HostError("network", "网关连接不可用");
+        }
+        return validateAppHttpPath(appId, rawPath);
+    }
+
+    async appHttpRequest(
+        appId: string,
+        options: {
+            method: string;
+            path: string;
+            body?: string | Blob;
+            headers?: Record<string, unknown>;
+        },
+    ): Promise<{ status: number; contentType: string; body: string }> {
+        if (!this.isOnline) {
+            throw new HostError("network", "网关连接不可用");
+        }
+        const method = options.method.toUpperCase();
+        if (!ALLOWED_APP_HTTP_METHODS.has(method)) {
+            throw new HostError("http", "不支持的 HTTP 方法");
+        }
+        const scopedPath = validateAppHttpPath(appId, options.path);
+        const body = options.body;
+        if (body instanceof Blob && body.size > MAX_APP_HTTP_UPLOAD_BYTES) {
+            throw new HostError("size", "上传文件超过 64 MiB 上限");
+        }
+        const mutating =
+            method === "POST" || method === "PUT" || method === "DELETE";
+        const headers = sanitizeAppHttpHeaders(options.headers, mutating);
+        if (
+            body instanceof Blob &&
+            !Object.keys(headers).some(
+                (key) => key.toLowerCase() === "content-type",
+            )
+        ) {
+            headers["Content-Type"] = body.type || "application/octet-stream";
+        }
+        let response: Response;
+        try {
+            response = await this.fetcher(`${this.origin}${scopedPath}`, {
+                method,
+                credentials: "same-origin",
+                redirect: "error",
+                headers,
+                ...(body !== undefined ? { body } : {}),
+                signal: AbortSignal.timeout(300_000),
+            });
+        } catch (error) {
+            throw new HostError(
+                "network",
+                error instanceof Error ? error.message : "应用 HTTP 请求失败",
+            );
+        }
+        const contentLengthHeader = response.headers.get("content-length");
+        if (contentLengthHeader) {
+            const declared = Number(contentLengthHeader);
+            if (
+                Number.isFinite(declared) &&
+                declared > MAX_APP_HTTP_TEXT_RESPONSE_BYTES
+            ) {
+                throw new HostError("size", "应用响应体超过文本读取上限");
+            }
+        }
+        const text = await response.text();
+        if (
+            new TextEncoder().encode(text).length >
+            MAX_APP_HTTP_TEXT_RESPONSE_BYTES
+        ) {
+            throw new HostError("size", "应用响应体超过文本读取上限");
+        }
+        return {
+            status: response.status,
+            contentType: response.headers.get("content-type") ?? "",
+            body: text,
+        };
+    }
+
+    async appHttpAsset(
+        appId: string,
+        rawPath: string,
+    ): Promise<{ blob: Blob; contentType: string }> {
+        if (!this.isOnline) {
+            throw new HostError("network", "网关连接不可用");
+        }
+        const scopedPath = validateAppHttpPath(appId, rawPath);
+        let response: Response;
+        try {
+            response = await this.fetcher(`${this.origin}${scopedPath}`, {
+                method: "GET",
+                credentials: "same-origin",
+                redirect: "error",
+                signal: AbortSignal.timeout(60_000),
+            });
+        } catch (error) {
+            throw new HostError(
+                "network",
+                error instanceof Error ? error.message : "资源加载失败",
+            );
+        }
+        if (!response.ok) {
+            let msg = `资源加载失败（HTTP ${response.status}）`;
+            try {
+                const payload = (await response.json()) as Record<
+                    string,
+                    unknown
+                >;
+                if (typeof payload?.error === "string" && payload.error) {
+                    msg = payload.error;
+                }
+            } catch {
+                // ignore non-json error body
+            }
+            throw new HostError("http", msg);
+        }
+        const contentLengthHeader = response.headers.get("content-length");
+        if (contentLengthHeader) {
+            const declared = Number(contentLengthHeader);
+            if (
+                Number.isFinite(declared) &&
+                declared > MAX_APP_HTTP_ASSET_BYTES
+            ) {
+                throw new HostError("size", "预览资源超过 5 MiB 上限");
+            }
+        }
+        const rawBlob = await response.blob();
+        if (rawBlob.size > MAX_APP_HTTP_ASSET_BYTES) {
+            throw new HostError("size", "预览资源超过 5 MiB 上限");
+        }
+        const rawMime = (response.headers.get("content-type") ?? "")
+            .split(";")[0]
+            .trim()
+            .toLowerCase();
+        const safeMime = SAFE_ASSET_IMAGE_MIMES.has(rawMime)
+            ? rawMime
+            : "application/octet-stream";
+        const blob =
+            rawBlob.type === safeMime
+                ? rawBlob
+                : new Blob([rawBlob], { type: safeMime });
+        return { blob, contentType: safeMime };
     }
 
     close() {

@@ -1,0 +1,638 @@
+local skynet = require("skynet")
+local socket = require("skynet.socket")
+local cjson = require("cjson")
+local rpc = require("rpc")
+local log = require("log")
+local error_code = require("error_code")
+local Frame = require("network.frame")
+local HttpAuth = require("gateway.http_auth")
+
+local MAX_GLOBAL_STREAMS = 32
+local MAX_USER_STREAMS = 4
+local MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+local CHUNK_BYTES = 256 * 1024
+local RPC_TIMEOUT_TICKS = 3000
+local ABORT_TIMEOUT_TICKS = 500
+local UPLOAD_IDLE_TIMEOUT_TICKS = 3000
+local TOTAL_STREAM_TIMEOUT_TICKS = 30000
+local BACKPRESSURE_PAUSE_KB = 2048
+local BACKPRESSURE_STALL_TICKS = 3000
+local MAX_FORWARDED_HEADER_BYTES = 1024
+
+local ALLOWED_METHODS = {
+    GET = true,
+    POST = true,
+    PUT = true,
+    DELETE = true,
+}
+
+local FORWARDED_REQUEST_HEADERS = {
+    ["content-type"] = true,
+    ["accept"] = true,
+    ["if-none-match"] = true,
+    ["if-modified-since"] = true,
+}
+
+local HOP_BY_HOP_HEADERS = {
+    ["content-length"] = true,
+    ["transfer-encoding"] = true,
+    ["connection"] = true,
+    ["keep-alive"] = true,
+    ["upgrade"] = true,
+    ["te"] = true,
+    ["trailer"] = true,
+    ["proxy-connection"] = true,
+}
+
+local STATUS_TEXT = {
+    [200] = "OK",
+    [201] = "Created",
+    [204] = "No Content",
+    [400] = "Bad Request",
+    [401] = "Unauthorized",
+    [403] = "Forbidden",
+    [404] = "Not Found",
+    [405] = "Method Not Allowed",
+    [408] = "Request Timeout",
+    [409] = "Conflict",
+    [411] = "Length Required",
+    [413] = "Payload Too Large",
+    [415] = "Unsupported Media Type",
+    [429] = "Too Many Requests",
+    [500] = "Internal Server Error",
+    [502] = "Bad Gateway",
+    [503] = "Service Unavailable",
+    [504] = "Gateway Timeout",
+}
+
+local HttpApp = {
+    max_global_streams = MAX_GLOBAL_STREAMS,
+    max_user_streams = MAX_USER_STREAMS,
+    max_upload_bytes = MAX_UPLOAD_BYTES,
+    chunk_bytes = CHUNK_BYTES,
+    backpressure_pause_kb = BACKPRESSURE_PAUSE_KB,
+    backpressure_stall_ticks = BACKPRESSURE_STALL_TICKS,
+    upload_idle_timeout_ticks = UPLOAD_IDLE_TIMEOUT_TICKS,
+    total_stream_timeout_ticks = TOTAL_STREAM_TIMEOUT_TICKS,
+}
+
+---@param path string?
+---@return boolean
+function HttpApp.is_route(path)
+    return type(path) == "string" and path:sub(1, 6) == "/apps/"
+end
+
+---@param fd integer
+---@param data string
+---@return boolean
+local function write_raw(fd, data)
+    if data == "" then return true end
+    local ok, written = pcall(socket.write, fd, data)
+    return ok and written ~= false
+end
+
+---@param headers table?
+---@param lines string[]
+local function append_safe_headers(headers, lines)
+    if type(headers) ~= "table" then return end
+    for raw_name, raw_value in pairs(headers) do
+        if type(raw_name) == "string" and raw_name:match("^[A-Za-z0-9%-]+$") then
+            local lower = raw_name:lower()
+            if not HOP_BY_HOP_HEADERS[lower] then
+                if type(raw_value) == "string" and not raw_value:find("[\r\n]") then
+                    lines[#lines + 1] = lower .. ": " .. raw_value .. "\r\n"
+                elseif type(raw_value) == "table" then
+                    for _, item in ipairs(raw_value) do
+                        if type(item) == "string" and not item:find("[\r\n]") then
+                            lines[#lines + 1] = lower .. ": " .. item .. "\r\n"
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+---@param status integer
+---@return integer
+local function normalize_status(status)
+    local code = math.tointeger(status)
+    if not code or code < 200 or code > 599 then
+        return 500
+    end
+    return code
+end
+
+---手写固定长度 HTTP/1.1 响应（绕开 httpd.write_response 对流函数强加 chunked 的限制）。
+---@param fd integer
+---@param status integer
+---@param headers table?
+---@param body string?
+---@return boolean
+local function write_full_response(fd, status, headers, body)
+    local code = normalize_status(status)
+    local payload = type(body) == "string" and body or ""
+    local lines = {
+        string.format("HTTP/1.1 %03d %s\r\n", code, STATUS_TEXT[code] or "Unknown"),
+    }
+    append_safe_headers(headers, lines)
+    lines[#lines + 1] = string.format("content-length: %d\r\n", #payload)
+    lines[#lines + 1] = "connection: close\r\n\r\n"
+    if not write_raw(fd, table.concat(lines)) then
+        return false
+    end
+    if #payload > 0 then
+        return write_raw(fd, payload)
+    end
+    return true
+end
+
+---@param fd integer
+---@param status integer
+---@param message string
+local function write_json_error(fd, status, message)
+    write_full_response(fd, status, {
+        ["content-type"] = "application/json; charset=utf-8",
+        ["cache-control"] = "no-store",
+        ["x-content-type-options"] = "nosniff",
+    }, cjson.encode({ error = message }))
+end
+
+---@param header table<string, any>
+---@return table<string, string>
+local function pick_forwarded_headers(header)
+    local forwarded = {}
+    for name in pairs(FORWARDED_REQUEST_HEADERS) do
+        local value = header[name]
+        if type(value) == "string" and #value <= MAX_FORWARDED_HEADER_BYTES and not value:find("[\r\n]") then
+            forwarded[name] = value
+        end
+    end
+    return forwarded
+end
+
+---@param method string
+---@param header table<string, any>
+---@param buffered string
+---@return integer? content_length
+---@return integer? err_status
+---@return string? err_message
+local function parse_body_length(method, header, buffered)
+    local transfer_encoding = header["transfer-encoding"]
+    if transfer_encoding ~= nil then
+        if type(transfer_encoding) ~= "string" or transfer_encoding:lower() ~= "identity" then
+            return nil, 411, "不支持分块上传，请提供明确的 Content-Length"
+        end
+    end
+    local raw_length = header["content-length"]
+    if raw_length ~= nil then
+        if type(raw_length) ~= "string" or not raw_length:match("^%d+$") then
+            return nil, 400, "无效的 Content-Length 请求头"
+        end
+        local length = math.tointeger(raw_length)
+        if not length or length < 0 then
+            return nil, 400, "无效的 Content-Length 请求头"
+        end
+        if length > HttpApp.max_upload_bytes then
+            return nil, 413, "上传数据超过 64 MiB 上限"
+        end
+        return length
+    end
+    if method == "POST" or method == "PUT" then
+        return nil, 411, "上传请求必须提供 Content-Length"
+    end
+    if type(buffered) == "string" and #buffered > 0 then
+        return nil, 400, "无效的请求体"
+    end
+    return 0
+end
+
+---@param stream table
+local function close_fd_once(stream)
+    if stream.fd_closing then return end
+    stream.fd_closing = true
+    pcall(socket.close, stream.fd)
+end
+
+---@param timer table?
+local function cancel_timer(timer)
+    if timer then
+        timer.cancelled = true
+    end
+end
+
+---@param stream table
+local function wake_backpressure(stream)
+    local co = stream.wait_co
+    if co then
+        stream.wait_co = nil
+        skynet.wakeup(co)
+    end
+end
+
+---@param stream table
+local function abort_stream_local(stream)
+    stream.aborted = true
+    cancel_timer(stream.total_timer)
+    cancel_timer(stream.idle_timer)
+    cancel_timer(stream.stall_timer)
+    stream.total_timer = nil
+    stream.idle_timer = nil
+    stream.stall_timer = nil
+    wake_backpressure(stream)
+    close_fd_once(stream)
+end
+
+---@param gateway gateway.Gateway
+---@param stream table
+---@param target table
+---@param content_length integer
+---@param buffered string
+---@param readbytes fun(sz?: integer): string
+---@return table? download_meta
+local function run_upload(gateway, stream, target, content_length, buffered, readbytes)
+    local fd = stream.fd
+    local remaining = content_length
+    local pending = buffered or ""
+    while remaining > 0 do
+        if stream.aborted or gateway.closing then
+            return nil
+        end
+        local target_size = math.min(HttpApp.chunk_bytes, remaining)
+        if #pending < target_size then
+            local parts = {}
+            local total = 0
+            if #pending > 0 then
+                parts[1] = pending
+                total = #pending
+                pending = ""
+            end
+            while total < target_size do
+                if stream.aborted or gateway.closing then
+                    return nil
+                end
+                local idle_timer = { cancelled = false }
+                stream.idle_timer = idle_timer
+                skynet.timeout(HttpApp.upload_idle_timeout_ticks, function()
+                    if idle_timer.cancelled or stream.aborted or stream.closed then return end
+                    abort_stream_local(stream)
+                end)
+                local ok_read, chunk = pcall(readbytes)
+                idle_timer.cancelled = true
+                if stream.idle_timer == idle_timer then
+                    stream.idle_timer = nil
+                end
+                if not ok_read or type(chunk) ~= "string" or #chunk == 0 then
+                    return nil
+                end
+                parts[#parts + 1] = chunk
+                total = total + #chunk
+            end
+            pending = table.concat(parts)
+        end
+        local piece = pending:sub(1, target_size)
+        pending = pending:sub(target_size + 1)
+        remaining = remaining - #piece
+        local code, res, app_err = rpc.call_timeout(RPC_TIMEOUT_TICKS, target.address, "http_write",
+            target.key, target.generation, target.identity.username, stream.id, piece)
+        if stream.aborted or gateway.closing then
+            return nil
+        end
+        if code == error_code.succ and res == nil and app_err == error_code.server_busy then
+            stream.remote_opened = false
+            write_json_error(fd, 503, "应用服务已下线")
+            return nil
+        end
+        if code == error_code.timeout then
+            write_json_error(fd, 504, "文件上传处理超时")
+            return nil
+        end
+        if code ~= error_code.succ or type(res) ~= "table" then
+            write_json_error(fd, 502, "应用文件写入失败")
+            return nil
+        end
+        if res.done then
+            stream.remote_opened = false
+            write_full_response(fd, res.status or 400, res.headers, res.body or "")
+            return nil
+        end
+    end
+    local code, finish_res, app_err = rpc.call_timeout(RPC_TIMEOUT_TICKS, target.address, "http_finish",
+        target.key, target.generation, target.identity.username, stream.id)
+    if stream.aborted or gateway.closing then
+        return nil
+    end
+    if code == error_code.succ and finish_res == nil and app_err == error_code.server_busy then
+        stream.remote_opened = false
+        write_json_error(fd, 503, "应用服务已下线")
+        return nil
+    end
+    if code == error_code.timeout then
+        write_json_error(fd, 504, "文件提交超时")
+        return nil
+    end
+    if code ~= error_code.succ or type(finish_res) ~= "table" then
+        write_json_error(fd, 502, "应用文件提交失败")
+        return nil
+    end
+    if finish_res.done then
+        stream.remote_opened = false
+        write_full_response(fd, finish_res.status or 200, finish_res.headers, finish_res.body or "")
+        return nil
+    end
+    if finish_res.mode == "download" then
+        return finish_res
+    end
+    write_json_error(fd, 502, "应用文件响应格式无效")
+    return nil
+end
+
+---@param gateway gateway.Gateway
+---@param stream table
+---@param target table
+---@param download_meta table
+local function run_download(gateway, stream, target, download_meta)
+    local fd = stream.fd
+    local paused = false
+    local stalled = false
+
+    socket.onclose(fd, function()
+        if stream.closed then return end
+        stream.aborted = true
+        cancel_timer(stream.stall_timer)
+        stream.stall_timer = nil
+        wake_backpressure(stream)
+    end)
+
+    socket.warning(fd, function(_, size_kb)
+        if stream.aborted or stream.closed then return end
+        if size_kb == 0 then
+            paused = false
+            cancel_timer(stream.stall_timer)
+            stream.stall_timer = nil
+            wake_backpressure(stream)
+        elseif size_kb >= HttpApp.backpressure_pause_kb then
+            if not paused then
+                paused = true
+                local stall_timer = { cancelled = false }
+                stream.stall_timer = stall_timer
+                skynet.timeout(HttpApp.backpressure_stall_ticks, function()
+                    if stall_timer.cancelled or stream.aborted or stream.closed or not paused then return end
+                    stalled = true
+                    abort_stream_local(stream)
+                end)
+            end
+        end
+    end)
+
+    local code_num = normalize_status(download_meta.status or 200)
+    local expected_length = download_meta.content_length ~= nil and math.tointeger(download_meta.content_length) or nil
+    if expected_length ~= nil and expected_length < 0 then
+        expected_length = nil
+    end
+    local lines = {
+        string.format("HTTP/1.1 %03d %s\r\n", code_num, STATUS_TEXT[code_num] or "OK"),
+    }
+    append_safe_headers(download_meta.headers, lines)
+    if expected_length ~= nil then
+        lines[#lines + 1] = string.format("content-length: %d\r\n", expected_length)
+    else
+        lines[#lines + 1] = "transfer-encoding: chunked\r\n"
+    end
+    lines[#lines + 1] = "connection: close\r\n\r\n"
+    if not write_raw(fd, table.concat(lines)) then
+        return
+    end
+
+    local sent_bytes = 0
+    while not stream.aborted and not gateway.closing do
+        if socket.disconnected(fd) then
+            return
+        end
+        if paused then
+            stream.wait_co = coroutine.running()
+            skynet.wait(stream.wait_co)
+            stream.wait_co = nil
+            if stalled or stream.aborted or gateway.closing or socket.disconnected(fd) then
+                return
+            end
+        end
+        local code, res, app_err = rpc.call_timeout(RPC_TIMEOUT_TICKS, target.address, "http_read",
+            target.key, target.generation, target.identity.username, stream.id)
+        if stream.aborted or gateway.closing or socket.disconnected(fd) then
+            return
+        end
+        if code ~= error_code.succ or type(res) ~= "table" or res.error then
+            -- 下行流中途报错：直接返回由收尾逻辑关闭 socket 并通知 http_abort，绝不写 chunked 结束帧 0\r\n\r\n。
+            log.failure("gateway.http_app", "http_read app=" .. target.app_id,
+                tostring(res and res.error or app_err or code))
+            return
+        end
+        local chunk = res.chunk
+        if type(chunk) == "string" and #chunk > 0 then
+            if expected_length ~= nil then
+                if sent_bytes + #chunk > expected_length then
+                    log.failure("gateway.http_app", "length_overflow app=" .. target.app_id,
+                        string.format("sent=%d chunk=%d expected=%d", sent_bytes, #chunk, expected_length))
+                    return
+                end
+                if not write_raw(fd, chunk) then
+                    return
+                end
+                sent_bytes = sent_bytes + #chunk
+            else
+                if not write_raw(fd, string.format("%x\r\n", #chunk))
+                    or not write_raw(fd, chunk)
+                    or not write_raw(fd, "\r\n") then
+                    return
+                end
+            end
+        end
+        if res.eof then
+            if expected_length ~= nil and sent_bytes ~= expected_length then
+                log.failure("gateway.http_app", "length_truncated app=" .. target.app_id,
+                    string.format("sent=%d expected=%d", sent_bytes, expected_length))
+                return
+            end
+            if expected_length == nil then
+                if not write_raw(fd, "0\r\n\r\n") then
+                    return
+                end
+            end
+            stream.remote_opened = false
+            return
+        end
+    end
+end
+
+---处理 /apps/<app_id>/<subpath> 通用应用流式 HTTP 请求（零具体应用逻辑）。
+---@param gateway gateway.Gateway
+---@param fd integer
+---@param method string
+---@param url string
+---@param path string
+---@param header table<string, any>
+---@param buffered string
+---@param readbytes fun(sz?: integer): string
+function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readbytes)
+    local app_id, subpath = path:match("^/apps/([^/]+)(/.*)$")
+    if not app_id or not Frame.valid_app(app_id) or app_id == "app-center" or app_id == "user-management" then
+        write_json_error(fd, 404, "无效的应用文件接口路径")
+        pcall(socket.close, fd)
+        return
+    end
+    if not ALLOWED_METHODS[method] then
+        write_json_error(fd, 405, "不支持的 HTTP 方法")
+        pcall(socket.close, fd)
+        return
+    end
+    local auth_ok, token_or_status, auth_msg, test_app_hash = HttpAuth.authenticate_http(method, header)
+    if not auth_ok then
+        write_json_error(fd, token_or_status, auth_msg or "未授权访问")
+        pcall(socket.close, fd)
+        return
+    end
+    local resolved, sess_status, sess_msg = gateway.auth_store:resolve_http_session(token_or_status, test_app_hash)
+    if not resolved then
+        write_json_error(fd, sess_status or 401, sess_msg or "登录会话已过期，请重新登录")
+        pcall(socket.close, fd)
+        return
+    end
+    local target, target_status, target_msg = gateway.app_router:resolve_http_target(app_id, resolved)
+    if not target then
+        write_json_error(fd, target_status or 404, target_msg or "应用不可用")
+        pcall(socket.close, fd)
+        return
+    end
+    local content_length, len_status, len_msg = parse_body_length(method, header, buffered)
+    if not content_length then
+        write_json_error(fd, len_status or 400, len_msg or "无效的请求体长度")
+        pcall(socket.close, fd)
+        return
+    end
+    if gateway.closing then
+        write_json_error(fd, 503, "服务正在关闭")
+        pcall(socket.close, fd)
+        return
+    end
+    local username = target.identity.username
+    local user_count = gateway.http_user_stream_counts[username] or 0
+    if gateway.http_stream_count >= HttpApp.max_global_streams or user_count >= HttpApp.max_user_streams then
+        write_json_error(fd, 429, "并发文件传输数已达上限，请稍后重试")
+        pcall(socket.close, fd)
+        return
+    end
+
+    local stream = {
+        id = gateway:_next_http_stream_id(),
+        fd = fd,
+        username = username,
+        session_id = resolved.session.id,
+        aborted = false,
+        closed = false,
+        fd_closing = false,
+        remote_opened = false,
+        wait_co = nil,
+        total_timer = nil,
+        idle_timer = nil,
+        stall_timer = nil,
+    }
+    function stream:abort()
+        abort_stream_local(self)
+    end
+
+    gateway.http_streams[fd] = stream
+    gateway.http_stream_count = gateway.http_stream_count + 1
+    gateway.http_user_stream_counts[username] = user_count + 1
+
+    local total_timer = { cancelled = false }
+    stream.total_timer = total_timer
+    skynet.timeout(HttpApp.total_stream_timeout_ticks, function()
+        if total_timer.cancelled or stream.aborted or stream.closed then return end
+        abort_stream_local(stream)
+    end)
+
+    local ok, err = xpcall(function()
+        local query = url:match("%?(.*)$") or ""
+        local meta = {
+            method = method,
+            path = subpath,
+            query = query,
+            headers = pick_forwarded_headers(header),
+            content_length = content_length,
+        }
+        stream.remote_opened = true
+        local code, opened, app_err = rpc.call_timeout(RPC_TIMEOUT_TICKS, target.address, "http_open",
+            target.key, target.generation, target.identity, stream.id, meta)
+        if stream.aborted or gateway.closing then
+            return
+        end
+        if code == error_code.succ and opened == nil and app_err == error_code.server_busy then
+            stream.remote_opened = false
+            write_json_error(fd, 503, "应用服务已下线")
+            return
+        end
+        if code == error_code.timeout then
+            write_json_error(fd, 504, "应用文件请求超时")
+            return
+        end
+        if code ~= error_code.succ or type(opened) ~= "table" then
+            stream.remote_opened = false
+            write_json_error(fd, 502, "应用文件服务不可用")
+            return
+        end
+        if opened.done then
+            stream.remote_opened = false
+            write_full_response(fd, opened.status or 200, opened.headers, opened.body or "")
+            return
+        end
+        local download_meta
+        if opened.mode == "upload" then
+            download_meta = run_upload(gateway, stream, target, content_length, buffered, readbytes)
+        elseif opened.mode == "download" then
+            download_meta = opened
+        else
+            write_json_error(fd, 502, "应用文件响应模式无效")
+            return
+        end
+        if download_meta then
+            run_download(gateway, stream, target, download_meta)
+        end
+    end, debug.traceback)
+    if not ok then
+        log.failure("gateway.http_app", "handle app=" .. app_id, err)
+    end
+
+    stream.closed = true
+    cancel_timer(stream.total_timer)
+    cancel_timer(stream.idle_timer)
+    cancel_timer(stream.stall_timer)
+    stream.total_timer = nil
+    stream.idle_timer = nil
+    stream.stall_timer = nil
+
+    if gateway.http_streams[fd] == stream then
+        gateway.http_streams[fd] = nil
+        gateway.http_stream_count = math.max(0, gateway.http_stream_count - 1)
+        local next_user_count = (gateway.http_user_stream_counts[username] or 1) - 1
+        if next_user_count <= 0 then
+            gateway.http_user_stream_counts[username] = nil
+        else
+            gateway.http_user_stream_counts[username] = next_user_count
+        end
+    end
+
+    pcall(socket.onclose, fd, nil)
+    if not socket.invalid(fd) then
+        pcall(socket.warning, fd, nil)
+    end
+    close_fd_once(stream)
+
+    if stream.remote_opened then
+        stream.remote_opened = false
+        pcall(rpc.call_timeout, ABORT_TIMEOUT_TICKS, target.address, "http_abort",
+            target.key, target.generation, username, stream.id)
+    end
+end
+
+return HttpApp

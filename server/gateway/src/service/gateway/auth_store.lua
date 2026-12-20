@@ -339,6 +339,62 @@ function AuthStore:get_online_session(session_id)
     return self.sessions[session_id]
 end
 
+---为通用应用 HTTP 通道解析当前已通过 WebSocket 在线的会话（纯内存直查，零 DB 查询、零限流消耗、不改引用计数）。
+---仅当该用户存在脏权限标记时按需回读对账；测试会话撤权后立刻返回 403。
+---@param raw_token string
+---@param test_app_hash string?
+---@return table? resolved
+---@return integer? status
+---@return string? message
+function AuthStore:resolve_http_session(raw_token, test_app_hash)
+    local expired_msg = test_app_hash and "测试会话已失效，请回应用中心重新打开测试版" or "登录会话已过期，请重新登录"
+    if not valid_token(raw_token) then
+        return nil, 401, expired_msg
+    end
+    local hash = crypto.sha256_hex(raw_token)
+    local session_id = token_session_id(hash)
+    local online = self.sessions[session_id]
+    if not online or not crypto.equals(online.token_hash, hash)
+        or not session_matches_scope(online, test_app_hash)
+        or os.time() >= online.absolute_expires_at then
+        return nil, 401, expired_msg
+    end
+    local username = online.identity.username
+    local user = self.gateway.users[username]
+    if not user then
+        return nil, 401, expired_msg
+    end
+    local has_active_ws = false
+    for _, connection in pairs(user.connections) do
+        if connection.session_id == session_id and not connection.detached then
+            has_active_ws = true
+            break
+        end
+    end
+    if not has_active_ws then
+        return nil, 401, expired_msg
+    end
+    if self.dirty_permissions[username] then
+        if not self:reconcile_permissions(username) then
+            return nil, 503, "用户权限尚未同步，请稍后重试"
+        end
+        if self.sessions[session_id] ~= online or not self.gateway.users[username] then
+            return nil, 401, expired_msg
+        end
+    end
+    local permissions = self.gateway:user_permissions(username) or online.permissions
+    if type(online.test_scope) == "table"
+        and not Permissions.can_access_test_slot(permissions, online.test_scope.app_id) then
+        return nil, 403, "当前用户已失去该应用管理权限，测试会话已失效"
+    end
+    return {
+        session = online,
+        identity = online.identity,
+        permissions = permissions,
+        test_scope = online.test_scope,
+    }
+end
+
 function AuthStore:_revoke_session(session_id, username)
     db("delete_user_session", { _id = session_id })
     local online = self.sessions[session_id]

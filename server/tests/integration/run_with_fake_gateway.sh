@@ -75,19 +75,23 @@ done
 cp "$server_root/tests/integration/native_container.sh" "$temp_dir/server/app_center/deploy/k8s_deployer.lua"
 chmod +x "$temp_dir/server/app_center/deploy/k8s_deployer.lua"
 
-if [ "$probe" = service_control_probe ]; then
+if [ "$probe" = service_control_probe ] || [ "$probe" = http_stream_probe ]; then
+    echo_drain_ticks=0
+    if [ "$probe" = service_control_probe ]; then
+        echo_drain_ticks=550
+    fi
     mkdir -p "$temp_dir/server/echo/etc/cfg" "$temp_dir/server/echo/tests/fixtures" \
         "$temp_dir/server/echo/src/service/echo" "$temp_dir/server/echo/proto"
     cp "$server_root/platform_sdk/etc/app/config" "$temp_dir/server/echo/etc/config"
     cp "$server_root/platform_sdk/etc/app/cfg/init.lua" "$temp_dir/server/echo/etc/cfg/init.lua"
     cp "$server_root/platform_sdk/etc/app/cfg/common.lua" "$temp_dir/server/echo/etc/cfg/common.lua"
     cp "$server_root/platform_sdk/etc/app/cfg/schema.lua" "$temp_dir/server/echo/etc/cfg/schema.lua"
-    cat >"$temp_dir/server/echo/tests/fixtures/config.lua" <<'EOF'
+    cat >"$temp_dir/server/echo/tests/fixtures/config.lua" <<EOF
 return {
     runtime = { debug_console_port = 18005 },
     application = { instances = 1 },
     protocol = { agent_gateway_schema_dir = "proto" },
-    echo = { drain_ticks = 550 },
+    echo = { drain_ticks = $echo_drain_ticks },
 }
 EOF
     cp "$server_root/platform_sdk/tests/fixtures/echo/init.lua" "$temp_dir/server/echo/src/service/echo/init.lua"
@@ -167,7 +171,7 @@ export CLUSTER_KEY_FILE="$temp_dir/cluster.key"
 export CLIENT_PACKAGE_ROOT="$temp_dir/client-packages"
 export FIXTURE_DIR="$temp_dir"
 
-if [ "$probe" = service_control_probe ]; then
+if [ "$probe" = service_control_probe ] || [ "$probe" = http_stream_probe ]; then
     export APP_CENTER_PLATFORM_APPS='[{"app_id":"agent","name":"Agent","image":"fixture"},{"app_id":"echo","name":"Echo","image":"fixture"}]'
 else
     export APP_CENTER_PLATFORM_APPS='[{"app_id":"agent","name":"Agent","image":"fixture"}]'

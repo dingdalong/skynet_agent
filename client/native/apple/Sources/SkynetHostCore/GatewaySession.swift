@@ -162,6 +162,18 @@ final class GatewaySession {
     static let maxFrameBytes = WireLimits.maxFrameBytes
     static let fragmentChunkBytes = WireLimits.fragmentChunkBytes
     static let maxMessageBytes = WireLimits.maxMessageBytes
+    static let maxHttpPathBytes = 2048
+    static let maxHttpUploadBytes = 64 * 1024 * 1024
+    static let maxHttpAssetBytes = 5 * 1024 * 1024
+    static let maxHttpTextResponseBytes = 4 * 1024 * 1024
+    private static let allowedHttpMethods: Set<String> = ["GET", "POST", "PUT", "DELETE"]
+    private static let forbiddenHttpHeaders: Set<String> = [
+        "authorization", "cookie", "host", "origin", "referer",
+        "connection", "content-length", "transfer-encoding", "upgrade",
+    ]
+    private static let safeRasterImageMimes: Set<String> = [
+        "image/png", "image/jpeg", "image/webp", "image/gif",
+    ]
 
     private enum PendingRequest {
         case platform(app: String, expected: String, reply: HostCore.Reply)
@@ -179,6 +191,7 @@ final class GatewaySession {
     private let queue: DispatchQueue
     private let event: (GatewayEvent) -> Void
     private let authSession: URLSession
+    private let httpSession: URLSession
     private let wsSession: URLSession
     private let wsDelegate = GatewaySocketDelegate()
     private var codec: JSContext?
@@ -197,6 +210,7 @@ final class GatewaySession {
     private var writeQueue: [(id: Int, frames: [Data], index: Int)] = []
     private var writing = false
     private var authTasks: [UUID: (isLogout: Bool, task: URLSessionDataTask)] = [:]
+    private var httpTasks: [UUID: URLSessionTask] = [:]
     private(set) var version: String?
     private(set) var user: [String: Any]?
     private var authURL: String?
@@ -213,6 +227,13 @@ final class GatewaySession {
         authConfig.timeoutIntervalForRequest = 15
         self.authSession = URLSession(
             configuration: authConfig, delegate: AuthRedirectPolicy(), delegateQueue: nil)
+        let httpConfig = URLSessionConfiguration.ephemeral
+        httpConfig.httpCookieStorage = nil
+        httpConfig.urlCredentialStorage = nil
+        httpConfig.timeoutIntervalForRequest = 300
+        httpConfig.timeoutIntervalForResource = 300
+        self.httpSession = URLSession(
+            configuration: httpConfig, delegate: AuthRedirectPolicy(), delegateQueue: nil)
         let wsConfig = URLSessionConfiguration.ephemeral
         wsConfig.httpCookieStorage = nil
         wsConfig.urlCredentialStorage = nil
@@ -751,6 +772,281 @@ final class GatewaySession {
         page("")
     }
 
+    static func validateAppHttpPath(appId: String, rawPath: String) throws -> String {
+        guard AppCatalog.validID(appId),
+            rawPath.hasPrefix("/"),
+            !rawPath.hasPrefix("//"),
+            rawPath.utf8.count <= maxHttpPathBytes,
+            !rawPath.contains("\\"),
+            !rawPath.contains("#"),
+            !rawPath.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F })
+        else {
+            throw failure("http", "应用 HTTP 路径无效")
+        }
+        let pathname: String
+        if let queryIdx = rawPath.firstIndex(of: "?") {
+            pathname = String(rawPath[..<queryIdx])
+        } else {
+            pathname = rawPath
+        }
+        for segment in pathname.split(separator: "/", omittingEmptySubsequences: false) {
+            let rawSeg = String(segment)
+            guard let decoded = rawSeg.removingPercentEncoding else {
+                throw failure("http", "应用 HTTP 路径编码无效")
+            }
+            if rawSeg == ".." || decoded == ".."
+                || decoded.contains("/") || decoded.contains("\\")
+                || decoded.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F })
+            {
+                throw failure("http", "应用 HTTP 路径包含非法目录跳转")
+            }
+        }
+        let scoped = "/apps/\(appId)\(rawPath)"
+        guard let probe = URL(string: "http://skynet.invalid\(scoped)"),
+            probe.host == "skynet.invalid",
+            probe.path.hasPrefix("/apps/\(appId)/")
+        else {
+            throw failure("http", "应用 HTTP 路径越界")
+        }
+        return scoped
+    }
+
+    private func buildAppHttpRequest(
+        appId: String, method: String, rawPath: String, headers: [String: Any]?
+    ) throws -> URLRequest {
+        guard isOnline, let origin = authURL, let token = resumeToken, !token.isEmpty else {
+            throw failure("gateway", "网关连接不可用")
+        }
+        let upper = method.uppercased()
+        guard Self.allowedHttpMethods.contains(upper) else {
+            throw failure("http", "不支持的 HTTP 方法")
+        }
+        let scoped = try Self.validateAppHttpPath(appId: appId, rawPath: rawPath)
+        guard let url = URL(string: "\(origin)\(scoped)") else {
+            throw failure("http", "无法构造应用 HTTP 请求地址")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = upper
+        request.timeoutInterval = 300
+        if let headers {
+            for (rawKey, rawValue) in headers {
+                guard let value = rawValue as? String else { continue }
+                let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = key.lowercased()
+                let validKey =
+                    !key.isEmpty
+                    && key.unicodeScalars.allSatisfy {
+                        ($0.value >= 0x41 && $0.value <= 0x5A)
+                            || ($0.value >= 0x61 && $0.value <= 0x7A)
+                            || ($0.value >= 0x30 && $0.value <= 0x39)
+                            || $0.value == 0x2D
+                    }
+                if !validKey || Self.forbiddenHttpHeaders.contains(lower)
+                    || lower.hasPrefix("sec-") || lower.hasPrefix("x-skynet-")
+                    || value.contains("\r") || value.contains("\n")
+                {
+                    continue
+                }
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+        }
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if upper == "POST" || upper == "PUT" || upper == "DELETE" {
+            request.setValue("1", forHTTPHeaderField: "X-Skynet-Auth")
+        }
+        return request
+    }
+
+    func appHttpRequest(
+        appId: String, method: String, path: String, body: String?, headers: [String: Any]?,
+        completion: @escaping HostCore.Reply
+    ) {
+        do {
+            var request = try buildAppHttpRequest(
+                appId: appId, method: method, rawPath: path, headers: headers)
+            if let body {
+                let data = Data(body.utf8)
+                guard data.count <= Self.maxHttpUploadBytes else {
+                    throw failure("size", "上传数据超过 64 MiB 上限")
+                }
+                request.httpBody = data
+            }
+            let taskId = UUID()
+            let task = httpSession.dataTask(with: request) { [weak self] data, response, error in
+                guard let self else { return }
+                self.queue.async {
+                    self.httpTasks.removeValue(forKey: taskId)
+                    if let error {
+                        completion(.failure(failure("network", error.localizedDescription)))
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse else {
+                        completion(.failure(failure("network", "应用 HTTP 响应无效")))
+                        return
+                    }
+                    let payload = data ?? Data()
+                    guard payload.count <= Self.maxHttpTextResponseBytes else {
+                        completion(.failure(failure("size", "应用响应体超过文本读取上限")))
+                        return
+                    }
+                    let text = String(data: payload, encoding: .utf8) ?? ""
+                    let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+                    completion(
+                        .success([
+                            "status": http.statusCode,
+                            "contentType": contentType,
+                            "body": text,
+                        ]))
+                }
+            }
+            httpTasks[taskId] = task
+            task.resume()
+        } catch {
+            completion(.failure(error))
+        }
+    }
+
+    func appHttpUploadFile(
+        appId: String, path: String, fileURL: URL, contentType: String?, headers: [String: Any]?,
+        completion: @escaping HostCore.Reply
+    ) {
+        do {
+            var request = try buildAppHttpRequest(
+                appId: appId, method: "POST", rawPath: path, headers: headers)
+            if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue(
+                    (contentType?.isEmpty == false ? contentType : nil) ?? "application/octet-stream",
+                    forHTTPHeaderField: "Content-Type")
+            }
+            let taskId = UUID()
+            let task = httpSession.uploadTask(with: request, fromFile: fileURL) {
+                [weak self] data, response, error in
+                guard let self else { return }
+                self.queue.async {
+                    self.httpTasks.removeValue(forKey: taskId)
+                    if let error {
+                        completion(.failure(failure("network", error.localizedDescription)))
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse else {
+                        completion(.failure(failure("network", "应用 HTTP 上传响应无效")))
+                        return
+                    }
+                    let payload = data ?? Data()
+                    guard payload.count <= Self.maxHttpTextResponseBytes else {
+                        completion(.failure(failure("size", "应用响应体超过文本读取上限")))
+                        return
+                    }
+                    let text = String(data: payload, encoding: .utf8) ?? ""
+                    let respType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+                    completion(
+                        .success([
+                            "status": http.statusCode,
+                            "contentType": respType,
+                            "body": text,
+                        ]))
+                }
+            }
+            httpTasks[taskId] = task
+            task.resume()
+        } catch {
+            completion(.failure(error))
+        }
+    }
+
+    func appHttpDownload(
+        appId: String, path: String, destination: URL,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        do {
+            let request = try buildAppHttpRequest(
+                appId: appId, method: "GET", rawPath: path, headers: nil)
+            let taskId = UUID()
+            let task = httpSession.downloadTask(with: request) { [weak self] tempURL, response, error in
+                guard let self else { return }
+                // URLSession 回调返回后即删除 tempURL，须在回调线程内同步移出。
+                let moveResult: Result<Void, Error> = Result {
+                    if let error {
+                        throw failure("network", error.localizedDescription)
+                    }
+                    guard let http = response as? HTTPURLResponse, let tempURL else {
+                        throw failure("network", "下载响应无效")
+                    }
+                    guard (200..<300).contains(http.statusCode) else {
+                        let snippet = (try? Data(contentsOf: tempURL).prefix(4096))
+                            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                        let msg = (snippet?["error"] as? String) ?? "下载失败（HTTP \(http.statusCode)）"
+                        throw failure("http", msg)
+                    }
+                    let fm = FileManager.default
+                    try fm.createDirectory(
+                        at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: destination.path) {
+                        try fm.removeItem(at: destination)
+                    }
+                    try fm.moveItem(at: tempURL, to: destination)
+                }
+                self.queue.async {
+                    self.httpTasks.removeValue(forKey: taskId)
+                    completion(moveResult)
+                }
+            }
+            httpTasks[taskId] = task
+            task.resume()
+        } catch {
+            completion(.failure(error))
+        }
+    }
+
+    func appHttpAsset(
+        appId: String, path: String,
+        completion: @escaping (Result<(Data, String), Error>) -> Void
+    ) {
+        do {
+            var request = try buildAppHttpRequest(
+                appId: appId, method: "GET", rawPath: path, headers: nil)
+            request.timeoutInterval = 60
+            let taskId = UUID()
+            let task = httpSession.dataTask(with: request) { [weak self] data, response, error in
+                guard let self else { return }
+                self.queue.async {
+                    self.httpTasks.removeValue(forKey: taskId)
+                    if let error {
+                        completion(.failure(failure("network", error.localizedDescription)))
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse else {
+                        completion(.failure(failure("network", "资源响应无效")))
+                        return
+                    }
+                    let payload = data ?? Data()
+                    guard (200..<300).contains(http.statusCode) else {
+                        let parsed = try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+                        let msg = (parsed?["error"] as? String) ?? "资源加载失败（HTTP \(http.statusCode)）"
+                        completion(.failure(failure("http", msg)))
+                        return
+                    }
+                    guard payload.count <= Self.maxHttpAssetBytes else {
+                        completion(.failure(failure("size", "预览资源超过 5 MiB 上限")))
+                        return
+                    }
+                    let rawMime =
+                        (http.value(forHTTPHeaderField: "Content-Type") ?? "")
+                        .split(separator: ";", maxSplits: 1).first
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+                    let safeMime =
+                        Self.safeRasterImageMimes.contains(rawMime)
+                        ? rawMime : "application/octet-stream"
+                    completion(.success((payload, safeMime)))
+                }
+            }
+            httpTasks[taskId] = task
+            task.resume()
+        } catch {
+            completion(.failure(error))
+        }
+    }
+
     private func receive(task: URLSessionWebSocketTask, tokenId: UUID) {
         task.receive { [weak self] result in
             guard let self else { return }
@@ -874,6 +1170,9 @@ final class GatewaySession {
             authTasks.removeValue(forKey: taskId)
             entry.task.cancel()
         }
+        let activeHttp = httpTasks
+        httpTasks.removeAll()
+        for (_, task) in activeHttp { task.cancel() }
         let task = activeTask
         activeTask = nil
         socketToken = nil
@@ -893,6 +1192,7 @@ final class GatewaySession {
         authTasks.removeAll()
         for (_, entry) in remaining { entry.task.cancel() }
         authSession.invalidateAndCancel()
+        httpSession.invalidateAndCancel()
         wsSession.invalidateAndCancel()
     }
 }

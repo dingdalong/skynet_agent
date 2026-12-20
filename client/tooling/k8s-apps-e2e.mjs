@@ -2574,6 +2574,159 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         assert.match(catFrameCsp, /script-src 'self' blob:;/);
         assert.equal(catFrameRes.headers["x-frame-options"], "SAMEORIGIN");
 
+        // 校验经由 web-client Nginx /apps/<app_id>/... 通用流式 HTTP 通道（Cookie 同源规则、1 MiB 双向流与安全拦截）
+        {
+            const rawWebHttp = (path, method, headers, bodyBuf) =>
+                new Promise((resolve, reject) => {
+                    const req = httpRequest(
+                        {
+                            hostname: "127.0.0.1",
+                            port: webPort,
+                            path,
+                            method,
+                            headers: { Host: mainHost, ...headers },
+                        },
+                        (res) => {
+                            const chunks = [];
+                            res.on("data", (chunk) => chunks.push(chunk));
+                            res.on("end", () =>
+                                resolve({
+                                    statusCode: res.statusCode ?? 0,
+                                    headers: res.headers,
+                                    buffer: Buffer.concat(chunks),
+                                }),
+                            );
+                        },
+                    );
+                    req.on("error", reject);
+                    if (bodyBuf) req.write(bodyBuf);
+                    req.end();
+                });
+            const loginRes = await webHttpRequest(
+                mainHost,
+                "/auth/login",
+                "POST",
+                {
+                    username: "k8s-admin",
+                    password: fixturePassword,
+                },
+            );
+            assert.equal(loginRes.statusCode, 200);
+            assert.equal(loginRes.json?.ok, true);
+            const rawCookie = Array.isArray(loginRes.headers["set-cookie"])
+                ? loginRes.headers["set-cookie"][0]
+                : (loginRes.headers["set-cookie"] ?? "");
+            const webCookie = rawCookie.split(";", 1)[0];
+            assert.ok(webCookie.startsWith("skynet_session_v1="));
+            const webWs = new WebSocket(`ws://127.0.0.1:${webPort}/agent`, {
+                headers: {
+                    Host: mainHost,
+                    Origin: `http://${mainHost}`,
+                    "Sec-Fetch-Site": "same-origin",
+                    Cookie: webCookie,
+                },
+            });
+            await once(webWs, "open");
+            try {
+                assert.equal(
+                    (
+                        await rawWebHttp("/apps/echo/stream/stats", "GET", {
+                            Origin: "https://evil.example",
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                        })
+                    ).statusCode,
+                    403,
+                    "Nginx /apps/ 必须拒绝跨站 Origin",
+                );
+                assert.equal(
+                    (
+                        await rawWebHttp("/apps/echo/stream/stats", "GET", {
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "none",
+                        })
+                    ).statusCode,
+                    403,
+                    "Cookie GET 必须拒绝 Sec-Fetch-Site: none",
+                );
+                assert.equal(
+                    (
+                        await rawWebHttp("/apps/echo/stream/stats", "GET", {
+                            Cookie: webCookie,
+                            "Sec-Fetch-Site": "same-origin",
+                        })
+                    ).statusCode,
+                    200,
+                    "Cookie GET Sec-Fetch-Site: same-origin 经 Nginx 应放行",
+                );
+                assert.equal(
+                    (
+                        await rawWebHttp(
+                            "/apps/echo/stream/upload?key=no-hdr",
+                            "POST",
+                            {
+                                Origin: `http://${mainHost}`,
+                                Cookie: webCookie,
+                                "Sec-Fetch-Site": "same-origin",
+                                "Content-Length": "4",
+                            },
+                            Buffer.from("test"),
+                        )
+                    ).statusCode,
+                    403,
+                    "写操作缺 X-Skynet-Auth: 1 必须返 403",
+                );
+                const payload = Buffer.alloc(1024 * 1024, 0x6b);
+                const expectedSha = createHash("sha256")
+                    .update(payload)
+                    .digest("hex");
+                const upRes = await rawWebHttp(
+                    "/apps/echo/stream/upload?key=nginx-k8s",
+                    "POST",
+                    {
+                        Origin: `http://${mainHost}`,
+                        Cookie: webCookie,
+                        "Sec-Fetch-Site": "same-origin",
+                        "X-Skynet-Auth": "1",
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.length),
+                    },
+                    payload,
+                );
+                assert.equal(
+                    upRes.statusCode,
+                    201,
+                    upRes.buffer.toString("utf8"),
+                );
+                const upJson = JSON.parse(upRes.buffer.toString("utf8"));
+                assert.equal(upJson.size, payload.length);
+                assert.equal(upJson.sha256, expectedSha);
+
+                const dlRes = await rawWebHttp(
+                    "/apps/echo/stream/download?key=nginx-k8s",
+                    "GET",
+                    {
+                        Cookie: webCookie,
+                        "Sec-Fetch-Site": "same-origin",
+                    },
+                );
+                assert.equal(dlRes.statusCode, 200);
+                assert.equal(
+                    dlRes.headers["content-length"],
+                    String(payload.length),
+                );
+                assert.equal(
+                    createHash("sha256").update(dlRes.buffer).digest("hex"),
+                    expectedSha,
+                );
+                console.log(
+                    "K8s web-client Nginx /apps/<app_id>/... 通用流式 HTTP 通道与同源鉴权验收通过",
+                );
+            } finally {
+                webWs.close();
+            }
+        }
+
         // web-echo-e2e 已清理过测试槽，重新部署一次用于验证撤权吊销与彻底下架联动清理
         const redeployForClean = await deployTestBundle(
             "echo",

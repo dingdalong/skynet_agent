@@ -195,8 +195,13 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         res.end(JSON.stringify(payload));
     };
 
+    const fixtureBlobs = new Map();
+    let appHttpActive = 0;
+    let appHttpPeak = 0;
+
     httpServer.on("request", async (req, res) => {
-        const path = (req.url ?? "").split("?")[0];
+        const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+        const path = parsedUrl.pathname;
         if (path === "/fixture/advance" && req.method === "POST") {
             const step = webkitSteps.shift();
             if (!step) {
@@ -205,6 +210,118 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             }
             step();
             sendJson(res, 200, { ok: true });
+            return;
+        }
+        if (path.startsWith("/apps/")) {
+            const parts = path.match(/^\/apps\/([^/]+)(\/.*)$/);
+            if (!parts) {
+                sendJson(res, 404, { error: "无效路径" });
+                return;
+            }
+            const method = req.method ?? "GET";
+            const mutating =
+                method === "POST" || method === "PUT" || method === "DELETE";
+            if (mutating && req.headers["x-skynet-auth"] !== "1") {
+                sendJson(res, 403, { error: "缺少认证请求头" });
+                return;
+            }
+            const bearerMatch =
+                typeof req.headers.authorization === "string"
+                    ? req.headers.authorization.match(/^\s*Bearer\s+(\S+)\s*$/i)
+                    : null;
+            const tokenValue =
+                bearerMatch?.[1] ??
+                parseCookie(req.headers.cookie, "skynet_session_v1");
+            if (
+                !tokenValue ||
+                !sessions.has(tokenValue) ||
+                !activeSockets.get(tokenValue)?.size
+            ) {
+                sendJson(res, 401, { error: "登录会话已过期，请重新登录" });
+                return;
+            }
+            if (!bearerMatch && method === "GET") {
+                if (req.headers["sec-fetch-site"] !== "same-origin") {
+                    sendJson(res, 403, {
+                        error: "拒绝非同源的 Cookie GET 请求",
+                    });
+                    return;
+                }
+            }
+            const subpath = parts[2];
+            appHttpActive += 1;
+            appHttpPeak = Math.max(appHttpPeak, appHttpActive);
+            try {
+                if (subpath === "/http-fixture/slow" && method === "GET") {
+                    const delay = Math.min(
+                        500,
+                        Number(parsedUrl.searchParams.get("ms") ?? 80),
+                    );
+                    await new Promise((r) => setTimeout(r, delay));
+                    sendJson(res, 200, {
+                        ok: true,
+                        peak: appHttpPeak,
+                        active: appHttpActive,
+                    });
+                    return;
+                }
+                if (subpath === "/http-fixture/upload" && method === "POST") {
+                    const chunks = [];
+                    for await (const chunk of req) chunks.push(chunk);
+                    const data = Buffer.concat(chunks);
+                    const key = parsedUrl.searchParams.get("key") ?? "default";
+                    fixtureBlobs.set(key, data);
+                    sendJson(res, 201, {
+                        key,
+                        size: data.length,
+                        sha256: sha(data),
+                        contentType: req.headers["content-type"] ?? "",
+                    });
+                    return;
+                }
+                if (subpath === "/http-fixture/download" && method === "GET") {
+                    const key = parsedUrl.searchParams.get("key") ?? "default";
+                    const data = fixtureBlobs.get(key);
+                    if (!data) {
+                        sendJson(res, 404, { error: "文件不存在" });
+                        return;
+                    }
+                    res.writeHead(200, {
+                        "content-type": "application/octet-stream",
+                        "content-length": String(data.length),
+                        "x-content-type-options": "nosniff",
+                    });
+                    res.end(data);
+                    return;
+                }
+                if (subpath === "/http-fixture/asset" && method === "GET") {
+                    const kind = parsedUrl.searchParams.get("kind") ?? "png";
+                    if (kind === "svg") {
+                        const svg = Buffer.from(
+                            "<svg xmlns='http://www.w3.org/2000/svg'/>",
+                        );
+                        res.writeHead(200, {
+                            "content-type": "image/svg+xml",
+                            "content-length": String(svg.length),
+                        });
+                        res.end(svg);
+                        return;
+                    }
+                    const png = Buffer.from(
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                        "base64",
+                    );
+                    res.writeHead(200, {
+                        "content-type": "image/png",
+                        "content-length": String(png.length),
+                    });
+                    res.end(png);
+                    return;
+                }
+                sendJson(res, 404, { error: "未知路由" });
+            } finally {
+                appHttpActive -= 1;
+            }
             return;
         }
         if (

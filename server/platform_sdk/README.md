@@ -18,6 +18,18 @@
 | 构建期协议前缀校验 | `deploy/check_protocol.lua` | [check_protocol.lua](deploy/check_protocol.lua) |
 | 平台集成测试脚手架 | `testkit.platform_support`、`testkit.gateway_socket`、`testkit.wire_protocol` | [platform_support.lua](tests/testkit/platform_support.lua) · [gateway_socket.lua](tests/testkit/gateway_socket.lua) · [wire_protocol.lua](tests/testkit/wire_protocol.lua) |
 
+## `.app_endpoint` 可选流式 HTTP 回调契约
+
+业务应用工作服务如需承接网关 `/apps/<app_id>/...` 通用流式 HTTP 通道（例如大文件上传、下载与增量导出），可在 `commands` 中按需声明以下 5 个可选命令（未实现时 `.app_endpoint` 直接返回 `404` JSON）：
+
+| 命令 | 入参 | 返回值 |
+| --- | --- | --- |
+| `handle_http_open` | `(context, identity, stream_id, meta)` | 立即完成：`{ done = true, status, headers, body }`；接收上行流：`{ mode = "upload" }`；进入下行流：`{ mode = "download", status, headers, content_length? }` |
+| `handle_http_write` | `(context, stream_id, chunk)` | 继续接收：`{ ok = true }`；提前终止响应：`{ done = true, status, headers, body }` |
+| `handle_http_finish` | `(context, stream_id)` | 立即完成：`{ done = true, status, headers, body }`；转下行流：`{ mode = "download", status, headers, content_length? }` |
+| `handle_http_read` | `(context, stream_id)` | 下一分块：`{ chunk, eof }`；中途错误：`{ error }`（触发网关直接断连，不写 chunked 结束帧） |
+| `handle_http_abort` | `(context, stream_id)` | `true`（释放句柄并删除临时文件） |
+
 ## 构建与测试
 
 `platform_sdk` 与全部服务端业务节点继承自 [server/env/Dockerfile](../env/Dockerfile) 产出的第 2 层领域环境镜像（`libarchive`、`kubectl`/`crane`、`agent-workspace-base`、`agent-browser-base`），业务构建统一启用 `BUILD_NETWORK=none` 兜底零联网。

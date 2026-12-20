@@ -24,6 +24,11 @@ describe("platform.config", function()
         assert.are.equal(0, built.cluster.port)
         assert.is_true(built.cluster.exposed[".app_endpoint"].commands.hello)
         assert.is_true(built.cluster.exposed[".app_endpoint"].commands.finish)
+        assert.is_true(built.cluster.exposed[".app_endpoint"].commands.http_open)
+        assert.is_true(built.cluster.exposed[".app_endpoint"].commands.http_write)
+        assert.is_true(built.cluster.exposed[".app_endpoint"].commands.http_finish)
+        assert.is_true(built.cluster.exposed[".app_endpoint"].commands.http_read)
+        assert.is_true(built.cluster.exposed[".app_endpoint"].commands.http_abort)
         assert.are.equal(12, platform.integer_field(12, "demo", 1, 100))
 
         local saved_getenv = os.getenv

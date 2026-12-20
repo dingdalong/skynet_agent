@@ -142,7 +142,15 @@ final class AppSurface: NSView, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.userContentController = controller
         config.websiteDataStore = .nonPersistent()
-        config.setURLSchemeHandler(AppAssets(entry: entry), forURLScheme: "skynet-app")
+        let currentAppId = appId
+        let assets = AppAssets(entry: entry) { [weak core] path, completion in
+            guard let core else {
+                completion(.failure(HostError("host", "宿主不可用")))
+                return
+            }
+            core.fetchAsset(appId: currentAppId, path: path, completion: completion)
+        }
+        config.setURLSchemeHandler(assets, forURLScheme: "skynet-app")
         config.suppressesIncrementalRendering = true
         let web = AppWebView(frame: bounds, configuration: config)
         web.wantsLayer = true

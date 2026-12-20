@@ -3,6 +3,7 @@ import {
     useEffect,
     useEffectEvent,
     useLayoutEffect,
+    useState,
     useSyncExternalStore,
     type ErrorInfo,
     type ReactNode,
@@ -26,7 +27,14 @@ import "./viewport.css";
 import type { AppSnapshot, Json, PaneToolbarItem } from "@skynet/contracts";
 import { installNativeInteraction } from "../../tokens/native-interaction";
 import { installAutoHideScrollbars } from "../../tokens/scrollbars";
-import { getSnapshot, refreshSnapshot, request, subscribe } from "./bridge";
+import {
+    getSnapshot,
+    http,
+    refreshSnapshot,
+    request,
+    subscribe,
+    type AppAssetHandle,
+} from "./bridge";
 
 let presentationReady = false;
 function revealPresentation() {
@@ -185,4 +193,55 @@ export function useAppSnapshot<State = Json>(): AppSnapshot<State> | undefined {
         if (initialized) return revealPresentation();
     }, [initialized]);
     return snapshot as AppSnapshot<State> | undefined;
+}
+
+export function useAppAssetUrl(path: string | null | undefined): {
+    url: string | null;
+    loading: boolean;
+    error: string | null;
+} {
+    const [state, setState] = useState<{
+        url: string | null;
+        loading: boolean;
+        error: string | null;
+    }>({
+        url: null,
+        loading: Boolean(path),
+        error: null,
+    });
+
+    useEffect(() => {
+        if (!path) {
+            setState({ url: null, loading: false, error: null });
+            return;
+        }
+        let cancelled = false;
+        let handle: AppAssetHandle | undefined;
+        setState({ url: null, loading: true, error: null });
+        void http
+            .assetUrl({ path })
+            .then((resolved) => {
+                if (cancelled) {
+                    resolved.revoke();
+                    return;
+                }
+                handle = resolved;
+                setState({ url: resolved.url, loading: false, error: null });
+            })
+            .catch((error: unknown) => {
+                if (cancelled) return;
+                setState({
+                    url: null,
+                    loading: false,
+                    error:
+                        error instanceof Error ? error.message : String(error),
+                });
+            });
+        return () => {
+            cancelled = true;
+            handle?.revoke();
+        };
+    }, [path]);
+
+    return state;
 }

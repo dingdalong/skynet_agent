@@ -163,6 +163,10 @@ export class HostCore {
     #sessionDefaults = new Map<string, Data>();
     #installed: Record<string, InstalledAppRecord> = {};
     #operations = new Map<string, InstallOperation>();
+    #httpQueues = new Map<
+        string,
+        { active: number; waiters: Array<() => void> }
+    >();
     #installTimeouts = defaultInstallTimeouts;
     #revision = 0;
     #account?: { key: string; generation: number };
@@ -193,18 +197,51 @@ export class HostCore {
             installed?: Record<string, InstalledAppRecord>;
             installTimeouts?: { totalMs: number; idleMs: number };
             testSubdomain?: boolean;
+            fetcher?: typeof fetch;
         },
     ) {
         this.hostOrigin = url;
-        this.auth = auth ?? createCookieAuthClient(url);
+        this.auth = auth ?? createCookieAuthClient(url, options?.fetcher);
         this.#testSubdomain = options?.testSubdomain ?? isTestSubdomainUrl(url);
         this.#installed = options?.installed ? { ...options.installed } : {};
         if (options?.installTimeouts)
             this.#installTimeouts = options.installTimeouts;
         this.#workspace = initialWorkspace(this.known());
-        this.gateway = new GatewaySession(url, makeSocket, this.auth, (event) =>
-            this.onGatewayEvent(event),
+        this.gateway = new GatewaySession(
+            url,
+            makeSocket,
+            this.auth,
+            (event) => this.onGatewayEvent(event),
+            options?.fetcher,
         );
+    }
+
+    private async withAppHttpSlot<T>(
+        appId: string,
+        task: () => Promise<T>,
+    ): Promise<T> {
+        let state = this.#httpQueues.get(appId);
+        if (!state) {
+            state = { active: 0, waiters: [] };
+            this.#httpQueues.set(appId, state);
+        }
+        if (state.active >= 3) {
+            await new Promise<void>((resolve) => {
+                state.waiters.push(resolve);
+            });
+        }
+        state.active += 1;
+        try {
+            return await task();
+        } finally {
+            state.active -= 1;
+            const next = state.waiters.shift();
+            if (next) {
+                next();
+            } else if (state.active === 0) {
+                this.#httpQueues.delete(appId);
+            }
+        }
     }
 
     private broadcastGateway(payload: Data) {
@@ -1203,6 +1240,70 @@ export class HostCore {
                     appId,
                 );
                 return {};
+            case "http.request": {
+                this.permission(actor, "gateway");
+                const method =
+                    typeof input.method === "string" ? input.method : "GET";
+                const path = typeof input.path === "string" ? input.path : "";
+                const body =
+                    typeof input.body === "string" ? input.body : undefined;
+                const headers = isRecord(input.headers)
+                    ? input.headers
+                    : undefined;
+                return this.withAppHttpSlot(appId, () =>
+                    this.gateway.appHttpRequest(appId, {
+                        method,
+                        path,
+                        body,
+                        headers,
+                    }),
+                );
+            }
+            case "http.upload": {
+                this.permission(actor, "gateway");
+                const path = typeof input.path === "string" ? input.path : "";
+                const file = input.file;
+                if (!(file instanceof Blob)) {
+                    throw new HostError("http", "缺少有效的上传文件");
+                }
+                const headers = isRecord(input.headers)
+                    ? input.headers
+                    : undefined;
+                return this.withAppHttpSlot(appId, () =>
+                    this.gateway.appHttpRequest(appId, {
+                        method: "POST",
+                        path,
+                        body: file,
+                        headers,
+                    }),
+                );
+            }
+            case "http.assetUrl": {
+                this.permission(actor, "gateway");
+                const path = typeof input.path === "string" ? input.path : "";
+                return this.withAppHttpSlot(appId, () =>
+                    this.gateway.appHttpAsset(appId, path),
+                );
+            }
+            case "http.download": {
+                this.permission(actor, "gateway");
+                const path = typeof input.path === "string" ? input.path : "";
+                const rawName =
+                    typeof input.filename === "string" ? input.filename : "";
+                const safeFilename =
+                    rawName
+                        .replace(/[/\\<>:"|?*\x00-\x1f\x7f]/g, "_")
+                        .replace(/^\.+$/, "")
+                        .slice(0, 200) || "download";
+                const downloadPath = this.gateway.appHttpDownloadPath(
+                    appId,
+                    path,
+                );
+                return {
+                    __hostDownloadPath: downloadPath,
+                    filename: safeFilename,
+                };
+            }
             case "command":
                 if (
                     typeof input.name !== "string" ||

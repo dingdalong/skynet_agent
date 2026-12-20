@@ -308,6 +308,50 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
     self.gateway:write_frame(connection, message_id, app_id, Frame.response, result)
 end
 
+---为通用应用 HTTP 通道解析目标应用的集群代理、槽位与用户身份（禁止访问平台内部控制面应用）。
+---@param app_id string
+---@param resolved { session: gateway.OnlineSession, identity: { username: string, user_id: string }, permissions: table?, test_scope: { app_id: string, as_admin: boolean }? }
+---@return table? target
+---@return integer? status
+---@return string? message
+function AppRouter:resolve_http_target(app_id, resolved)
+    if not Frame.valid_app(app_id) or app_id == "app-center" or app_id == "user-management" then
+        return nil, 404, "该应用未开放 HTTP 文件通道"
+    end
+    local test_scope = resolved.test_scope
+    if test_scope and app_id ~= test_scope.app_id then
+        return nil, 403, "测试会话仅允许访问目标测试应用"
+    end
+    local use_test_slot = test_scope ~= nil and app_id == test_scope.app_id
+    local route_table = use_test_slot and self.test_apps or self.apps
+    local app = route_table[app_id]
+    if not app then
+        return nil, 404, "未知应用"
+    end
+    if not app.address or not app.enabled then
+        return nil, 503, "应用服务已下线"
+    end
+    local permissions = resolved.permissions
+    local current_admin = Permissions.is_app_admin(permissions, app_id)
+    local can_test = test_scope ~= nil and Permissions.can_access_test_slot(permissions, test_scope.app_id)
+    if test_scope and not can_test then
+        return nil, 403, "当前用户已失去该应用管理权限，测试会话已失效"
+    end
+    return {
+        app_id = app_id,
+        slot = use_test_slot and "test" or "prod",
+        address = app.address,
+        key = app.key,
+        generation = app.generation,
+        identity = {
+            username = resolved.identity.username,
+            user_id = resolved.identity.user_id,
+            administrator = use_test_slot and (test_scope.as_admin == true and can_test)
+                or (not test_scope and current_admin),
+        },
+    }
+end
+
 ---@param app_id string
 ---@param generation string
 ---@param key string

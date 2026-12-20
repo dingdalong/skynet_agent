@@ -116,12 +116,14 @@ async function harness(
         catalog,
         auth = defaultAuth(),
         factoryOverride,
+        fetcher,
     }: {
         entry?: Partial<AppEntry>;
         records?: Map<string, unknown>;
         catalog?: (id: number) => string | Uint8Array;
         auth?: AuthClient;
         factoryOverride?: () => WebSocket;
+        fetcher?: typeof fetch;
     } = {},
 ) {
     const path = process.env.SKYNET_WORKSPACE_WASM;
@@ -171,6 +173,7 @@ async function harness(
         (kind) => events.push(kind),
         { version: "test", build: "fixture" },
         auth,
+        { fetcher },
     );
     const open = async () => {
         await host.command("login", {
@@ -1208,5 +1211,140 @@ describe("browser host apps.openTest and test_scope", () => {
             status: "test_expired",
             message: "测试链接已失效",
         });
+    });
+
+    it("enforces gateway permission, path traversal checks, X-Skynet-Auth header, download validation, and per-app 3-concurrency queue on http.*", async () => {
+        let active = 0;
+        let peak = 0;
+        const gates: Array<() => void> = [];
+        const seenHeaders: Array<Record<string, string>> = [];
+        const mockFetch: typeof fetch = (async (
+            input: RequestInfo | URL,
+            init?: RequestInit,
+        ) => {
+            const reqUrl = new URL(String(input));
+            seenHeaders.push(
+                Object.fromEntries(new Headers(init?.headers).entries()),
+            );
+            if (reqUrl.pathname.endsWith("/queued")) {
+                active += 1;
+                peak = Math.max(peak, active);
+                await new Promise<void>((resolve) => {
+                    gates.push(resolve);
+                });
+                active -= 1;
+                return new Response(JSON.stringify({ ok: true }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                });
+            }
+            if (reqUrl.pathname.endsWith("/img")) {
+                return new Response(new Uint8Array([137, 80, 78, 71]), {
+                    status: 200,
+                    headers: { "content-type": "image/svg+xml" },
+                });
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof fetch;
+
+        // 1. App with gateway permission: 6 concurrent requests strictly cap at 3 in-flight and all succeed.
+        const { host } = await harness((input) => ({ state: input.state }), {
+            fetcher: mockFetch,
+        });
+        await host.command("login", {
+            url,
+            username: "alice",
+            password: "secret",
+            rememberMe: false,
+        });
+        await host.command("open", { appId: "agent" });
+        host.presentation("agent");
+        const batch = Array.from({ length: 6 }, (_, i) =>
+            host.appRequest("agent", "http.request", {
+                method: "GET",
+                path: `/queued?i=${i}`,
+            }),
+        );
+        await vi.waitFor(() => expect(gates).toHaveLength(3));
+        expect(peak).toBe(3);
+        expect(active).toBe(3);
+        while (gates.length > 0) {
+            gates.shift()?.();
+            await new Promise((r) => setTimeout(r, 0));
+        }
+        const results = await Promise.all(batch);
+        expect(results).toHaveLength(6);
+        expect(peak).toBe(3);
+
+        // 2. Mutating POST attaches X-Skynet-Auth: 1 and strips forbidden Cookie/Authorization.
+        seenHeaders.length = 0;
+        await host.appRequest("agent", "http.request", {
+            method: "POST",
+            path: "/files/mkdir",
+            body: JSON.stringify({ name: "src" }),
+            headers: {
+                Authorization: "Bearer evil",
+                Cookie: "skynet_session_v1=evil",
+                "Content-Type": "application/json",
+            },
+        });
+        expect(seenHeaders[0]["x-skynet-auth"]).toBe("1");
+        expect(seenHeaders[0].authorization).toBeUndefined();
+        expect(seenHeaders[0].cookie).toBeUndefined();
+
+        // 3. Path traversal rejected; download returns validated path + sanitized filename.
+        await expect(
+            host.appRequest("agent", "http.request", {
+                method: "GET",
+                path: "/../app-center/secret",
+            }),
+        ).rejects.toThrow("目录跳转");
+        await expect(
+            host.appRequest("agent", "http.request", {
+                method: "GET",
+                path: "/%2e%2e/other",
+            }),
+        ).rejects.toThrow("目录跳转");
+        const dl = (await host.appRequest("agent", "http.download", {
+            path: "/files/content?path=a.txt&mode=download",
+            filename: "../bad/name?.txt",
+        })) as { __hostDownloadPath: string; filename: string };
+        expect(dl.__hostDownloadPath).toBe(
+            "/apps/agent/files/content?path=a.txt&mode=download",
+        );
+        expect(dl.filename).not.toContain("/");
+        expect(dl.filename).not.toContain("?");
+
+        // 4. Asset preview downgrades non-raster SVG MIME to application/octet-stream.
+        const asset = (await host.appRequest("agent", "http.assetUrl", {
+            path: "/img",
+        })) as { blob: Blob; contentType: string };
+        expect(asset.contentType).toBe("application/octet-stream");
+        expect(asset.blob.type).toBe("application/octet-stream");
+        host.gateway.close();
+
+        // 5. App without gateway permission is rejected.
+        const noPerm = await harness((input) => ({ state: input.state }), {
+            entry: { permissions: ["storage"] },
+            fetcher: mockFetch,
+        });
+        await noPerm.host.command("login", {
+            url,
+            username: "bob",
+            password: "secret",
+            rememberMe: false,
+        });
+        await noPerm.host.command("open", { appId: "agent" });
+        noPerm.host.presentation("agent");
+        await expect(
+            noPerm.host.appRequest("agent", "http.request", {
+                method: "GET",
+                path: "/files",
+            }),
+        ).rejects.toThrow();
+        noPerm.host.gateway.close();
     });
 });

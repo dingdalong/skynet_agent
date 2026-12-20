@@ -32,14 +32,21 @@ public enum AppPresentation {
 }
 
 public final class AppAssets: NSObject, WKURLSchemeHandler {
+    private static let safeRasterImageMimes: Set<String> = [
+        "image/png", "image/jpeg", "image/webp", "image/gif",
+    ]
+    public typealias HttpProxy = (String, @escaping (Result<(Data, String), Error>) -> Void) -> Void
+
     private let root: URL
     private let host: String
     private let files: Set<String>
+    private let httpProxy: HttpProxy?
     private var active = Set<ObjectIdentifier>()
-    public init(entry: AppCatalog.Entry) {
+    public init(entry: AppCatalog.Entry, httpProxy: HttpProxy? = nil) {
         root = entry.root
         host = entry.manifest.id
         files = Set(entry.manifest.files.keys)
+        self.httpProxy = httpProxy
     }
     public init(bundledWorkspace: URL) {
         root = bundledWorkspace
@@ -48,10 +55,52 @@ public final class AppAssets: NSObject, WKURLSchemeHandler {
             (try? FileManager.default.contentsOfDirectory(
                 atPath: bundledWorkspace.appendingPathComponent("assets").path)) ?? []
         files = Set(["index.html"] + assets.map { "assets/\($0)" })
+        self.httpProxy = nil
     }
     public func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
-        guard let url = urlSchemeTask.request.url, url.host == host,
-            let decoded = url.path(percentEncoded: true).removingPercentEncoding, decoded.hasPrefix("/"),
+        guard let url = urlSchemeTask.request.url, url.host == host else {
+            urlSchemeTask.didFailWithError(HostError("path", "Asset path denied"))
+            return
+        }
+        let encodedPath = url.path(percentEncoded: true)
+        if encodedPath.hasPrefix("/_http/") {
+            guard let httpProxy else {
+                urlSchemeTask.didFailWithError(HostError("permission", "应用未启用 HTTP 资源代理"))
+                return
+            }
+            let subpath = String(encodedPath.dropFirst("/_http".count))
+            let rawPath = url.query(percentEncoded: true).map { "\(subpath)?\($0)" } ?? subpath
+            let key = ObjectIdentifier(urlSchemeTask)
+            active.insert(key)
+            httpProxy(rawPath) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, self.active.remove(key) != nil else { return }
+                    switch result {
+                    case .success(let (data, rawMime)):
+                        let baseMime =
+                            rawMime.split(separator: ";", maxSplits: 1).first
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+                        let safeMime =
+                            Self.safeRasterImageMimes.contains(baseMime)
+                            ? baseMime : "application/octet-stream"
+                        let response = HTTPURLResponse(
+                            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                            headerFields: [
+                                "Content-Type": safeMime,
+                                "X-Content-Type-Options": "nosniff",
+                                "Cache-Control": "private, no-store",
+                            ])!
+                        urlSchemeTask.didReceive(response)
+                        urlSchemeTask.didReceive(data)
+                        urlSchemeTask.didFinish()
+                    case .failure(let error):
+                        urlSchemeTask.didFailWithError(error)
+                    }
+                }
+            }
+            return
+        }
+        guard let decoded = encodedPath.removingPercentEncoding, decoded.hasPrefix("/"),
             AppCatalog.safePath(String(decoded.dropFirst())),
             files.contains(String(decoded.dropFirst()))
         else {
@@ -66,7 +115,7 @@ public final class AppAssets: NSObject, WKURLSchemeHandler {
                 var data = try Data(contentsOf: self.root.appendingPathComponent(path))
                 if path.hasSuffix(".html") {
                     let policy =
-                        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"
+                        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"
                     data =
                         Data(
                             "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"\(policy)\">"

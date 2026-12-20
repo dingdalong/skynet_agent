@@ -19,6 +19,54 @@ public final class HostCore {
     private let serverAuthorization: ServerAuthorization
     private let credentials: CredentialStore
     var openExternalURL: ((URL) -> Bool)?
+    public var chooseDownloadDestination: ((String, @escaping (URL?) -> Void) -> Void)?
+    public var presentDownloadedFile: ((URL, String, @escaping (Result<Void, Error>) -> Void) -> Void)?
+    private static let appHttpConcurrencyLimit = 3
+    private static let appleUploadChunkBytes = 256 * 1024
+    private static let maxStagedUploadsPerApp = 8
+    private static let stagedUploadIdleSeconds: TimeInterval = 30
+    private final class StagedUpload {
+        let uploadId: String
+        let appId: String
+        let lease: UUID
+        let path: String
+        let headers: [String: Any]?
+        let contentType: String?
+        let totalBytes: Int
+        var receivedBytes = 0
+        var nextSeq = 0
+        let tempURL: URL
+        var fileHandle: FileHandle?
+        var idleTimer: DispatchWorkItem?
+
+        init(
+            uploadId: String, appId: String, lease: UUID, path: String,
+            headers: [String: Any]?, contentType: String?, totalBytes: Int,
+            tempURL: URL, fileHandle: FileHandle
+        ) {
+            self.uploadId = uploadId
+            self.appId = appId
+            self.lease = lease
+            self.path = path
+            self.headers = headers
+            self.contentType = contentType
+            self.totalBytes = totalBytes
+            self.tempURL = tempURL
+            self.fileHandle = fileHandle
+        }
+
+        func cleanup(removeFile: Bool = true) {
+            idleTimer?.cancel()
+            idleTimer = nil
+            try? fileHandle?.close()
+            fileHandle = nil
+            if removeFile {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+    }
+    private var httpQueues: [String: (active: Int, waiters: [() -> Void])] = [:]
+    private var stagedUploads: [String: StagedUpload] = [:]
     private var suspended = false
     private var suspendedApps: [String] = []
     private var suspendedUser: [String: Any]?
@@ -242,6 +290,8 @@ public final class HostCore {
         for operation in Array(appOperations.values) {
             finish(operation, .failure(failure("lease", "安装会话已结束")))
         }
+        cleanupStagedUploads { _ in true }
+        httpQueues.removeAll()
         leases.removeAll()
         suspendedUser = nil
         suspendedApps.removeAll()
@@ -276,8 +326,103 @@ public final class HostCore {
     public func detach(_ lease: UUID) {
         queue.async {
             self.leases[lease] = nil
+            self.cleanupStagedUploads { $0.lease == lease }
             for operation in Array(self.appOperations.values) where operation.lease == lease {
                 self.finish(operation, .failure(failure("lease", "安装请求已过期")))
+            }
+        }
+    }
+
+    private func cleanupStagedUploads(where predicate: (StagedUpload) -> Bool) {
+        for (id, upload) in Array(stagedUploads) where predicate(upload) {
+            stagedUploads.removeValue(forKey: id)
+            upload.cleanup()
+        }
+    }
+
+    private func scheduleStagedUploadIdle(_ upload: StagedUpload) {
+        upload.idleTimer?.cancel()
+        let uploadId = upload.uploadId
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, let current = self.stagedUploads.removeValue(forKey: uploadId) else { return }
+            current.cleanup()
+        }
+        upload.idleTimer = item
+        queue.asyncAfter(deadline: .now() + Self.stagedUploadIdleSeconds, execute: item)
+    }
+
+    private func enqueueAppHttp(_ appId: String, work: @escaping (@escaping () -> Void) -> Void) {
+        var state = httpQueues[appId] ?? (active: 0, waiters: [])
+        let start: () -> Void = { [weak self] in
+            var released = false
+            let release: () -> Void = {
+                guard let self else { return }
+                self.queue.async {
+                    guard !released else { return }
+                    released = true
+                    guard var current = self.httpQueues[appId] else { return }
+                    current.active = max(0, current.active - 1)
+                    if !current.waiters.isEmpty {
+                        let next = current.waiters.removeFirst()
+                        current.active += 1
+                        self.httpQueues[appId] = current
+                        next()
+                    } else if current.active == 0 {
+                        self.httpQueues.removeValue(forKey: appId)
+                    } else {
+                        self.httpQueues[appId] = current
+                    }
+                }
+            }
+            work(release)
+        }
+        if state.active < Self.appHttpConcurrencyLimit {
+            state.active += 1
+            httpQueues[appId] = state
+            start()
+        } else {
+            state.waiters.append(start)
+            httpQueues[appId] = state
+        }
+    }
+
+    private static func sanitizeDownloadFilename(_ raw: String?) -> String {
+        let disallowed = CharacterSet(charactersIn: "/\\<>:\"|?*").union(.controlCharacters)
+        let cleaned = (raw ?? "")
+            .unicodeScalars
+            .map { disallowed.contains($0) ? "_" : String($0) }
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "." }) {
+            return "download"
+        }
+        return String(cleaned.prefix(200))
+    }
+
+    public func fetchAsset(
+        appId: String, path: String,
+        completion: @escaping (Result<(Data, String), Error>) -> Void
+    ) {
+        queue.async {
+            do {
+                guard self.gateway.user != nil else {
+                    throw failure("gateway", "网关连接不可用")
+                }
+                try self.require(appId, "gateway")
+                _ = try GatewaySession.validateAppHttpPath(appId: appId, rawPath: path)
+                self.enqueueAppHttp(appId) { [weak self] release in
+                    guard let self else {
+                        release()
+                        completion(.failure(failure("host", "宿主已停止")))
+                        return
+                    }
+                    self.gateway.appHttpAsset(appId: appId, path: path) { result in
+                        release()
+                        completion(result)
+                    }
+                }
+            } catch {
+                completion(.failure(error))
             }
         }
     }
@@ -355,6 +500,211 @@ public final class HostCore {
                     let message = String((input["message"] as? String ?? "Unknown view failure").prefix(2048))
                     self.report(failure("view", message), appId: appId)
                     reply(.success([:]))
+                case "http.request":
+                    try self.require(appId, "gateway")
+                    let method = (input["method"] as? String) ?? "GET"
+                    let path = (input["path"] as? String) ?? ""
+                    let body = input["body"] as? String
+                    let headers = input["headers"] as? [String: Any]
+                    _ = try GatewaySession.validateAppHttpPath(appId: appId, rawPath: path)
+                    self.enqueueAppHttp(appId) { [weak self] release in
+                        guard let self else {
+                            release()
+                            reply(.failure(failure("host", "宿主已停止")))
+                            return
+                        }
+                        self.gateway.appHttpRequest(
+                            appId: appId, method: method, path: path, body: body, headers: headers
+                        ) { result in
+                            release()
+                            reply(result)
+                        }
+                    }
+                case "http.uploadBegin":
+                    try self.require(appId, "gateway")
+                    let path = (input["path"] as? String) ?? ""
+                    _ = try GatewaySession.validateAppHttpPath(appId: appId, rawPath: path)
+                    guard !(input["totalBytes"] is Bool),
+                        let totalBytes = input["totalBytes"] as? Int,
+                        totalBytes >= 0, totalBytes <= GatewaySession.maxHttpUploadBytes
+                    else {
+                        throw failure("size", "上传文件大小无效或超过 64 MiB 上限")
+                    }
+                    let activeForApp = self.stagedUploads.values.filter { $0.appId == appId }.count
+                    guard activeForApp < Self.maxStagedUploadsPerApp else {
+                        throw failure("busy", "在途分块上传数已达上限，请稍后重试")
+                    }
+                    let uploadId = UUID().uuidString
+                    let tempURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("skynet-upload-\(uploadId).tmp")
+                    FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+                    let handle = try FileHandle(forWritingTo: tempURL)
+                    let staged = StagedUpload(
+                        uploadId: uploadId, appId: appId, lease: lease, path: path,
+                        headers: input["headers"] as? [String: Any],
+                        contentType: input["contentType"] as? String,
+                        totalBytes: totalBytes, tempURL: tempURL, fileHandle: handle)
+                    self.stagedUploads[uploadId] = staged
+                    self.scheduleStagedUploadIdle(staged)
+                    reply(
+                        .success([
+                            "uploadId": uploadId,
+                            "chunkBytes": Self.appleUploadChunkBytes,
+                        ]))
+                case "http.uploadChunk":
+                    try self.require(appId, "gateway")
+                    guard let uploadId = input["uploadId"] as? String,
+                        let staged = self.stagedUploads[uploadId],
+                        staged.appId == appId, staged.lease == lease,
+                        !(input["seq"] is Bool),
+                        let seq = input["seq"] as? Int,
+                        let base64 = input["dataBase64"] as? String
+                    else {
+                        throw failure("http", "无效的分块上传会话")
+                    }
+                    guard seq == staged.nextSeq else {
+                        throw failure("http", "分块上传序号不连续")
+                    }
+                    guard let chunk = Data(base64Encoded: base64),
+                        chunk.count <= Self.appleUploadChunkBytes,
+                        staged.receivedBytes + chunk.count <= staged.totalBytes,
+                        let handle = staged.fileHandle
+                    else {
+                        throw failure("size", "分块数据无效或超过声明大小")
+                    }
+                    try handle.write(contentsOf: chunk)
+                    staged.receivedBytes += chunk.count
+                    staged.nextSeq += 1
+                    self.scheduleStagedUploadIdle(staged)
+                    reply(.success(["receivedBytes": staged.receivedBytes]))
+                case "http.uploadCommit":
+                    try self.require(appId, "gateway")
+                    guard let uploadId = input["uploadId"] as? String,
+                        let staged = self.stagedUploads[uploadId],
+                        staged.appId == appId, staged.lease == lease
+                    else {
+                        throw failure("http", "无效的分块上传会话")
+                    }
+                    self.stagedUploads.removeValue(forKey: uploadId)
+                    guard staged.receivedBytes == staged.totalBytes else {
+                        staged.cleanup()
+                        throw failure("http", "分块上传数据不完整")
+                    }
+                    staged.cleanup(removeFile: false)
+                    let tempURL = staged.tempURL
+                    self.enqueueAppHttp(appId) { [weak self] release in
+                        guard let self else {
+                            try? FileManager.default.removeItem(at: tempURL)
+                            release()
+                            reply(.failure(failure("host", "宿主已停止")))
+                            return
+                        }
+                        self.gateway.appHttpUploadFile(
+                            appId: appId, path: staged.path, fileURL: tempURL,
+                            contentType: staged.contentType, headers: staged.headers
+                        ) { result in
+                            try? FileManager.default.removeItem(at: tempURL)
+                            release()
+                            reply(result)
+                        }
+                    }
+                case "http.uploadAbort":
+                    try self.require(appId, "gateway")
+                    if let uploadId = input["uploadId"] as? String,
+                        let staged = self.stagedUploads[uploadId],
+                        staged.appId == appId
+                    {
+                        self.stagedUploads.removeValue(forKey: uploadId)
+                        staged.cleanup()
+                    }
+                    reply(.success([:]))
+                case "http.assetUrl":
+                    try self.require(appId, "gateway")
+                    let path = (input["path"] as? String) ?? ""
+                    _ = try GatewaySession.validateAppHttpPath(appId: appId, rawPath: path)
+                    reply(.success(["url": "skynet-app://\(appId)/_http\(path)"]))
+                case "http.download":
+                    try self.require(appId, "gateway")
+                    let path = (input["path"] as? String) ?? ""
+                    _ = try GatewaySession.validateAppHttpPath(appId: appId, rawPath: path)
+                    let filename = Self.sanitizeDownloadFilename(input["filename"] as? String)
+                    #if os(macOS)
+                        let pickDestination: (@escaping (URL?) -> Void) -> Void = { done in
+                            if let chooser = self.chooseDownloadDestination {
+                                chooser(filename, done)
+                                return
+                            }
+                            DispatchQueue.main.async {
+                                let panel = NSSavePanel()
+                                panel.nameFieldStringValue = filename
+                                panel.canCreateDirectories = true
+                                let response = panel.runModal()
+                                done(response == .OK ? panel.url : nil)
+                            }
+                        }
+                        pickDestination { [weak self] chosen in
+                            guard let self else { return }
+                            self.queue.async {
+                                guard let destination = chosen else {
+                                    reply(.success(["cancelled": true]))
+                                    return
+                                }
+                                self.enqueueAppHttp(appId) { [weak self] release in
+                                    guard let self else {
+                                        release()
+                                        reply(.failure(failure("host", "宿主已停止")))
+                                        return
+                                    }
+                                    self.gateway.appHttpDownload(
+                                        appId: appId, path: path, destination: destination
+                                    ) { result in
+                                        release()
+                                        switch result {
+                                        case .success: reply(.success([:]))
+                                        case .failure(let error): reply(.failure(error))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    #else
+                        let tempDir = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("skynet-dl-\(UUID().uuidString)", isDirectory: true)
+                        let tempDest = tempDir.appendingPathComponent(filename)
+                        self.enqueueAppHttp(appId) { [weak self] release in
+                            guard let self else {
+                                try? FileManager.default.removeItem(at: tempDir)
+                                release()
+                                reply(.failure(failure("host", "宿主已停止")))
+                                return
+                            }
+                            self.gateway.appHttpDownload(
+                                appId: appId, path: path, destination: tempDest
+                            ) { result in
+                                release()
+                                switch result {
+                                case .failure(let error):
+                                    try? FileManager.default.removeItem(at: tempDir)
+                                    reply(.failure(error))
+                                case .success:
+                                    guard let presenter = self.presentDownloadedFile else {
+                                        try? FileManager.default.removeItem(at: tempDir)
+                                        reply(.failure(failure("capability", "当前界面暂不支持导出文件")))
+                                        return
+                                    }
+                                    presenter(tempDest, filename) { presentResult in
+                                        self.queue.async {
+                                            try? FileManager.default.removeItem(at: tempDir)
+                                            switch presentResult {
+                                            case .success: reply(.success([:]))
+                                            case .failure(let error): reply(.failure(error))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    #endif
                 case "command":
                     guard let name = input["name"] as? String, !name.hasPrefix("$") else {
                         throw failure("command", "Invalid app command")
@@ -1099,6 +1449,7 @@ public final class HostCore {
         )
     }
     private func stopApp(_ id: String) {
+        cleanupStagedUploads { $0.appId == id }
         guard let actor = apps.removeValue(forKey: id) else { return }
         actor.runtime?.stop()
         resources.close(appId: id)
