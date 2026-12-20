@@ -1,4 +1,5 @@
 import {
+    useEffect,
     useImperativeHandle,
     useLayoutEffect,
     useRef,
@@ -9,23 +10,41 @@ import {
 import {
     Badge,
     Button,
+    Card,
     ChatComposer,
     ChatComposerInput,
     ChatComposerDrawer,
     ChatSendButton,
     DropdownMenu,
+    FileInput,
     HStack,
     Icon,
     IconButton,
+    Popover,
+    Spinner,
     Text,
+    Thumbnail,
     VStack,
     type ChatComposerInputHandle,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
-import { ArrowPathIcon, CpuChipIcon } from "@heroicons/react/24/outline";
+import {
+    ArrowPathIcon,
+    CpuChipIcon,
+    DocumentTextIcon,
+    ExclamationTriangleIcon,
+    PaperClipIcon,
+    XMarkIcon,
+} from "@heroicons/react/24/outline";
+import { http } from "@skynet/app-sdk";
 import { ProjectPicker } from "./ProjectPicker";
 import {
+    MAX_ATTACHMENT_IMAGE_BYTES,
+    MAX_CHAT_ATTACHMENTS,
+    MAX_CHAT_IMAGES,
+    MAX_MESSAGE_IMAGE_BYTES,
     MAX_PENDING_STEERS,
+    MAX_UPLOAD_FILE_BYTES,
     clampUtf8Bytes,
     creatingProject,
     draftProject,
@@ -37,18 +56,51 @@ import {
     resolveMaxMessageBytes,
     utf8ByteLength,
 } from "@skynet/agent-client/selectors";
-import type { AgentState } from "@skynet/agent-client/types";
+import type { AgentState, ChatAttachment } from "@skynet/agent-client/types";
 import type { Json } from "@skynet/contracts";
+import {
+    buildAttachmentUploadUrl,
+    buildFileDeleteUrl,
+    formatStorageBytes,
+} from "./format";
+import {
+    isChatImageCandidate,
+    prepareChatImageForUpload,
+} from "./image-compress";
 
 export type Send = (name: string, payload?: Json) => Promise<void>;
 export interface ComposerHandle {
     applyDraft: (text: string) => void;
     focus: () => void;
 }
-type Props = { state: AgentState; send: Send };
+type Props = { state: AgentState; projectId: string; send: Send };
+
+interface DraftAttachment {
+    localId: string;
+    name: string;
+    sizeBytes: number;
+    isImage: boolean;
+    localPreviewUrl?: string;
+    status: "uploading" | "ready" | "error";
+    uploaded?: ChatAttachment;
+    error?: string;
+}
+
+function makeLocalAttachmentId(): string {
+    return `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function revokePreviewUrls(items: readonly DraftAttachment[]) {
+    for (const item of items) {
+        if (item.localPreviewUrl) {
+            URL.revokeObjectURL(item.localPreviewUrl);
+        }
+    }
+}
 
 export function Composer({
     state,
+    projectId,
     send,
     wide = true,
     shortViewport = false,
@@ -60,6 +112,10 @@ export function Composer({
 }) {
     const saved = state.drafts[state.selectedId] ?? "";
     const previous = useRef({ id: state.selectedId, saved });
+    const previousScope = useRef({
+        selectedId: state.selectedId,
+        projectId,
+    });
     const editorRoot = useRef<HTMLDivElement>(null);
     const inputHandle = useRef<ChatComposerInputHandle>(null);
     const [draft, setDraft] = useState(saved);
@@ -68,16 +124,46 @@ export function Composer({
     const [overflowNotice, setOverflowNotice] = useState<
         "paste" | "clipped" | null
     >(null);
+    const [attachPopoverOpen, setAttachPopoverOpen] = useState(false);
+    const [attachmentNotice, setAttachmentNotice] = useState<{
+        type: "warning" | "error";
+        message: string;
+    } | null>(null);
+    const [draftAttachments, setDraftAttachments] = useState<DraftAttachment[]>(
+        [],
+    );
     const draftRef = useRef(draft);
+    const draftAttachmentsRef = useRef(draftAttachments);
+    const removedIdsRef = useRef<Set<string>>(new Set());
+    const awaitingSendSeqRef = useRef<number | null>(null);
+    const scopeTokenRef = useRef(0);
+    const projectIdRef = useRef(projectId);
+
     useLayoutEffect(() => {
         draftRef.current = draft;
     }, [draft]);
+    useLayoutEffect(() => {
+        draftAttachmentsRef.current = draftAttachments;
+    }, [draftAttachments]);
+    useLayoutEffect(() => {
+        projectIdRef.current = projectId;
+    }, [projectId]);
+
+    useEffect(() => {
+        return () => {
+            scopeTokenRef.current += 1;
+            revokePreviewUrls(draftAttachmentsRef.current);
+        };
+    }, []);
+
     useLayoutEffect(() => {
         const last = previous.current;
         previous.current = { id: state.selectedId, saved };
         if (last.id !== state.selectedId) {
             setProjectHint(false);
             setOverflowNotice(null);
+            setAttachmentNotice(null);
+            setAttachPopoverOpen(false);
             setDraft(saved);
             return;
         }
@@ -86,6 +172,41 @@ export function Composer({
             setDraft(saved);
         }
     }, [saved, state.selectedId]);
+
+    useLayoutEffect(() => {
+        const prev = previousScope.current;
+        if (
+            prev.selectedId !== state.selectedId ||
+            prev.projectId !== projectId
+        ) {
+            previousScope.current = {
+                selectedId: state.selectedId,
+                projectId,
+            };
+            scopeTokenRef.current += 1;
+            removedIdsRef.current.clear();
+            awaitingSendSeqRef.current = null;
+            revokePreviewUrls(draftAttachmentsRef.current);
+            setDraftAttachments([]);
+            setAttachmentNotice(null);
+            setAttachPopoverOpen(false);
+        }
+    }, [projectId, state.selectedId]);
+
+    const chatAcceptedSeq = state.chatAcceptedSeq ?? 0;
+    useLayoutEffect(() => {
+        if (
+            awaitingSendSeqRef.current !== null &&
+            chatAcceptedSeq > awaitingSendSeqRef.current
+        ) {
+            awaitingSendSeqRef.current = null;
+            removedIdsRef.current.clear();
+            revokePreviewUrls(draftAttachmentsRef.current);
+            setDraftAttachments([]);
+            setAttachmentNotice(null);
+        }
+    }, [chatAcceptedSeq]);
+
     const session = state.sessions[state.selectedId];
     const project = draftProject(state);
     const creating = creatingProject(state);
@@ -112,22 +233,91 @@ export function Composer({
     const maxMessageBytes = resolveMaxMessageBytes(state);
     const warningBytesThreshold = messageBytesWarningThreshold(maxMessageBytes);
     const draftBytes = utf8ByteLength(draft);
+    const currentModelId =
+        changingModel?.text || session?.model_id || state.defaultModelId;
+    const currentModel = state.models.find(
+        (model) => model.id === currentModelId,
+    );
     const modelAvailable = state.models.some(
         (model) => model.id === (session?.model_id || state.defaultModelId),
     );
+
+    const hasUploadingAttachment = draftAttachments.some(
+        (item) => item.status === "uploading",
+    );
+    const hasErrorAttachment = draftAttachments.some(
+        (item) => item.status === "error",
+    );
+    const readyAttachments = draftAttachments
+        .filter(
+            (item): item is DraftAttachment & { uploaded: ChatAttachment } =>
+                item.status === "ready" && Boolean(item.uploaded),
+        )
+        .map((item) => item.uploaded);
+    const hasImageAttachment = draftAttachments.some(
+        (item) => item.uploaded?.kind === "image" || item.isImage,
+    );
+    const totalReadyImageBytes = readyAttachments.reduce(
+        (sum, item) => sum + (item.kind === "image" ? item.size_bytes : 0),
+        0,
+    );
+    const imageBytesExceeded = totalReadyImageBytes > MAX_MESSAGE_IMAGE_BYTES;
+    const imageUnsupportedByModel =
+        !active &&
+        hasImageAttachment &&
+        Boolean(currentModel) &&
+        !currentModel?.image_input;
+    const hasAttachments = draftAttachments.length > 0;
+    const hasSendablePayload =
+        Boolean(draft.trim()) ||
+        (!active &&
+            readyAttachments.length > 0 &&
+            !hasUploadingAttachment &&
+            !hasErrorAttachment);
+
+    const attachDisabledReason = active
+        ? "任务运行中插话暂不支持携带附件"
+        : !online
+          ? "未连接服务器，暂不可上传附件"
+          : session?.read_only
+            ? "只读会话不可上传附件"
+            : session?.needs_workspace
+              ? "原项目目录不可用，请先重建项目目录"
+              : missingProject || !projectId
+                ? "请先选择或新建云端项目后再添加附件"
+                : draftAttachments.length >= MAX_CHAT_ATTACHMENTS
+                  ? `单条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 个附件`
+                  : undefined;
+    const attachDisabled = Boolean(attachDisabledReason);
+
+    useLayoutEffect(() => {
+        if (attachDisabled && attachPopoverOpen) {
+            setAttachPopoverOpen(false);
+        }
+    }, [attachDisabled, attachPopoverOpen]);
+
     const canSteer =
-        active && !cancelling && !currentQuestion && !steerLimitReached;
+        active &&
+        !cancelling &&
+        !currentQuestion &&
+        !steerLimitReached &&
+        !hasAttachments;
     const canSend =
         online &&
         !session?.read_only &&
         !session?.needs_workspace &&
         !state.syncing &&
         !sending &&
-        !!draft.trim() &&
+        hasSendablePayload &&
         draftBytes <= maxMessageBytes &&
+        !hasUploadingAttachment &&
+        !hasErrorAttachment &&
+        !imageBytesExceeded &&
+        !imageUnsupportedByModel &&
         (active
             ? canSteer
             : modelAvailable && (!!session || (!!project && !creating)));
+
     const composerStatus =
         online && !state.models.length && !active
             ? {
@@ -155,39 +345,59 @@ export function Composer({
                           type: "warning" as const,
                           message: `排队插话已达上限（${MAX_PENDING_STEERS} 条），请等待当前步骤完成后继续发送。`,
                       }
-                    : missingProject && (projectHint || !!draft.trim())
+                    : imageUnsupportedByModel
                       ? {
                             type: "warning" as const,
-                            message: creating
-                                ? "正在创建云端项目，请稍候…"
-                                : "请先在上方选择或新建云端项目，再发送消息。",
+                            message:
+                                "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件。",
                         }
-                      : draftBytes > maxMessageBytes
+                      : imageBytesExceeded
                         ? {
                               type: "error" as const,
-                              message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                              message: "单条消息图片总大小不能超过 4 MiB。",
                           }
-                        : overflowNotice === "paste"
+                        : hasErrorAttachment
                           ? {
-                                type: "warning" as const,
-                                message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
+                                type: "error" as const,
+                                message: "存在上传失败的附件，请移除后再发送。",
                             }
-                          : overflowNotice === "clipped"
+                          : hasUploadingAttachment
                             ? {
                                   type: "warning" as const,
-                                  message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                                  message: "正在上传附件，请稍候…",
                               }
-                            : draftBytes >= warningBytesThreshold
-                              ? {
-                                    type: "warning" as const,
-                                    message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
-                                }
-                              : undefined;
-    const currentModelId =
-        changingModel?.text || session?.model_id || state.defaultModelId;
-    const currentModel = state.models.find(
-        (model) => model.id === currentModelId,
-    );
+                            : attachmentNotice
+                              ? attachmentNotice
+                              : missingProject &&
+                                  (projectHint || !!draft.trim())
+                                ? {
+                                      type: "warning" as const,
+                                      message: creating
+                                          ? "正在创建云端项目，请稍候…"
+                                          : "请先在上方选择或新建云端项目，再发送消息。",
+                                  }
+                                : draftBytes > maxMessageBytes
+                                  ? {
+                                        type: "error" as const,
+                                        message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                    }
+                                  : overflowNotice === "paste"
+                                    ? {
+                                          type: "warning" as const,
+                                          message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
+                                      }
+                                    : overflowNotice === "clipped"
+                                      ? {
+                                            type: "warning" as const,
+                                            message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                                        }
+                                      : draftBytes >= warningBytesThreshold
+                                        ? {
+                                              type: "warning" as const,
+                                              message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                          }
+                                        : undefined;
+
     const modelDisabledMessage = session?.read_only
         ? "只读会话不可切换模型"
         : !online
@@ -195,10 +405,250 @@ export function Composer({
           : changingModel
             ? "正在切换模型…"
             : undefined;
+
+    async function removeDraftAttachment(localId: string) {
+        removedIdsRef.current.add(localId);
+        const existing = draftAttachmentsRef.current.find(
+            (item) => item.localId === localId,
+        );
+        if (existing?.localPreviewUrl) {
+            URL.revokeObjectURL(existing.localPreviewUrl);
+        }
+        setDraftAttachments((current) =>
+            current.filter((item) => item.localId !== localId),
+        );
+        setAttachmentNotice(null);
+        const activeProj = projectIdRef.current;
+        if (existing?.uploaded?.path && activeProj) {
+            try {
+                await http.request({
+                    method: "DELETE",
+                    path: buildFileDeleteUrl(
+                        activeProj,
+                        existing.uploaded.path,
+                    ),
+                });
+            } catch {
+                // 尽力清理草稿附件；即使已被删或断网也不阻断界面移除。
+            }
+        }
+    }
+
+    async function uploadSingleFile(
+        file: File,
+        localId: string,
+        targetProjectId: string,
+        scopeToken: number,
+    ) {
+        try {
+            const prepared = await prepareChatImageForUpload(file);
+            if (
+                scopeTokenRef.current !== scopeToken ||
+                removedIdsRef.current.has(localId)
+            ) {
+                return;
+            }
+            const isImageCandidate = isChatImageCandidate({
+                name: prepared.filename,
+                type: prepared.blob.type || file.type,
+                size: prepared.blob.size,
+            });
+            if (prepared.blob.size > MAX_UPLOAD_FILE_BYTES) {
+                throw new Error("单个文件不能超过 50 MiB");
+            }
+            if (
+                isImageCandidate &&
+                prepared.blob.size > MAX_ATTACHMENT_IMAGE_BYTES
+            ) {
+                throw new Error("单张图片压缩后仍超过 2 MiB 上限");
+            }
+            const uploaded = await http.upload<ChatAttachment>({
+                path: buildAttachmentUploadUrl(
+                    targetProjectId,
+                    prepared.filename,
+                ),
+                file: prepared.blob,
+                headers: {
+                    "Content-Type":
+                        prepared.blob.type || "application/octet-stream",
+                },
+            });
+            if (
+                scopeTokenRef.current !== scopeToken ||
+                removedIdsRef.current.has(localId)
+            ) {
+                if (uploaded?.path) {
+                    void http
+                        .request({
+                            method: "DELETE",
+                            path: buildFileDeleteUrl(
+                                targetProjectId,
+                                uploaded.path,
+                            ),
+                        })
+                        .catch(() => {});
+                }
+                return;
+            }
+            setDraftAttachments((current) =>
+                current.map((item) => {
+                    if (item.localId !== localId) return item;
+                    const isImage = uploaded.kind === "image";
+                    let previewUrl = item.localPreviewUrl;
+                    if (!isImage && previewUrl) {
+                        URL.revokeObjectURL(previewUrl);
+                        previewUrl = undefined;
+                    }
+                    return {
+                        ...item,
+                        name: uploaded.name || prepared.filename,
+                        sizeBytes: uploaded.size_bytes ?? prepared.blob.size,
+                        isImage,
+                        localPreviewUrl: previewUrl,
+                        status: "ready",
+                        uploaded,
+                        error: undefined,
+                    };
+                }),
+            );
+        } catch (error) {
+            if (
+                scopeTokenRef.current !== scopeToken ||
+                removedIdsRef.current.has(localId)
+            ) {
+                return;
+            }
+            const message =
+                error instanceof Error ? error.message : String(error);
+            setDraftAttachments((current) =>
+                current.map((item) =>
+                    item.localId === localId
+                        ? {
+                              ...item,
+                              status: "error",
+                              error: message || "上传失败",
+                          }
+                        : item,
+                ),
+            );
+        }
+    }
+
+    function enqueueFiles(files: File[]) {
+        if (!files.length) return;
+        if (active) {
+            setAttachmentNotice({
+                type: "warning",
+                message:
+                    "任务运行中插话暂不支持携带附件，请等待任务完成后再发。",
+            });
+            return;
+        }
+        if (attachDisabledReason || !projectId) {
+            setAttachmentNotice({
+                type: "warning",
+                message:
+                    attachDisabledReason ?? "请先选择云端项目后再添加附件。",
+            });
+            if (missingProject) setProjectHint(true);
+            return;
+        }
+        setAttachmentNotice(null);
+        const existing = draftAttachmentsRef.current;
+        const remainingSlots = MAX_CHAT_ATTACHMENTS - existing.length;
+        if (remainingSlots <= 0) {
+            setAttachmentNotice({
+                type: "warning",
+                message: `单条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 个附件。`,
+            });
+            return;
+        }
+        let imageCount = existing.filter(
+            (item) => item.uploaded?.kind === "image" || item.isImage,
+        ).length;
+        const accepted: { file: File; entry: DraftAttachment }[] = [];
+        let skippedReason = "";
+        for (const file of files) {
+            if (accepted.length >= remainingSlots) {
+                skippedReason = `单条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 个附件，多余文件已忽略。`;
+                break;
+            }
+            if (file.size > MAX_UPLOAD_FILE_BYTES) {
+                skippedReason = `文件「${file.name}」超过 50 MiB 上限，已跳过。`;
+                continue;
+            }
+            const isImage = isChatImageCandidate(file);
+            if (isImage) {
+                if (imageCount >= MAX_CHAT_IMAGES) {
+                    skippedReason = `单条消息最多附带 ${MAX_CHAT_IMAGES} 张图片，多余图片已忽略。`;
+                    continue;
+                }
+                imageCount += 1;
+            }
+            const localId = makeLocalAttachmentId();
+            const localPreviewUrl = isImage
+                ? URL.createObjectURL(file)
+                : undefined;
+            accepted.push({
+                file,
+                entry: {
+                    localId,
+                    name: file.name || "attachment",
+                    sizeBytes: file.size,
+                    isImage,
+                    localPreviewUrl,
+                    status: "uploading",
+                },
+            });
+        }
+        if (skippedReason) {
+            setAttachmentNotice({ type: "warning", message: skippedReason });
+        }
+        if (!accepted.length) return;
+        const token = scopeTokenRef.current;
+        const targetProjectId = projectId;
+        setDraftAttachments((current) => [
+            ...current,
+            ...accepted.map((item) => item.entry),
+        ]);
+        for (const item of accepted) {
+            void uploadSingleFile(
+                item.file,
+                item.entry.localId,
+                targetProjectId,
+                token,
+            );
+        }
+    }
+
+    function handleFileInputChange(value: File | File[] | null) {
+        if (!value) return;
+        const list = Array.isArray(value) ? value : [value];
+        setAttachPopoverOpen(false);
+        enqueueFiles(list);
+    }
+
     function submit() {
         if (canSend) {
             setProjectHint(false);
             setOverflowNotice(null);
+            setAttachmentNotice(null);
+            if (!active && readyAttachments.length > 0) {
+                awaitingSendSeqRef.current = chatAcceptedSeq;
+                void send("chat.send", {
+                    target: state.selectedId,
+                    text: draft,
+                    attachments: readyAttachments.map((item) => ({
+                        name: item.name,
+                        mime_type: item.mime_type,
+                        size_bytes: item.size_bytes,
+                        kind: item.kind,
+                        path: item.path,
+                    })),
+                    attachment_paths: readyAttachments.map((item) => item.path),
+                });
+                return;
+            }
             void send("chat.send", { target: state.selectedId, text: draft });
             return;
         }
@@ -212,6 +662,7 @@ export function Composer({
             setProjectHint(true);
         }
     }
+
     function handlePaste(
         _event: ClipboardEvent<HTMLDivElement>,
         text: string,
@@ -240,6 +691,7 @@ export function Composer({
         setOverflowNotice(null);
         return false;
     }
+
     function changeDraft(value: string) {
         if (value === draft) return;
         setOverflowNotice(null);
@@ -248,6 +700,7 @@ export function Composer({
             void send("draft.set", { target: state.selectedId, text: value });
         }
     }
+
     useImperativeHandle(
         handleRef,
         () => ({
@@ -276,58 +729,165 @@ export function Composer({
         }),
         [maxMessageBytes, send, state.selectedId],
     );
-    return (
-        <ChatComposer
-            density={wide && !shortViewport ? "balanced" : "compact"}
-            drawer={
-                !session ? (
-                    <ChatComposerDrawer
-                        className="composer-drawer"
-                        data-project-selected={project ? "true" : "false"}
-                    >
-                        <ProjectPicker
-                            state={state}
-                            send={send}
-                            disabled={
-                                !online || sending || state.syncing || creating
-                            }
-                        />
-                    </ChatComposerDrawer>
-                ) : queuedSteers.length > 0 ? (
-                    <ChatComposerDrawer
-                        className="composer-drawer"
-                        data-pending-steers="true"
-                    >
-                        <VStack
-                            gap={1.5}
-                            width="100%"
-                            role="status"
-                            aria-live="polite"
+
+    const attachmentTray =
+        draftAttachments.length > 0 ? (
+            <HStack
+                gap={2}
+                vAlign="center"
+                wrap="wrap"
+                width="100%"
+                data-draft-attachments="true"
+            >
+                {draftAttachments.map((item) => {
+                    if (item.isImage && item.status !== "error") {
+                        return (
+                            <Thumbnail
+                                key={item.localId}
+                                src={item.localPreviewUrl}
+                                alt={item.name}
+                                label={item.name}
+                                isLoading={item.status === "uploading"}
+                                showRemoveOn="always"
+                                onRemove={() =>
+                                    void removeDraftAttachment(item.localId)
+                                }
+                            />
+                        );
+                    }
+                    return (
+                        <Card
+                            key={item.localId}
+                            variant="muted"
+                            padding={1.5}
+                            data-draft-attachment-file={item.name}
                         >
-                            <HStack gap={1.5} vAlign="center" wrap="wrap">
-                                <Badge
-                                    variant="info"
-                                    label={`待注入插话 ${queuedSteers.length}/${MAX_PENDING_STEERS}`}
-                                />
-                                <Text type="supporting" color="secondary">
-                                    当前步骤完成后自动并入任务
-                                </Text>
-                            </HStack>
-                            <VStack gap={0.5} width="100%">
-                                {queuedSteers.map((item, index) => (
+                            <HStack gap={1.5} vAlign="center">
+                                {item.status === "uploading" ? (
+                                    <Spinner size="sm" aria-label="上传中" />
+                                ) : item.status === "error" ? (
+                                    <Icon
+                                        icon={ExclamationTriangleIcon}
+                                        size="sm"
+                                        color="error"
+                                    />
+                                ) : (
+                                    <Icon
+                                        icon={DocumentTextIcon}
+                                        size="sm"
+                                        color="secondary"
+                                    />
+                                )}
+                                <VStack gap={0}>
                                     <Text
-                                        key={
-                                            item.id ||
-                                            `${index}-${item.created_at}`
-                                        }
                                         type="supporting"
                                         color="primary"
                                         maxLines={1}
                                     >
-                                        {`${index + 1}. ${item.text.replace(/\s+/g, " ").trim()}`}
+                                        {item.name}
                                     </Text>
-                                ))}
-                            </VStack>
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        maxLines={1}
+                                    >
+                                        {item.status === "uploading"
+                                            ? "上传中…"
+                                            : item.status === "error"
+                                              ? item.error || "上传失败"
+                                              : formatStorageBytes(
+                                                    item.sizeBytes,
+                                                )}
+                                    </Text>
+                                </VStack>
+                                <IconButton
+                                    label={`移除附件 ${item.name}`}
+                                    tooltip="移除附件"
+                                    size="sm"
+                                    variant="ghost"
+                                    icon={<Icon icon={XMarkIcon} size="sm" />}
+                                    onClick={() =>
+                                        void removeDraftAttachment(item.localId)
+                                    }
+                                />
+                            </HStack>
+                        </Card>
+                    );
+                })}
+            </HStack>
+        ) : null;
+
+    const showDrawer =
+        !session || queuedSteers.length > 0 || Boolean(attachmentTray);
+
+    return (
+        <ChatComposer
+            density={wide && !shortViewport ? "balanced" : "compact"}
+            drawer={
+                showDrawer ? (
+                    <ChatComposerDrawer
+                        className="composer-drawer"
+                        data-project-selected={
+                            !session ? (project ? "true" : "false") : undefined
+                        }
+                        data-pending-steers={
+                            queuedSteers.length > 0 ? "true" : undefined
+                        }
+                    >
+                        <VStack gap={2} width="100%">
+                            {!session && (
+                                <ProjectPicker
+                                    state={state}
+                                    send={send}
+                                    disabled={
+                                        !online ||
+                                        sending ||
+                                        state.syncing ||
+                                        creating
+                                    }
+                                />
+                            )}
+                            {queuedSteers.length > 0 && (
+                                <VStack
+                                    gap={1.5}
+                                    width="100%"
+                                    role="status"
+                                    aria-live="polite"
+                                >
+                                    <HStack
+                                        gap={1.5}
+                                        vAlign="center"
+                                        wrap="wrap"
+                                    >
+                                        <Badge
+                                            variant="info"
+                                            label={`待注入插话 ${queuedSteers.length}/${MAX_PENDING_STEERS}`}
+                                        />
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            当前步骤完成后自动并入任务
+                                        </Text>
+                                    </HStack>
+                                    <VStack gap={0.5} width="100%">
+                                        {queuedSteers.map((item, index) => (
+                                            <Text
+                                                key={
+                                                    item.id ||
+                                                    `${index}-${item.created_at}`
+                                                }
+                                                type="supporting"
+                                                color="primary"
+                                                maxLines={1}
+                                            >
+                                                {`${index + 1}. ${item.text.replace(/\s+/g, " ").trim()}`}
+                                            </Text>
+                                        ))}
+                                    </VStack>
+                                </VStack>
+                            )}
+                            {attachmentTray}
                         </VStack>
                     </ChatComposerDrawer>
                 ) : undefined
@@ -359,10 +919,11 @@ export function Composer({
                                     ? "排队插话已达上限，请等待当前步骤消化…"
                                     : active
                                       ? "任务进行中，可直接输入中途插话，当前步骤完成后注入…"
-                                      : "描述你的任务…"
+                                      : "描述你的任务，或粘贴/拖入图片与文件…"
                     }
                     onChange={changeDraft}
                     onPaste={handlePaste}
+                    onFiles={enqueueFiles}
                     onKeyDownCapture={(event) => {
                         if (event.key !== "Enter" || event.shiftKey) return;
                         event.stopPropagation();
@@ -383,8 +944,53 @@ export function Composer({
                     className="composer-options"
                     gap={1}
                     wrap="wrap"
+                    vAlign="center"
                     style={{ minWidth: 0, maxWidth: "100%" }}
                 >
+                    <Popover
+                        presentation="adaptive"
+                        placement="above"
+                        alignment="start"
+                        label="添加聊天附件"
+                        width={320}
+                        isEnabled={!attachDisabled}
+                        isOpen={attachPopoverOpen && !attachDisabled}
+                        onOpenChange={setAttachPopoverOpen}
+                        content={
+                            <VStack gap={2} width="100%">
+                                <FileInput
+                                    label="添加聊天图片或文件"
+                                    description={`支持图片与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张，上传前自动缩放大图）`}
+                                    mode="dropzone"
+                                    isMultiple
+                                    maxFiles={MAX_CHAT_ATTACHMENTS}
+                                    maxSize={MAX_UPLOAD_FILE_BYTES}
+                                    placeholder="点击选择或拖入图片、文件"
+                                    value={null}
+                                    onChange={handleFileInputChange}
+                                    width="100%"
+                                />
+                            </VStack>
+                        }
+                    >
+                        <IconButton
+                            label="添加附件"
+                            tooltip={
+                                attachDisabledReason ??
+                                "添加图片或文件（也可直接粘贴或拖入输入框）"
+                            }
+                            icon={
+                                <Icon
+                                    icon={PaperClipIcon}
+                                    size="sm"
+                                    color="secondary"
+                                />
+                            }
+                            size="sm"
+                            variant="ghost"
+                            isDisabled={attachDisabled}
+                        />
+                    </Popover>
                     <DropdownMenu
                         presentation="adaptive"
                         placement="above"

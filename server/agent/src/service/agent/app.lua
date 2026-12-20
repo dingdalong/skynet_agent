@@ -26,6 +26,7 @@ end
 ---@field router integer
 ---@field project_catalog table
 ---@field pending_runs table<agent.Run, boolean>
+---@field active_streams table<string, table>
 ---@field sessions table<string, agent.session.AgentSession>
 ---@field session_order string[]
 ---@field prompt_templates agent.PromptTemplates
@@ -47,6 +48,7 @@ function App:ctor(identity, router, templates, tool_registry, skill_registry)
     self.model_provider = nil
     self.model_provider_loaded = false
     self.pending_runs = {}
+    self.active_streams = {}
     self.sessions = {}
     self.session_order = {}
     self.prompt_templates = templates
@@ -152,7 +154,8 @@ function App:chat(args)
         end
         return session:send_message(args)
     end
-    if not AgentSession.valid_text(args.text) then
+    local has_attachments = type(args.attachment_paths) == "table" and #args.attachment_paths > 0
+    if not AgentSession.valid_text(args.text, has_attachments) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
     if not self.model_provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
@@ -174,7 +177,15 @@ function App:chat(args)
     end
     self.sessions[session.id] = session
     table.insert(self.session_order, 1, session.id)
-    return session:send_message(args)
+    local result = session:send_message(args)
+    if result.ret ~= error_code.succ and #session.messages == 0 and session.sequence == 0 then
+        pcall(session.close, session)
+        self.sessions[session.id] = nil
+        if self.session_order[1] == session.id then
+            table.remove(self.session_order, 1)
+        end
+    end
+    return result
 end
 
 ---@param args table
@@ -202,6 +213,9 @@ function App:set_session_model(args)
 end
 
 function App:close()
+    if next(self.active_streams) then
+        require("agent.files_http").abort_all_streams(nil, self)
+    end
     local succeeded = true
     for id, session in pairs(self.sessions) do
         local ok, err = pcall(session.close, session)

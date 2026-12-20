@@ -32,6 +32,8 @@ import {
 } from "@skynet/app-sdk/react";
 import { app } from "@skynet/app-sdk";
 import {
+    activeProjectId,
+    canRetryUserMessage,
     creatingProject,
     isAnsweringQuestion,
     isCancellingRun,
@@ -228,10 +230,10 @@ function Agent() {
     const currentQuestion = pendingQuestion(session);
     const answeringQuestion = isAnsweringQuestion(state, state.selectedId);
     const cancellingRun = isCancellingRun(state, state.selectedId);
+    const currentProjectId = activeProjectId(state, session);
     const canRetryLast =
         !!last &&
-        !!previousUser &&
-        previousUser.content.trim().length > 0 &&
+        canRetryUserMessage(previousUser) &&
         last.status === 4 &&
         !!last.error?.retryable &&
         !session?.session.run_id &&
@@ -444,6 +446,7 @@ function Agent() {
                                     />
                                     <Composer
                                         state={state}
+                                        projectId={currentProjectId}
                                         send={send}
                                         wide={wide}
                                         shortViewport={shortViewport}
@@ -453,6 +456,7 @@ function Agent() {
                             ) : (
                                 <Composer
                                     state={state}
+                                    projectId={currentProjectId}
                                     send={send}
                                     wide={wide}
                                     shortViewport={shortViewport}
@@ -516,6 +520,7 @@ function Agent() {
                                             )}
                                             <MessageRow
                                                 message={message}
+                                                projectId={currentProjectId}
                                                 reduceMotion={reduceMotion}
                                                 canRetry={isRetryableLast}
                                                 onRetry={

@@ -9,6 +9,11 @@ import type {
 export const DEFAULT_MAX_MESSAGE_BYTES = 20_000;
 export const MAX_PENDING_STEERS = 5;
 export const MAX_QUESTION_OTHER_TEXT_BYTES = 4096;
+export const MAX_CHAT_ATTACHMENTS = 6;
+export const MAX_CHAT_IMAGES = 4;
+export const MAX_ATTACHMENT_IMAGE_BYTES = 2 * 1024 * 1024;
+export const MAX_MESSAGE_IMAGE_BYTES = 4 * 1024 * 1024;
+export const MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024;
 
 export function resolveMaxMessageBytes(
     state: Pick<AgentState, "maxMessageLength"> | undefined,
@@ -131,6 +136,27 @@ export function draftProject(state: AgentState): string {
     return selected && activeCloudProjects(state).includes(selected)
         ? selected
         : "";
+}
+
+export function activeProjectId(
+    state: AgentState,
+    session?: ChatSession,
+): string {
+    const cloudName = session ? session.cloud_project : draftProject(state);
+    if (!cloudName) return "";
+    return (
+        state.projects.find(
+            (item) => !item.removed && item.cloud_project === cloudName,
+        )?.id ?? ""
+    );
+}
+
+export function canRetryUserMessage(message?: ChatMessage): boolean {
+    if (!message || message.role !== 1) return false;
+    return (
+        message.content.trim().length > 0 ||
+        (message.attachments?.length ?? 0) > 0
+    );
 }
 
 export function creatingProject(state: AgentState): boolean {

@@ -1,0 +1,1077 @@
+local skynet = require("skynet")
+local cjson = require("cjson")
+local log = require("log")
+local Base64 = require("agent.base64")
+
+local MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+local MAX_ATTACHMENT_IMAGE_BYTES = 2 * 1024 * 1024
+local MAX_MESSAGE_IMAGE_BYTES = 4 * 1024 * 1024
+local MAX_CHAT_ATTACHMENTS = 6
+local MAX_CHAT_IMAGES = 4
+local MAX_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024
+local MAX_PREVIEW_TEXT_BYTES = 256 * 1024
+local READ_CHUNK_BYTES = 256 * 1024
+local IDLE_TIMEOUT_TICKS = 3000
+local IDLE_CHECK_INTERVAL_TICKS = 500
+local ATTACHMENTS_DIR = ".skynet-attachments"
+local MAX_ATTACHMENT_SAFE_NAME_BYTES = 120
+
+local FilesHttp = {
+    MAX_UPLOAD_BYTES = MAX_UPLOAD_BYTES,
+    MAX_ATTACHMENT_IMAGE_BYTES = MAX_ATTACHMENT_IMAGE_BYTES,
+    MAX_MESSAGE_IMAGE_BYTES = MAX_MESSAGE_IMAGE_BYTES,
+    MAX_CHAT_ATTACHMENTS = MAX_CHAT_ATTACHMENTS,
+    MAX_CHAT_IMAGES = MAX_CHAT_IMAGES,
+    MAX_PREVIEW_IMAGE_BYTES = MAX_PREVIEW_IMAGE_BYTES,
+    MAX_PREVIEW_TEXT_BYTES = MAX_PREVIEW_TEXT_BYTES,
+    READ_CHUNK_BYTES = READ_CHUNK_BYTES,
+    IDLE_TIMEOUT_TICKS = IDLE_TIMEOUT_TICKS,
+    ATTACHMENTS_DIR = ATTACHMENTS_DIR,
+}
+
+---@param bytes string
+---@return string
+local function encode_base64(bytes)
+    local ok, crypt = pcall(require, "skynet.crypt")
+    if ok and type(crypt) == "table" and type(crypt.base64encode) == "function" then
+        return crypt.base64encode(bytes)
+    end
+    return Base64.encode(bytes)
+end
+
+---@return string
+local function random_hex16()
+    local crypt = require("skynet.crypt")
+    return crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
+end
+
+---@param status integer
+---@param payload table
+---@return table
+local function json_response(status, payload)
+    return {
+        done = true,
+        status = status,
+        headers = {
+            ["content-type"] = "application/json; charset=utf-8",
+            ["cache-control"] = "no-store",
+            ["x-content-type-options"] = "nosniff",
+        },
+        body = cjson.encode(payload),
+    }
+end
+
+---@param status integer
+---@param message string
+---@return table
+local function json_error(status, message)
+    return json_response(status, { error = message })
+end
+
+---@param raw string
+---@return string?
+local function url_decode(raw)
+    if type(raw) ~= "string" then return nil end
+    local replaced = raw:gsub("+", " ")
+    local invalid = false
+    local decoded = replaced:gsub("%%(..)", function(hex)
+        if not hex:match("^%x%x$") then
+            invalid = true
+            return ""
+        end
+        return string.char(tonumber(hex, 16))
+    end)
+    -- 拦截尾部残缺的 % 或 %X 序列。
+    if invalid or replaced:gsub("%%%x%x", ""):find("%%", 1, true) then
+        return nil
+    end
+    if decoded:find("%z") or not utf8.len(decoded) then
+        return nil
+    end
+    return decoded
+end
+
+---@param query string?
+---@return table<string, string>?
+local function parse_query(query)
+    local out = {}
+    if type(query) ~= "string" or query == "" then return out end
+    for pair in query:gmatch("[^&]+") do
+        local raw_key, raw_value = pair:match("^([^=]+)=?(.*)$")
+        if raw_key and raw_key ~= "" then
+            local key = url_decode(raw_key)
+            local value = url_decode(raw_value or "")
+            if not key or not value then
+                return nil
+            end
+            out[key] = value
+        end
+    end
+    return out
+end
+
+---按文件头魔数识别图片类型：仅 PNG/JPEG/WebP/GIF 为 image，其余（含 SVG）一律为 file。
+---@param head string?
+---@return string mime_type
+---@return "image"|"file" kind
+function FilesHttp.sniff_head(head)
+    if type(head) ~= "string" then
+        return "application/octet-stream", "file"
+    end
+    if #head >= 8 and head:sub(1, 8) == "\137PNG\r\n\026\n" then
+        return "image/png", "image"
+    end
+    if #head >= 3 and head:sub(1, 3) == "\255\216\255" then
+        return "image/jpeg", "image"
+    end
+    if #head >= 6 and (head:sub(1, 6) == "GIF87a" or head:sub(1, 6) == "GIF89a") then
+        return "image/gif", "image"
+    end
+    if #head >= 12 and head:sub(1, 4) == "RIFF" and head:sub(9, 12) == "WEBP" then
+        return "image/webp", "image"
+    end
+    return "application/octet-stream", "file"
+end
+
+---校验项目内相对路径（用于 dir/path 参数），拒绝绝对路径、反斜杠、空字节、. 与 ..。
+---@param raw string?
+---@param allow_empty boolean
+---@return string?
+local function normalize_rel_path(raw, allow_empty)
+    if raw == nil or raw == "" then
+        return allow_empty and "" or nil
+    end
+    if type(raw) ~= "string" or raw:find("%z") or raw:find("\\", 1, true)
+        or raw:sub(1, 1) == "/" or raw:sub(-1) == "/" or not utf8.len(raw) then
+        return nil
+    end
+    local parts = {}
+    local start = 1
+    while true do
+        local slash = raw:find("/", start, true)
+        local segment = slash and raw:sub(start, slash - 1) or raw:sub(start)
+        if segment == "" or segment == "." or segment == ".." or segment:find("%c") then
+            return nil
+        end
+        parts[#parts + 1] = segment
+        if not slash then break end
+        start = slash + 1
+    end
+    return table.concat(parts, "/")
+end
+
+---将客户端附件原始文件名清洗为可安全落盘的单段文件名。
+---@param raw string?
+---@return string
+local function sanitize_attachment_name(raw)
+    if type(raw) ~= "string" then return "attachment" end
+    local trimmed = raw:gsub("[/\\\r\n%z%c]", "_"):match("^%s*(.-)%s*$") or ""
+    if trimmed == "" or trimmed == "." or trimmed == ".." then
+        return "attachment"
+    end
+    if not utf8.len(trimmed) then
+        return "attachment"
+    end
+    if #trimmed > MAX_ATTACHMENT_SAFE_NAME_BYTES then
+        local Tools = require("agent.tools")
+        local ext = trimmed:match("(%.[^%.]+)$")
+        if ext and #ext <= 16 and #ext < MAX_ATTACHMENT_SAFE_NAME_BYTES then
+            local base = Tools.utf8_prefix(trimmed:sub(1, #trimmed - #ext), MAX_ATTACHMENT_SAFE_NAME_BYTES - #ext)
+            trimmed = (base ~= "" and base or "attachment") .. ext
+        else
+            trimmed = Tools.utf8_prefix(trimmed, MAX_ATTACHMENT_SAFE_NAME_BYTES)
+        end
+    end
+    if trimmed == "" or trimmed == "." or trimmed == ".." then
+        return "attachment"
+    end
+    return trimmed
+end
+
+---@param value string
+---@return string
+local function rfc5987_encode(value)
+    return (value:gsub("([^A-Za-z0-9!#$&+%-%.^_`|~])", function(ch)
+        return string.format("%%%02X", ch:byte())
+    end))
+end
+
+---@param filename string
+---@return string
+local function build_content_disposition(filename)
+    local ascii = filename:gsub("[^A-Za-z0-9._%-]", "_")
+    if ascii == "" or ascii == "." or ascii == ".." then
+        ascii = "download"
+    end
+    return string.format('attachment; filename="%s"; filename*=UTF-8\'\'%s', ascii, rfc5987_encode(filename))
+end
+
+---@param code string?
+---@return integer, string
+local function map_fs_error(code)
+    if code == "ENOENT" then
+        return 404, "目标文件或目录不存在"
+    end
+    if code == "EEXIST" then
+        return 409, "目标文件已存在"
+    end
+    if code == "ENOTEMPTY" then
+        return 409, "目录非空，请先删除目录内文件"
+    end
+    if code == "ELOOP" then
+        return 403, "不允许访问或修改符号链接"
+    end
+    if code == "EISDIR" then
+        return 400, "目标路径是目录，无法按文件读取"
+    end
+    if code == "ENOTDIR" or code == "EINVAL" then
+        return 400, "文件路径无效"
+    end
+    if code == "EACCES" then
+        return 403, "没有权限访问目标路径"
+    end
+    if code == "ENOSPC" then
+        return 507, "存储空间不足"
+    end
+    return 500, "文件操作失败"
+end
+
+---@param stream table
+local function cleanup_stream_resources(stream)
+    stream.aborted = true
+    if stream.file then
+        pcall(stream.file.close, stream.file)
+        stream.file = nil
+    end
+    if stream.tmp_path then
+        pcall(os.remove, stream.tmp_path)
+        stream.tmp_path = nil
+    end
+    if stream.reader then
+        pcall(stream.reader.close, stream.reader)
+        stream.reader = nil
+    end
+end
+
+---@param service agent.Service
+---@param stream table
+local function unregister_stream(service, stream)
+    if service and service.http_streams and service.http_streams[stream.id] == stream then
+        service.http_streams[stream.id] = nil
+    end
+    if stream.app and stream.app.active_streams and stream.app.active_streams[stream.id] == stream then
+        stream.app.active_streams[stream.id] = nil
+    end
+end
+
+---@param service agent.Service
+---@param stream table
+local function abort_stream(service, stream)
+    unregister_stream(service, stream)
+    cleanup_stream_resources(stream)
+end
+
+---@param service agent.Service
+---@param stream table
+local function watch_stream_idle(service, stream)
+    local function tick()
+        if stream.aborted or service.http_streams[stream.id] ~= stream then return end
+        if skynet.now() - stream.last_active >= FilesHttp.IDLE_TIMEOUT_TICKS then
+            log.info("agent.files_http", "idle_timeout", "stream=%s kind=%s", tostring(stream.id), tostring(stream.kind))
+            abort_stream(service, stream)
+            return
+        end
+        skynet.timeout(IDLE_CHECK_INTERVAL_TICKS, tick)
+    end
+    skynet.timeout(IDLE_CHECK_INTERVAL_TICKS, tick)
+end
+
+---@param service agent.Service
+---@param app agent.App
+---@param stream table
+local function register_stream(service, app, stream)
+    stream.service = service
+    stream.app = app
+    stream.aborted = false
+    stream.last_active = skynet.now()
+    service.http_streams[stream.id] = stream
+    app.active_streams[stream.id] = stream
+    watch_stream_idle(service, stream)
+end
+
+---中止指定项目的全部在途上传/下载流并清理未提交临时文件（供删除项目前调用）。
+---@param app agent.App
+---@param project_id string
+function FilesHttp.abort_project_streams(app, project_id)
+    if not app or type(app.active_streams) ~= "table" then return end
+    local targets = {}
+    for _, stream in pairs(app.active_streams) do
+        if stream.project_id == project_id then
+            targets[#targets + 1] = stream
+        end
+    end
+    for _, stream in ipairs(targets) do
+        abort_stream(stream.service, stream)
+    end
+end
+
+---中止指定用户或服务下的全部在途流。
+---@param service agent.Service?
+---@param app agent.App?
+function FilesHttp.abort_all_streams(service, app)
+    local targets = {}
+    if app and type(app.active_streams) == "table" then
+        for _, stream in pairs(app.active_streams) do
+            targets[#targets + 1] = stream
+        end
+    elseif service and type(service.http_streams) == "table" then
+        for _, stream in pairs(service.http_streams) do
+            targets[#targets + 1] = stream
+        end
+    end
+    for _, stream in ipairs(targets) do
+        abort_stream(stream.service or service, stream)
+    end
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param stream_id string
+---@param meta table
+---@param query table<string, string>
+---@return table
+local function open_upload(service, context, identity, stream_id, meta, query)
+    local filesystem = require("agent_filesystem")
+    local Workspace = require("agent.workspace")
+    local Projects = require("agent.projects")
+    local Storage = require("agent.storage")
+    local config = require("etc.cfg").agent
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local scope = query.scope or "project"
+    if scope ~= "attachment" and scope ~= "project" then
+        return json_error(400, "无效的上传范围 scope")
+    end
+    local overwrite = query.overwrite == "1"
+    local expected_length = math.tointeger(meta.content_length) or 0
+    if expected_length < 0 then
+        return json_error(400, "无效的上传大小")
+    end
+    if expected_length > FilesHttp.MAX_UPLOAD_BYTES then
+        return json_error(413, "单文件上传不能超过 50 MiB")
+    end
+
+    -- 阶段 1（短锁）：校验项目归属、准备附件顶层目录、快照全部项目路径列表用于锁外 du。
+    local prep = service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return { err = json_error(err_status or 503, err_msg or "应用服务暂不可用") }
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj then
+            return { err = json_error(404, "项目不存在或已删除") }
+        end
+
+        local target_dir, target_name, display_name, create_only
+        if scope == "attachment" then
+            local safe_name = sanitize_attachment_name(query.filename)
+            local ok_dir, _, dir_code = filesystem.mkdir_in_root(project_root, "", ATTACHMENTS_DIR, { exist_ok = true })
+            if not ok_dir then
+                local st, msg = map_fs_error(dir_code)
+                return { err = json_error(st, msg) }
+            end
+            local prefix = random_hex16()
+            target_dir = ATTACHMENTS_DIR
+            target_name = prefix .. "-" .. safe_name
+            display_name = safe_name
+            create_only = true
+        else
+            local rel_dir = normalize_rel_path(query.dir or "", true)
+            if not rel_dir then
+                return { err = json_error(400, "上传目标目录无效") }
+            end
+            local filename = query.filename or ""
+            if not Workspace.valid_name(filename) then
+                return { err = json_error(400, "上传文件名无效") }
+            end
+            target_dir = rel_dir
+            target_name = filename
+            display_name = filename
+            create_only = not overwrite
+        end
+
+        local storage_entries = Projects.storage_projects(app)
+        return {
+            project_id = item.id,
+            storage_key = item.storage_key,
+            target_dir = target_dir,
+            target_name = target_name,
+            display_name = display_name,
+            create_only = create_only,
+            storage_entries = storage_entries,
+        }
+    end)
+    if prep.err then
+        return prep.err
+    end
+
+    -- 阶段 2（完全锁外）：执行个人软配额检查，不阻塞该用户对话。
+    local ok_quota, quota_or_err = pcall(function()
+        local limit_mib = Storage.limit()
+        local used_bytes = Storage.measure(prep.storage_entries)
+        return used_bytes + expected_length <= limit_mib * 1024 * 1024
+    end)
+    if not ok_quota then
+        log.failure("agent.files_http", "quota user=" .. tostring(identity.user_id), quota_or_err)
+        return json_error(503, "云端存储用量检查失败，请稍后重试")
+    end
+    if not quota_or_err then
+        return json_error(413, "上传后将超出个人云端存储上限")
+    end
+
+    -- 阶段 3（短锁）：复核项目仍未删除、打开临时文件并登记在途流。
+    return service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return json_error(err_status or 503, err_msg or "应用服务暂不可用")
+        end
+        local ok_proj, _, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj or item.storage_key ~= prep.storage_key then
+            return json_error(404, "项目已删除，上传已取消")
+        end
+
+        local tmp_dir = Workspace.tmp_dir(config.tools.workspace_root)
+        local ok_mk, mk_err = pcall(Workspace.mkdir, tmp_dir)
+        if not ok_mk then
+            log.failure("agent.files_http", "mkdir tmp_dir", mk_err)
+            return json_error(500, "无法准备上传临时目录")
+        end
+        local token = random_hex16()
+        local tmp_path = tmp_dir .. "/up-" .. token .. ".tmp"
+        local file, open_err = io.open(tmp_path, "wb")
+        if not file then
+            log.failure("agent.files_http", "open tmp_file", open_err)
+            return json_error(500, "无法创建上传临时文件")
+        end
+
+        register_stream(service, app, {
+            id = stream_id,
+            kind = "upload",
+            user_id = identity.user_id,
+            username = identity.username,
+            project_id = item.id,
+            storage_key = item.storage_key,
+            scope = scope,
+            target_dir = prep.target_dir,
+            target_name = prep.target_name,
+            display_name = prep.display_name,
+            create_only = prep.create_only,
+            expected_length = expected_length,
+            tmp_path = tmp_path,
+            file = file,
+            bytes = 0,
+            head = "",
+        })
+        return { mode = "upload" }
+    end)
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param stream_id string
+---@param query table<string, string>
+---@return table
+local function open_content(service, context, identity, stream_id, query)
+    local filesystem = require("agent_filesystem")
+    local Projects = require("agent.projects")
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local rel_path = normalize_rel_path(query.path, false)
+    if not rel_path then
+        return json_error(400, "文件路径无效")
+    end
+    local mode = query.mode or "download"
+    if mode ~= "preview" and mode ~= "download" then
+        return json_error(400, "无效的读取模式 mode")
+    end
+
+    return service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return json_error(err_status or 503, err_msg or "应用服务暂不可用")
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj then
+            return json_error(404, "项目不存在或已删除")
+        end
+        local reader, _, fs_code = filesystem.open_read(project_root, rel_path)
+        if not reader then
+            local st, msg = map_fs_error(fs_code)
+            return json_error(st, msg)
+        end
+        local size = reader:size()
+        local headers = {
+            ["x-content-type-options"] = "nosniff",
+            ["cache-control"] = "private, no-store",
+            ["content-security-policy"] = "sandbox",
+        }
+
+        if mode == "preview" then
+            local head, read_err = reader:read(16)
+            if read_err then
+                pcall(reader.close, reader)
+                return json_error(500, "读取文件失败")
+            end
+            head = head or ""
+            local mime, kind = FilesHttp.sniff_head(head)
+            if kind == "image" then
+                if size > FilesHttp.MAX_PREVIEW_IMAGE_BYTES then
+                    pcall(reader.close, reader)
+                    return json_error(415, "图片超过 5 MiB 预览上限，请下载查看")
+                end
+                headers["content-type"] = mime
+                register_stream(service, app, {
+                    id = stream_id,
+                    kind = "download",
+                    user_id = identity.user_id,
+                    username = identity.username,
+                    project_id = item.id,
+                    reader = reader,
+                    prefetched = head,
+                    total_size = size,
+                    sent_bytes = 0,
+                })
+                return {
+                    mode = "download",
+                    status = 200,
+                    content_length = size,
+                    headers = headers,
+                }
+            end
+            if size > FilesHttp.MAX_PREVIEW_TEXT_BYTES then
+                pcall(reader.close, reader)
+                return json_error(415, "该文件不支持在线预览，请下载查看")
+            end
+            local chunks = { head }
+            local remaining = size - #head
+            while remaining > 0 do
+                local piece, piece_err = reader:read(math.min(READ_CHUNK_BYTES, remaining))
+                if piece_err then
+                    pcall(reader.close, reader)
+                    return json_error(500, "读取文件失败")
+                end
+                if not piece then break end
+                chunks[#chunks + 1] = piece
+                remaining = remaining - #piece
+            end
+            pcall(reader.close, reader)
+            local body = table.concat(chunks)
+            if body:find("%z") or not utf8.len(body) then
+                return json_error(415, "二进制文件不支持在线预览，请下载查看")
+            end
+            headers["content-type"] = "text/plain; charset=utf-8"
+            return {
+                done = true,
+                status = 200,
+                headers = headers,
+                body = body,
+            }
+        end
+
+        local basename = rel_path:match("([^/]+)$") or "download"
+        headers["content-type"] = "application/octet-stream"
+        headers["content-disposition"] = build_content_disposition(basename)
+        register_stream(service, app, {
+            id = stream_id,
+            kind = "download",
+            user_id = identity.user_id,
+            username = identity.username,
+            project_id = item.id,
+            reader = reader,
+            prefetched = nil,
+            total_size = size,
+            sent_bytes = 0,
+        })
+        return {
+            mode = "download",
+            status = 200,
+            content_length = size,
+            headers = headers,
+        }
+    end)
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param query table<string, string>
+---@return table
+local function handle_delete(service, context, identity, query)
+    local filesystem = require("agent_filesystem")
+    local Projects = require("agent.projects")
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local rel_path = normalize_rel_path(query.path, false)
+    if not rel_path then
+        return json_error(400, "待删除路径无效")
+    end
+    return service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return json_error(err_status or 503, err_msg or "应用服务暂不可用")
+        end
+        local ok_proj, project_root = pcall(Projects.by_id, app, project_id)
+        if not ok_proj then
+            return json_error(404, "项目不存在或已删除")
+        end
+        local ok_rm, _, fs_code = filesystem.remove_in_root(project_root, rel_path)
+        if not ok_rm then
+            local st, msg = map_fs_error(fs_code)
+            return json_error(st, msg)
+        end
+        return json_response(200, { deleted = true, path = rel_path })
+    end)
+end
+
+---处理 Gateway 转发的统一文件 HTTP 开启请求。
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param stream_id string
+---@param meta table
+---@return table
+function FilesHttp.open(service, context, identity, stream_id, meta)
+    if not service.available then
+        return json_error(503, "应用服务已下线")
+    end
+    local query = parse_query(meta.query)
+    if not query then
+        return json_error(400, "请求查询参数编码无效")
+    end
+    local method, path = meta.method, meta.path
+    if method == "POST" and path == "/files/upload" then
+        return open_upload(service, context, identity, stream_id, meta, query)
+    end
+    if method == "GET" and path == "/files/content" then
+        return open_content(service, context, identity, stream_id, query)
+    end
+    if method == "DELETE" and path == "/files" then
+        return handle_delete(service, context, identity, query)
+    end
+    return json_error(404, "未知文件接口路径")
+end
+
+---处理上传分块写入（完全在用户锁外执行，不阻塞该用户对话）。
+---@param service agent.Service
+---@param stream_id string
+---@param chunk string
+---@return table
+function FilesHttp.write(service, stream_id, chunk)
+    local stream = service.http_streams[stream_id]
+    if not stream or stream.kind ~= "upload" or stream.aborted or not service.available then
+        if stream then abort_stream(service, stream) end
+        return json_error(404, "上传任务已中止或不存在")
+    end
+    stream.last_active = skynet.now()
+    stream.bytes = stream.bytes + #chunk
+    if stream.bytes > FilesHttp.MAX_UPLOAD_BYTES then
+        abort_stream(service, stream)
+        return json_error(413, "单文件上传不能超过 50 MiB")
+    end
+    if #stream.head < 16 and #chunk > 0 then
+        local need = 16 - #stream.head
+        stream.head = stream.head .. chunk:sub(1, need)
+    end
+    if stream.scope == "attachment" and #stream.head >= 12 then
+        local _, kind = FilesHttp.sniff_head(stream.head)
+        if kind == "image" and stream.bytes > FilesHttp.MAX_ATTACHMENT_IMAGE_BYTES then
+            abort_stream(service, stream)
+            return json_error(413, "单张聊天图片不能超过 2 MiB")
+        end
+    end
+    local ok_write = stream.file and stream.file:write(chunk)
+    if not ok_write then
+        abort_stream(service, stream)
+        return json_error(500, "写入上传临时文件失败")
+    end
+    return { ok = true }
+end
+
+---处理上传完成并原子提交到项目目录（短锁内执行，防删项目后重建僵尸目录）。
+---@param service agent.Service
+---@param stream_id string
+---@return table
+function FilesHttp.finish(service, stream_id)
+    local filesystem = require("agent_filesystem")
+    local Projects = require("agent.projects")
+    local stream = service.http_streams[stream_id]
+    if not stream or stream.kind ~= "upload" then
+        return json_error(404, "上传任务已中止或不存在")
+    end
+    return service:_run_locked(stream.user_id, function()
+        if service.http_streams[stream_id] ~= stream or stream.aborted or not service.available or stream.app.closed then
+            abort_stream(service, stream)
+            return json_error(404, "目标项目已删除或上传已中止")
+        end
+        if stream.file then
+            local ok_close = pcall(stream.file.close, stream.file)
+            stream.file = nil
+            if not ok_close then
+                abort_stream(service, stream)
+                return json_error(500, "提交上传文件失败")
+            end
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, stream.app, stream.project_id)
+        if not ok_proj or item.storage_key ~= stream.storage_key then
+            abort_stream(service, stream)
+            return json_error(404, "目标项目已删除，上传未提交")
+        end
+        local mime_type, kind = FilesHttp.sniff_head(stream.head)
+        if stream.scope == "attachment" and kind == "image" and stream.bytes > FilesHttp.MAX_ATTACHMENT_IMAGE_BYTES then
+            abort_stream(service, stream)
+            return json_error(413, "单张聊天图片不能超过 2 MiB")
+        end
+        local ok_commit, _, fs_code = filesystem.commit_file(
+            stream.tmp_path,
+            project_root,
+            stream.target_dir,
+            stream.target_name,
+            { create_only = stream.create_only }
+        )
+        if not ok_commit then
+            abort_stream(service, stream)
+            local st, msg = map_fs_error(fs_code)
+            return json_error(st, msg)
+        end
+        -- 提交成功后临时文件已被原子 renameat 移走，仅注销流记录不再删原路径。
+        stream.tmp_path = nil
+        stream.aborted = true
+        unregister_stream(service, stream)
+        local rel_path = stream.target_dir ~= ""
+            and (stream.target_dir .. "/" .. stream.target_name)
+            or stream.target_name
+        return json_response(201, {
+            name = stream.display_name,
+            path = rel_path,
+            kind = kind,
+            mime_type = mime_type,
+            size_bytes = stream.bytes,
+        })
+    end)
+end
+
+---处理下行文件分块读取（完全在用户锁外执行）。
+---@param service agent.Service
+---@param stream_id string
+---@return table
+function FilesHttp.read(service, stream_id)
+    local stream = service.http_streams[stream_id]
+    if not stream or stream.kind ~= "download" or stream.aborted or not service.available then
+        if stream then abort_stream(service, stream) end
+        return { error = "下载任务已中止或不存在" }
+    end
+    stream.last_active = skynet.now()
+    local prefix = stream.prefetched
+    stream.prefetched = nil
+    local need = READ_CHUNK_BYTES - (prefix and #prefix or 0)
+    local piece, read_err
+    if need > 0 then
+        piece, read_err = stream.reader:read(need)
+        if read_err then
+            abort_stream(service, stream)
+            return { error = "读取文件失败" }
+        end
+    end
+    local chunk = (prefix or "") .. (piece or "")
+    stream.sent_bytes = stream.sent_bytes + #chunk
+    local eof = (piece == nil and need > 0) or (stream.sent_bytes >= stream.total_size)
+    if eof then
+        abort_stream(service, stream)
+    end
+    return { chunk = chunk, eof = eof }
+end
+
+---处理 Gateway 发来的流中止清理。
+---@param service agent.Service
+---@param stream_id string
+---@return boolean
+function FilesHttp.abort(service, stream_id)
+    local stream = service.http_streams[stream_id]
+    if stream then
+        abort_stream(service, stream)
+    end
+    return true
+end
+
+-- ============================================================================
+-- 聊天附件服务端校验、多模态组装与持久化清洗
+-- ============================================================================
+
+---@param path string
+---@return string
+local function attachment_display_name(path)
+    local file = path:match("^%.skynet%-attachments/([^/]+)$") or path
+    local stripped = file:match("^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%-(.+)$")
+    return stripped or file
+end
+
+---发送聊天消息前校验附件路径列表并由服务端通过 O_NOFOLLOW 描述符重新派生真实类型、MIME 与字节数。
+---@param project_root string
+---@param attachment_paths string[]
+---@return table[]? attachments
+---@return integer|string image_count_or_err
+function FilesHttp.inspect_chat_attachments(project_root, attachment_paths)
+    local filesystem = require("agent_filesystem")
+    if type(attachment_paths) ~= "table" then
+        return nil, "附件列表格式无效"
+    end
+    if #attachment_paths > MAX_CHAT_ATTACHMENTS then
+        return nil, string.format("单条消息最多附带 %d 个附件", MAX_CHAT_ATTACHMENTS)
+    end
+    local seen = {}
+    local attachments = {}
+    local image_count = 0
+    local total_image_bytes = 0
+    for _, raw_path in ipairs(attachment_paths) do
+        local rel_path = normalize_rel_path(raw_path, false)
+        if not rel_path or not rel_path:match("^%.skynet%-attachments/[^/]+$") then
+            return nil, "聊天附件路径必须位于项目 .skynet-attachments 目录下"
+        end
+        if seen[rel_path] then
+            return nil, "附件列表包含重复路径"
+        end
+        seen[rel_path] = true
+        local reader <close>, _, fs_code = filesystem.open_read(project_root, rel_path)
+        if not reader then
+            if fs_code == "ENOENT" then
+                return nil, "附件文件不存在或已被删除，请重新上传"
+            end
+            return nil, "附件文件不可读取或包含非法符号链接"
+        end
+        local size_bytes = reader:size()
+        local head, read_err = reader:read(16)
+        if read_err then
+            return nil, "读取附件文件头失败"
+        end
+        local mime_type, kind = FilesHttp.sniff_head(head or "")
+        if kind == "image" then
+            image_count = image_count + 1
+            if image_count > MAX_CHAT_IMAGES then
+                return nil, string.format("单条消息最多附带 %d 张图片", MAX_CHAT_IMAGES)
+            end
+            if size_bytes > MAX_ATTACHMENT_IMAGE_BYTES then
+                return nil, "单张图片附件不能超过 2 MiB"
+            end
+            total_image_bytes = total_image_bytes + size_bytes
+            if total_image_bytes > MAX_MESSAGE_IMAGE_BYTES then
+                return nil, "单条消息图片总大小不能超过 4 MiB"
+            end
+        end
+        attachments[#attachments + 1] = {
+            name = attachment_display_name(rel_path),
+            mime_type = mime_type,
+            size_bytes = size_bytes,
+            kind = kind,
+            path = rel_path,
+        }
+    end
+    return attachments, image_count
+end
+
+---@param project_root string?
+---@param rel_path string
+---@return string? bytes
+---@return string? mime_type
+local function read_attachment_image(project_root, rel_path)
+    if type(project_root) ~= "string" or project_root == "" then
+        return nil, nil
+    end
+    local filesystem = require("agent_filesystem")
+    local reader <close> = filesystem.open_read(project_root, rel_path)
+    if not reader then
+        return nil, nil
+    end
+    local size = reader:size()
+    if size <= 0 or size > MAX_ATTACHMENT_IMAGE_BYTES then
+        return nil, nil
+    end
+    local chunks = {}
+    local remaining = size
+    while remaining > 0 do
+        local piece, err = reader:read(math.min(READ_CHUNK_BYTES, remaining))
+        if err or not piece then return nil, nil end
+        chunks[#chunks + 1] = piece
+        remaining = remaining - #piece
+    end
+    local data = table.concat(chunks)
+    local mime, kind = FilesHttp.sniff_head(data:sub(1, 16))
+    if kind ~= "image" then
+        return nil, nil
+    end
+    return data, mime
+end
+
+---一次性组装稳定的用户多模态消息对象，发送后多轮工具循环复用内存副本，不重复读盘或改写前缀。
+---@param project_root string?
+---@param text string
+---@param attachments table[]?
+---@param opts { compacted?: boolean, keep_images?: boolean }?
+---@return llm.Message
+function FilesHttp.build_user_message(project_root, text, attachments, opts)
+    text = type(text) == "string" and text or ""
+    if type(attachments) ~= "table" or #attachments == 0 then
+        return { role = "user", content = text, source = "user" }
+    end
+    local compacted = opts and opts.compacted == true
+    local parts = {}
+    local total_image_bytes = 0
+    if text ~= "" then
+        parts[#parts + 1] = { type = "input_text", text = text }
+    end
+    for _, att in ipairs(attachments) do
+        local name = tostring(att.name or "attachment")
+        local path = tostring(att.path or "")
+        if att.kind == "image" then
+            if compacted then
+                parts[#parts + 1] = {
+                    type = "input_text",
+                    text = string.format("[历史图片附件（上下文压缩后已省略图像）: %s, 路径: /workspace/%s]", name, path),
+                }
+            else
+                local data, mime = read_attachment_image(project_root, path)
+                if data and mime then
+                    parts[#parts + 1] = {
+                        type = "input_text",
+                        text = string.format("[图片附件: %s, 路径: /workspace/%s]", name, path),
+                    }
+                    parts[#parts + 1] = {
+                        type = "input_image",
+                        image_url = "data:" .. mime .. ";base64," .. encode_base64(data),
+                    }
+                    total_image_bytes = total_image_bytes + #data
+                else
+                    parts[#parts + 1] = {
+                        type = "input_text",
+                        text = string.format("[图片附件（原文件已删除）: %s, 路径: /workspace/%s]", name, path),
+                    }
+                end
+            end
+        else
+            parts[#parts + 1] = {
+                type = "input_text",
+                text = string.format("[文件附件: %s (%d 字节), 路径: /workspace/%s]",
+                    name, math.tointeger(att.size_bytes) or 0, path),
+            }
+        end
+    end
+    return {
+        role = "user",
+        source = "user",
+        content = parts,
+        attachments = table.deep_copy(attachments),
+        _text = text,
+        _image_bytes = total_image_bytes,
+        _images_compacted = compacted or nil,
+        _keep_images = (opts and opts.keep_images == true) or nil,
+    }
+end
+
+---在上下文压缩时将历史用户消息中的图片统一转为文字占位，保证内存与落库重启恢复一致。
+---@param item llm.Message
+---@return llm.Message
+function FilesHttp.compact_user_message(item)
+    if type(item) ~= "table" or item.role ~= "user" or item.source ~= "user" then
+        return table.deep_copy(item)
+    end
+    if type(item.attachments) == "table" and #item.attachments > 0 then
+        local text = type(item._text) == "string" and item._text or
+            (type(item.content) == "string" and item.content or "")
+        return FilesHttp.build_user_message(nil, text, item.attachments, { compacted = true })
+    end
+    local copy = table.deep_copy(item)
+    if type(copy.content) == "table" then
+        local parts = {}
+        for _, part in ipairs(copy.content) do
+            if type(part) == "table" and part.type == "input_image" then
+                parts[#parts + 1] = { type = "input_text", text = "[历史图片附件（上下文压缩后已省略图像）]" }
+            else
+                parts[#parts + 1] = part
+            end
+        end
+        copy.content = parts
+    end
+    copy._image_bytes = 0
+    copy._images_compacted = true
+    copy._keep_images = nil
+    return copy
+end
+
+---剥离用户多模态消息里的 Base64 图片，仅落库纯文本与 ChatAttachment[] 元数据（数据库零 Base64）。
+---@param item llm.Message
+---@return table
+function FilesHttp.strip_for_persistence(item)
+    if type(item) == "table" and item.role == "user" and item.source == "user"
+        and type(item.attachments) == "table" and #item.attachments > 0 then
+        local text = type(item._text) == "string" and item._text or
+            (type(item.content) == "string" and item.content or "")
+        return {
+            role = "user",
+            source = "user",
+            content = text,
+            attachments = table.deep_copy(item.attachments),
+            keep_images = (item._keep_images == true or item.keep_images == true) or nil,
+            images_compacted = (item._images_compacted == true or item.images_compacted == true) or nil,
+        }
+    end
+    local copy = table.deep_copy(item)
+    copy._text = nil
+    copy._image_bytes = nil
+    copy._keep_images = nil
+    copy._images_compacted = nil
+    return copy
+end
+
+---从持久化记录恢复进 Agent 内存上下文时重建稳定的多模态用户消息（与内存压缩语义完全一致）。
+---@param project_root string?
+---@param item table
+---@return llm.Message
+function FilesHttp.hydrate_context_item(project_root, item)
+    if type(item) == "table" and item.role == "user" and item.source == "user"
+        and type(item.attachments) == "table" and #item.attachments > 0 then
+        local text = type(item.content) == "string" and item.content or
+            (type(item._text) == "string" and item._text or "")
+        return FilesHttp.build_user_message(project_root, text, item.attachments, {
+            compacted = item.images_compacted == true or item._images_compacted == true,
+            keep_images = item.keep_images == true or item._keep_images == true,
+        })
+    end
+    return table.deep_copy(item)
+end
+
+---为纯附件消息生成可读摘要文本（供权限裁判上下文与会话默认标题使用）。
+---@param text string?
+---@param attachments table[]?
+---@return string
+function FilesHttp.summarize_attachments_text(text, attachments)
+    if type(text) == "string" and text:match("%S") then
+        return text
+    end
+    if type(attachments) ~= "table" or #attachments == 0 then
+        return type(text) == "string" and text or ""
+    end
+    local first = tostring(attachments[1].name or "附件")
+    if #attachments == 1 then
+        return (attachments[1].kind == "image" and "图片：" or "附件：") .. first
+    end
+    return string.format("%s 等 %d 个附件", first, #attachments)
+end
+
+return FilesHttp

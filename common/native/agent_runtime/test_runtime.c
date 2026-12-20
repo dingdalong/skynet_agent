@@ -78,6 +78,84 @@ int main(int argc, char **argv) {
     char *root = ar_realpath(template);
     CHECK(root);
     CHECK(!test_patch_diffs(root));
+    {
+        /* 描述符级安全原语单测：防符号链接目录/叶子偷换、create_only 冲突、mkdir_in_root(exist_ok)、删非空目录、删项目根与不存在的 root。 */
+        char proj[4096], outside[4096], tmp_dir[4096];
+        char tmp_file[8192], sym_dir[8192], sym_leaf[8192];
+        CHECK((size_t)snprintf(proj, sizeof proj, "%s/proj", root) < sizeof proj);
+        CHECK((size_t)snprintf(outside, sizeof outside, "%s/outside", root) < sizeof outside);
+        CHECK((size_t)snprintf(tmp_dir, sizeof tmp_dir, "%s/tmp", root) < sizeof tmp_dir);
+        CHECK(!mkdir(proj, 0755));
+        CHECK(!mkdir(outside, 0755));
+        CHECK(!mkdir(tmp_dir, 0755));
+
+        /* mkdir_in_root: 创建、exist_ok=1 对已存在真目录成功、exist_ok=0 返 EEXIST、同名文件/符号链接拒访。 */
+        CHECK(!ar_mkdir_in_root(proj, "", ".skynet-attachments", 1));
+        CHECK(!ar_mkdir_in_root(proj, "", ".skynet-attachments", 1));
+        errno = 0;
+        CHECK(ar_mkdir_in_root(proj, "", ".skynet-attachments", 0) == -1 && errno == EEXIST);
+        CHECK(!ar_mkdir_in_root(proj, "", "sub", 0));
+
+        snprintf(tmp_file, sizeof tmp_file, "%s/upload-1.tmp", tmp_dir);
+        CHECK(!ar_atomic_write(tmp_file, "hello-world", 11, 1));
+        CHECK(!ar_commit_file_in_root(tmp_file, proj, ".skynet-attachments", "a1-note.txt", 1));
+        CHECK(access(tmp_file, F_OK) == -1);
+
+        /* 同名文件时 mkdir_in_root(exist_ok=1) 拒绝（ENOTDIR）。 */
+        errno = 0;
+        CHECK(ar_mkdir_in_root(proj, ".skynet-attachments", "a1-note.txt", 1) == -1 && errno == ENOTDIR);
+
+        /* create_only=1 冲突返 EEXIST 且不覆盖；create_only=0 原子覆盖。 */
+        snprintf(tmp_file, sizeof tmp_file, "%s/upload-2.tmp", tmp_dir);
+        CHECK(!ar_atomic_write(tmp_file, "second", 6, 1));
+        errno = 0;
+        CHECK(ar_commit_file_in_root(tmp_file, proj, ".skynet-attachments", "a1-note.txt", 1) == -1 && errno == EEXIST);
+        CHECK(!ar_commit_file_in_root(tmp_file, proj, ".skynet-attachments", "a1-note.txt", 0));
+
+        /* open_read_in_root 读取提交后的文件并核对大小与字节。 */
+        uint64_t rsize = 0;
+        int rfd = ar_open_read_in_root(proj, ".skynet-attachments/a1-note.txt", &rsize);
+        CHECK(rfd >= 0 && rsize == 6);
+        char rbuf[16] = "";
+        CHECK(read(rfd, rbuf, sizeof rbuf) == 6 && !memcmp(rbuf, "second", 6));
+        close(rfd);
+
+        /* 符号链接目录与叶子符号链接均被阻断。 */
+        snprintf(sym_dir, sizeof sym_dir, "%s/escape-dir", proj);
+        CHECK(!symlink(outside, sym_dir));
+        errno = 0;
+        CHECK(ar_mkdir_in_root(proj, "", "escape-dir", 1) == -1 && errno == ELOOP);
+        snprintf(tmp_file, sizeof tmp_file, "%s/upload-3.tmp", tmp_dir);
+        CHECK(!ar_atomic_write(tmp_file, "evil", 4, 1));
+        CHECK(ar_commit_file_in_root(tmp_file, proj, "escape-dir", "pwn.txt", 0) == -1);
+        CHECK(ar_open_read_in_root(proj, "../outside/x", &rsize) == -1);
+        snprintf(sym_leaf, sizeof sym_leaf, "%s/sub/leaf-link", proj);
+        CHECK(!symlink(outside, sym_leaf));
+        CHECK(ar_open_read_in_root(proj, "sub/leaf-link", &rsize) == -1);
+        CHECK(ar_commit_file_in_root(tmp_file, proj, "sub", "leaf-link", 0) == -1);
+        CHECK(ar_remove_in_root(proj, "sub/leaf-link") == -1);
+        unlink(sym_leaf);
+        unlink(sym_dir);
+        unlink(tmp_file);
+
+        /* 非空目录拒绝删除，清空后可删；项目根不可删；已删项目 root 不重建。 */
+        errno = 0;
+        CHECK(ar_remove_in_root(proj, ".skynet-attachments") == -1 && (errno == ENOTEMPTY || errno == EEXIST));
+        CHECK(ar_remove_in_root(proj, "") == -1);
+        CHECK(ar_remove_in_root(proj, ".") == -1);
+        CHECK(!ar_remove_in_root(proj, ".skynet-attachments/a1-note.txt"));
+        CHECK(!ar_remove_in_root(proj, ".skynet-attachments"));
+        CHECK(!ar_remove_in_root(proj, "sub"));
+        CHECK(!rmdir(proj));
+        snprintf(tmp_file, sizeof tmp_file, "%s/upload-4.tmp", tmp_dir);
+        CHECK(!ar_atomic_write(tmp_file, "ghost", 5, 1));
+        errno = 0;
+        CHECK(ar_commit_file_in_root(tmp_file, proj, "", "ghost.txt", 1) == -1 && errno == ENOENT);
+        CHECK(access(proj, F_OK) == -1);
+        unlink(tmp_file);
+        rmdir(tmp_dir);
+        rmdir(outside);
+    }
     char file[8192], link[8192], moved[8192];
     snprintf(file, sizeof file, "%s/first", root);
     snprintf(link, sizeof link, "%s/link", root);

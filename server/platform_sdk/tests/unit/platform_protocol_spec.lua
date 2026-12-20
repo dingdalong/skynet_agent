@@ -66,12 +66,14 @@ describe("平台 protobuf 与公共帧协议", function()
             model_id = "",
             project_id = "",
             cloud_project = "",
+            attachment_paths = {},
         }, {
             session_id = "session-1",
             text = "你好",
             model_id = "",
             project_id = "",
             cloud_project = "",
+            attachment_paths = {},
         })
 
         local self_hash = hash.fnv1a32("skynet.agent.v1.UserManagementSelfReq")
@@ -114,6 +116,7 @@ describe("平台 protobuf 与公共帧协议", function()
             model_id = "",
             project_id = "",
             cloud_project = "",
+            attachment_paths = {},
         }, args)
     end)
 

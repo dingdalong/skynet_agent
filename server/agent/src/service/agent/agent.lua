@@ -34,6 +34,7 @@ local DEFAULT_MAX_PARALLEL_TOOLS = 4
 ---@field project_instructions_max_bytes integer?
 ---@field prompt_templates agent.PromptTemplates?
 ---@field project table?
+---@field project_root string?
 ---@field runtime agent.tools.Runtime?
 ---@field project_name string?
 
@@ -240,15 +241,18 @@ end
 ---@param on_text_delta llm.OnTextDelta
 ---@param run agent.Run
 ---@param on_reasoning_delta llm.OnReasoningDelta?
+---@param attachments table[]?
 ---@return string|nil
 ---@return agent.Error|string|nil
-function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
+function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
+    local has_attachments = type(attachments) == "table" and #attachments > 0
     assert(
-        type(user_input) == "string" and user_input ~= "",
+        type(user_input) == "string" and (user_input ~= "" or has_attachments),
         "Agent 的用户消息不能为空"
     )
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
 
+    local FilesHttp = require("agent.files_http")
     run.stage = "initialize_tools"
     if self.options and not self.tools then
         self.tools = require("agent.tools"):new(self.options, self.permission_llm_config)
@@ -274,7 +278,13 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     local turn_has_response = false
     local auto_compact_disabled = false
     local consecutive_compactions = 0
-    local latest_user_input = user_input
+    local project_root = self.options and self.options.project_root or nil
+    local current_user_msg = has_attachments
+        and FilesHttp.build_user_message(project_root, user_input, attachments)
+        or { role = "user", content = user_input, source = "user" }
+    local latest_user_input = has_attachments
+        and FilesHttp.summarize_attachments_text(user_input, attachments)
+        or user_input
 
     local function inject_pending_steers()
         if not run or run.cancelled or type(run.drain_steers) ~= "function" then return false end
@@ -305,13 +315,13 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
     local function try_compact(mode, extra_user_input)
         local at_turn_start = not turn_has_response
         local detached_user = nil
-        -- 首步尚未收到模型回复时撞上超长：先抽离新问题，按轮开始压缩旧历史后再加回，保住 has_question 校验。
+        -- 首步尚未收到模型回复时撞上超长：先抽离新问题，按轮开始压缩旧历史后再加回，保住 has_question 校验与本轮图片。
         if mode == "emergency" and at_turn_start then
             local tail = messages[#messages]
-            assert(tail and tail.role == "user" and tail.source == "user" and tail.content == user_input,
+            assert(tail == current_user_msg,
                 "首步应急压缩时末尾消息必须是当前用户提问")
             detached_user = table.remove(messages)
-            extra_user_input = user_input
+            extra_user_input = current_user_msg
         end
 
         local outcome = Compaction.run(self, messages, {
@@ -333,6 +343,8 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
             self.last_usage_count = nil
             consecutive_compactions = consecutive_compactions + 1
             if outcome.after_tokens >= current_trigger_tokens()
+                or Compaction.estimate_context_image_bytes(outcome.messages, detached_user)
+                > Compaction.MAX_CONTEXT_IMAGE_BYTES
                 or consecutive_compactions >= Compaction.MAX_CONSECUTIVE then
                 auto_compact_disabled = true
             end
@@ -346,15 +358,18 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
         return outcome
     end
 
-    ---检查点统一入口（轮开始连同新问题一起估算；轮中在工具结果写完后估算）。
-    ---@param extra_user_input string?
+    ---检查点统一入口（轮开始连同新问题一起估算；轮中在工具结果写完后估算；兼顾 token 阈值与 16 MiB 图片预算）。
+    ---@param extra_user_input string|llm.Message|nil
     ---@return "completed"|"failed"|nil, agent.Error?
     local function check_proactive_compaction(extra_user_input)
         if auto_compact_disabled then return nil, nil end
         local estimated = Compaction.estimate_context(
             messages, tools_specs, self.last_input_tokens, self.last_usage_count, extra_user_input
         )
-        if estimated < current_trigger_tokens() then return nil, nil end
+        local image_bytes = Compaction.estimate_context_image_bytes(messages, extra_user_input)
+        if estimated < current_trigger_tokens() and image_bytes <= Compaction.MAX_CONTEXT_IMAGE_BYTES then
+            return nil, nil
+        end
         local outcome = try_compact("proactive", extra_user_input)
         if outcome.status == "cancelled" then
             return nil, outcome.err
@@ -365,11 +380,11 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
         return nil, nil
     end
 
-    -- 检查点 1（轮开始）：追加新问题前连同新问题大小一起估算，超线则先压旧历史再追加新问题。
-    local step_compaction, cancel_err = check_proactive_compaction(user_input)
+    -- 检查点 1（轮开始）：追加新问题前连同新问题大小与图片字节一起估算，超线则先压旧历史再追加新问题（保留本轮图片）。
+    local step_compaction, cancel_err = check_proactive_compaction(current_user_msg)
     if cancel_err then return nil, cancel_err end
 
-    messages[#messages + 1] = { role = "user", content = user_input, source = "user" }
+    messages[#messages + 1] = current_user_msg
     local callbacks = {
         on_text = on_text_delta,
         on_reasoning = on_reasoning_delta,
@@ -436,9 +451,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta)
             messages[#messages + 1] = item
         end
         if run.owner then
-            -- 每次完整模型响应只追加本轮新增的上下文。
+            -- 每次完整模型响应只追加本轮新增的上下文；用户附件消息落库前剥离 Base64 仅存元数据。
             local items = {}
-            for i = start + 1, #messages do items[#items + 1] = messages[i] end
+            for i = start + 1, #messages do items[#items + 1] = FilesHttp.strip_for_persistence(messages[i]) end
             run.stage = "save_response"
             run.owner:record("response", {
                 run = run.id,
@@ -514,15 +529,17 @@ end
 ---@param on_text_delta llm.OnTextDelta
 ---@param run agent.Run?
 ---@param on_reasoning_delta llm.OnReasoningDelta?
+---@param attachments table[]?
 ---@return string|nil, agent.Error|string|nil
-function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta)
-    assert(type(user_input) == "string" and user_input ~= "", "Agent 的用户消息不能为空")
+function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
+    local has_attachments = type(attachments) == "table" and #attachments > 0
+    assert(type(user_input) == "string" and (user_input ~= "" or has_attachments), "Agent 的用户消息不能为空")
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
     assert(not self.running, "Agent 已有任务正在执行")
     run = run or Run:new()
     self.running = true
     local ok, text, err = xpcall(function()
-        return self:_chat(user_input, on_text_delta, run, on_reasoning_delta)
+        return self:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
     end, debug.traceback)
     self.running = false
     if not ok then

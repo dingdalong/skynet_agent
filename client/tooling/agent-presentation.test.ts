@@ -17,8 +17,12 @@ import type {
 import {
     assistantParts,
     assistantSteps,
+    buildAttachmentUploadUrl,
+    buildFileContentUrl,
+    buildFileDeleteUrl,
     connectionStatusMeta,
     directoryBasename,
+    formatAttachmentMeta,
     formatCompactionLabel,
     formatStorageBytes,
     groupSessionsByProject,
@@ -36,6 +40,14 @@ import {
     validateCloudProjectName,
     validateProjectDisplayName,
 } from "../builtins/agent/src/format";
+import {
+    CHAT_IMAGE_MAX_SIDE,
+    computeScaledDimensions,
+    isGifFile,
+    prepareChatImageForUpload,
+    replaceImageExtensionToJpg,
+    shouldCompressChatImage,
+} from "../builtins/agent/src/image-compress";
 import { parseApplyPatch } from "../builtins/agent/src/patch";
 
 it("formats occupied bytes and the cloud creation threshold in matching units", () => {
@@ -1428,5 +1440,179 @@ describe("agent UI presentation helpers", () => {
         expect(skillTool.node).toBe("内置技能");
         expect(skillTool.target).toBe("skynet-app-server");
         expect(skillTool.detailCode?.title).toBe("读取内置技能");
+    });
+
+    it("compresses oversized PNG/JPEG/WebP to JPEG 0.85 with white backdrop, skips GIF, and falls back when larger or failing", async () => {
+        expect(
+            computeScaledDimensions(4096, 2048, CHAT_IMAGE_MAX_SIDE),
+        ).toEqual({ width: 2048, height: 1024 });
+        expect(computeScaledDimensions(800, 600, CHAT_IMAGE_MAX_SIDE)).toEqual({
+            width: 800,
+            height: 600,
+        });
+        expect(replaceImageExtensionToJpg("screen.png")).toBe("screen.jpg");
+        expect(replaceImageExtensionToJpg("clipboard")).toBe("clipboard.jpg");
+
+        const gif = new File([new Uint8Array(2 * 1024 * 1024)], "anim.gif", {
+            type: "image/gif",
+        });
+        expect(isGifFile(gif)).toBe(true);
+        expect(shouldCompressChatImage(gif, 3000, 3000)).toBe(false);
+        const gifOut = await prepareChatImageForUpload(gif);
+        expect(gifOut.compressed).toBe(false);
+        expect(gifOut.blob).toBe(gif);
+
+        // 大尺寸透明 PNG：铺白底 + 等比缩放 + 重编码为 image/jpeg 0.85
+        const bigPng = new File([new Uint8Array(600 * 1024)], "retina.png", {
+            type: "image/png",
+        });
+        let filledStyle = "";
+        let encodedMime = "";
+        let encodedQuality = 0;
+        let canvasW = 0;
+        let canvasH = 0;
+        const compressed = await prepareChatImageForUpload(bigPng, {
+            decodeImage: async () => ({
+                width: 3000,
+                height: 1500,
+                drawToCanvas: () => {},
+                release: () => {},
+            }),
+            createCanvas: (w, h) => {
+                canvasW = w;
+                canvasH = h;
+                return {
+                    getContext: () =>
+                        ({
+                            set fillStyle(val: string) {
+                                filledStyle = val;
+                            },
+                            fillRect: () => {},
+                            drawImage: () => {},
+                        }) as unknown as CanvasRenderingContext2D,
+                    toBlob: (
+                        cb: BlobCallback,
+                        type?: string,
+                        quality?: number,
+                    ) => {
+                        encodedMime = type ?? "";
+                        encodedQuality = quality ?? 0;
+                        cb(
+                            new Blob([new Uint8Array(120 * 1024)], {
+                                type: "image/jpeg",
+                            }),
+                        );
+                    },
+                } as unknown as HTMLCanvasElement;
+            },
+        });
+        expect(compressed.compressed).toBe(true);
+        expect(compressed.filename).toBe("retina.jpg");
+        expect(canvasW).toBe(2048);
+        expect(canvasH).toBe(1024);
+        expect(filledStyle).toBe("#ffffff");
+        expect(encodedMime).toBe("image/jpeg");
+        expect(encodedQuality).toBe(0.85);
+
+        // 编码后反而变大时平稳回退原图
+        const largerOut = await prepareChatImageForUpload(bigPng, {
+            decodeImage: async () => ({
+                width: 3000,
+                height: 1500,
+                drawToCanvas: () => {},
+                release: () => {},
+            }),
+            createCanvas: () =>
+                ({
+                    getContext: () =>
+                        ({
+                            fillRect: () => {},
+                            drawImage: () => {},
+                        }) as unknown as CanvasRenderingContext2D,
+                    toBlob: (cb: BlobCallback) =>
+                        cb(
+                            new Blob([new Uint8Array(900 * 1024)], {
+                                type: "image/jpeg",
+                            }),
+                        ),
+                }) as unknown as HTMLCanvasElement,
+        });
+        expect(largerOut.compressed).toBe(false);
+        expect(largerOut.blob).toBe(bigPng);
+        expect(largerOut.filename).toBe("retina.png");
+
+        // 解码异常回退原图
+        const failedOut = await prepareChatImageForUpload(bigPng, {
+            decodeImage: async () => {
+                throw new Error("corrupt");
+            },
+        });
+        expect(failedOut.compressed).toBe(false);
+        expect(failedOut.blob).toBe(bigPng);
+    });
+
+    it("formats attachment URLs and renders image-only and file attachments safely", () => {
+        expect(buildAttachmentUploadUrl("project/abc", "截图 1.png")).toBe(
+            "/files/upload?project_id=project%2Fabc&scope=attachment&filename=%E6%88%AA%E5%9B%BE+1.png",
+        );
+        expect(
+            buildFileContentUrl(
+                "project/abc",
+                ".skynet-attachments/id-a.jpg",
+                "preview",
+            ),
+        ).toBe(
+            "/files/content?project_id=project%2Fabc&path=.skynet-attachments%2Fid-a.jpg&mode=preview",
+        );
+        expect(
+            buildFileDeleteUrl("project/abc", ".skynet-attachments/id-a.jpg"),
+        ).toBe(
+            "/files?project_id=project%2Fabc&path=.skynet-attachments%2Fid-a.jpg",
+        );
+        expect(formatAttachmentMeta({ kind: "image", size_bytes: 2048 })).toBe(
+            "图片 · 2 KiB",
+        );
+        expect(formatAttachmentMeta({ kind: "file", size_bytes: 512 })).toBe(
+            "文件 · 512 B",
+        );
+
+        const userMsg = makeMessage({
+            role: 1,
+            content: "",
+            attachments: [
+                {
+                    name: "shot.jpg",
+                    mime_type: "image/jpeg",
+                    size_bytes: 4096,
+                    kind: "image",
+                    path: ".skynet-attachments/11-shot.jpg",
+                },
+                {
+                    name: "report.pdf",
+                    mime_type: "application/octet-stream",
+                    size_bytes: 10240,
+                    kind: "file",
+                    path: ".skynet-attachments/22-report.pdf",
+                },
+            ],
+        });
+        const html = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: userMsg,
+                projectId: "project/abc",
+            }),
+        );
+        expect(html).toContain('data-message-attachments="true"');
+        expect(html).toContain("report.pdf");
+        expect(html).toContain("文件 · 10 KiB");
+
+        // 缺少可用项目时图片附件平稳降级为“原图已移除”
+        const missingHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: userMsg,
+                projectId: "",
+            }),
+        );
+        expect(missingHtml).toContain("原图已移除");
     });
 });

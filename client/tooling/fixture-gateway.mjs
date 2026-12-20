@@ -145,8 +145,8 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         base_url: "http://localhost",
         api_key_configured: true,
         models: [
-            { id: "fixture", name: "Fixture" },
-            { id: "fixture2", name: "Fixture 2" },
+            { id: "fixture", name: "Fixture", image_input: true },
+            { id: "fixture2", name: "Fixture 2", image_input: false },
         ],
         default_model_id: "fixture",
         permission_model_id: "",
@@ -196,8 +196,41 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     };
 
     const fixtureBlobs = new Map();
+    const agentFiles = new Map();
+    const agentHttpLog = { uploads: [], downloads: [], deletes: [] };
     let appHttpActive = 0;
     let appHttpPeak = 0;
+
+    const sniffImageMime = (buf) => {
+        if (
+            buf.length >= 8 &&
+            buf[0] === 0x89 &&
+            buf[1] === 0x50 &&
+            buf[2] === 0x4e &&
+            buf[3] === 0x47
+        )
+            return "image/png";
+        if (
+            buf.length >= 3 &&
+            buf[0] === 0xff &&
+            buf[1] === 0xd8 &&
+            buf[2] === 0xff
+        )
+            return "image/jpeg";
+        if (
+            buf.length >= 6 &&
+            (buf.subarray(0, 6).toString("ascii") === "GIF87a" ||
+                buf.subarray(0, 6).toString("ascii") === "GIF89a")
+        )
+            return "image/gif";
+        if (
+            buf.length >= 12 &&
+            buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+            buf.subarray(8, 12).toString("ascii") === "WEBP"
+        )
+            return "image/webp";
+        return null;
+    };
 
     httpServer.on("request", async (req, res) => {
         const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -316,6 +349,97 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                         "content-length": String(png.length),
                     });
                     res.end(png);
+                    return;
+                }
+                if (subpath === "/files/upload" && method === "POST") {
+                    const chunks = [];
+                    for await (const chunk of req) chunks.push(chunk);
+                    const data = Buffer.concat(chunks);
+                    const projectId =
+                        parsedUrl.searchParams.get("project_id") ?? "";
+                    const scope =
+                        parsedUrl.searchParams.get("scope") ?? "project";
+                    const filename =
+                        parsedUrl.searchParams.get("filename") || "attachment";
+                    const dir = parsedUrl.searchParams.get("dir") || "";
+                    const imgMime = sniffImageMime(data);
+                    const kind = imgMime ? "image" : "file";
+                    const mimeType = imgMime ?? "application/octet-stream";
+                    const relPath =
+                        scope === "attachment"
+                            ? `.skynet-attachments/${randomBytes(16).toString("hex")}-${filename}`
+                            : dir
+                              ? `${dir}/${filename}`
+                              : filename;
+                    const entry = {
+                        name: filename,
+                        path: relPath,
+                        kind,
+                        mime_type: mimeType,
+                        size_bytes: data.length,
+                        data,
+                    };
+                    agentFiles.set(`${projectId}::${relPath}`, entry);
+                    agentHttpLog.uploads.push({
+                        projectId,
+                        name: filename,
+                        path: relPath,
+                        kind,
+                        mime_type: mimeType,
+                        size_bytes: data.length,
+                    });
+                    sendJson(res, 201, {
+                        name: entry.name,
+                        path: entry.path,
+                        kind: entry.kind,
+                        mime_type: entry.mime_type,
+                        size_bytes: entry.size_bytes,
+                    });
+                    return;
+                }
+                if (subpath === "/files/content" && method === "GET") {
+                    const projectId =
+                        parsedUrl.searchParams.get("project_id") ?? "";
+                    const relPath = parsedUrl.searchParams.get("path") ?? "";
+                    const mode =
+                        parsedUrl.searchParams.get("mode") ?? "download";
+                    const entry = agentFiles.get(`${projectId}::${relPath}`);
+                    if (!entry) {
+                        sendJson(res, 404, { error: "目标文件或目录不存在" });
+                        return;
+                    }
+                    const headers = {
+                        "x-content-type-options": "nosniff",
+                        "cache-control": "private, no-store",
+                        "content-security-policy": "sandbox",
+                        "content-length": String(entry.data.length),
+                    };
+                    if (mode === "preview") {
+                        headers["content-type"] =
+                            entry.kind === "image"
+                                ? entry.mime_type
+                                : "text/plain; charset=utf-8";
+                    } else {
+                        headers["content-type"] = "application/octet-stream";
+                        headers["content-disposition"] =
+                            `attachment; filename="${entry.name.replace(/[^A-Za-z0-9._-]/g, "_")}"`;
+                        agentHttpLog.downloads.push({
+                            projectId,
+                            path: relPath,
+                            name: entry.name,
+                        });
+                    }
+                    res.writeHead(200, headers);
+                    res.end(entry.data);
+                    return;
+                }
+                if (subpath === "/files" && method === "DELETE") {
+                    const projectId =
+                        parsedUrl.searchParams.get("project_id") ?? "";
+                    const relPath = parsedUrl.searchParams.get("path") ?? "";
+                    agentFiles.delete(`${projectId}::${relPath}`);
+                    agentHttpLog.deletes.push({ projectId, path: relPath });
+                    sendJson(res, 200, { deleted: true, path: relPath });
                     return;
                 }
                 sendJson(res, 404, { error: "未知路由" });
@@ -928,6 +1052,76 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 });
                 return;
             }
+            const attachmentPaths = Array.isArray(request.attachment_paths)
+                ? request.attachment_paths
+                : [];
+            const activeProjectId =
+                request.project_id ||
+                snapshot.projects.find(
+                    (item) =>
+                        item.cloud_project ===
+                        (request.cloud_project ||
+                            snapshot.chat_sessions[0]?.cloud_project),
+                )?.id ||
+                "";
+            const resolvedAttachments = attachmentPaths
+                .map((relPath) =>
+                    agentFiles.get(`${activeProjectId}::${relPath}`),
+                )
+                .filter(Boolean)
+                .map(
+                    ({
+                        name: fileName,
+                        mime_type,
+                        size_bytes,
+                        kind,
+                        path,
+                    }) => ({
+                        name: fileName,
+                        mime_type,
+                        size_bytes,
+                        kind,
+                        path,
+                    }),
+                );
+            const existingSession = request.session_id
+                ? snapshot.chat_sessions.find(
+                      (item) => item.session.id === request.session_id,
+                  )
+                : null;
+            if (existingSession && resolvedAttachments.length > 0) {
+                const userMsg = {
+                    id: "user-" + randomUUID().slice(0, 8),
+                    role: 1,
+                    content: request.text || "",
+                    status: 2,
+                    created_at: Date.now(),
+                    attachments: resolvedAttachments,
+                };
+                const replyMsg = {
+                    id: "assistant-" + randomUUID().slice(0, 8),
+                    role: 2,
+                    content: `收到 ${resolvedAttachments.length} 个附件`,
+                    status: 2,
+                    run_id: "run-att-" + randomUUID().slice(0, 8),
+                    created_at: Date.now(),
+                    reasoning: [],
+                    tool_calls: [],
+                    replies: [
+                        {
+                            position: 1,
+                            text: `收到 ${resolvedAttachments.length} 个附件`,
+                        },
+                    ],
+                };
+                existingSession.session.messages.push(userMsg, replyMsg);
+                existingSession.session.revision++;
+                send(socket, "AgentChatRes", requestId, {
+                    ret: 1,
+                    chat_session: existingSession,
+                });
+                return;
+            }
             const message = {
                 id: "assistant",
                 role: 2,
@@ -1103,10 +1297,10 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 chat_session: accepted,
             });
             setTimeout(() => {
-                if (socket.readyState !== socket.OPEN) return;
                 message.status = 2;
                 session.session.run_id = "";
                 session.session.revision++;
+                if (socket.readyState !== socket.OPEN) return;
                 send(socket, "AgentSessionUpdatedNtf", 0, {
                     chat_session: session,
                 });
@@ -1119,6 +1313,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     return {
         port: httpServer.address().port,
         requests,
+        agentHttpLog,
         advanceCalendar: () => {
             sharedCalendarVersion = 1;
         },

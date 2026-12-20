@@ -3,8 +3,150 @@
 #include <fcntl.h>
 #include <lauxlib.h>
 #include <lua.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#define READER_MT "skynet.agent_filesystem.reader"
+#define MAX_STREAM_READ_BYTES (4 * 1024 * 1024)
+
+typedef struct {
+    int fd;
+    uint64_t size;
+} file_reader;
+
+static const char *errno_code_name(int err) {
+    switch (err) {
+    case ENOENT:
+        return "ENOENT";
+    case EEXIST:
+        return "EEXIST";
+    case ENOTEMPTY:
+        return "ENOTEMPTY";
+    case ELOOP:
+        return "ELOOP";
+    case ENOTDIR:
+        return "ENOTDIR";
+    case EISDIR:
+        return "EISDIR";
+    case EINVAL:
+        return "EINVAL";
+    case EACCES:
+    case EPERM:
+        return "EACCES";
+    case ENOSPC:
+        return "ENOSPC";
+    default:
+        return "EIO";
+    }
+}
+
+static int push_errno_error(lua_State *L, int err) {
+    lua_pushnil(L);
+    lua_pushstring(L, strerror(err));
+    lua_pushstring(L, errno_code_name(err));
+    return 3;
+}
+
+static int reader_size(lua_State *L) {
+    file_reader *reader = luaL_checkudata(L, 1, READER_MT);
+    lua_pushinteger(L, (lua_Integer)reader->size);
+    return 1;
+}
+
+static int reader_close(lua_State *L) {
+    file_reader *reader = luaL_checkudata(L, 1, READER_MT);
+    if (reader->fd >= 0) {
+        close(reader->fd);
+        reader->fd = -1;
+    }
+    return 0;
+}
+
+static int reader_read(lua_State *L) {
+    file_reader *reader = luaL_checkudata(L, 1, READER_MT);
+    lua_Integer want = luaL_optinteger(L, 2, 262144);
+    luaL_argcheck(L, want > 0 && want <= MAX_STREAM_READ_BYTES, 2, "invalid read size");
+    if (reader->fd < 0)
+        return push_errno_error(L, EBADF);
+    luaL_Buffer buf;
+    char *dst = luaL_buffinitsize(L, &buf, (size_t)want);
+    size_t got = 0;
+    while (got < (size_t)want) {
+        ssize_t n = read(reader->fd, dst + got, (size_t)want - got);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return push_errno_error(L, errno);
+        if (n == 0)
+            break;
+        got += (size_t)n;
+    }
+    if (got == 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    luaL_pushresultsize(&buf, got);
+    return 1;
+}
+
+static int open_read(lua_State *L) {
+    const char *root = luaL_checkstring(L, 1);
+    const char *rel_path = luaL_checkstring(L, 2);
+    uint64_t size = 0;
+    int fd = ar_open_read_in_root(root, rel_path, &size);
+    if (fd < 0)
+        return push_errno_error(L, errno);
+    file_reader *reader = lua_newuserdatauv(L, sizeof(file_reader), 0);
+    reader->fd = fd;
+    reader->size = size;
+    luaL_setmetatable(L, READER_MT);
+    return 1;
+}
+
+static int commit_file(lua_State *L) {
+    const char *tmp_path = luaL_checkstring(L, 1);
+    const char *root = luaL_checkstring(L, 2);
+    const char *rel_dir = luaL_checkstring(L, 3);
+    const char *filename = luaL_checkstring(L, 4);
+    int create_only = 0;
+    if (lua_istable(L, 5)) {
+        lua_getfield(L, 5, "create_only");
+        create_only = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+    }
+    if (ar_commit_file_in_root(tmp_path, root, rel_dir, filename, create_only) < 0)
+        return push_errno_error(L, errno);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int mkdir_in_root(lua_State *L) {
+    const char *root = luaL_checkstring(L, 1);
+    const char *rel_dir = luaL_checkstring(L, 2);
+    const char *name = luaL_checkstring(L, 3);
+    int exist_ok = 0;
+    if (lua_istable(L, 4)) {
+        lua_getfield(L, 4, "exist_ok");
+        exist_ok = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+    }
+    if (ar_mkdir_in_root(root, rel_dir, name, exist_ok) < 0)
+        return push_errno_error(L, errno);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int remove_in_root(lua_State *L) {
+    const char *root = luaL_checkstring(L, 1);
+    const char *rel_path = luaL_checkstring(L, 2);
+    if (ar_remove_in_root(root, rel_path) < 0)
+        return push_errno_error(L, errno);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int real_path(lua_State *L) {
     char *value = ar_realpath(luaL_checkstring(L, 1));
     if (!value) {
@@ -81,11 +223,37 @@ static int prepare_patch(lua_State *L) {
     return 1;
 }
 int luaopen_agent_filesystem(lua_State *L) {
-    const luaL_Reg functions[] = {{"realpath", real_path},          {"temporary_file", temporary_file},
-                                  {"read_file", read_file},         {"atomic_write", atomic_write},
-                                  {"remove_file", remove_file},
-                                  {"make_directory_removable", make_directory_removable},
-                                  {"prepare_patch", prepare_patch}, {"apply_patch", apply_patch}, {NULL, NULL}};
+    if (luaL_newmetatable(L, READER_MT)) {
+        const luaL_Reg methods[] = {
+            {"size", reader_size},
+            {"read", reader_read},
+            {"close", reader_close},
+            {NULL, NULL},
+        };
+        luaL_newlib(L, methods);
+        lua_setfield(L, -2, "__index");
+        lua_pushcfunction(L, reader_close);
+        lua_setfield(L, -2, "__close");
+        lua_pushcfunction(L, reader_close);
+        lua_setfield(L, -2, "__gc");
+    }
+    lua_pop(L, 1);
+
+    const luaL_Reg functions[] = {
+        {"realpath", real_path},
+        {"temporary_file", temporary_file},
+        {"read_file", read_file},
+        {"atomic_write", atomic_write},
+        {"remove_file", remove_file},
+        {"open_read", open_read},
+        {"commit_file", commit_file},
+        {"mkdir_in_root", mkdir_in_root},
+        {"remove_in_root", remove_in_root},
+        {"make_directory_removable", make_directory_removable},
+        {"prepare_patch", prepare_patch},
+        {"apply_patch", apply_patch},
+        {NULL, NULL},
+    };
     luaL_newlib(L, functions);
     return 1;
 }

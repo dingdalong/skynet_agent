@@ -1,12 +1,18 @@
 #ifndef AGENT_RUNTIME_H
 #define AGENT_RUNTIME_H
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 typedef struct ar_process ar_process;
 /* Returned buffers belong to the caller and must be released with ar_free. */
 void ar_free(void *buffer);
 char *ar_realpath(const char *path);
 char *ar_read_file(const char *path, size_t limit, size_t *length);
+int ar_open_read_in_root(const char *root, const char *rel_path, uint64_t *out_size);
+int ar_commit_file_in_root(const char *tmp_path, const char *root, const char *rel_dir, const char *filename,
+                           int create_only);
+int ar_mkdir_in_root(const char *root, const char *rel_dir, const char *name, int exist_ok);
+int ar_remove_in_root(const char *root, const char *rel_path);
 int ar_atomic_write(const char *path, const char *content, size_t length, int create_only);
 int ar_remove_file(const char *path);
 char *ar_temporary_file(const char *content, size_t length);

@@ -48,6 +48,16 @@ function Projects.cloud(app, name, expected)
     return path, item
 end
 
+---按不可变项目 ID 定位云端项目目录与记录，供统一文件 HTTP 接口复用。
+---@param app agent.App
+---@param project_id string
+---@return string, table
+function Projects.by_id(app, project_id)
+    local item = lookup(app, project_id)
+    local path = workspace.existing(config.tools.workspace_root, app.identity.user_id, item.storage_key)
+    return path, item
+end
+
 function Projects.create_cloud(app, name)
     local key = project_key(name)
     local item = app.project_catalog.records[key]
@@ -155,6 +165,9 @@ function Projects.finish(app)
     local catalog = table.deep_copy(app.project_catalog)
     local project = pending.project
     if project then
+        if app.active_streams and next(app.active_streams) then
+            require("agent.files_http").abort_project_streams(app, project.id)
+        end
         if project.storage_key then
             release_container(app, project)
             workspace.remove(config.tools.workspace_root, app.identity.user_id, project.storage_key)

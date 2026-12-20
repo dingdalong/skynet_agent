@@ -27,6 +27,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field replies table[]?
 ---@field compactions agent.CompactionBlock[]?
 ---@field steers agent.SteerMessage[]?
+---@field attachments table[]?
 
 ---@class agent.session.AgentSession
 ---@field new fun(self: agent.session.AgentSession, owner: agent.App, model_id: string, existing_id: string?, cloud_project: string?): agent.session.AgentSession
@@ -68,13 +69,17 @@ local function failure(code, message, retryable)
     return { ret = code, error = { message = message, retryable = retryable or false } }
 end
 
-local function session_title(text)
-    local normalized = text:gsub("%s+", " "):match("^%s*(.-)%s*$")
+local function session_title(text, attachments)
+    local source = text
+    if type(source) ~= "string" or not source:match("%S") then
+        source = require("agent.files_http").summarize_attachments_text(text, attachments)
+    end
+    local normalized = source:gsub("%s+", " "):match("^%s*(.-)%s*$")
     local length = utf8.len(normalized)
     if length and length > config.session_title_length then
         return normalized:sub(1, utf8.offset(normalized, config.session_title_length + 1) - 1) .. "…"
     end
-    return normalized
+    return normalized ~= "" and normalized or "新的会话"
 end
 
 local function encode_message_size(msg)
@@ -261,12 +266,13 @@ end
 
 function AgentSession:open_agent()
     local owner, model_id = self.owner, self.model_id
-    local _, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
+    local project_root, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
     self.project_id = item.id
     local project = require("agent.workspace").binding(config.tools.workspace_root, owner.identity.user_id, item)
     self.agent = Agent:new(Provider.resolve(owner.model_provider, model_id), owner.prompt_templates, {
         workspace = "/workspace",
         project = project,
+        project_root = project_root,
         project_name = item and (item.display_name or item.cloud_project),
         tools = config.tools,
         tool_registry = owner.tool_registry,
@@ -282,8 +288,9 @@ function AgentSession:open_agent()
     if self.project_loaded then
         self.agent.project_loaded = true
     end
+    local FilesHttp = require("agent.files_http")
     for _, context_item in ipairs(self.saved_context) do
-        self.agent.messages[#self.agent.messages + 1] = context_item
+        self.agent.messages[#self.agent.messages + 1] = FilesHttp.hydrate_context_item(project_root, context_item)
     end
 end
 
@@ -295,9 +302,12 @@ function AgentSession:record(kind, data)
 end
 
 ---@param text any
+---@param allow_empty boolean?
 ---@return boolean
-function AgentSession.valid_text(text)
-    return type(text) == "string" and text ~= "" and #text <= config.max_message_length and utf8.len(text) ~= nil
+function AgentSession.valid_text(text, allow_empty)
+    if type(text) ~= "string" then return false end
+    if text == "" then return allow_empty == true end
+    return #text <= config.max_message_length and utf8.len(text) ~= nil
 end
 
 -- 一个版本对应一次对外可见的更新；读取快照前先结清增量，避免重连后重复追加文字。
@@ -535,6 +545,9 @@ function AgentSession:send_message(args)
         if self.run.pending_question then
             return failure(error_code.server_busy, "请先回答上方问题，或停止当前任务", false)
         end
+        if type(args.attachment_paths) == "table" and #args.attachment_paths > 0 then
+            return failure(error_code.invalid_param, "运行中插话暂不支持携带图片或文件，请发送纯文本或等待当前任务完成后再发")
+        end
         local text = args.text
         if not self.valid_text(text) then
             return failure(error_code.invalid_param, "消息格式无效或内容过长")
@@ -568,9 +581,31 @@ function AgentSession:send_message(args)
     if self.needs_workspace or not self.agent and not pcall(self.open_agent, self) then
         return failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
     end
-    local text = args.text
-    if not self.valid_text(text) then
+    local text = args.text or ""
+    local attachment_paths = type(args.attachment_paths) == "table" and args.attachment_paths or {}
+    local has_attachments = #attachment_paths > 0
+    if not self.valid_text(text, has_attachments) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")
+    end
+    local attachments = nil
+    if has_attachments then
+        local ok_proj, project_root = pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
+            self.project_id)
+        if not ok_proj then
+            return failure(error_code.fail, "原项目目录不可用，请恢复原目录或新建会话")
+        end
+        local inspected, count_or_err = require("agent.files_http").inspect_chat_attachments(project_root,
+            attachment_paths)
+        if not inspected then
+            return failure(error_code.invalid_param, tostring(count_or_err or "附件校验失败"))
+        end
+        if count_or_err > 0 then
+            local resolved = Provider.resolve(provider, self.model_id)
+            if resolved.image_input ~= true then
+                return failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件")
+            end
+        end
+        attachments = inspected
     end
     local run = Run:new()
     ---@cast run agent.Run
@@ -583,6 +618,7 @@ function AgentSession:send_message(args)
         content = text,
         created_at = now_ms(),
         status = enum.message_status.completed,
+        attachments = attachments and table.deep_copy(attachments) or nil,
     }
     run.assistant = {
         id = make_id("message"),
@@ -601,7 +637,7 @@ function AgentSession:send_message(args)
     run.assistant.run_id = run.id
     run.assistant.error = nil
     run.assistant.ret = nil
-    self.title = session_title(text)
+    self.title = session_title(text, attachments)
     self.updated_at = now_ms()
     self.run = run
     self.pending_runs[run] = true
@@ -615,6 +651,7 @@ function AgentSession:send_message(args)
         cloud_project = self.cloud_project,
         project_id = self.project_id,
         title = self.title,
+        attachments = attachments,
     })
     if not saved then
         run:log_failure("save_question", save_error)
@@ -624,7 +661,7 @@ function AgentSession:send_message(args)
     end
     self:_publish()
     local response = { ret = error_code.succ, chat_session = self:snapshot() }
-    skynet.fork(function() self:_run_request(run, text) end)
+    skynet.fork(function() self:_run_request(run, text, attachments) end)
     return response
 end
 
@@ -653,7 +690,8 @@ end
 
 ---@param run agent.Run
 ---@param text string
-function AgentSession:_run_request(run, text)
+---@param attachments table[]?
+function AgentSession:_run_request(run, text, attachments)
     local replies_by_key, reasoning_by_key = {}, {}
     local function on_text(delta, key)
         if run.cancelled then error(Run.error("llm_cancelled", "用户已取消生成"), 0) end
@@ -693,7 +731,7 @@ function AgentSession:_run_request(run, text)
     end
 
     local ok, result, err = xpcall(function()
-        return self.agent:chat(text, on_text, run, on_reasoning)
+        return self.agent:chat(text, on_text, run, on_reasoning, attachments)
     end, debug.traceback)
     -- 终态先整理已收到的正文与思考并一次落盘，再释放占用。
     local assistant = run.assistant

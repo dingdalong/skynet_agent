@@ -35,6 +35,47 @@ export function formatStorageBytes(bytes: number) {
     return `${bytes.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} ${units[unit]}`;
 }
 
+export function buildAttachmentUploadUrl(
+    projectId: string,
+    filename: string,
+): string {
+    const params = new URLSearchParams({
+        project_id: projectId,
+        scope: "attachment",
+        filename,
+    });
+    return `/files/upload?${params.toString()}`;
+}
+
+export function buildFileContentUrl(
+    projectId: string,
+    path: string,
+    mode: "preview" | "download",
+): string {
+    const params = new URLSearchParams({
+        project_id: projectId,
+        path,
+        mode,
+    });
+    return `/files/content?${params.toString()}`;
+}
+
+export function buildFileDeleteUrl(projectId: string, path: string): string {
+    const params = new URLSearchParams({
+        project_id: projectId,
+        path,
+    });
+    return `/files?${params.toString()}`;
+}
+
+export function formatAttachmentMeta(attachment: {
+    kind: string;
+    size_bytes: number;
+}): string {
+    const kindLabel = attachment.kind === "image" ? "图片" : "文件";
+    return `${kindLabel} · ${formatStorageBytes(attachment.size_bytes)}`;
+}
+
 export interface StarterPrompt {
     id: string;
     title: string;

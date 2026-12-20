@@ -14,6 +14,8 @@ export default defineConfig({
             "@skynet/app-sdk/protocol": local(
                 "./packages/app-sdk/src/protocol.ts",
             ),
+            "@skynet/app-sdk/react": local("./packages/app-sdk/src/react.tsx"),
+            "@skynet/app-sdk": local("./packages/app-sdk/src/bridge.ts"),
             "@skynet/agent-client/selectors": local(
                 "./packages/agent-client/src/selectors.ts",
             ),

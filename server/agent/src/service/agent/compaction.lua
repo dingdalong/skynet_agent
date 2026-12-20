@@ -5,6 +5,7 @@ local Run = require("agent.run")
 local Tools = require("agent.tools")
 
 local IMAGE_TOKEN_ESTIMATE = 1500
+local MAX_CONTEXT_IMAGE_BYTES = 16 * 1024 * 1024
 local USER_MESSAGE_MAX_TOKENS = 20000
 local USER_MESSAGE_WINDOW_RATIO = 0.15
 local MAX_OVERFLOW_TRIM_RETRIES = 2
@@ -23,6 +24,7 @@ local STRONGER_RETRY_NOTE = "\n\n【重要提醒】上一次回复未满足要�
 
 local Compaction = {
     IMAGE_TOKEN_ESTIMATE = IMAGE_TOKEN_ESTIMATE,
+    MAX_CONTEXT_IMAGE_BYTES = MAX_CONTEXT_IMAGE_BYTES,
     MAX_CONSECUTIVE = MAX_CONSECUTIVE_COMPACTIONS,
 }
 
@@ -114,11 +116,64 @@ local function estimate_slice(messages, start_index, end_index)
     return total
 end
 
+---@param url any
+---@return integer
+local function estimate_image_url_bytes(url)
+    if type(url) ~= "string" then return 0 end
+    local comma = url:find(",", 1, true)
+    if not comma then return 0 end
+    local payload_len = #url - comma
+    if payload_len <= 0 then return 0 end
+    return math.floor(payload_len * 3 / 4)
+end
+
+---@param parts any
+---@return integer
+local function estimate_parts_image_bytes(parts)
+    if type(parts) ~= "table" then return 0 end
+    local total = 0
+    for _, part in ipairs(parts) do
+        if type(part) == "table" and part.type == "input_image" then
+            total = total + estimate_image_url_bytes(part.image_url)
+        end
+    end
+    return total
+end
+
+---估算单条上下文消息携带的原始图片字节数（优先读发送时缓存的 _image_bytes）。
+---@param item llm.Message?
+---@return integer
+function Compaction.estimate_item_image_bytes(item)
+    if type(item) ~= "table" then return 0 end
+    if type(item._image_bytes) == "number" then
+        return math.max(0, math.floor(item._image_bytes))
+    end
+    if item.type == "function_call_output" then
+        return estimate_parts_image_bytes(item.output)
+    end
+    return estimate_parts_image_bytes(item.content)
+end
+
+---统计整个会话上下文（含即将追加的新用户消息）累计携带的原始图片字节数。
+---@param messages llm.Message[]
+---@param extra_user_item llm.Message|string|nil
+---@return integer
+function Compaction.estimate_context_image_bytes(messages, extra_user_item)
+    local total = 0
+    for _, item in ipairs(messages or {}) do
+        total = total + Compaction.estimate_item_image_bytes(item)
+    end
+    if type(extra_user_item) == "table" then
+        total = total + Compaction.estimate_item_image_bytes(extra_user_item)
+    end
+    return total
+end
+
 ---@param messages llm.Message[]
 ---@param tools_specs table[]?
 ---@param last_usage_tokens number?
 ---@param last_usage_count integer?
----@param extra_user_input string?
+---@param extra_user_input string|llm.Message|nil
 ---@return integer
 function Compaction.estimate_context(messages, tools_specs, last_usage_tokens, last_usage_count, extra_user_input)
     local total
@@ -130,6 +185,8 @@ function Compaction.estimate_context(messages, tools_specs, last_usage_tokens, l
     end
     if type(extra_user_input) == "string" and #extra_user_input > 0 then
         total = total + Compaction.estimate_text(extra_user_input)
+    elseif type(extra_user_input) == "table" then
+        total = total + Compaction.estimate_item(extra_user_input)
     end
     return total
 end
@@ -220,11 +277,13 @@ function Compaction.split(messages, at_turn_start)
 end
 
 ---从未删减的原始可压缩历史中收集近期真实用户原话（按窗口预算从新往旧保留）。
+---轮中应急压缩对当前这一轮最新用户消息保留原图（_keep_images=true），对其余更早历史统一转为文字占位。
 ---@param compactable_history llm.Message[]
 ---@param window integer
 ---@param keep_latest_full boolean
 ---@return llm.Message[]
 function Compaction.collect_recent_users(compactable_history, window, keep_latest_full)
+    local FilesHttp = require("agent.files_http")
     local budget = math.min(USER_MESSAGE_MAX_TOKENS, math.floor(window * USER_MESSAGE_WINDOW_RATIO))
     local remaining = budget
     local reversed = {}
@@ -233,29 +292,37 @@ function Compaction.collect_recent_users(compactable_history, window, keep_lates
     for index = #compactable_history, 1, -1 do
         local item = compactable_history[index]
         if item.role == "user" and item.source == "user" then
-            local tokens = Compaction.estimate_item(item)
             if keep_latest_full and not kept_latest then
                 kept_latest = true
-                reversed[#reversed + 1] = table.deep_copy(item)
+                local copy = table.deep_copy(item)
+                if type(copy.attachments) == "table" and #copy.attachments > 0 and copy._images_compacted ~= true then
+                    copy._keep_images = true
+                end
+                local tokens = Compaction.estimate_item(copy)
+                reversed[#reversed + 1] = copy
                 remaining = math.max(0, remaining - tokens)
-            elseif remaining <= 0 then
-                break
-            elseif tokens <= remaining then
-                reversed[#reversed + 1] = table.deep_copy(item)
-                remaining = remaining - tokens
             else
-                if type(item.content) == "string" and remaining > MESSAGE_OVERHEAD_TOKENS then
-                    local max_bytes = (remaining - MESSAGE_OVERHEAD_TOKENS) * 3
-                    if max_bytes > #TRUNCATE_MARKER then
-                        local truncated = Tools.truncate_utf8(item.content, max_bytes, TRUNCATE_MARKER)
-                        if truncated ~= "" and truncated ~= TRUNCATE_MARKER then
-                            local copy = table.deep_copy(item)
-                            copy.content = truncated
-                            reversed[#reversed + 1] = copy
+                local candidate = FilesHttp.compact_user_message(item)
+                local tokens = Compaction.estimate_item(candidate)
+                if remaining <= 0 then
+                    break
+                elseif tokens <= remaining then
+                    reversed[#reversed + 1] = candidate
+                    remaining = remaining - tokens
+                else
+                    if type(candidate.content) == "string" and remaining > MESSAGE_OVERHEAD_TOKENS then
+                        local max_bytes = (remaining - MESSAGE_OVERHEAD_TOKENS) * 3
+                        if max_bytes > #TRUNCATE_MARKER then
+                            local truncated = Tools.truncate_utf8(candidate.content, max_bytes, TRUNCATE_MARKER)
+                            if truncated ~= "" and truncated ~= TRUNCATE_MARKER then
+                                local copy = table.deep_copy(candidate)
+                                copy.content = truncated
+                                reversed[#reversed + 1] = copy
+                            end
                         end
                     end
+                    break
                 end
-                break
             end
         end
     end
@@ -383,17 +450,18 @@ function Compaction.wrap_summary(summary)
     }
 end
 
----剥离开头连续的 source == "app" 静态系统前缀，生成持久化到 compaction 事件的 saved_context。
+---剥离开头连续的 source == "app" 静态系统前缀与用户图片 Base64，生成持久化到 compaction 事件的 saved_context（数据库零 Base64）。
 ---@param messages llm.Message[]
 ---@return llm.Message[]
 function Compaction.saved_context(messages)
+    local FilesHttp = require("agent.files_http")
     local start = 1
     while start <= #messages and messages[start].source == "app" do
         start = start + 1
     end
     local out = {}
     for index = start, #messages do
-        out[#out + 1] = table.deep_copy(messages[index])
+        out[#out + 1] = FilesHttp.strip_for_persistence(messages[index])
     end
     return out
 end
@@ -469,7 +537,12 @@ function Compaction.run(agent, messages, opts)
     local function run_attempt(prompt_text, req_options)
         run.stage = "compaction_request"
         local req_input = build_request_input(frozen_prefix, working_history, prompt_text)
-        local reply, err, response = agent.llm:stream(req_input, SILENT_CALLBACKS, run, req_options)
+        local effective_options = req_options
+        if Compaction.estimate_context_image_bytes(working_history) > MAX_CONTEXT_IMAGE_BYTES then
+            effective_options = table.copy(req_options or {})
+            effective_options.omit_images = true
+        end
+        local reply, err, response = agent.llm:stream(req_input, SILENT_CALLBACKS, run, effective_options)
         if Run.is_error(err) and err.code == "llm_cancelled" then
             return "cancelled", err, nil
         end

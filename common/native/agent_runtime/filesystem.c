@@ -55,6 +55,286 @@ static int parent_directory(const char *path, char **storage, char **name) {
     return fd;
 }
 
+static int valid_single_name(const char *name) {
+    if (!name || !*name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    size_t len = strlen(name);
+    if (len > 255)
+        return 0;
+    if (strchr(name, '/') != NULL)
+        return 0;
+    return 1;
+}
+
+static int open_rel_dir_in_root(const char *root, const char *rel_dir) {
+    if (!root || root[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+#ifdef __APPLE__
+    int directory_flags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
+#else
+    int directory_flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#endif
+    int fd = open(root, directory_flags | O_NOFOLLOW);
+    if (fd < 0)
+        return -1;
+    if (!rel_dir || !*rel_dir)
+        return fd;
+    if (rel_dir[0] == '/') {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    char *copy = strdup(rel_dir);
+    if (!copy) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    char *part = copy;
+    while (fd >= 0 && *part) {
+        char *slash = strchr(part, '/');
+        if (slash)
+            *slash = '\0';
+        if (!*part || strcmp(part, ".") == 0 || strcmp(part, "..") == 0) {
+            close(fd);
+            free(copy);
+            errno = EINVAL;
+            return -1;
+        }
+        int next = openat(fd, part, directory_flags | O_NOFOLLOW);
+        int saved = errno;
+        close(fd);
+        fd = next;
+        errno = saved;
+        if (!slash)
+            break;
+        part = slash + 1;
+        if (!*part) {
+            if (fd >= 0)
+                close(fd);
+            free(copy);
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    int saved = errno;
+    free(copy);
+    if (fd < 0)
+        errno = saved;
+    return fd;
+}
+
+static int split_rel_path(const char *rel_path, char **dir_out, char **leaf_out) {
+    if (!rel_path || !*rel_path || rel_path[0] == '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *slash = strrchr(rel_path, '/');
+    if (!slash) {
+        if (!valid_single_name(rel_path)) {
+            errno = EINVAL;
+            return -1;
+        }
+        *dir_out = strdup("");
+        *leaf_out = strdup(rel_path);
+    } else {
+        const char *leaf = slash + 1;
+        if (!valid_single_name(leaf) || slash == rel_path) {
+            errno = EINVAL;
+            return -1;
+        }
+        size_t dir_len = (size_t)(slash - rel_path);
+        *dir_out = malloc(dir_len + 1);
+        *leaf_out = strdup(leaf);
+        if (*dir_out) {
+            memcpy(*dir_out, rel_path, dir_len);
+            (*dir_out)[dir_len] = '\0';
+        }
+    }
+    if (!*dir_out || !*leaf_out) {
+        int saved = errno ? errno : ENOMEM;
+        free(*dir_out);
+        free(*leaf_out);
+        *dir_out = NULL;
+        *leaf_out = NULL;
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+int ar_open_read_in_root(const char *root, const char *rel_path, uint64_t *out_size) {
+    char *rel_dir = NULL, *leaf = NULL;
+    if (split_rel_path(rel_path, &rel_dir, &leaf) < 0)
+        return -1;
+    int parent = open_rel_dir_in_root(root, rel_dir);
+    if (parent < 0) {
+        int saved = errno;
+        free(rel_dir);
+        free(leaf);
+        errno = saved;
+        return -1;
+    }
+    int fd = openat(parent, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int saved = errno;
+    close(parent);
+    free(rel_dir);
+    free(leaf);
+    if (fd < 0) {
+        errno = saved;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        return -1;
+    }
+    if (out_size)
+        *out_size = st.st_size >= 0 ? (uint64_t)st.st_size : 0;
+    return fd;
+}
+
+int ar_commit_file_in_root(const char *tmp_path, const char *root, const char *rel_dir, const char *filename,
+                           int create_only) {
+    if (!tmp_path || !valid_single_name(filename)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char *tmp_storage = NULL, *tmp_name = NULL;
+    int tmp_dir = parent_directory(tmp_path, &tmp_storage, &tmp_name);
+    if (tmp_dir < 0)
+        return -1;
+    int dest_dir = open_rel_dir_in_root(root, rel_dir);
+    if (dest_dir < 0) {
+        int saved = errno;
+        close(tmp_dir);
+        free(tmp_storage);
+        errno = saved;
+        return -1;
+    }
+    int code = 0;
+    struct stat existing;
+    if (fstatat(dest_dir, filename, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (create_only) {
+            code = EEXIST;
+        } else if (S_ISLNK(existing.st_mode)) {
+            code = ELOOP;
+        } else if (!S_ISREG(existing.st_mode)) {
+            code = S_ISDIR(existing.st_mode) ? EISDIR : EINVAL;
+        }
+    } else if (errno != ENOENT) {
+        code = errno;
+    }
+    if (!code) {
+        if (create_only) {
+#if defined(__linux__) && defined(RENAME_NOREPLACE)
+            if (renameat2(tmp_dir, tmp_name, dest_dir, filename, RENAME_NOREPLACE) < 0) {
+                if (errno == ENOSYS || errno == EINVAL) {
+                    if (linkat(tmp_dir, tmp_name, dest_dir, filename, 0) < 0)
+                        code = errno;
+                    else
+                        unlinkat(tmp_dir, tmp_name, 0);
+                } else {
+                    code = errno;
+                }
+            }
+#else
+            if (linkat(tmp_dir, tmp_name, dest_dir, filename, 0) < 0)
+                code = errno;
+            else
+                unlinkat(tmp_dir, tmp_name, 0);
+#endif
+        } else if (renameat(tmp_dir, tmp_name, dest_dir, filename) < 0) {
+            code = errno;
+        }
+    }
+    close(dest_dir);
+    close(tmp_dir);
+    free(tmp_storage);
+    if (code) {
+        errno = code;
+        return -1;
+    }
+    return 0;
+}
+
+int ar_mkdir_in_root(const char *root, const char *rel_dir, const char *name, int exist_ok) {
+    if (!valid_single_name(name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int parent = open_rel_dir_in_root(root, rel_dir);
+    if (parent < 0)
+        return -1;
+    int code = 0;
+    if (mkdirat(parent, name, 0755) < 0) {
+        if (errno == EEXIST && exist_ok) {
+            struct stat st;
+            if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (!S_ISDIR(st.st_mode))
+                    code = S_ISLNK(st.st_mode) ? ELOOP : ENOTDIR;
+            } else {
+                code = errno;
+            }
+        } else {
+            code = errno;
+        }
+    }
+    close(parent);
+    if (code) {
+        errno = code;
+        return -1;
+    }
+    return 0;
+}
+
+int ar_remove_in_root(const char *root, const char *rel_path) {
+    char *rel_dir = NULL, *leaf = NULL;
+    if (split_rel_path(rel_path, &rel_dir, &leaf) < 0)
+        return -1;
+    int parent = open_rel_dir_in_root(root, rel_dir);
+    if (parent < 0) {
+        int saved = errno;
+        free(rel_dir);
+        free(leaf);
+        errno = saved;
+        return -1;
+    }
+    int code = 0;
+    struct stat st;
+    if (fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        code = errno;
+    } else if (S_ISLNK(st.st_mode)) {
+        code = ELOOP;
+    } else if (S_ISREG(st.st_mode)) {
+        if (unlinkat(parent, leaf, 0) < 0)
+            code = errno;
+    } else if (S_ISDIR(st.st_mode)) {
+        if (unlinkat(parent, leaf, AT_REMOVEDIR) < 0)
+            code = errno;
+    } else {
+        code = EINVAL;
+    }
+    close(parent);
+    free(rel_dir);
+    free(leaf);
+    if (code) {
+        errno = code;
+        return -1;
+    }
+    return 0;
+}
+
 char *ar_read_file(const char *path, size_t limit, size_t *length) {
     char *storage = NULL, *name;
     int directory = parent_directory(path, &storage, &name);

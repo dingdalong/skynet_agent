@@ -1653,4 +1653,181 @@ describe("Agent actor", () => {
         client.command("chat.send", { target: "s1", text: "取消中插话" });
         expect(client.state.error).toContain("正在停止");
     });
+
+    it("sends attachments, rejects attachments on mid-run steer or text-only models, and preserves image-only attachments on retry", () => {
+        const client = new Client();
+        client.connect();
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    ...client.snapshot(),
+                    models: [
+                        { id: "vision", name: "视觉", image_input: true },
+                        { id: "text", name: "纯文本", image_input: false },
+                    ],
+                    default_model_id: "vision",
+                },
+            },
+            client.pending("AgentSnapshotReq")!,
+        );
+        client.command("project.select", { id: "演示" });
+
+        const imgAttachment = {
+            name: "shot.jpg",
+            mime_type: "image/jpeg",
+            size_bytes: 2048,
+            kind: "image",
+            path: ".skynet-attachments/0123456789abcdef0123456789abcdef-shot.jpg",
+        };
+        const fileAttachment = {
+            name: "notes.txt",
+            mime_type: "application/octet-stream",
+            size_bytes: 512,
+            kind: "file",
+            path: ".skynet-attachments/fedcba9876543210fedcba9876543210-notes.txt",
+        };
+
+        // 1. 纯图片无文字新会话发送：成功编码 attachment_paths
+        const sent = client.command("chat.send", {
+            target: "",
+            text: "",
+            attachments: [imgAttachment, fileAttachment],
+        });
+        expect(client.state.error).toBe("");
+        const wireEffect = sent.effects?.find(
+            (e) => e.kind === "gateway.request",
+        );
+        expect(wireEffect).toBeTruthy();
+        expect((wireEffect!.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "",
+                    text: "",
+                    model_id: "vision",
+                    attachment_paths: [imgAttachment.path, fileAttachment.path],
+                    cloud_project: "演示",
+                    project_id: "project/demo",
+                },
+                "agent",
+            ),
+        );
+
+        // 2. 服务端接受后 chatAcceptedSeq 递增；假设该轮随后失败且可重试
+        const failedChat: ChatSession = {
+            model_id: "vision",
+            permission_model_id: "",
+            cloud_project: "演示",
+            session: {
+                id: "s-att",
+                title: "图片：shot.jpg",
+                revision: 2,
+                updated_at: 100,
+                run_id: "",
+                cancelling: false,
+                messages: [
+                    {
+                        id: "u-img",
+                        role: 1,
+                        content: "",
+                        created_at: 100,
+                        status: 2,
+                        run_id: "",
+                        error: null,
+                        ret: 0,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                        attachments: [imgAttachment],
+                    },
+                    {
+                        id: "a-fail",
+                        role: 2,
+                        content: "",
+                        created_at: 101,
+                        status: 4,
+                        run_id: "run-fail",
+                        error: { message: "上游超时", retryable: true },
+                        ret: 2,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                    },
+                ],
+            },
+        };
+        const seqBefore = client.state.chatAcceptedSeq ?? 0;
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: failedChat },
+            client.pending("AgentChatReq")!,
+        );
+        expect(client.state.chatAcceptedSeq).toBe(seqBefore + 1);
+        client.history(failedChat);
+
+        // 3. 纯图无文字失败轮次支持 chat.retry，且完整保留原 attachment_paths
+        const retried = client.command("chat.retry", {
+            target: "s-att",
+            runId: "run-fail",
+        });
+        expect(client.state.error).toBe("");
+        const retryEffect = retried.effects?.find(
+            (e) => e.kind === "gateway.request",
+        );
+        expect((retryEffect!.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "s-att",
+                    text: "",
+                    model_id: "vision",
+                    attachment_paths: [imgAttachment.path],
+                },
+                "agent",
+            ),
+        );
+
+        // 4. 运行中插话携带附件必须明确报错拒绝
+        const runningChat: ChatSession = {
+            ...failedChat,
+            session: {
+                ...failedChat.session,
+                revision: 3,
+                run_id: "run-live",
+            },
+        };
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: runningChat },
+            client.pending("AgentChatReq")!,
+        );
+        client.command("chat.send", {
+            target: "s-att",
+            text: "插话带图",
+            attachments: [imgAttachment],
+        });
+        expect(client.state.error).toContain("插话暂不支持");
+
+        // 5. 切到纯文本模型后禁止发送图片附件
+        const textOnlySession: ChatSession = {
+            ...failedChat,
+            model_id: "text",
+            session: {
+                ...failedChat.session,
+                revision: 4,
+                run_id: "",
+            },
+        };
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: textOnlySession,
+        });
+        client.command("chat.send", {
+            target: "s-att",
+            text: "发图",
+            attachments: [imgAttachment],
+        });
+        expect(client.state.error).toContain("不支持图片输入");
+    });
 });

@@ -31,4 +31,27 @@ function Base64.decode(text, max_len)
     return table.concat(out)
 end
 
+---@param bytes string
+---@return string
+function Base64.encode(bytes)
+    assert(type(bytes) == "string", "二进制数据必须是字符串")
+    local out = {}
+    local len = #bytes
+    for index = 1, len, 3 do
+        local b1 = bytes:byte(index)
+        local b2 = index + 1 <= len and bytes:byte(index + 1) or 0
+        local b3 = index + 2 <= len and bytes:byte(index + 2) or 0
+        local combined = (b1 << 16) | (b2 << 8) | b3
+        local c1 = ((combined >> 18) & 0x3f) + 1
+        local c2 = ((combined >> 12) & 0x3f) + 1
+        local c3 = ((combined >> 6) & 0x3f) + 1
+        local c4 = (combined & 0x3f) + 1
+        out[#out + 1] = alphabet:sub(c1, c1)
+            .. alphabet:sub(c2, c2)
+            .. (index + 1 <= len and alphabet:sub(c3, c3) or "=")
+            .. (index + 2 <= len and alphabet:sub(c4, c4) or "=")
+    end
+    return table.concat(out)
+end
+
 return Base64

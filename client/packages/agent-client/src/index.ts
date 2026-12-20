@@ -10,6 +10,7 @@ import type {
     AgentProject,
     AgentSnapshot,
     AgentState,
+    ChatAttachment,
     ChatSession,
     CloudStorage,
     CloudStorageLimit,
@@ -22,6 +23,7 @@ import type {
 export type * from "./types";
 import {
     DEFAULT_MAX_MESSAGE_BYTES,
+    MAX_CHAT_ATTACHMENTS,
     MAX_PENDING_STEERS,
     MAX_QUESTION_OTHER_TEXT_BYTES,
     activeCloudProjects,
@@ -74,6 +76,7 @@ export function initialAgentState(): AgentState {
         selectedId: "",
         drafts: { "": "" },
         draftVersion: 0,
+        chatAcceptedSeq: 0,
         buffered: [],
         snapshotBuffer: null,
         syncing: false,
@@ -782,6 +785,8 @@ class Turn {
                 )
                     this.history();
                 if (!pending.target) this.state.draftVersion++;
+                this.state.chatAcceptedSeq =
+                    (this.state.chatAcceptedSeq ?? 0) + 1;
                 this.state.notice = "";
                 break;
             }
@@ -1208,8 +1213,33 @@ export function reduceAgent(
                     throw Error("请等待设置保存完成");
                 const retry = command.type === "chat.retry";
                 const running = Boolean(session?.session.run_id);
+                const rawAttachments = Array.isArray(body.attachments)
+                    ? (body.attachments as unknown[]).filter(
+                          (item): item is ChatAttachment =>
+                              Boolean(
+                                  item &&
+                                  typeof item === "object" &&
+                                  !Array.isArray(item) &&
+                                  typeof (item as { path?: unknown }).path ===
+                                      "string",
+                              ),
+                      )
+                    : [];
+                const rawPaths = Array.isArray(body.attachment_paths)
+                    ? (body.attachment_paths as unknown[]).filter(
+                          (item): item is string =>
+                              typeof item === "string" && item.length > 0,
+                      )
+                    : rawAttachments
+                          .map((item) => item.path)
+                          .filter((path) => path.length > 0);
+                const sendAttachmentPaths = retry ? [] : rawPaths;
                 if (running) {
                     if (retry) throw Error("请等待当前任务结束");
+                    if (sendAttachmentPaths.length > 0)
+                        throw Error(
+                            "运行中插话暂不支持携带图片或文件，请发送纯文本或等待当前任务完成后再发",
+                        );
                     if (session?.needs_workspace)
                         throw Error("原项目目录不可用，请先重建项目目录");
                     if (isCancellingRun(state, state.selectedId))
@@ -1219,6 +1249,10 @@ export function reduceAgent(
                     if (pendingSteers(session).length >= MAX_PENDING_STEERS)
                         throw Error("排队插话已达上限，请等待当前步骤完成");
                 }
+                if (sendAttachmentPaths.length > MAX_CHAT_ATTACHMENTS)
+                    throw Error(
+                        `单条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 个附件`,
+                    );
                 const selectedProject = draftProject(state);
                 if (
                     command.type === "chat.send" &&
@@ -1234,11 +1268,13 @@ export function reduceAgent(
                 if (utf8ByteLength(text) > limit)
                     throw Error(`输入不能超过 ${limit} 字节`);
                 const modelId = session?.model_id || state.defaultModelId;
+                const selectedModel = state.models.find(
+                    (model) => model.id === modelId,
+                );
                 if (!running) {
                     if (!state.models.length)
                         throw Error("Agent 管理员尚未配置模型服务");
-                    if (!state.models.some((model) => model.id === modelId))
-                        throw Error("原模型不可用，请重新选择");
+                    if (!selectedModel) throw Error("原模型不可用，请重新选择");
                 }
                 const last = session?.session.messages.at(-1);
                 const previousUser = session?.session.messages.at(-2);
@@ -1260,7 +1296,18 @@ export function reduceAgent(
                     retry && previousUser?.role === 1
                         ? previousUser.content
                         : "";
-                if (retry && !retryText.trim()) {
+                const retryAttachments =
+                    retry && previousUser?.role === 1
+                        ? (previousUser.attachments ?? [])
+                        : [];
+                const retryAttachmentPaths = retryAttachments
+                    .map((item) => item.path)
+                    .filter((path) => path.length > 0);
+                if (
+                    retry &&
+                    !retryText.trim() &&
+                    retryAttachmentPaths.length === 0
+                ) {
                     const loadingEarlier =
                         session &&
                         session.session.messages.length === 1 &&
@@ -1276,9 +1323,30 @@ export function reduceAgent(
                             : "无法找到原提问内容，请重新输入",
                     );
                 }
+                const effectiveAttachments = retry
+                    ? retryAttachments
+                    : rawAttachments;
+                const effectiveAttachmentPaths = retry
+                    ? retryAttachmentPaths
+                    : sendAttachmentPaths;
+                if (
+                    !running &&
+                    effectiveAttachments.some(
+                        (item) => item.kind === "image",
+                    ) &&
+                    !selectedModel?.image_input
+                )
+                    throw Error(
+                        "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件",
+                    );
                 if (!session && (!selectedProject || creatingProject(state)))
                     throw Error("请先选择项目");
-                if (!retry && !text.trim()) throw Error("请输入消息");
+                if (
+                    !retry &&
+                    !text.trim() &&
+                    effectiveAttachmentPaths.length === 0
+                )
+                    throw Error("请输入消息");
                 if (!retry) state.drafts[state.selectedId] = text;
                 state.error = "";
                 turn.request(
@@ -1287,6 +1355,9 @@ export function reduceAgent(
                         session_id: state.selectedId,
                         text: retry ? retryText : text,
                         model_id: modelId,
+                        ...(effectiveAttachmentPaths.length > 0
+                            ? { attachment_paths: effectiveAttachmentPaths }
+                            : {}),
                         ...(!session
                             ? {
                                   cloud_project: selectedProject,

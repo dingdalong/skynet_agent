@@ -419,7 +419,7 @@ export class GatewaySession {
         private readonly factory: SocketFactory,
         private readonly auth: Pick<AuthClient, "resume">,
         private readonly event: (event: GatewayEvent) => void,
-        fetcher: typeof fetch = fetch,
+        fetcher: typeof fetch = (input, init) => globalThis.fetch(input, init),
     ) {
         this.socketUrl = gatewaySocketUrl(url);
         this.origin = new URL(url).origin;
@@ -759,7 +759,8 @@ export class GatewaySession {
         }
         let response: Response;
         try {
-            response = await this.fetcher(`${this.origin}${scopedPath}`, {
+            const fetcher = this.fetcher;
+            response = await fetcher(`${this.origin}${scopedPath}`, {
                 method,
                 credentials: "same-origin",
                 redirect: "error",
@@ -807,7 +808,8 @@ export class GatewaySession {
         const scopedPath = validateAppHttpPath(appId, rawPath);
         let response: Response;
         try {
-            response = await this.fetcher(`${this.origin}${scopedPath}`, {
+            const fetcher = this.fetcher;
+            response = await fetcher(`${this.origin}${scopedPath}`, {
                 method: "GET",
                 credentials: "same-origin",
                 redirect: "error",

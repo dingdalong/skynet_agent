@@ -140,4 +140,25 @@ function Workspace.remove(root, user_id, storage_key)
     remove_tree(detached)
 end
 
+---返回上传临时文件目录路径（位于工作区根目录下 .skynet-tmp，确保与项目目录同文件系统以便原子 renameat）。
+---@param root string
+---@return string
+function Workspace.tmp_dir(root)
+    local resolved = Workspace.resolve(root)
+    return resolved .. "/.skynet-tmp"
+end
+
+---启动时清扫 .skynet-tmp 下残留的未提交临时文件，绝不跟随符号链接。
+---@param root string
+function Workspace.clean_tmp(root)
+    local dir = Workspace.tmp_dir(root)
+    local info = lfs.symlinkattributes(dir)
+    if not info or info.mode ~= "directory" then return end
+    for name in lfs.dir(dir) do
+        if name ~= "." and name ~= ".." then
+            remove_tree(dir .. "/" .. name)
+        end
+    end
+end
+
 return Workspace

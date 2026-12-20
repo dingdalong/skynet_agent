@@ -9,7 +9,8 @@ declare global {
 }
 
 type Listener = () => void;
-let snapshot: AppSnapshot | undefined = window.__skynetInitialSnapshot;
+let snapshot: AppSnapshot | undefined =
+    typeof window !== "undefined" ? window.__skynetInitialSnapshot : undefined;
 const listeners = new Set<Listener>();
 function acceptSnapshot(next: AppSnapshot) {
     if (
@@ -55,35 +56,40 @@ const longRequests = new Map([
     ["app-center.review", 135_000],
 ]);
 
-window.addEventListener("skynet:message", (event) => {
-    const message = (event as CustomEvent).detail;
-    if (!message || typeof message !== "object") return;
-    if (message.kind === "snapshot") {
-        const next = message.value as AppSnapshot;
-        if (
-            snapshot &&
-            (next.generation < snapshot.generation ||
-                (next.generation === snapshot.generation &&
-                    next.revision < snapshot.revision))
-        )
-            return;
-        acceptSnapshot(next);
-    } else if (typeof message.requestId === "string") {
-        const request = pending.get(message.requestId);
-        if (!request) return;
-        pending.delete(message.requestId);
-        clearTimeout(request.timer);
-        if (message.error) request.reject(new Error(message.error));
-        else request.resolve(message.value);
-    }
-});
+if (typeof window !== "undefined") {
+    window.addEventListener("skynet:message", (event) => {
+        const message = (event as CustomEvent).detail;
+        if (!message || typeof message !== "object") return;
+        if (message.kind === "snapshot") {
+            const next = message.value as AppSnapshot;
+            if (
+                snapshot &&
+                (next.generation < snapshot.generation ||
+                    (next.generation === snapshot.generation &&
+                        next.revision < snapshot.revision))
+            )
+                return;
+            acceptSnapshot(next);
+        } else if (typeof message.requestId === "string") {
+            const request = pending.get(message.requestId);
+            if (!request) return;
+            pending.delete(message.requestId);
+            clearTimeout(request.timer);
+            if (message.error) request.reject(new Error(message.error));
+            else request.resolve(message.value);
+        }
+    });
+}
 
 export function requestRaw(
     kind: string,
     input: Record<string, unknown> = {},
 ): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
-        const handler = window.__skynetTransport;
+        const handler =
+            typeof window !== "undefined"
+                ? window.__skynetTransport
+                : undefined;
         if (!handler) {
             reject(new Error("此应用需要在 Skynet 宿主中运行"));
             return;

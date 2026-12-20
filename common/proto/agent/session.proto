@@ -56,6 +56,7 @@ message AgentChatReq {
   string session_id = 2;
   string text = 3;
   string model_id = 5;
+  repeated string attachment_paths = 9;
 }
 
 message AgentChatRes {

@@ -16,11 +16,13 @@ import {
     HStack,
     Icon,
     IconButton,
+    Lightbox,
     Markdown,
     MetadataList,
     MetadataListItem,
     Spinner,
     Text,
+    Thumbnail,
     Timestamp,
     VStack,
     useClipboard,
@@ -28,11 +30,17 @@ import {
     type MarkdownComponents,
 } from "@astryxdesign/core";
 import {
+    ArrowDownTrayIcon,
     ArrowPathIcon,
     CheckCircleIcon,
+    DocumentTextIcon,
+    PhotoIcon,
     XCircleIcon,
 } from "@heroicons/react/24/outline";
+import { http } from "@skynet/app-sdk";
+import { useAppAssetUrl } from "@skynet/app-sdk/react";
 import type {
+    ChatAttachment,
     ChatMessage as Message,
     CompactionBlock,
     ReasoningBlock,
@@ -42,6 +50,8 @@ import type {
 import {
     assistantParts,
     assistantSteps,
+    buildFileContentUrl,
+    formatAttachmentMeta,
     formatCompactionLabel,
     isValidTimestampMs,
     presentToolCall,
@@ -429,13 +439,233 @@ function partKey(part: AssistantPart): string {
     return `${part.kind}-${part.position}`;
 }
 
+function MessageImageAttachment({
+    projectId,
+    attachment,
+    onPreview,
+}: {
+    projectId?: string;
+    attachment: ChatAttachment;
+    onPreview: (attachment: ChatAttachment, url: string) => void;
+}) {
+    const previewPath = projectId
+        ? buildFileContentUrl(projectId, attachment.path, "preview")
+        : null;
+    const { url, loading, error } = useAppAssetUrl(previewPath);
+    if (loading) {
+        return (
+            <Thumbnail
+                label={attachment.name}
+                alt={attachment.name}
+                isLoading
+            />
+        );
+    }
+    if (!url || error) {
+        return (
+            <Card
+                variant="muted"
+                padding={2}
+                data-attachment-missing={attachment.path}
+            >
+                <HStack gap={1.5} vAlign="center">
+                    <Icon icon={PhotoIcon} size="sm" color="secondary" />
+                    <VStack gap={0}>
+                        <Text type="supporting" color="primary" maxLines={1}>
+                            {attachment.name}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                            原图已移除
+                        </Text>
+                    </VStack>
+                </HStack>
+            </Card>
+        );
+    }
+    return (
+        <Thumbnail
+            src={url}
+            alt={attachment.name}
+            label={attachment.name}
+            onClick={() => onPreview(attachment, url)}
+        />
+    );
+}
+
+function MessageAttachments({
+    projectId,
+    attachments,
+}: {
+    projectId?: string;
+    attachments: ChatAttachment[];
+}) {
+    const showToast = useToast();
+    const [preview, setPreview] = useState<{
+        attachment: ChatAttachment;
+        url: string;
+    } | null>(null);
+    const images = attachments.filter((item) => item.kind === "image");
+    const files = attachments.filter((item) => item.kind !== "image");
+
+    async function downloadAttachment(attachment: ChatAttachment) {
+        if (!projectId) {
+            showToast({
+                uniqueID: "agent-attachment-download",
+                body: "当前项目不可用，无法下载附件",
+                type: "error",
+            });
+            return;
+        }
+        try {
+            await http.download({
+                path: buildFileContentUrl(
+                    projectId,
+                    attachment.path,
+                    "download",
+                ),
+                filename: attachment.name,
+            });
+        } catch (error) {
+            showToast({
+                uniqueID: "agent-attachment-download",
+                body:
+                    error instanceof Error
+                        ? error.message
+                        : "下载附件失败，请稍后重试",
+                type: "error",
+            });
+        }
+    }
+
+    return (
+        <VStack gap={2} width="100%" data-message-attachments="true">
+            {images.length > 0 && (
+                <HStack gap={2} wrap="wrap" vAlign="center">
+                    {images.map((attachment) => (
+                        <MessageImageAttachment
+                            key={attachment.path}
+                            projectId={projectId}
+                            attachment={attachment}
+                            onPreview={(item, url) =>
+                                setPreview({ attachment: item, url })
+                            }
+                        />
+                    ))}
+                </HStack>
+            )}
+            {files.length > 0 && (
+                <VStack gap={1.5} width="100%">
+                    {files.map((attachment) => (
+                        <Card
+                            key={attachment.path}
+                            variant="muted"
+                            padding={2}
+                            width="100%"
+                            data-message-file-attachment={attachment.name}
+                        >
+                            <HStack gap={2} vAlign="center" hAlign="between">
+                                <HStack
+                                    gap={1.5}
+                                    vAlign="center"
+                                    style={{ minWidth: 0 }}
+                                >
+                                    <Icon
+                                        icon={DocumentTextIcon}
+                                        size="sm"
+                                        color="secondary"
+                                    />
+                                    <VStack gap={0} style={{ minWidth: 0 }}>
+                                        <Text
+                                            type="supporting"
+                                            color="primary"
+                                            maxLines={1}
+                                        >
+                                            {attachment.name}
+                                        </Text>
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                            maxLines={1}
+                                        >
+                                            {formatAttachmentMeta(attachment)}
+                                        </Text>
+                                    </VStack>
+                                </HStack>
+                                <IconButton
+                                    label={`下载 ${attachment.name}`}
+                                    tooltip="下载文件"
+                                    size="sm"
+                                    variant="ghost"
+                                    isDisabled={!projectId}
+                                    icon={
+                                        <Icon
+                                            icon={ArrowDownTrayIcon}
+                                            size="sm"
+                                        />
+                                    }
+                                    onClick={() =>
+                                        void downloadAttachment(attachment)
+                                    }
+                                />
+                            </HStack>
+                        </Card>
+                    ))}
+                </VStack>
+            )}
+            {preview && (
+                <Lightbox
+                    isOpen
+                    onOpenChange={(open) => {
+                        if (!open) setPreview(null);
+                    }}
+                    hasZoom
+                    media={{
+                        src: preview.url,
+                        alt: preview.attachment.name,
+                        caption: (
+                            <HStack
+                                gap={3}
+                                vAlign="center"
+                                hAlign="between"
+                                width="100%"
+                            >
+                                <Text type="supporting" color="primary">
+                                    {`${preview.attachment.name} · ${formatAttachmentMeta(preview.attachment)}`}
+                                </Text>
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    label="下载原图"
+                                    icon={
+                                        <Icon
+                                            icon={ArrowDownTrayIcon}
+                                            size="sm"
+                                        />
+                                    }
+                                    onClick={() =>
+                                        void downloadAttachment(
+                                            preview.attachment,
+                                        )
+                                    }
+                                />
+                            </HStack>
+                        ),
+                    }}
+                />
+            )}
+        </VStack>
+    );
+}
+
 export function MessageRow({
     message,
+    projectId,
     reduceMotion = false,
     canRetry,
     onRetry,
 }: {
     message: Message;
+    projectId?: string;
     reduceMotion?: boolean;
     canRetry?: boolean;
     onRetry?: () => void;
@@ -444,6 +674,9 @@ export function MessageRow({
     const { copy, isCopied } = useClipboard({ announce: "已复制到剪贴板" });
     const user = message.role === 1;
     const streaming = message.status === 1;
+    const attachments = message.attachments ?? [];
+    const hasUserBody =
+        user && (Boolean(message.content) || attachments.length > 0);
     const parts = user ? [] : assistantParts(message);
     const lastPart = parts.at(-1);
     const status = streaming
@@ -516,19 +749,27 @@ export function MessageRow({
             sender={user ? "user" : "assistant"}
             avatar={user ? undefined : <Avatar name="Agent" size="md" />}
             metadata={
-                (user ? !message.content : !hasAssistantBody)
-                    ? metadata
-                    : undefined
+                (user ? !hasUserBody : !hasAssistantBody) ? metadata : undefined
             }
         >
-            {user && message.content && (
+            {hasUserBody && (
                 <ChatMessageBubble variant="filled" metadata={metadata}>
-                    <ChatTokenizedText
-                        className="user-message"
-                        data-selectable="true"
-                    >
-                        {message.content}
-                    </ChatTokenizedText>
+                    <VStack gap={2}>
+                        {attachments.length > 0 && (
+                            <MessageAttachments
+                                projectId={projectId}
+                                attachments={attachments}
+                            />
+                        )}
+                        {message.content && (
+                            <ChatTokenizedText
+                                className="user-message"
+                                data-selectable="true"
+                            >
+                                {message.content}
+                            </ChatTokenizedText>
+                        )}
+                    </VStack>
                 </ChatMessageBubble>
             )}
             {/* 回复放进整列宽的 ghost 气泡，思考、说明和工具共用同一条文字左边线和右边界。 */}

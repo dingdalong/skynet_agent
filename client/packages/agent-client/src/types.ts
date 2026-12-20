@@ -71,6 +71,13 @@ export interface SteerMessage {
     created_at: number;
     position: number;
 }
+export interface ChatAttachment {
+    name: string;
+    mime_type: string;
+    size_bytes: number;
+    kind: string;
+    path: string;
+}
 export interface ChatMessage {
     id: string;
     role: number;
@@ -85,6 +92,7 @@ export interface ChatMessage {
     replies: ReplyBlock[];
     compactions?: CompactionBlock[];
     steers?: SteerMessage[];
+    attachments?: ChatAttachment[];
 }
 export interface ChatSession {
     cloud_project?: string;
@@ -206,6 +214,7 @@ export interface AgentState {
     selectedId: string;
     drafts: Record<string, string>;
     draftVersion: number;
+    chatAcceptedSeq?: number;
     buffered: import("./protocol").Packet[];
     snapshotBuffer?: SnapshotBuffer | null;
     syncing: boolean;

@@ -177,6 +177,23 @@ local function model_tool_output(output, allow_image_input)
     return items
 end
 
+---当模型不支持图片输入或显式禁用图片（如压缩摘要）时，将用户多模态消息中的图片降级为纯文本占位。
+---@param content any
+---@param allow_image_input boolean
+---@return any
+local function model_user_content(content, allow_image_input)
+    if allow_image_input or type(content) ~= "table" or #content == 0 then return content end
+    local items = {}
+    for _, part in ipairs(content) do
+        if type(part) == "table" and part.type == "input_image" then
+            items[#items + 1] = { type = "input_text", text = "[已省略图片]" }
+        else
+            items[#items + 1] = part
+        end
+    end
+    return items
+end
+
 ---@param client agent.llm.openai.Client
 ---@param input llm.Message[]
 ---@param on_text_delta llm.OnTextDelta
@@ -256,13 +273,25 @@ local function stream_responses(client, input, on_text_delta, request, options, 
 
     client.current_request = request
     local request_options = table.copy(options or {})
+    local omit_images = request_options.omit_images == true
+    request_options.omit_images = nil
     request_options.stream = true
+    local effective_image_input = allow_image_input == true and not omit_images
     local messages = {}
     for index, item in ipairs(input) do
         local message = table.copy(item)
         message.source = nil
+        message.attachments = nil
+        message._text = nil
+        message._image_bytes = nil
+        message._keep_images = nil
+        message._images_compacted = nil
+        message.keep_images = nil
+        message.images_compacted = nil
         if message.type == "function_call_output" then
-            message.output = model_tool_output(message.output, allow_image_input == true)
+            message.output = model_tool_output(message.output, effective_image_input)
+        elseif message.role == "user" then
+            message.content = model_user_content(message.content, effective_image_input)
         end
         messages[index] = message
     end

@@ -198,6 +198,138 @@ try {
                 2,
             );
 
+            // 阶段二浏览器实测：打开已恢复会话，粘贴超大 PNG 自动缩放铺白底转 JPEG 0.85 上传 → 草稿缩略图 → 发送 → 气泡缩略图 → Lightbox（遵守 LC-051 等过渡结束）与下载。
+            const appFrame = frame(page);
+            await appFrame
+                .getByText("Native Agent", { exact: true })
+                .first()
+                .click();
+            await appFrame
+                .getByText("binary✓", { exact: false })
+                .first()
+                .waitFor({ timeout: 15_000 });
+            const attachBtn = appFrame.getByRole("button", {
+                name: "添加附件",
+                exact: true,
+            });
+            await attachBtn.waitFor({ timeout: 10_000 });
+            const agentFrame = await agentDocument(page);
+            await agentFrame.waitForFunction(
+                () =>
+                    !window.__webTestSnapshot?.state?.sessions?.session?.session
+                        ?.run_id,
+                null,
+                { timeout: 10_000 },
+            );
+            await agentFrame.evaluate(async () => {
+                const canvas = document.createElement("canvas");
+                canvas.width = 2600;
+                canvas.height = 1600;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) throw new Error("2d context unavailable");
+                // 使用伪随机高熵像素，确保 2600x1600 PNG 体积 > 2 MiB 且压缩为 2048px JPEG 0.85 后明显变小。
+                const imageData = ctx.createImageData(2600, 1600);
+                const buf = imageData.data;
+                let seed = 0x12345678;
+                for (let i = 0; i < buf.length; i += 4) {
+                    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+                    buf[i] = seed & 255;
+                    buf[i + 1] = (seed >>> 8) & 255;
+                    buf[i + 2] = (seed >>> 16) & 255;
+                    buf[i + 3] = 255;
+                }
+                ctx.putImageData(imageData, 0, 0);
+                const blob = await new Promise((resolve) =>
+                    canvas.toBlob(resolve, "image/png"),
+                );
+                if (!blob) throw new Error("failed to build large png");
+                const file = new File([blob], "retina-shot.png", {
+                    type: "image/png",
+                });
+                const dt = new DataTransfer();
+                dt.items.add(file);
+                const editable = document.querySelector(
+                    "#agent-message [contenteditable]",
+                );
+                if (!editable) throw new Error("agent editor not found");
+                const pasteEvent = new ClipboardEvent("paste", {
+                    bubbles: true,
+                    cancelable: true,
+                    clipboardData: dt,
+                });
+                editable.dispatchEvent(pasteEvent);
+            });
+            await appFrame
+                .locator('[data-draft-attachments="true"] img')
+                .first()
+                .waitFor({ timeout: 15_000 });
+            const uploadDeadline = Date.now() + 10_000;
+            while (
+                gateway.agentHttpLog.uploads.length === 0 &&
+                Date.now() < uploadDeadline
+            ) {
+                await new Promise((r) => setTimeout(r, 50));
+            }
+            if (gateway.agentHttpLog.uploads.length !== 1) {
+                const draftText = await appFrame
+                    .locator('[data-draft-attachments="true"]')
+                    .textContent()
+                    .catch(() => "<missing>");
+                const statusText = await appFrame
+                    .locator('[role="status"], [role="alert"]')
+                    .allTextContents()
+                    .catch(() => []);
+                throw new Error(
+                    `expected 1 upload, got ${gateway.agentHttpLog.uploads.length}; draft=${JSON.stringify(draftText)}; status=${JSON.stringify(statusText)}`,
+                );
+            }
+            const uploadedImg = gateway.agentHttpLog.uploads[0];
+            assert.equal(uploadedImg.kind, "image");
+            assert.equal(uploadedImg.mime_type, "image/jpeg");
+            assert.equal(uploadedImg.name, "retina-shot.jpg");
+            assert(uploadedImg.size_bytes < 2 * 1024 * 1024);
+
+            // 点击发送按钮（纯图无文字发送），校验消息气泡缩略图渲染
+            await appFrame
+                .getByRole("button", { name: "Send" })
+                .or(appFrame.getByRole("button", { name: "发送" }))
+                .first()
+                .click();
+            await appFrame
+                .getByText("收到 1 个附件", { exact: false })
+                .first()
+                .waitFor({ timeout: 15_000 });
+            const bubbleImg = appFrame
+                .locator('[data-message-attachments="true"] img')
+                .first();
+            await bubbleImg.waitFor({ timeout: 15_000 });
+            await bubbleImg.click();
+            // 遵守 LC-051：等待 Lightbox 有限过渡动画全部完成后再断言终态并点击下载原图。
+            const lightboxDownloadBtn = appFrame.getByRole("button", {
+                name: "下载原图",
+                exact: true,
+            });
+            await lightboxDownloadBtn.waitFor({ timeout: 10_000 });
+            await agentFrame.evaluate(async () => {
+                const anims = document
+                    .getAnimations()
+                    .filter(
+                        (anim) =>
+                            anim.effect?.getTiming().iterations !== Infinity,
+                    );
+                await Promise.allSettled(anims.map((anim) => anim.finished));
+            });
+            const downloadPromise = page.waitForEvent("download");
+            await lightboxDownloadBtn.click();
+            const download = await downloadPromise;
+            assert.equal(download.suggestedFilename(), "retina-shot.jpg");
+            assert.equal(gateway.agentHttpLog.downloads.length, 1);
+            await page.keyboard.press("Escape");
+            await lightboxDownloadBtn.waitFor({
+                state: "detached",
+                timeout: 10_000,
+            });
+
             const other = await context.newPage();
             watch(other);
             await other.goto(url);

@@ -9,6 +9,7 @@ local error_code = require("error_code")
 ---@class agent.Service
 ---@field users table<string, agent.App>
 ---@field locks table<string, function>
+---@field http_streams table<string, table>
 ---@field tool_registry agent.ToolRegistry?
 ---@field templates agent.PromptTemplates?
 ---@field skills agent.SkillRegistry?
@@ -19,13 +20,26 @@ local queue = require("skynet.queue")
 
 AgentService.commands = {
     handle_request = true,
+    handle_http_open = true,
+    handle_http_write = true,
+    handle_http_finish = true,
+    handle_http_read = true,
+    handle_http_abort = true,
     drain = true,
 }
-AgentService.closing_commands = { handle_request = true }
+AgentService.closing_commands = {
+    handle_request = true,
+    handle_http_open = true,
+    handle_http_write = true,
+    handle_http_finish = true,
+    handle_http_read = true,
+    handle_http_abort = true,
+}
 
 function AgentService:ctor()
     self.users = {}
     self.locks = {}
+    self.http_streams = {}
     self.tool_registry = nil
     self.templates = nil
     self.skills = nil
@@ -48,26 +62,34 @@ function AgentService:_user(identity, source)
     return app
 end
 
-function AgentService:handle_request(context, identity, name, args)
-    self:_user(identity, context.source)
-    local key = identity.user_id
-    self.locks[key] = self.locks[key] or queue()
-    return self.locks[key](self._handle, self, context, identity, name, args)
+---@param user_id string
+---@param fn function
+---@return ...
+function AgentService:_run_locked(user_id, fn, ...)
+    self.locks[user_id] = self.locks[user_id] or queue()
+    return self.locks[user_id](fn, ...)
 end
 
-function AgentService:_handle(context, identity, name, args)
+---在用户串行锁内确保用户 App 实例已加载且挂起的项目清理已完成。
+---@param context base.CommandContext
+---@param identity table
+---@return agent.App? app
+---@return integer? http_status
+---@return string? err_message
+---@return error_code? rpc_ret
+function AgentService:_ensure_app(context, identity)
     local app = self:_user(identity, context.source)
     if not self.available then
-        return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
+        return nil, 503, "应用服务已下线", error_code.server_busy
     end
     if not app then
         self.tool_registry = self.tool_registry or require("agent.tools").discover()
         app = App:new(identity, context.source, self.templates, self.tool_registry, self.skills)
         if not pcall(Store.restore, app) then
-            return { ret = error_code.call_fail, error = { message = "历史读取失败，请重试", retryable = true } }
+            return nil, 503, "历史读取失败，请重试", error_code.call_fail
         end
         if not self.available then
-            return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
+            return nil, 503, "应用服务已下线", error_code.server_busy
         end
         self.users[identity.username] = app
     end
@@ -75,11 +97,24 @@ function AgentService:_handle(context, identity, name, args)
         local finish_ok, finish_err = pcall(require("agent.projects").finish, app)
         if not finish_ok then
             log.failure("agent", "projects.finish user=" .. tostring(identity.user_id), finish_err)
-            return { ret = error_code.call_fail, error = { message = "项目清理未确认，请重试", retryable = true } }
+            return nil, 503, "项目清理未确认，请重试", error_code.call_fail
         end
         if not self.available then
-            return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
+            return nil, 503, "应用服务已下线", error_code.server_busy
         end
+    end
+    return app
+end
+
+function AgentService:handle_request(context, identity, name, args)
+    self:_user(identity, context.source)
+    return self:_run_locked(identity.user_id, self._handle, self, context, identity, name, args)
+end
+
+function AgentService:_handle(context, identity, name, args)
+    local app, _, err_msg, rpc_ret = self:_ensure_app(context, identity)
+    if not app then
+        return { ret = rpc_ret or error_code.call_fail, error = { message = err_msg or "应用服务暂不可用", retryable = true } }
     end
     local session = name ~= "AgentSessionDeleteReq" and app.sessions[args.session_id] or nil
     if session and (session.unloaded or session.storage_failed and not session.run) then
@@ -99,8 +134,36 @@ function AgentService:_handle(context, identity, name, args)
     }
 end
 
+function AgentService:handle_http_open(context, identity, stream_id, meta)
+    self:_user(identity, context.source)
+    return require("agent.files_http").open(self, context, identity, stream_id, meta)
+end
+
+function AgentService:handle_http_write(context, stream_id, chunk)
+    assert(context.source == skynet.localname(".app_endpoint"), "Agent HTTP 请求来源无效")
+    return require("agent.files_http").write(self, stream_id, chunk)
+end
+
+function AgentService:handle_http_finish(context, stream_id)
+    assert(context.source == skynet.localname(".app_endpoint"), "Agent HTTP 请求来源无效")
+    return require("agent.files_http").finish(self, stream_id)
+end
+
+function AgentService:handle_http_read(context, stream_id)
+    assert(context.source == skynet.localname(".app_endpoint"), "Agent HTTP 请求来源无效")
+    return require("agent.files_http").read(self, stream_id)
+end
+
+function AgentService:handle_http_abort(context, stream_id)
+    assert(context.source == skynet.localname(".app_endpoint"), "Agent HTTP 请求来源无效")
+    return require("agent.files_http").abort(self, stream_id)
+end
+
 function AgentService:close()
     self.available = false
+    if next(self.http_streams) then
+        require("agent.files_http").abort_all_streams(self)
+    end
     local runs = {}
     for _, app in pairs(self.users) do
         app.closed = true

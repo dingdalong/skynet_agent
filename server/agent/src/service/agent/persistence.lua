@@ -151,9 +151,37 @@ local function settle(s, state)
     state.calls, state.results = {}, {}
 end
 
+local function validate_attachments(list)
+    if list == nil then return nil end
+    assert(type(list) == "table")
+    local normalized = {}
+    for _, item in ipairs(list) do
+        assert(type(item) == "table"
+            and type(item.name) == "string"
+            and type(item.mime_type) == "string"
+            and (item.kind == "image" or item.kind == "file")
+            and type(item.path) == "string" and item.path ~= "")
+        local size_bytes = math.tointeger(item.size_bytes) or 0
+        assert(size_bytes >= 0)
+        normalized[#normalized + 1] = {
+            name = item.name,
+            mime_type = item.mime_type,
+            size_bytes = size_bytes,
+            kind = item.kind,
+            path = item.path,
+        }
+    end
+    return #normalized > 0 and normalized or nil
+end
+
 local function close_question(s, state)
     if state.message and not state.has_response and not state.finished then
-        table.insert(s.saved_context, { role = "user", content = state.text, source = "user" })
+        table.insert(s.saved_context, {
+            role = "user",
+            content = state.text,
+            source = "user",
+            attachments = state.attachments,
+        })
     end
 end
 
@@ -197,6 +225,7 @@ local function apply(s, state, kind, d)
         s.cloud_project = d.cloud_project
         s.project_id = d.project_id or s.project_id
         s.updated_at = math.tointeger(d.time) or 0
+        local attachments = validate_attachments(d.attachments)
         s.title = type(d.title) == "string" and d.title or d.text:match("^[^\n]+") or "会话"
         table.insert(s.messages, {
             id = d.user_message,
@@ -204,6 +233,7 @@ local function apply(s, state, kind, d)
             status = enum.message_status.completed,
             content = d.text,
             created_at = s.updated_at,
+            attachments = attachments,
         })
         state.message = {
             id = d.message,
@@ -222,7 +252,7 @@ local function apply(s, state, kind, d)
         table.insert(s.messages, state.message)
         state.position, state.has_response = 0, false
         state.reply_start = 1
-        state.text, state.finished = d.text, false
+        state.text, state.attachments, state.finished = d.text, attachments, false
     elseif kind == "model" then
         assert(type(d.model_id) == "string")
         s.model_id = d.model_id
@@ -239,6 +269,9 @@ local function apply(s, state, kind, d)
                 if item.role then
                     assert((item.role == "assistant" or item.role == "user" or item.role == "developer")
                         and (type(item.content) == "string" or type(item.content) == "table"))
+                end
+                if item.attachments ~= nil then
+                    item.attachments = validate_attachments(item.attachments)
                 end
                 if item.role == "user" and item.content == state.text then has_question = true end
                 if item.role == "assistant" or item.type == "function_call" then has_output = true end

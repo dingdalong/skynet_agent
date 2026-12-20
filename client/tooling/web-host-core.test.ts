@@ -1218,10 +1218,14 @@ describe("browser host apps.openTest and test_scope", () => {
         let peak = 0;
         const gates: Array<() => void> = [];
         const seenHeaders: Array<Record<string, string>> = [];
-        const mockFetch: typeof fetch = (async (
+        const mockFetch = async function (
+            this: unknown,
             input: RequestInfo | URL,
             init?: RequestInit,
-        ) => {
+        ) {
+            if (this !== undefined && this !== globalThis) {
+                throw new TypeError("Illegal invocation");
+            }
             const reqUrl = new URL(String(input));
             seenHeaders.push(
                 Object.fromEntries(new Headers(init?.headers).entries()),
@@ -1248,7 +1252,7 @@ describe("browser host apps.openTest and test_scope", () => {
                 status: 200,
                 headers: { "content-type": "application/json" },
             });
-        }) as typeof fetch;
+        } as typeof fetch;
 
         // 1. App with gateway permission: 6 concurrent requests strictly cap at 3 in-flight and all succeed.
         const { host } = await harness((input) => ({ state: input.state }), {
