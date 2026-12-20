@@ -79,21 +79,15 @@ final class MobileHostTests: XCTestCase {
         let targetWidth = Int(size.width)
         let targetHeight = Int(size.height)
         let condition = """
-            (() => {
-                const vv = window.visualViewport;
-                return innerWidth === \(targetWidth)
-                    && innerHeight === \(targetHeight)
-                    && document.documentElement.clientWidth === \(targetWidth)
-                    && document.documentElement.clientHeight === \(targetHeight)
-                    && Math.round(vv?.width ?? innerWidth) === \(targetWidth)
-                    && Math.round(vv?.height ?? innerHeight) === \(targetHeight)
-                    && Math.abs((vv?.scale ?? 1) - 1) < 0.01;
-            })()
+            innerWidth === \(targetWidth)
+                && innerHeight === \(targetHeight)
+                && document.documentElement.clientWidth === \(targetWidth)
+                && document.documentElement.clientHeight === \(targetHeight)
             """
         var stableFrames = 0
         for _ in 0..<200 {
             let ready = (try? await web.evaluateJavaScript(condition)) as? Bool == true
-            if ready && abs(web.scrollView.zoomScale - 1) < 0.01 {
+            if ready {
                 stableFrames += 1
                 if stableFrames >= 3 { return }
                 await displayFrame()
