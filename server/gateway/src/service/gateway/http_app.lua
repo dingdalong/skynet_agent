@@ -102,7 +102,7 @@ local function append_safe_headers(headers, lines)
                 if ALLOWED_RESPONSE_HEADERS[lower] and not seen[lower]
                     and type(raw_value) == "string"
                     and #raw_value <= MAX_RESPONSE_HEADER_BYTES
-                    and not raw_value:find("[\r\n]") then
+                    and not raw_value:find("[%z\r\n]") then
                     seen[lower] = true
                     lines[#lines + 1] = lower .. ": " .. raw_value .. "\r\n"
                 end
@@ -276,13 +276,13 @@ end
 local function drain_remaining_body(gateway, stream, remaining, readbytes)
     local left = remaining
     while left > 0 do
-        if stream.aborted or stream.closed or gateway.closing then
+        if stream.aborted or stream.closed or stream.fd_closing or gateway.closing then
             return
         end
         local idle_timer = { cancelled = false }
         stream.idle_timer = idle_timer
         skynet.timeout(HttpApp.drain_idle_timeout_ticks, function()
-            if idle_timer.cancelled or stream.aborted or stream.closed then return end
+            if idle_timer.cancelled or stream.aborted or stream.closed or stream.fd_closing then return end
             -- 使用 socket.close（而非 socket.shutdown）唤醒阻塞读并保留已入队的错误响应写缓冲。
             close_fd_once(stream)
         end)
@@ -290,6 +290,9 @@ local function drain_remaining_body(gateway, stream, remaining, readbytes)
         idle_timer.cancelled = true
         if stream.idle_timer == idle_timer then
             stream.idle_timer = nil
+        end
+        if stream.aborted or stream.closed or stream.fd_closing or gateway.closing then
+            return
         end
         if not ok_read or type(chunk) ~= "string" or #chunk == 0 then
             return
@@ -344,6 +347,9 @@ local function run_upload(gateway, stream, target, content_length, buffered, rea
                 total = total + #chunk
             end
             pending = table.concat(parts)
+        end
+        if stream.aborted or gateway.closing then
+            return nil
         end
         local piece = pending:sub(1, target_size)
         pending = pending:sub(target_size + 1)
@@ -457,7 +463,11 @@ local function run_download(gateway, stream, target, download_meta)
                         wake_backpressure(stream)
                         return
                     end
-                    local progressed = (last_write ~= nil and cur_write > last_write)
+                    if last_write == nil then
+                        last_write = cur_write
+                        last_wbuffer = cur_wbuffer
+                    end
+                    local progressed = (cur_write > last_write)
                         or (last_wbuffer ~= nil and cur_wbuffer < last_wbuffer)
                     if progressed then
                         last_progress_at = skynet.now()

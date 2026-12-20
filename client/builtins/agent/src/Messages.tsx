@@ -455,28 +455,49 @@ function MessageImageAttachment({
         : null;
     const { url, loading, error, status, retry } = useAppAssetUrl(previewPath);
     const [imgBroken, setImgBroken] = useState(false);
+    const [imgLoaded, setImgLoaded] = useState(false);
     const [reloadNonce, setReloadNonce] = useState(0);
-    const prevOnlineRef = useRef(online);
+    const pendingOnlineRetryRef = useRef(false);
 
     const handleRetry = useCallback(() => {
         setImgBroken(false);
+        setImgLoaded(false);
         setReloadNonce((n) => n + 1);
         retry();
     }, [retry]);
 
     useEffect(() => {
         setImgBroken(false);
+        setImgLoaded(false);
     }, [url]);
 
     useEffect(() => {
-        const wasOnline = prevOnlineRef.current;
-        prevOnlineRef.current = online;
-        if (!wasOnline && online && !loading) {
-            if ((error && status !== 404) || imgBroken) {
+        if (!previewPath || imgLoaded) {
+            pendingOnlineRetryRef.current = false;
+            return;
+        }
+        if (!online) {
+            pendingOnlineRetryRef.current = true;
+            return;
+        }
+        if (!loading && pendingOnlineRetryRef.current) {
+            if ((error && status !== 404 && status !== 415) || imgBroken) {
+                pendingOnlineRetryRef.current = false;
                 handleRetry();
+            } else if (status === 404 || status === 415) {
+                pendingOnlineRetryRef.current = false;
             }
         }
-    }, [online, loading, error, status, imgBroken, handleRetry]);
+    }, [
+        previewPath,
+        online,
+        loading,
+        error,
+        status,
+        imgBroken,
+        imgLoaded,
+        handleRetry,
+    ]);
 
     if (loading) {
         return (
@@ -537,7 +558,14 @@ function MessageImageAttachment({
         );
     }
     return (
-        <VStack gap={0} onErrorCapture={() => setImgBroken(true)}>
+        <VStack
+            gap={0}
+            onLoadCapture={() => setImgLoaded(true)}
+            onErrorCapture={() => {
+                setImgLoaded(false);
+                setImgBroken(true);
+            }}
+        >
             <Thumbnail
                 key={reloadNonce}
                 src={url}

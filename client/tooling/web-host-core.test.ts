@@ -1501,4 +1501,65 @@ describe("browser host apps.openTest and test_scope", () => {
         expect(uploadSignals[1].aborted).toBe(true);
         await expect(doomed).rejects.toThrow("网关连接已关闭");
     });
+
+    it("aborts controller and cancels response body immediately when declared content-length exceeds limit", async () => {
+        const events: string[] = [];
+        const oversizedFetch = (async (
+            input: RequestInfo | URL,
+            init?: RequestInit,
+        ) => {
+            const reqUrl = new URL(String(input));
+            init?.signal?.addEventListener(
+                "abort",
+                () => events.push(`abort:${reqUrl.pathname}`),
+                { once: true },
+            );
+            const stream = new ReadableStream<Uint8Array>({
+                cancel() {
+                    events.push(`cancel:${reqUrl.pathname}`);
+                },
+            });
+            return new Response(stream, {
+                status: 200,
+                headers: {
+                    "content-type": reqUrl.pathname.endsWith("/huge-asset")
+                        ? "image/png"
+                        : "text/plain",
+                    "content-length": String(10 * 1024 * 1024),
+                },
+            });
+        }) as typeof fetch;
+
+        const { host } = await harness((input) => ({ state: input.state }), {
+            fetcher: oversizedFetch,
+        });
+        await host.command("login", {
+            url,
+            username: "alice",
+            password: "secret",
+            rememberMe: false,
+        });
+        await host.command("open", { appId: "agent" });
+        host.presentation("agent");
+
+        await expect(
+            host.appRequest("agent", "http.request", {
+                method: "GET",
+                path: "/huge-text",
+            }),
+        ).rejects.toThrow("文本读取上限");
+        await expect(
+            host.appRequest("agent", "http.assetUrl", {
+                path: "/huge-asset",
+            }),
+        ).rejects.toThrow("5 MiB 上限");
+
+        await vi.waitFor(() => {
+            expect(events).toContain("abort:/apps/agent/huge-text");
+            expect(events).toContain("cancel:/apps/agent/huge-text");
+            expect(events).toContain("abort:/apps/agent/huge-asset");
+            expect(events).toContain("cancel:/apps/agent/huge-asset");
+        });
+        host.gateway.close();
+    });
 });

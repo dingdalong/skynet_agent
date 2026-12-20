@@ -61,29 +61,50 @@ function ImageFilePreview({
     const downloadPath = buildFileContentUrl(projectId, file.path, "download");
     const { url, loading, error, status, retry } = useAppAssetUrl(previewPath);
     const [imgBroken, setImgBroken] = useState(false);
+    const [imgLoaded, setImgLoaded] = useState(false);
     const [reloadNonce, setReloadNonce] = useState(0);
     const [downloadError, setDownloadError] = useState("");
-    const prevOnlineRef = useRef(online);
+    const pendingOnlineRetryRef = useRef(false);
 
     const handleRetry = useCallback(() => {
         setImgBroken(false);
+        setImgLoaded(false);
         setReloadNonce((n) => n + 1);
         retry();
     }, [retry]);
 
     useEffect(() => {
         setImgBroken(false);
+        setImgLoaded(false);
     }, [file.path, url]);
 
     useEffect(() => {
-        const wasOnline = prevOnlineRef.current;
-        prevOnlineRef.current = online;
-        if (!wasOnline && online && !oversized && !loading) {
+        if (oversized || imgLoaded) {
+            pendingOnlineRetryRef.current = false;
+            return;
+        }
+        if (!online) {
+            pendingOnlineRetryRef.current = true;
+            return;
+        }
+        if (!loading && pendingOnlineRetryRef.current) {
             if ((error && status !== 404 && status !== 415) || imgBroken) {
+                pendingOnlineRetryRef.current = false;
                 handleRetry();
+            } else if (status === 404 || status === 415) {
+                pendingOnlineRetryRef.current = false;
             }
         }
-    }, [online, oversized, loading, error, status, imgBroken, handleRetry]);
+    }, [
+        online,
+        oversized,
+        loading,
+        error,
+        status,
+        imgBroken,
+        imgLoaded,
+        handleRetry,
+    ]);
 
     const triggerDownload = () => {
         setDownloadError("");
@@ -103,7 +124,14 @@ function ImageFilePreview({
 
     if (!oversized && url && !loading && !error && !imgBroken) {
         return (
-            <VStack gap={0} onErrorCapture={() => setImgBroken(true)}>
+            <VStack
+                gap={0}
+                onLoadCapture={() => setImgLoaded(true)}
+                onErrorCapture={() => {
+                    setImgLoaded(false);
+                    setImgBroken(true);
+                }}
+            >
                 <Lightbox
                     key={reloadNonce}
                     isOpen
@@ -190,40 +218,48 @@ function ImageFilePreview({
                                             ? "原文件不存在或已被删除。"
                                             : undefined) ||
                                         error ||
+                                        (imgBroken
+                                            ? "无法加载该图片，请重试或下载查看。"
+                                            : undefined) ||
                                         "图片过大或格式不受支持，请下载查看。"
                                     }
                                     actions={
-                                        <HStack gap={2}>
-                                            {!oversized &&
-                                                status !== 404 &&
-                                                status !== 415 &&
-                                                (error || imgBroken) && (
-                                                    <Button
-                                                        label="重试"
-                                                        variant="secondary"
-                                                        icon={
-                                                            <Icon
-                                                                icon={
-                                                                    ArrowPathIcon
-                                                                }
-                                                                size="sm"
-                                                            />
-                                                        }
-                                                        onClick={handleRetry}
-                                                    />
-                                                )}
-                                            <Button
-                                                label="下载文件"
-                                                variant="primary"
-                                                icon={
-                                                    <Icon
-                                                        icon={ArrowDownTrayIcon}
-                                                        size="sm"
-                                                    />
-                                                }
-                                                onClick={triggerDownload}
-                                            />
-                                        </HStack>
+                                        status === 404 ? undefined : (
+                                            <HStack gap={2}>
+                                                {!oversized &&
+                                                    status !== 415 &&
+                                                    (error || imgBroken) && (
+                                                        <Button
+                                                            label="重试"
+                                                            variant="secondary"
+                                                            icon={
+                                                                <Icon
+                                                                    icon={
+                                                                        ArrowPathIcon
+                                                                    }
+                                                                    size="sm"
+                                                                />
+                                                            }
+                                                            onClick={
+                                                                handleRetry
+                                                            }
+                                                        />
+                                                    )}
+                                                <Button
+                                                    label="下载文件"
+                                                    variant="primary"
+                                                    icon={
+                                                        <Icon
+                                                            icon={
+                                                                ArrowDownTrayIcon
+                                                            }
+                                                            size="sm"
+                                                        />
+                                                    }
+                                                    onClick={triggerDownload}
+                                                />
+                                            </HStack>
+                                        )
                                     }
                                 />
                             )}

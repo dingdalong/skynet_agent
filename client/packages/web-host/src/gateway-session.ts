@@ -736,6 +736,12 @@ export class GatewaySession {
         maxBytes: number,
         tooLargeMessage: string,
     ): Promise<Uint8Array<ArrayBuffer>> {
+        if (controller.signal.aborted) {
+            void response.body?.cancel().catch(() => {});
+            const reason = controller.signal.reason;
+            if (reason instanceof HostError) throw reason;
+            throw new HostError("network", "应用响应读取已中断");
+        }
         const body = response.body;
         if (!body || typeof body.getReader !== "function") {
             const buf = new Uint8Array(await response.arrayBuffer());
@@ -761,8 +767,8 @@ export class GatewaySession {
             }, this.httpBodyIdleTimeoutMs);
         };
         try {
+            resetTimer();
             for (;;) {
-                resetTimer();
                 let step: ReadableStreamReadResult<Uint8Array>;
                 try {
                     step = await reader.read();
@@ -777,7 +783,12 @@ export class GatewaySession {
                                 : "应用响应读取已中断",
                         );
                     }
-                    throw error;
+                    throw new HostError(
+                        "network",
+                        error instanceof Error
+                            ? error.message
+                            : "应用响应读取失败",
+                    );
                 }
                 if (controller.signal.aborted) {
                     const reason = controller.signal.reason;
@@ -787,6 +798,7 @@ export class GatewaySession {
                 if (step.done) break;
                 const value = step.value;
                 if (value && value.byteLength > 0) {
+                    resetTimer();
                     total += value.byteLength;
                     if (total > maxBytes) {
                         controller.abort(
@@ -892,7 +904,13 @@ export class GatewaySession {
                     Number.isFinite(declared) &&
                     declared > MAX_APP_HTTP_TEXT_RESPONSE_BYTES
                 ) {
-                    throw new HostError("size", "应用响应体超过文本读取上限");
+                    const sizeErr = new HostError(
+                        "size",
+                        "应用响应体超过文本读取上限",
+                    );
+                    controller.abort(sizeErr);
+                    void response.body?.cancel().catch(() => {});
+                    throw sizeErr;
                 }
             }
             const bytes = await this.readResponseBytesWithIdleTimeout(
@@ -986,7 +1004,13 @@ export class GatewaySession {
                     Number.isFinite(declared) &&
                     declared > MAX_APP_HTTP_ASSET_BYTES
                 ) {
-                    throw new HostError("size", "预览资源超过 5 MiB 上限");
+                    const sizeErr = new HostError(
+                        "size",
+                        "预览资源超过 5 MiB 上限",
+                    );
+                    controller.abort(sizeErr);
+                    void response.body?.cancel().catch(() => {});
+                    throw sizeErr;
                 }
             }
             const rawBytes = await this.readResponseBytesWithIdleTimeout(

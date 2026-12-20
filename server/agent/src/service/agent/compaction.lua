@@ -506,7 +506,7 @@ local SILENT_CALLBACKS = {
 ---执行一次缓存友好型上下文自动压缩：先写持久化记录再返回新上下文。
 ---@param agent agent
 ---@param messages llm.Message[]
----@param opts { run: agent.Run, at_turn_start: boolean, mode: "proactive"|"emergency", tools_specs: table[]?, request_options: table?, extra_user_input: string? }
+---@param opts { run: agent.Run, at_turn_start: boolean, mode: "proactive"|"emergency", tools_specs: table[]?, request_options: table?, extra_user_input: string|llm.Message?, current_run_id: string? }
 ---@return { status: "skipped"|"completed"|"failed"|"cancelled", messages: llm.Message[]?, before_tokens: integer?, after_tokens: integer?, err: any }
 function Compaction.run(agent, messages, opts)
     local run = opts.run

@@ -803,6 +803,34 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         assert.are.equal("dead", coroutine.status(co_drain))
         assert.are.equal(0, gateway_stub.http_stream_count)
 
+        -- 场景 3b：5s 排空超时触发 close_fd_once（fd_closing=true）瞬间恰有边界 DATA 包返回且 left > 0 ->
+        -- 必须立刻退出排空而不再次调用 readbytes（防止 Skynet socket.close 清理 socket_pool 后读协程永久挂死与槽位泄漏）
+        timers = {}
+        local race_reads = 0
+        local close_count_before = #socket_closed
+        local co_race = coroutine.create(function()
+            HttpApp.handle(gateway_stub, 77, "POST", "/apps/agent/files/upload", "/apps/agent/files/upload", {
+                host = "127.0.0.1:18787",
+                authorization = "Bearer " .. token,
+                ["x-skynet-auth"] = "1",
+                ["content-length"] = tostring(10 * 1024 * 1024),
+            }, "", function()
+                race_reads = race_reads + 1
+                coroutine.yield("blocking_read_race")
+                return "boundary-data-chunk"
+            end)
+        end)
+        local ok_r, y_r = coroutine.resume(co_race)
+        assert.is_true(ok_r)
+        assert.are.equal("blocking_read_race", y_r)
+        timers[#timers].fn()
+        assert.is_true(socket_invalid_map[77])
+        assert.is_true(coroutine.resume(co_race))
+        assert.are.equal("dead", coroutine.status(co_race))
+        assert.are.equal(1, race_reads)
+        assert.are.equal(0, gateway_stub.http_stream_count)
+        assert.are.equal(close_count_before + 1, #socket_closed)
+
         -- 场景 4：关服中立即停止排空
         local reads_on_close = 0
         rpc_handler = function(_, command)

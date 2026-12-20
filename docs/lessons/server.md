@@ -153,3 +153,11 @@ Verified · Seen: 1× (2026-12-09)
 在协程锁退出后无条件 `locks[hash] = nil` 会令排队中的请求与新请求分持两把锁并发建出重复 Pod，将 API 瞬时超时当成 Pod 死亡会误杀在途沙盒，删除失败直接清表则遗留孤儿 Pod。须采用锁引用计数、三态状态查询（`alive`/`dead`/`unknown`）、按租约标签删除并留表 `doomed` 重试，并用应用 Pod `ownerReferences`（配合 `skynet.io/owner-uid` 校验）将跨应用生命周期回收交给 K8s GC。 [lease_pool.lua](../../server/sandbox_manager/src/service/sandbox_manager/lease_pool.lua)、[driver_k8s.lua](../../server/sandbox_manager/src/service/sandbox_manager/driver_k8s.lua)、[lease_pool_spec.lua](../../server/sandbox_manager/tests/unit/lease_pool_spec.lua)
 
 Verified · Seen: 1× (2026-12-09)
+
+<a id="l-165"></a>
+
+### L-165 跨协程 `socket.close(fd)` 与无长度 `socket.read(fd)` 存在边界 `DATA` 挂死竞态
+
+Skynet `socket.read(fd)`（无 `sz` 参数）不像带 `sz` 分支那样检查 `s.closing`；当定时器或取消协程调用 `socket.close(fd)` 发出 `driver.close` 并挂起于 `s.closing` 时，若在 `CLOSE` 抵达前恰有一条边界 `DATA` 唤醒读协程，读协程只将关闭协程入队而不让出便返回数据；若读循环未检查本地 `fd_closing` 标记就立刻再次 `socket.read(fd)` 挂起，随后关闭协程恢复并清空 `socket_pool[fd]`，读协程将永久挂死并泄漏并发槽位。跨协程调 `socket.close(fd)` 时须维护本地 `fd_closing` 守卫并在读循环入口与每次读返回后立刻检查退出，单测须覆盖该边界竞态。 [http_app.lua](../../server/gateway/src/service/gateway/http_app.lua)、[http_app_spec.lua](../../server/gateway/tests/unit/http_app_spec.lua)
+
+Verified · Seen: 1× (2026-12-20)

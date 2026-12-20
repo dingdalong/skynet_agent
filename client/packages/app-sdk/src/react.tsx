@@ -204,15 +204,20 @@ export function useAppAssetUrl(path: string | null | undefined): {
     status: number | null;
     retry: () => void;
 } {
+    const normalizedPath = path || null;
     const [attempt, setAttempt] = useState(0);
     const [state, setState] = useState<{
+        path: string | null;
+        attempt: number;
         url: string | null;
         loading: boolean;
         error: string | null;
         status: number | null;
     }>({
+        path: normalizedPath,
+        attempt: 0,
         url: null,
-        loading: Boolean(path),
+        loading: Boolean(normalizedPath),
         error: null,
         status: null,
     });
@@ -221,15 +226,29 @@ export function useAppAssetUrl(path: string | null | undefined): {
     }, []);
 
     useEffect(() => {
-        if (!path) {
-            setState({ url: null, loading: false, error: null, status: null });
+        if (!normalizedPath) {
+            setState({
+                path: null,
+                attempt,
+                url: null,
+                loading: false,
+                error: null,
+                status: null,
+            });
             return;
         }
         let cancelled = false;
         let handle: AppAssetHandle | undefined;
-        setState({ url: null, loading: true, error: null, status: null });
+        setState({
+            path: normalizedPath,
+            attempt,
+            url: null,
+            loading: true,
+            error: null,
+            status: null,
+        });
         void http
-            .assetUrl({ path })
+            .assetUrl({ path: normalizedPath })
             .then((resolved) => {
                 if (cancelled) {
                     resolved.revoke();
@@ -237,6 +256,8 @@ export function useAppAssetUrl(path: string | null | undefined): {
                 }
                 handle = resolved;
                 setState({
+                    path: normalizedPath,
+                    attempt,
                     url: resolved.url,
                     loading: false,
                     error: null,
@@ -246,6 +267,8 @@ export function useAppAssetUrl(path: string | null | undefined): {
             .catch((error: unknown) => {
                 if (cancelled) return;
                 setState({
+                    path: normalizedPath,
+                    attempt,
                     url: null,
                     loading: false,
                     error:
@@ -257,7 +280,31 @@ export function useAppAssetUrl(path: string | null | undefined): {
             cancelled = true;
             handle?.revoke();
         };
-    }, [path, attempt]);
+    }, [normalizedPath, attempt]);
 
-    return { ...state, retry };
+    if (!normalizedPath) {
+        return {
+            url: null,
+            loading: false,
+            error: null,
+            status: null,
+            retry,
+        };
+    }
+    if (state.path !== normalizedPath || state.attempt !== attempt) {
+        return {
+            url: null,
+            loading: true,
+            error: null,
+            status: null,
+            retry,
+        };
+    }
+    return {
+        url: state.url,
+        loading: state.loading,
+        error: state.error,
+        status: state.status,
+        retry,
+    };
 }
