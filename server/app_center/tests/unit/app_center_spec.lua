@@ -1325,6 +1325,28 @@ describe("应用中心审批与写入边界", function()
             { key = "TEST_API_KEY", value = "", configured = true },
         }, notes_svc.test_settings)
 
+        -- 9c. 手动清理测试槽若恰好撞上停机 freezing，必须返回可重试失败且绝不能误报成功
+        local prev_manage = package.loaded["app_center.deployment"].manage
+        package.loaded["app_center.deployment"].manage = function(app, action)
+            managed_calls[#managed_calls + 1] = (app.slot or "prod") .. ":" .. action .. ":" .. app.app_id
+            if app.slot == "test" and action == "remove" then
+                center.freezing = true
+            end
+            return { exit_code = 0 }
+        end
+        local freezing_rm_test = center:handle_request({
+            user_id = "u-dev",
+            username = "dev",
+            administrator = false,
+            app_admin_ids = { "notes" },
+        }, "AppCenterRemoveTestReq", { app_id = "notes" })
+        package.loaded["app_center.deployment"].manage = prev_manage
+        center.freezing = false
+        assert.are.equal(error_code.fail, freezing_rm_test.ret)
+        assert.is_true(freezing_rm_test.error.retryable)
+        assert.is_truthy(freezing_rm_test.error.message:find("正在关闭", 1, true))
+        assert.is_truthy(center.documents.notes.test_slot)
+
         -- 10. 彻底下架若收回管理员权限暂败（revoke_admins_pending=true），在清理完成前必须拦截重新立项与审批，不得提前清除 removed
         managed_calls = {}
         fail_revoke = true

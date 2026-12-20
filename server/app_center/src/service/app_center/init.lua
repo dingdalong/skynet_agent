@@ -245,13 +245,13 @@ function Center:_teardown_test_slot(id)
     if running then
         local stopped = self:_change(running, false)
         if stopped.ret ~= error_code.succ then return stopped end
-        if self.freezing then return nil end
+        if self.freezing then return failure("节点正在关闭，请稍后重试", true) end
         self.test_apps[id] = nil
     end
     local test_img = (doc.test_slot and doc.test_slot.image_id)
         or "placeholder@sha256:" .. string.rep("0", 64)
     Deployment.manage({ app_id = id, image = test_img, slot = "test" }, "remove")
-    if self.freezing then return nil end
+    if self.freezing then return failure("节点正在关闭，请稍后重试", true) end
     AppCatalog.purge_test_slot(self, id)
     return nil
 end

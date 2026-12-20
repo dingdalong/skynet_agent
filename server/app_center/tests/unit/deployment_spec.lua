@@ -219,7 +219,7 @@ describe("应用容器操作", function()
                     approved = { deploy = deploy },
                     settings = { NOTE = "prod-override", TOKEN = "prod-secret-token" },
                     test_slot = { deploy = deploy },
-                    test_quota = { max_memory_mib = 32, allow_egress = false, allow_volume = false },
+                    test_quota = nil,
                     test_registration_key = reg_key,
                     test_database = { name = "app_test_db", username = "app_test_db", password = "test-db-pw" },
                 },

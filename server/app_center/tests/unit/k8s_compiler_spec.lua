@@ -272,11 +272,23 @@ describe("k8s_compiler", function()
         assert.is_true(saw_web)
     end)
 
-    it("normalize_test_quota / check_test_quota / assert_test_quota 统一基线、回退与拦截", function()
+    it("normalize_test_quota / check_test_quota / assert_test_quota 统一基线、异常拒绝与拦截", function()
         assert.same({ max_memory_mib = 512, allow_egress = false, allow_volume = false },
             compiler.normalize_test_quota(nil))
-        assert.same({ max_memory_mib = 512, allow_egress = true, allow_volume = false },
+        assert.same({ max_memory_mib = 0, allow_egress = true, allow_volume = false },
             compiler.normalize_test_quota({ max_memory_mib = 32, allow_egress = true }))
+        local bad_ok, bad_reason = compiler.check_test_quota(
+            { memory_mib = 256, egress = false },
+            { max_memory_mib = 32, allow_egress = false, allow_volume = false }
+        )
+        assert.is_false(bad_ok)
+        assert.is_truthy(type(bad_reason) == "string" and bad_reason:find("配置异常", 1, true))
+        assert.error_matches(function()
+            compiler.assert_test_quota(
+                { memory_mib = 256, egress = false },
+                { max_memory_mib = 32, allow_egress = false, allow_volume = false }
+            )
+        end, "配置异常")
 
         local ok_check, reason, requested, current = compiler.check_test_quota(
             { memory_mib = 1024, egress = true, volume_mount_path = "/data" }, nil

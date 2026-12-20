@@ -434,13 +434,20 @@ M.DEFAULT_TEST_QUOTA = {
 }
 
 ---归一化测试槽资源额度（单一真源，供 AppCatalog / Deployment / k8s_deployer 共用）。
+---未配置 max_memory_mib 时使用默认基线 512 MiB；若已显式存储了非法值（< 64 或非整数），
+---归零以保持 fail-closed，绝不静默放宽回默认值。
 ---@param test_quota table?
 ---@return { max_memory_mib: integer, allow_egress: boolean, allow_volume: boolean }
 function M.normalize_test_quota(test_quota)
     local q = type(test_quota) == "table" and test_quota or nil
-    local max_mem = q and math.tointeger(q.max_memory_mib) or M.DEFAULT_TEST_QUOTA.max_memory_mib
-    if not max_mem or max_mem < 64 then
-        max_mem = M.DEFAULT_TEST_QUOTA.max_memory_mib
+    local max_mem = M.DEFAULT_TEST_QUOTA.max_memory_mib
+    if q and q.max_memory_mib ~= nil then
+        local parsed = math.tointeger(q.max_memory_mib)
+        if parsed and parsed >= 64 then
+            max_mem = parsed
+        else
+            max_mem = 0
+        end
     end
     return {
         max_memory_mib = max_mem,
@@ -467,6 +474,9 @@ function M.check_test_quota(deploy, test_quota)
         allow_egress = approved.allow_egress or req_egress,
         allow_volume = approved.allow_volume or req_vol,
     }
+    if approved.max_memory_mib < 64 then
+        return false, "测试槽资源额度配置异常（内存上限必须为不小于 64 MiB 的整数）", desired, approved
+    end
     if req_mem > approved.max_memory_mib then
         return false, string.format("测试槽内存申请 %dMi 超出已批准额度 %dMi", req_mem, approved.max_memory_mib),
             desired, approved
