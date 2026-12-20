@@ -1,6 +1,6 @@
 ---
 name: skynet-app-server
-description: Skynet 独立应用纯 Lua 服务端架构、Protobuf 协议命名、database.app 持久化、deploy.json 与 Busted 单测规范。
+description: Skynet 独立应用纯 Lua 服务端架构、Protobuf 协议命名、database.app 持久化、流式 HTTP 通道、deploy.json 与 Busted 单测规范。
 ---
 
 # Skynet 独立应用服务端开发规范
@@ -82,6 +82,7 @@ return Service
 
 - 实时推送给客户端：`rpc.send(context.source, "publish", identity.username, "<Prefix>*Ntf", payload)`。
 - 权限校验：`identity.user_id`、`identity.username` 与 `identity.administrator`（布尔，表示当前用户是否为本应用管理员或超管）均由 Gateway 注入并可信。多用户数据必须严格按 `identity.user_id` 隔离，禁止信任客户端传入的 `user_id`。
+- 读取自定义运行参数：`deploy.json` 的 `settings` 会以环境变量注入主容器，在 `Service:init()` 中通过 `os.getenv("<KEY>")` 一次性读取、做类型转换和合法性校验后缓存到 `self.*` 字段。
 
 ## 4. 应用专属 MongoDB（`database.app`）
 
@@ -119,12 +120,68 @@ return Service
 - `schemaVersion` 固定为 `1`。
 - `main.schema` **必填**：相对 `.proto` 路径，与 `proto/<main.schema>` 严格对应；App Center 会统一注入环境变量 `APP_SCHEMA`。
 - `main.memoryMiB`：64 ~ 16384（默认 512）；`main.egress`：默认 `false`，不需要出网的应用保持 `false`。
-- `main.volume.mountPath`（可选）：仅需文件持久化时声明安全绝对路径（如 `/data`），禁止系统/平台保留路径。
+- `main.volume.mountPath`（可选）：仅需文件持久化时声明安全绝对路径（如 `/data`），禁止系统/平台保留路径。配合第 6 节流式 HTTP 上传的文件如需跨重启长期保存，须写入此处挂载目录或存入应用数据库。
 - `settings`（可选）：仅限纯字符串参数，不得覆盖平台保留环境变量（`APP_ID`、`APP_SCHEMA`、`APP_DATABASE_CONFIG`、`APP_REGISTRATION_KEY`、`LD_*` 等）；机密参数（`secret: true`）不得声明非空 `default`。
 - 普通独立业务应用**严禁声明 `sandboxes`**，否则会被 App Center 拒绝。
 
-## 6. Lua 代码质量与单测
+## 6. 可选流式 HTTP 文件通道（`/apps/<app_id>/...`）
+
+需要大文件上传下载、图片预览或非 Protobuf 文本/JSON 端点时，在 `Service.commands` 中登记以下 5 个可选回调（未实现 `handle_http_open` 时 `.app_endpoint` 默认返回 `404`）：
+
+- `handle_http_open(context, identity, stream_id, meta)`：`identity` 与 `handle_request` 相同；`meta = { method, path, query, headers, content_length }`（`path` 已剥离 `/apps/<app_id>` 前缀）。返回值三选一：
+  - 立即响应：`{ done = true, status, headers, body }`
+  - 接收上行流：`{ mode = "upload" }`
+  - 进入下行流：`{ mode = "download", status, headers, content_length? }`
+- `handle_http_write(context, stream_id, chunk)`：接收一块上行数据；返回 `{ ok = true }` 继续接收，或返回 `{ done = true, status, headers, body }` 提前拒收/结束。
+- `handle_http_finish(context, stream_id)`：上行体接收完毕；返回 `{ done = true, status, headers, body }` 或 `{ mode = "download", status, headers, content_length? }`。
+- `handle_http_read(context, stream_id)`：返回下行下一分块 `{ chunk = bytes, eof = boolean }`，中途出错返回 `{ error = "..." }`。
+- `handle_http_abort(context, stream_id)`：异常中断时由网关调用，释放句柄、临时文件与流记录并返回 `true`。
+
+关键约束：
+- **用户归属与三路径清理防泄漏**：只有 `handle_http_open` 能拿到 `identity`，后续 4 个回调只有 `stream_id`；必须在 `open` 时按 `stream_id` 把归属用户与流状态记在 `self` 上（同一用户的请求固定路由到同一 worker）。网关**只在异常中断时**才调用 `handle_http_abort`，正常结束不会通知应用，因此必须在 **`done`（`open`/`write`/`finish`）、`eof`（`read`）、`abort`** 三种结束路径都删除 `self` 上该 `stream_id` 的记录与临时文件。
+- **提前拒收与持久化**：`open` 或 `write` 均可直接返回 `{ done = true, status, headers, body }` 提前拒收请求（例如超限时返回 `413`）。上传的文件若需跨重启长期保存，须写入第 5 节声明的 `main.volume.mountPath` 目录或存入应用数据库，否则容器重启后会丢失。
+- **并发、大小与超时**：每用户同时最多 `4` 条流、全局最多 `32` 条（超限返回 `429`）；单次上传上限 `64 MiB`；仅允许 `GET`、`POST`、`PUT`、`DELETE`；每个回调必须在 **30 秒**内返回（网关 RPC 超时）。
+- **请求头/响应头白名单与沙盒 CSP**：请求头仅转发 `content-type`、`accept`、`if-none-match`、`if-modified-since`；响应头仅保留 `content-type`、`content-disposition`、`cache-control`、`etag`、`last-modified`（自定义响应头会被丢弃，下载文件名须通过 `content-disposition` 指定；未设 `cache-control` 时网关自动补 `private, no-store`）。网关对所有响应统一附加 `content-security-policy: sandbox`，该通道仅适合传文件、图片和 JSON，不能用来放可运行的网页。
+
+## 7. Lua 代码质量与单测
 
 - 严禁创建全局变量，禁止与 `skynet_base` / `platform_sdk` 已有模块名冲突（`check_modules.lua` 静态检查跨层模块名冲突）。
 - 所有模块文件末尾保留单个换行符，使用 4 空格缩进。
-- 在 `server/tests/unit/` 中使用 Busted 编写单元测试，使用 `testkit.modules` 隔离 `rpc` / `skynet` 依赖，覆盖核心增删改查、多用户隔离、参数校验和异常分支。
+- 在 `server/tests/unit/` 中使用 Busted 编写单元测试，覆盖核心增删改查、多用户隔离、参数校验和异常分支。`skynet-app check` 已将 `testkit` 加入 Lua 搜索路径，可直接 `require("testkit.modules")` 隔离 `rpc` / `skynet` 依赖：
+  ```lua
+  local Scope = require("testkit.modules")
+  local error_code = require("error_code")
+
+  describe("demo_notes 服务", function()
+      local scope, Service, calls
+
+      before_each(function()
+          calls = {}
+          scope = Scope.new({
+              -- 必须将待测业务服务模块设为 false，并在 Scope.new 之后再 require，
+              -- 否则服务持有的仍是缓存里的真实 rpc。
+              demo_notes = false,
+              rpc = {
+                  call_timeout = function(_, target, cmd, ...)
+                      calls[#calls + 1] = { target = target, cmd = cmd, args = { ... } }
+                      return error_code.succ, {}
+                  end,
+                  send = function() end,
+              },
+          })
+          Service = require("demo_notes")
+      end)
+
+      after_each(function()
+          scope:restore()
+      end)
+
+      it("按当前登录用户隔离读取数据", function()
+          local svc = Service:new()
+          svc:init()
+          local res = svc:handle_request({}, { user_id = "u1", username = "alice" }, "DemoNotesListReq", {})
+          assert.are.equal(error_code.succ, res.ret)
+          assert.are.equal(".database", calls[1].target)
+      end)
+  end)
+  ```

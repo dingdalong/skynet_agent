@@ -38,12 +38,12 @@ client/
 
 - `id` 必须与服务端 `app_id` 完全一致；`version` 必须为 `X.Y.Z` 语义化版本；`description` ≤ 120 字符。
 - 仅按需声明最小权限：
-  - `gateway`：通过宿主唯一 WebSocket 连接向本应用服务端发送 Protobuf 请求并接收实时推送（推荐，无需额外鉴权）。
-  - `user.identity`：读取当前登录用户的 `userId`、`username` 和 `systemRole`。
-  - `storage`：由宿主持久化业务状态。
+  - `gateway`：通过宿主唯一 WebSocket 连接向本应用服务端发送 Protobuf 请求并接收实时推送，同时复用宿主代理的 `/apps/<app_id>/...` 流式 HTTP 文件与媒体通道（推荐，无需额外鉴权）。
+  - `user.identity`：读取当前登录用户的 `userId`、`username`、`url` 和 `systemRole`。
   - `network`：仅当需要直连外部精确 `wss://` 域名时声明，并配合 `networkOrigins`。
 - **禁止**在普通业务应用中声明 `host.*` 宿主保留权限。
 - 如声明导出 `actions`，每个 `input`/`output` JSON Schema 若为 `object` 必须显式设置 `"additionalProperties": false`。
+- `.skapp` 打包大小上限：清单 `manifest.json` ≤ `64 KiB`、单文件 ≤ `16 MiB`、整包 ≤ `64 MiB`。
 
 ## 3. 同步 Actor `src/runtime.ts` 与 Gateway 通信
 
@@ -51,6 +51,7 @@ client/
   - `initialState()`：返回可 JSON 序列化的初始状态（禁止函数、类实例、Map/Set）。
   - `start?(state)`：仅在业务实例首次启动时执行一次。注意此时网关通道可能尚未就绪，首次加载数据建议在收到 `$gateway` 在线状态后触发。
   - `reduce(state, command)`：**必须是纯同步函数**（严禁 `async`/Promise/DOM/fetch），返回 `{ state, result?, effects? }`。
+- **状态持久化**：宿主默认自动保存每次 `reduce` 提交的 `state`，**不需要**声明 `storage` 权限；单应用 `state` 上限约 `1 MiB`（声明 `gateway` 时略高），列表等业务数据应以服务端为准。仅希望在本次登录期间留在内存、不落盘的顶层临时字段，在 `manifest.json` 的 `sessionDefaults` 中声明初始值。
 - **Protobuf 编解码与静态编译（严格 CSP 安全）**：
   - `skynet-app init` / `check` / `pack` 会自动从 `server/proto/<main.schema>` 同步生成 `client/src/protocol.json`，并在打包 `runtime.js` 时静态预编译无 `eval` 编解码器（兼容 Web Worker 严格 CSP 与 Apple JSC）。
   - 在 `runtime.ts` 中通过 `@skynet/app-sdk/protocol` 创建编解码器：
@@ -75,18 +76,27 @@ client/
   ]
   ```
 - **处理宿主回调命令**：
+  - 用户身份通知（声明 `user.identity` 权限时启动阶段投递）：`command.type === "$user"`，`payload` 为 `{ userId: string, username: string, url: string }`。
   - 网关状态与主动推送：`command.type === "$gateway"`，其中 `payload` 为：
     - 状态变化：`{ kind: "status", status: "online" | "offline", message?: string }` — 变为 `"online"` 时拉取或刷新列表；
     - 服务端推送：`{ kind: "notification", app: string, data: string }` — 调用 `decodeBody(APP_ID, 3, payload.data)` 解码 `*Ntf`（`kind = 3`）。
   - 请求响应回调：`command.type === "$effect"`，其中 `payload` 为 `{ id: string, value?: { data?: string }, error?: string }` — 调用 `decodeBody(APP_ID, 2, payload.value.data)` 解码 `*Res`（`kind = 2`）。
 
-## 4. Astryx UI 与交互规范（`src/view.tsx`）
+## 4. Astryx UI、常用能力与交互规范（`src/view.tsx`）
 
 - 视图层通过 `@skynet/app-sdk` 的 `app.command(type, payload)` 向 `runtime.ts` 发指令，通过 `@skynet/app-sdk/react` 的 `useAppSnapshot<State>()` 订阅状态，并用 `<AppBoundary>` 包裹根组件（`AppBoundary` 已自动注入 Astryx 样式、中文语言包与深浅色主题）。
+- **读取用户身份**：声明 `user.identity` 后，视图层可从 `useAppSnapshot()` 读取 `snapshot?.user`（`{ userId, username, url }`）和 `snapshot?.systemRole`（`"user" | "admin" | "super_admin"`）。
+- **文件上传、下载与图片预览（复用 `gateway` 权限）**：
+  - 视图层使用 `@skynet/app-sdk` 的 `http.request`、`http.upload`、`http.download`、`http.assetUrl` 与 `AppHttpError`：`path` 必须以 `/` 开头、不能含 `..` 或非法编码，宿主自动代理到 `/apps/<app_id><path>`，单次上传上限 `64 MiB`。
+  - 渲染服务端图片使用 `@skynet/app-sdk/react` 的 `useAppAssetUrl(path)`，返回 `{ url, loading, error, status, retry }`（自动管理资源释放；加载失败时可用 `retry` 实现“重新加载”按钮）。
 - **严禁**在视图层直接建立 WebSocket/fetch、创建 Worker 或跨应用读写数据。
+- **离线查阅 Astryx 组件文档**：工作区内置离线 `astryx` CLI，**全局参数 `--zh` 必须写在子命令前面**：
+  - 查单个组件 Props：`astryx --zh component <Name> --props`（仅输出 Props 列表，省上下文）。
+  - 按关键词搜索组件：`astryx search <关键词>`（拿到结果里的组件名后改跑 `astryx --zh component <Name> --props`，**不要运行结果中附带的 `npx` 命令**，断网沙盒内会失败）。
 - **只使用 Astryx 组件（`@astryxdesign/core`）**：
   - 布局与容器：`Layout` / `LayoutHeader` / `LayoutContent` / `LayoutFooter` / `VStack` / `HStack` / `StackItem` / `Card` / `Section` / `Drawer` / `Dialog` / `AlertDialog` / `Divider`。
   - 排版与控件：`Heading` / `Text` / `Button`（禁用属性为 `isDisabled`）/ `IconButton` / `TextInput` / `TextArea` / `Field` / `Selector` / `CheckboxInput` / `Switch` / `Badge` / `Banner`（错误提示用 `<Banner status="error" title={...} />`）/ `EmptyState` / `List` / `Spinner` / `Skeleton`。
+  - Props 命名习惯：`Button`、`Badge`、`Tabs` 等控件的文案走 `label`（`Text`、`Heading` 走 children）；布尔属性以 `is` / `has` 开头（如 `isDisabled`、`isOpen`、`isLoading`）；输入控件统一用 `value` + `onChange`。
   - **禁止手写原生 `<div>`、`<span>`、`<button>`、`<input>`**，也不要硬编码亮/暗色值（使用 Astryx 语义令牌以自动适配浅色与深色模式）。
   - 所有用户可见提示、占位符、按钮和报错信息必须使用清晰简洁的中文。
 - 窄屏与宽屏自适应：使用响应容器宽度布局，长文本设置 `overflowWrap: "anywhere"` 或合理 `maxLines`，避免溢出或遮挡。

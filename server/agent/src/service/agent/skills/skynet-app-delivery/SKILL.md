@@ -22,9 +22,7 @@ skynet-app init <app-id> <应用中文名>
 
 示例：`skynet-app init demo-notes 便签`
 
-初始化后会在当前工作区生成标准目录结构：
-- `server/`：`VERSION`、`deploy.json`（含必填 `main.schema`）、`proto/<app-id>/schema.proto`、`src/service/<service_name>/init.lua`、`tests/unit/<service_name>_spec.lua`。
-- `client/`：`manifest.json`、`index.html`、`tsconfig.json`（已配置 `@skynet/*` 与 `@astryxdesign/core` 路径别名）、`src/protocol.json`（按 `server/proto` 自动同步）、`src/runtime.ts`、`src/view.tsx`。
+初始化后会在当前工作区生成 `server/` 与 `client/` 标准应用骨架（具体目录与文件约定见 `skynet-app-server` 与 `skynet-app-client`）。
 
 > 如工作区已有既有项目，先用 `find_files` / `read_file` 查看现有目录结构，不要覆盖已有代码。
 
