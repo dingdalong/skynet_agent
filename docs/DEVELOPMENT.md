@@ -91,7 +91,7 @@ Node.js 与 pnpm 仅用于客户端开发，服务端构建与 Lua 测试独立�
 } | rsync -ar --from0 --files-from=- ./ <目标目录>/
 ```
 
-启动源码副本前核对 `SKYNET_PROJECT`、端口与 Kubernetes `kubectl` 当前上下文；若在独立 Git worktree 中经本地 `file://` 镜像初始化嵌套子模块，执行 `git -c protocol.file.allow=always submodule update --init --recursive`。
+启动源码副本前核对 `APP_PROJECT`、端口与 Kubernetes `kubectl` 当前上下文；若在独立 Git worktree 中经本地 `file://` 镜像初始化嵌套子模块，执行 `git -c protocol.file.allow=always submodule update --init --recursive`。
 macOS 复制工具可能在 Linux 上留下 `._*` 元数据文件，格式化和 Docker 构建会忽略它们，无需先清理。
 
 Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integration`。这些命令不使用复制过来的 Mac 二进制、Node 依赖或 CMake 缓存。首次构建需要联网，并默认使用 Docker 的本机架构。Web 构建整份更新 `client/dist/web`，已有苹果 App 和归档不受影响。Linux 默认的 `make check` 也会运行 Chromium 夹具。服务端单节点集成测试由 Docker 启动独立 MongoDB，带库集成通过共享该 MongoDB 容器回环隔离固定端口并支持并发运行，结束时回收测试容器与卷；跨应用与沙盒验收运行在 `k3s` 集群的独立项目双 Namespace 中。
@@ -111,7 +111,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。`server/start.sh` 启动后内置 Agent 会通过 `platform_apps` 自动入驻并上线；首次部署直接打开 Web [首次创建账号](#首次创建账号)，登录即可配置模型服务并使用 Agent。
 
-Web 启动、状态检查、停止与真实验收沿用平台的 `SKYNET_PROJECT`。单独停止本地代理可执行 `kubectl -n <project>-core scale deploy/web-client --replicas=0`；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。浏览器打开回环入口后会跳到该入口端口专属的 skynet-端口号.localhost 主机名，各部署分别保存登录 Cookie。
+Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`。单独停止本地代理可执行 `kubectl -n <project>-core scale deploy/web-client --replicas=0`；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。浏览器打开回环入口后会跳到该入口端口专属的 skynet-端口号.localhost 主机名，各部署分别保存登录 Cookie。
 
 ```bash
 ./server/control.sh status
@@ -127,7 +127,7 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `SKYNET_PROJECT
 单独重启或重建 Gateway Pod 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连（`web-client` 经 CoreDNS 动态解析无需重启），运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 
 `stop` 让 App Center 在 Gateway 在线期间排空并缩容全部应用，随后停服并将平台工作负载缩容至 0（保留 PVC 与 Secret 数据）。
-`force-stop` 强制缩容并删除本项目运行中的 Pod。使用自定义 `SKYNET_PROJECT` 时，管理命令使用相同的项目前缀。
+`force-stop` 强制缩容并删除本项目运行中的 Pod。使用自定义 `APP_PROJECT` 时，管理命令使用相同的项目前缀。
 
 日志输出取决于各项目 `etc/config` 的 logger 配置；网关错误输出到 stdout/stderr。
 启动和关闭的内部机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)。

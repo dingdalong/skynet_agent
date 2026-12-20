@@ -53,7 +53,7 @@ flowchart LR
 
 ### 节点编排与数据库分配
 
-每个 Skynet 容器内的 `main` 持有该节点的协议和服务地址。Kubernetes 在 `<project>-core` Namespace 中运行 MongoDB（StatefulSet）、App Center、Sandbox Manager、Gateway 与本地入口代理 `web-client`（`local` overlay），按依赖就绪顺序完成连接。
+每个 Skynet 容器内的 `main` 持有该节点的协议和服务地址。Kubernetes 在 `<project>-core` Namespace 的 `base` 清单中运行 MongoDB（StatefulSet）、App Center、App Builder、Sandbox Manager、Gateway 与 `web-client`，`local` overlay 附加本机回环入口转发 `local-entry`，按依赖就绪顺序完成连接。
 每个节点在业务服务之前启动本机唯一的 `.database`，通过 Skynet 原生 MongoDB 驱动建立连接。各服务通过本机 RPC 读写集合，关服时在业务服务退出后断开连接。
 首次批准时，App Center 先按提交阶段由 `crane digest` 锁定的仓库不可变 `@sha256` 摘要校验主镜像与沙盒镜像，再由本机 `.database` 按 `app_<request_id>` 确定性创建或刷新专属账号并验证建库（在目标库创建空集合 `_app_center`）。
 成功后，App Center 一次写入 `database` 和批准版本。创建或写回失败时申请仍待审，重试会幂等刷新同一账号并完成写入；拒绝审批时若该应用尚未绑定数据库，幂等撤销 `app_<request_id>` 残留账号。
@@ -73,7 +73,7 @@ App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校�
 
 ### 服务目录与模块加载
 
-服务端采用三层结构：跨项目通用底座 `server/skynet_base`、`skynet_agent` 平台定制层 `server/platform_sdk` 与四个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/sandbox_manager`、`server/agent`；跨节点平台测试位于 `server/tests`。
+服务端采用三层结构：跨项目通用底座 `server/skynet_base`、`skynet_agent` 平台定制层 `server/platform_sdk` 与五个互不依赖的独立项目 `server/gateway`、`server/app_center`、`server/app_builder`、`server/sandbox_manager`、`server/agent`；跨节点平台测试位于 `server/tests`。
 
 通用底座的目录分层、服务托管壳、预加载扩展与模块加载规则见 [通用底座使用指南](../../server/skynet_base/README.md) 及 [开发模式与目录归纳](../../server/skynet_base/docs/patterns.md)，本平台定制扩展见 [平台扩展层说明](../../server/platform_sdk/README.md)。各业务与平台节点职责如下：
 
@@ -81,6 +81,7 @@ App Center 与平台级 `Sandbox Manager` 节点分别在运行镜像内置校�
 | ----------------------------------------------- | ----------------------------------------------------------- |
 | `gateway/src/main.lua`、`gateway/src/service/{database,scrypt,gateway}/` | 账号库命令、无状态密码派生服务、单 VM 网关服务（监听、HTTP `/auth/*`、WS Upgrade 鉴权、会话与权限管理、应用路由） |
 | `app_center/src/{main,submit}.lua`、`app_center/src/service/{app_center,database}/` | 应用申请与审批、通用 K8s 编排启停、心跳判活、路由发布与专属库分配/撤销 |
+| `app_builder/src/main.lua`、`app_builder/src/service/app_builder/` | 零 RBAC/零数据库的独立构建服务：核验 `build_ticket`、校验归档与 `.skapp` 清单、预检测试槽额度、`crane append` 叠层推镜并直报 `@sha256` 摘要 |
 | `sandbox_manager/src/main.lua`、`sandbox_manager/src/service/sandbox_manager/` | 平台级沙盒策略对账、TCP 自有帧代理、租约池管理与受 VAP 约束的沙盒 Pod 生命周期 |
 | `agent/src/main.lua`、`agent/src/service/{agent,database}/` | 复用 `app_host` 启动 Agent 服务池，管理会话、模型、工具与本地存储上限策略 |
 

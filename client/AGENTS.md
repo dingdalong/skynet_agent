@@ -8,9 +8,9 @@
 - 客户端使用 React DOM 和 Astryx 官方组件构建宿主工作区与独立 Web 子应用。macOS 与 iOS 入口均在 `apps/host`。
 - 客户端开发遵循[客户端运行时规范](../docs/architecture/CLIENT_RUNTIME.md)，UI 开发前同时阅读
   [客户端设计规范](../docs/design/CLIENT_DESIGN.md)；资源所有权、调用与恢复规则见本目录隐式约定。
-- 宿主、子应用与模板共用下方 Astryx 托管规范和同一套官方组件。工作区按可用宽度支持分屏。组件缺口按客户端设计规范单独记录。
+- 宿主、子应用与模板共用下方 Astryx 托管规范和同一套官方组件；托管块和 `.agents/skills` 下的外部通用 Skill，与客户端设计规范或 `check-boundaries.mjs` 冲突时，以后者为准。工作区按可用宽度支持分屏。组件缺口按客户端设计规范单独记录。
 - macOS、iPhone/iPad 模拟器已接入，iOS 真机与 App Store 发行尚未验收。
-  Linux 默认使用仅回环访问的 Chromium Web，浏览器宿主和 iframe 合成位于 `packages/web-host` 和 `apps/host/web`。本地 `k3s` 部署中 `web-client`（Nginx）作为普通 ClusterIP Pod 监听 `0.0.0.0:18788`，由同目录 `local-entry` 极薄 `hostNetwork` 转发监听 `127.0.0.1` 的 Web 端口与原生 Gateway 流转发端口，并经 CoreDNS 动态解析转发至普通 Pod `gateway.<project>-core.svc.cluster.local`。
+  Linux 默认使用仅回环访问的 Chromium Web，浏览器宿主和 iframe 合成位于 `packages/web-host` 和 `apps/host/web`；本地 `k3s` 的 `web-client` 与 `local-entry` 部署边界见[配置说明](../docs/CONFIGURATION.md#部署边界)。
   其他平台接入前必须实现对应的宿主、资源与隔离适配器。
 - 当前内置设置、应用中心与 Agent 对话。宿主登录后统一向获得 `user.identity` 权限的应用提供用户身份。
   Agent 支持云端项目工作目录、流式消息、模型选择、`ask_user` 提问卡片、`steer` 运行中插话、取消和重试，以及通过内置 Skills、独立测试槽与审批流程完成独立应用的端到端开发与发布。

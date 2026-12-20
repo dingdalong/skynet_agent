@@ -9,7 +9,7 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`）。�
 
 | 变量 | 用途与可用值 |
 | --- | --- |
-| `APP_PROJECT` / `SKYNET_PROJECT` | K8s 部署项目前缀，默认 `skynet-agent`（对应 `<project>-core` 与 `<project>-apps` 双 Namespace）；`skynet-test-` 前缀留给测试 |
+| `APP_PROJECT` | K8s 部署项目前缀，默认 `skynet-agent`（对应 `<project>-core` 与 `<project>-apps` 双 Namespace）；`skynet-test-` 前缀留给测试 |
 | `CORE_NAMESPACE` / `APPS_NAMESPACE` | 可选覆写核心与应用双 Namespace 名，默认分别为 `<project>-core`、`<project>-apps` |
 | `REGISTRY` / `LOCAL_REGISTRY_PUSH` | 集群内拉取镜像使用的仓库地址（默认 `registry.skynet-registry.svc:15000`）与宿主机推送地址（默认 `127.0.0.1:15000`） |
 | `BUILD_PROXY` | 可选 Docker 镜像构建代理（[deploy/docker-build.sh](../deploy/docker-build.sh)）：默认 `auto`（优先读 `HTTP_PROXY`/`HTTPS_PROXY`，macOS 下自动读取已启用的系统代理并映射为 `host.docker.internal`），设为 `off` 禁用或填写显式代理 URL；本地私仓自动加入 `NO_PROXY` |
@@ -183,7 +183,7 @@ macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录�
 
 ## 部署边界
 
-Chromium Web 随 `server/start.sh` 在 `local` overlay 中启动，也可用 `make dev PLATFORM=web` 单独重建更新。沿用服务端的 `SKYNET_PROJECT` 和入口端口。`web-client` 作为普通 ClusterIP Pod 监听 `0.0.0.0:18788`（供集群内沙盒与宿主机入口统一访问），本机回环入口由 `local-entry` 以极薄 `hostNetwork` TCP 转发仅监听 `127.0.0.1` 的 Web 端口与原生 Gateway 流端口，按 CoreDNS 动态解析转发到普通 Pod `web-client` 与 `gateway.<project>-core.svc.cluster.local`，不接收数据库或模型凭据。远端开发只需转发对应回环端口的 SSH 隧道。
+`web-client` 作为 `base` 清单中的普通 ClusterIP Pod 随 `server/start.sh` 启动并监听 `0.0.0.0:18788`（供集群内沙盒与宿主机入口统一访问），也可用 `make dev PLATFORM=web` 单独重建更新；本机回环入口由 `local` overlay 中的 `local-entry` 以极薄 `hostNetwork` TCP 转发仅监听 `127.0.0.1` 的 Web 端口与原生 Gateway 流端口，按 CoreDNS 动态解析转发到普通 Pod `web-client` 与 `gateway.<project>-core.svc.cluster.local`，沿用服务端的 `APP_PROJECT` 和入口端口，不接收数据库或模型凭据。远端开发只需转发对应回环端口的 SSH 隧道。
 
 本机回环连接允许明文（默认 `http`/`ws`），其他地址必须使用加密连接（`https`/`wss`），由反向代理终止 TLS 后转发到网关。
 模型密钥保存在 Agent 专属库中，管理员表单仅支持写入。

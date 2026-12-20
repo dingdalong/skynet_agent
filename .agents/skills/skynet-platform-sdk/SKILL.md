@@ -1,13 +1,13 @@
 ---
 name: skynet-platform-sdk
-description: 在开发、重构或扩展 skynet_agent 服务端项目（gateway、app_center、sandbox_manager、agent、新业务应用或 platform_sdk/skynet_base）时使用，用于导航通用底座 skynet-base 与本仓平台层 platform_sdk 能力、决定新代码放本地/platform_sdk/skynet_base，以及执行跨项目复用巡检。纯客户端改动或简单文案修改不启用。
+description: 在开发、重构或扩展 skynet_agent 服务端项目（gateway、app_center、app_builder、sandbox_manager、agent、新业务应用或 platform_sdk/skynet_base）时使用，用于导航通用底座 skynet-base 与本仓平台层 platform_sdk 能力、决定新代码放本地/platform_sdk/skynet_base，以及执行跨项目复用巡检。纯客户端改动或简单文案修改不启用。
 metadata:
   short-description: 引导复用 skynet_base 底座与 platform_sdk 平台层并防止重复造轮子
 ---
 
 # `skynet-platform-sdk` 开发与复用引导
 
-本仓服务端采用**三层结构**：业务节点（`gateway` / `app_center` / `sandbox_manager` / `agent`）→ 本仓定制层 [server/platform_sdk/README.md](../../../server/platform_sdk/README.md) → 跨项目通用底座 [server/skynet_base/README.md](../../../server/skynet_base/README.md)。
+本仓服务端采用**三层结构**：业务节点（`gateway` / `app_center` / `app_builder` / `sandbox_manager` / `agent`）→ 本仓定制层 [server/platform_sdk/README.md](../../../server/platform_sdk/README.md) → 跨项目通用底座 [server/skynet_base/README.md](../../../server/skynet_base/README.md)。
 
 > 通用底座规范、编码红线与 `SB-*` 经验指引以底座自带 Skill [skynet-base](../../../server/skynet_base/.agents/skills/skynet-base/SKILL.md) 为准。
 
@@ -28,8 +28,8 @@ metadata:
 
 ## 3. 本平台强制红线
 
-- **统一配置入口与安全边界**：本仓 4 个节点与 `etc/app` 的 `etc/cfg/init.lua` 一律调用 `require("platform.config").load(schema)`，强制 `cluster.auth == "allowlist"`（拒绝 `"none"`）。
-- **外部进程与管道红线**：外部命令统一走 `helper.process_runner`（Skynet 内必传 `skynet = skynet`），严禁在 Skynet 内对子进程管道调用 `skynet.socket.bind`（见底座 [SB-004](../../../server/skynet_base/LESSONS.md#sb-004)）。
+- **统一配置入口与安全边界**：本仓 5 个节点与 `etc/app` 的 `etc/cfg/init.lua` 一律调用 `require("platform.config").load(schema)`，强制 `cluster.auth == "allowlist"`（拒绝 `"none"`）。
+- **外部进程红线**：外部命令统一走 `helper.process_runner`（Skynet 内必传 `skynet = skynet`）。
 - **分层预制环境与零联网构建红线**：所有 `apt-get`、`curl`、`npm`、`playwright` 等外网下载只允许出现在第 1 层 `server/skynet_base/Dockerfile` 或第 2 层 [server/env/Dockerfile](../../../server/env/Dockerfile)；`platform_sdk` 与全部业务节点 Dockerfile 严禁联网（构建期强制 `BUILD_NETWORK=none`）。无网内网开发走 `make -C server export-env` / `import-env` + `OFFLINE=1`。
 - **底座纯净度与 Submodule 纪律**：严禁在 `server/skynet_base/` 引入本仓专属路径、模块名或字面量，也严禁为其开设本仓定制分支；就地修改底座前先 `git -C server/skynet_base switch main`，遵循 [防分叉与四步联调纪律](../../../server/skynet_base/README.md#六跨项目-submodule-协作与防分叉纪律)。
 
@@ -40,3 +40,5 @@ python3 server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py
 python3 .agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py
 python3 .agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py --audit
 ```
+
+常规模式会自动拦截平台层和业务节点的 `socket.bind`，以及业务节点 `src/` 里的 `os.getenv` / `skynet.getenv`。

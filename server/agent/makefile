@@ -1,5 +1,5 @@
 PROJECT_NAME := agent
-APP_PROJECT ?= $(or $(SKYNET_PROJECT),skynet-agent)
+APP_PROJECT ?= skynet-agent
 AGENT_IMAGE ?= skynet-agent-app:local
 AGENT_WORKSPACE_IMAGE ?= $(APP_PROJECT)-agent-workspace:local
 AGENT_BROWSER_IMAGE ?= $(APP_PROJECT)-agent-browser:local

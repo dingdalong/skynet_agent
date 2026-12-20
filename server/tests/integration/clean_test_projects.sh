@@ -19,7 +19,7 @@ case "$project" in
     *) echo '只允许回收 skynet-test- 开头的测试项目' >&2; exit 2 ;;
 esac
 
-daily=$(APP_PROJECT= SKYNET_PROJECT= sh server/deploy/project-name.sh)
+daily=$(APP_PROJECT= sh server/deploy/project-name.sh)
 if [ -n "$project" ] && [ "$project" = "$daily" ]; then
     echo '与日常部署重叠，拒绝回收' >&2
     exit 2

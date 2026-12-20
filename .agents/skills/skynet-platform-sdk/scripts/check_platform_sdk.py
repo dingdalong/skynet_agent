@@ -19,6 +19,7 @@ SERVER_PROJECTS = ("gateway", "app_center", "app_builder", "sandbox_manager", "a
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
 SOCKET_BIND_RE = re.compile(r"\bsocket\.bind\b")
+GETENV_RE = re.compile(r"\b(?:os|skynet)\.getenv\b")
 LUA_FUNC_RE = re.compile(
     r"^\s*(?:local\s+function\s+([a-zA-Z_][a-zA-Z0-9_]*)|function\s+[a-zA-Z_][a-zA-Z0-9_]*[.:]([a-zA-Z_][a-zA-Z0-9_]*))\s*\("
 )
@@ -148,17 +149,23 @@ def discover_platform_assets() -> tuple[list[Path], list[Path], list[Path]]:
     return lua_files, native_files, testkit_files
 
 
-def check_forbidden_socket_bind(errors: list[str]) -> int:
-    roots = [PLATFORM_ROOT / "src", PLATFORM_ROOT / "tests" / "testkit"]
+def check_lua_redlines(errors: list[str]) -> tuple[int, int]:
+    roots: list[tuple[Path, bool]] = [
+        (PLATFORM_ROOT / "src", False),
+        (PLATFORM_ROOT / "tests" / "testkit", False),
+    ]
     for project in SERVER_PROJECTS:
-        roots.append(REPO_ROOT / "server" / project / "src")
+        roots.append((REPO_ROOT / "server" / project / "src", True))
 
     scanned = 0
-    for root in roots:
+    scanned_getenv = 0
+    for root, check_getenv in roots:
         if not root.is_dir():
             continue
         for lua_file in sorted(root.rglob("*.lua")):
             scanned += 1
+            if check_getenv:
+                scanned_getenv += 1
             rel_repo = lua_file.relative_to(REPO_ROOT).as_posix()
             for lineno, line in enumerate(lua_file.read_text(encoding="utf-8").splitlines(), start=1):
                 code_line = line.split("--", 1)[0]
@@ -167,7 +174,13 @@ def check_forbidden_socket_bind(errors: list[str]) -> int:
                         f"禁止在 Skynet 服务或测试工具中对管道使用 socket.bind (SB-004): "
                         f"{rel_repo}:{lineno}: {line.strip()}"
                     )
-    return scanned
+                if check_getenv and GETENV_RE.search(code_line):
+                    errors.append(
+                        f"禁止在业务节点源码中直接调用 os.getenv / skynet.getenv"
+                        f"（配置应从 etc/cfg/ 经 platform.config.load 读取）: "
+                        f"{rel_repo}:{lineno}: {line.strip()}"
+                    )
+    return scanned, scanned_getenv
 
 
 def run_check() -> list[str]:
@@ -193,12 +206,13 @@ def run_check() -> list[str]:
                 f"platform_sdk 文档未登记模块: {path.relative_to(PLATFORM_ROOT)}"
             )
 
-    scanned_lua = check_forbidden_socket_bind(errors)
+    scanned_lua, scanned_getenv = check_lua_redlines(errors)
 
     if not errors:
         print(
             f"平台 SDK 自检通过：已覆盖 {len(lua_files)} 个 Lua 模块、{len(native_files)} 个原生 C 模块、"
-            f"{len(testkit_files)} 个测试工具模块，扫描 {scanned_lua} 个平台及业务源码文件无 socket.bind 红线违规，全部链接有效。"
+            f"{len(testkit_files)} 个测试工具模块，扫描 {scanned_lua} 个平台及业务源码文件（其中 {scanned_getenv} 个业务节点源码同时检查 getenv）"
+            f"无 socket.bind 与 getenv 红线违规，全部链接有效。"
         )
     return errors
 
@@ -234,8 +248,6 @@ def run_audit() -> None:
                         func_locations[name].append(f"{rel_repo}:{lineno}")
                 if re.search(r"\bio\.popen\s*\(", code_line):
                     smells.append(f"[阻塞 io.popen] {rel_repo}:{lineno}: {line.strip()}")
-                if re.search(r"\bos\.getenv\s*\(", code_line):
-                    smells.append(f"[业务代码读 os.getenv] {rel_repo}:{lineno}: {line.strip()}")
                 if re.search(r"local\s+function\s+(?:deep_)?copy_?table\b", code_line):
                     smells.append(f"[疑似重造 table.copy] {rel_repo}:{lineno}: {line.strip()}")
 
@@ -271,7 +283,7 @@ def main() -> int:
     parser.add_argument(
         "--audit",
         action="store_true",
-        help="额外扫描 gateway/app_center/sandbox_manager/agent 源码输出跨项目复用与红线巡检线索",
+        help="额外扫描 gateway/app_center/app_builder/sandbox_manager/agent 源码输出跨项目复用与红线巡检线索",
     )
     args = parser.parse_args()
 

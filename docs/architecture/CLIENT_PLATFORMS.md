@@ -51,7 +51,7 @@ macOS 与 Web 应用中心支持获取、更新、卸载目录中的客户端包
 
 Web 提供设置、应用中心、远程 Agent、分屏以及目录 `.skapp` 的获取、校验、运行、更新与卸载，可在浏览器中注册首个超级管理员、管理账号并审批服务端应用。不执行本机任务；已安装的目录 `.skapp` 包按分发来源持久化至 IndexedDB，业务代码运行在独立受限 Worker、UI 运行在每渲染随机 `nonce` CSP 的沙盒 `srcdoc` iframe 内（Worker 与 iframe 故障隔离不等同于 macOS 原生独立进程隔离）。一个浏览器存储范围内只允许一个活动标签页，其他标签页关闭占用后可手动重试。
 
-`make client-build PLATFORM=web` 导出 Web 产物；`make client-test PLATFORM=web` 在独立 Compose 项目运行 Linux Chromium；`make test-live PLATFORM=web` 在同一日常部署验证在线版本和真实模型。流程见[验收手册](../ACCEPTANCE.md)。Web 生命周期和凭据边界见[客户端运行时](CLIENT_RUNTIME.md)。
+`make client-build PLATFORM=web` 导出 Web 产物；`make client-test PLATFORM=web` 在独立容器运行 Linux Chromium；`make test-live PLATFORM=web` 在同一日常部署验证在线版本和真实模型。流程见[验收手册](../ACCEPTANCE.md)。Web 生命周期和凭据边界见[客户端运行时](CLIENT_RUNTIME.md)。
 
 `make client-core-test` 使用 CMake/CTest 独立验证公共 C++ 内核和 C ABI。
 CI 的 `client-core.yml` 提供 macOS、Linux、Windows 编译测试矩阵；未实际运行的 CI 不计作验证。

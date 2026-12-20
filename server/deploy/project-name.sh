@@ -1,7 +1,7 @@
 #!/bin/sh
 # 输出当前部署使用的 K8s 项目前缀（DNS 标签规范，默认 skynet-agent）。
 set -eu
-raw="${APP_PROJECT:-${SKYNET_PROJECT:-skynet-agent}}"
+raw="${APP_PROJECT:-skynet-agent}"
 project=$(printf '%s' "$raw" | tr '_' '-')
 case "$project" in
     ''|*[!a-z0-9-]*|-*|*-)
