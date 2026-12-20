@@ -10,6 +10,7 @@
 #include <lua.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -243,8 +244,10 @@ typedef struct {
     DirWalker walker;
     int open;
     uint64_t files;
+    uint64_t visited;
     uint64_t bytes;
     uint64_t max_files;
+    uint64_t max_visited;
     uint64_t max_total_bytes;
 } TreeScanner;
 
@@ -292,7 +295,20 @@ static int scanner_step(lua_State *L) {
             lua_setfield(L, -2, "bytes");
             return 1;
         }
-        if (item.kind == WALK_ITEM_FILE) {
+        sc->visited += 1;
+        if (sc->visited > sc->max_visited) {
+            walker_close(&sc->walker);
+            sc->open = 0;
+            return push_err_triplet(L, "导出目录包含过多条目", "TOO_MANY_FILES");
+        }
+        if (item.kind == WALK_ITEM_DIR) {
+            if (sc->files >= sc->max_files) {
+                walker_close(&sc->walker);
+                sc->open = 0;
+                return push_err_triplet(L, "导出文件与目录数量超过上限", "TOO_MANY_FILES");
+            }
+            sc->files += 1;
+        } else if (item.kind == WALK_ITEM_FILE) {
             uint64_t fsize = item.st.st_size >= 0 ? (uint64_t)item.st.st_size : 0;
             if (sc->files >= sc->max_files) {
                 walker_close(&sc->walker);
@@ -335,6 +351,7 @@ static int open_tree_scanner(lua_State *L) {
     }
     sc->open = 1;
     sc->max_files = (uint64_t)max_files;
+    sc->max_visited = sc->max_files <= UINT64_MAX / 2 ? sc->max_files * 2 : UINT64_MAX;
     sc->max_total_bytes = (uint64_t)max_total_bytes;
     return 1;
 }
@@ -390,8 +407,10 @@ typedef struct {
     int cur_fd;
     uint64_t cur_remaining;
     uint64_t files;
+    uint64_t visited;
     uint64_t bytes;
     uint64_t max_files;
+    uint64_t max_visited;
     uint64_t max_total_bytes;
     char prefix[256];
     int finalized;
@@ -425,6 +444,15 @@ static void writer_release(TarGzWriter *w) {
     w->out.cap = 0;
     w->out.read_pos = 0;
     w->closed = 1;
+}
+
+/* 必须在释放 w->archive 之前将 archive_error_string 拷贝到栈缓冲区，避免 UAF。 */
+static int writer_fail_archive(lua_State *L, TarGzWriter *w, const char *fallback) {
+    char errbuf[256];
+    const char *raw = w->archive ? archive_error_string(w->archive) : NULL;
+    snprintf(errbuf, sizeof(errbuf), "%s", (raw && *raw) ? raw : fallback);
+    writer_release(w);
+    return push_err_triplet(L, errbuf, "EIO");
 }
 
 static int writer_close(lua_State *L) {
@@ -463,11 +491,8 @@ static int writer_read_chunk(lua_State *L) {
             if (want == 0) {
                 close(w->cur_fd);
                 w->cur_fd = -1;
-                if (archive_write_finish_entry(w->archive) != ARCHIVE_OK) {
-                    const char *msg = archive_error_string(w->archive);
-                    writer_release(w);
-                    return push_err_triplet(L, msg ? msg : "归档条目结束失败", "EIO");
-                }
+                if (archive_write_finish_entry(w->archive) != ARCHIVE_OK)
+                    return writer_fail_archive(L, w, "归档条目结束失败");
                 continue;
             }
             ssize_t n = read(w->cur_fd, read_buf, want);
@@ -483,21 +508,15 @@ static int writer_read_chunk(lua_State *L) {
                 return push_err_triplet(L, "文件在导出过程中被截断", "CHANGED");
             }
             la_ssize_t written = archive_write_data(w->archive, read_buf, (size_t)n);
-            if (written < 0 || (size_t)written != (size_t)n) {
-                const char *msg = archive_error_string(w->archive);
-                writer_release(w);
-                return push_err_triplet(L, msg ? msg : "写入归档数据失败", "EIO");
-            }
+            if (written < 0 || (size_t)written != (size_t)n)
+                return writer_fail_archive(L, w, "写入归档数据失败");
             w->cur_remaining -= (uint64_t)n;
             input_processed += (size_t)n;
             if (w->cur_remaining == 0) {
                 close(w->cur_fd);
                 w->cur_fd = -1;
-                if (archive_write_finish_entry(w->archive) != ARCHIVE_OK) {
-                    const char *msg = archive_error_string(w->archive);
-                    writer_release(w);
-                    return push_err_triplet(L, msg ? msg : "归档条目结束失败", "EIO");
-                }
+                if (archive_write_finish_entry(w->archive) != ARCHIVE_OK)
+                    return writer_fail_archive(L, w, "归档条目结束失败");
             }
             continue;
         }
@@ -511,15 +530,17 @@ static int writer_read_chunk(lua_State *L) {
             return push_err_triplet(L, strerror(saved), archive_errno_code(saved));
         }
         if (rc == 0) {
-            if (archive_write_close(w->archive) != ARCHIVE_OK) {
-                const char *msg = archive_error_string(w->archive);
-                writer_release(w);
-                return push_err_triplet(L, msg ? msg : "归档收尾失败", "EIO");
-            }
+            if (archive_write_close(w->archive) != ARCHIVE_OK)
+                return writer_fail_archive(L, w, "归档收尾失败");
             archive_write_free(w->archive);
             w->archive = NULL;
             w->finalized = 1;
             break;
+        }
+        w->visited += 1;
+        if (w->visited > w->max_visited) {
+            writer_release(w);
+            return push_err_triplet(L, "导出目录包含过多条目", "TOO_MANY_FILES");
         }
         if (item.kind == WALK_ITEM_SKIP)
             continue;
@@ -529,6 +550,11 @@ static int writer_read_chunk(lua_State *L) {
             return push_err_triplet(L, "归档路径过长", "ENAMETOOLONG");
         }
         if (item.kind == WALK_ITEM_DIR) {
+            if (w->files >= w->max_files) {
+                writer_release(w);
+                return push_err_triplet(L, "导出文件与目录数量超过上限", "TOO_MANY_FILES");
+            }
+            w->files += 1;
             struct archive_entry *ae = archive_entry_new();
             if (!ae) {
                 writer_release(w);
@@ -541,16 +567,10 @@ static int writer_read_chunk(lua_State *L) {
             archive_entry_set_size(ae, 0);
             int hr = archive_write_header(w->archive, ae);
             archive_entry_free(ae);
-            if (hr != ARCHIVE_OK && hr != ARCHIVE_WARN) {
-                const char *msg = archive_error_string(w->archive);
-                writer_release(w);
-                return push_err_triplet(L, msg ? msg : "写入目录头失败", "EIO");
-            }
-            if (archive_write_finish_entry(w->archive) != ARCHIVE_OK) {
-                const char *msg = archive_error_string(w->archive);
-                writer_release(w);
-                return push_err_triplet(L, msg ? msg : "目录条目结束失败", "EIO");
-            }
+            if (hr != ARCHIVE_OK && hr != ARCHIVE_WARN)
+                return writer_fail_archive(L, w, "写入目录头失败");
+            if (archive_write_finish_entry(w->archive) != ARCHIVE_OK)
+                return writer_fail_archive(L, w, "目录条目结束失败");
             continue;
         }
         if (item.kind == WALK_ITEM_FILE) {
@@ -600,18 +620,13 @@ static int writer_read_chunk(lua_State *L) {
             int hr = archive_write_header(w->archive, ae);
             archive_entry_free(ae);
             if (hr != ARCHIVE_OK && hr != ARCHIVE_WARN) {
-                const char *msg = archive_error_string(w->archive);
                 close(fd);
-                writer_release(w);
-                return push_err_triplet(L, msg ? msg : "写入文件头失败", "EIO");
+                return writer_fail_archive(L, w, "写入文件头失败");
             }
             if (fsize == 0) {
                 close(fd);
-                if (archive_write_finish_entry(w->archive) != ARCHIVE_OK) {
-                    const char *msg = archive_error_string(w->archive);
-                    writer_release(w);
-                    return push_err_triplet(L, msg ? msg : "空文件条目结束失败", "EIO");
-                }
+                if (archive_write_finish_entry(w->archive) != ARCHIVE_OK)
+                    return writer_fail_archive(L, w, "空文件条目结束失败");
             } else {
                 w->cur_fd = fd;
                 w->cur_remaining = fsize;
@@ -699,12 +714,10 @@ static int open_tar_gz_writer(lua_State *L) {
         || archive_write_set_format_pax_restricted(w->archive) != ARCHIVE_OK
         || archive_write_set_bytes_per_block(w->archive, 16384) != ARCHIVE_OK
         || archive_write_set_bytes_in_last_block(w->archive, 1) != ARCHIVE_OK
-        || archive_write_open2(w->archive, w, NULL, mem_write_cb, NULL, NULL) != ARCHIVE_OK) {
-        const char *msg = w->archive ? archive_error_string(w->archive) : "无法初始化归档写入器";
-        writer_release(w);
-        return push_err_triplet(L, msg ? msg : "无法初始化归档写入器", "EIO");
-    }
+        || archive_write_open2(w->archive, w, NULL, mem_write_cb, NULL, NULL) != ARCHIVE_OK)
+        return writer_fail_archive(L, w, "无法初始化归档写入器");
     w->max_files = max_files;
+    w->max_visited = w->max_files <= UINT64_MAX / 2 ? w->max_files * 2 : UINT64_MAX;
     w->max_total_bytes = max_total_bytes;
     memcpy(w->prefix, prefix_buf, sizeof(w->prefix));
     w->closed = 0;

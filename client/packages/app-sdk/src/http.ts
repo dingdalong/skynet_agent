@@ -184,6 +184,7 @@ export const http = {
                 ? Math.min(begin.chunkBytes, DEFAULT_APPLE_UPLOAD_CHUNK_BYTES)
                 : DEFAULT_APPLE_UPLOAD_CHUNK_BYTES;
 
+        let committed: Record<string, Json>;
         try {
             let seq = 0;
             for (let offset = 0; offset < file.size; offset += chunkBytes) {
@@ -196,15 +197,12 @@ export const http = {
                 });
                 seq += 1;
             }
-            const committed = await request("http.uploadCommit", { uploadId });
-            return parseHttpResult<T>(
-                committed,
-                options.responseType ?? "json",
-            );
+            committed = await request("http.uploadCommit", { uploadId });
         } catch (error) {
             void request("http.uploadAbort", { uploadId }).catch(() => {});
             throw error;
         }
+        return parseHttpResult<T>(committed, options.responseType ?? "json");
     },
 
     async download(options: AppHttpDownloadOptions): Promise<{

@@ -233,6 +233,7 @@ end
 ---@param stream table
 local function abort_stream_local(stream)
     stream.aborted = true
+    stream.force_close = true
     cancel_timer(stream.total_timer)
     cancel_timer(stream.idle_timer)
     cancel_timer(stream.stall_timer)
@@ -240,7 +241,11 @@ local function abort_stream_local(stream)
     stream.idle_timer = nil
     stream.stall_timer = nil
     wake_backpressure(stream)
-    close_fd_once(stream)
+    -- 使用非让出 socket.shutdown（force_close）立即释放发送缓冲并唤醒阻塞读，避免阻塞 close_session_connections。
+    if not stream.fd_shutdown then
+        stream.fd_shutdown = true
+        pcall(socket.shutdown, stream.fd)
+    end
 end
 
 ---@param gateway gateway.Gateway
@@ -401,12 +406,14 @@ local function run_download(gateway, stream, target, download_meta)
     end
     lines[#lines + 1] = "connection: close\r\n\r\n"
     if not write_raw(fd, table.concat(lines)) then
+        stream.force_close = true
         return
     end
 
     local sent_bytes = 0
     while not stream.aborted and not gateway.closing do
         if socket.disconnected(fd) then
+            stream.force_close = true
             return
         end
         if paused then
@@ -414,16 +421,19 @@ local function run_download(gateway, stream, target, download_meta)
             skynet.wait(stream.wait_co)
             stream.wait_co = nil
             if stalled or stream.aborted or gateway.closing or socket.disconnected(fd) then
+                stream.force_close = true
                 return
             end
         end
         local code, res, app_err = rpc.call_timeout(RPC_TIMEOUT_TICKS, target.address, "http_read",
             target.key, target.generation, target.identity.username, stream.id)
         if stream.aborted or gateway.closing or socket.disconnected(fd) then
+            stream.force_close = true
             return
         end
         if code ~= error_code.succ or type(res) ~= "table" or res.error then
-            -- 下行流中途报错：直接返回由收尾逻辑关闭 socket 并通知 http_abort，绝不写 chunked 结束帧 0\r\n\r\n。
+            -- 下行流中途报错：强制断连并通知 http_abort，绝不写 chunked 结束帧 0\r\n\r\n。
+            stream.force_close = true
             log.failure("gateway.http_app", "http_read app=" .. target.app_id,
                 tostring(res and res.error or app_err or code))
             return
@@ -432,11 +442,13 @@ local function run_download(gateway, stream, target, download_meta)
         if type(chunk) == "string" and #chunk > 0 then
             if expected_length ~= nil then
                 if sent_bytes + #chunk > expected_length then
+                    stream.force_close = true
                     log.failure("gateway.http_app", "length_overflow app=" .. target.app_id,
                         string.format("sent=%d chunk=%d expected=%d", sent_bytes, #chunk, expected_length))
                     return
                 end
                 if not write_raw(fd, chunk) then
+                    stream.force_close = true
                     return
                 end
                 sent_bytes = sent_bytes + #chunk
@@ -444,18 +456,21 @@ local function run_download(gateway, stream, target, download_meta)
                 if not write_raw(fd, string.format("%x\r\n", #chunk))
                     or not write_raw(fd, chunk)
                     or not write_raw(fd, "\r\n") then
+                    stream.force_close = true
                     return
                 end
             end
         end
         if res.eof then
             if expected_length ~= nil and sent_bytes ~= expected_length then
+                stream.force_close = true
                 log.failure("gateway.http_app", "length_truncated app=" .. target.app_id,
                     string.format("sent=%d expected=%d", sent_bytes, expected_length))
                 return
             end
             if expected_length == nil then
                 if not write_raw(fd, "0\r\n\r\n") then
+                    stream.force_close = true
                     return
                 end
             end
@@ -463,6 +478,7 @@ local function run_download(gateway, stream, target, download_meta)
             return
         end
     end
+    stream.force_close = true
 end
 
 ---处理 /apps/<app_id>/<subpath> 通用应用流式 HTTP 请求（零具体应用逻辑）。
@@ -600,6 +616,7 @@ function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readby
         end
     end, debug.traceback)
     if not ok then
+        stream.force_close = true
         log.failure("gateway.http_app", "handle app=" .. app_id, err)
     end
 
@@ -625,6 +642,10 @@ function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readby
     pcall(socket.onclose, fd, nil)
     if not socket.invalid(fd) then
         pcall(socket.warning, fd, nil)
+    end
+    if stream.force_close and not stream.fd_shutdown then
+        stream.fd_shutdown = true
+        pcall(socket.shutdown, fd)
     end
     close_fd_once(stream)
 

@@ -15,6 +15,7 @@ import {
     Spinner,
     Text,
     VStack,
+    useToast,
 } from "@astryxdesign/core";
 import {
     ArrowDownTrayIcon,
@@ -31,6 +32,8 @@ import {
     type ProjectFileEntry,
 } from "./format";
 
+const MAX_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024;
+
 export interface FilePreviewDialogProps {
     projectId: string | null;
     file: ProjectFileEntry | null;
@@ -46,52 +49,71 @@ function ImageFilePreview({
     file: ProjectFileEntry;
     onClose: () => void;
 }) {
-    const previewPath = buildFileContentUrl(projectId, file.path, "preview");
+    const showToast = useToast();
+    const oversized = file.size_bytes > MAX_PREVIEW_IMAGE_BYTES;
+    const previewPath = oversized
+        ? null
+        : buildFileContentUrl(projectId, file.path, "preview");
     const downloadPath = buildFileContentUrl(projectId, file.path, "download");
     const { url, loading, error } = useAppAssetUrl(previewPath);
+    const [imgBroken, setImgBroken] = useState(false);
     const [downloadError, setDownloadError] = useState("");
+
+    useEffect(() => {
+        setImgBroken(false);
+    }, [file.path, url]);
 
     const triggerDownload = () => {
         setDownloadError("");
         void http
             .download({ path: downloadPath, filename: file.name })
             .catch((err) => {
-                setDownloadError(
-                    err instanceof Error ? err.message : "下载文件失败",
-                );
+                const message =
+                    err instanceof Error ? err.message : "下载文件失败";
+                setDownloadError(message);
+                showToast({
+                    uniqueID: "agent-file-download",
+                    body: message,
+                    type: "error",
+                });
             });
     };
 
-    if (url && !loading && !error) {
+    if (!oversized && url && !loading && !error && !imgBroken) {
         return (
-            <Lightbox
-                isOpen
-                onOpenChange={(open) => {
-                    if (!open) onClose();
-                }}
-                hasZoom
-                media={{
-                    src: url,
-                    alt: file.name,
-                    caption: (
-                        <HStack gap={2} vAlign="center" hAlign="between">
-                            <Text type="supporting" color="primary">
-                                {file.name}（
-                                {formatStorageBytes(file.size_bytes)}）
-                            </Text>
-                            <Button
-                                label="下载原图"
-                                size="sm"
-                                variant="secondary"
-                                icon={
-                                    <Icon icon={ArrowDownTrayIcon} size="sm" />
-                                }
-                                onClick={triggerDownload}
-                            />
-                        </HStack>
-                    ),
-                }}
-            />
+            <VStack gap={0} onErrorCapture={() => setImgBroken(true)}>
+                <Lightbox
+                    isOpen
+                    onOpenChange={(open) => {
+                        if (!open) onClose();
+                    }}
+                    hasZoom
+                    media={{
+                        src: url,
+                        alt: file.name,
+                        caption: (
+                            <HStack gap={2} vAlign="center" hAlign="between">
+                                <Text type="supporting" color="primary">
+                                    {file.name}（
+                                    {formatStorageBytes(file.size_bytes)}）
+                                </Text>
+                                <Button
+                                    label="下载原图"
+                                    size="sm"
+                                    variant="secondary"
+                                    icon={
+                                        <Icon
+                                            icon={ArrowDownTrayIcon}
+                                            size="sm"
+                                        />
+                                    }
+                                    onClick={triggerDownload}
+                                />
+                            </HStack>
+                        ),
+                    }}
+                />
+            </VStack>
         );
     }
 
@@ -130,6 +152,9 @@ function ImageFilePreview({
                                     title="无法在线预览该图片"
                                     description={
                                         downloadError ||
+                                        (oversized
+                                            ? "图片超过 5 MiB 在线预览上限，请下载查看。"
+                                            : undefined) ||
                                         error ||
                                         "图片过大或格式不受支持，请下载查看。"
                                     }
@@ -172,6 +197,7 @@ export function FilePreviewDialog({
     file,
     onClose,
 }: FilePreviewDialogProps) {
+    const showToast = useToast();
     const [loading, setLoading] = useState(false);
     const [textContent, setTextContent] = useState<string | null>(null);
     const [unsupportedMessage, setUnsupportedMessage] = useState<string | null>(
@@ -246,13 +272,14 @@ export function FilePreviewDialog({
     const downloadPath = buildFileContentUrl(projectId, file.path, "download");
     const triggerDownload = () => {
         setDownloading(true);
-        setErrorMessage(null);
         void http
             .download({ path: downloadPath, filename: file.name })
             .catch((err: unknown) => {
-                setErrorMessage(
-                    err instanceof Error ? err.message : "下载文件失败",
-                );
+                showToast({
+                    uniqueID: "agent-file-download",
+                    body: err instanceof Error ? err.message : "下载文件失败",
+                    type: "error",
+                });
             })
             .finally(() => setDownloading(false));
     };

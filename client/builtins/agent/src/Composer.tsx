@@ -135,7 +135,11 @@ export function Composer({
     const draftRef = useRef(draft);
     const draftAttachmentsRef = useRef(draftAttachments);
     const removedIdsRef = useRef<Set<string>>(new Set());
-    const awaitingSendSeqRef = useRef<number | null>(null);
+    const awaitingSendRef = useRef<{
+        seq: number;
+        ids: Set<string>;
+    } | null>(null);
+    const wasSendingRef = useRef(false);
     const scopeTokenRef = useRef(0);
     const projectIdRef = useRef(projectId);
 
@@ -185,7 +189,7 @@ export function Composer({
             };
             scopeTokenRef.current += 1;
             removedIdsRef.current.clear();
-            awaitingSendSeqRef.current = null;
+            awaitingSendRef.current = null;
             revokePreviewUrls(draftAttachmentsRef.current);
             setDraftAttachments([]);
             setAttachmentNotice(null);
@@ -193,19 +197,33 @@ export function Composer({
         }
     }, [projectId, state.selectedId]);
 
+    const sending = isSending(state, state.selectedId);
     const chatAcceptedSeq = state.chatAcceptedSeq ?? 0;
     useLayoutEffect(() => {
-        if (
-            awaitingSendSeqRef.current !== null &&
-            chatAcceptedSeq > awaitingSendSeqRef.current
-        ) {
-            awaitingSendSeqRef.current = null;
-            removedIdsRef.current.clear();
-            revokePreviewUrls(draftAttachmentsRef.current);
-            setDraftAttachments([]);
+        const awaiting = awaitingSendRef.current;
+        if (awaiting && chatAcceptedSeq > awaiting.seq) {
+            awaitingSendRef.current = null;
+            const submitted = draftAttachmentsRef.current.filter((item) =>
+                awaiting.ids.has(item.localId),
+            );
+            const remaining = draftAttachmentsRef.current.filter(
+                (item) => !awaiting.ids.has(item.localId),
+            );
+            revokePreviewUrls(submitted);
+            for (const id of awaiting.ids) {
+                removedIdsRef.current.delete(id);
+            }
+            if (remaining.length === 0) {
+                scopeTokenRef.current += 1;
+                removedIdsRef.current.clear();
+            }
+            setDraftAttachments(remaining);
             setAttachmentNotice(null);
+        } else if (awaiting && wasSendingRef.current && !sending) {
+            awaitingSendRef.current = null;
         }
-    }, [chatAcceptedSeq]);
+        wasSendingRef.current = sending;
+    }, [chatAcceptedSeq, sending]);
 
     const session = state.sessions[state.selectedId];
     const project = draftProject(state);
@@ -214,7 +232,6 @@ export function Composer({
     useLayoutEffect(() => {
         if (!missingProject) setProjectHint(false);
     }, [missingProject]);
-    const sending = isSending(state, state.selectedId);
     const active = !!session?.session.run_id;
     const currentQuestion = pendingQuestion(session);
     const queuedSteers = pendingSteers(session);
@@ -248,12 +265,11 @@ export function Composer({
     const hasErrorAttachment = draftAttachments.some(
         (item) => item.status === "error",
     );
-    const readyAttachments = draftAttachments
-        .filter(
-            (item): item is DraftAttachment & { uploaded: ChatAttachment } =>
-                item.status === "ready" && Boolean(item.uploaded),
-        )
-        .map((item) => item.uploaded);
+    const readyDraftAttachments = draftAttachments.filter(
+        (item): item is DraftAttachment & { uploaded: ChatAttachment } =>
+            item.status === "ready" && Boolean(item.uploaded),
+    );
+    const readyAttachments = readyDraftAttachments.map((item) => item.uploaded);
     const hasImageAttachment = draftAttachments.some(
         (item) => item.uploaded?.kind === "image" || item.isImage,
     );
@@ -277,17 +293,19 @@ export function Composer({
 
     const attachDisabledReason = active
         ? "任务运行中插话暂不支持携带附件"
-        : !online
-          ? "未连接服务器，暂不可上传附件"
-          : session?.read_only
-            ? "只读会话不可上传附件"
-            : session?.needs_workspace
-              ? "原项目目录不可用，请先重建项目目录"
-              : missingProject || !projectId
-                ? "请先选择或新建云端项目后再添加附件"
-                : draftAttachments.length >= MAX_CHAT_ATTACHMENTS
-                  ? `单条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 个附件`
-                  : undefined;
+        : sending
+          ? "正在发送消息，请稍候…"
+          : !online
+            ? "未连接服务器，暂不可上传附件"
+            : session?.read_only
+              ? "只读会话不可上传附件"
+              : session?.needs_workspace
+                ? "原项目目录不可用，请先重建项目目录"
+                : missingProject || !projectId
+                  ? "请先选择或新建云端项目后再添加附件"
+                  : draftAttachments.length >= MAX_CHAT_ATTACHMENTS
+                    ? `单条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 个附件`
+                    : undefined;
     const attachDisabled = Boolean(attachDisabledReason);
 
     useLayoutEffect(() => {
@@ -345,58 +363,65 @@ export function Composer({
                           type: "warning" as const,
                           message: `排队插话已达上限（${MAX_PENDING_STEERS} 条），请等待当前步骤完成后继续发送。`,
                       }
-                    : imageUnsupportedByModel
+                    : active && hasAttachments
                       ? {
                             type: "warning" as const,
                             message:
-                                "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件。",
+                                "任务运行中插话暂不支持携带附件，请先移除草稿附件后再发送。",
                         }
-                      : imageBytesExceeded
+                      : imageUnsupportedByModel
                         ? {
-                              type: "error" as const,
-                              message: "单条消息图片总大小不能超过 4 MiB。",
+                              type: "warning" as const,
+                              message:
+                                  "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件。",
                           }
-                        : hasErrorAttachment
+                        : imageBytesExceeded
                           ? {
                                 type: "error" as const,
-                                message: "存在上传失败的附件，请移除后再发送。",
+                                message: "单条消息图片总大小不能超过 4 MiB。",
                             }
-                          : hasUploadingAttachment
+                          : hasErrorAttachment
                             ? {
-                                  type: "warning" as const,
-                                  message: "正在上传附件，请稍候…",
+                                  type: "error" as const,
+                                  message:
+                                      "存在上传失败的附件，请移除后再发送。",
                               }
-                            : attachmentNotice
-                              ? attachmentNotice
-                              : missingProject &&
-                                  (projectHint || !!draft.trim())
-                                ? {
-                                      type: "warning" as const,
-                                      message: creating
-                                          ? "正在创建云端项目，请稍候…"
-                                          : "请先在上方选择或新建云端项目，再发送消息。",
-                                  }
-                                : draftBytes > maxMessageBytes
+                            : hasUploadingAttachment
+                              ? {
+                                    type: "warning" as const,
+                                    message: "正在上传附件，请稍候…",
+                                }
+                              : attachmentNotice
+                                ? attachmentNotice
+                                : missingProject &&
+                                    (projectHint || !!draft.trim())
                                   ? {
-                                        type: "error" as const,
-                                        message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                        type: "warning" as const,
+                                        message: creating
+                                            ? "正在创建云端项目，请稍候…"
+                                            : "请先在上方选择或新建云端项目，再发送消息。",
                                     }
-                                  : overflowNotice === "paste"
+                                  : draftBytes > maxMessageBytes
                                     ? {
-                                          type: "warning" as const,
-                                          message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
+                                          type: "error" as const,
+                                          message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                                       }
-                                    : overflowNotice === "clipped"
+                                    : overflowNotice === "paste"
                                       ? {
                                             type: "warning" as const,
-                                            message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                                            message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
                                         }
-                                      : draftBytes >= warningBytesThreshold
+                                      : overflowNotice === "clipped"
                                         ? {
                                               type: "warning" as const,
-                                              message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                              message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
                                           }
-                                        : undefined;
+                                        : draftBytes >= warningBytesThreshold
+                                          ? {
+                                                type: "warning" as const,
+                                                message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                            }
+                                          : undefined;
 
     const modelDisabledMessage = session?.read_only
         ? "只读会话不可切换模型"
@@ -633,8 +658,13 @@ export function Composer({
             setProjectHint(false);
             setOverflowNotice(null);
             setAttachmentNotice(null);
-            if (!active && readyAttachments.length > 0) {
-                awaitingSendSeqRef.current = chatAcceptedSeq;
+            if (!active && readyDraftAttachments.length > 0) {
+                awaitingSendRef.current = {
+                    seq: chatAcceptedSeq,
+                    ids: new Set(
+                        readyDraftAttachments.map((item) => item.localId),
+                    ),
+                };
                 void send("chat.send", {
                     target: state.selectedId,
                     text: draft,

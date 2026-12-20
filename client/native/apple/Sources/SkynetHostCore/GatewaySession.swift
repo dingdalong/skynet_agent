@@ -889,7 +889,7 @@ final class GatewaySession {
                         completion(.failure(failure("size", "应用响应体超过文本读取上限")))
                         return
                     }
-                    let text = String(data: payload, encoding: .utf8) ?? ""
+                    let text = String(decoding: payload, as: UTF8.self)
                     let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
                     completion(
                         .success([
@@ -937,7 +937,7 @@ final class GatewaySession {
                         completion(.failure(failure("size", "应用响应体超过文本读取上限")))
                         return
                     }
-                    let text = String(data: payload, encoding: .utf8) ?? ""
+                    let text = String(decoding: payload, as: UTF8.self)
                     let respType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
                     completion(
                         .success([

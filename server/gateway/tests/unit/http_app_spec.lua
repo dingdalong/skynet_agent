@@ -25,7 +25,7 @@ end
 describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与中途出错断连）", function()
     local scope, HttpAuth, HttpApp, AuthStore, AppRouter
     local gateway_stub, auth_store, app_router
-    local socket_writes, socket_closed, socket_warnings, socket_oncloses, socket_invalid_map
+    local socket_writes, socket_closed, socket_shutdowns, socket_warnings, socket_oncloses, socket_invalid_map
     local rpc_handler, rpc_calls, timers, db_calls, wait_calls, wake_calls
 
     local function make_token(ch)
@@ -80,7 +80,8 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
     end
 
     before_each(function()
-        socket_writes, socket_closed, socket_warnings, socket_oncloses, socket_invalid_map = {}, {}, {}, {}, {}
+        socket_writes, socket_closed, socket_shutdowns, socket_warnings, socket_oncloses, socket_invalid_map =
+            {}, {}, {}, {}, {}, {}
         rpc_calls, timers, db_calls, wait_calls, wake_calls = {}, {}, {}, {}, {}
         rpc_handler = nil
 
@@ -118,6 +119,10 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
                 end,
                 close = function(fd)
                     socket_closed[#socket_closed + 1] = fd
+                    socket_invalid_map[fd] = true
+                end,
+                shutdown = function(fd)
+                    socket_shutdowns[fd] = true
                     socket_invalid_map[fd] = true
                 end,
                 warning = function(fd, cb)
@@ -447,11 +452,13 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         ok, yielded = coroutine.resume(co2)
         assert.is_true(ok)
         assert.are.equal("wait", yielded)
-        -- 触发 30s stall timer（最后一个注册的 timer）
+        -- 触发 30s stall timer（最后一个注册的 timer）：使用非让出 socket.shutdown 立即释放发送缓冲
         timers[#timers].fn()
         assert.are.equal("dead", coroutine.status(co2))
         assert.is_true(aborted)
+        assert.is_true(socket_shutdowns[31])
         assert.is_nil(socket_writes[31]:find("0\r\n\r\n", 1, true))
+        assert.is_nil(socket_shutdowns[30])
     end)
 
     it("chunked 下行中途报错直接断连且绝不写结尾 0\\r\\n\\r\\n，并触发 http_abort", function()

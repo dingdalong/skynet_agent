@@ -217,7 +217,7 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 | ------------------------------------------------------ | ---------------------------------- |
 | `AgentSnapshotReq(cursor?)`                            | 按 192 KiB 真实编码预算分页返回用户设置、云端项目和会话摘要；未完时附带 `next_cursor` |
 | `AgentSessionHistoryReq(session_id, before?)` | 按时间从早到晚排列的一页消息 |
-| `AgentChatReq(session_id?, text, model_id?)`           | 接受确认和 `ChatSession`（运行中且无待答问题时自动转为 `steer` 排队） |
+| `AgentChatReq(session_id?, text, model_id?, attachment_paths?)` | 接受确认和 `ChatSession`（运行中且无待答问题时自动转为 `steer` 排队，运行中插话拒绝携带附件） |
 | `AgentQuestionAnswerReq(session_id, run_id, call_id, answers)` | 提交 `ask_user` 问答结果，唤醒当前任务并返回更新后的 `ChatSession` |
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
@@ -268,7 +268,7 @@ WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身�
 取消已结束任务幂等成功，不存在的会话返回失败；服务关闭时取消任务并等待上游资源释放。
 
 历史保留全部轮次，模型上下文保留已完成响应和已执行工具事实；流式中间片段不落盘，仅用于实时显示，终态（完成、取消或失败）一次落盘并保留已收到的思考与正文。
-最新可重试失败轮次由客户端以原提问文本新起一轮 `AgentChatReq`，保留原失败轮次历史并分配新的消息 ID 与 `run_id`，不做原位替换。用户身份保存在平台库。Agent 通过本节点的 `.database` 在专属库中保存 `app_settings`（管理员模型与存储上限配置）、`settings`（用户偏好与项目资料）、`sessions` 和 `history`，
+最新可重试失败轮次由客户端以原提问文本与原附件路径列表新起一轮 `AgentChatReq`，保留原失败轮次历史并分配新的消息 ID 与 `run_id`，不做原位替换。用户身份保存在平台库。Agent 通过本节点的 `.database` 在专属库中保存 `app_settings`（管理员模型与存储上限配置）、`settings`（用户偏好与项目资料）、`sessions` 和 `history`，
 登录恢复直接按 `user_id` 查询 `sessions` 元数据集合，展开会话时按需分页重放 `history`。首条提问包含会话格式版本，每条事件带独立版本。
 完整工具请求写入成功后才派发，结果写入成功后才继续调用模型。恢复时将缺少结果的请求标为执行中断，要求模型核查副作用。
 未知版本和上下文缺口会让受影响的会话只读，其余会话独立恢复。

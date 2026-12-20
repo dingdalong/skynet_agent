@@ -92,7 +92,7 @@ iOS 系统后台关闭本地 VM 与连接，回前台恢复服务器快照；这
 - 选定有效云端项目时，可从会话顶栏的「项目文件」按钮或侧栏项目菜单的「查看项目文件」打开项目文件抽屉（Astryx `Drawer` + `Breadcrumbs` + `Table` + `FileInput`），统一复用平台流式 HTTP 通道管理云端项目目录。
 - **列目录与整理**：`GET /files` 通过 `openat`/`fdopendir`（`O_NOFOLLOW`）按文件夹优先返回目录项（单层上限 `1000` 项并提示截断，符号链接灰显标识不可访问）；`POST /files/mkdir` 新建目录（重名返回 `409`）；`DELETE /files` 仅允许删除单文件或空目录（非空目录返回 `409`）。
 - **上传与重名体验**：项目文件上传（`POST /files/upload?scope=project`）保持原文件字节不变（不做聊天图片缩放，单文件上限 `50 MiB`，上传前在用户锁外执行软配额检查，预估超限返回 `413`）；选择或拖拽上传前先对照当前目录列表弹 Astryx `AlertDialog` 提示「覆盖 / 跳过」，服务端提交阶段保留 `409` 并发兜底。
-- **只读预览与下载**：`GET /files/content?mode=preview` 支持 `≤ 5 MiB` 的 PNG/JPEG/WebP/GIF 图片（通过 `Lightbox` 查看并支持下载原图）与 `≤ 256 KiB` 的 UTF-8 文本/代码（通过 Astryx `CodeBlock` 展示），二进制或超限文件返回 `415` 并提供一键下载；`mode=download` 与目录打包导出统一经浏览器原生流式下载，所有读取响应附带 `X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store` 与 `Content-Security-Policy: sandbox`。
+- **只读预览与下载**：`GET /files/content?mode=preview` 支持 `≤ 5 MiB` 的 PNG/JPEG/WebP/GIF 图片（通过 `Lightbox` 查看并支持下载原图）与 `≤ 256 KiB` 的 UTF-8 文本/代码（通过 Astryx `CodeBlock` 展示），二进制或超限文件返回 `415` 并提供一键下载；`mode=download` 与目录打包导出统一经宿主 `http.download` 流式下载（Web 走浏览器原生下载，macOS 走 `NSSavePanel`，iOS 走系统导出面板），所有读取响应附带 `X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store` 与 `Content-Security-Policy: sandbox`。
 - **非阻塞增量 `.tar.gz` 导出**：`GET /files/archive` 先在用户锁外按每批 `64` 项增量扫描目录（步间让出协程，超过 `10000` 个文件或 `256 MiB` 直接返回 `413`），再复用同一套描述符级 `O_NOFOLLOW` 遍历器通过 `libarchive` 在内存中增量压缩流式输出（跳过符号链接、FIFO、socket 与设备文件，不生成临时 `.tar.gz` 文件；每轮最多处理 `512 KiB` 输入或 `256 KiB` 输出或 `64` 条目录项即让出协程；导出中途报错或项目被删时立即中止流并由 Gateway 直接断开连接，绝不补写 chunked 结束块 `0\r\n\r\n`）。
 
 ## 验证

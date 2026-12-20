@@ -225,21 +225,28 @@ export class HostCore {
             state = { active: 0, waiters: [] };
             this.#httpQueues.set(appId, state);
         }
-        if (state.active >= 3) {
+        // 直接槽位移交：占槽或排队由同一轮同步记账，唤醒后直接接手槽位，避免微任务空窗插队或误删新队列。
+        if (state.active < 3) {
+            state.active += 1;
+        } else {
             await new Promise<void>((resolve) => {
                 state.waiters.push(resolve);
             });
         }
-        state.active += 1;
         try {
             return await task();
         } finally {
-            state.active -= 1;
             const next = state.waiters.shift();
             if (next) {
                 next();
-            } else if (state.active === 0) {
-                this.#httpQueues.delete(appId);
+            } else {
+                state.active -= 1;
+                if (
+                    state.active === 0 &&
+                    this.#httpQueues.get(appId) === state
+                ) {
+                    this.#httpQueues.delete(appId);
+                }
             }
         }
     }
@@ -1293,6 +1300,7 @@ export class HostCore {
                 const safeFilename =
                     rawName
                         .replace(/[/\\<>:"|?*\x00-\x1f\x7f]/g, "_")
+                        .trim()
                         .replace(/^\.+$/, "")
                         .slice(0, 200) || "download";
                 const downloadPath = this.gateway.appHttpDownloadPath(

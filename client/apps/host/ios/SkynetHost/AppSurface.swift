@@ -204,9 +204,9 @@ final class AppSurface: UIView, WKNavigationDelegate {
             return
         }
         if kind == "http.download" {
-            core.presentDownloadedFile = { [weak self] fileURL, _, done in
+            core.setDownloadPresenter { [weak self] fileURL, _, done in
                 DispatchQueue.main.async {
-                    guard let presenter = self?.window?.rootViewController else {
+                    guard let self, let presenter = self.window?.rootViewController else {
                         done(.failure(HostError("capability", "无法展示系统导出面板")))
                         return
                     }
@@ -214,12 +214,17 @@ final class AppSurface: UIView, WKNavigationDelegate {
                     while let presented = top.presentedViewController { top = presented }
                     let activity = UIActivityViewController(
                         activityItems: [fileURL], applicationActivities: nil)
-                    activity.popoverPresentationController?.sourceView = self
-                    activity.completionWithItemsHandler = { _, _, _, error in
+                    if let popover = activity.popoverPresentationController {
+                        popover.sourceView = self
+                        popover.sourceRect = CGRect(
+                            x: self.bounds.midX, y: self.bounds.midY, width: 1, height: 1)
+                        popover.permittedArrowDirections = []
+                    }
+                    activity.completionWithItemsHandler = { _, completed, _, error in
                         if let error {
                             done(.failure(error))
                         } else {
-                            done(.success(()))
+                            done(.success(completed))
                         }
                     }
                     top.present(activity, animated: true)

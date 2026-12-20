@@ -76,8 +76,29 @@ describe("agent_archive 增量预扫描与非阻塞 .tar.gz 写入器", function
             end
         end
         assert.is_true(steps >= 3)
-        assert.are.equal(140, final_res.files)
+        -- 140 个普通文件 + 1 个 many 目录 = 141 个有效归档条目（符号链接不计入归档条目但受访问上限约束）
+        assert.are.equal(141, final_res.files)
         assert.are.equal(1400, final_res.bytes)
+
+        -- 空目录风暴同样受 max_files 约束早停，防止绕过上限
+        local empty_flood = proj .. "/empty_flood"
+        assert(lfs.mkdir(empty_flood))
+        for i = 1, 20 do
+            assert(lfs.mkdir(string.format("%s/d-%02d", empty_flood, i)))
+        end
+        do
+            local scanner <close> = assert(archive.open_tree_scanner(proj, "empty_flood", 10, 1024 * 1024))
+            local hit_code
+            while true do
+                local st, _, code = scanner:step(64)
+                if not st then
+                    hit_code = code
+                    break
+                end
+                assert.is_false(st.done)
+            end
+            assert.are.equal("TOO_MANY_FILES", hit_code)
+        end
 
         -- 文件数超限早停
         do

@@ -14,6 +14,7 @@ local AppRouter = require("gateway.app_router")
 local log = require("log")
 local error_code = require("error_code")
 local config = require("etc.cfg").agent_gateway
+local crypto = require("helper.crypto")
 
 local MAX_IN_FLIGHT_PER_CONNECTION = 64
 local MAX_WRITE_BUFFER_KB = 16 * 1024
@@ -41,6 +42,7 @@ local MAX_WRITE_BUFFER_KB = 16 * 1024
 ---@field version string? Gateway 版本号
 ---@field next_connection_id integer
 ---@field next_http_stream_id integer
+---@field http_stream_nonce string
 ---@field handshakes table<integer, table> 正在读取 HTTP 请求头的 fd
 ---@field http_streams table<integer, table> 在途应用 HTTP 流
 ---@field http_stream_count integer 当前活跃应用 HTTP 流总数
@@ -66,6 +68,7 @@ function Gateway:ctor()
     self.version = nil
     self.next_connection_id = 0
     self.next_http_stream_id = 0
+    self.http_stream_nonce = crypto.random_hex(8)
     self.handshakes = {}
     self.http_streams = {}
     self.http_stream_count = 0
@@ -100,7 +103,7 @@ end
 
 function Gateway:_next_http_stream_id()
     self.next_http_stream_id = self.next_http_stream_id + 1
-    return "http-" .. tostring(self.next_http_stream_id)
+    return "http-" .. self.http_stream_nonce .. "-" .. tostring(self.next_http_stream_id)
 end
 
 ---@param username string

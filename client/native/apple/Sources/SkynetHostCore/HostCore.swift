@@ -20,7 +20,7 @@ public final class HostCore {
     private let credentials: CredentialStore
     var openExternalURL: ((URL) -> Bool)?
     public var chooseDownloadDestination: ((String, @escaping (URL?) -> Void) -> Void)?
-    public var presentDownloadedFile: ((URL, String, @escaping (Result<Void, Error>) -> Void) -> Void)?
+    private var presentDownloadedFile: ((URL, String, @escaping (Result<Bool, Error>) -> Void) -> Void)?
     private static let appHttpConcurrencyLimit = 3
     private static let appleUploadChunkBytes = 256 * 1024
     private static let maxStagedUploadsPerApp = 8
@@ -65,7 +65,11 @@ public final class HostCore {
             }
         }
     }
-    private var httpQueues: [String: (active: Int, waiters: [() -> Void])] = [:]
+    private final class AppHttpQueue {
+        var active = 0
+        var waiters: [(start: () -> Void, cancel: () -> Void)] = []
+    }
+    private var httpQueues: [String: AppHttpQueue] = [:]
     private var stagedUploads: [String: StagedUpload] = [:]
     private var suspended = false
     private var suspendedApps: [String] = []
@@ -291,11 +295,27 @@ public final class HostCore {
             finish(operation, .failure(failure("lease", "安装会话已结束")))
         }
         cleanupStagedUploads { _ in true }
+        let droppedQueues = Array(httpQueues.values)
         httpQueues.removeAll()
+        for q in droppedQueues {
+            let waiters = q.waiters
+            q.waiters.removeAll()
+            for waiter in waiters {
+                waiter.cancel()
+            }
+        }
         leases.removeAll()
         suspendedUser = nil
         suspendedApps.removeAll()
         account = nil
+    }
+
+    public func setDownloadPresenter(
+        _ presenter: ((URL, String, @escaping (Result<Bool, Error>) -> Void) -> Void)?
+    ) {
+        queue.async {
+            self.presentDownloadedFile = presenter
+        }
     }
 
     private func beginAccount(_ user: [String: Any]) throws {
@@ -351,8 +371,18 @@ public final class HostCore {
         queue.asyncAfter(deadline: .now() + Self.stagedUploadIdleSeconds, execute: item)
     }
 
-    private func enqueueAppHttp(_ appId: String, work: @escaping (@escaping () -> Void) -> Void) {
-        var state = httpQueues[appId] ?? (active: 0, waiters: [])
+    private func enqueueAppHttp(
+        _ appId: String,
+        onCancel: @escaping () -> Void,
+        work: @escaping (@escaping () -> Void) -> Void
+    ) {
+        let queueObj =
+            httpQueues[appId]
+            ?? {
+                let created = AppHttpQueue()
+                httpQueues[appId] = created
+                return created
+            }()
         let start: () -> Void = { [weak self] in
             var released = false
             let release: () -> Void = {
@@ -360,29 +390,25 @@ public final class HostCore {
                 self.queue.async {
                     guard !released else { return }
                     released = true
-                    guard var current = self.httpQueues[appId] else { return }
-                    current.active = max(0, current.active - 1)
-                    if !current.waiters.isEmpty {
-                        let next = current.waiters.removeFirst()
-                        current.active += 1
-                        self.httpQueues[appId] = current
-                        next()
-                    } else if current.active == 0 {
-                        self.httpQueues.removeValue(forKey: appId)
+                    guard self.httpQueues[appId] === queueObj else { return }
+                    if !queueObj.waiters.isEmpty {
+                        let next = queueObj.waiters.removeFirst()
+                        next.start()
                     } else {
-                        self.httpQueues[appId] = current
+                        queueObj.active = max(0, queueObj.active - 1)
+                        if queueObj.active == 0 {
+                            self.httpQueues.removeValue(forKey: appId)
+                        }
                     }
                 }
             }
             work(release)
         }
-        if state.active < Self.appHttpConcurrencyLimit {
-            state.active += 1
-            httpQueues[appId] = state
+        if queueObj.active < Self.appHttpConcurrencyLimit {
+            queueObj.active += 1
             start()
         } else {
-            state.waiters.append(start)
-            httpQueues[appId] = state
+            queueObj.waiters.append((start: start, cancel: onCancel))
         }
     }
 
@@ -410,7 +436,12 @@ public final class HostCore {
                 }
                 try self.require(appId, "gateway")
                 _ = try GatewaySession.validateAppHttpPath(appId: appId, rawPath: path)
-                self.enqueueAppHttp(appId) { [weak self] release in
+                self.enqueueAppHttp(
+                    appId,
+                    onCancel: {
+                        completion(.failure(failure("gateway", "账号会话已结束")))
+                    }
+                ) { [weak self] release in
                     guard let self else {
                         release()
                         completion(.failure(failure("host", "宿主已停止")))
@@ -507,7 +538,12 @@ public final class HostCore {
                     let body = input["body"] as? String
                     let headers = input["headers"] as? [String: Any]
                     _ = try GatewaySession.validateAppHttpPath(appId: appId, rawPath: path)
-                    self.enqueueAppHttp(appId) { [weak self] release in
+                    self.enqueueAppHttp(
+                        appId,
+                        onCancel: {
+                            reply(.failure(failure("gateway", "账号会话已结束")))
+                        }
+                    ) { [weak self] release in
                         guard let self else {
                             release()
                             reply(.failure(failure("host", "宿主已停止")))
@@ -592,7 +628,13 @@ public final class HostCore {
                     }
                     staged.cleanup(removeFile: false)
                     let tempURL = staged.tempURL
-                    self.enqueueAppHttp(appId) { [weak self] release in
+                    self.enqueueAppHttp(
+                        appId,
+                        onCancel: {
+                            try? FileManager.default.removeItem(at: tempURL)
+                            reply(.failure(failure("gateway", "账号会话已结束")))
+                        }
+                    ) { [weak self] release in
                         guard let self else {
                             try? FileManager.default.removeItem(at: tempURL)
                             release()
@@ -649,7 +691,12 @@ public final class HostCore {
                                     reply(.success(["cancelled": true]))
                                     return
                                 }
-                                self.enqueueAppHttp(appId) { [weak self] release in
+                                self.enqueueAppHttp(
+                                    appId,
+                                    onCancel: {
+                                        reply(.failure(failure("gateway", "账号会话已结束")))
+                                    }
+                                ) { [weak self] release in
                                     guard let self else {
                                         release()
                                         reply(.failure(failure("host", "宿主已停止")))
@@ -671,7 +718,13 @@ public final class HostCore {
                         let tempDir = FileManager.default.temporaryDirectory
                             .appendingPathComponent("skynet-dl-\(UUID().uuidString)", isDirectory: true)
                         let tempDest = tempDir.appendingPathComponent(filename)
-                        self.enqueueAppHttp(appId) { [weak self] release in
+                        self.enqueueAppHttp(
+                            appId,
+                            onCancel: {
+                                try? FileManager.default.removeItem(at: tempDir)
+                                reply(.failure(failure("gateway", "账号会话已结束")))
+                            }
+                        ) { [weak self] release in
                             guard let self else {
                                 try? FileManager.default.removeItem(at: tempDir)
                                 release()
@@ -696,8 +749,10 @@ public final class HostCore {
                                         self.queue.async {
                                             try? FileManager.default.removeItem(at: tempDir)
                                             switch presentResult {
-                                            case .success: reply(.success([:]))
-                                            case .failure(let error): reply(.failure(error))
+                                            case .success(let completed):
+                                                reply(.success(completed ? [:] : ["cancelled": true]))
+                                            case .failure(let error):
+                                                reply(.failure(error))
                                             }
                                         }
                                     }

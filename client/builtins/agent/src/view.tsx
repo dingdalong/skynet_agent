@@ -71,10 +71,7 @@ function Agent() {
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
-    const [filesTarget, setFilesTarget] = useState<{
-        projectId: string;
-        projectName: string;
-    } | null>(null);
+    const [filesProjectId, setFilesProjectId] = useState<string | null>(null);
     const [bridgeError, setBridgeError] = useState("");
     const wide = useMediaQuery("(min-width: 720px)");
     const shortViewport = useMediaQuery("(max-height: 240px)");
@@ -170,13 +167,34 @@ function Agent() {
     const selectSession = (sessionId: string) => {
         void send("session.select", { id: sessionId });
     };
-    const openProjectFiles = useCallback(
-        (projectId: string, projectName: string) => {
-            setFilesTarget({ projectId, projectName });
-            setFilesDrawerOpen(true);
-        },
-        [],
-    );
+    const openProjectFiles = useCallback((projectId: string) => {
+        setFilesProjectId(projectId);
+        setFilesDrawerOpen(true);
+    }, []);
+    const activeFilesProjectId =
+        filesProjectId ??
+        (state?.version === 1 ? activeProjectId(state, session) : "") ??
+        null;
+    const activeFilesProject = activeFilesProjectId
+        ? state?.projects?.find(
+              (item) => item.id === activeFilesProjectId && !item.removed,
+          )
+        : undefined;
+    useLayoutEffect(() => {
+        if (
+            filesDrawerOpen &&
+            state?.version === 1 &&
+            (!activeFilesProjectId || !activeFilesProject)
+        ) {
+            setFilesDrawerOpen(false);
+            setFilesProjectId(null);
+        }
+    }, [
+        activeFilesProject,
+        activeFilesProjectId,
+        filesDrawerOpen,
+        state?.version,
+    ]);
     usePaneToolbar(
         state?.version === 1
             ? [
@@ -358,7 +376,6 @@ function Agent() {
                                             onClick={() =>
                                                 openProjectFiles(
                                                     currentProjectId,
-                                                    currentProjectName,
                                                 )
                                             }
                                         />
@@ -633,10 +650,19 @@ function Agent() {
                 />
             )}
             <ProjectFilesDrawer
-                isOpen={filesDrawerOpen}
-                onOpenChange={setFilesDrawerOpen}
-                projectId={filesTarget?.projectId ?? currentProjectId ?? null}
-                projectName={filesTarget?.projectName ?? currentProjectName}
+                isOpen={filesDrawerOpen && Boolean(activeFilesProject)}
+                onOpenChange={(open) => {
+                    setFilesDrawerOpen(open);
+                    if (!open) setFilesProjectId(null);
+                }}
+                projectId={activeFilesProject?.id ?? null}
+                projectName={
+                    activeFilesProject?.display_name ||
+                    (activeFilesProjectId === currentProjectId
+                        ? currentProjectName
+                        : "") ||
+                    "云端项目"
+                }
                 online={online}
             />
             {connectionOpen && (

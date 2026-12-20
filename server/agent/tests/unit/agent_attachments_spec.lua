@@ -8,6 +8,26 @@ local enum = require("enum")
 local protobuf = require("helper.protobuf")
 local filesystem = require("agent_filesystem")
 
+local B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function test_base64_encode(bytes)
+    local out = {}
+    local len = #bytes
+    for i = 1, len, 3 do
+        local b1, b2, b3 = bytes:byte(i, i + 2)
+        local n = (b1 << 16) | ((b2 or 0) << 8) | (b3 or 0)
+        local c1 = ((n >> 18) & 0x3f) + 1
+        local c2 = ((n >> 12) & 0x3f) + 1
+        local c3 = ((n >> 6) & 0x3f) + 1
+        local c4 = (n & 0x3f) + 1
+        out[#out + 1] = B64_ALPHABET:sub(c1, c1)
+        out[#out + 1] = B64_ALPHABET:sub(c2, c2)
+        out[#out + 1] = b2 and B64_ALPHABET:sub(c3, c3) or "="
+        out[#out + 1] = b3 and B64_ALPHABET:sub(c4, c4) or "="
+    end
+    return table.concat(out)
+end
+
 protobuf.load("../../common/proto", "agent/schema.proto")
 
 local PNG_BYTES = "\137PNG\r\n\026\n" .. string.rep("P", 64)
@@ -138,6 +158,7 @@ describe("Agent 统一文件 HTTP 接口与锁外配额", function()
                 hexencode = function(value)
                     return (value:gsub(".", function(ch) return string.format("%02x", ch:byte()) end))
                 end,
+                base64encode = test_base64_encode,
             },
             ["rpc"] = {
                 send = function() return error_code.succ end,
@@ -419,6 +440,7 @@ describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一
                 hexencode = function(v)
                     return (v:gsub(".", function(c) return string.format("%02x", c:byte()) end))
                 end,
+                base64encode = test_base64_encode,
             },
             ["etc.cfg"] = {
                 agent = {

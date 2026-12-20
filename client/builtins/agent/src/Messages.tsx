@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
     Avatar,
     Badge,
@@ -452,6 +452,12 @@ function MessageImageAttachment({
         ? buildFileContentUrl(projectId, attachment.path, "preview")
         : null;
     const { url, loading, error } = useAppAssetUrl(previewPath);
+    const [imgBroken, setImgBroken] = useState(false);
+
+    useEffect(() => {
+        setImgBroken(false);
+    }, [url]);
+
     if (loading) {
         return (
             <Thumbnail
@@ -461,7 +467,7 @@ function MessageImageAttachment({
             />
         );
     }
-    if (!url || error) {
+    if (!url || error || imgBroken) {
         return (
             <Card
                 variant="muted"
@@ -483,12 +489,14 @@ function MessageImageAttachment({
         );
     }
     return (
-        <Thumbnail
-            src={url}
-            alt={attachment.name}
-            label={attachment.name}
-            onClick={() => onPreview(attachment, url)}
-        />
+        <VStack gap={0} onErrorCapture={() => setImgBroken(true)}>
+            <Thumbnail
+                src={url}
+                alt={attachment.name}
+                label={attachment.name}
+                onClick={() => onPreview(attachment, url)}
+            />
+        </VStack>
     );
 }
 

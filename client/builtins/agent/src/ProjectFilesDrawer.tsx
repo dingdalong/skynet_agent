@@ -66,6 +66,7 @@ interface FileTableRow extends Record<string, unknown> {
 interface PendingUploadConflict {
     readonly nonConflicts: File[];
     readonly conflicts: File[];
+    readonly blockedNames: string[];
 }
 
 export interface ProjectFilesDrawerProps {
@@ -109,6 +110,16 @@ export function ProjectFilesDrawer({
 
     const requestSeqRef = useRef(0);
     const lastProjectRef = useRef<string | null>(null);
+    const scopeRef = useRef({ isOpen, projectId, currentPath, online });
+    scopeRef.current = { isOpen, projectId, currentPath, online };
+
+    const isSameScope = useCallback(
+        (targetProjectId: string, targetPath: string) =>
+            scopeRef.current.isOpen &&
+            scopeRef.current.projectId === targetProjectId &&
+            scopeRef.current.currentPath === targetPath,
+        [],
+    );
 
     const loadDirectory = useCallback(
         async (targetProjectId: string, dirPath: string) => {
@@ -140,39 +151,69 @@ export function ProjectFilesDrawer({
     );
 
     useEffect(() => {
-        if (!isOpen || !projectId) return;
+        if (!isOpen || !projectId) {
+            requestSeqRef.current += 1;
+            setLoading(false);
+            setMkdirOpen(false);
+            setMkdirName("");
+            setMkdirError("");
+            setPendingConflict(null);
+            setDeleteTarget(null);
+            setPreviewFile(null);
+            return;
+        }
         if (lastProjectRef.current !== projectId) {
             lastProjectRef.current = projectId;
-            setCurrentPath("");
+            requestSeqRef.current += 1;
             setEntries([]);
             setTruncated(false);
             setNotice(null);
             setPreviewFile(null);
+            setMkdirOpen(false);
+            setMkdirName("");
+            setMkdirError("");
             setDeleteTarget(null);
             setPendingConflict(null);
-            if (online) {
-                void loadDirectory(projectId, "");
+            if (currentPath !== "") {
+                setCurrentPath("");
+                return;
             }
-            return;
         }
         if (online) {
             void loadDirectory(projectId, currentPath);
         }
     }, [currentPath, isOpen, loadDirectory, online, projectId]);
 
-    const navigateTo = useCallback((nextPath: string) => {
-        setNotice(null);
-        setCurrentPath(nextPath);
-    }, []);
+    const navigateTo = useCallback(
+        (nextPath: string) => {
+            if (!online) return;
+            setNotice(null);
+            setCurrentPath(nextPath);
+        },
+        [online],
+    );
 
     const executeUploads = useCallback(
-        async (items: Array<{ file: File; overwrite: boolean }>) => {
-            if (!projectId || !items.length) return;
+        async (
+            items: Array<{ file: File; overwrite: boolean }>,
+            blockedNames: string[] = [],
+        ) => {
+            if (!projectId || (!items.length && !blockedNames.length)) return;
+            const targetProjectId = projectId;
+            const targetPath = currentPath;
             setUploading(true);
             setNotice(null);
             let uploadedCount = 0;
-            const failures: string[] = [];
+            const failures: string[] = blockedNames.map(
+                (name) => `「${name}」与现有目录或符号链接重名，无法覆盖`,
+            );
             for (const { file, overwrite } of items) {
+                if (
+                    !scopeRef.current.isOpen ||
+                    scopeRef.current.projectId !== targetProjectId
+                ) {
+                    break;
+                }
                 if (file.size > MAX_PROJECT_UPLOAD_BYTES) {
                     failures.push(`「${file.name}」超过 50 MiB 上限`);
                     continue;
@@ -180,8 +221,8 @@ export function ProjectFilesDrawer({
                 try {
                     await http.upload({
                         path: buildProjectUploadUrl(
-                            projectId,
-                            currentPath,
+                            targetProjectId,
+                            targetPath,
                             file.name || "file",
                             overwrite,
                         ),
@@ -203,6 +244,7 @@ export function ProjectFilesDrawer({
                 }
             }
             setUploading(false);
+            if (!isSameScope(targetProjectId, targetPath)) return;
             if (failures.length > 0) {
                 setNotice({
                     status: uploadedCount > 0 ? "warning" : "error",
@@ -219,11 +261,11 @@ export function ProjectFilesDrawer({
                     description: `已上传 ${uploadedCount} 个文件到当前目录。`,
                 });
             }
-            if (online) {
-                await loadDirectory(projectId, currentPath);
+            if (scopeRef.current.online) {
+                await loadDirectory(targetProjectId, targetPath);
             }
         },
-        [currentPath, loadDirectory, online, projectId],
+        [currentPath, isSameScope, loadDirectory, projectId],
     );
 
     const handleSelectUploadFiles = useCallback(
@@ -231,23 +273,38 @@ export function ProjectFilesDrawer({
             if (!selected || !projectId || !online) return;
             const list = Array.isArray(selected) ? selected : [selected];
             if (!list.length) return;
-            // 前置重名检查：对照当前目录列表先提示「覆盖 / 跳过」，避免传完 50 MiB 才发现冲突。
-            const existingNames = new Set(entries.map((entry) => entry.name));
+            // 前置重名检查：对照当前目录列表区分同名普通文件（提示覆盖/跳过）与同名目录/符号链接（直接报错）。
+            const entryByName = new Map(
+                entries.map((entry) => [entry.name, entry]),
+            );
             const conflicts: File[] = [];
+            const blockedNames: string[] = [];
             const nonConflicts: File[] = [];
             for (const file of list) {
-                if (existingNames.has(file.name)) {
+                const existing = entryByName.get(file.name);
+                if (!existing) {
+                    nonConflicts.push(file);
+                } else if (existing.kind === "file") {
                     conflicts.push(file);
                 } else {
-                    nonConflicts.push(file);
+                    blockedNames.push(file.name);
                 }
             }
             if (conflicts.length > 0) {
-                setPendingConflict({ nonConflicts, conflicts });
+                setPendingConflict({ nonConflicts, conflicts, blockedNames });
+                return;
+            }
+            if (blockedNames.length > 0 && nonConflicts.length === 0) {
+                setNotice({
+                    status: "error",
+                    title: "存在同名目录或符号链接，无法覆盖",
+                    description: `请先更改文件名或移除同名项：${blockedNames.join("、")}`,
+                });
                 return;
             }
             void executeUploads(
                 nonConflicts.map((file) => ({ file, overwrite: false })),
+                blockedNames,
             );
         },
         [entries, executeUploads, online, projectId],
@@ -265,17 +322,20 @@ export function ProjectFilesDrawer({
                 overwrite: true,
             })),
         ];
+        const blockedNames = pendingConflict.blockedNames;
         setPendingConflict(null);
-        void executeUploads(plan);
+        void executeUploads(plan, blockedNames);
     };
 
     const handleResolveConflictSkip = () => {
         if (!pendingConflict) return;
         const remaining = pendingConflict.nonConflicts;
+        const blockedNames = pendingConflict.blockedNames;
         setPendingConflict(null);
-        if (remaining.length > 0) {
+        if (remaining.length > 0 || blockedNames.length > 0) {
             void executeUploads(
                 remaining.map((file) => ({ file, overwrite: false })),
+                blockedNames,
             );
         }
     };
@@ -293,19 +353,23 @@ export function ProjectFilesDrawer({
             setMkdirError("目录名称不能包含斜杠或为 . / ..");
             return;
         }
+        const targetProjectId = projectId;
+        const targetPath = currentPath;
         setMkdirBusy(true);
         setMkdirError("");
         try {
             await http.request({
                 method: "POST",
-                path: buildFileMkdirUrl(projectId),
-                body: { dir: currentPath, name: trimmed },
+                path: buildFileMkdirUrl(targetProjectId),
+                body: { dir: targetPath, name: trimmed },
             });
+            if (!isSameScope(targetProjectId, targetPath)) return;
             setMkdirOpen(false);
             setMkdirName("");
             setNotice(null);
-            await loadDirectory(projectId, currentPath);
+            await loadDirectory(targetProjectId, targetPath);
         } catch (err: unknown) {
+            if (!isSameScope(targetProjectId, targetPath)) return;
             setMkdirError(err instanceof Error ? err.message : "新建目录失败");
         } finally {
             setMkdirBusy(false);
@@ -314,17 +378,21 @@ export function ProjectFilesDrawer({
 
     const handleConfirmDelete = async () => {
         if (!projectId || !deleteTarget) return;
+        const targetProjectId = projectId;
+        const targetPath = currentPath;
         setDeleteBusy(true);
         const target = deleteTarget;
         try {
             await http.request({
                 method: "DELETE",
-                path: buildFileDeleteUrl(projectId, target.path),
+                path: buildFileDeleteUrl(targetProjectId, target.path),
             });
+            if (!isSameScope(targetProjectId, targetPath)) return;
             setDeleteTarget(null);
             setNotice(null);
-            await loadDirectory(projectId, currentPath);
+            await loadDirectory(targetProjectId, targetPath);
         } catch (err: unknown) {
+            if (!isSameScope(targetProjectId, targetPath)) return;
             setDeleteTarget(null);
             setNotice({
                 status: "error",
@@ -412,6 +480,7 @@ export function ProjectFilesDrawer({
                                 label={row.name}
                                 variant="ghost"
                                 size="sm"
+                                isDisabled={!online}
                                 icon={<Icon icon={FolderIcon} size="sm" />}
                                 onClick={() => navigateTo(row.path)}
                             />
@@ -423,6 +492,7 @@ export function ProjectFilesDrawer({
                                 label={row.name}
                                 variant="ghost"
                                 size="sm"
+                                isDisabled={!online}
                                 icon={
                                     <Icon icon={DocumentTextIcon} size="sm" />
                                 }
@@ -647,8 +717,16 @@ export function ProjectFilesDrawer({
                                     label="项目目录路径"
                                 >
                                     <BreadcrumbItem
-                                        isCurrent={pathSegments.length === 0}
-                                        onClick={() => navigateTo("")}
+                                        isCurrent={
+                                            !online || pathSegments.length === 0
+                                        }
+                                        onClick={() => {
+                                            if (
+                                                online &&
+                                                pathSegments.length > 0
+                                            )
+                                                navigateTo("");
+                                        }}
                                     >
                                         根目录
                                     </BreadcrumbItem>
@@ -661,9 +739,9 @@ export function ProjectFilesDrawer({
                                         return (
                                             <BreadcrumbItem
                                                 key={target}
-                                                isCurrent={isLast}
+                                                isCurrent={!online || isLast}
                                                 onClick={() => {
-                                                    if (!isLast)
+                                                    if (online && !isLast)
                                                         navigateTo(target);
                                                 }}
                                             >
@@ -672,6 +750,14 @@ export function ProjectFilesDrawer({
                                         );
                                     })}
                                 </Breadcrumbs>
+
+                                {!online && (
+                                    <Banner
+                                        status="warning"
+                                        title="当前未连接服务器"
+                                        description="连接恢复后可继续浏览、上传或管理项目文件。"
+                                    />
+                                )}
 
                                 <FileInput
                                     label="上传项目文件"

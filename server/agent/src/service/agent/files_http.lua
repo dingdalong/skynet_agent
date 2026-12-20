@@ -1,7 +1,6 @@
 local skynet = require("skynet")
 local cjson = require("cjson")
 local log = require("log")
-local Base64 = require("agent.base64")
 
 local MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 local MAX_ATTACHMENT_IMAGE_BYTES = 2 * 1024 * 1024
@@ -43,11 +42,8 @@ local FilesHttp = {
 ---@param bytes string
 ---@return string
 local function encode_base64(bytes)
-    local ok, crypt = pcall(require, "skynet.crypt")
-    if ok and type(crypt) == "table" and type(crypt.base64encode) == "function" then
-        return crypt.base64encode(bytes)
-    end
-    return Base64.encode(bytes)
+    local crypt = require("skynet.crypt")
+    return crypt.base64encode(bytes)
 end
 
 ---@return string
@@ -305,6 +301,9 @@ end
 ---@param app agent.App
 ---@param stream table
 local function register_stream(service, app, stream)
+    if service.http_streams[stream.id] then
+        abort_stream(service, service.http_streams[stream.id])
+    end
     stream.service = service
     stream.app = app
     stream.aborted = false
@@ -357,7 +356,6 @@ end
 ---@param query table<string, string>
 ---@return table
 local function open_upload(service, context, identity, stream_id, meta, query)
-    local filesystem = require("agent_filesystem")
     local Workspace = require("agent.workspace")
     local Projects = require("agent.projects")
     local Storage = require("agent.storage")
@@ -379,13 +377,13 @@ local function open_upload(service, context, identity, stream_id, meta, query)
         return json_error(413, "单文件上传不能超过 50 MiB")
     end
 
-    -- 阶段 1（短锁）：校验项目归属、准备附件顶层目录、快照全部项目路径列表用于锁外 du。
+    -- 阶段 1（短锁）：校验项目归属、解析目标路径、快照全部项目路径列表用于锁外 du（不提前写盘产生副作用）。
     local prep = service:_run_locked(identity.user_id, function()
         local app, err_status, err_msg = service:_ensure_app(context, identity)
         if not app then
             return { err = json_error(err_status or 503, err_msg or "应用服务暂不可用") }
         end
-        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        local ok_proj, _, item = pcall(Projects.by_id, app, project_id)
         if not ok_proj then
             return { err = json_error(404, "项目不存在或已删除") }
         end
@@ -393,11 +391,6 @@ local function open_upload(service, context, identity, stream_id, meta, query)
         local target_dir, target_name, display_name, create_only
         if scope == "attachment" then
             local safe_name = sanitize_attachment_name(query.filename)
-            local ok_dir, _, dir_code = filesystem.mkdir_in_root(project_root, "", ATTACHMENTS_DIR, { exist_ok = true })
-            if not ok_dir then
-                local st, msg = map_fs_error(dir_code)
-                return { err = json_error(st, msg) }
-            end
             local prefix = random_hex16()
             target_dir = ATTACHMENTS_DIR
             target_name = prefix .. "-" .. safe_name
@@ -860,7 +853,7 @@ local function open_archive(service, context, identity, stream_id, query)
         if rel_dir ~= "" then
             base_name = rel_dir:match("([^/]+)$") or "archive"
         else
-            base_name = sanitize_attachment_name(item.display_name or "project")
+            base_name = sanitize_attachment_name(item.display_name or item.cloud_project or "project")
         end
         local archive_filename = base_name .. ".tar.gz"
         register_stream(service, app, {
@@ -1026,9 +1019,9 @@ function FilesHttp.finish(service, stream_id)
             return json_error(404, "目标项目已删除或上传已中止")
         end
         if stream.file then
-            local ok_close = pcall(stream.file.close, stream.file)
+            local ok_call, closed = pcall(stream.file.close, stream.file)
             stream.file = nil
-            if not ok_close then
+            if not ok_call or not closed then
                 abort_stream(service, stream)
                 return json_error(500, "提交上传文件失败")
             end
@@ -1042,6 +1035,14 @@ function FilesHttp.finish(service, stream_id)
         if stream.scope == "attachment" and kind == "image" and stream.bytes > FilesHttp.MAX_ATTACHMENT_IMAGE_BYTES then
             abort_stream(service, stream)
             return json_error(413, "单张聊天图片不能超过 2 MiB")
+        end
+        if stream.scope == "attachment" then
+            local ok_dir, _, dir_code = filesystem.mkdir_in_root(project_root, "", ATTACHMENTS_DIR, { exist_ok = true })
+            if not ok_dir then
+                abort_stream(service, stream)
+                local st, msg = map_fs_error(dir_code)
+                return json_error(st, msg)
+            end
         end
         local ok_commit, _, fs_code = filesystem.commit_file(
             stream.tmp_path,
@@ -1111,7 +1112,9 @@ function FilesHttp.read(service, stream_id)
     stream.last_active = skynet.now()
     local prefix = stream.prefetched
     stream.prefetched = nil
-    local need = READ_CHUNK_BYTES - (prefix and #prefix or 0)
+    local prefix_len = prefix and #prefix or 0
+    local remaining = math.max(0, stream.total_size - stream.sent_bytes - prefix_len)
+    local need = math.min(READ_CHUNK_BYTES - prefix_len, remaining)
     local piece, read_err
     if need > 0 then
         piece, read_err = stream.reader:read(need)
