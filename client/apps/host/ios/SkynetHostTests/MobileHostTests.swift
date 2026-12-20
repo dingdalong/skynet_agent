@@ -75,6 +75,45 @@ final class MobileHostTests: XCTestCase {
         throw NSError(domain: "WorkspaceToolbar", code: 1)
     }
 
+    private func waitForStableViewport(_ web: WKWebView, size: CGSize) async throws {
+        let targetWidth = Int(size.width)
+        let targetHeight = Int(size.height)
+        let condition = """
+            (() => {
+                const vv = window.visualViewport;
+                return innerWidth === \(targetWidth)
+                    && innerHeight === \(targetHeight)
+                    && document.documentElement.clientWidth === \(targetWidth)
+                    && document.documentElement.clientHeight === \(targetHeight)
+                    && Math.round(vv?.width ?? innerWidth) === \(targetWidth)
+                    && Math.round(vv?.height ?? innerHeight) === \(targetHeight)
+                    && Math.abs((vv?.scale ?? 1) - 1) < 0.01;
+            })()
+            """
+        var stableFrames = 0
+        for _ in 0..<200 {
+            let ready = (try? await web.evaluateJavaScript(condition)) as? Bool == true
+            if ready && abs(web.scrollView.zoomScale - 1) < 0.01 {
+                stableFrames += 1
+                if stableFrames >= 3 { return }
+                await displayFrame()
+                try await Task.sleep(for: .milliseconds(30))
+                continue
+            }
+            stableFrames = 0
+            await displayFrame()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let diag =
+            (try? await web.evaluateJavaScript(
+                "`inner=${innerWidth}x${innerHeight} client=${document.documentElement.clientWidth}x${document.documentElement.clientHeight} scroll=${document.documentElement.scrollWidth} vv=${Math.round(visualViewport?.width ?? 0)}x${Math.round(visualViewport?.height ?? 0)}@${(visualViewport?.scale ?? 1).toFixed(2)}`"
+            )) as? String ?? "unknown"
+        XCTFail(
+            "WebKit viewport did not stabilize at \(targetWidth)x\(targetHeight): \(diag) zoom=\(web.scrollView.zoomScale)"
+        )
+        throw NSError(domain: "WorkspaceToolbar", code: 1)
+    }
+
     func testRetainedApplicationStaysHiddenAfterReturningHome() async throws {
         let core = HostServices.core
         try await login(core)
@@ -462,11 +501,7 @@ final class MobileHostTests: XCTestCase {
             web.setNeedsLayout()
             web.layoutIfNeeded()
             await displayFrame()
-            try await waitForWeb(
-                web,
-                "innerWidth === \(Int(size.width)) && innerHeight === \(Int(size.height))"
-            )
-            await displayFrame()
+            try await waitForStableViewport(web, size: size)
             let result =
                 try await web.evaluateJavaScript(
                     """
@@ -480,6 +515,7 @@ final class MobileHostTests: XCTestCase {
                         pane.scrollTop = pane.scrollHeight;
                         const composerRect = composer.getBoundingClientRect();
                         const paneRect = pane.getBoundingClientRect();
+                        const vv = window.visualViewport;
                         return {
                             coarse: matchMedia('(pointer:coarse)').matches,
                             enterPrevented: event.defaultPrevented,
@@ -487,7 +523,7 @@ final class MobileHostTests: XCTestCase {
                             scrollable: getComputedStyle(pane).overflowY === 'auto',
                             overflow: document.documentElement.scrollWidth > innerWidth,
                             inputReachable: composerRect.bottom <= innerHeight + 1,
-                            detail: `inner=${innerWidth}x${innerHeight} pane=${Math.round(paneRect.height)} composerBottom=${Math.round(composerRect.bottom)} composerHeight=${Math.round(composerRect.height)}`
+                            detail: `inner=${innerWidth}x${innerHeight} client=${document.documentElement.clientWidth}x${document.documentElement.clientHeight} scroll=${document.documentElement.scrollWidth} vv=${Math.round(vv?.width ?? 0)}x${Math.round(vv?.height ?? 0)}@${(vv?.scale ?? 1).toFixed(2)} pane=${Math.round(paneRect.height)} composerBottom=${Math.round(composerRect.bottom)} composerHeight=${Math.round(composerRect.height)}`
                         };
                     })()
                     """) as? [String: Any]

@@ -1500,12 +1500,13 @@ final class ProcessTests: XCTestCase {
                 }
             }
             let port = UInt16(bigEndian: boundAddr.sin_port)
+            let stopped = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .userInitiated).async {
                 let clientFd = Darwin.accept(listenFd, nil, nil)
                 guard clientFd >= 0 else { return }
                 defer { Darwin.close(clientFd) }
                 if mode == "stall" {
-                    Thread.sleep(forTimeInterval: 4.0)
+                    _ = stopped.wait(timeout: .now() + 10)
                     return
                 }
                 var headerBuf = Data()
@@ -1513,8 +1514,12 @@ final class ProcessTests: XCTestCase {
                 var bodyReceived = 0
                 let separator = Data("\r\n\r\n".utf8)
                 var headersDone = false
-                // 恒速 2 MiB/s 读取 8 MiB（总耗时约 4s，远超 timeoutIntervalForRequest=2s；
-                // macOS loopback 约 2 MiB 内核缓冲在尾部以同速约 1s 排空，不会误触发尾部等头超时）。
+                var bodyStartedAt: CFAbsoluteTime?
+                // 按墙钟字节速率（2 MiB/s）限速读取前 6 MiB（约 3.0s，远超 timeoutIntervalForRequest=2s，
+                // 且剩余 5 MiB 超过 macOS loopback autosndbufmax 4 MiB，保证整个限速阶段客户端持续写入）；
+                // 超过 6 MiB 后立即全速排空尾部并回包，避免受 recv 分片尺寸或内核发送缓冲影响触发尾部等头超时。
+                let throttledBytes = 6 * 1024 * 1024
+                let targetBytesPerSecond = 2.0 * 1024.0 * 1024.0
                 while !headersDone || bodyReceived < expectedBodyBytes {
                     let n = Darwin.recv(clientFd, &tmp, tmp.count, 0)
                     if n <= 0 { break }
@@ -1522,13 +1527,18 @@ final class ProcessTests: XCTestCase {
                         headerBuf.append(contentsOf: tmp[0..<n])
                         if let range = headerBuf.range(of: separator) {
                             headersDone = true
+                            bodyStartedAt = CFAbsoluteTimeGetCurrent()
                             bodyReceived += headerBuf.count - range.upperBound
                         }
                     } else {
                         bodyReceived += n
                     }
-                    if headersDone && bodyReceived < expectedBodyBytes {
-                        Thread.sleep(forTimeInterval: 0.031)
+                    if headersDone, let started = bodyStartedAt, bodyReceived < throttledBytes {
+                        let expectedElapsed = Double(bodyReceived) / targetBytesPerSecond
+                        let ahead = expectedElapsed - (CFAbsoluteTimeGetCurrent() - started)
+                        if ahead >= 0.01 {
+                            Thread.sleep(forTimeInterval: min(ahead, 0.05))
+                        }
                     }
                 }
                 let json = "{\"received\":\(bodyReceived)}"
@@ -1536,7 +1546,13 @@ final class ProcessTests: XCTestCase {
                     "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"
                 _ = resp.withCString { Darwin.send(clientFd, $0, strlen($0), 0) }
             }
-            return (port, { Darwin.close(listenFd) })
+            return (
+                port,
+                {
+                    stopped.signal()
+                    Darwin.close(listenFd)
+                }
+            )
         }
 
         let shortSession = GatewaySession(
@@ -1545,7 +1561,7 @@ final class ProcessTests: XCTestCase {
         ) { _ in }
         defer { shortSession.shutdown() }
 
-        let payloadBytes = 8 * 1024 * 1024
+        let payloadBytes = 11 * 1024 * 1024
         let uploadFile = directory.appendingPathComponent("throttled.bin")
         try Data(repeating: 0x5A, count: payloadBytes).write(to: uploadFile)
 

@@ -281,8 +281,9 @@ int main(int argc, char **argv) {
     close(err_fd);
     CHECK(done == 1 && code == 0 && !strcmp(output, "core-ok"));
     ar_close(process);
-    const char *graceful[] = {"/bin/bash", "-c",
-                              "trap 'sleep 0.08; exit 42' TERM; printf ready; while :; do sleep 0.02; done", NULL};
+    const char *graceful[] = {
+        "/bin/bash", "-c",
+        "trap 'sleep 0.04; exit 42' TERM; sleep 10 >/dev/null 2>&1 & printf ready; wait $!", NULL};
     process = ar_spawn(argv[1], root, graceful, env);
     CHECK(process);
     ar_take_fds(process, &out_fd, &err_fd);
