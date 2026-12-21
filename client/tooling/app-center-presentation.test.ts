@@ -16,6 +16,7 @@ import {
     installedStoreApps,
     missingRequiredSettings,
     serviceDisplayName,
+    servicePendingBadges,
     servicesEmptyState,
     serviceStatusMeta,
     shortImageId,
@@ -604,5 +605,98 @@ describe("app-center presentation helpers", () => {
             ],
         });
         expect(serviceStatusMeta(readyTestSettings).label).toBe("测试中");
+    });
+
+    it("deduplicates pending badges against the primary status label", () => {
+        const createPending = makeService({
+            app_id: "calc",
+            pending_create: {
+                request_id: "req-create",
+                name: "计算器",
+                applicant_user_id: "u1",
+                applicant_username: "user1",
+            },
+        });
+        expect(serviceStatusMeta(createPending).label).toBe("立项待审");
+        expect(
+            servicePendingBadges(
+                createPending,
+                serviceStatusMeta(createPending).label,
+            ),
+        ).toEqual([]);
+
+        const quotaPending = makeService({
+            app_id: "calc",
+            created: true,
+            pending_test_quota: {
+                request_id: "req-quota",
+                max_memory_mib: 1024,
+                allow_egress: true,
+                allow_volume: false,
+                applicant_user_id: "u1",
+                applicant_username: "user1",
+            },
+        });
+        expect(serviceStatusMeta(quotaPending).label).toBe("资源待审");
+        expect(
+            servicePendingBadges(
+                quotaPending,
+                serviceStatusMeta(quotaPending).label,
+            ),
+        ).toEqual([]);
+
+        const firstReleasePending = makeService({
+            app_id: "calc",
+            created: true,
+            test_slot: {
+                image: "calc:test",
+                image_id: "calc@sha256:1",
+                enabled: true,
+                instances: 1,
+            },
+            pending: {
+                request_id: "req-rel-1",
+                name: "计算器",
+                image: "calc:test",
+                image_id: "calc@sha256:1",
+                accepted: false,
+                reviewer: "",
+            },
+        });
+        expect(serviceStatusMeta(firstReleasePending).label).toBe("测试中");
+        expect(
+            servicePendingBadges(
+                firstReleasePending,
+                serviceStatusMeta(firstReleasePending).label,
+            ),
+        ).toEqual(["首次上架待审"]);
+
+        const updatePending = makeService({
+            app_id: "calc",
+            enabled: true,
+            approved: {
+                request_id: "req-rel-1",
+                name: "计算器",
+                image: "calc:1",
+                image_id: "calc@sha256:1",
+                accepted: true,
+                reviewer: "admin",
+            },
+            pending: {
+                request_id: "req-rel-2",
+                name: "计算器",
+                image: "calc:2",
+                image_id: "calc@sha256:2",
+                accepted: false,
+                reviewer: "",
+            },
+        });
+        expect(serviceStatusMeta(updatePending).label).toBe("运行中");
+        expect(
+            servicePendingBadges(
+                updatePending,
+                serviceStatusMeta(updatePending).label,
+            ),
+        ).toEqual(["更新待审"]);
     });
 });

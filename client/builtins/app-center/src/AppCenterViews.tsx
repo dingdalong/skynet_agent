@@ -28,6 +28,7 @@ import {
     formatMemoryMiB,
     missingRequiredSettings,
     serviceDisplayName,
+    servicePendingBadges,
     serviceStatusMeta,
     shortImageId,
     type StoreApp,
@@ -410,31 +411,17 @@ export function ServiceCard({
                                                     }
                                                 />
                                             )}
-                                            {service.pending_create && (
+                                            {servicePendingBadges(
+                                                service,
+                                                status.label,
+                                            ).map((label) => (
                                                 <Badge
+                                                    key={label}
                                                     variant="warning"
-                                                    label="立项待审"
+                                                    label={label}
                                                     style={{ flexShrink: 0 }}
                                                 />
-                                            )}
-                                            {service.pending_test_quota && (
-                                                <Badge
-                                                    variant="warning"
-                                                    label="资源待审"
-                                                    style={{ flexShrink: 0 }}
-                                                />
-                                            )}
-                                            {service.pending && (
-                                                <Badge
-                                                    variant="warning"
-                                                    label={
-                                                        service.approved
-                                                            ? "更新待审"
-                                                            : "首次上架待审"
-                                                    }
-                                                    style={{ flexShrink: 0 }}
-                                                />
-                                            )}
+                                            ))}
                                             {service.app_id ===
                                                 "app-center" && (
                                                 <Badge

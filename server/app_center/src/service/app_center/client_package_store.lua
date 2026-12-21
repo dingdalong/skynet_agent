@@ -114,6 +114,7 @@ function M.prune_app(root, id, keep)
             M.remove_tree(folder .. "/" .. item)
         end
     end
+    lfs.rmdir(folder)
 end
 
 function M.prune_all(root, documents)

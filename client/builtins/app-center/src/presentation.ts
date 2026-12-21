@@ -553,6 +553,19 @@ export function serviceStatusMeta(service: Service): ServiceStatusMeta {
     };
 }
 
+export function servicePendingBadges(
+    service: Service,
+    primaryLabel: string,
+): string[] {
+    const labels: string[] = [];
+    if (service.pending_create) labels.push("立项待审");
+    if (service.pending_test_quota) labels.push("资源待审");
+    if (service.pending) {
+        labels.push(service.approved ? "更新待审" : "首次上架待审");
+    }
+    return labels.filter((label) => label !== primaryLabel);
+}
+
 export function summarizeServices(services: Service[]): ServiceSummary {
     let running = 0;
     let pending = 0;
