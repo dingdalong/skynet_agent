@@ -137,13 +137,25 @@ export function DiscoverSkeletonList() {
     );
 }
 
-export function AppArtwork({ cover }: { cover?: string }) {
+export function AppArtwork({
+    cover,
+    alt = "",
+    label,
+    onPreview,
+}: {
+    cover?: string;
+    alt?: string;
+    label?: string;
+    onPreview?: () => void;
+}) {
     return (
-        <AspectRatio ratio={3 / 2} aria-hidden="true">
+        <AspectRatio ratio={3 / 2} aria-hidden={!onPreview ? true : undefined}>
             {cover ? (
                 <Thumbnail
                     src={cover}
-                    alt=""
+                    alt={alt}
+                    label={label}
+                    onClick={onPreview}
                     className="app-center-cover-thumb"
                     style={{ width: "100%", height: "100%", borderRadius: 0 }}
                 />

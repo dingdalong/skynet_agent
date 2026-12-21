@@ -51,9 +51,11 @@ import {
     defaultServiceScope,
     filterStoreApps,
     installedStoreApps,
+    LIST_PAGE_SIZE,
+    nextListVisibleLimit,
     serviceDisplayName,
+    serviceHeaderStatusMeta,
     serviceScopeLabel,
-    serviceStatusMeta,
     storeAction,
     type Directory,
     type Service,
@@ -93,6 +95,17 @@ function AppCenter() {
         installed: "",
         services: "",
     });
+    const [visibleLimits, setVisibleLimits] = useState<
+        Record<StorePage, number>
+    >({
+        explore: LIST_PAGE_SIZE,
+        installed: LIST_PAGE_SIZE,
+        services: LIST_PAGE_SIZE,
+    });
+    const [serviceDirty, setServiceDirty] = useState(false);
+    const [pendingLeave, setPendingLeave] = useState<{
+        run: () => void;
+    } | null>(null);
     const [directory, setDirectory] = useState<Directory>();
     const [loadError, setLoadError] = useState("");
     const [refreshing, setRefreshing] = useState(false);
@@ -114,8 +127,20 @@ function AppCenter() {
     const lastOpenedServiceIdRef = useRef<string | null>(null);
     const pendingReturnServiceRef = useRef<string | null>(null);
     const query = queries[page];
-    const setQuery = (value: string) =>
+    const setQuery = (value: string) => {
         setQueries((prev) => ({ ...prev, [page]: value }));
+        setVisibleLimits((prev) => ({ ...prev, [page]: LIST_PAGE_SIZE }));
+    };
+    const updateFilter = (next: ServiceFilter) => {
+        setFilter(next);
+        setVisibleLimits((prev) => ({ ...prev, services: LIST_PAGE_SIZE }));
+    };
+    const showMoreOn = (target: StorePage) => {
+        setVisibleLimits((prev) => ({
+            ...prev,
+            [target]: nextListVisibleLimit(prev[target]),
+        }));
+    };
     const administrator = directory?.administrator === true;
     const canInstall = snapshot?.capabilities?.installApplications === true;
     const distributor = snapshot?.apps.find(
@@ -212,14 +237,29 @@ function AppCenter() {
         if (id === "refresh") setReload((value) => value + 1);
     });
 
-    function navigate(next: StorePage, search?: string) {
+    function executeNavigate(next: StorePage, search?: string) {
         setPage(next);
         setSelected(undefined);
         setServiceId(undefined);
+        setServiceDirty(false);
         if (search !== undefined) {
             setQueries((prev) => ({ ...prev, [next]: search }));
+            setVisibleLimits((prev) => ({ ...prev, [next]: LIST_PAGE_SIZE }));
         }
         setFilter("all");
+    }
+
+    function requestLeaveServiceDetail(action: () => void) {
+        if (currentPage === "services" && detailService && serviceDirty) {
+            setDrawerOpen(false);
+            setPendingLeave({ run: action });
+            return;
+        }
+        action();
+    }
+
+    function navigate(next: StorePage, search?: string) {
+        requestLeaveServiceDetail(() => executeNavigate(next, search));
     }
 
     function openDetail(item: StoreApp) {
@@ -236,14 +276,18 @@ function AppCenter() {
     function openServiceDetail(service: Service, scope?: ServiceDetailScope) {
         savedServiceScrollRef.current = contentRef.current?.scrollTop ?? 0;
         lastOpenedServiceIdRef.current = service.app_id;
+        setServiceDirty(false);
         setServiceScope(defaultServiceScope(service, scope));
         setServiceId(service.app_id);
         if (contentRef.current) contentRef.current.scrollTop = 0;
     }
 
     function closeServiceDetail() {
-        pendingReturnServiceRef.current = lastOpenedServiceIdRef.current;
-        setServiceId(undefined);
+        requestLeaveServiceDetail(() => {
+            pendingReturnServiceRef.current = lastOpenedServiceIdRef.current;
+            setServiceDirty(false);
+            setServiceId(undefined);
+        });
     }
 
     useLayoutEffect(() => {
@@ -254,6 +298,14 @@ function AppCenter() {
             contentRef.current.scrollTop = savedScrollRef.current;
         }
         const scope = contentRef.current ?? document;
+        if (currentPage === "installed") {
+            const row = Array.from(
+                scope.querySelectorAll<HTMLElement>("[data-installed-app]"),
+            ).find((el) => el.dataset.installedApp === returnId);
+            const trigger = row?.querySelector<HTMLElement>("button");
+            trigger?.focus({ preventScroll: true });
+            return;
+        }
         const row = Array.from(
             scope.querySelectorAll<HTMLElement>("[data-discover-app]"),
         ).find((el) => el.dataset.discoverApp === returnId);
@@ -261,7 +313,7 @@ function AppCenter() {
             "button:not([data-discover-action])",
         );
         trigger?.focus({ preventScroll: true });
-    }, [visibleApp]);
+    }, [visibleApp, currentPage]);
 
     useLayoutEffect(() => {
         if (detailService || !pendingReturnServiceRef.current) return;
@@ -585,7 +637,7 @@ function AppCenter() {
         ? defaultServiceScope(detailService, serviceScope)
         : "production";
     const activeServiceStatus = detailService
-        ? serviceStatusMeta(detailService)
+        ? serviceHeaderStatusMeta(detailService, activeServiceScope)
         : null;
 
     return (
@@ -774,6 +826,7 @@ function AppCenter() {
                                     )}
                                 {visibleApp ? (
                                     <AppPage
+                                        key={visibleApp.appId}
                                         item={visibleApp}
                                         action={actionFor(visibleApp)}
                                         busy={busyId === visibleApp.appId}
@@ -805,6 +858,8 @@ function AppCenter() {
                                         query={query}
                                         updates={updates.length}
                                         busyId={busyId}
+                                        visibleLimit={visibleLimits.explore}
+                                        onShowMore={() => showMoreOn("explore")}
                                         actionFor={actionFor}
                                         onUpdates={() => navigate("installed")}
                                         onClear={() => setQuery("")}
@@ -824,6 +879,10 @@ function AppCenter() {
                                         totalCount={installed.length}
                                         query={query}
                                         busyId={busyId}
+                                        visibleLimit={visibleLimits.installed}
+                                        onShowMore={() =>
+                                            showMoreOn("installed")
+                                        }
                                         onClear={() => setQuery("")}
                                         onUpdate={install}
                                         onOpen={open}
@@ -847,6 +906,7 @@ function AppCenter() {
                                         onSaveSettings={saveSettings}
                                         onSaveTestSettings={saveTestSettings}
                                         onRequestRemove={removeService}
+                                        onDirtyChange={setServiceDirty}
                                     />
                                 ) : (
                                     <ServicesPage
@@ -854,9 +914,13 @@ function AppCenter() {
                                         administrator={administrator}
                                         query={query}
                                         filter={filter}
-                                        onFilter={setFilter}
+                                        onFilter={updateFilter}
                                         loading={!directory && !loadError}
                                         busyId={busyId}
+                                        visibleLimit={visibleLimits.services}
+                                        onShowMore={() =>
+                                            showMoreOn("services")
+                                        }
                                         onCreateApp={() => {
                                             setCreateError("");
                                             setCreatingApp(true);
@@ -869,7 +933,7 @@ function AppCenter() {
                                         onRemove={removeService}
                                         onClear={() => {
                                             setQuery("");
-                                            setFilter("all");
+                                            updateFilter("all");
                                         }}
                                     />
                                 )}
@@ -970,6 +1034,24 @@ function AppCenter() {
                         }
                     />
                 </Dialog>
+                {pendingLeave && (
+                    <AlertDialog
+                        isOpen
+                        title="放弃未保存的参数修改？"
+                        description="当前运行参数修改尚未保存，离开后将丢失这些改动。"
+                        actionLabel="放弃修改"
+                        cancelLabel="继续编辑"
+                        actionVariant="destructive"
+                        onOpenChange={(open) => {
+                            if (!open) setPendingLeave(null);
+                        }}
+                        onAction={() => {
+                            const action = pendingLeave.run;
+                            setPendingLeave(null);
+                            action();
+                        }}
+                    />
+                )}
                 {confirmation && (
                     <AlertDialog
                         isOpen

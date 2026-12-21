@@ -199,6 +199,7 @@ export function ServiceDetailPage({
     onSaveSettings,
     onSaveTestSettings,
     onRequestRemove,
+    onDirtyChange,
 }: {
     service: Service;
     scope: ServiceDetailScope;
@@ -226,6 +227,7 @@ export function ServiceDetailPage({
         settings: SettingInput[],
     ) => Promise<ActionOutcome>;
     onRequestRemove: (service: Service) => void;
+    onDirtyChange?: (dirty: boolean) => void;
 }) {
     const scopes = availableServiceScopes(service);
     const activeScope = defaultServiceScope(service, scope);
@@ -323,6 +325,23 @@ export function ServiceDetailPage({
 
     const pendingDefs = service.pending?.deploy?.settings ?? [];
     const pendingValidation = validateSettingDefs(pendingDefs);
+    const pendingInputs = buildSettingInputs(
+        pendingDefs,
+        service.settings ?? [],
+        pendingDrafts,
+    );
+    const hasDirtyChanges =
+        prodInputs.length > 0 ||
+        testInputs.length > 0 ||
+        pendingInputs.length > 0;
+    useEffect(() => {
+        onDirtyChange?.(hasDirtyChanges);
+    }, [hasDirtyChanges, onDirtyChange]);
+    useEffect(() => {
+        return () => {
+            onDirtyChange?.(false);
+        };
+    }, [onDirtyChange]);
     const pendingMissing = service.pending
         ? missingRequiredSettings(
               service.pending.deploy,
@@ -419,13 +438,7 @@ export function ServiceDetailPage({
                                 gap={2}
                                 wrap="wrap"
                             >
-                                <HStack gap={2} vAlign="center">
-                                    <Heading level={2}>正式服务</Heading>
-                                    <Badge
-                                        variant={status.badgeVariant}
-                                        label={status.label}
-                                    />
-                                </HStack>
+                                <Heading level={2}>运行状态</Heading>
                                 {administrator && (
                                     <HStack gap={2} vAlign="center" wrap="wrap">
                                         {service.can_set_enabled && (
@@ -463,24 +476,21 @@ export function ServiceDetailPage({
                                     </HStack>
                                 )}
                             </HStack>
-                            <MetadataList
-                                title="运行状态"
-                                data-selectable="true"
-                            >
-                                <MetadataListItem label="服务状态">
-                                    <HStack gap={1.5} vAlign="center">
-                                        <StatusDot
-                                            variant={status.dotVariant}
-                                            isPulsing={status.pulsing}
-                                            label={status.label}
-                                        />
-                                        <Text type="supporting">
-                                            {[status.label, status.description]
-                                                .filter(Boolean)
-                                                .join(" · ")}
-                                        </Text>
-                                    </HStack>
-                                </MetadataListItem>
+                            <MetadataList data-selectable="true">
+                                {status.description && (
+                                    <MetadataListItem label="状态说明">
+                                        <HStack gap={1.5} vAlign="center">
+                                            <StatusDot
+                                                variant={status.dotVariant}
+                                                isPulsing={status.pulsing}
+                                                label={status.label}
+                                            />
+                                            <Text type="supporting">
+                                                {status.description}
+                                            </Text>
+                                        </HStack>
+                                    </MetadataListItem>
+                                )}
                                 <MetadataListItem label="应用标识">
                                     <CopyableValue
                                         value={service.app_id}
@@ -531,13 +541,7 @@ export function ServiceDetailPage({
                                             prodInputs.length === 0 ||
                                             prodMissing.length > 0
                                         }
-                                        hasChanges={
-                                            Object.keys(prodDrafts).length >
-                                                0 ||
-                                            Object.values(prodClears).some(
-                                                Boolean,
-                                            )
-                                        }
+                                        hasChanges={prodInputs.length > 0}
                                         onChangeField={(key, value) => {
                                             setProdError("");
                                             setProdClears((prev) => ({
@@ -669,21 +673,7 @@ export function ServiceDetailPage({
                                 gap={2}
                                 wrap="wrap"
                             >
-                                <HStack gap={2} vAlign="center">
-                                    <Heading level={2}>隔离测试槽</Heading>
-                                    <Badge
-                                        variant={
-                                            service.test_slot.enabled
-                                                ? "success"
-                                                : "warning"
-                                        }
-                                        label={
-                                            service.test_slot.enabled
-                                                ? "运行中"
-                                                : "启动中/未就绪"
-                                        }
-                                    />
-                                </HStack>
+                                <Heading level={2}>运行概览</Heading>
                                 {(administrator || service.is_app_admin) && (
                                     <Button
                                         label="清理测试槽"
@@ -838,13 +828,7 @@ export function ServiceDetailPage({
                                             (testInputs.length === 0 &&
                                                 service.test_slot.enabled)
                                         }
-                                        hasChanges={
-                                            Object.keys(testDrafts).length >
-                                                0 ||
-                                            Object.values(testClears).some(
-                                                Boolean,
-                                            )
-                                        }
+                                        hasChanges={testInputs.length > 0}
                                         onChangeField={(key, value) => {
                                             setTestError("");
                                             setTestClears((prev) => ({

@@ -222,6 +222,15 @@ export function defaultServiceScope(
     return scopes[0] ?? "production";
 }
 
+export const LIST_PAGE_SIZE = 24;
+
+export function nextListVisibleLimit(
+    current: number,
+    step = LIST_PAGE_SIZE,
+): number {
+    return Math.max(LIST_PAGE_SIZE, current) + step;
+}
+
 export function serviceScopeLabel(scope: ServiceDetailScope): string {
     switch (scope) {
         case "production":
@@ -664,6 +673,25 @@ export function addedGrants(client: ClientPackage, installed?: AppSummary) {
             (value) => !installed?.networkOrigins.includes(value),
         ),
     };
+}
+
+export function serviceHeaderStatusMeta(
+    service: Service,
+    scope: ServiceDetailScope,
+): {
+    label: string;
+    badgeVariant: "error" | "warning" | "success" | "neutral";
+} {
+    if (scope === "test" && service.test_slot) {
+        return service.test_slot.enabled
+            ? { label: "运行中", badgeVariant: "success" }
+            : { label: "启动中/未就绪", badgeVariant: "warning" };
+    }
+    if (scope === "pending") {
+        return { label: "待审批", badgeVariant: "warning" };
+    }
+    const status = serviceStatusMeta(service);
+    return { label: status.label, badgeVariant: status.badgeVariant };
 }
 
 export function serviceStatusMeta(service: Service): ServiceStatusMeta {

@@ -1,5 +1,12 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { AppSummary } from "@skynet/contracts";
+import { AppPage } from "../builtins/app-center/src/AppPage";
+import { DiscoverPage } from "../builtins/app-center/src/DiscoverPage";
+import { InstalledPage } from "../builtins/app-center/src/InstalledPage";
+import { ServiceDetailPage } from "../builtins/app-center/src/ServiceDetailPage";
+import { ServicesPage } from "../builtins/app-center/src/ServicesPage";
 import {
     addedGrants,
     availableServiceScopes,
@@ -18,10 +25,13 @@ import {
     hasPendingMissingRequired,
     installedEmptyState,
     installedStoreApps,
+    LIST_PAGE_SIZE,
     missingRequiredSettings,
+    nextListVisibleLimit,
     pendingNeedsInspect,
     productionSaveActionMeta,
     serviceDisplayName,
+    serviceHeaderStatusMeta,
     servicePendingBadges,
     serviceScopeLabel,
     servicesEmptyState,
@@ -34,6 +44,7 @@ import {
     validateSettingDefs,
     type Directory,
     type Service,
+    type StoreApp,
 } from "../builtins/app-center/src/presentation";
 
 const localApps: AppSummary[] = [
@@ -1009,5 +1020,240 @@ describe("app-center presentation helpers", () => {
         expect(testSaveActionMeta({ enabled: false })).toMatchObject({
             buttonLabel: "保存并启动测试槽",
         });
+    });
+
+    it("renders AppPage without duplicate description and places permissions before cover preview", () => {
+        const desc = "连接 Gateway，与 Agent 对话并协作处理任务。";
+        const item: StoreApp = {
+            key: "agent",
+            appId: "agent",
+            name: "Agent",
+            version: "1.19.1",
+            online: true,
+            listed: true,
+            foreign: false,
+            cover: "./covers/agent.webp",
+            client: {
+                version: "1.13.8",
+                build: "abc1234",
+                description: desc,
+                digest: "abc",
+                size: 2400000,
+                permissions: ["gateway", "user.identity"],
+                network_origins: [],
+            },
+        };
+        const html = renderToStaticMarkup(
+            createElement(AppPage, {
+                item,
+                action: "open",
+                busy: false,
+                onAction: () => {},
+                onOpen: () => {},
+            }),
+        );
+        expect(html.split(desc).length - 1).toBe(1);
+        expect(html).not.toContain(">简介<");
+        const permissionsIndex = html.indexOf("权限与隐私");
+        const metadataIndex = html.indexOf("应用标识");
+        const previewIndex = html.indexOf("预览图");
+        expect(permissionsIndex).toBeGreaterThan(0);
+        expect(metadataIndex).toBeGreaterThan(permissionsIndex);
+        expect(previewIndex).toBeGreaterThan(metadataIndex);
+    });
+
+    it("avoids duplicate scope/status headers in ServiceDetailPage and matches header status to scope", () => {
+        const runningService = makeService({
+            app_id: "agent",
+            enabled: true,
+            desired: true,
+            instances: 2,
+            approved: {
+                request_id: "r1",
+                name: "Agent",
+                image: "skynet/agent:1.19",
+                image_id: "sha256:1234",
+                accepted: true,
+                reviewer: "admin",
+                deploy: {
+                    memory_mib: 512,
+                    egress: false,
+                    settings: [
+                        {
+                            key: "APP_INSTANCES",
+                            title: "实例数",
+                            default_value: "2",
+                        },
+                    ],
+                },
+            },
+            test_slot: {
+                image: "skynet/agent:test",
+                image_id: "sha256:test",
+                enabled: false,
+                instances: 0,
+            },
+            pending: {
+                request_id: "r2",
+                name: "Agent",
+                image: "skynet/agent:1.20",
+                image_id: "sha256:5678",
+                accepted: false,
+                reviewer: "",
+            },
+        });
+        expect(serviceHeaderStatusMeta(runningService, "production")).toEqual({
+            label: "运行中",
+            badgeVariant: "success",
+        });
+        expect(serviceHeaderStatusMeta(runningService, "test")).toEqual({
+            label: "启动中/未就绪",
+            badgeVariant: "warning",
+        });
+        expect(serviceHeaderStatusMeta(runningService, "pending")).toEqual({
+            label: "待审批",
+            badgeVariant: "warning",
+        });
+
+        const html = renderToStaticMarkup(
+            createElement(ServiceDetailPage, {
+                service: runningService,
+                scope: "production",
+                onScopeChange: () => {},
+                administrator: true,
+                iosPlatform: false,
+                busy: false,
+                onToggleEnabled: () => {},
+                onReview: async () => ({ ok: true }),
+                onReviewCreate: () => {},
+                onReviewTestQuota: () => {},
+                onOpenTest: () => {},
+                onRemoveTest: () => {},
+                onSaveSettings: async () => ({ ok: true }),
+                onSaveTestSettings: async () => ({ ok: true }),
+                onRequestRemove: () => {},
+            }),
+        );
+        // Header owns the scope title and status badge; production card shows actions and runtime data directly.
+        expect(html).not.toContain(">服务状态<");
+        expect(html).toContain(">运行状态<");
+        expect(html).not.toContain("正式服务</h2>");
+        expect(html).toContain("运行参数");
+    });
+
+    it("preserves controlled pagination counts across 24, 25, and 49 items for Discover, Installed, and Services", () => {
+        expect(LIST_PAGE_SIZE).toBe(24);
+        expect(nextListVisibleLimit(24)).toBe(48);
+        expect(nextListVisibleLimit(48)).toBe(72);
+
+        const makeApps = (count: number): StoreApp[] =>
+            Array.from({ length: count }, (_, idx) => {
+                const n = idx + 1;
+                const appId = `app-${String(n).padStart(2, "0")}`;
+                return {
+                    key: appId,
+                    appId,
+                    name: `应用 ${n}`,
+                    online: true,
+                    listed: true,
+                    foreign: false,
+                    localApp: {
+                        id: appId,
+                        name: `应用 ${n}`,
+                        version: "1.0.0",
+                        source: "catalog",
+                        size: 1024,
+                        pid: 0,
+                        networkOrigins: [],
+                        permissions: [],
+                        status: "stopped",
+                        actions: {},
+                    },
+                };
+            });
+
+        const makeServices = (count: number): Service[] =>
+            Array.from({ length: count }, (_, idx) =>
+                makeService({
+                    app_id: `svc-${String(idx + 1).padStart(2, "0")}`,
+                    enabled: true,
+                    desired: true,
+                    instances: 1,
+                }),
+            );
+
+        for (const [total, limit, expectedVisible, hasMore] of [
+            [24, 24, 24, false],
+            [25, 24, 24, true],
+            [25, 48, 25, false],
+            [49, 48, 48, true],
+            [49, 72, 49, false],
+        ] as const) {
+            const apps = makeApps(total);
+            const discoverHtml = renderToStaticMarkup(
+                createElement(DiscoverPage, {
+                    items: apps,
+                    loading: false,
+                    query: "",
+                    updates: 0,
+                    visibleLimit: limit,
+                    onShowMore: () => {},
+                    actionFor: () => "open" as const,
+                    onUpdates: () => {},
+                    onClear: () => {},
+                    onSelect: () => {},
+                    onAction: () => {},
+                }),
+            );
+            expect(
+                discoverHtml.match(/data-discover-app="/g)?.length ?? 0,
+            ).toBe(expectedVisible);
+            expect(discoverHtml.includes("显示更多")).toBe(hasMore);
+
+            const installedHtml = renderToStaticMarkup(
+                createElement(InstalledPage, {
+                    items: apps,
+                    updates: [],
+                    totalCount: total,
+                    query: "",
+                    visibleLimit: limit,
+                    onShowMore: () => {},
+                    onClear: () => {},
+                    onUpdate: () => {},
+                    onOpen: () => {},
+                    onDetails: () => {},
+                    onRemove: () => {},
+                }),
+            );
+            expect(
+                installedHtml.match(/data-installed-app="/g)?.length ?? 0,
+            ).toBe(expectedVisible);
+            expect(installedHtml.includes("显示更多")).toBe(hasMore);
+
+            const servicesHtml = renderToStaticMarkup(
+                createElement(ServicesPage, {
+                    services: makeServices(total),
+                    administrator: true,
+                    query: "",
+                    loading: false,
+                    filter: "all",
+                    onFilter: () => {},
+                    visibleLimit: limit,
+                    onShowMore: () => {},
+                    onCreateApp: () => {},
+                    onInspect: () => {},
+                    onToggle: () => {},
+                    onReview: () => {},
+                    onReviewCreate: () => {},
+                    onReviewTestQuota: () => {},
+                    onRemove: () => {},
+                    onClear: () => {},
+                }),
+            );
+            expect(servicesHtml.match(/data-service-id="/g)?.length ?? 0).toBe(
+                expectedVisible,
+            );
+            expect(servicesHtml.includes("显示更多")).toBe(hasMore);
+        }
     });
 });

@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import {
     Button,
     EmptyState,
@@ -19,10 +18,9 @@ import { AppMoreMenu, StoreActionButton } from "./AppPage";
 import {
     formatUpdateTransition,
     installedEmptyState,
+    LIST_PAGE_SIZE,
     type StoreApp,
 } from "./presentation";
-
-const PAGE_SIZE = 24;
 
 export function InstalledPage({
     items,
@@ -30,6 +28,8 @@ export function InstalledPage({
     totalCount,
     query,
     busyId,
+    visibleLimit = LIST_PAGE_SIZE,
+    onShowMore,
     onClear,
     onUpdate,
     onOpen,
@@ -41,16 +41,14 @@ export function InstalledPage({
     totalCount: number;
     query: string;
     busyId?: string;
+    visibleLimit?: number;
+    onShowMore?: () => void;
     onClear: () => void;
     onUpdate: (item: StoreApp) => void;
     onOpen: (item: StoreApp) => void;
     onDetails: (item: StoreApp) => void;
     onRemove: (item: StoreApp) => void;
 }) {
-    const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
-    useEffect(() => {
-        setVisibleLimit(PAGE_SIZE);
-    }, [query]);
     const visibleItems = items.slice(0, visibleLimit);
     const remaining = items.length - visibleItems.length;
     const empty = installedEmptyState(totalCount, query);
@@ -118,6 +116,7 @@ export function InstalledPage({
                             return (
                                 <ListItem
                                     key={item.appId}
+                                    data-installed-app={item.appId}
                                     label={
                                         <Text maxLines={1}>{local.name}</Text>
                                     }
@@ -178,15 +177,13 @@ export function InstalledPage({
                             );
                         })}
                     </List>
-                    {remaining > 0 && (
+                    {remaining > 0 && onShowMore && (
                         <HStack hAlign="center" width="100%">
                             <Button
                                 label={`显示更多（剩余 ${remaining.toLocaleString("zh-CN")} 项）`}
                                 size="sm"
                                 variant="secondary"
-                                onClick={() =>
-                                    setVisibleLimit((n) => n + PAGE_SIZE)
-                                }
+                                onClick={onShowMore}
                             />
                         </HStack>
                     )}

@@ -1,13 +1,11 @@
-import { useEffect, useState } from "react";
 import { Banner, Button, EmptyState, HStack, VStack } from "@astryxdesign/core";
 import { DiscoverAppList, DiscoverSkeletonList } from "./AppCenterViews";
 import {
     discoverEmptyState,
+    LIST_PAGE_SIZE,
     type StoreAction,
     type StoreApp,
 } from "./presentation";
-
-const PAGE_SIZE = 24;
 
 export function DiscoverPage({
     items,
@@ -15,6 +13,8 @@ export function DiscoverPage({
     query,
     updates,
     busyId,
+    visibleLimit = LIST_PAGE_SIZE,
+    onShowMore,
     actionFor,
     onUpdates,
     onClear,
@@ -26,16 +26,14 @@ export function DiscoverPage({
     query: string;
     updates: number;
     busyId?: string;
+    visibleLimit?: number;
+    onShowMore?: () => void;
     actionFor: (item: StoreApp) => StoreAction;
     onUpdates: () => void;
     onClear: () => void;
     onSelect: (item: StoreApp) => void;
     onAction: (item: StoreApp) => void;
 }) {
-    const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
-    useEffect(() => {
-        setVisibleLimit(PAGE_SIZE);
-    }, [query]);
     const visibleItems = items.slice(0, visibleLimit);
     const remaining = items.length - visibleItems.length;
 
@@ -66,15 +64,13 @@ export function DiscoverPage({
                         onSelect={onSelect}
                         onAction={onAction}
                     />
-                    {remaining > 0 && (
+                    {remaining > 0 && onShowMore && (
                         <HStack hAlign="center" width="100%">
                             <Button
                                 label={`显示更多（剩余 ${remaining.toLocaleString("zh-CN")} 项）`}
                                 size="sm"
                                 variant="secondary"
-                                onClick={() =>
-                                    setVisibleLimit((n) => n + PAGE_SIZE)
-                                }
+                                onClick={onShowMore}
                             />
                         </HStack>
                     )}

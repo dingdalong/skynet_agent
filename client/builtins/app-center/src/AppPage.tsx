@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
     Button,
     Card,
@@ -6,6 +7,7 @@ import {
     HStack,
     Icon,
     IconButton,
+    Lightbox,
     List,
     ListItem,
     MetadataList,
@@ -128,6 +130,7 @@ export function AppPage({
     onRemove?: () => void;
     onService?: () => void;
 }) {
+    const [previewOpen, setPreviewOpen] = useState(false);
     const local = item.localApp;
     const pkg = item.client;
     const permissions = pkg?.permissions ?? local?.permissions ?? [];
@@ -165,6 +168,7 @@ export function AppPage({
                         </Heading>
                         <Text
                             color="secondary"
+                            data-selectable="true"
                             style={{ overflowWrap: "anywhere" }}
                         >
                             {description || "暂无简介"}
@@ -198,11 +202,6 @@ export function AppPage({
                     />
                 </HStack>
             </HStack>
-            {item.cover && (
-                <Card padding={0} elevation="none" width="100%">
-                    <AppArtwork cover={item.cover} />
-                </Card>
-            )}
             <HStack gap={2} wrap="wrap" aria-label="应用概况">
                 {versionLabel ? <Token label={versionLabel} /> : null}
                 {size !== undefined && (
@@ -214,17 +213,6 @@ export function AppPage({
                 <Token label={service} />
                 <Token label={source} />
             </HStack>
-            <Section variant="muted" padding={4}>
-                <VStack gap={2}>
-                    <Heading level={3}>简介</Heading>
-                    <Text
-                        data-selectable="true"
-                        style={{ overflowWrap: "anywhere" }}
-                    >
-                        {description || "该应用尚未提供简介。"}
-                    </Text>
-                </VStack>
-            </Section>
             <Section padding={4}>
                 <VStack gap={3}>
                     <Heading level={3}>权限与隐私</Heading>
@@ -315,6 +303,35 @@ export function AppPage({
                         : "macOS、Web 可安装 · iOS 仅浏览"}
                 </MetadataListItem>
             </MetadataList>
+            {item.cover && (
+                <VStack gap={2} width="100%">
+                    <Heading level={3}>预览图</Heading>
+                    <Card
+                        padding={0}
+                        elevation="none"
+                        style={{
+                            width: "min(320px, 100%)",
+                            overflow: "hidden",
+                        }}
+                    >
+                        <AppArtwork
+                            cover={item.cover}
+                            alt={`${item.name} 预览图`}
+                            label={`放大查看 ${item.name} 预览图`}
+                            onPreview={() => setPreviewOpen(true)}
+                        />
+                    </Card>
+                    <Lightbox
+                        isOpen={previewOpen}
+                        onOpenChange={setPreviewOpen}
+                        hasZoom
+                        media={{
+                            src: item.cover,
+                            alt: `${item.name} 预览图`,
+                        }}
+                    />
+                </VStack>
+            )}
         </VStack>
     );
 }

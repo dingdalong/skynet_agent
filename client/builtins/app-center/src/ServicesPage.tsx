@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import {
     Banner,
     Button,
@@ -14,14 +13,13 @@ import {
 import { ServiceCard, ServiceSkeletonList } from "./AppCenterViews";
 import {
     filterServices,
+    LIST_PAGE_SIZE,
     servicesEmptyState,
     summarizeServices,
     type Service,
     type ServiceDetailScope,
     type ServiceFilter,
 } from "./presentation";
-
-const PAGE_SIZE = 24;
 
 const filters: { id: ServiceFilter; label: string }[] = [
     { id: "all", label: "全部" },
@@ -39,6 +37,8 @@ export function ServicesPage({
     filter,
     onFilter,
     busyId,
+    visibleLimit = LIST_PAGE_SIZE,
+    onShowMore,
     onCreateApp,
     onInspect,
     onToggle,
@@ -55,6 +55,8 @@ export function ServicesPage({
     filter: ServiceFilter;
     onFilter: (value: ServiceFilter) => void;
     busyId?: string;
+    visibleLimit?: number;
+    onShowMore?: () => void;
     onCreateApp: () => void;
     onInspect: (service: Service, scope?: ServiceDetailScope) => void;
     onToggle: (service: Service, enable: boolean) => void;
@@ -64,10 +66,6 @@ export function ServicesPage({
     onRemove: (service: Service) => void;
     onClear: () => void;
 }) {
-    const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
-    useEffect(() => {
-        setVisibleLimit(PAGE_SIZE);
-    }, [query, filter]);
     const summary = summarizeServices(services);
     const visible = filterServices(services, query, filter);
     const paged = visible.slice(0, visibleLimit);
@@ -184,15 +182,13 @@ export function ServicesPage({
                             onRemove={() => onRemove(service)}
                         />
                     ))}
-                    {remaining > 0 && (
+                    {remaining > 0 && onShowMore && (
                         <HStack hAlign="center" width="100%">
                             <Button
                                 label={`显示更多（剩余 ${remaining.toLocaleString("zh-CN")} 项）`}
                                 size="sm"
                                 variant="secondary"
-                                onClick={() =>
-                                    setVisibleLimit((n) => n + PAGE_SIZE)
-                                }
+                                onClick={onShowMore}
                             />
                         </HStack>
                     )}
