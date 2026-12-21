@@ -156,6 +156,7 @@ async function harness(
     };
     const seen: Input[] = [];
     const events: string[] = [];
+    const logs: Array<{ event: string; detail: Record<string, string> }> = [];
     const network = gateway(catalog);
     const host = new HostCore(
         url,
@@ -173,7 +174,10 @@ async function harness(
         (kind) => events.push(kind),
         { version: "test", build: "fixture" },
         auth,
-        { fetcher },
+        {
+            fetcher,
+            logInfo: (event, detail) => logs.push({ event, detail }),
+        },
     );
     const open = async () => {
         await host.command("login", {
@@ -193,7 +197,17 @@ async function harness(
                 key.endsWith("/state/" + app.id),
             )!,
         ) as { state: unknown; pendingTasks: string[] };
-    return { host, seen, named, events, open, records, state, ...network };
+    return {
+        host,
+        seen,
+        named,
+        events,
+        logs,
+        open,
+        records,
+        state,
+        ...network,
+    };
 }
 
 // Timers, completions and cancellation follow the same reducer shape.
@@ -1705,5 +1719,91 @@ describe("browser host user-management permissions boundary", () => {
             ),
         ).rejects.toThrow("应用没有该宿主权限");
         agentFixture.host.gateway.close();
+    });
+
+    it("logs full build versions at lifecycle boundaries without extra catalog calls or sensitive data", async () => {
+        let catalogCalls = 0;
+        const fixture = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            {
+                entry: {
+                    id: "settings",
+                    name: "设置",
+                    version: "1.5.2",
+                    build: "112233445566",
+                },
+                auth: {
+                    ...defaultAuth(),
+                    login: async (username) => ({
+                        ok: true,
+                        username,
+                        userId: "u-secret-id",
+                        gatewayVersion: "1.9.0+aabbccddeeff",
+                    }),
+                },
+                catalog: (id) => {
+                    catalogCalls += 1;
+                    return encodePacket("AppCenterListRes", id, {
+                        ret: 1,
+                        administrator: false,
+                        catalog: [
+                            {
+                                app_id: "agent",
+                                name: "Agent",
+                                version: "1.19.0+012345abcdef",
+                                online: true,
+                            },
+                            {
+                                app_id: "offline",
+                                name: "Offline",
+                                version: "0.1.0",
+                                online: false,
+                            },
+                        ],
+                    });
+                },
+            },
+        );
+        expect(fixture.logs).toEqual([
+            {
+                event: "versions.init",
+                detail: {
+                    host: "test+fixture",
+                    apps: "settings=1.5.2+112233445566",
+                },
+            },
+        ]);
+
+        await fixture.open();
+        // Login/connect logs full versions without triggering any catalog request.
+        expect(catalogCalls).toBe(0);
+        expect(fixture.logs.at(-1)).toEqual({
+            event: "versions.connected",
+            detail: {
+                host: "test+fixture",
+                gateway: "1.9.0+aabbccddeeff",
+                apps: "settings=1.5.2+112233445566",
+            },
+        });
+
+        await fixture.host.appRequest(
+            "settings",
+            "settings.onlineVersions",
+            {},
+        );
+        expect(catalogCalls).toBe(1);
+        expect(fixture.logs.at(-1)).toEqual({
+            event: "versions.online",
+            detail: {
+                host: "test+fixture",
+                gateway: "1.9.0+aabbccddeeff",
+                online: "agent=1.19.0+012345abcdef",
+            },
+        });
+
+        const serialized = JSON.stringify(fixture.logs);
+        expect(serialized).not.toContain("fixture-password");
+        expect(serialized).not.toContain("u-secret-id");
+        fixture.host.gateway.close();
     });
 });

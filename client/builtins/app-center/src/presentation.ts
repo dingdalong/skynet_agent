@@ -1,4 +1,4 @@
-import type { AppSummary } from "@skynet/contracts";
+import { formatReleaseVersion, type AppSummary } from "@skynet/contracts";
 
 export interface ClientPackage {
     version: string;
@@ -210,7 +210,7 @@ export function coverForApp(appId: string): string | undefined {
 }
 
 export function formatVersionBadge(version?: string): string {
-    const trimmed = version?.trim() ?? "";
+    const trimmed = formatReleaseVersion(version);
     if (!trimmed) return "";
     return /^[vV]/.test(trimmed) ? trimmed : `v${trimmed}`;
 }
@@ -220,8 +220,8 @@ export function formatUpdateTransition(
     nextVersion?: string,
     sizeLabel?: string,
 ): string {
-    const current = localVersion?.trim() ?? "";
-    const next = nextVersion?.trim() ?? "";
+    const current = formatReleaseVersion(localVersion);
+    const next = formatReleaseVersion(nextVersion);
     const versionPart =
         current && next
             ? current === next
@@ -233,10 +233,9 @@ export function formatUpdateTransition(
 
 export function formatPackageMeta(
     version?: string,
-    build?: string,
     sizeLabel?: string,
 ): string {
-    return [version?.trim(), build?.trim(), sizeLabel?.trim()]
+    return [formatReleaseVersion(version), sizeLabel?.trim()]
         .filter(Boolean)
         .join(" · ");
 }

@@ -282,7 +282,30 @@ public final class HostCore {
                 """
             try Data(sandbox.utf8).write(to: profile, options: .atomic)
         #endif
-        logger.info("HostCore initialized; apps=\(self.appCatalog.entries.count), runtime=JavaScriptCore")
+        logger.info(
+            "HostCore initialized; host=\(self.fullHostVersion(), privacy: .public) apps=[\(self.localAppVersionsSummary(), privacy: .public)] runtime=JavaScriptCore"
+        )
+    }
+
+    private func fullVersion(_ version: String, build: String?) -> String {
+        let cleanVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanVersion.isEmpty else { return "unreported" }
+        let cleanBuild = build?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return cleanBuild.isEmpty ? cleanVersion : "\(cleanVersion)+\(cleanBuild)"
+    }
+
+    private func fullHostVersion() -> String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        return fullVersion(
+            info["CFBundleShortVersionString"] as? String ?? "",
+            build: info["SkynetBuildID"] as? String)
+    }
+
+    private func localAppVersionsSummary() -> String {
+        appCatalog.entries.values
+            .sorted { $0.manifest.id < $1.manifest.id }
+            .map { "\($0.manifest.id)=\(fullVersion($0.manifest.version, build: $0.manifest.build))" }
+            .joined(separator: ",")
     }
 
     private func saveInstallations(_ candidate: [String: InstalledApp]) throws {
@@ -320,6 +343,10 @@ public final class HostCore {
 
     private func beginAccount(_ user: [String: Any]) throws {
         account = try AccountSession(dataRoot: dataRoot, user: user, knownApps: Set(appCatalog.entries.keys))
+        let gw = (gateway.version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        logger.info(
+            "HostCore connected; host=\(self.fullHostVersion(), privacy: .public) gateway=\(gw.isEmpty ? "unreported" : gw, privacy: .public) apps=[\(self.localAppVersionsSummary(), privacy: .public)]"
+        )
     }
 
     public func observe(_ observer: @escaping Observer) -> UUID {
@@ -487,7 +514,25 @@ public final class HostCore {
                         reply(
                             result.map {
                                 let entries = $0["catalog"] as? [[String: Any]] ?? []
-                                return ["online": entries.filter { $0["online"] as? Bool == true }]
+                                let online = entries.filter { $0["online"] as? Bool == true }
+                                let summary =
+                                    online
+                                    .sorted {
+                                        ($0["app_id"] as? String ?? "") < ($1["app_id"] as? String ?? "")
+                                    }
+                                    .map { item -> String in
+                                        let id = item["app_id"] as? String ?? ""
+                                        let ver = (item["version"] as? String ?? "").trimmingCharacters(
+                                            in: .whitespacesAndNewlines)
+                                        return "\(id)=\(ver.isEmpty ? "unreported" : ver)"
+                                    }
+                                    .joined(separator: ",")
+                                let gw = (self.gateway.version ?? "").trimmingCharacters(
+                                    in: .whitespacesAndNewlines)
+                                self.logger.info(
+                                    "HostCore onlineVersions; host=\(self.fullHostVersion(), privacy: .public) gateway=\(gw.isEmpty ? "unreported" : gw, privacy: .public) online=[\(summary, privacy: .public)]"
+                                )
+                                return ["online": online]
                             })
                     }
                 case "user-management.list", "user-management.create", "user-management.setPermissions",
@@ -1518,6 +1563,9 @@ public final class HostCore {
         candidate[id] = nil
         try saveInstallations(candidate)
         appCatalog.set(id, entry: nil)
+        logger.info(
+            "HostCore packageRemoved; appId=\(id, privacy: .public) version=\(self.fullVersion(old.manifest.version, build: old.manifest.build), privacy: .public) digest=\(old.manifest.digest ?? "", privacy: .public)"
+        )
         let known = Set(appCatalog.entries.keys)
         account.preferences.workspace.reconcileLaunchers(knownApps: known)
         account.preferences.workspace.recent.removeAll { $0 == id }
@@ -1711,6 +1759,9 @@ public final class HostCore {
                 candidate[id] = record
                 try self.saveInstallations(candidate)
                 self.appCatalog.set(id, entry: entry)
+                self.logger.info(
+                    "HostCore packageInstalled; appId=\(id, privacy: .public) action=\(old == nil ? "install" : "update", privacy: .public) version=\(self.fullVersion(entry.manifest.version, build: entry.manifest.build), privacy: .public) digest=\(digest, privacy: .public)"
+                )
                 operation.account.preferences.workspace.reconcileLaunchers(
                     knownApps: Set(self.appCatalog.entries.keys))
                 self.stopApp(id)

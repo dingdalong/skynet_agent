@@ -1,4 +1,5 @@
 import {
+    formatReleaseVersion,
     validateUsername,
     type Appearance,
     type AppSnapshot,
@@ -11,12 +12,9 @@ import {
 export { validateUsername };
 import type { Section } from "./runtime";
 
-export type SettingsGroup = "personalization" | "system";
-
 export interface SectionMeta {
     id: Section;
     label: string;
-    group: SettingsGroup;
     keywords: string[];
 }
 
@@ -205,19 +203,10 @@ export interface AboutAppRow extends Record<string, unknown> {
 
 export type SettingsAppFilter = "all" | "builtin" | "installed" | "failed";
 
-export const SETTINGS_GROUPS: ReadonlyArray<{
-    id: SettingsGroup;
-    title: string;
-}> = [
-    { id: "personalization", title: "个性化" },
-    { id: "system", title: "系统" },
-];
-
 export const SETTINGS_SECTIONS: ReadonlyArray<SectionMeta> = [
     {
         id: "appearance",
         label: "外观与显示",
-        group: "personalization",
         keywords: [
             "外观",
             "主题",
@@ -238,7 +227,6 @@ export const SETTINGS_SECTIONS: ReadonlyArray<SectionMeta> = [
     {
         id: "apps",
         label: "应用",
-        group: "system",
         keywords: [
             "应用",
             "应用管理",
@@ -251,13 +239,11 @@ export const SETTINGS_SECTIONS: ReadonlyArray<SectionMeta> = [
     {
         id: "users",
         label: "用户管理",
-        group: "system",
         keywords: ["账号", "用户", "权限", "注册", "管理员", "users"],
     },
     {
         id: "about",
         label: "关于",
-        group: "system",
         keywords: ["关于", "版本", "诊断", "gateway", "about", "version"],
     },
 ];
@@ -458,11 +444,8 @@ export function filterAboutRows(
     });
 }
 
-export function formatVersion(version?: string, build?: string): string {
-    const cleanVersion = version?.trim();
-    if (!cleanVersion) return "未上报";
-    const cleanBuild = build?.trim();
-    return cleanBuild ? `${cleanVersion}+${cleanBuild}` : cleanVersion;
+export function formatVersion(version?: string): string {
+    return formatReleaseVersion(version) || "未上报";
 }
 
 export function appStatusMeta(status: AppSummary["status"]): {
@@ -529,32 +512,6 @@ export function platformLabel(platform?: HostCapabilities["platform"]): string {
     }
 }
 
-export function isolationLabel(
-    isolation?: HostCapabilities["runtimeIsolation"],
-): string {
-    switch (isolation) {
-        case "process":
-            return "独立进程隔离";
-        case "in-process":
-            return "进程内独立 VM 隔离";
-        case "worker":
-            return "Worker 隔离";
-        case "remote":
-            return "远程隔离";
-        default:
-            return "未上报";
-    }
-}
-
-export function capabilitiesSummary(capabilities?: HostCapabilities): string {
-    if (!capabilities) return "未上报";
-    const parts = [
-        capabilities.splitView ? "支持分屏" : "单窗模式",
-        capabilities.installApplications ? "允许安装扩展应用" : "仅内置应用",
-    ];
-    return parts.join(" · ");
-}
-
 export function buildAboutAppRows(
     apps: ReadonlyArray<AppSummary>,
     online: ReadonlyArray<OnlineNode> | undefined,
@@ -568,11 +525,9 @@ export function buildAboutAppRows(
         const local = installed.get(id);
         const server = servers.get(id);
         const name = local?.name ?? server?.name ?? id;
-        const localVersion = local
-            ? formatVersion(local.version, local.build)
-            : "未安装";
+        const localVersion = local ? formatVersion(local.version) : "未安装";
 
-        let serverVersion = server?.version?.trim() || "未上报";
+        let serverVersion = server ? formatVersion(server.version) : "未上报";
         let statusLabel = "在线";
         let statusVariant: AboutAppRow["statusVariant"] = "success";
 
@@ -614,18 +569,26 @@ export function formatDiagnosticSummary(input: {
     capabilities?: HostCapabilities;
     rows: ReadonlyArray<AboutAppRow>;
 }): string {
+    const nameCounts = new Map<string, number>();
+    for (const row of input.rows) {
+        const key = row.name.trim();
+        nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
     const lines = [
-        "Skynet Agent 环境与版本信息",
-        `宿主客户端: ${formatVersion(input.about?.clientVersion, input.about?.build)}`,
-        `Gateway 服务端: ${input.about?.gatewayVersion?.trim() || "未上报"}`,
-        `运行平台: ${platformLabel(input.capabilities?.platform)} (${isolationLabel(input.capabilities?.runtimeIsolation)})`,
-        `系统能力: ${capabilitiesSummary(input.capabilities)}`,
+        "Skynet Agent 版本信息",
+        `Skynet Agent: ${formatVersion(input.about?.clientVersion)}`,
+        `Gateway: ${formatVersion(input.about?.gatewayVersion)}`,
+        `运行平台: ${platformLabel(input.capabilities?.platform)}`,
     ];
     if (input.rows.length) {
-        lines.push("", "子应用版本:");
+        lines.push("", "子应用:");
         for (const row of input.rows) {
+            const label =
+                (nameCounts.get(row.name.trim()) ?? 0) > 1
+                    ? `${row.name} (${row.id})`
+                    : row.name;
             lines.push(
-                `- ${row.name} (${row.id}): 客户端 ${row.localVersion} / 服务端 ${row.serverVersion}`,
+                `- ${label}: 客户端 ${row.localVersion} / 服务端 ${row.serverVersion}（${row.statusLabel}）`,
             );
         }
     }

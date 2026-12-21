@@ -1,4 +1,8 @@
-import { formatPackageSize, permissionLabel } from "@skynet/contracts";
+import {
+    formatPackageSize,
+    formatReleaseVersion,
+    permissionLabel,
+} from "@skynet/contracts";
 import { useEffect, useState } from "react";
 import {
     Badge,
@@ -125,7 +129,6 @@ function PackageInfo({ client }: { client?: ClientPackage }) {
                 <Text hasTabularNumbers style={{ overflowWrap: "anywhere" }}>
                     {formatPackageMeta(
                         client.version,
-                        client.build,
                         formatPackageSize(client.size),
                     )}
                 </Text>
@@ -661,10 +664,12 @@ export function ServiceDetailDrawer({
                                             <MetadataList data-selectable="true">
                                                 {active.test_slot.version && (
                                                     <MetadataListItem label="测试版本">
-                                                        {
+                                                        {formatReleaseVersion(
                                                             active.test_slot
-                                                                .version
-                                                        }
+                                                                .version,
+                                                        ) ||
+                                                            active.test_slot
+                                                                .version}
                                                     </MetadataListItem>
                                                 )}
                                                 <MetadataListItem label="测试实例">

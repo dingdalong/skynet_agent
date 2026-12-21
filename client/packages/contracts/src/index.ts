@@ -60,6 +60,20 @@ export function appSourceLabel(source: AppSummary["source"]): string {
     return { builtin: "内置", catalog: "应用中心" }[source];
 }
 
+const STAMPED_BUILD_SUFFIX = /^(.+?)\+[0-9a-f]{12}$/i;
+
+/**
+ * 仅在界面输出边界格式化发布号：
+ * 去掉服务端 stamp-version.sh 追加的 `+12 位十六进制` 摘要后缀，
+ * 保留预发布标识和其他合法元信息；不改变协议原值、摘要、排序或升级判定。
+ */
+export function formatReleaseVersion(raw?: string): string {
+    const trimmed = raw?.trim() ?? "";
+    if (!trimmed) return "";
+    const match = STAMPED_BUILD_SUFFIX.exec(trimmed);
+    return match ? match[1] : trimmed;
+}
+
 export function validateUsername(rawUsername: string): string | undefined {
     const username = rawUsername.trim();
     if (!username) {

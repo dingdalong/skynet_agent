@@ -6,14 +6,12 @@ import {
     buildAboutAppRows,
     buildManageableApplications,
     buildPermissionsSavePayload,
-    capabilitiesSummary,
     classifyPermissionsSaveError,
     filterAboutRows,
     filterSettingsApps,
     formatDiagnosticSummary,
     formatServerHost,
     formatVersion,
-    isolationLabel,
     platformLabel,
     roleLabel,
     searchSettings,
@@ -70,11 +68,13 @@ describe("settings presentation helpers", () => {
         );
     });
 
-    it("formats versions, status metadata, and human-friendly permission labels", () => {
-        expect(formatVersion("1.2.0", "deadbeef")).toBe("1.2.0+deadbeef");
+    it("formats release versions, status metadata, and human-friendly labels", () => {
         expect(formatVersion("1.2.0")).toBe("1.2.0");
+        expect(formatVersion("1.2.0+012345abcdef")).toBe("1.2.0");
+        expect(formatVersion("1.2.3-rc.1+012345abcdef")).toBe("1.2.3-rc.1");
+        expect(formatVersion("1.2.3+custom")).toBe("1.2.3+custom");
         expect(formatVersion("  ")).toBe("未上报");
-        expect(formatVersion(undefined, "abc")).toBe("未上报");
+        expect(formatVersion(undefined)).toBe("未上报");
 
         expect(appStatusMeta("running")).toMatchObject({
             label: "运行中",
@@ -148,7 +148,7 @@ describe("settings presentation helpers", () => {
         ).toEqual(["agent"]);
     });
 
-    it("describes platform capabilities and builds merged about version rows", () => {
+    it("builds release-only about version rows and clean diagnostic summary", () => {
         const macCapabilities: HostCapabilities = {
             platform: "macos",
             splitView: true,
@@ -163,33 +163,21 @@ describe("settings presentation helpers", () => {
         };
 
         expect(platformLabel(macCapabilities.platform)).toBe("macOS");
-        expect(isolationLabel(macCapabilities.runtimeIsolation)).toBe(
-            "独立进程隔离",
-        );
-        expect(capabilitiesSummary(macCapabilities)).toBe(
-            "支持分屏 · 允许安装扩展应用",
-        );
         expect(platformLabel(iosCapabilities.platform)).toBe("iOS");
-        expect(isolationLabel(iosCapabilities.runtimeIsolation)).toBe(
-            "进程内独立 VM 隔离",
-        );
-        expect(capabilitiesSummary(iosCapabilities)).toBe(
-            "支持分屏 · 仅内置应用",
-        );
-        expect(capabilitiesSummary(undefined)).toBe("未上报");
+        expect(platformLabel(undefined)).toBe("未知平台");
 
         const localApps: AppSummary[] = [
             makeApp({
                 id: "agent",
                 name: "Agent",
                 version: "1.1.0",
-                build: "a1",
+                build: "a1b2c3d4e5f6",
             }),
             makeApp({
                 id: "settings",
                 name: "设置",
                 version: "1.2.0",
-                build: "b2",
+                build: "b2c3d4e5f601",
             }),
             makeApp({
                 id: "offline-app",
@@ -221,23 +209,45 @@ describe("settings presentation helpers", () => {
         const loadedRows = buildAboutAppRows(
             localApps,
             [
-                { app_id: "agent", name: "Agent", version: "1.0.0+srv" },
-                { app_id: "remote-only", name: "云端应用", version: "2.0.0" },
+                {
+                    app_id: "agent",
+                    name: "Agent",
+                    version: "1.0.0-rc.1+012345abcdef",
+                },
+                {
+                    app_id: "remote-only",
+                    name: "云端应用",
+                    version: "2.0.0+fedcba987654",
+                },
+                {
+                    app_id: "missing-ver",
+                    name: "无版本应用",
+                    version: "",
+                },
             ],
             false,
             false,
         );
         expect(loadedRows.map((row) => row.id)).toEqual([
             "agent",
+            "missing-ver",
             "offline-app",
             "remote-only",
             "settings",
         ]);
         expect(loadedRows.find((row) => row.id === "agent")).toMatchObject({
-            localVersion: "1.1.0+a1",
-            serverVersion: "1.0.0+srv",
+            localVersion: "1.1.0",
+            serverVersion: "1.0.0-rc.1",
             statusLabel: "在线",
             statusVariant: "success",
+        });
+        expect(
+            loadedRows.find((row) => row.id === "missing-ver"),
+        ).toMatchObject({
+            localVersion: "未安装",
+            serverVersion: "未上报",
+            statusLabel: "仅服务端",
+            statusVariant: "info",
         });
         expect(
             loadedRows.find((row) => row.id === "offline-app"),
@@ -256,20 +266,50 @@ describe("settings presentation helpers", () => {
 
         const diagnostics = formatDiagnosticSummary({
             about: {
-                clientVersion: "0.3.0",
-                build: "0635bcc",
-                gatewayVersion: "0.2.0+gw",
+                clientVersion: "0.19.2",
+                build: "0635bcc12345",
+                gatewayVersion: "1.9.0+aabbccddeeff",
                 catalogRevision: 1,
             },
             capabilities: macCapabilities,
             rows: loadedRows,
         });
-        expect(diagnostics).toContain("宿主客户端: 0.3.0+0635bcc");
-        expect(diagnostics).toContain("Gateway 服务端: 0.2.0+gw");
-        expect(diagnostics).toContain("运行平台: macOS (独立进程隔离)");
+        expect(diagnostics).toContain("Skynet Agent: 0.19.2");
+        expect(diagnostics).toContain("Gateway: 1.9.0");
+        expect(diagnostics).toContain("运行平台: macOS");
         expect(diagnostics).toContain(
-            "- Agent (agent): 客户端 1.1.0+a1 / 服务端 1.0.0+srv",
+            "- Agent: 客户端 1.1.0 / 服务端 1.0.0-rc.1（在线）",
         );
+        expect(diagnostics).not.toContain("0635bcc12345");
+        expect(diagnostics).not.toContain("aabbccddeeff");
+        expect(diagnostics).not.toContain("012345abcdef");
+        expect(diagnostics).not.toContain("独立进程隔离");
+        expect(diagnostics).not.toContain("系统能力");
+        expect(diagnostics).not.toContain("(agent)");
+
+        // Duplicate display names are disambiguated with app ID.
+        const dupRows = buildAboutAppRows(
+            [
+                makeApp({ id: "notes-a", name: "随手记", version: "1.0.0" }),
+                makeApp({ id: "notes-b", name: "随手记", version: "2.0.0" }),
+            ],
+            [],
+            false,
+            false,
+        );
+        const dupDiag = formatDiagnosticSummary({
+            about: {
+                clientVersion: "0.19.2",
+                build: "deadbeef1234",
+                gatewayVersion: "1.9.0",
+                catalogRevision: 1,
+            },
+            capabilities: macCapabilities,
+            rows: dupRows,
+        });
+        expect(dupDiag).toContain("- 随手记 (notes-a):");
+        expect(dupDiag).toContain("- 随手记 (notes-b):");
+
         expect(filterAboutRows(loadedRows, "云端").map((r) => r.id)).toEqual([
             "remote-only",
         ]);

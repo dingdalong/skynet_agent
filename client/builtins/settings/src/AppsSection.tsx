@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
     Button,
     EmptyState,
@@ -20,7 +20,11 @@ import {
     SparklesIcon,
     Squares2X2Icon,
 } from "@heroicons/react/24/outline";
-import { appSourceLabel, type AppSummary } from "@skynet/contracts";
+import {
+    appSourceLabel,
+    formatReleaseVersion,
+    type AppSummary,
+} from "@skynet/contracts";
 import { AppDetail } from "./AppDetail";
 import {
     filterSettingsApps,
@@ -38,10 +42,43 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
     const [selected, setSelected] = useState<string>();
     const [query, setQuery] = useState("");
     const [filter, setFilter] = useState<SettingsAppFilter>("all");
+    const containerRef = useRef<HTMLDivElement>(null);
+    const savedScrollRef = useRef(0);
+    const pendingReturnIdRef = useRef<string | null>(null);
     const entry = apps.find((app) => app.id === selected);
     useEffect(() => {
         if (selected && !entry) setSelected(undefined);
     }, [selected, entry]);
+
+    function scrollHost(): HTMLElement | null {
+        let node: HTMLElement | null = containerRef.current;
+        while (node) {
+            const overflowY = getComputedStyle(node).overflowY;
+            if (overflowY === "auto" || overflowY === "scroll") return node;
+            node = node.parentElement;
+        }
+        return null;
+    }
+
+    function openApp(id: string) {
+        savedScrollRef.current = scrollHost()?.scrollTop ?? 0;
+        pendingReturnIdRef.current = id;
+        setSelected(id);
+    }
+
+    useLayoutEffect(() => {
+        if (entry || !pendingReturnIdRef.current) return;
+        const returnId = pendingReturnIdRef.current;
+        pendingReturnIdRef.current = null;
+        const scroller = scrollHost();
+        if (scroller) scroller.scrollTop = savedScrollRef.current;
+        const scope = containerRef.current ?? document;
+        const row = Array.from(
+            scope.querySelectorAll<HTMLElement>("[data-settings-app]"),
+        ).find((el) => el.dataset.settingsApp === returnId);
+        const button = row?.querySelector<HTMLElement>("button");
+        button?.focus({ preventScroll: true });
+    }, [entry]);
 
     const visibleApps = useMemo(
         () => filterSettingsApps(apps, query, filter),
@@ -67,7 +104,7 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
     ];
 
     return (
-        <VStack gap={4} width="100%">
+        <VStack ref={containerRef} gap={4} width="100%">
             {showControls && (
                 <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
                     <TextInput
@@ -147,8 +184,9 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
                                 {group.items.map((item) => (
                                     <ListItem
                                         key={item.id}
+                                        data-settings-app={item.id}
                                         label={item.name}
-                                        description={`${item.version} · ${appSourceLabel(item.source)}`}
+                                        description={`${formatReleaseVersion(item.version) || "未上报"} · ${appSourceLabel(item.source)}`}
                                         startContent={
                                             <Icon
                                                 icon={
@@ -172,7 +210,7 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
                                                 />
                                             </HStack>
                                         }
-                                        onClick={() => setSelected(item.id)}
+                                        onClick={() => openApp(item.id)}
                                     />
                                 ))}
                             </List>

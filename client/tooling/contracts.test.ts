@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import {
     appSourceLabel,
     formatPackageSize,
+    formatReleaseVersion,
     permissionLabel,
     validateUsername,
 } from "@skynet/contracts";
@@ -17,6 +18,20 @@ it("uses the same permission and package metadata labels in store and settings",
     expect(formatPackageSize(-1)).toBe("—");
     expect(appSourceLabel("builtin")).toBe("内置");
     expect(appSourceLabel("catalog")).toBe("应用中心");
+});
+
+it("strips only stamped 12-hex build suffixes while preserving prerelease and custom metadata", () => {
+    expect(formatReleaseVersion("1.19.0+012345abcdef")).toBe("1.19.0");
+    expect(formatReleaseVersion("1.2.3-rc.1+012345abcdef")).toBe("1.2.3-rc.1");
+    expect(formatReleaseVersion("1.2.3-beta.2+ABCDEF012345")).toBe(
+        "1.2.3-beta.2",
+    );
+    expect(formatReleaseVersion("1.2.3+custom")).toBe("1.2.3+custom");
+    expect(formatReleaseVersion("1.2.3+20260101")).toBe("1.2.3+20260101");
+    expect(formatReleaseVersion(" 1.2.3 ")).toBe("1.2.3");
+    expect(formatReleaseVersion("+012345abcdef")).toBe("+012345abcdef");
+    expect(formatReleaseVersion("   ")).toBe("");
+    expect(formatReleaseVersion(undefined)).toBe("");
 });
 
 it("validates shared usernames consistently across login and user management", () => {

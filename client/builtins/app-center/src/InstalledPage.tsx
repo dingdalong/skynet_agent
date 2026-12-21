@@ -10,7 +10,11 @@ import {
     Text,
     VStack,
 } from "@astryxdesign/core";
-import { appSourceLabel, formatPackageSize } from "@skynet/contracts";
+import {
+    appSourceLabel,
+    formatPackageSize,
+    formatReleaseVersion,
+} from "@skynet/contracts";
 import { AppMoreMenu, StoreActionButton } from "./AppPage";
 import {
     formatUpdateTransition,
@@ -133,7 +137,9 @@ export function InstalledPage({
                                             hasTabularNumbers
                                         >
                                             {[
-                                                local.version,
+                                                formatReleaseVersion(
+                                                    local.version,
+                                                ),
                                                 appSourceLabel(local.source),
                                                 formatPackageSize(local.size),
                                                 status,

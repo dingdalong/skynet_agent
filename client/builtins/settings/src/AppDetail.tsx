@@ -14,6 +14,7 @@ import {
 import {
     appSourceLabel,
     formatPackageSize,
+    formatReleaseVersion,
     permissionLabel,
     type AppSummary,
 } from "@skynet/contracts";
@@ -135,10 +136,9 @@ export function AppDetail({
             <MetadataList title="信息" data-selectable="true">
                 <MetadataListItem label="应用标识">{entry.id}</MetadataListItem>
                 <MetadataListItem label="版本">
-                    <Text hasTabularNumbers>{entry.version}</Text>
-                </MetadataListItem>
-                <MetadataListItem label="构建">
-                    {entry.build || "—"}
+                    <Text hasTabularNumbers>
+                        {formatReleaseVersion(entry.version) || "未上报"}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="来源">
                     {appSourceLabel(entry.source)}

@@ -20,6 +20,7 @@ import { EllipsisHorizontalIcon } from "@heroicons/react/24/outline";
 import {
     appSourceLabel,
     formatPackageSize,
+    formatReleaseVersion,
     permissionLabel,
 } from "@skynet/contracts";
 import { AppArtwork, StoreAppIcon } from "./AppCenterViews";
@@ -147,7 +148,9 @@ export function AppPage({
           : local?.source === "catalog"
             ? "已下架"
             : "无关联服务";
-    const versionLabel = pkg?.version?.trim() || local?.version?.trim() || "";
+    const versionLabel =
+        formatReleaseVersion(pkg?.version) ||
+        formatReleaseVersion(local?.version);
     return (
         <VStack gap={5} width="100%">
             <HStack gap={4} wrap="wrap" vAlign="center" width="100%">
@@ -287,18 +290,19 @@ export function AppPage({
                     </Text>
                 </MetadataListItem>
                 <MetadataListItem label="目录客户端版本">
-                    <Text hasTabularNumbers>{pkg?.version || "—"}</Text>
+                    <Text hasTabularNumbers>
+                        {formatReleaseVersion(pkg?.version) || "—"}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="已装版本">
-                    <Text hasTabularNumbers>{local?.version || "—"}</Text>
-                </MetadataListItem>
-                <MetadataListItem label="构建">
-                    <Text type="code" style={{ overflowWrap: "anywhere" }}>
-                        {pkg?.build || local?.build || "—"}
+                    <Text hasTabularNumbers>
+                        {formatReleaseVersion(local?.version) || "—"}
                     </Text>
                 </MetadataListItem>
                 <MetadataListItem label="服务端版本">
-                    <Text hasTabularNumbers>{item.version || "—"}</Text>
+                    <Text hasTabularNumbers>
+                        {formatReleaseVersion(item.version) || "—"}
+                    </Text>
                 </MetadataListItem>
                 <MetadataListItem label="分发来源">
                     <Text style={{ overflowWrap: "anywhere" }}>

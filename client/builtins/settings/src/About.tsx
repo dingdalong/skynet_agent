@@ -28,18 +28,14 @@ import {
     ArrowPathIcon,
     CheckIcon,
     ClipboardDocumentIcon,
-    SparklesIcon,
 } from "@heroicons/react/24/outline";
 import { request } from "@skynet/app-sdk";
 import type { AppSnapshot } from "@skynet/contracts";
 import {
     buildAboutAppRows,
-    capabilitiesSummary,
     filterAboutRows,
     formatDiagnosticSummary,
     formatVersion,
-    isolationLabel,
-    platformLabel,
     type AboutAppRow,
     type OnlineNode,
 } from "./presentation";
@@ -59,7 +55,7 @@ export function About({
     const showToast = useToast();
     const wideTable = useMediaQuery("(min-width: 560px)");
     const { copy, isCopied } = useClipboard({
-        announce: "已复制版本与环境信息",
+        announce: "已复制版本信息",
     });
     const [localRefresh, setLocalRefresh] = useState(0);
     const [query, setQuery] = useState("");
@@ -124,6 +120,19 @@ export function About({
         [apps, online, loading, error],
     );
 
+    const duplicateNames = useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const row of rows) {
+            const key = row.name.trim();
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+        return new Set(
+            [...counts.entries()]
+                .filter(([, count]) => count > 1)
+                .map(([name]) => name),
+        );
+    }, [rows]);
+
     const visibleRows = useMemo(
         () => filterAboutRows(rows, query),
         [rows, query],
@@ -144,7 +153,7 @@ export function About({
         if (copied) {
             showToast({
                 uniqueID: "settings-copy-diagnostics",
-                body: "已复制版本与环境信息",
+                body: "已复制版本信息",
                 type: "info",
                 autoHideDuration: 2200,
             });
@@ -157,29 +166,35 @@ export function About({
         }
     };
 
-    const clientVersion = formatVersion(about?.clientVersion, about?.build);
-    const gatewayVersion = about?.gatewayVersion?.trim() || "未上报";
+    const clientVersion = formatVersion(about?.clientVersion);
+    const gatewayVersion = formatVersion(about?.gatewayVersion);
+    const hasGatewayVersion = Boolean(about?.gatewayVersion?.trim());
 
     const columns = useMemo(
         () => [
             {
                 key: "name",
                 header: "应用",
-                renderCell: (row: AboutAppRow) => (
-                    <VStack gap={0} style={{ minWidth: 0 }}>
-                        <Text type="label" weight="semibold" maxLines={1}>
-                            {row.name}
-                        </Text>
-                        <Text
-                            type="supporting"
-                            color="secondary"
-                            maxLines={1}
-                            data-selectable="true"
-                        >
-                            {row.id}
-                        </Text>
-                    </VStack>
-                ),
+                renderCell: (row: AboutAppRow) => {
+                    const showId = duplicateNames.has(row.name.trim());
+                    return (
+                        <VStack gap={0} style={{ minWidth: 0 }}>
+                            <Text type="label" weight="semibold" maxLines={1}>
+                                {row.name}
+                            </Text>
+                            {showId && (
+                                <Text
+                                    type="supporting"
+                                    color="secondary"
+                                    maxLines={1}
+                                    data-selectable="true"
+                                >
+                                    {row.id}
+                                </Text>
+                            )}
+                        </VStack>
+                    );
+                },
             },
             {
                 key: "localVersion",
@@ -212,7 +227,7 @@ export function About({
                 ),
             },
         ],
-        [],
+        [duplicateNames],
     );
 
     return (
@@ -225,30 +240,15 @@ export function About({
                         gap={3}
                         wrap="wrap"
                     >
-                        <HStack gap={3} vAlign="center">
-                            <Card
-                                variant="muted"
-                                padding={2}
-                                aria-hidden="true"
-                                style={{ flexShrink: 0 }}
+                        <HStack gap={2} vAlign="center" wrap="wrap">
+                            <Heading level={2}>Skynet Agent</Heading>
+                            <Text
+                                color="secondary"
+                                hasTabularNumbers
+                                data-selectable="true"
                             >
-                                <Icon icon={SparklesIcon} size="md" />
-                            </Card>
-                            <VStack gap={0.5}>
-                                <HStack gap={2} vAlign="center" wrap="wrap">
-                                    <Heading level={2}>Skynet Agent</Heading>
-                                    <Badge
-                                        variant="neutral"
-                                        label={clientVersion}
-                                    />
-                                </HStack>
-                                <Text type="supporting" color="secondary">
-                                    {platformLabel(capabilities?.platform)} ·{" "}
-                                    {isolationLabel(
-                                        capabilities?.runtimeIsolation,
-                                    )}
-                                </Text>
-                            </VStack>
+                                {clientVersion}
+                            </Text>
                         </HStack>
                         <HStack gap={1} vAlign="center">
                             <IconButton
@@ -303,7 +303,7 @@ export function About({
                             <HStack gap={1.5} vAlign="center">
                                 <StatusDot
                                     variant={
-                                        about?.gatewayVersion?.trim()
+                                        hasGatewayVersion
                                             ? "success"
                                             : "neutral"
                                     }
@@ -314,16 +314,13 @@ export function About({
                                 </Text>
                             </HStack>
                         </MetadataListItem>
-                        <MetadataListItem label="能力">
-                            {capabilitiesSummary(capabilities)}
-                        </MetadataListItem>
                     </MetadataList>
                 </VStack>
             </Card>
 
             <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                 <HStack gap={2} vAlign="center">
-                    <Heading level={2}>子应用版本</Heading>
+                    <Heading level={2}>子应用</Heading>
                     <Badge
                         variant="neutral"
                         label={
@@ -443,43 +440,52 @@ export function About({
                             edge="flush"
                             data-selectable="true"
                         >
-                            {displayedRows.map((row) => (
-                                <ListItem
-                                    key={row.id}
-                                    label={row.name}
-                                    description={
-                                        <VStack gap={0.5}>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                                style={{
-                                                    overflowWrap: "anywhere",
-                                                }}
-                                            >
-                                                {row.id}
-                                            </Text>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                                hasTabularNumbers
-                                                style={{
-                                                    overflowWrap: "anywhere",
-                                                }}
-                                            >
-                                                客户端 {row.localVersion} ·
-                                                服务端 {row.serverVersion}
-                                            </Text>
-                                        </VStack>
-                                    }
-                                    endContent={
-                                        <Badge
-                                            variant={row.statusVariant}
-                                            label={row.statusLabel}
-                                            style={{ flexShrink: 0 }}
-                                        />
-                                    }
-                                />
-                            ))}
+                            {displayedRows.map((row) => {
+                                const showId = duplicateNames.has(
+                                    row.name.trim(),
+                                );
+                                return (
+                                    <ListItem
+                                        key={row.id}
+                                        label={row.name}
+                                        description={
+                                            <VStack gap={0.5}>
+                                                {showId && (
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                        style={{
+                                                            overflowWrap:
+                                                                "anywhere",
+                                                        }}
+                                                    >
+                                                        {row.id}
+                                                    </Text>
+                                                )}
+                                                <Text
+                                                    type="supporting"
+                                                    color="secondary"
+                                                    hasTabularNumbers
+                                                    style={{
+                                                        overflowWrap:
+                                                            "anywhere",
+                                                    }}
+                                                >
+                                                    客户端 {row.localVersion} ·
+                                                    服务端 {row.serverVersion}
+                                                </Text>
+                                            </VStack>
+                                        }
+                                        endContent={
+                                            <Badge
+                                                variant={row.statusVariant}
+                                                label={row.statusLabel}
+                                                style={{ flexShrink: 0 }}
+                                            />
+                                        }
+                                    />
+                                );
+                            })}
                         </List>
                     </Card>
                     {hasMoreRows && (

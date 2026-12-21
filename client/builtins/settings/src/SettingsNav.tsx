@@ -253,19 +253,22 @@ export function SettingsSideNav({
             }
             footerIcons={
                 isCollapsed && snapshot?.user ? (
-                    <IconButton
-                        label="退出登录"
-                        tooltip={`退出登录（${snapshot.user.username}）`}
-                        variant="ghost"
-                        size="sm"
-                        icon={
-                            <Icon
-                                icon={ArrowRightStartOnRectangleIcon}
-                                size="sm"
-                            />
-                        }
-                        onClick={onRequestLogout}
-                    />
+                    <VStack gap={2} hAlign="center">
+                        <Avatar name={snapshot.user.username} size={24} />
+                        <IconButton
+                            label="退出登录"
+                            tooltip={`退出登录（${snapshot.user.username}）`}
+                            variant="ghost"
+                            size="sm"
+                            icon={
+                                <Icon
+                                    icon={ArrowRightStartOnRectangleIcon}
+                                    size="sm"
+                                />
+                            }
+                            onClick={onRequestLogout}
+                        />
+                    </VStack>
                 ) : undefined
             }
             collapsible={{ hasButton: false }}

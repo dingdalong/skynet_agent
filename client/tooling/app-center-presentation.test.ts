@@ -75,7 +75,10 @@ describe("app-center presentation helpers", () => {
     });
 
     it("formats version badges and shortens long docker digests", () => {
-        expect(formatVersionBadge("1.2.3")).toBe("v1.2.3");
+        expect(formatVersionBadge("1.2.3+012345abcdef")).toBe("v1.2.3");
+        expect(formatVersionBadge("1.2.3-rc.1+012345abcdef")).toBe(
+            "v1.2.3-rc.1",
+        );
         expect(formatVersionBadge("v2.0.0")).toBe("v2.0.0");
         expect(formatVersionBadge("  ")).toBe("");
         expect(
@@ -447,6 +450,13 @@ describe("app-center presentation helpers", () => {
         expect(formatUpdateTransition("1.0.0", "1.0.0", "128 KB")).toBe(
             "1.0.0 · 有新构建 · 128 KB",
         );
+        expect(
+            formatUpdateTransition(
+                "1.0.0+012345abcdef",
+                "1.0.0+fedcba987654",
+                "128 KB",
+            ),
+        ).toBe("1.0.0 · 有新构建 · 128 KB");
         expect(formatUpdateTransition(undefined, "1.1.0", "128 KB")).toBe(
             "1.1.0 · 128 KB",
         );
@@ -455,10 +465,13 @@ describe("app-center presentation helpers", () => {
             "",
         );
 
-        expect(formatPackageMeta("1.2.0", "abc123", "2 MB")).toBe(
-            "1.2.0 · abc123 · 2 MB",
+        expect(formatPackageMeta("1.2.0+012345abcdef", "2 MB")).toBe(
+            "1.2.0 · 2 MB",
         );
-        expect(formatPackageMeta("1.2.0", "", "2 MB")).toBe("1.2.0 · 2 MB");
+        expect(formatPackageMeta("1.2.0-rc.1+012345abcdef", "2 MB")).toBe(
+            "1.2.0-rc.1 · 2 MB",
+        );
+        expect(formatPackageMeta("1.2.0", "")).toBe("1.2.0");
     });
 
     it("selects distinct empty-state copy for empty catalogs vs filtered searches", () => {

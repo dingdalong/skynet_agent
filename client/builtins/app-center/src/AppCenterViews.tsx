@@ -23,6 +23,7 @@ import {
     VStack,
 } from "@astryxdesign/core";
 import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
+import { formatReleaseVersion } from "@skynet/contracts";
 import { builtinAppArtworkSrc } from "../../../packages/tokens/artwork";
 import {
     coverForApp,
@@ -383,7 +384,7 @@ export function ServiceCard({
         service.pending?.client ??
         service.approved?.client ??
         service.test_slot?.client;
-    const clientVersion = clientPkg?.version?.trim();
+    const clientVersion = formatReleaseVersion(clientPkg?.version);
     const pendingAi = service.pending
         ? summarizeAiReview(service.pending.ai_review)
         : null;

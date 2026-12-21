@@ -182,6 +182,10 @@ export class HostCore {
     #lastUsername?: string;
     private readonly auth: AuthClient;
     private readonly hostOrigin: string;
+    private readonly logInfo: (
+        event: string,
+        detail: Record<string, string>,
+    ) => void;
 
     constructor(
         url: string,
@@ -198,10 +202,14 @@ export class HostCore {
             installTimeouts?: { totalMs: number; idleMs: number };
             testSubdomain?: boolean;
             fetcher?: typeof fetch;
+            logInfo?: (event: string, detail: Record<string, string>) => void;
         },
     ) {
         this.hostOrigin = url;
         this.auth = auth ?? createCookieAuthClient(url, options?.fetcher);
+        this.logInfo =
+            options?.logInfo ??
+            ((event, detail) => console.info("[web-host]", event, detail));
         this.#testSubdomain = options?.testSubdomain ?? isTestSubdomainUrl(url);
         this.#installed = options?.installed ? { ...options.installed } : {};
         if (options?.installTimeouts)
@@ -214,6 +222,27 @@ export class HostCore {
             (event) => this.onGatewayEvent(event),
             options?.fetcher,
         );
+        this.logInfo("versions.init", {
+            host: this.fullVersion(this.version.version, this.version.build),
+            apps: this.localVersionsSummary(),
+        });
+    }
+
+    private fullVersion(version?: string, build?: string): string {
+        const cleanVersion = version?.trim() ?? "";
+        if (!cleanVersion) return "unreported";
+        const cleanBuild = build?.trim() ?? "";
+        return cleanBuild ? `${cleanVersion}+${cleanBuild}` : cleanVersion;
+    }
+
+    private localVersionsSummary(): string {
+        return [...this.entries.values()]
+            .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+            .map(
+                (entry) =>
+                    `${entry.id}=${this.fullVersion(entry.version, entry.build)}`,
+            )
+            .join(",");
     }
 
     private async withAppHttpSlot<T>(
@@ -540,6 +569,14 @@ export class HostCore {
                   }
                 : { ...defaults };
             this.#workspace = initialWorkspace(this.known(), saved);
+            this.logInfo("versions.connected", {
+                host: this.fullVersion(
+                    this.version.version,
+                    this.version.build,
+                ),
+                gateway: this.gateway.version?.trim() || "unreported",
+                apps: this.localVersionsSummary(),
+            });
             this.publish();
             if (testScope) {
                 void this.launchTestScopeApp(testScope.appId, this.#account);
@@ -1199,13 +1236,32 @@ export class HostCore {
                 }
                 return { __hostOpenUrl: testUrl };
             }
-            case "settings.onlineVersions":
+            case "settings.onlineVersions": {
                 this.requireApp(actor, "settings");
-                return {
-                    online: (await this.catalog()).catalog.filter(
-                        (item) => item.online === true,
+                const online = (await this.catalog()).catalog.filter(
+                    (item) => item.online === true,
+                );
+                const onlineSummary = [...online]
+                    .sort((a, b) =>
+                        String(a.app_id ?? "").localeCompare(
+                            String(b.app_id ?? ""),
+                        ),
+                    )
+                    .map(
+                        (item) =>
+                            `${String(item.app_id ?? "")}=${String(item.version ?? "").trim() || "unreported"}`,
+                    )
+                    .join(",");
+                this.logInfo("versions.online", {
+                    host: this.fullVersion(
+                        this.version.version,
+                        this.version.build,
                     ),
-                };
+                    gateway: this.gateway.version?.trim() || "unreported",
+                    online: onlineSummary,
+                });
+                return { online };
+            }
             case "user-management.list":
             case "user-management.create":
             case "user-management.setPermissions":
@@ -1840,6 +1896,15 @@ export class HostCore {
                 );
                 this.#installed = nextInstalled;
                 this.entries.set(id, candidate);
+                this.logInfo("versions.packageInstalled", {
+                    appId: id,
+                    action: oldDigest ? "update" : "install",
+                    version: this.fullVersion(
+                        candidate.version,
+                        candidate.build,
+                    ),
+                    digest: pkgDigest,
+                });
                 const reconciled = initialWorkspace(this.known(), {
                     layouts: this.#workspace.layouts,
                 });
@@ -1917,6 +1982,11 @@ export class HostCore {
             );
         }
         this.entries.delete(id);
+        this.logInfo("versions.packageRemoved", {
+            appId: id,
+            version: this.fullVersion(existing.version, existing.build),
+            digest: oldDigest ?? "",
+        });
         const reconciled = initialWorkspace(this.known(), {
             layouts: nextWorkspace.layouts,
         });

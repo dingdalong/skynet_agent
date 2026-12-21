@@ -1527,8 +1527,12 @@ final class WebViewTests: XCTestCase {
             "Array.from(document.querySelectorAll('ul[aria-label=\"内置\"] li')).find(row => row.textContent.includes('设置')).querySelector('button')?.click()"
         )
         try await harness.until(
-            "document.body.innerText.includes('共享动作') && document.body.innerText.includes('应用包大小')")
+            "document.body.innerText.includes('共享动作') && document.body.innerText.includes('应用包大小') && !document.body.innerText.includes('构建')"
+        )
         try await harness.click("返回应用")
+        try await harness.until(
+            "document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === 'settings'"
+        )
         try await harness.activateToolbar("sidebar")
         try await harness.until(
             "(document.querySelector('nav[aria-label=\"设置导航\"]')?.getBoundingClientRect().width ?? 999) < 100"
@@ -1544,6 +1548,20 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('button[aria-label=\"刷新版本\"]') !== null"
         )
+        let aboutClean =
+            try await harness.web.evaluateJavaScript(
+                """
+                (()=>{
+                    const text=document.querySelector('[data-settings-content]')?.innerText ?? '';
+                    return text.includes('Skynet Agent')
+                        && text.includes('Gateway')
+                        && !text.includes('独立进程隔离')
+                        && !text.includes('Worker 隔离')
+                        && !text.includes('支持分屏')
+                        && !/\\+[0-9a-f]{12}/i.test(text);
+                })()
+                """) as? Bool
+        XCTAssertEqual(aboutClean, true)
         let agent = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["agent"]))
         defer { agent.close() }
         try await agent.untilToolbar("new", labelContaining: "新建会话")
