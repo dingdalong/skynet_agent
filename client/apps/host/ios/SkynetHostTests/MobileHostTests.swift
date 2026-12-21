@@ -66,6 +66,15 @@ final class MobileHostTests: XCTestCase {
         XCTAssertTrue(retainedSettings === descendant(settings) { $0 as? WKWebView })
     }
 
+    private func activeHostWindow() -> UIWindow? {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        return windows.first(where: { $0.isKeyWindow && !$0.isHidden })
+            ?? windows.first(where: { !$0.isHidden && $0.alpha > 0 })
+            ?? windows.first
+    }
+
     private func waitForWeb(_ web: WKWebView, _ condition: String) async throws {
         for _ in 0..<150 {
             if (try? await web.evaluateJavaScript(condition)) as? Bool == true { return }
@@ -396,13 +405,20 @@ final class MobileHostTests: XCTestCase {
         let handler = ReadyHandler()
         configuration.userContentController.add(handler, name: "skynet")
         configuration.websiteDataStore = .nonPersistent()
+        configuration.suppressesIncrementalRendering = true
         configuration.setURLSchemeHandler(AppAssets(entry: try XCTUnwrap(entry)), forURLScheme: "skynet-app")
         configuration.userContentController.addUserScript(
             try AppPresentation.bootstrap(snapshot: snapshot, presentationId: UUID().uuidString))
-        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 393, height: 700), configuration: configuration)
-        let hostWindow = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows).first
-        hostWindow?.addSubview(web)
+        let targetSize = CGSize(width: 393, height: 700)
+        let web = WKWebView(frame: CGRect(origin: .zero, size: targetSize), configuration: configuration)
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        web.scrollView.isScrollEnabled = false
+        let hostWindow = try XCTUnwrap(activeHostWindow(), "Missing visible host window for iOS WebKit test")
+        hostWindow.addSubview(web)
+        hostWindow.bringSubviewToFront(web)
+        web.setNeedsLayout()
+        web.layoutIfNeeded()
+        await displayFrame()
         defer {
             web.stopLoading()
             web.removeFromSuperview()
@@ -414,30 +430,43 @@ final class MobileHostTests: XCTestCase {
             if (try? await web.evaluateJavaScript("document.body?.innerText.includes('外观模式')")) as? Bool
                 == true
             {
+                try await waitForStableViewport(web, size: targetSize)
                 let overflow =
                     try await web.evaluateJavaScript("document.documentElement.scrollWidth>393") as? Bool
                 XCTAssertEqual(overflow, false)
                 // Astryx keeps the visual segment pill compact and expands its coarse-pointer
                 // touch hit area to >= 44px via `useTouchHitArea` on `::after`.
                 var touchHeight: Double = 0
+                var touchDetail = ""
                 for _ in 0..<100 {
                     let measured =
                         try await web.evaluateJavaScript(
                             """
                             (() => {
                                 const button = document.querySelector('button[role=radio]');
-                                if (!button) return 0;
+                                if (!button) return { touchHeight: 0, detail: 'missing button[role=radio]' };
                                 const rect = button.getBoundingClientRect();
                                 const after = getComputedStyle(button, '::after');
                                 const hitHeight = after.content !== 'none' ? parseFloat(after.height) || 0 : 0;
-                                return Math.max(rect.height, hitHeight);
+                                const topInset = button.style.getPropertyValue('--astryx-hit-inset-top') || 'unset';
+                                const bottomInset = button.style.getPropertyValue('--astryx-hit-inset-bottom') || 'unset';
+                                const anims = button.parentElement?.getAnimations?.({ subtree: true }).map(a => a.playState).join(',') ?? '';
+                                return {
+                                    touchHeight: Math.max(rect.height, hitHeight),
+                                    detail: `rect=${Math.round(rect.width)}x${Math.round(rect.height)}@${Math.round(rect.top)}..${Math.round(rect.bottom)} afterContent=${after.content} afterHeight=${after.height} insets=${topInset}/${bottomInset} size=${button.dataset.size ?? ''} coarse=${matchMedia('(pointer:coarse)').matches} vis=${document.visibilityState} inner=${innerWidth}x${innerHeight} anims=[${anims}]`
+                                };
                             })()
-                            """) as? Double ?? 0
-                    touchHeight = measured
+                            """) as? [String: Any]
+                    touchHeight = measured?["touchHeight"] as? Double ?? 0
+                    touchDetail = measured?["detail"] as? String ?? ""
                     if touchHeight >= 44 { break }
+                    await displayFrame()
                     try await Task.sleep(nanoseconds: 100_000_000)
                 }
-                XCTAssertGreaterThanOrEqual(touchHeight, 44)
+                XCTAssertGreaterThanOrEqual(
+                    touchHeight, 44,
+                    "\(touchDetail) readyCount=\(handler.readyCount) windowHidden=\(hostWindow.isHidden) key=\(hostWindow.isKeyWindow)"
+                )
                 return
             }
             try await Task.sleep(nanoseconds: 100_000_000)
@@ -472,9 +501,9 @@ final class MobileHostTests: XCTestCase {
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 393, height: 350), configuration: configuration)
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.scrollView.isScrollEnabled = false
-        let hostWindow = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows).first
-        hostWindow?.addSubview(web)
+        let hostWindow = try XCTUnwrap(activeHostWindow(), "Missing visible host window for iOS WebKit test")
+        hostWindow.addSubview(web)
+        hostWindow.bringSubviewToFront(web)
         handler.web = web
         defer {
             web.stopLoading()
