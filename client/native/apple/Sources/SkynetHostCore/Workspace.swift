@@ -3,19 +3,21 @@ import Foundation
 import HostCoreNative
 
 public struct LauncherLayout: Codable, Equatable {
+    public static let defaultDock = ["agent", "settings", "app-center"]
+
     public var dock: [String]
     public var desktop: [String]
 
     private enum CodingKeys: String, CodingKey { case dock, desktop }
 
-    public init(dock: [String] = ["agent"], desktop: [String] = []) {
+    public init(dock: [String] = LauncherLayout.defaultDock, desktop: [String] = []) {
         self.dock = dock
         self.desktop = desktop
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        dock = try container.decodeIfPresent([String].self, forKey: .dock) ?? ["agent"]
+        dock = try container.decodeIfPresent([String].self, forKey: .dock) ?? Self.defaultDock
         desktop = try container.decodeIfPresent([String].self, forKey: .desktop) ?? []
     }
 }

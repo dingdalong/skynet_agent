@@ -7,8 +7,10 @@ final class WorkspaceTests: XCTestCase {
         var workspace = Workspace()
         let apps: Set<String> = ["agent", "settings", "notes"]
         workspace.reconcileLaunchers(knownApps: apps)
-        XCTAssertEqual(workspace.layouts.wide.desktop, ["notes", "settings"])
-        XCTAssertEqual(workspace.layouts.narrow.desktop, ["notes", "settings"])
+        XCTAssertEqual(workspace.layouts.wide.dock, ["agent", "settings"])
+        XCTAssertEqual(workspace.layouts.wide.desktop, ["notes"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent", "settings"])
+        XCTAssertEqual(workspace.layouts.narrow.desktop, ["notes"])
         try workspace.apply(
             "undock", ["appId": "settings", "beforeAppId": "notes", "tier": "wide"], knownApps: apps)
         try workspace.apply(
@@ -19,33 +21,47 @@ final class WorkspaceTests: XCTestCase {
         workspace = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(workspace))
         XCTAssertEqual(workspace.layouts.wide.desktop, ["settings", "agent", "notes"])
         XCTAssertEqual(workspace.layouts.wide.dock, [])
-        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
-        XCTAssertEqual(workspace.layouts.narrow.desktop, ["notes", "settings"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent", "settings"])
+        XCTAssertEqual(workspace.layouts.narrow.desktop, ["notes"])
         workspace.reconcileLaunchers(knownApps: ["agent", "settings", "calendar"])
         XCTAssertEqual(workspace.layouts.wide.desktop, ["settings", "agent", "calendar"])
-        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
-        XCTAssertEqual(workspace.layouts.narrow.desktop, ["settings", "calendar"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent", "settings"])
+        XCTAssertEqual(workspace.layouts.narrow.desktop, ["calendar"])
     }
 
     func testDockOrderSurvivesRelaunchIncludingEmptyDock() throws {
-        let apps: Set<String> = ["settings", "agent"]
+        let apps: Set<String> = ["settings", "agent", "app-center"]
         var workspace = Workspace()
-        XCTAssertEqual(workspace.layouts.wide.dock, ["agent"])
-        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
+        XCTAssertEqual(workspace.layouts.wide.dock, ["agent", "settings", "app-center"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent", "settings", "app-center"])
         try workspace.apply(
             "dock", ["appId": "settings", "beforeAppId": "agent", "tier": "wide"], knownApps: apps)
         workspace = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(workspace))
-        XCTAssertEqual(workspace.layouts.wide.dock, ["settings", "agent"])
-        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent"])
+        XCTAssertEqual(workspace.layouts.wide.dock, ["settings", "agent", "app-center"])
+        XCTAssertEqual(workspace.layouts.narrow.dock, ["agent", "settings", "app-center"])
         for id in workspace.layouts.wide.dock {
             try workspace.apply("undock", ["appId": id, "tier": "wide"], knownApps: apps)
         }
-        try workspace.apply("undock", ["appId": "agent", "tier": "narrow"], knownApps: apps)
+        for id in workspace.layouts.narrow.dock {
+            try workspace.apply("undock", ["appId": id, "tier": "narrow"], knownApps: apps)
+        }
         workspace = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(workspace))
         XCTAssertEqual(workspace.layouts.wide.dock, [])
         XCTAssertEqual(workspace.layouts.narrow.dock, [])
         XCTAssertEqual(workspace.mode, "desktop")
         XCTAssertTrue(workspace.recent.isEmpty)
+
+        // Existing saved single-app Dock must stay intact rather than being reset to the 3-app default.
+        let savedLegacyJSON = Data(
+            """
+            {"layouts":{"wide":{"dock":["agent"],"desktop":["app-center","settings"]},"narrow":{"dock":["agent"],"desktop":["app-center","settings"]}}}
+            """.utf8)
+        var saved = try JSONDecoder().decode(Workspace.self, from: savedLegacyJSON)
+        saved.reconcileLaunchers(knownApps: apps)
+        XCTAssertEqual(saved.layouts.wide.dock, ["agent"])
+        XCTAssertEqual(saved.layouts.wide.desktop, ["app-center", "settings"])
+        XCTAssertEqual(saved.layouts.narrow.dock, ["agent"])
+        XCTAssertEqual(saved.layouts.narrow.desktop, ["app-center", "settings"])
     }
 
     func testTwoTierDockLimitsAndNarrowDerivation() throws {
@@ -124,6 +140,7 @@ final class WorkspaceTests: XCTestCase {
         let login = try AccountSession(dataRoot: root, user: user, knownApps: apps)
         try login.apply("dock", ["appId": "settings", "tier": "wide"], knownApps: apps)
         try login.apply("undock", ["appId": "agent", "tier": "narrow"], knownApps: apps)
+        try login.apply("undock", ["appId": "settings", "tier": "narrow"], knownApps: apps)
         try login.apply("open", ["appId": "agent"], knownApps: apps)
         try login.apply("split", ["appId": "agent", "edge": "right"], knownApps: apps)
         try login.apply("resize", ["ratio": 0.6], knownApps: apps)

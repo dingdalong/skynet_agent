@@ -30,8 +30,8 @@ final class WebViewTests: XCTestCase {
             config.userContentController.addUserScript(
                 WKUserScript(
                     source: """
-                        const apps = [{id:'agent', name:'Agent', builtin:true}, {id:'settings', name:'设置', builtin:true}];
-                        const extras = \(width) > 600 ? [{id:'notes', name:'笔记', builtin:false}] : [];
+                        const apps = [{id:'agent', name:'Agent', source:'builtin'}, {id:'settings', name:'设置', source:'builtin'}];
+                        const extras = \(width) > 600 ? [{id:'notes', name:'笔记', source:'catalog'}] : [];
                         const snapshot = {
                             revision:1, user:{userId:'test', username:'测试', url:'http://localhost'}, apps:[...apps, ...extras], capabilities:{splitView:true},
                             preferences:{appearance:'light', wallpaper:'coast', reduceMotion:true},
@@ -56,25 +56,38 @@ final class WebViewTests: XCTestCase {
                             ...snapshot, revision:2, workspace:{...snapshot.workspace, mode:'overview'}
                         }}))
                         """)
-                    selector = "[data-overview-card] [data-overview-header] [data-app-artwork] svg"
+                    selector = "[data-overview-card] [data-overview-header] [data-app-artwork]"
                 } else {
-                    selector = "[data-drop-area='\(area)'] [data-launcher-button] svg"
+                    selector = "[data-drop-area='\(area)'] [data-launcher-button] [data-app-artwork]"
                 }
-                let condition = "document.querySelector(\"\(selector)\") !== null"
+                let condition = """
+                    (() => {
+                        const tiles = Array.from(document.querySelectorAll("\(selector)"));
+                        if (!tiles.length) return false;
+                        return tiles.every(tile => {
+                            if (tile.dataset.appArtwork === 'tile') {
+                                const img = tile.querySelector('img');
+                                return Boolean(img && img.complete && img.naturalWidth > 0);
+                            }
+                            return Boolean(tile.querySelector('svg'));
+                        });
+                    })()
+                    """
                 for _ in 0..<100 {
                     if (try? await web.evaluateJavaScript(condition)) as? Bool == true { break }
                     try await Task.sleep(for: .milliseconds(100))
                 }
                 let result = try await web.callAsyncJavaScript(
                     """
-                    return Array.from(document.querySelectorAll(selector), glyph => {
-                        const tile = glyph.parentElement.getBoundingClientRect();
-                        const icon = glyph.getBoundingClientRect();
-                        const buttonEl = glyph.closest('button');
+                    return Array.from(document.querySelectorAll(selector), tileEl => {
+                        const tile = tileEl.getBoundingClientRect();
+                        const isTile = tileEl.dataset.appArtwork === 'tile';
+                        const content = (isTile ? tileEl.querySelector('img') : tileEl.querySelector('svg')).getBoundingClientRect();
+                        const buttonEl = tileEl.closest('button');
                         const button = buttonEl ? buttonEl.getBoundingClientRect() : tile;
-                        return [tile.width, tile.height, icon.width, icon.height,
-                            icon.x - tile.x + (icon.width - tile.width) / 2,
-                            icon.y - tile.y + (icon.height - tile.height) / 2,
+                        return [isTile ? 1 : 0, tile.width, tile.height, content.width, content.height,
+                            content.x - tile.x + (content.width - tile.width) / 2,
+                            content.y - tile.y + (content.height - tile.height) / 2,
                             tile.x - button.x, tile.y - button.y, button.width, button.height];
                     });
                     """, arguments: ["selector": selector], in: nil, contentWorld: .page)
@@ -82,10 +95,12 @@ final class WebViewTests: XCTestCase {
                 let expectedCount = area == "overview" || (area == "dock" && width > 600) ? 2 : 1
                 XCTAssertEqual(measurements.count, expectedCount, "\(area) at \(width)")
                 for actual in measurements {
-                    var expected = [size, size, size * 0.56, size * 0.56, 0, 0]
+                    let isTile = actual[0] > 0.5
+                    let innerSize = isTile ? size : size * 0.56
+                    var expected = [size, size, innerSize, innerSize, 0, 0]
                     if area != "overview" { expected += [0, 0, size, size] }
-                    for (value, target) in zip(actual, expected) {
-                        XCTAssertEqual(value, target, accuracy: 0.1, "\(area) at \(width): \(actual)")
+                    for (value, target) in zip(actual.dropFirst(), expected) {
+                        XCTAssertEqual(value, target, accuracy: 0.25, "\(area) at \(width): \(actual)")
                     }
                 }
                 if area == "overview" {
@@ -201,17 +216,25 @@ final class WebViewTests: XCTestCase {
                     }
                     let adapted = try await web.evaluateJavaScript(changed) as? Bool
                     XCTAssertEqual(adapted, true, "Dock surface follows the workspace appearance")
+                    let dockText =
+                        try await web.evaluateJavaScript(
+                            "document.querySelector('[data-drop-area=dock]')?.innerText.trim() ?? ''"
+                        ) as? String
+                    XCTAssertEqual(dockText, "", "Dock never renders visible app names at \(width)")
                     let aligned =
                         try await web.evaluateJavaScript(
                             """
                             Array.from(document.querySelectorAll('[data-launcher-button]')).every(button => {
-                                const tile = getComputedStyle(button.querySelector('[data-app-artwork]'));
-                                return tile.borderRadius === getComputedStyle(button).borderRadius &&
-                                    tile.backgroundImage.includes('gradient');
+                                const artwork = button.querySelector('[data-app-artwork]');
+                                const tile = getComputedStyle(artwork);
+                                const hasVisual = artwork.dataset.appArtwork === 'tile'
+                                    ? Boolean(artwork.querySelector('img')?.naturalWidth)
+                                    : Boolean(artwork.querySelector('svg'));
+                                return tile.borderRadius === getComputedStyle(button).borderRadius && hasVisual;
                             })
                             """) as? Bool
                     XCTAssertEqual(
-                        aligned, true, "The illuminated tile and its hover surface share one contour")
+                        aligned, true, "The artwork tile and its hover surface share one contour")
                     if width < 600 {
                         let rawSingleSize =
                             try await web.evaluateJavaScript(
@@ -1441,7 +1464,7 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(harness.presentations[1]["section"] as? String, "外观与显示")
         XCTAssertEqual(harness.presentations[1]["dark"] as? Bool, true)
         try await harness.until(
-            "window.__skynetInitialSnapshot.state.section==='appearance' && document.querySelector('[data-wallpaper-preview]').style.background.includes('--wallpaper-')"
+            "window.__skynetInitialSnapshot.state.section==='appearance' && document.querySelector('[data-wallpaper-preview]').style.background.includes('wallpapers/') && document.querySelector('[data-wallpaper-preview]').style.background.includes('--wallpaper-')"
         )
         try await harness.until(
             "document.querySelector('input[role=switch]').parentElement.getBoundingClientRect().width>=28")

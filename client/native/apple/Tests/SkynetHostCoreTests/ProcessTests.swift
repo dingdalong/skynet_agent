@@ -1141,7 +1141,7 @@ final class ProcessTests: XCTestCase {
             "login", ["url": url, "username": "native-agent", "password": "native-fixture-password"])
         XCTAssertEqual(
             dictionary(dictionary(dictionary(first["workspace"])["layouts"])["wide"])["dock"] as? [String],
-            [appId])
+            ["app-center", appId])
         XCTAssertEqual(dictionary(first["workspace"])["panes"] as? [String], [])
         XCTAssertEqual(try previousState() as? [String: String], ["page": "home", "draft": "account A"])
     }

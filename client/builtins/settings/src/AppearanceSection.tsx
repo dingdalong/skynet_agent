@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import {
     AspectRatio,
     Badge,
@@ -35,6 +35,16 @@ const MODE_ICONS: Record<Appearance, typeof SunIcon> = {
     system: ComputerDesktopIcon,
 };
 
+function wallpaperPreviewStyle(
+    wallpaper: Wallpaper,
+    dark: boolean,
+): CSSProperties {
+    const mode = dark ? "dark" : "light";
+    return {
+        background: `url("./wallpapers/${wallpaper}-${mode}.webp") center / cover no-repeat, var(--wallpaper-${wallpaper})`,
+    };
+}
+
 export function AppearanceSection({
     preferences,
     compact,
@@ -68,9 +78,10 @@ export function AppearanceSection({
                     gap={3}
                     width="100%"
                     aria-hidden="true"
-                    style={{
-                        background: `var(--wallpaper-${preferences.wallpaper})`,
-                    }}
+                    style={wallpaperPreviewStyle(
+                        preferences.wallpaper,
+                        effectiveDark,
+                    )}
                 >
                     <HStack
                         hAlign="between"
@@ -160,9 +171,10 @@ export function AppearanceSection({
                                             children={null}
                                             data-wallpaper-preview
                                             aria-hidden="true"
-                                            style={{
-                                                background: `var(--wallpaper-${option.value})`,
-                                            }}
+                                            style={wallpaperPreviewStyle(
+                                                option.value,
+                                                effectiveDark,
+                                            )}
                                         />
                                         <HStack
                                             padding={2}

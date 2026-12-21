@@ -100,6 +100,7 @@ import {
     type PaletteAction,
 } from "./presentation";
 import { useOverviewMotion } from "./useOverviewMotion";
+import { wallpaperBackgroundStyle } from "./wallpaper";
 
 type Execute = (
     name: WorkspaceCommandName,
@@ -853,6 +854,10 @@ export function Workspace(props: ShellProps) {
     const [overviewLimit, setOverviewLimit] = useState(OVERVIEW_PAGE_SIZE);
     const showToast = useToast();
     const snapPaging = useSnapPaging({ pages: "item" });
+    const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
+    const effectiveDark =
+        snapshot.preferences.appearance === "dark" ||
+        (snapshot.preferences.appearance === "system" && systemPrefersDark);
     const systemReduceMotion = useMediaQuery(
         "(prefers-reduced-motion: reduce)",
     );
@@ -1079,10 +1084,12 @@ export function Workspace(props: ShellProps) {
             gap={0}
             style={{
                 overflow: "hidden",
-                background:
-                    workspace.mode === "apps"
-                        ? undefined
-                        : `var(--wallpaper-${preferences.wallpaper})`,
+                ...(workspace.mode === "apps"
+                    ? undefined
+                    : wallpaperBackgroundStyle(
+                          preferences.wallpaper,
+                          effectiveDark,
+                      )),
             }}
         >
             {workspace.mode === "desktop" ? (
@@ -1101,7 +1108,10 @@ export function Workspace(props: ShellProps) {
                     gap={0}
                     style={{
                         minHeight: 0,
-                        background: `var(--wallpaper-${preferences.wallpaper})`,
+                        ...wallpaperBackgroundStyle(
+                            preferences.wallpaper,
+                            effectiveDark,
+                        ),
                     }}
                 >
                     <VStack

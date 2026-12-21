@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+    Avatar,
     Banner,
     Button,
     Card,
@@ -22,7 +23,7 @@ import {
     GlobeAltIcon,
     UserIcon,
 } from "@heroicons/react/24/outline";
-import { SparklesIcon } from "@heroicons/react/24/solid";
+import { agentArtwork } from "../../../packages/tokens/artwork";
 import {
     parseServerAddress,
     validateLoginInput,
@@ -220,11 +221,16 @@ export function Login({
                             align="center"
                             justify="center"
                             aria-hidden="true"
-                            data-app-artwork="graphite"
+                            data-app-artwork="tile"
+                            data-app-artwork-id="agent"
                         >
-                            <Icon
-                                icon={SparklesIcon}
-                                style={{ width: "56%", height: "56%" }}
+                            <Avatar
+                                src={agentArtwork}
+                                name="Skynet Agent"
+                                alt=""
+                                size={48}
+                                shape="square"
+                                tooltip={false}
                             />
                         </HStack>
                         <Text weight="bold" size="lg" justify="center">

@@ -11,6 +11,7 @@ type Wasm = Record<string, (...args: number[]) => number> & {
 };
 
 const LAYOUT_TIERS: readonly LayoutTier[] = ["wide", "narrow"];
+const DEFAULT_DOCK = ["agent", "settings", "app-center"] as const;
 
 export const workspaceCommands = [
     "home",
@@ -42,7 +43,7 @@ function reconcileTier(
         }
         return result;
     };
-    const validDock = take(layout?.dock ?? ["agent"]);
+    const validDock = take(layout?.dock ?? DEFAULT_DOCK);
     const dock = validDock.slice(0, dockLimit);
     const overflow = validDock.slice(dockLimit);
     const desktop = take(layout?.desktop);

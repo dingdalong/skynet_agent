@@ -28,9 +28,7 @@ import {
     CubeIcon,
     MagnifyingGlassIcon,
     RectangleStackIcon,
-    Squares2X2Icon,
 } from "@heroicons/react/24/outline";
-import { SparklesIcon } from "@heroicons/react/24/solid";
 import type {
     AppSummary,
     HostSnapshot,
@@ -38,6 +36,7 @@ import type {
     LayoutTier,
     WorkspaceCommandName,
 } from "@skynet/contracts";
+import { builtinAppArtworkSrc } from "../../tokens/artwork";
 import {
     canAcceptDrop,
     commitLauncherMove,
@@ -62,9 +61,10 @@ import {
 } from "./launcherLayout";
 import { formatServerHost } from "./presentation";
 import { useLauncherMotion } from "./useLauncherMotion";
+import { wallpaperBackgroundStyle } from "./wallpaper";
 import "./launcher.css";
 
-const launcherIconSize = 60;
+const launcherIconSize = 60 as const;
 const touchHoldDelayMs = 220;
 
 export function AppArtwork({
@@ -72,16 +72,32 @@ export function AppArtwork({
     size = launcherIconSize,
 }: {
     app: AppSummary;
-    size?: number;
+    size?: 24 | 32 | 48 | 60;
 }) {
-    const agent = app.source === "builtin" && app.id === "agent";
-    const glyph = agent
-        ? SparklesIcon
-        : app.source === "builtin" && app.id === "settings"
-          ? Cog6ToothIcon
-          : app.source === "builtin" && app.id === "app-center"
-            ? Squares2X2Icon
-            : CubeIcon;
+    const artworkSrc = builtinAppArtworkSrc(app);
+    if (artworkSrc) {
+        return (
+            <HStack
+                as="span"
+                width={size}
+                height={size}
+                align="center"
+                justify="center"
+                aria-hidden="true"
+                data-app-artwork="tile"
+                data-app-artwork-id={app.id}
+            >
+                <Avatar
+                    src={artworkSrc}
+                    name={app.name}
+                    alt=""
+                    size={size}
+                    shape="square"
+                    tooltip={false}
+                />
+            </HStack>
+        );
+    }
     return (
         <HStack
             as="span"
@@ -90,9 +106,14 @@ export function AppArtwork({
             align="center"
             justify="center"
             aria-hidden="true"
-            data-app-artwork={agent ? "graphite" : "silver"}
+            data-app-artwork="fallback"
+            data-app-artwork-id={app.id}
         >
-            <Icon icon={glyph} style={{ width: "56%", height: "56%" }} />
+            <Icon
+                icon={CubeIcon}
+                color="secondary"
+                style={{ width: "56%", height: "56%" }}
+            />
         </HStack>
     );
 }
@@ -212,6 +233,10 @@ export function Launchers({
         ? [...tierLayout.desktop, ...tierLayout.dock]
         : layout.desktop;
 
+    const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
+    const effectiveDark =
+        preferences.appearance === "dark" ||
+        (preferences.appearance === "system" && systemPrefersDark);
     const systemReduceMotion = useMediaQuery(
         "(prefers-reduced-motion: reduce)",
     );
@@ -645,16 +670,17 @@ export function Launchers({
                             aria-hidden="true"
                             width={4}
                             height={4}
+                            data-dock-indicator={running ? "active" : undefined}
                             style={{
-                                borderRadius: "var(--radius-full)",
-                                background: running
-                                    ? "var(--color-icon-secondary)"
-                                    : undefined,
+                                opacity: running ? 1 : 0,
                             }}
                         />
                     ) : (
                         <Text
                             maxLines={1}
+                            data-desktop-icon-label={
+                                effectiveDark ? "grid-dark" : "grid-light"
+                            }
                             style={{ maxWidth: "100%" }}
                             justify="center"
                         >
@@ -677,7 +703,10 @@ export function Launchers({
             padding={embedded ? 3 : 0}
             style={{
                 minHeight: 0,
-                background: `var(--wallpaper-${preferences.wallpaper})`,
+                ...wallpaperBackgroundStyle(
+                    preferences.wallpaper,
+                    effectiveDark,
+                ),
             }}
             onPointerMoveCapture={follow}
             onPointerUpCapture={(event) => {
@@ -733,20 +762,29 @@ export function Launchers({
                                     "var(--window-controls-end, 0px)",
                             }}
                         >
-                            {onOpenPalette && (
-                                <Button
-                                    label={compact ? "搜索" : "搜索应用或命令"}
-                                    variant="secondary"
-                                    size="sm"
-                                    icon={<Icon icon={MagnifyingGlassIcon} />}
-                                    endContent={
-                                        compact ? undefined : (
-                                            <Kbd keys="mod+k" />
-                                        )
-                                    }
-                                    onClick={onOpenPalette}
-                                />
-                            )}
+                            {onOpenPalette &&
+                                (compact ? (
+                                    <IconButton
+                                        icon={
+                                            <Icon icon={MagnifyingGlassIcon} />
+                                        }
+                                        label="搜索"
+                                        tooltip="搜索应用或命令 (⌘K)"
+                                        variant="ghost"
+                                        onClick={onOpenPalette}
+                                    />
+                                ) : (
+                                    <Button
+                                        label="搜索"
+                                        tooltip="搜索应用或命令 (⌘K)"
+                                        variant="ghost"
+                                        size="sm"
+                                        icon={
+                                            <Icon icon={MagnifyingGlassIcon} />
+                                        }
+                                        onClick={onOpenPalette}
+                                    />
+                                ))}
                         </HStack>
                     }
                     endContent={
@@ -784,6 +822,7 @@ export function Launchers({
                                             <Avatar
                                                 name={snapshot.user.username}
                                                 size={20}
+                                                tooltip={false}
                                             />
                                         ),
                                     }}

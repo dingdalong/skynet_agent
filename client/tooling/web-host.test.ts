@@ -274,6 +274,36 @@ it("instantiates the browser workspace ABI and exercises UTF-8 IDs", async () =>
         },
     ]);
     const engine = new WorkspaceEngine(module);
+    const builtinsAndNotes = new Set([
+        "agent",
+        "settings",
+        "app-center",
+        "notes",
+    ]);
+    const freshDefaults = initialWorkspace(builtinsAndNotes);
+    expect(freshDefaults.layouts.wide).toEqual({
+        dock: ["agent", "settings", "app-center"],
+        desktop: ["notes"],
+    });
+    expect(freshDefaults.layouts.narrow).toEqual({
+        dock: ["agent", "settings", "app-center"],
+        desktop: ["notes"],
+    });
+    const preservedExisting = initialWorkspace(builtinsAndNotes, {
+        layouts: {
+            wide: { dock: ["agent"], desktop: ["app-center", "settings"] },
+            narrow: { dock: [], desktop: ["agent", "settings", "app-center"] },
+        },
+    });
+    expect(preservedExisting.layouts.wide).toEqual({
+        dock: ["agent"],
+        desktop: ["app-center", "settings", "notes"],
+    });
+    expect(preservedExisting.layouts.narrow).toEqual({
+        dock: [],
+        desktop: ["agent", "settings", "app-center", "notes"],
+    });
+
     const apps = new Set(["agent", "设置"]);
     const desktop = initialWorkspace(apps);
     const open = engine.apply(desktop, "open", { appId: "设置" }, apps);
