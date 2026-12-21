@@ -15,12 +15,14 @@ import {
     installedEmptyState,
     installedStoreApps,
     missingRequiredSettings,
+    pendingNeedsInspect,
     serviceDisplayName,
     servicePendingBadges,
     servicesEmptyState,
     serviceStatusMeta,
     shortImageId,
     storeAction,
+    summarizeAiReview,
     summarizeServices,
     type Directory,
     type Service,
@@ -698,5 +700,161 @@ describe("app-center presentation helpers", () => {
                 serviceStatusMeta(updatePending).label,
             ),
         ).toEqual(["更新待审"]);
+    });
+
+    it("summarizes AI review reports, sorts block findings first, and enforces detail inspection only on block/failed/missing", () => {
+        const missing = summarizeAiReview(undefined);
+        expect(missing).toMatchObject({
+            label: "缺少 AI 审查",
+            badgeVariant: "error",
+            strongConfirmKind: null,
+            missing: true,
+        });
+
+        const passed = summarizeAiReview({
+            status: "completed",
+            verdict: "pass",
+            summary: "未发现违规项",
+            findings: [],
+        });
+        expect(passed).toMatchObject({
+            label: "AI 通过",
+            badgeVariant: "success",
+            strongConfirmKind: null,
+            missing: false,
+            blockCount: 0,
+            warnCount: 0,
+        });
+
+        const warned = summarizeAiReview({
+            status: "completed",
+            verdict: "warn",
+            summary: "存在 1 项警示",
+            findings: [
+                {
+                    rule_id: "R6",
+                    severity: "warn",
+                    file: "src/service/calc/init.lua",
+                    line: 12,
+                    title: "缺少参数上限检查",
+                    detail: "建议校验表达式长度",
+                },
+            ],
+        });
+        expect(warned).toMatchObject({
+            label: "AI 有警示（1）",
+            badgeVariant: "warning",
+            strongConfirmKind: null,
+            warnCount: 1,
+        });
+
+        const blocked = summarizeAiReview({
+            status: "completed",
+            verdict: "block",
+            summary: "存在多用户越权",
+            findings: [
+                {
+                    rule_id: "R6",
+                    severity: "warn",
+                    file: "src/service/calc/init.lua",
+                    line: 20,
+                    title: "警示项",
+                    detail: "warn detail",
+                },
+                {
+                    rule_id: "R1",
+                    severity: "block",
+                    file: "src/service/calc/init.lua",
+                    line: 8,
+                    title: "越权删除",
+                    detail: "未过滤 identity.user_id",
+                },
+            ],
+        });
+        expect(blocked).toMatchObject({
+            label: "AI 高风险（1）",
+            badgeVariant: "error",
+            strongConfirmKind: "block",
+            blockCount: 1,
+            warnCount: 1,
+        });
+        expect(blocked.findings.map((f) => f.rule_id)).toEqual(["R1", "R6"]);
+
+        const failed = summarizeAiReview({
+            status: "failed",
+            error: "审查覆盖不完整",
+            skipped_file_count: 2,
+            skipped_files: ["src/lualib/huge.lua"],
+        });
+        expect(failed).toMatchObject({
+            label: "AI 审查未完成",
+            badgeVariant: "error",
+            strongConfirmKind: "failed",
+            missing: false,
+        });
+
+        // 纯服务端应用：pass 即使有历史 block_count > 0 也不强制进详情（列表已有警示徽章）；
+        // block、failed 与缺少报告必须强制进详情审核。
+        const basePending = {
+            request_id: "req-1",
+            name: "计算器",
+            image: "calc:v1",
+            image_id: "calc@sha256:1",
+            accepted: false,
+            reviewer: "",
+        };
+        expect(
+            pendingNeedsInspect(
+                makeService({
+                    app_id: "calc",
+                    pending: {
+                        ...basePending,
+                        block_count: 2,
+                        ai_review: {
+                            status: "completed",
+                            verdict: "pass",
+                            summary: "已修复",
+                        },
+                    },
+                }),
+            ),
+        ).toBe(false);
+        expect(
+            pendingNeedsInspect(
+                makeService({
+                    app_id: "calc",
+                    pending: {
+                        ...basePending,
+                        ai_review: {
+                            status: "completed",
+                            verdict: "block",
+                            summary: "高风险",
+                        },
+                    },
+                }),
+            ),
+        ).toBe(true);
+        expect(
+            pendingNeedsInspect(
+                makeService({
+                    app_id: "calc",
+                    pending: {
+                        ...basePending,
+                        ai_review: {
+                            status: "failed",
+                            error: "模型超时",
+                        },
+                    },
+                }),
+            ),
+        ).toBe(true);
+        expect(
+            pendingNeedsInspect(
+                makeService({
+                    app_id: "calc",
+                    pending: basePending,
+                }),
+            ),
+        ).toBe(true);
     });
 });

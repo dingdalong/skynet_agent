@@ -27,10 +27,12 @@ import {
     coverForApp,
     formatMemoryMiB,
     missingRequiredSettings,
+    pendingNeedsInspect,
     serviceDisplayName,
     servicePendingBadges,
     serviceStatusMeta,
     shortImageId,
+    summarizeAiReview,
     type StoreApp,
     type Service,
     type ServiceSummary,
@@ -311,12 +313,12 @@ export function ServiceCard({
         service.approved?.client ??
         service.test_slot?.client;
     const clientVersion = clientPkg?.version?.trim();
-    const missingRequired = missingRequiredSettings(
-        service.pending?.deploy,
-        service.settings,
-    );
-    const needsInspect =
-        Boolean(service.pending?.client) || missingRequired.length > 0;
+    const pendingAi = service.pending
+        ? summarizeAiReview(service.pending.ai_review)
+        : null;
+    const pendingBlockCount = service.pending?.block_count ?? 0;
+    const missingRequired = missingRequiredSettings(service.pending?.deploy);
+    const needsInspect = pendingNeedsInspect(service);
     const subtitleParts = [
         service.app_id,
         `${service.instances.toLocaleString("zh-CN")} 个实例`,
@@ -422,6 +424,25 @@ export function ServiceCard({
                                                     style={{ flexShrink: 0 }}
                                                 />
                                             ))}
+                                            {pendingAi && (
+                                                <Badge
+                                                    variant={
+                                                        pendingAi.badgeVariant
+                                                    }
+                                                    label={pendingAi.label}
+                                                    style={{ flexShrink: 0 }}
+                                                />
+                                            )}
+                                            {service.pending &&
+                                                pendingBlockCount > 0 && (
+                                                    <Badge
+                                                        variant="warning"
+                                                        label={`曾高风险 ${pendingBlockCount} 次`}
+                                                        style={{
+                                                            flexShrink: 0,
+                                                        }}
+                                                    />
+                                                )}
                                             {service.app_id ===
                                                 "app-center" && (
                                                 <Badge

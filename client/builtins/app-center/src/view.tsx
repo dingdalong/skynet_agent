@@ -309,12 +309,16 @@ function AppCenter() {
         service: Service,
         accept: boolean,
         settings?: SettingInput[],
+        forceApprove?: boolean,
     ) {
         if (!service.pending?.request_id) return;
         const fields: Record<string, Json> = {
             request_id: service.pending.request_id,
             approve: accept,
         };
+        if (accept && forceApprove) {
+            fields.force_approve = true;
+        }
         if (accept && settings && settings.length > 0) {
             fields.settings = settings.map((item) => ({
                 key: item.key,

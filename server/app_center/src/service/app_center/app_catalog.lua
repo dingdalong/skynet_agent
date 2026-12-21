@@ -826,11 +826,10 @@ function AppCatalog.submit_release(center, id, args)
         or reviewed_name
     assert(valid_app_name(name), "应用名称无效")
     assert(name == reviewed_name, "正式发布应用名称必须与已审测试槽一致")
+    assert(type(slot.ai_review) == "table" and slot.ai_review.image_id == slot.image_id,
+        "提交正式发布前必须先对当前测试槽镜像完成上架前 AI 辅助审查（ai_review_release）")
     local exception_note = normalize_exception_note(type(args) == "table" and args.exception_note or nil)
-    local ai_review
-    if type(slot.ai_review) == "table" and slot.ai_review.image_id == slot.image_id then
-        ai_review = table.deep_copy(slot.ai_review)
-    end
+    local ai_review = table.deep_copy(slot.ai_review)
     local block_count = math.tointeger(doc.block_image_count) or 0
     local candidate = {
         name = name,
@@ -866,6 +865,20 @@ function AppCatalog.review(center, id, args, reviewer)
     if AppCatalog.has_pending_removal(doc) then retryable_error("下架清理未完成，请重试") end
     local pending = doc.pending
     if accepted then
+        local ai_review = pending.ai_review
+        assert(type(ai_review) == "table" and ai_review.image_id == pending.image_id,
+            "该待审申请缺少与当前镜像匹配的 AI 辅助审查报告，请驳回后让开发者重新审查提交")
+        local needs_force = ai_review.status == enum.ai_review_status.failed
+            or (ai_review.status == enum.ai_review_status.completed
+                and ai_review.verdict == enum.ai_review_verdict.block)
+        local override_risk = false
+        if needs_force then
+            assert(args.force_approve == true,
+                ai_review.status == enum.ai_review_status.failed
+                and "AI 辅助审查未完成，批准前必须进行二次强确认"
+                or "AI 辅助审查判定存在高风险问题，批准前必须进行二次强确认")
+            override_risk = true
+        end
         local base_settings = doc.removed and {} or doc.settings
         local base_secrets = doc.removed and {} or doc.secret_keys
         local next_settings, next_secrets, settings_changed = AppEnvironment.apply_settings(
@@ -899,7 +912,7 @@ function AppCatalog.review(center, id, args, reviewer)
         end
         doc.created = true
         doc.name = doc.name or pending.name
-        doc.last = decision(pending, true, reviewer, false)
+        doc.last = decision(pending, true, reviewer, override_risk)
         if not doc.approved or doc.removed then doc.desired = true end
         local approved_version = table.deep_copy(pending)
         approved_version.ai_review = nil
@@ -910,6 +923,13 @@ function AppCatalog.review(center, id, args, reviewer)
             (math.tointeger(doc.block_image_count) or 0) - (math.tointeger(pending.block_count) or 0))
         doc.block_image_count = deducted > 0 and deducted or nil
         doc.approved, doc.removed, doc.pending = approved_version, nil, nil
+        if override_risk then
+            log.warn("app_center.audit", "override_risk",
+                "app_id=%s request_id=%s reviewer=%s image_id=%s ai_status=%s ai_verdict=%s block_count=%d",
+                tostring(id), tostring(pending.request_id), tostring(reviewer or ""),
+                tostring(pending.image_id or ""), tostring(ai_review.status or ""),
+                tostring(ai_review.verdict or ""), math.tointeger(pending.block_count) or 0)
+        end
     else
         if not doc.database then
             local code = rpc.call_no_timeout(".database", "revoke", "app_" .. pending.request_id)

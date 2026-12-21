@@ -565,12 +565,13 @@ try {
         }
     };
 
-    const review = async (appId, requestId, approve, settings) =>
+    const review = async (appId, requestId, approve, settings, forceApprove) =>
         admin.send("AppCenterReviewReq", {
             app_id: appId,
             request_id: requestId,
             approve,
             ...(settings ? { settings } : {}),
+            ...(forceApprove ? { force_approve: true } : {}),
         });
 
     // Agent 通过 App Center 的 platform_apps 配置在启动时自动登记并批准，无需任何外部导入命令。
@@ -871,13 +872,64 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         );
         return { ...uploaded, build_ticket: ticketRes.build_ticket };
     };
-    const submitRelease = async (appId, name, { actor = devAlice } = {}) => {
+    const submitRelease = async (
+        appId,
+        name,
+        { actor = devAlice, aiReview = "default", exceptionNote } = {},
+    ) => {
+        if (aiReview !== null) {
+            const prep = await runReleaseOp({
+                op: "center_rpc",
+                command: "platform_prepare_ai_review",
+                args: {
+                    app_id: appId,
+                    user_id: actor.userId,
+                    username: actor.username,
+                },
+            });
+            assert.equal(
+                prep.ok,
+                true,
+                `准备 AI 审查失败: ${JSON.stringify(prep)}`,
+            );
+            if (!prep.cached) {
+                const report =
+                    aiReview === "default"
+                        ? {
+                              status: "completed",
+                              verdict: "pass",
+                              summary: "自动化集成审查通过",
+                              reviewer_model: "e2e-fixture",
+                          }
+                        : aiReview;
+                const saved = await runReleaseOp({
+                    op: "center_rpc",
+                    command: "platform_save_ai_review",
+                    args: {
+                        app_id: appId,
+                        image_id: prep.image_id,
+                        reviewed_name: prep.reviewed_name,
+                        ai_review: report,
+                        user_id: actor.userId,
+                        username: actor.username,
+                    },
+                });
+                assert.equal(
+                    saved.ok,
+                    true,
+                    `保存 AI 审查失败: ${JSON.stringify(saved)}`,
+                );
+            }
+        }
         const res = await runReleaseOp({
             op: "center_rpc",
             command: "platform_submit_release",
             args: {
                 app_id: appId,
                 name,
+                ...(exceptionNote !== undefined
+                    ? { exception_note: exceptionNote }
+                    : {}),
                 user_id: actor.userId,
                 username: actor.username,
             },

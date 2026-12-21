@@ -955,13 +955,30 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                                   enabled: agentEnabled,
                                   instances: agentEnabled ? 1 : 0,
                               },
-                              { app_id: "pending", pending: { name: "待审" } },
+                              {
+                                  app_id: "pending",
+                                  pending: {
+                                      name: "待审",
+                                      ai_review: {
+                                          status: "completed",
+                                          verdict: "pass",
+                                          summary: "夹具审查通过",
+                                      },
+                                  },
+                              },
                               { app_id: "rejected", last: { accepted: false } },
                               { app_id: "removed", can_set_enabled: false },
                               {
                                   app_id: "update",
                                   approved: { name: "已上架" },
-                                  pending: { name: "待更新" },
+                                  pending: {
+                                      name: "待更新",
+                                      ai_review: {
+                                          status: "completed",
+                                          verdict: "pass",
+                                          summary: "夹具审查通过",
+                                      },
+                                  },
                                   can_set_enabled: true,
                               },
                           ]

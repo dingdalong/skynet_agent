@@ -606,7 +606,13 @@ describe("应用中心审批与写入边界", function()
             documents = {
                 echo = {
                     _id = "echo",
-                    pending = { request_id = request_id, name = "Echo", image = "echo:v1", image_id = "sha256:gone" },
+                    pending = {
+                        request_id = request_id,
+                        name = "Echo",
+                        image = "echo:v1",
+                        image_id = "sha256:gone",
+                        ai_review = { status = "completed", verdict = "pass", image_id = "sha256:gone" },
+                    },
                 },
             },
             uncertain = {},
@@ -624,10 +630,12 @@ describe("应用中心审批与写入边界", function()
         assert.is_false(persisted.last.accepted)
 
         center.documents.echo.created = true
+        local echo_v2_img = "registry.local/echo@sha256:" .. string.rep("2", 64)
         center.documents.echo.test_slot = {
             name = "Echo",
             image = "echo:v2",
-            image_id = "registry.local/echo@sha256:" .. string.rep("2", 64),
+            image_id = echo_v2_img,
+            ai_review = { status = "completed", verdict = "pass", image_id = echo_v2_img },
         }
         local next_id = catalog.submit_release(center, "echo", { name = "Echo" })
         assert.are.equal(string.rep("c", 32), next_id)
@@ -668,7 +676,13 @@ describe("应用中心审批与写入边界", function()
                     assert.are.equal("find_one", command)
                     return error_code.succ, {
                         _id = "echo",
-                        pending = { request_id = request_id, name = "Echo", image = "echo:v1", image_id = "sha256:1" },
+                        pending = {
+                            request_id = request_id,
+                            name = "Echo",
+                            image = "echo:v1",
+                            image_id = "sha256:1",
+                            ai_review = { status = "completed", verdict = "pass", image_id = "sha256:1" },
+                        },
                     }
                 end,
             },
@@ -679,7 +693,13 @@ describe("应用中心审批与写入边界", function()
             documents = {
                 echo = {
                     _id = "echo",
-                    pending = { request_id = request_id, name = "Echo", image = "echo:v1", image_id = "sha256:1" },
+                    pending = {
+                        request_id = request_id,
+                        name = "Echo",
+                        image = "echo:v1",
+                        image_id = "sha256:1",
+                        ai_review = { status = "completed", verdict = "pass", image_id = "sha256:1" },
+                    },
                 },
             },
             uncertain = {},
@@ -771,6 +791,7 @@ describe("应用中心审批与写入边界", function()
                 image = "demo:v1",
                 image_id = "sha256:1",
                 deploy = deploy,
+                ai_review = { status = "completed", verdict = "pass", image_id = "sha256:1" },
             },
         }
 
@@ -1286,7 +1307,23 @@ describe("应用中心审批与写入边界", function()
         }, "AppCenterOpenTestReq", { app_id = "notes" })
         assert.are.equal(error_code.fail, denied_mgmt.ret)
 
-        -- 8. submit_release 将测试槽同一 @sha256 镜像晋升为正式待审申请
+        -- 8. submit_release 必须先有匹配的 AI 审查报告，随后将测试槽同一 @sha256 镜像晋升为正式待审申请
+        local blocked_rel = center:platform_submit_release({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+        })
+        assert.is_false(blocked_rel.ok)
+        assert.matches("AI 辅助审查", blocked_rel.error)
+
+        local saved_notes_review = center:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+            image_id = pinned,
+            reviewed_name = "Notes",
+            ai_review = { status = "completed", verdict = "pass", summary = "通过" },
+        })
+        assert.is_true(saved_notes_review.ok)
+
         local rel = center:platform_submit_release({}, "agent", agent_key, {
             app_id = "notes",
             user_id = "u-dev",
@@ -1833,5 +1870,188 @@ describe("应用中心审批与写入边界", function()
         -- 下架后彻底清零 block_image_count
         AppCatalog.remove(c, "calc")
         assert.is_nil(c.documents.calc.block_image_count)
+    end)
+
+    it("提交必检门禁、批准缺报告/摘要错配拦截与 block/failed 二次强确认审计留痕", function()
+        local agent_key = string.rep("7", 64)
+        local img_1 = "registry.local/gate@sha256:" .. string.rep("3", 64)
+        local img_2 = "registry.local/gate@sha256:" .. string.rep("4", 64)
+        local warn_logs = {}
+        local seq = 0
+        local test_cfg = {
+            cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082" } },
+            app_center = {
+                client_package_root = "/unused",
+                platform_apps = { { app_id = "agent" } },
+            },
+        }
+        local gate_scope = Scope.new({
+            skynet = { now = function() return 100 end, fork = function(fn) fn() end },
+            ["skynet.crypt"] = {
+                randomkey = function()
+                    seq = seq + 1
+                    return string.format("g%07d", seq)
+                end,
+                hexencode = function(s)
+                    local out = {}
+                    for i = 1, #s do out[i] = string.format("%02x", s:byte(i)) end
+                    return table.concat(out)
+                end,
+            },
+            ["skynet.cluster"] = { proxy = function() return 88 end },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["platform.nodes"] = {},
+            ["app_center.deployment"] = {
+                manage = function() return { exit_code = 0 } end,
+            },
+            ["etc.cfg"] = test_cfg,
+            log = {
+                info = function() end,
+                warn = function(tag, method, fmt, ...)
+                    warn_logs[#warn_logs + 1] = {
+                        tag = tag,
+                        method = method,
+                        msg = string.format(fmt, ...),
+                    }
+                end,
+                failure = function() end,
+            },
+            rpc = {
+                call_timeout = function(_, target, cmd, ...)
+                    if target == ".database" then return error_code.succ, 1 end
+                    if target == 88 and cmd == "check_app_admin" then
+                        local _, uid = ...
+                        return error_code.succ, {
+                            ok = true,
+                            user_id = uid,
+                            username = "dev",
+                            is_app_admin = true,
+                            is_center_admin = false,
+                        }
+                    end
+                    return error_code.succ, true
+                end,
+                call_no_timeout = function(_, target, cmd, name)
+                    if target == ".database" and cmd == "provision" then
+                        return error_code.succ, { name = "db_" .. tostring(name), username = "u", password = "p" }
+                    end
+                    return error_code.succ, true
+                end,
+            },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+        })
+        finally(function() gate_scope:restore() end)
+
+        local AppCatalog = require("app_center.app_catalog")
+        local c = require("app_center"):new()
+        c.codec:init("app-center")
+        c.key, c.epoch, c.gateway = "gw-key", "ep", 88
+        c.documents.agent = { _id = "agent", registration_key = agent_key }
+        c.documents.gate = {
+            _id = "gate",
+            created = true,
+            name = "门禁测试",
+            test_slot = {
+                build_id = "b1",
+                name = "门禁测试",
+                image = "registry.local/gate:t1",
+                image_id = img_1,
+                deploy = { schema = "gate/schema.proto", memory_mib = 256 },
+            },
+            test_database = { name = "app_test_gate", username = "u", password = "p" },
+            test_registration_key = string.rep("6", 64),
+        }
+
+        -- 1. 未审查直接 submit_release 被拒
+        local unreviewed = c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" })
+        assert.is_false(unreviewed.ok)
+        assert.matches("AI 辅助审查", unreviewed.error)
+
+        -- 2. 历史遗留缺报告或镜像不匹配的待审单：禁止批准，但允许驳回
+        c.documents.gate.pending = {
+            request_id = "legacy-no-review",
+            name = "门禁测试",
+            image = "registry.local/gate:t1",
+            image_id = img_1,
+            deploy = { schema = "gate/schema.proto", memory_mib = 256 },
+        }
+        assert.error_matches(function()
+            AppCatalog.review(c, "gate", { request_id = "legacy-no-review", approve = true, force_approve = true },
+                "admin")
+        end, "缺少与当前镜像匹配的 AI 辅助审查报告")
+        AppCatalog.review(c, "gate", { request_id = "legacy-no-review", approve = false }, "admin")
+        assert.is_nil(c.documents.gate.pending)
+
+        -- 3. block 报告允许提交；批准未传 force_approve 被拒，传 force_approve=true 通过并记 override_risk 与 WARN 审计日志
+        assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "gate",
+            user_id = "u-dev",
+            image_id = img_1,
+            reviewed_name = "门禁测试",
+            ai_review = {
+                status = "completed",
+                verdict = "block",
+                summary = "发现高风险",
+                findings = {
+                    {
+                        rule_id = "R7",
+                        severity = "block",
+                        file = "src/service/gate/init.lua",
+                        line = 5,
+                        title = "动态加载代码",
+                        detail = "调用 load()",
+                        suggestion = "移除动态加载",
+                    },
+                },
+            },
+        }).ok)
+        local block_sub = c:platform_submit_release({}, "agent", agent_key, {
+            app_id = "gate",
+            user_id = "u-dev",
+            exception_note = "已核实安全例外",
+        })
+        assert.is_true(block_sub.ok)
+
+        assert.error_matches(function()
+            AppCatalog.review(c, "gate", { request_id = block_sub.request_id, approve = true }, "admin")
+        end, "二次强确认")
+        AppCatalog.review(c, "gate", {
+            request_id = block_sub.request_id,
+            approve = true,
+            force_approve = true,
+        }, "admin")
+        assert.is_true(c.documents.gate.last.override_risk)
+        assert.are.equal(1, #warn_logs)
+        assert.are.equal("override_risk", warn_logs[1].method)
+        assert.matches("ai_verdict=block", warn_logs[1].msg, 1, true)
+
+        -- 4. 换新镜像后未审直接提交被拒；failed 报告允许提交，批准同样要求 force_approve=true
+        AppCatalog.apply_test_build(c, "gate",
+            { build_id = "b2", name = "门禁测试", image = "registry.local/gate:t2", image_id = img_2 },
+            { image_id = img_2, deploy = { schema = "gate/schema.proto", memory_mib = 256 } })
+        assert.is_false(c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" }).ok)
+
+        assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "gate",
+            user_id = "u-dev",
+            image_id = img_2,
+            reviewed_name = "门禁测试",
+            ai_review = { status = "failed", error = "模型超时" },
+        }).ok)
+        local fail_sub = c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" })
+        assert.is_true(fail_sub.ok)
+
+        assert.error_matches(function()
+            AppCatalog.review(c, "gate", { request_id = fail_sub.request_id, approve = true }, "admin")
+        end, "AI 辅助审查未完成")
+        AppCatalog.review(c, "gate", {
+            request_id = fail_sub.request_id,
+            approve = true,
+            force_approve = true,
+        }, "admin")
+        assert.is_true(c.documents.gate.last.override_risk)
+        assert.are.equal(2, #warn_logs)
+        assert.matches("ai_status=failed", warn_logs[2].msg, 1, true)
     end)
 end)

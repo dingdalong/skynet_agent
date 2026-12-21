@@ -5,6 +5,9 @@ import {
     Banner,
     Button,
     Card,
+    CheckboxInput,
+    Dialog,
+    DialogHeader,
     Drawer,
     DrawerHeader,
     Heading,
@@ -34,12 +37,15 @@ import {
     missingRequiredSettings,
     serviceDisplayName,
     serviceStatusMeta,
+    summarizeAiReview,
+    type AiReview,
     type ClientPackage,
     type DeploySummary,
     type Service,
     type SettingDef,
     type SettingInput,
     type SettingValue,
+    type StrongConfirmKind,
 } from "./presentation";
 
 function CopyableValue({
@@ -303,6 +309,7 @@ export function ServiceDetailDrawer({
         service: Service,
         approve: boolean,
         settings?: SettingInput[],
+        forceApprove?: boolean,
     ) => void;
     onReviewCreate: (service: Service, approve: boolean) => void;
     onReviewTestQuota: (service: Service, approve: boolean) => void;
@@ -329,10 +336,17 @@ export function ServiceDetailDrawer({
     const [editClears, setEditClears] = useState<Record<string, boolean>>({});
     const [testDrafts, setTestDrafts] = useState<Record<string, string>>({});
     const [testClears, setTestClears] = useState<Record<string, boolean>>({});
+    const [forceConfirm, setForceConfirm] = useState<{
+        kind: Exclude<StrongConfirmKind, null>;
+        inputs: SettingInput[];
+    } | null>(null);
+    const [forceChecked, setForceChecked] = useState(false);
 
     const pendingKey = `${active?.app_id ?? ""}:${active?.pending?.request_id ?? ""}`;
     useEffect(() => {
         setReviewDrafts({});
+        setForceConfirm(null);
+        setForceChecked(false);
     }, [pendingKey]);
 
     const settingsKey = `${active?.app_id ?? ""}:${JSON.stringify(active?.settings ?? [])}`;
@@ -348,6 +362,17 @@ export function ServiceDetailDrawer({
     }, [testSettingsKey]);
 
     const status = active ? serviceStatusMeta(active) : null;
+    const pendingAiReview: AiReview | undefined = active?.pending?.ai_review;
+    const pendingAiSummary = active?.pending
+        ? summarizeAiReview(pendingAiReview)
+        : null;
+    const pendingBlockCount = active?.pending?.block_count ?? 0;
+    const reviewedAtLabel =
+        pendingAiReview?.reviewed_at && pendingAiReview.reviewed_at > 0
+            ? new Date(pendingAiReview.reviewed_at * 1000).toLocaleString(
+                  "zh-CN",
+              )
+            : "";
     const displayName = active ? serviceDisplayName(active) : "服务详情";
     const cover = active ? coverForApp(active.app_id) : undefined;
     const savedByKey = new Map(
@@ -989,6 +1014,273 @@ export function ServiceDetailDrawer({
                                                     }
                                                 />
                                             </MetadataList>
+                                            {pendingAiSummary && (
+                                                <Card
+                                                    padding={3}
+                                                    elevation="none"
+                                                >
+                                                    <VStack
+                                                        gap={2}
+                                                        width="100%"
+                                                    >
+                                                        <HStack
+                                                            hAlign="between"
+                                                            vAlign="center"
+                                                            gap={2}
+                                                            wrap="wrap"
+                                                        >
+                                                            <Heading level={4}>
+                                                                AI 辅助审查报告
+                                                            </Heading>
+                                                            <Badge
+                                                                variant={
+                                                                    pendingAiSummary.badgeVariant
+                                                                }
+                                                                label={
+                                                                    pendingAiSummary.label
+                                                                }
+                                                            />
+                                                        </HStack>
+                                                        {pendingBlockCount >
+                                                            0 && (
+                                                            <Banner
+                                                                status="warning"
+                                                                container="card"
+                                                                title={`自上次批准以来累计已有 ${pendingBlockCount} 次镜像被 AI 判为高风险（含当前版本）`}
+                                                            />
+                                                        )}
+                                                        {pendingAiSummary.missing ? (
+                                                            <Banner
+                                                                status="error"
+                                                                container="card"
+                                                                title="缺少 AI 辅助审查报告"
+                                                                description="服务端要求必须完成上架前 AI 辅助审查方可批准；请先驳回并让开发者重新审查提交。"
+                                                            />
+                                                        ) : pendingAiReview?.status ===
+                                                          "failed" ? (
+                                                            <Banner
+                                                                status="error"
+                                                                container="card"
+                                                                title="AI 审查未完成"
+                                                                description={
+                                                                    pendingAiReview.error ||
+                                                                    "审查未能正常完成，建议先驳回让开发者重跑审查。"
+                                                                }
+                                                            />
+                                                        ) : (
+                                                            <>
+                                                                {(pendingAiReview?.reviewer_model ||
+                                                                    reviewedAtLabel) && (
+                                                                    <Text
+                                                                        type="supporting"
+                                                                        color="secondary"
+                                                                    >
+                                                                        {[
+                                                                            pendingAiReview?.reviewer_model
+                                                                                ? `模型：${pendingAiReview.reviewer_model}`
+                                                                                : "",
+                                                                            reviewedAtLabel
+                                                                                ? `时间：${reviewedAtLabel}`
+                                                                                : "",
+                                                                        ]
+                                                                            .filter(
+                                                                                Boolean,
+                                                                            )
+                                                                            .join(
+                                                                                " · ",
+                                                                            )}
+                                                                    </Text>
+                                                                )}
+                                                                {pendingAiReview?.summary && (
+                                                                    <Text
+                                                                        type="supporting"
+                                                                        data-selectable="true"
+                                                                    >
+                                                                        {
+                                                                            pendingAiReview.summary
+                                                                        }
+                                                                    </Text>
+                                                                )}
+                                                                {pendingAiSummary
+                                                                    .findings
+                                                                    .length >
+                                                                    0 && (
+                                                                    <VStack
+                                                                        gap={2}
+                                                                        width="100%"
+                                                                    >
+                                                                        {pendingAiSummary.findings.map(
+                                                                            (
+                                                                                finding,
+                                                                                idx,
+                                                                            ) => (
+                                                                                <Card
+                                                                                    key={`${finding.rule_id}-${finding.file}-${finding.line}-${idx}`}
+                                                                                    variant="muted"
+                                                                                    padding={
+                                                                                        2
+                                                                                    }
+                                                                                    elevation="none"
+                                                                                >
+                                                                                    <VStack
+                                                                                        gap={
+                                                                                            1
+                                                                                        }
+                                                                                        width="100%"
+                                                                                    >
+                                                                                        <HStack
+                                                                                            gap={
+                                                                                                1.5
+                                                                                            }
+                                                                                            vAlign="center"
+                                                                                            wrap="wrap"
+                                                                                        >
+                                                                                            <Badge
+                                                                                                variant={
+                                                                                                    finding.severity ===
+                                                                                                    "block"
+                                                                                                        ? "error"
+                                                                                                        : "warning"
+                                                                                                }
+                                                                                                label={
+                                                                                                    finding.severity ===
+                                                                                                    "block"
+                                                                                                        ? `${finding.rule_id} 高风险`
+                                                                                                        : `${finding.rule_id} 警示`
+                                                                                                }
+                                                                                            />
+                                                                                            <Text
+                                                                                                type="supporting"
+                                                                                                color="secondary"
+                                                                                                wordBreak="break-all"
+                                                                                                data-selectable="true"
+                                                                                            >
+                                                                                                {`${finding.file}:${finding.line}`}
+                                                                                            </Text>
+                                                                                        </HStack>
+                                                                                        <Text
+                                                                                            type="supporting"
+                                                                                            weight="semibold"
+                                                                                            data-selectable="true"
+                                                                                        >
+                                                                                            {
+                                                                                                finding.title
+                                                                                            }
+                                                                                        </Text>
+                                                                                        <Text
+                                                                                            type="supporting"
+                                                                                            color="secondary"
+                                                                                            data-selectable="true"
+                                                                                        >
+                                                                                            {
+                                                                                                finding.detail
+                                                                                            }
+                                                                                        </Text>
+                                                                                        {finding.suggestion && (
+                                                                                            <Text
+                                                                                                type="supporting"
+                                                                                                color="secondary"
+                                                                                                data-selectable="true"
+                                                                                            >
+                                                                                                {`建议：${finding.suggestion}`}
+                                                                                            </Text>
+                                                                                        )}
+                                                                                    </VStack>
+                                                                                </Card>
+                                                                            ),
+                                                                        )}
+                                                                    </VStack>
+                                                                )}
+                                                            </>
+                                                        )}
+                                                        {(pendingAiReview?.skipped_file_count ??
+                                                            0) > 0 && (
+                                                            <VStack
+                                                                gap={1}
+                                                                width="100%"
+                                                            >
+                                                                <Text
+                                                                    type="supporting"
+                                                                    color="secondary"
+                                                                >
+                                                                    {`未审查文件（共 ${pendingAiReview?.skipped_file_count} 个${
+                                                                        (pendingAiReview
+                                                                            ?.skipped_files
+                                                                            ?.length ??
+                                                                            0) >
+                                                                        0
+                                                                            ? "，以下为样例"
+                                                                            : ""
+                                                                    }）：`}
+                                                                </Text>
+                                                                {(
+                                                                    pendingAiReview?.skipped_files ??
+                                                                    []
+                                                                ).map(
+                                                                    (path) => (
+                                                                        <Text
+                                                                            key={
+                                                                                path
+                                                                            }
+                                                                            type="supporting"
+                                                                            color="secondary"
+                                                                            wordBreak="break-all"
+                                                                            data-selectable="true"
+                                                                        >
+                                                                            {`· ${path}`}
+                                                                        </Text>
+                                                                    ),
+                                                                )}
+                                                            </VStack>
+                                                        )}
+                                                        <Text
+                                                            type="supporting"
+                                                            color="secondary"
+                                                        >
+                                                            审查盲区说明：客户端打包产物（client/ui/
+                                                            与
+                                                            client/runtime.js）不纳入本期
+                                                            AI
+                                                            审查，依赖各端已有的运行时隔离、CSP、宿主权限校验和管理员权限清单复核；不同端的隔离强度存在差异，客户端业务行为仍属于审查盲区。
+                                                        </Text>
+                                                    </VStack>
+                                                </Card>
+                                            )}
+                                            {active.pending.exception_note && (
+                                                <Card
+                                                    padding={3}
+                                                    elevation="none"
+                                                >
+                                                    <VStack
+                                                        gap={1.5}
+                                                        width="100%"
+                                                    >
+                                                        <HStack
+                                                            hAlign="between"
+                                                            vAlign="center"
+                                                            gap={2}
+                                                            wrap="wrap"
+                                                        >
+                                                            <Heading level={4}>
+                                                                开发者自述例外说明（非平台验证）
+                                                            </Heading>
+                                                            <Badge
+                                                                variant="neutral"
+                                                                label="开发者自述"
+                                                            />
+                                                        </HStack>
+                                                        <Text
+                                                            type="supporting"
+                                                            data-selectable="true"
+                                                        >
+                                                            {
+                                                                active.pending
+                                                                    .exception_note
+                                                            }
+                                                        </Text>
+                                                    </VStack>
+                                                </Card>
+                                            )}
                                             {pendingDefs.length > 0 && (
                                                 <VStack gap={3} width="100%">
                                                     <Heading level={4}>
@@ -1049,19 +1341,39 @@ export function ServiceDetailDrawer({
                                                         isDisabled={
                                                             busy ||
                                                             pendingMissing.length >
-                                                                0
+                                                                0 ||
+                                                            Boolean(
+                                                                pendingAiSummary?.missing,
+                                                            )
                                                         }
-                                                        onClick={() =>
-                                                            onReview(
-                                                                active,
-                                                                true,
+                                                        onClick={() => {
+                                                            const inputs =
                                                                 buildSettingInputs(
                                                                     pendingDefs,
                                                                     reviewDrafts,
                                                                     {},
-                                                                ),
-                                                            )
-                                                        }
+                                                                );
+                                                            if (
+                                                                pendingAiSummary?.strongConfirmKind
+                                                            ) {
+                                                                setForceChecked(
+                                                                    false,
+                                                                );
+                                                                setForceConfirm(
+                                                                    {
+                                                                        kind: pendingAiSummary.strongConfirmKind,
+                                                                        inputs,
+                                                                    },
+                                                                );
+                                                                return;
+                                                            }
+                                                            onReview(
+                                                                active,
+                                                                true,
+                                                                inputs,
+                                                                false,
+                                                            );
+                                                        }}
                                                     />
                                                 </HStack>
                                             )}
@@ -1263,18 +1575,30 @@ export function ServiceDetailDrawer({
                                         data-selectable="true"
                                     >
                                         <MetadataListItem label="审批结果">
-                                            <Badge
-                                                variant={
-                                                    active.last.accepted
-                                                        ? "success"
-                                                        : "error"
-                                                }
-                                                label={
-                                                    active.last.accepted
-                                                        ? "已批准"
-                                                        : "已拒绝"
-                                                }
-                                            />
+                                            <HStack
+                                                gap={1.5}
+                                                vAlign="center"
+                                                wrap="wrap"
+                                            >
+                                                <Badge
+                                                    variant={
+                                                        active.last.accepted
+                                                            ? "success"
+                                                            : "error"
+                                                    }
+                                                    label={
+                                                        active.last.accepted
+                                                            ? "已批准"
+                                                            : "已拒绝"
+                                                    }
+                                                />
+                                                {active.last.override_risk && (
+                                                    <Badge
+                                                        variant="warning"
+                                                        label="例外强行批准"
+                                                    />
+                                                )}
+                                            </HStack>
                                         </MetadataListItem>
                                         <MetadataListItem label="审批人">
                                             {active.last.reviewer || "—"}
@@ -1354,6 +1678,121 @@ export function ServiceDetailDrawer({
                         </LayoutFooter>
                     }
                 />
+            )}
+            {active && forceConfirm && (
+                <Dialog
+                    isOpen
+                    width={460}
+                    purpose="form"
+                    onOpenChange={(open) => {
+                        if (!open && !busy) {
+                            setForceConfirm(null);
+                            setForceChecked(false);
+                        }
+                    }}
+                >
+                    <Layout
+                        header={
+                            <DialogHeader
+                                title={
+                                    forceConfirm.kind === "block"
+                                        ? "确认强行批准高风险版本？"
+                                        : "确认在 AI 审查未完成时批准？"
+                                }
+                                hasDivider
+                                onOpenChange={(open) => {
+                                    if (!open && !busy) {
+                                        setForceConfirm(null);
+                                        setForceChecked(false);
+                                    }
+                                }}
+                            />
+                        }
+                        content={
+                            <LayoutContent>
+                                <VStack gap={3} width="100%">
+                                    {forceConfirm.kind === "block" ? (
+                                        <>
+                                            <Banner
+                                                status="error"
+                                                title="AI 辅助审查发现高风险问题（block）"
+                                                description="批准后该镜像将直接上线至正式槽，且本次例外批准将记入服务端审计日志。"
+                                            />
+                                            <VStack gap={1} width="100%">
+                                                {(
+                                                    pendingAiSummary?.findings ??
+                                                    []
+                                                )
+                                                    .filter(
+                                                        (item) =>
+                                                            item.severity ===
+                                                            "block",
+                                                    )
+                                                    .map((item, idx) => (
+                                                        <Text
+                                                            key={`${item.rule_id}-${idx}`}
+                                                            type="supporting"
+                                                            data-selectable="true"
+                                                        >
+                                                            {`· [${item.rule_id}] ${item.title}（${item.file}:${item.line}）`}
+                                                        </Text>
+                                                    ))}
+                                            </VStack>
+                                        </>
+                                    ) : (
+                                        <Banner
+                                            status="error"
+                                            title="AI 辅助审查未完成（failed）"
+                                            description={`失败原因：${pendingAiReview?.error || "未知原因"}。建议先驳回让开发者重跑审查；如确需人工放行，本次例外批准将记入服务端审计日志。`}
+                                        />
+                                    )}
+                                    <CheckboxInput
+                                        label={
+                                            forceConfirm.kind === "block"
+                                                ? "我已核实上述高风险项并确认例外强行批准"
+                                                : "我确认在 AI 审查未完成的情况下人工放行"
+                                        }
+                                        value={forceChecked}
+                                        isDisabled={busy}
+                                        onChange={setForceChecked}
+                                    />
+                                </VStack>
+                            </LayoutContent>
+                        }
+                        footer={
+                            <LayoutFooter hasDivider>
+                                <HStack hAlign="end" gap={2} width="100%">
+                                    <Button
+                                        label="取消"
+                                        variant="ghost"
+                                        isDisabled={busy}
+                                        onClick={() => {
+                                            setForceConfirm(null);
+                                            setForceChecked(false);
+                                        }}
+                                    />
+                                    <Button
+                                        label="确认强行批准"
+                                        variant="destructive"
+                                        isLoading={busy}
+                                        isDisabled={busy || !forceChecked}
+                                        onClick={() => {
+                                            const inputs = forceConfirm.inputs;
+                                            setForceConfirm(null);
+                                            setForceChecked(false);
+                                            onReview(
+                                                active,
+                                                true,
+                                                inputs,
+                                                true,
+                                            );
+                                        }}
+                                    />
+                                </HStack>
+                            </LayoutFooter>
+                        }
+                    />
+                </Dialog>
             )}
         </Drawer>
     );

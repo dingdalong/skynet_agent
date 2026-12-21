@@ -46,6 +46,41 @@ export interface SettingInput {
     clear?: boolean;
 }
 
+export interface AiReviewFinding {
+    rule_id: string;
+    severity: string;
+    file: string;
+    line: number;
+    title: string;
+    detail: string;
+    suggestion?: string;
+}
+
+export interface AiReview {
+    status: string;
+    verdict?: string;
+    summary?: string;
+    findings?: AiReviewFinding[];
+    reviewer_model?: string;
+    reviewed_at?: number;
+    image_id?: string;
+    error?: string;
+    skipped_file_count?: number;
+    skipped_files?: string[];
+}
+
+export type StrongConfirmKind = "block" | "failed" | null;
+
+export interface AiReviewSummary {
+    label: string;
+    badgeVariant: "success" | "warning" | "error" | "neutral";
+    strongConfirmKind: StrongConfirmKind;
+    findings: AiReviewFinding[];
+    blockCount: number;
+    warnCount: number;
+    missing: boolean;
+}
+
 export interface ServiceVersion {
     name: string;
     request_id: string;
@@ -55,6 +90,10 @@ export interface ServiceVersion {
     reviewer: string;
     client?: ClientPackage;
     deploy?: DeploySummary;
+    ai_review?: AiReview;
+    exception_note?: string;
+    block_count?: number;
+    override_risk?: boolean;
 }
 
 export interface CreatePending {
@@ -246,6 +285,89 @@ export function hasPendingMissingRequired(service: Service): boolean {
     return (
         missingRequiredSettings(service.pending?.deploy, service.settings)
             .length > 0
+    );
+}
+
+export function summarizeAiReview(review?: AiReview): AiReviewSummary {
+    if (!review || !review.status) {
+        return {
+            label: "缺少 AI 审查",
+            badgeVariant: "error",
+            strongConfirmKind: null,
+            findings: [],
+            blockCount: 0,
+            warnCount: 0,
+            missing: true,
+        };
+    }
+    if (review.status === "failed") {
+        return {
+            label: "AI 审查未完成",
+            badgeVariant: "error",
+            strongConfirmKind: "failed",
+            findings: [],
+            blockCount: 0,
+            warnCount: 0,
+            missing: false,
+        };
+    }
+    const findings = [...(review.findings ?? [])].sort((a, b) => {
+        if (a.severity !== b.severity) {
+            return a.severity === "block" ? -1 : 1;
+        }
+        if (a.rule_id !== b.rule_id) {
+            return a.rule_id.localeCompare(b.rule_id);
+        }
+        if (a.file !== b.file) {
+            return a.file.localeCompare(b.file);
+        }
+        return a.line - b.line;
+    });
+    const blockCount = findings.filter(
+        (item) => item.severity === "block",
+    ).length;
+    const warnCount = findings.length - blockCount;
+    if (review.verdict === "block") {
+        return {
+            label: blockCount > 0 ? `AI 高风险（${blockCount}）` : "AI 高风险",
+            badgeVariant: "error",
+            strongConfirmKind: "block",
+            findings,
+            blockCount,
+            warnCount,
+            missing: false,
+        };
+    }
+    if (review.verdict === "warn") {
+        return {
+            label: warnCount > 0 ? `AI 有警示（${warnCount}）` : "AI 有警示",
+            badgeVariant: "warning",
+            strongConfirmKind: null,
+            findings,
+            blockCount,
+            warnCount,
+            missing: false,
+        };
+    }
+    return {
+        label: "AI 通过",
+        badgeVariant: "success",
+        strongConfirmKind: null,
+        findings,
+        blockCount,
+        warnCount,
+        missing: false,
+    };
+}
+
+export function pendingNeedsInspect(service: Service): boolean {
+    if (!service.pending) return false;
+    const summary = summarizeAiReview(service.pending.ai_review);
+    return (
+        Boolean(service.pending.client) ||
+        hasPendingMissingRequired(service) ||
+        summary.strongConfirmKind !== null ||
+        summary.missing
     );
 }
 
