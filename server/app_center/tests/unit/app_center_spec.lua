@@ -1885,6 +1885,7 @@ describe("应用中心审批与写入边界", function()
                 platform_apps = { { app_id = "agent" } },
             },
         }
+        local fail_db_write = false
         local gate_scope = Scope.new({
             skynet = { now = function() return 100 end, fork = function(fn) fn() end },
             ["skynet.crypt"] = {
@@ -1918,7 +1919,12 @@ describe("应用中心审批与写入边界", function()
             },
             rpc = {
                 call_timeout = function(_, target, cmd, ...)
-                    if target == ".database" then return error_code.succ, 1 end
+                    if target == ".database" then
+                        if fail_db_write and (cmd == "replace_one" or cmd == "insert") then
+                            return error_code.timeout, 0
+                        end
+                        return error_code.succ, 1
+                    end
                     if target == 88 and cmd == "check_app_admin" then
                         local _, uid = ...
                         return error_code.succ, {
@@ -2077,15 +2083,17 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(block_before_freeze, c.documents.gate.block_image_count or 0)
         assert.are.equal("failed", c.documents.gate.test_slot.ai_review.status)
 
-        -- 管理员驳回后，同一镜像解除冻结，允许重新落盘并再次提交
+        -- 管理员驳回后，同一镜像解除冻结，允许携带 256 字节模型 ID 重新落盘并再次提交
         AppCatalog.review(c, "gate", { request_id = fail_sub.request_id, approve = false }, "admin")
         assert.is_nil(c.documents.gate.pending)
+        local long_model_id = "provider/" .. string.rep("x", 247)
+        assert.are.equal(256, #long_model_id)
         assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
             app_id = "gate",
             user_id = "u-dev",
             image_id = img_2,
             reviewed_name = "门禁测试",
-            ai_review = { status = "failed", error = "模型超时" },
+            ai_review = { status = "failed", error = "模型超时", reviewer_model = long_model_id },
         }).ok)
         local fail_sub_2 = c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" })
         assert.is_true(fail_sub_2.ok)
@@ -2093,6 +2101,20 @@ describe("应用中心审批与写入边界", function()
         assert.error_matches(function()
             AppCatalog.review(c, "gate", { request_id = fail_sub_2.request_id, approve = true }, "admin")
         end, "AI 辅助审查未完成")
+
+        -- 写库失败时绝不提前输出强行批准审计日志；写库成功后才记录一条审计日志
+        fail_db_write = true
+        assert.error_matches(function()
+            AppCatalog.review(c, "gate", {
+                request_id = fail_sub_2.request_id,
+                approve = true,
+                force_approve = true,
+            }, "admin")
+        end, "数据库写入未确认")
+        assert.are.equal(1, #warn_logs)
+        fail_db_write = false
+        c.uncertain.gate = nil
+
         AppCatalog.review(c, "gate", {
             request_id = fail_sub_2.request_id,
             approve = true,

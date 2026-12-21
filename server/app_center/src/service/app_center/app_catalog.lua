@@ -67,7 +67,7 @@ local function sanitize_ai_review(raw, image_id)
         reviewed_at = os.time(),
     }
     if raw.reviewer_model ~= nil and raw.reviewer_model ~= "" then
-        assert(valid_utf8_bytes(raw.reviewer_model, 1, 128, false), "AI 审查模型标识无效")
+        assert(valid_utf8_bytes(raw.reviewer_model, 1, 256, false), "AI 审查模型标识无效")
         clean.reviewer_model = raw.reviewer_model
     end
     local skipped_count = raw.skipped_file_count
@@ -866,6 +866,7 @@ function AppCatalog.review(center, id, args, reviewer)
     assert(doc.pending and doc.pending.request_id == args.request_id, "待审申请已变更")
     if AppCatalog.has_pending_removal(doc) then retryable_error("下架清理未完成，请重试") end
     local pending = doc.pending
+    local audit_entry
     if accepted then
         local ai_review = pending.ai_review
         assert(type(ai_review) == "table" and ai_review.image_id == pending.image_id,
@@ -926,11 +927,13 @@ function AppCatalog.review(center, id, args, reviewer)
         doc.block_image_count = deducted > 0 and deducted or nil
         doc.approved, doc.removed, doc.pending = approved_version, nil, nil
         if override_risk then
-            log.warn("app_center.audit", "override_risk",
-                "app_id=%s request_id=%s reviewer=%s image_id=%s ai_status=%s ai_verdict=%s block_count=%d",
-                tostring(id), tostring(pending.request_id), tostring(reviewer or ""),
-                tostring(pending.image_id or ""), tostring(ai_review.status or ""),
-                tostring(ai_review.verdict or ""), math.tointeger(pending.block_count) or 0)
+            audit_entry = {
+                request_id = pending.request_id,
+                image_id = pending.image_id,
+                ai_status = ai_review.status,
+                ai_verdict = ai_review.verdict,
+                block_count = math.tointeger(pending.block_count) or 0,
+            }
         end
     else
         if not doc.database then
@@ -941,6 +944,13 @@ function AppCatalog.review(center, id, args, reviewer)
         doc.pending = nil
     end
     save(center, doc)
+    if audit_entry then
+        log.warn("app_center.audit", "override_risk",
+            "app_id=%s request_id=%s reviewer=%s image_id=%s ai_status=%s ai_verdict=%s block_count=%d",
+            tostring(id), tostring(audit_entry.request_id), tostring(reviewer or ""),
+            tostring(audit_entry.image_id or ""), tostring(audit_entry.ai_status or ""),
+            tostring(audit_entry.ai_verdict or ""), audit_entry.block_count)
+    end
 end
 
 function AppCatalog.set_settings(center, id, inputs)

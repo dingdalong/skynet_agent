@@ -182,10 +182,32 @@ local function write_entry_to_file(reader, dest, size)
     assert(file:flush())
 end
 
-local function truncate_path(path, limit)
+---按 UTF-8 字符边界安全截断路径，避免把多字节字符（如中文文件名）拦腰截断成非法 UTF-8。
+---@param path string
+---@param limit integer
+---@return string
+function M.truncate_path(path, limit)
+    if type(path) ~= "string" then return "" end
     if #path <= limit then return path end
-    if limit <= 3 then return path:sub(1, limit) end
-    return path:sub(1, limit - 3) .. "..."
+    if limit <= 3 then return "" end
+    local max_head = limit - 3
+    local cut = max_head
+    while cut > 0 do
+        local b = path:byte(cut)
+        if b < 128 then
+            break
+        elseif b >= 192 then
+            local char_len = b < 224 and 2 or b < 240 and 3 or 4
+            if cut + char_len - 1 <= max_head then
+                cut = cut + char_len - 1
+            else
+                cut = cut - 1
+            end
+            break
+        end
+        cut = cut - 1
+    end
+    return path:sub(1, cut) .. "..."
 end
 
 ---公共流式 crane export 骨架：负责子进程启动、超时、libarchive 读取与资源清理。
@@ -311,7 +333,7 @@ function M.export_review_sources(pinned_image, out_dir, opts)
     local function record_skipped(rel)
         stats.skipped_file_count = stats.skipped_file_count + 1
         if #stats.skipped_files < max_samples then
-            stats.skipped_files[#stats.skipped_files + 1] = truncate_path(rel, max_path_bytes)
+            stats.skipped_files[#stats.skipped_files + 1] = M.truncate_path(rel, max_path_bytes)
         end
     end
 

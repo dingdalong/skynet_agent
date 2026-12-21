@@ -6,6 +6,8 @@ local Provider = require("agent.model_provider")
 local Run = require("agent.run")
 local Tools = require("agent.tools")
 local cjson = require("cjson")
+local json_decode = cjson.new()
+json_decode.decode_array_with_array_mt(true)
 local crypt = require("skynet.crypt")
 local enum = require("enum")
 local log = require("log")
@@ -166,8 +168,17 @@ function AiReview.build_evidence(prepared, boundary)
     return table.concat(chunks, "\n"), valid_files, token
 end
 
+---按 App Center 持久化落盘时的完整结构（含 reviewed_at 时间戳）计算真实 JSON 字节数。
+local function persisted_report_bytes(report)
+    local prev = report.reviewed_at
+    report.reviewed_at = 9999999999
+    local size = #cjson.encode(report)
+    report.reviewed_at = prev
+    return size
+end
+
 local function trim_report_to_budget(report)
-    if #cjson.encode(report) <= AiReview.MAX_REPORT_BYTES then
+    if persisted_report_bytes(report) <= AiReview.MAX_REPORT_BYTES then
         return report
     end
     report.summary = truncate_text(report.summary, 300)
@@ -183,7 +194,7 @@ local function trim_report_to_budget(report)
             if a.rule_id ~= b.rule_id then return a.rule_id < b.rule_id end
             return a.file < b.file
         end)
-        while #report.findings > 1 and #cjson.encode(report) > AiReview.MAX_REPORT_BYTES do
+        while #report.findings > 1 and persisted_report_bytes(report) > AiReview.MAX_REPORT_BYTES do
             report.findings[#report.findings] = nil
         end
     end
@@ -201,8 +212,8 @@ function AiReview.validate_output(raw_text, valid_files, reviewer_model, image_i
     if type(raw_text) ~= "string" or not raw_text:match("%S") then
         return nil, AiReview.ERR_INVALID_OUTPUT
     end
-    local ok, decoded = pcall(cjson.decode, raw_text)
-    if not ok or type(decoded) ~= "table" then
+    local ok, decoded = pcall(json_decode.decode, raw_text)
+    if not ok or type(decoded) ~= "table" or getmetatable(decoded) == json_decode.array_mt then
         return nil, AiReview.ERR_INVALID_OUTPUT
     end
     local raw_verdict = decoded.verdict
@@ -214,7 +225,9 @@ function AiReview.validate_output(raw_text, valid_files, reviewer_model, image_i
     if type(decoded.summary) ~= "string" or not decoded.summary:match("%S") or not utf8.len(decoded.summary) then
         return nil, AiReview.ERR_INVALID_OUTPUT
     end
-    if type(decoded.findings) ~= "table" or #decoded.findings > AiReview.MAX_FINDINGS then
+    if type(decoded.findings) ~= "table"
+        or getmetatable(decoded.findings) ~= json_decode.array_mt
+        or #decoded.findings > AiReview.MAX_FINDINGS then
         return nil, AiReview.ERR_INVALID_OUTPUT
     end
 
@@ -281,7 +294,7 @@ function AiReview.validate_output(raw_text, valid_files, reviewer_model, image_i
         image_id = image_id,
     }
     report = trim_report_to_budget(report)
-    if #cjson.encode(report) > AiReview.MAX_REPORT_BYTES then
+    if persisted_report_bytes(report) > AiReview.MAX_REPORT_BYTES then
         return nil, AiReview.ERR_INVALID_OUTPUT
     end
     return report, nil

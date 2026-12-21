@@ -324,6 +324,14 @@ describe("k8s.kubectl 与 k8s.crane", function()
         assert.are.equal(10, #skip_stats.skipped_files)
         assert.are.equal("src/lualib/big_01.lua", skip_stats.skipped_files[1])
 
+        -- 超长中文路径截断必须按 UTF-8 字符边界安全截断，绝不破坏多字节编码
+        local long_cn = "src/lualib/" .. string.rep("中文模块", 11) .. ".lua"
+        assert.is_true(#long_cn > 128)
+        local truncated_cn = crane.truncate_path(long_cn, 128)
+        assert.is_true(#truncated_cn <= 128)
+        assert.is_truthy(utf8.len(truncated_cn))
+        assert.are.equal("...", truncated_cn:sub(-3))
+
         -- 拒绝白名单内符号链接与目录穿越
         local link_tar = root .. "/link-review.tar"
         do

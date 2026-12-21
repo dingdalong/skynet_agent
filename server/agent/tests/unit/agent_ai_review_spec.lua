@@ -286,6 +286,54 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
         assert.matches("http_status=502", logged_failures[#logged_failures].detail, 1, true)
     end)
 
+    it("严格拒绝 JSON 对象冒充 findings 数组，并预留 reviewed_at 字节确保落盘不超 6 KiB", function()
+        local valid_files = { ["app_meta"] = 3, ["src/service/calc/init.lua"] = 3 }
+
+        -- JSON 对象冒充 findings（即便含 block 键）与空对象 {} 都必须判输出格式无效，绝不判 pass
+        local obj_findings = '{"verdict":"pass","summary":"ok","findings":{"risk":{"severity":"block"}}}'
+        local rep1, err1 = AiReview.validate_output(obj_findings, valid_files, "m1", pinned)
+        assert.is_nil(rep1)
+        assert.are.equal(AiReview.ERR_INVALID_OUTPUT, err1)
+
+        local empty_obj_findings = '{"verdict":"pass","summary":"ok","findings":{}}'
+        local rep2, err2 = AiReview.validate_output(empty_obj_findings, valid_files, "m1", pinned)
+        assert.is_nil(rep2)
+        assert.are.equal(AiReview.ERR_INVALID_OUTPUT, err2)
+
+        local root_array = '[{"verdict":"pass","summary":"ok","findings":[]}]'
+        local rep3, err3 = AiReview.validate_output(root_array, valid_files, "m1", pinned)
+        assert.is_nil(rep3)
+        assert.are.equal(AiReview.ERR_INVALID_OUTPUT, err3)
+
+        -- 构造不含 reviewed_at 恰好落于 6120–6144 字节临界区的报告，验证裁剪后加上 reviewed_at 仍 <= 6144 字节
+        local findings = {}
+        for i = 1, 7 do
+            findings[i] = {
+                rule_id = "R1",
+                severity = "block",
+                file = "src/service/calc/init.lua",
+                line = 2,
+                title = "t" .. i .. string.rep("a", 80),
+                detail = string.rep("b", 600),
+                suggestion = string.rep("c", 140),
+            }
+        end
+        local boundary_raw = cjson.encode({
+            verdict = "block",
+            summary = string.rep("s", 120),
+            findings = findings,
+        })
+        local model_256 = "provider/" .. string.rep("m", 247)
+        assert.are.equal(256, #model_256)
+        local rep_ok, err_ok = AiReview.validate_output(boundary_raw, valid_files, model_256, pinned)
+        assert.is_nil(err_ok)
+        assert.is_table(rep_ok)
+        assert.is_nil(rep_ok.reviewed_at)
+        rep_ok.reviewed_at = os.time()
+        assert.is_true(#cjson.encode(rep_ok) <= AiReview.MAX_REPORT_BYTES,
+            "加上 reviewed_at 后报告仍不得超过 6 KiB: " .. tostring(#cjson.encode(rep_ok)))
+    end)
+
     it("规则编号一致性：ai_review.md 与 3 份应用开发 Skill 中的 R\\d+ 编号完全一致", function()
         local function read_text(path)
             local f <close> = assert(io.open(path, "rb"), "无法读取文件: " .. path)

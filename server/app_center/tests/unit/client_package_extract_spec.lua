@@ -318,6 +318,7 @@ end)
 
 describe("AI 审查不可变镜像抽码（review_source_extract）", function()
     local root, scope, review_extract, export_review_fn
+    local real_crane = require("k8s.crane")
     local pinned_image = "registry.local:15000/calc@sha256:" .. string.rep("b", 64)
 
     before_each(function()
@@ -328,6 +329,7 @@ describe("AI 审查不可变镜像抽码（review_source_extract）", function()
         scope = Scope.new({
             ["deploy.review_source_extract"] = false,
             ["k8s.crane"] = {
+                truncate_path = real_crane.truncate_path,
                 export_review_sources = function(img, out_dir, opts)
                     return assert(export_review_fn)(img, out_dir, opts)
                 end,
@@ -430,5 +432,26 @@ describe("AI 审查不可变镜像抽码（review_source_extract）", function()
         assert.are.equal(20, res.skipped_file_count)
         assert.are.equal(10, #res.skipped_files)
         assert.are.equal("src/lualib/pre_01.lua", res.skipped_files[1])
+    end)
+
+    it("跳过超长中文路径时按 UTF-8 字符边界截断，确保样例路径合法", function()
+        local cn_rel = "src/lualib/" .. string.rep("测试中文路径", 8) .. ".lua"
+        assert.is_true(#cn_rel > 128)
+        export_review_fn = function(_, out_dir)
+            write_bytes(out_dir .. "/deploy.json", '{"schemaVersion":1}\n')
+            write_bytes(out_dir .. "/" .. cn_rel, string.rep("a", 5000))
+            return {
+                files = 2,
+                bytes = 5020,
+                paths = {},
+                skipped_file_count = 0,
+                skipped_files = {},
+            }
+        end
+        local res = review_extract.inspect(pinned_image, { tmp_root = root, max_json_bytes = 2048 })
+        assert.are.equal(1, res.skipped_file_count)
+        assert.are.equal(1, #res.skipped_files)
+        assert.is_true(#res.skipped_files[1] <= 128)
+        assert.is_truthy(utf8.len(res.skipped_files[1]))
     end)
 end)

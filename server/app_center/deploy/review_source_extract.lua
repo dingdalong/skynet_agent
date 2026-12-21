@@ -11,12 +11,6 @@ M.MAX_JSON_BYTES = 200 * 1024
 M.MAX_SKIPPED_SAMPLES = 10
 M.MAX_SKIPPED_PATH_BYTES = 128
 
-local function truncate_path(path, limit)
-    if #path <= limit then return path end
-    if limit <= 3 then return path:sub(1, limit) end
-    return path:sub(1, limit - 3) .. "..."
-end
-
 local function file_priority(rel)
     if rel == "deploy.json" then return 1 end
     if rel == "VERSION" then return 2 end
@@ -97,7 +91,7 @@ function M.pack_directory(root_dir, opts)
     if type(opts.pre_skipped_files) == "table" then
         for _, rel in ipairs(opts.pre_skipped_files) do
             if type(rel) == "string" and #skipped_samples < max_samples then
-                skipped_samples[#skipped_samples + 1] = truncate_path(rel, max_path_bytes)
+                skipped_samples[#skipped_samples + 1] = crane.truncate_path(rel, max_path_bytes)
             end
         end
     end
@@ -105,7 +99,7 @@ function M.pack_directory(root_dir, opts)
     local function add_skipped(rel)
         skipped_count = skipped_count + 1
         if #skipped_samples < max_samples then
-            skipped_samples[#skipped_samples + 1] = truncate_path(rel, max_path_bytes)
+            skipped_samples[#skipped_samples + 1] = crane.truncate_path(rel, max_path_bytes)
         end
     end
 
