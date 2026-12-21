@@ -258,11 +258,11 @@ export function connectionStatusMeta(
 ): ConnectionStatusMeta {
     if (syncing) {
         return {
-            label: "同步会话",
+            label: "同步中",
             dotVariant: "accent",
             badgeVariant: "info",
             pulsing: true,
-            description: "正在与服务器同步最新会话状态。",
+            description: "正在同步最新会话状态。",
         };
     }
     switch (status) {
@@ -272,7 +272,7 @@ export function connectionStatusMeta(
                 dotVariant: "success",
                 badgeVariant: "success",
                 pulsing: false,
-                description: "已连接到服务器，可以发送任务并接收实时响应。",
+                description: "已连接到服务器。",
             };
         case "connecting":
             return {
@@ -280,32 +280,31 @@ export function connectionStatusMeta(
                 dotVariant: "accent",
                 badgeVariant: "info",
                 pulsing: true,
-                description: "正在建立与服务器的安全连接。",
+                description: "正在连接服务器。",
             };
         case "restoring":
             return {
-                label: "恢复会话",
+                label: "恢复中",
                 dotVariant: "accent",
                 badgeVariant: "info",
                 pulsing: true,
-                description: "正在恢复会话快照与任务状态。",
+                description: "正在恢复会话状态。",
             };
         case "retrying":
             return {
-                label: "重新连接中",
+                label: "重连中",
                 dotVariant: "warning",
                 badgeVariant: "warning",
                 pulsing: true,
-                description: "连接暂时中断，系统正在自动重试。",
+                description: "连接中断，正在自动重试。",
             };
         case "unavailable":
             return {
-                label: "服务已下线",
+                label: "服务不可用",
                 dotVariant: "warning",
                 badgeVariant: "warning",
                 pulsing: false,
-                description:
-                    "Agent 服务当前不可用，可手动重新连接，上线后也会自动恢复。",
+                description: "Agent 服务暂不可用，可点击重新连接。",
             };
         case "error":
             return {
@@ -313,7 +312,7 @@ export function connectionStatusMeta(
                 dotVariant: "error",
                 badgeVariant: "error",
                 pulsing: false,
-                description: "无法连接到服务器，请检查网络或手动重新连接。",
+                description: "无法连接服务器，请检查网络后重试。",
             };
         case "offline":
         default:
@@ -322,7 +321,7 @@ export function connectionStatusMeta(
                 dotVariant: "neutral",
                 badgeVariant: "neutral",
                 pulsing: false,
-                description: "当前处于离线状态。",
+                description: "当前未连接服务器。",
             };
     }
 }
@@ -646,10 +645,100 @@ export type AssistantPart =
           position: number;
           block: ChatMessage["reasoning"][number];
       }
-    | { kind: "tools"; position: number; tools: ToolCall[] }
+    | {
+          kind: "tools";
+          position: number;
+          tools: ToolCall[];
+          compressed?: boolean;
+      }
     | { kind: "reply"; position: number; text: string }
     | { kind: "compaction"; position: number; block: CompactionBlock }
     | { kind: "steer"; position: number; steer: SteerMessage };
+
+const RISK_BOUNDARY_TOOLS = new Set([
+    "ask_user",
+    "apply_patch",
+    "deploy_test_app",
+    "submit_release",
+    "ai_review_release",
+]);
+
+/**
+ * 只有已成功完成、无错误、未被拒绝授权且不属于提问/文件修改/发布风险边界的工具调用
+ * 才允许参与连续成功步骤的折叠合并。
+ */
+export function isCompressibleSuccessTool(tool: ToolCall): boolean {
+    if (tool.status !== "completed") return false;
+    if (tool.error) return false;
+    if (tool.permission_allowed === false) return false;
+    if (RISK_BOUNDARY_TOOLS.has(tool.name)) return false;
+    if ((tool.changed_files?.length ?? 0) > 0) return false;
+    return true;
+}
+
+export function partitionToolCalls(
+    tools: ReadonlyArray<ToolCall>,
+): Array<{ compressible: boolean; tools: ToolCall[] }> {
+    const segments: Array<{ compressible: boolean; tools: ToolCall[] }> = [];
+    for (const tool of tools) {
+        const compressible = isCompressibleSuccessTool(tool);
+        const previous = segments.at(-1);
+        if (compressible && previous?.compressible) {
+            previous.tools.push(tool);
+        } else {
+            segments.push({ compressible, tools: [tool] });
+        }
+    }
+    return segments;
+}
+
+/**
+ * 按风险、失败、提问和文字边界整理助手输出：
+ * - 非压缩项（失败、拒绝、运行中、提问、文件修改、发布动作）始终独立可见，不混入折叠组；
+ * - 完成后将紧邻且连续的成功只读/命令步骤合并为一个可展开摘要，跨文字、思考、插话、压缩、提问、失败或风险边界立即停止合并。
+ */
+export function compressAssistantParts(
+    parts: ReadonlyArray<AssistantPart>,
+    streaming: boolean,
+): AssistantPart[] {
+    const result: AssistantPart[] = [];
+    for (const part of parts) {
+        if (part.kind !== "tools") {
+            result.push(part);
+            continue;
+        }
+        if (streaming) {
+            for (const tool of part.tools) {
+                result.push({
+                    kind: "tools",
+                    position: part.position,
+                    tools: [tool],
+                    compressed: false,
+                });
+            }
+            continue;
+        }
+        const segments = partitionToolCalls(part.tools);
+        for (const segment of segments) {
+            const previous = result.at(-1);
+            if (
+                segment.compressible &&
+                previous?.kind === "tools" &&
+                previous.compressed
+            ) {
+                previous.tools.push(...segment.tools);
+            } else {
+                result.push({
+                    kind: "tools",
+                    position: part.position,
+                    tools: [...segment.tools],
+                    compressed: segment.compressible,
+                });
+            }
+        }
+    }
+    return result;
+}
 
 export function formatCompactTokens(tokens: number): string {
     const safe = Math.max(0, Math.round(tokens));

@@ -51,6 +51,7 @@ import {
     assistantParts,
     assistantSteps,
     buildFileContentUrl,
+    compressAssistantParts,
     formatAttachmentMeta,
     formatCompactionLabel,
     isValidTimestampMs,
@@ -407,6 +408,11 @@ function ToolDetails({
 function ToolCalls({ tools }: { tools: ToolCall[] }) {
     return (
         <ChatToolCalls
+            label={
+                tools.length > 1
+                    ? `已完成 ${tools.length.toLocaleString("zh-CN")} 个步骤`
+                    : undefined
+            }
             calls={tools.map((tool) => {
                 const presentation = presentToolCall(tool);
                 const target =
@@ -436,6 +442,9 @@ function ToolCalls({ tools }: { tools: ToolCall[] }) {
 function partKey(part: AssistantPart): string {
     if (part.kind === "reasoning") return part.block.id;
     if (part.kind === "steer") return `steer-${part.steer.id || part.position}`;
+    if (part.kind === "tools") {
+        return `tools-${part.position}-${part.tools[0]?.id ?? "empty"}`;
+    }
     return `${part.kind}-${part.position}`;
 }
 
@@ -751,7 +760,9 @@ export function MessageRow({
     const attachments = message.attachments ?? [];
     const hasUserBody =
         user && (Boolean(message.content) || attachments.length > 0);
-    const parts = user ? [] : assistantParts(message);
+    const parts = user
+        ? []
+        : compressAssistantParts(assistantParts(message), streaming);
     const lastPart = parts.at(-1);
     const status = streaming
         ? "正在生成"

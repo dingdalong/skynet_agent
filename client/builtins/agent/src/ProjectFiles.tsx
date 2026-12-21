@@ -9,16 +9,16 @@ import {
     Center,
     Dialog,
     DialogHeader,
-    Drawer,
-    DrawerHeader,
     EmptyState,
     FileInput,
+    Heading,
     HStack,
     Icon,
     IconButton,
     Layout,
     LayoutContent,
     LayoutFooter,
+    LayoutHeader,
     Spinner,
     Table,
     Text,
@@ -31,12 +31,14 @@ import {
     ArchiveBoxArrowDownIcon,
     ArrowDownTrayIcon,
     ArrowPathIcon,
+    ChevronLeftIcon,
     DocumentTextIcon,
     EyeIcon,
     FolderIcon,
     FolderPlusIcon,
     LinkIcon,
     TrashIcon,
+    XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { AppHttpError, http } from "@skynet/app-sdk";
 import { FilePreviewDialog } from "./FilePreviewDialog";
@@ -69,21 +71,21 @@ interface PendingUploadConflict {
     readonly blockedNames: string[];
 }
 
-export interface ProjectFilesDrawerProps {
-    isOpen: boolean;
-    onOpenChange: (open: boolean) => void;
+export interface ProjectFilesProps {
     projectId: string | null;
     projectName: string;
     online: boolean;
+    mode: "panel" | "page";
+    onClose: () => void;
 }
 
-export function ProjectFilesDrawer({
-    isOpen,
-    onOpenChange,
+export function ProjectFiles({
     projectId,
     projectName,
     online,
-}: ProjectFilesDrawerProps) {
+    mode,
+    onClose,
+}: ProjectFilesProps) {
     const [currentPath, setCurrentPath] = useState("");
     const [entries, setEntries] = useState<ProjectFileEntry[]>([]);
     const [truncated, setTruncated] = useState(false);
@@ -110,12 +112,11 @@ export function ProjectFilesDrawer({
 
     const requestSeqRef = useRef(0);
     const lastProjectRef = useRef<string | null>(null);
-    const scopeRef = useRef({ isOpen, projectId, currentPath, online });
-    scopeRef.current = { isOpen, projectId, currentPath, online };
+    const scopeRef = useRef({ projectId, currentPath, online });
+    scopeRef.current = { projectId, currentPath, online };
 
     const isSameScope = useCallback(
         (targetProjectId: string, targetPath: string) =>
-            scopeRef.current.isOpen &&
             scopeRef.current.projectId === targetProjectId &&
             scopeRef.current.currentPath === targetPath,
         [],
@@ -151,7 +152,7 @@ export function ProjectFilesDrawer({
     );
 
     useEffect(() => {
-        if (!isOpen || !projectId) {
+        if (!projectId) {
             requestSeqRef.current += 1;
             setLoading(false);
             setMkdirOpen(false);
@@ -182,7 +183,7 @@ export function ProjectFilesDrawer({
         if (online) {
             void loadDirectory(projectId, currentPath);
         }
-    }, [currentPath, isOpen, loadDirectory, online, projectId]);
+    }, [currentPath, loadDirectory, online, projectId]);
 
     const navigateTo = useCallback(
         (nextPath: string) => {
@@ -208,10 +209,7 @@ export function ProjectFilesDrawer({
                 (name) => `「${name}」与现有目录或符号链接重名，无法覆盖`,
             );
             for (const { file, overwrite } of items) {
-                if (
-                    !scopeRef.current.isOpen ||
-                    scopeRef.current.projectId !== targetProjectId
-                ) {
+                if (scopeRef.current.projectId !== targetProjectId) {
                     break;
                 }
                 if (file.size > MAX_PROJECT_UPLOAD_BYTES) {
@@ -273,7 +271,6 @@ export function ProjectFilesDrawer({
             if (!selected || !projectId || !online) return;
             const list = Array.isArray(selected) ? selected : [selected];
             if (!list.length) return;
-            // 前置重名检查：对照当前目录列表区分同名普通文件（提示覆盖/跳过）与同名目录/符号链接（直接报错）。
             const entryByName = new Map(
                 entries.map((entry) => [entry.name, entry]),
             );
@@ -467,12 +464,14 @@ export function ProjectFilesDrawer({
         [entries],
     );
 
-    const columns = useMemo<TableColumn<FileTableRow>[]>(
-        () => [
+    const columns = useMemo<TableColumn<FileTableRow>[]>(() => {
+        const list: TableColumn<FileTableRow>[] = [
             {
                 key: "name",
                 header: "名称",
-                width: proportional(3, { minWidth: 160 }),
+                width: proportional(3, {
+                    minWidth: mode === "panel" ? 120 : 140,
+                }),
                 renderCell: (row) => {
                     if (row.kind === "dir") {
                         return (
@@ -514,134 +513,160 @@ export function ProjectFilesDrawer({
             {
                 key: "size_bytes",
                 header: "大小",
-                width: pixel(96),
+                width: pixel(mode === "panel" ? 72 : 84),
                 align: "end",
                 renderCell: (row) => (
-                    <Text type="supporting" color="secondary">
+                    <Text type="supporting" color="secondary" hasTabularNumbers>
                         {row.kind === "file"
                             ? formatStorageBytes(row.size_bytes)
                             : "—"}
                     </Text>
                 ),
             },
-            {
+        ];
+        if (mode === "page") {
+            list.push({
                 key: "mtime",
                 header: "修改时间",
                 width: pixel(136),
                 renderCell: (row) => (
-                    <Text type="supporting" color="secondary">
+                    <Text type="supporting" color="secondary" hasTabularNumbers>
                         {formatFileMtime(row.mtime)}
                     </Text>
                 ),
-            },
-            {
-                key: "path",
-                header: "操作",
-                width: pixel(116),
-                align: "end",
-                renderCell: (row) => {
-                    if (row.kind === "dir") {
-                        return (
-                            <HStack gap={1} hAlign="end" vAlign="center">
-                                <IconButton
-                                    label={`打包下载目录 ${row.name}`}
-                                    tooltip="打包下载 (.tar.gz)"
-                                    size="sm"
-                                    variant="ghost"
-                                    isDisabled={!online}
-                                    icon={
-                                        <Icon
-                                            icon={ArchiveBoxArrowDownIcon}
-                                            size="sm"
-                                        />
-                                    }
-                                    onClick={() =>
-                                        triggerDownloadArchive(
-                                            row.path,
-                                            row.name,
-                                        )
-                                    }
-                                />
-                                <IconButton
-                                    label={`删除目录 ${row.name}`}
-                                    tooltip="删除空目录"
-                                    size="sm"
-                                    variant="ghost"
-                                    isDisabled={!online}
-                                    icon={<Icon icon={TrashIcon} size="sm" />}
-                                    onClick={() => setDeleteTarget(row)}
-                                />
-                            </HStack>
-                        );
-                    }
-                    if (row.kind === "file") {
-                        return (
-                            <HStack gap={1} hAlign="end" vAlign="center">
-                                <IconButton
-                                    label={`预览文件 ${row.name}`}
-                                    tooltip="只读预览"
-                                    size="sm"
-                                    variant="ghost"
-                                    isDisabled={!online}
-                                    icon={<Icon icon={EyeIcon} size="sm" />}
-                                    onClick={() => setPreviewFile(row)}
-                                />
-                                <IconButton
-                                    label={`下载文件 ${row.name}`}
-                                    tooltip="下载文件"
-                                    size="sm"
-                                    variant="ghost"
-                                    isDisabled={!online}
-                                    icon={
-                                        <Icon
-                                            icon={ArrowDownTrayIcon}
-                                            size="sm"
-                                        />
-                                    }
-                                    onClick={() => triggerDownloadFile(row)}
-                                />
-                                <IconButton
-                                    label={`删除文件 ${row.name}`}
-                                    tooltip="删除文件"
-                                    size="sm"
-                                    variant="ghost"
-                                    isDisabled={!online}
-                                    icon={<Icon icon={TrashIcon} size="sm" />}
-                                    onClick={() => setDeleteTarget(row)}
-                                />
-                            </HStack>
-                        );
-                    }
+            });
+        }
+        list.push({
+            key: "path",
+            header: "操作",
+            width: pixel(mode === "panel" ? 104 : 112),
+            align: "end",
+            renderCell: (row) => {
+                if (row.kind === "dir") {
                     return (
-                        <Text type="supporting" color="disabled">
-                            不可访问
-                        </Text>
+                        <HStack gap={1} hAlign="end" vAlign="center">
+                            <IconButton
+                                label={`打包下载目录 ${row.name}`}
+                                tooltip="打包下载 (.tar.gz)"
+                                size="sm"
+                                variant="ghost"
+                                isDisabled={!online}
+                                icon={
+                                    <Icon
+                                        icon={ArchiveBoxArrowDownIcon}
+                                        size="sm"
+                                    />
+                                }
+                                onClick={() =>
+                                    triggerDownloadArchive(row.path, row.name)
+                                }
+                            />
+                            <IconButton
+                                label={`删除目录 ${row.name}`}
+                                tooltip="删除空目录"
+                                size="sm"
+                                variant="ghost"
+                                isDisabled={!online}
+                                icon={<Icon icon={TrashIcon} size="sm" />}
+                                onClick={() => setDeleteTarget(row)}
+                            />
+                        </HStack>
                     );
-                },
+                }
+                if (row.kind === "file") {
+                    return (
+                        <HStack gap={1} hAlign="end" vAlign="center">
+                            <IconButton
+                                label={`预览文件 ${row.name}`}
+                                tooltip="只读预览"
+                                size="sm"
+                                variant="ghost"
+                                isDisabled={!online}
+                                icon={<Icon icon={EyeIcon} size="sm" />}
+                                onClick={() => setPreviewFile(row)}
+                            />
+                            <IconButton
+                                label={`下载文件 ${row.name}`}
+                                tooltip="下载文件"
+                                size="sm"
+                                variant="ghost"
+                                isDisabled={!online}
+                                icon={
+                                    <Icon icon={ArrowDownTrayIcon} size="sm" />
+                                }
+                                onClick={() => triggerDownloadFile(row)}
+                            />
+                            <IconButton
+                                label={`删除文件 ${row.name}`}
+                                tooltip="删除文件"
+                                size="sm"
+                                variant="ghost"
+                                isDisabled={!online}
+                                icon={<Icon icon={TrashIcon} size="sm" />}
+                                onClick={() => setDeleteTarget(row)}
+                            />
+                        </HStack>
+                    );
+                }
+                return (
+                    <Text type="supporting" color="disabled">
+                        不可访问
+                    </Text>
+                );
             },
-        ],
-        [navigateTo, online, triggerDownloadArchive, triggerDownloadFile],
-    );
+        });
+        return list;
+    }, [mode, navigateTo, online, triggerDownloadArchive, triggerDownloadFile]);
 
     return (
         <>
-            <Drawer
-                isOpen={isOpen}
-                onOpenChange={onOpenChange}
-                side="end"
-                width="min(740px, 94vw)"
-                label="云端项目文件"
-                padding={0}
-            >
-                <Layout
-                    header={
-                        <DrawerHeader
-                            title="项目文件"
-                            subtitle={projectName || "云端项目"}
-                            hasDivider
-                            onOpenChange={onOpenChange}
-                            endContent={
-                                <HStack gap={1.5} vAlign="center">
+            <Layout
+                height="fill"
+                header={
+                    <LayoutHeader hasDivider padding={mode === "panel" ? 3 : 4}>
+                        <VStack gap={2} width="100%">
+                            <HStack
+                                hAlign="between"
+                                vAlign="center"
+                                gap={2}
+                                wrap="wrap"
+                                width="100%"
+                            >
+                                <HStack
+                                    gap={2}
+                                    vAlign="center"
+                                    style={{ minWidth: 0 }}
+                                >
+                                    {mode === "page" && (
+                                        <Button
+                                            label="返回对话"
+                                            variant="ghost"
+                                            size="sm"
+                                            icon={
+                                                <Icon
+                                                    icon={ChevronLeftIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={onClose}
+                                        />
+                                    )}
+                                    <VStack gap={0} style={{ minWidth: 0 }}>
+                                        <Heading
+                                            level={mode === "page" ? 1 : 3}
+                                        >
+                                            项目文件
+                                        </Heading>
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                            maxLines={1}
+                                        >
+                                            {projectName || "云端项目"}
+                                        </Text>
+                                    </VStack>
+                                </HStack>
+                                <HStack gap={1} vAlign="center">
                                     <IconButton
                                         label="刷新文件列表"
                                         tooltip="刷新"
@@ -654,6 +679,11 @@ export function ProjectFilesDrawer({
                                             <Icon
                                                 icon={ArrowPathIcon}
                                                 size="sm"
+                                                className={
+                                                    loading
+                                                        ? "skynet-spin"
+                                                        : undefined
+                                                }
                                             />
                                         }
                                         onClick={() => {
@@ -666,161 +696,173 @@ export function ProjectFilesDrawer({
                                             }
                                         }}
                                     />
-                                    <Button
-                                        label="新建目录"
-                                        size="sm"
-                                        variant="secondary"
-                                        isDisabled={!online || !projectId}
-                                        icon={
-                                            <Icon
-                                                icon={FolderPlusIcon}
-                                                size="sm"
-                                            />
-                                        }
-                                        onClick={() => {
-                                            setMkdirName("");
-                                            setMkdirError("");
-                                            setMkdirOpen(true);
-                                        }}
-                                    />
-                                    <Button
-                                        label="导出 .tar.gz"
-                                        size="sm"
-                                        variant="secondary"
-                                        isDisabled={!online || !projectId}
-                                        icon={
-                                            <Icon
-                                                icon={ArchiveBoxArrowDownIcon}
-                                                size="sm"
-                                            />
-                                        }
-                                        onClick={() =>
-                                            triggerDownloadArchive(
-                                                currentPath,
-                                                currentArchiveLabel,
-                                            )
-                                        }
-                                    />
+                                    {mode === "panel" && (
+                                        <IconButton
+                                            label="收起项目文件"
+                                            tooltip="收起"
+                                            size="sm"
+                                            variant="ghost"
+                                            icon={
+                                                <Icon
+                                                    icon={XMarkIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={onClose}
+                                        />
+                                    )}
                                 </HStack>
-                            }
-                        />
-                    }
-                    content={
-                        <LayoutContent isScrollable padding={4}>
-                            <VStack
-                                gap={3}
-                                width="100%"
-                                data-project-files-drawer="true"
-                            >
-                                <Breadcrumbs
-                                    variant="supporting"
-                                    label="项目目录路径"
-                                >
-                                    <BreadcrumbItem
-                                        isCurrent={
-                                            !online || pathSegments.length === 0
-                                        }
-                                        onClick={() => {
-                                            if (
-                                                online &&
-                                                pathSegments.length > 0
-                                            )
-                                                navigateTo("");
-                                        }}
-                                    >
-                                        根目录
-                                    </BreadcrumbItem>
-                                    {pathSegments.map((segment, index) => {
-                                        const target = pathSegments
-                                            .slice(0, index + 1)
-                                            .join("/");
-                                        const isLast =
-                                            index === pathSegments.length - 1;
-                                        return (
-                                            <BreadcrumbItem
-                                                key={target}
-                                                isCurrent={!online || isLast}
-                                                onClick={() => {
-                                                    if (online && !isLast)
-                                                        navigateTo(target);
-                                                }}
-                                            >
-                                                {segment}
-                                            </BreadcrumbItem>
-                                        );
-                                    })}
-                                </Breadcrumbs>
-
-                                {!online && (
-                                    <Banner
-                                        status="warning"
-                                        title="当前未连接服务器"
-                                        description="连接恢复后可继续浏览、上传或管理项目文件。"
-                                    />
-                                )}
-
-                                <FileInput
-                                    label="上传项目文件"
-                                    isLabelHidden
-                                    mode="dropzone"
-                                    isMultiple
-                                    value={null}
-                                    maxSize={MAX_PROJECT_UPLOAD_BYTES}
-                                    isLoading={uploading}
-                                    isDisabled={
-                                        !online || !projectId || uploading
+                            </HStack>
+                            <HStack gap={1.5} wrap="wrap" vAlign="center">
+                                <Button
+                                    label="新建目录"
+                                    size="sm"
+                                    variant="secondary"
+                                    isDisabled={!online || !projectId}
+                                    icon={
+                                        <Icon icon={FolderPlusIcon} size="sm" />
                                     }
-                                    placeholder="选择或拖拽文件上传到当前目录（原文件上传，单文件 ≤ 50 MiB）"
-                                    onChange={handleSelectUploadFiles}
+                                    onClick={() => {
+                                        setMkdirName("");
+                                        setMkdirError("");
+                                        setMkdirOpen(true);
+                                    }}
                                 />
+                                <Button
+                                    label="导出 .tar.gz"
+                                    size="sm"
+                                    variant="secondary"
+                                    isDisabled={!online || !projectId}
+                                    icon={
+                                        <Icon
+                                            icon={ArchiveBoxArrowDownIcon}
+                                            size="sm"
+                                        />
+                                    }
+                                    onClick={() =>
+                                        triggerDownloadArchive(
+                                            currentPath,
+                                            currentArchiveLabel,
+                                        )
+                                    }
+                                />
+                            </HStack>
+                        </VStack>
+                    </LayoutHeader>
+                }
+                content={
+                    <LayoutContent
+                        isScrollable
+                        padding={mode === "panel" ? 3 : 4}
+                        style={{ overscrollBehavior: "contain" }}
+                    >
+                        <VStack
+                            gap={3}
+                            width="100%"
+                            data-project-files-drawer="true"
+                            data-project-files-mode={mode}
+                        >
+                            <Breadcrumbs
+                                variant="supporting"
+                                label="项目目录路径"
+                            >
+                                <BreadcrumbItem
+                                    isCurrent={
+                                        !online || pathSegments.length === 0
+                                    }
+                                    onClick={() => {
+                                        if (online && pathSegments.length > 0)
+                                            navigateTo("");
+                                    }}
+                                >
+                                    根目录
+                                </BreadcrumbItem>
+                                {pathSegments.map((segment, index) => {
+                                    const target = pathSegments
+                                        .slice(0, index + 1)
+                                        .join("/");
+                                    const isLast =
+                                        index === pathSegments.length - 1;
+                                    return (
+                                        <BreadcrumbItem
+                                            key={target}
+                                            isCurrent={!online || isLast}
+                                            onClick={() => {
+                                                if (online && !isLast)
+                                                    navigateTo(target);
+                                            }}
+                                        >
+                                            {segment}
+                                        </BreadcrumbItem>
+                                    );
+                                })}
+                            </Breadcrumbs>
 
-                                {notice && (
-                                    <Banner
-                                        status={notice.status}
-                                        title={notice.title}
-                                        description={notice.description}
-                                        isDismissable
-                                        dismissLabel="关闭提示"
-                                        onDismiss={() => setNotice(null)}
-                                    />
-                                )}
+                            {!online && (
+                                <Banner
+                                    status="warning"
+                                    title="当前未连接服务器"
+                                    description="连接恢复后可继续浏览、上传或管理项目文件。"
+                                />
+                            )}
 
-                                {truncated && (
-                                    <Banner
-                                        status="warning"
-                                        title="目录条目已截断"
-                                        description="当前目录包含超过 1000 个条目，仅展示前 1000 项。"
-                                    />
-                                )}
+                            <FileInput
+                                label="上传项目文件"
+                                isLabelHidden
+                                mode="dropzone"
+                                isMultiple
+                                value={null}
+                                maxSize={MAX_PROJECT_UPLOAD_BYTES}
+                                isLoading={uploading}
+                                isDisabled={!online || !projectId || uploading}
+                                placeholder="选择或拖拽文件上传到当前目录（单文件 ≤ 50 MiB）"
+                                onChange={handleSelectUploadFiles}
+                            />
 
-                                {loading && rows.length === 0 ? (
-                                    <Center axis="both" padding={6}>
-                                        <Spinner label="正在读取项目文件…" />
-                                    </Center>
-                                ) : rows.length === 0 ? (
-                                    <EmptyState
-                                        isCompact
-                                        icon={
-                                            <Icon icon={FolderIcon} size="lg" />
-                                        }
-                                        title="当前目录为空"
-                                        description="可拖拽文件到上方区域上传，或点击右上角新建目录。"
-                                    />
-                                ) : (
-                                    <Table<FileTableRow>
-                                        data={rows}
-                                        columns={columns}
-                                        idKey="path"
-                                        density="compact"
-                                        hasHover
-                                        textOverflow="truncate"
-                                    />
-                                )}
-                            </VStack>
-                        </LayoutContent>
-                    }
-                />
-            </Drawer>
+                            {notice && (
+                                <Banner
+                                    status={notice.status}
+                                    title={notice.title}
+                                    description={notice.description}
+                                    isDismissable
+                                    dismissLabel="关闭提示"
+                                    onDismiss={() => setNotice(null)}
+                                />
+                            )}
+
+                            {truncated && (
+                                <Banner
+                                    status="warning"
+                                    title="目录条目已截断"
+                                    description="当前目录包含超过 1000 个条目，仅展示前 1000 项。"
+                                />
+                            )}
+
+                            {loading && rows.length === 0 ? (
+                                <Center axis="both" padding={6}>
+                                    <Spinner label="正在读取项目文件…" />
+                                </Center>
+                            ) : rows.length === 0 ? (
+                                <EmptyState
+                                    isCompact
+                                    icon={<Icon icon={FolderIcon} size="lg" />}
+                                    title="当前目录为空"
+                                    description="可拖拽文件到上方区域上传，或点击新建目录。"
+                                />
+                            ) : (
+                                <Table<FileTableRow>
+                                    data={rows}
+                                    columns={columns}
+                                    idKey="path"
+                                    density="compact"
+                                    hasHover
+                                    textOverflow="truncate"
+                                />
+                            )}
+                        </VStack>
+                    </LayoutContent>
+                }
+            />
 
             <Dialog
                 purpose="form"

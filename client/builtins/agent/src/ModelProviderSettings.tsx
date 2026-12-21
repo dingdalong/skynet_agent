@@ -1,5 +1,6 @@
 import { useRef, useState, type SubmitEvent } from "react";
 import {
+    Badge,
     Banner,
     Button,
     Card,
@@ -9,6 +10,7 @@ import {
     Icon,
     IconButton,
     Selector,
+    Text,
     TextInput,
     VStack,
 } from "@astryxdesign/core";
@@ -238,24 +240,34 @@ export function ModelProviderSettings({
                     hasSpellCheck={false}
                     description="支持 Responses API 的基础地址，请求时追加 /responses。"
                 />
-                <TextInput
-                    label="API Key"
-                    type="password"
-                    autoComplete="new-password"
-                    autoCapitalize="none"
-                    hasAutoCorrect={false}
-                    hasSpellCheck={false}
-                    value={key}
-                    onChange={setKey}
-                    isRequired={needsKey}
-                    description={
-                        needsKey
-                            ? settings.api_key_configured
-                                ? "服务地址已变更，请重新输入 API Key"
-                                : "首次配置需要 API Key"
-                            : "留空保持不变"
-                    }
-                />
+                <VStack gap={1.5} width="100%">
+                    <HStack gap={1.5} vAlign="center" wrap="wrap">
+                        <Badge variant="neutral" label="机密字段" />
+                        <Text type="supporting" color="secondary">
+                            {settings.api_key_configured
+                                ? "已保存密钥，保存后不会回显明文"
+                                : "仅写入服务端，保存后不会回显明文"}
+                        </Text>
+                    </HStack>
+                    <TextInput
+                        label="API Key"
+                        type="password"
+                        autoComplete="new-password"
+                        autoCapitalize="none"
+                        hasAutoCorrect={false}
+                        hasSpellCheck={false}
+                        value={key}
+                        onChange={setKey}
+                        isRequired={needsKey}
+                        description={
+                            needsKey
+                                ? settings.api_key_configured
+                                    ? "服务地址已变更，请重新输入 API Key"
+                                    : "首次配置需要 API Key"
+                                : "留空保持不变"
+                        }
+                    />
+                </VStack>
                 {models.map((item, i) => (
                     <HStack key={item.row} gap={2} vAlign="end" wrap="wrap">
                         <TextInput

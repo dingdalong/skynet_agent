@@ -26,6 +26,9 @@ const names = [
     "AgentSnapshotReq",
     "AgentModelProviderGetReq",
     "AgentModelProviderSetReq",
+    "AgentStorageUsageReq",
+    "AgentStoragePolicyGetReq",
+    "AgentStoragePolicySetReq",
     "AgentSessionHistoryReq",
     "AgentCloudProjectCreateReq",
     "AgentChatReq",
@@ -145,6 +148,11 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     const requests = [];
     let sharedCalendarVersion = 0;
     const webkitSteps = [];
+    let storagePolicy = {
+        limit_mib: 1024,
+        default_limit_mib: 1024,
+        overridden: false,
+    };
     let provider = {
         revision: "fixture",
         base_url: "http://localhost",
@@ -1383,6 +1391,65 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 send(socket, "AgentModelProviderSetRes", requestId, {
                     ret: allowed ? 1 : 2,
                 });
+                return;
+            }
+            if (name === "AgentStorageUsageReq") {
+                const projects = snapshot.projects
+                    .filter((item) => !item.removed)
+                    .map((item) => ({
+                        project_id: item.id,
+                        name:
+                            item.display_name || item.cloud_project || item.id,
+                        used_bytes: 1024,
+                    }));
+                send(socket, "AgentStorageUsageRes", requestId, {
+                    ret: 1,
+                    used_bytes: projects.reduce(
+                        (sum, item) => sum + item.used_bytes,
+                        0,
+                    ),
+                    limit_mib: storagePolicy.limit_mib,
+                    projects,
+                });
+                return;
+            }
+            if (name === "AgentStoragePolicyGetReq") {
+                send(socket, "AgentStoragePolicyGetRes", requestId, {
+                    ret: 1,
+                    storage_limit: administrator ? storagePolicy : undefined,
+                });
+                return;
+            }
+            if (name === "AgentStoragePolicySetReq") {
+                if (!administrator) {
+                    send(socket, "AgentStoragePolicySetRes", requestId, {
+                        ret: 2,
+                        error: {
+                            code: "forbidden",
+                            message: "需要 Agent 管理员权限",
+                        },
+                    });
+                    return;
+                }
+                if (request.use_default) {
+                    storagePolicy = {
+                        ...storagePolicy,
+                        limit_mib: storagePolicy.default_limit_mib,
+                        overridden: false,
+                    };
+                } else if (
+                    Number.isInteger(request.limit_mib) &&
+                    request.limit_mib > 0
+                ) {
+                    storagePolicy = {
+                        ...storagePolicy,
+                        limit_mib: request.limit_mib,
+                        overridden:
+                            request.limit_mib !==
+                            storagePolicy.default_limit_mib,
+                    };
+                }
+                send(socket, "AgentStoragePolicySetRes", requestId, { ret: 1 });
                 return;
             }
             if (name === "AgentSnapshotReq") {

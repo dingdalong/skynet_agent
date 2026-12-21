@@ -1,5 +1,6 @@
 import { useRef, useState, type SubmitEvent } from "react";
 import {
+    Badge,
     Button,
     Card,
     Heading,
@@ -48,7 +49,10 @@ export function StorageLimitSettings({
     return (
         <Card padding={4} width="100%">
             <VStack as="form" onSubmit={submit} gap={3}>
-                <Heading level={2}>管理员上限</Heading>
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Heading level={2}>管理员上限</Heading>
+                    <Badge variant="info" label="管理员配置" />
+                </HStack>
                 <Text color="secondary">
                     每个账号分别使用此上限，达到后只禁止新建云端项目。
                 </Text>

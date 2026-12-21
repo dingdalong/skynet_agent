@@ -24,6 +24,7 @@ import {
     buildFileListUrl,
     buildFileMkdirUrl,
     buildProjectUploadUrl,
+    compressAssistantParts,
     connectionStatusMeta,
     directoryBasename,
     formatAttachmentMeta,
@@ -32,9 +33,11 @@ import {
     formatStorageBytes,
     groupSessionsByProject,
     inferCodeLanguage,
+    isCompressibleSuccessTool,
     isPreviewableImageName,
     isValidTimestampMs,
     messageDateLabel,
+    partitionToolCalls,
     presentToolCall,
     projectGroupStatusKind,
     selectVisibleGroupSessions,
@@ -290,16 +293,198 @@ describe("agent UI presentation helpers", () => {
             pulsing: false,
         });
         expect(connectionStatusMeta("online", true)).toMatchObject({
-            label: "同步会话",
+            label: "同步中",
             dotVariant: "accent",
             badgeVariant: "info",
             pulsing: true,
         });
         expect(connectionStatusMeta("connecting").badgeVariant).toBe("info");
-        expect(connectionStatusMeta("retrying").dotVariant).toBe("warning");
-        expect(connectionStatusMeta("unavailable").label).toBe("服务已下线");
+        expect(connectionStatusMeta("restoring").label).toBe("恢复中");
+        expect(connectionStatusMeta("retrying")).toMatchObject({
+            label: "重连中",
+            dotVariant: "warning",
+        });
+        expect(connectionStatusMeta("unavailable").label).toBe("服务不可用");
         expect(connectionStatusMeta("error").dotVariant).toBe("error");
         expect(connectionStatusMeta("offline").dotVariant).toBe("neutral");
+    });
+
+    it("compresses consecutive completed non-risk tools after completion and stops at boundaries", () => {
+        const read1 = makeToolCall({
+            id: "r1",
+            name: "read_file",
+            position: 1,
+            arguments: JSON.stringify({ path: "a.ts" }),
+        });
+        const grep2 = makeToolCall({
+            id: "g2",
+            name: "grep_search",
+            position: 2,
+            arguments: JSON.stringify({ pattern: "foo" }),
+        });
+        const failed = makeToolCall({
+            id: "f3",
+            name: "exec_command",
+            position: 2,
+            status: "failed",
+            error: "exit 1",
+        });
+        const denied = makeToolCall({
+            id: "d4",
+            name: "exec_command",
+            position: 3,
+            status: "denied",
+            permission_allowed: false,
+            permission_reason: "未授权",
+        });
+        const patch = makeToolCall({
+            id: "p5",
+            name: "apply_patch",
+            position: 4,
+            changed_files: ["src/a.ts"],
+        });
+        const ask = makeToolCall({
+            id: "q6",
+            name: "ask_user",
+            position: 5,
+        });
+        const deploy = makeToolCall({
+            id: "dep7",
+            name: "deploy_test_app",
+            position: 6,
+        });
+        const changedExec = makeToolCall({
+            id: "c8",
+            name: "exec_command",
+            position: 7,
+            changed_files: ["out.txt"],
+        });
+        const find9 = makeToolCall({
+            id: "f9",
+            name: "find_files",
+            position: 8,
+        });
+        const read10 = makeToolCall({
+            id: "r10",
+            name: "read_file",
+            position: 9,
+        });
+
+        expect(isCompressibleSuccessTool(read1)).toBe(true);
+        expect(isCompressibleSuccessTool(failed)).toBe(false);
+        expect(isCompressibleSuccessTool(denied)).toBe(false);
+        expect(isCompressibleSuccessTool(patch)).toBe(false);
+        expect(isCompressibleSuccessTool(ask)).toBe(false);
+        expect(isCompressibleSuccessTool(deploy)).toBe(false);
+        expect(isCompressibleSuccessTool(changedExec)).toBe(false);
+
+        // partitionToolCalls keeps failed/denied isolated from adjacent successes
+        expect(
+            partitionToolCalls([read1, grep2, failed, find9]).map((seg) => ({
+                compressible: seg.compressible,
+                ids: seg.tools.map((t) => t.id),
+            })),
+        ).toEqual([
+            { compressible: true, ids: ["r1", "g2"] },
+            { compressible: false, ids: ["f3"] },
+            { compressible: true, ids: ["f9"] },
+        ]);
+
+        const parts = assistantParts(
+            makeMessage({
+                tool_calls: [
+                    read1,
+                    grep2,
+                    failed,
+                    denied,
+                    patch,
+                    ask,
+                    deploy,
+                    changedExec,
+                    find9,
+                    read10,
+                ],
+                replies: [{ position: 10, text: "已核对完毕" }],
+            }),
+        );
+
+        // While streaming, every tool stays individual so live steps never collapse prematurely
+        const live = compressAssistantParts(parts, true);
+        expect(
+            live
+                .filter((p) => p.kind === "tools")
+                .map((p) =>
+                    p.kind === "tools" ? p.tools.map((t) => t.id) : [],
+                ),
+        ).toEqual([
+            ["r1"],
+            ["g2"],
+            ["f3"],
+            ["d4"],
+            ["p5"],
+            ["q6"],
+            ["dep7"],
+            ["c8"],
+            ["f9"],
+            ["r10"],
+        ]);
+
+        // After completion, consecutive compressible calls merge across adjacent tool positions
+        // while stopping immediately at failure, denial, patch, ask_user, deploy, or changed_files
+        const settled = compressAssistantParts(parts, false);
+        expect(
+            settled.map((p) =>
+                p.kind === "tools"
+                    ? `tools:${p.compressed ? "group" : "keep"}:${p.tools.map((t) => t.id).join("+")}`
+                    : p.kind,
+            ),
+        ).toEqual([
+            "tools:group:r1+g2",
+            "tools:keep:f3",
+            "tools:keep:d4",
+            "tools:keep:p5",
+            "tools:keep:q6",
+            "tools:keep:dep7",
+            "tools:keep:c8",
+            "tools:group:f9+r10",
+            "reply",
+        ]);
+
+        // Reply or reasoning between two compressible calls stops merging
+        const splitByText = compressAssistantParts(
+            assistantParts(
+                makeMessage({
+                    tool_calls: [read1, read10],
+                    replies: [{ position: 5, text: "中间说明" }],
+                }),
+            ),
+            false,
+        );
+        expect(
+            splitByText.map((p) =>
+                p.kind === "tools"
+                    ? p.tools.map((t) => t.id).join("+")
+                    : p.kind,
+            ),
+        ).toEqual(["r1", "reply", "r10"]);
+
+        // Rendered MessageRow collapses consecutive successes into a single group while keeping denied visible
+        const html = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: makeMessage({
+                    status: 2,
+                    content: "完成",
+                    tool_calls: [read1, grep2, denied],
+                }),
+                canRetry: false,
+                onRetry: () => {},
+            }),
+        );
+        const toolCallBlocks = html.match(/class="astryx-chat-tool-calls/g);
+        expect(toolCallBlocks).toHaveLength(2);
+        expect(html).toContain("read_file");
+        expect(html).toContain("grep_search");
+        expect(html).toContain("权限拒绝 · 未授权");
     });
 
     it("groups by project identity, sorts activity, and searches child sessions", () => {

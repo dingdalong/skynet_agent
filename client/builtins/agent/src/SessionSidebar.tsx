@@ -7,7 +7,6 @@ import {
 } from "react";
 import {
     Button,
-    ClickableCard,
     Drawer,
     DrawerHeader,
     EmptyState,
@@ -29,6 +28,7 @@ import {
     VStack,
 } from "@astryxdesign/core";
 import {
+    ArrowPathIcon,
     CloudIcon,
     Cog6ToothIcon,
     EllipsisHorizontalIcon,
@@ -79,6 +79,7 @@ interface SidebarSharedProps {
     onCreateSessionInProject: (project: string) => void;
     onOpenProjectFiles: (projectId: string, projectName: string) => void;
     onOpenConnection: () => void;
+    onReconnect: () => void;
     onOpenSettings: () => void;
 }
 
@@ -561,42 +562,51 @@ function SidebarFilterBar({
 function ConnectionFooterCard({
     state,
     onOpenConnection,
+    onReconnect,
     onOpenSettings,
 }: {
     state: AgentState;
     onOpenConnection: () => void;
+    onReconnect: () => void;
     onOpenSettings: () => void;
 }) {
     const connection = connectionStatusMeta(
         state.connection.status,
         state.syncing,
     );
+    const canRecover = ["offline", "error", "unavailable"].includes(
+        state.connection.status,
+    );
     return (
-        <HStack gap={1.5} vAlign="center" width="100%">
-            <ClickableCard
+        <HStack gap={1} vAlign="center" hAlign="between" width="100%">
+            <Button
                 label={`服务器连接：${connection.label}`}
-                variant="muted"
-                padding={2}
-                style={{ flex: 1, minWidth: 0 }}
+                variant="ghost"
+                size="sm"
+                style={{ flex: 1, minWidth: 0, justifyContent: "flex-start" }}
                 onClick={onOpenConnection}
             >
-                <HStack gap={2} vAlign="center" width="100%">
+                <HStack gap={2} vAlign="center" style={{ minWidth: 0 }}>
                     <StatusDot
                         variant={connection.dotVariant}
                         isPulsing={connection.pulsing}
                         label={connection.label}
                     />
-                    <VStack gap={0} style={{ flex: 1, minWidth: 0 }}>
-                        <Text type="label" weight="semibold" maxLines={1}>
-                            {connection.label}
-                        </Text>
-                        <Text type="supporting" color="secondary" maxLines={1}>
-                            {state.configuration.username || "服务器连接"}
-                        </Text>
-                    </VStack>
-                    <Icon icon={SignalIcon} size="sm" color="secondary" />
+                    <Text type="label" weight="medium" maxLines={1}>
+                        {connection.label}
+                    </Text>
                 </HStack>
-            </ClickableCard>
+            </Button>
+            {canRecover && (
+                <IconButton
+                    label="重新连接"
+                    tooltip="重新连接"
+                    variant="ghost"
+                    size="sm"
+                    icon={<Icon icon={ArrowPathIcon} size="sm" />}
+                    onClick={onReconnect}
+                />
+            )}
             <IconButton
                 label="Agent 设置"
                 tooltip="Agent 设置"
@@ -618,6 +628,7 @@ export function SessionSideNav({
     onCreateSessionInProject,
     onOpenProjectFiles,
     onOpenConnection,
+    onReconnect,
     onOpenSettings,
 }: SidebarSharedProps & {
     isCollapsed: boolean;
@@ -659,6 +670,7 @@ export function SessionSideNav({
                     <ConnectionFooterCard
                         state={state}
                         onOpenConnection={onOpenConnection}
+                        onReconnect={onReconnect}
                         onOpenSettings={onOpenSettings}
                     />
                 ) : undefined
@@ -724,6 +736,7 @@ export function SessionDrawer({
     onCreateSessionInProject,
     onOpenProjectFiles,
     onOpenConnection,
+    onReconnect,
     onOpenSettings,
 }: SidebarSharedProps & {
     isOpen: boolean;
@@ -830,6 +843,10 @@ export function SessionDrawer({
                             onOpenConnection={() => {
                                 onOpenChange(false);
                                 onOpenConnection();
+                            }}
+                            onReconnect={() => {
+                                onOpenChange(false);
+                                onReconnect();
                             }}
                             onOpenSettings={() => {
                                 onOpenChange(false);

@@ -1092,10 +1092,13 @@ final class WebViewTests: XCTestCase {
                 const parts = [...message.querySelectorAll(selector + ', button[aria-expanded]')]
                     .filter(part => !part.closest('.astryx-collapsible-content'))
                     .filter(part => part.matches(selector) || part.textContent.trim() === '思考');
-                return parts.length === 5 && parts[0].textContent.trim() === '思考' &&
+                return parts.length === 6 && parts[0].textContent.trim() === '思考' &&
                     parts[1].textContent.includes('printf denied') &&
-                    parts[1].textContent.includes('pwd') && parts[2].textContent.trim() === '思考' &&
-                    parts[3].textContent.includes('printf verify') && parts[4].textContent.includes('binary✓');
+                    !parts[1].textContent.includes('pwd') &&
+                    parts[2].textContent.includes('pwd') &&
+                    parts[3].textContent.trim() === '思考' &&
+                    parts[4].textContent.includes('printf verify') &&
+                    parts[5].textContent.includes('binary✓');
             })()
             """
         )
@@ -1115,16 +1118,10 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('nav[aria-label=\"会话列表\"]')?.textContent?.includes('Native Agent') === true"
         )
-        let toolGroup =
-            "document.querySelector('[data-history-message=\"assistant\"] [role=button][aria-controls]')"
-        try await harness.until("\(toolGroup)?.getAttribute('aria-expanded') === 'false'")
-        _ = try await harness.web.evaluateJavaScript("\(toolGroup).click()")
-        let toolRows = "document.getElementById(\(toolGroup).getAttribute('aria-controls'))"
-        try await harness.until(
-            "\(toolGroup)?.getAttribute('aria-expanded') === 'true' && !\(toolRows).inert"
-        )
+        // Denied tool call stays directly visible without being hidden inside a collapsed success group.
         let deniedRow =
-            "Array.from(\(toolRows).querySelectorAll('[role=button]')).find(row=>row.textContent.includes('printf denied'))"
+            "Array.from(document.querySelectorAll('[data-history-message=\"assistant\"] [role=button][aria-expanded]')).find(row=>row.textContent.includes('printf denied'))"
+        try await harness.until("\(deniedRow)?.getAttribute('aria-expanded') === 'false'")
         _ = try await harness.web.evaluateJavaScript("\(deniedRow).click()")
         let deniedDetails = "document.getElementById(\(deniedRow).getAttribute('aria-controls'))"
         try await harness.until(
@@ -1144,14 +1141,13 @@ final class WebViewTests: XCTestCase {
         )
         _ = try await harness.web.evaluateJavaScript("\(deniedRow).click()")
         let callRow =
-            "Array.from(\(toolRows).querySelectorAll('[role=button]')).find(row=>row.textContent.includes('exec_command') && row.textContent.includes('pwd'))"
+            "Array.from(document.querySelectorAll('[data-history-message=\"assistant\"] [role=button][aria-expanded]')).find(row=>row.textContent.includes('exec_command') && row.textContent.includes('pwd'))"
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
         let callDetails = "document.getElementById(\(callRow).getAttribute('aria-controls'))"
         try await harness.until(
             "\(callDetails)?.textContent.includes('background✓') && \(callDetails)?.textContent.includes('/workspace') && \(callDetails)?.textContent.includes('已允许') && \(callDetails)?.textContent.includes('符合当前工作目录的操作范围')"
         )
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
-        _ = try await harness.web.evaluateJavaScript("\(toolGroup).click()")
         try await harness.until("document.querySelector('button[aria-label=\"复制消息\"]') !== null")
         try await harness.activateToolbar("sidebar")
         try await harness.until(
@@ -1203,6 +1199,20 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(
             after, before, accuracy: 2, "model-only updates must preserve the transcript reading position")
         try await harness.until("!document.body.textContent.includes('模型切换正在进行')")
+        // Agent Settings opens as an in-app subpage (not a modal dialog) and returning preserves reading position.
+        try await harness.click("Agent 设置")
+        try await harness.until(
+            "document.querySelector('[data-agent-settings=\"true\"]') !== null && !document.querySelector('dialog[open]')"
+        )
+        try await harness.click("返回对话")
+        try await harness.until("document.querySelector('[data-agent-settings=\"true\"]') === null")
+        try await Task.sleep(for: .milliseconds(250))
+        let afterSettings =
+            try await harness.web.evaluateJavaScript(
+                "document.querySelector('.agent-chat').scrollTop") as! Double
+        XCTAssertEqual(
+            afterSettings, before, accuracy: 2,
+            "returning from Agent Settings must preserve the transcript reading position")
         try await harness.capture(client.appendingPathComponent("test-artifacts/agent-webkit.png"))
         _ = try await harness.web.evaluateJavaScript(
             """
@@ -1254,10 +1264,7 @@ final class WebViewTests: XCTestCase {
         try await harness.until("\(liveThought)?.getAttribute('aria-expanded') === 'false'")
         _ = try await harness.web.evaluateJavaScript("\(liveThought).click()")
         try await harness.until("document.body.innerText.includes('继续。')")
-        _ = try await harness.web.evaluateJavaScript("\(toolGroup).scrollIntoView(); \(toolGroup).click()")
-        try await harness.until(
-            "\(toolGroup)?.getAttribute('aria-expanded') === 'true' && !\(toolRows).inert")
-        _ = try await harness.web.evaluateJavaScript("\(deniedRow).click()")
+        _ = try await harness.web.evaluateJavaScript("\(deniedRow).scrollIntoView(); \(deniedRow).click()")
         try await harness.until(
             "\(deniedRow)?.getAttribute('aria-expanded') === 'true' && \(deniedDetails)?.textContent.includes('没有本次操作的授权') && document.body.textContent.includes('继续。继续。')"
         )
