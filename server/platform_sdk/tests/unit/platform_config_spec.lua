@@ -117,6 +117,7 @@ describe("platform.config", function()
 
         local Scope = require("testkit.modules")
         local scope = Scope.new({
+            skynet = {},
             ["skynet.db.mongo"] = {},
             bson = {},
             log = {},
