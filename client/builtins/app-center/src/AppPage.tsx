@@ -22,7 +22,7 @@ import {
     formatPackageSize,
     permissionLabel,
 } from "@skynet/contracts";
-import { AppArtwork } from "./AppCenterViews";
+import { AppArtwork, StoreAppIcon } from "./AppCenterViews";
 import type { StoreAction, StoreApp } from "./presentation";
 
 const actionLabels: Record<StoreAction, string> = {
@@ -31,7 +31,7 @@ const actionLabels: Record<StoreAction, string> = {
     open: "打开",
     browse: "仅浏览",
     "other-source": "来源受限",
-    unavailable: "暂无客户端",
+    unavailable: "仅服务端",
 };
 
 export function StoreActionButton({
@@ -43,6 +43,13 @@ export function StoreActionButton({
     onAction: () => void;
     busy?: boolean;
 }) {
+    if (
+        action === "browse" ||
+        action === "unavailable" ||
+        action === "other-source"
+    ) {
+        return <Token label={actionLabels[action]} />;
+    }
     return (
         <Button
             size="sm"
@@ -55,12 +62,7 @@ export function StoreActionButton({
                     ? "primary"
                     : "secondary"
             }
-            isDisabled={
-                busy ||
-                action === "browse" ||
-                action === "unavailable" ||
-                action === "other-source"
-            }
+            isDisabled={busy}
         />
     );
 }
@@ -148,59 +150,56 @@ export function AppPage({
     const versionLabel = pkg?.version?.trim() || local?.version?.trim() || "";
     return (
         <VStack gap={5} width="100%">
-            <Card padding={4} elevation="none">
-                <HStack gap={4} wrap="wrap" vAlign="center" width="100%">
-                    <VStack
-                        gap={2}
-                        width="min(12rem, 100%)"
-                        style={{ flexShrink: 0 }}
-                    >
-                        <AppArtwork cover={item.cover} />
-                    </VStack>
-                    <StackItem
-                        size="fill"
-                        style={{ flexBasis: "14rem", minWidth: 0 }}
-                    >
-                        <VStack gap={2} width="100%">
-                            <Heading
-                                level={2}
-                                style={{ overflowWrap: "anywhere" }}
-                            >
-                                {item.name}
-                            </Heading>
-                            <Text color="secondary" maxLines={2}>
-                                {description || "暂无简介"}
+            <HStack gap={4} wrap="wrap" vAlign="center" width="100%">
+                <StoreAppIcon item={item} size={60} />
+                <StackItem
+                    size="fill"
+                    style={{ flexBasis: "12rem", minWidth: 0 }}
+                >
+                    <VStack gap={1} width="100%">
+                        <Heading level={2} style={{ overflowWrap: "anywhere" }}>
+                            {item.name}
+                        </Heading>
+                        <Text
+                            color="secondary"
+                            style={{ overflowWrap: "anywhere" }}
+                        >
+                            {description || "暂无简介"}
+                        </Text>
+                        {item.conflict && (
+                            <Text size="sm" color="secondary">
+                                本机已安装其他服务器分发的同名应用，卸载后才能从这里获取。
                             </Text>
-                            {item.conflict && (
-                                <Text size="sm" color="secondary">
-                                    本机已安装其他服务器分发的同名应用，卸载后才能从这里获取。
-                                </Text>
-                            )}
-                            <HStack gap={2} wrap="wrap" vAlign="center">
-                                <StoreActionButton
-                                    action={action}
-                                    busy={busy}
-                                    onAction={onAction}
-                                />
-                                {action === "update" && (
-                                    <Button
-                                        size="sm"
-                                        label="打开"
-                                        variant="secondary"
-                                        onClick={onOpen}
-                                    />
-                                )}
-                                <AppMoreMenu
-                                    label={item.name + " 更多操作"}
-                                    onRemove={onRemove}
-                                    onService={onService}
-                                    disabled={busy}
-                                />
-                            </HStack>
-                        </VStack>
-                    </StackItem>
+                        )}
+                    </VStack>
+                </StackItem>
+                <HStack gap={2} wrap="wrap" vAlign="center">
+                    <StoreActionButton
+                        action={action}
+                        busy={busy}
+                        onAction={onAction}
+                    />
+                    {action === "update" && (
+                        <Button
+                            size="sm"
+                            label="打开"
+                            variant="secondary"
+                            onClick={onOpen}
+                        />
+                    )}
+                    <AppMoreMenu
+                        label={item.name + " 更多操作"}
+                        onRemove={onRemove}
+                        onService={onService}
+                        disabled={busy}
+                    />
                 </HStack>
-            </Card>
+            </HStack>
+            {item.cover && (
+                <Card padding={0} elevation="none" width="100%">
+                    <AppArtwork cover={item.cover} />
+                </Card>
+            )}
             <HStack gap={2} wrap="wrap" aria-label="应用概况">
                 {versionLabel ? <Token label={versionLabel} /> : null}
                 {size !== undefined && (

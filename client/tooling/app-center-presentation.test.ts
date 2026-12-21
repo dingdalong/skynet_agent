@@ -444,6 +444,9 @@ describe("app-center presentation helpers", () => {
         expect(formatUpdateTransition("1.0.0", "1.1.0", "128 KB")).toBe(
             "1.0.0 → 1.1.0 · 128 KB",
         );
+        expect(formatUpdateTransition("1.0.0", "1.0.0", "128 KB")).toBe(
+            "1.0.0 · 有新构建 · 128 KB",
+        );
         expect(formatUpdateTransition(undefined, "1.1.0", "128 KB")).toBe(
             "1.1.0 · 128 KB",
         );

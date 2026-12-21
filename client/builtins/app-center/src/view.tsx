@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
     AlertDialog,
@@ -9,6 +9,7 @@ import {
     DialogHeader,
     Heading,
     HStack,
+    Icon,
     LayerProvider,
     Layout,
     LayoutContent,
@@ -18,6 +19,7 @@ import {
     VStack,
     useToast,
 } from "@astryxdesign/core";
+import { ChevronLeftIcon } from "@heroicons/react/24/outline";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import { app, refreshSnapshot, request } from "@skynet/app-sdk";
 import {
@@ -37,7 +39,7 @@ import {
     storePageLabel,
     type StorePage,
 } from "./AppCenterNav";
-import { AppPage, StoreActionButton } from "./AppPage";
+import { AppPage } from "./AppPage";
 import { DiscoverPage } from "./DiscoverPage";
 import { InstalledPage } from "./InstalledPage";
 import { ServiceDetailDrawer } from "./ServiceDetailDrawer";
@@ -79,7 +81,11 @@ function AppCenter() {
     const [collapsed, setCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [filter, setFilter] = useState<ServiceFilter>("all");
-    const [query, setQuery] = useState("");
+    const [queries, setQueries] = useState<Record<StorePage, string>>({
+        explore: "",
+        installed: "",
+        services: "",
+    });
     const [directory, setDirectory] = useState<Directory>();
     const [loadError, setLoadError] = useState("");
     const [refreshing, setRefreshing] = useState(false);
@@ -93,6 +99,13 @@ function AppCenter() {
     const [busyId, setBusyId] = useState<string>();
     const operation = useRef(false);
     const loadingList = useRef(false);
+    const contentRef = useRef<HTMLDivElement>(null);
+    const savedScrollRef = useRef(0);
+    const lastOpenedAppIdRef = useRef<string | null>(null);
+    const pendingReturnFocusRef = useRef<string | null>(null);
+    const query = queries[page];
+    const setQuery = (value: string) =>
+        setQueries((prev) => ({ ...prev, [page]: value }));
     const administrator = directory?.administrator === true;
     const canInstall = snapshot?.capabilities?.installApplications === true;
     const distributor = snapshot?.apps.find(
@@ -185,13 +198,43 @@ function AppCenter() {
         if (id === "refresh") setReload((value) => value + 1);
     });
 
-    function navigate(next: StorePage, search = "") {
+    function navigate(next: StorePage, search?: string) {
         setPage(next);
         setSelected(undefined);
         setServiceId(undefined);
-        setQuery(search);
+        if (search !== undefined) {
+            setQueries((prev) => ({ ...prev, [next]: search }));
+        }
         setFilter("all");
     }
+
+    function openDetail(item: StoreApp) {
+        savedScrollRef.current = contentRef.current?.scrollTop ?? 0;
+        lastOpenedAppIdRef.current = item.appId;
+        setSelected(item.appId);
+    }
+
+    function closeDetail() {
+        pendingReturnFocusRef.current = lastOpenedAppIdRef.current;
+        setSelected(undefined);
+    }
+
+    useLayoutEffect(() => {
+        if (visibleApp || !pendingReturnFocusRef.current) return;
+        const returnId = pendingReturnFocusRef.current;
+        pendingReturnFocusRef.current = null;
+        if (contentRef.current) {
+            contentRef.current.scrollTop = savedScrollRef.current;
+        }
+        const scope = contentRef.current ?? document;
+        const row = Array.from(
+            scope.querySelectorAll<HTMLElement>("[data-discover-app]"),
+        ).find((el) => el.dataset.discoverApp === returnId);
+        const trigger = row?.querySelector<HTMLElement>(
+            "button:not([data-discover-action])",
+        );
+        trigger?.focus({ preventScroll: true });
+    }, [visibleApp]);
 
     async function perform(
         id: string,
@@ -482,13 +525,6 @@ function AppCenter() {
             service.pending_create ||
             service.pending_test_quota,
     ).length;
-    const packageAction = (item: StoreApp) => (
-        <StoreActionButton
-            action={actionFor(item)}
-            busy={busyId === item.appId}
-            onAction={() => handleAction(item)}
-        />
-    );
 
     return (
         <>
@@ -505,8 +541,6 @@ function AppCenter() {
                             username={user?.username}
                             updates={updates.length}
                             pending={pendingCount}
-                            query={query}
-                            onSearch={setQuery}
                             onNavigate={navigate}
                             collapsed={collapsed}
                             onCollapse={setCollapsed}
@@ -516,48 +550,76 @@ function AppCenter() {
             >
                 <Layout
                     height="fill"
-                    contentWidth="68rem"
+                    contentWidth="60rem"
                     header={
-                        <LayoutHeader hasDivider padding={wide ? 5 : 4}>
-                            <VStack gap={3} width="100%">
-                                <HStack
-                                    gap={3}
-                                    wrap="wrap"
-                                    hAlign="between"
-                                    vAlign="center"
-                                >
-                                    {visibleApp ? (
-                                        <Button
-                                            label={
-                                                "返回" +
-                                                storePageLabel(currentPage)
-                                            }
-                                            variant="ghost"
-                                            onClick={() =>
-                                                setSelected(undefined)
-                                            }
-                                        />
-                                    ) : (
+                        visibleApp ? (
+                            <LayoutHeader padding={wide ? 5 : 4}>
+                                <HStack hAlign="start" vAlign="center">
+                                    <Button
+                                        label={
+                                            "返回" + storePageLabel(currentPage)
+                                        }
+                                        variant="ghost"
+                                        size="sm"
+                                        icon={
+                                            <Icon
+                                                icon={ChevronLeftIcon}
+                                                size="sm"
+                                            />
+                                        }
+                                        onClick={closeDetail}
+                                    />
+                                </HStack>
+                            </LayoutHeader>
+                        ) : (
+                            <LayoutHeader
+                                padding={wide ? 5 : 4}
+                                style={{
+                                    paddingBlockEnd: "var(--spacing-1)",
+                                }}
+                            >
+                                {wide ? (
+                                    <HStack
+                                        hAlign="between"
+                                        vAlign="center"
+                                        gap={4}
+                                        width="100%"
+                                    >
                                         <Heading level={1}>
                                             {storePageLabel(currentPage)}
                                         </Heading>
-                                    )}
-                                </HStack>
-                                {!visibleApp && (!wide || collapsed) && (
-                                    <StoreSearch
-                                        query={query}
-                                        onChange={setQuery}
-                                        page={currentPage}
-                                    />
+                                        <StoreSearch
+                                            query={query}
+                                            onChange={setQuery}
+                                            page={currentPage}
+                                            width="16rem"
+                                        />
+                                    </HStack>
+                                ) : (
+                                    <VStack gap={3} width="100%">
+                                        <Heading level={1}>
+                                            {storePageLabel(currentPage)}
+                                        </Heading>
+                                        <StoreSearch
+                                            query={query}
+                                            onChange={setQuery}
+                                            page={currentPage}
+                                            width="100%"
+                                        />
+                                    </VStack>
                                 )}
-                            </VStack>
-                        </LayoutHeader>
+                            </LayoutHeader>
+                        )
                     }
                     content={
                         <LayoutContent
+                            ref={contentRef}
                             isScrollable
-                            padding={wide ? 6 : 4}
-                            style={{ overscrollBehavior: "contain" }}
+                            padding={wide ? 5 : 4}
+                            style={{
+                                paddingBlockStart: visibleApp ? undefined : 0,
+                                overscrollBehavior: "contain",
+                            }}
                         >
                             <VStack gap={4} width="100%">
                                 {loadError && (
@@ -630,12 +692,12 @@ function AppCenter() {
                                         loading={!directory && !loadError}
                                         query={query}
                                         updates={updates.length}
+                                        busyId={busyId}
+                                        actionFor={actionFor}
                                         onUpdates={() => navigate("installed")}
                                         onClear={() => setQuery("")}
-                                        onSelect={(item) =>
-                                            setSelected(item.appId)
-                                        }
-                                        action={packageAction}
+                                        onSelect={openDetail}
+                                        onAction={handleAction}
                                     />
                                 ) : currentPage === "installed" ? (
                                     <InstalledPage
@@ -653,9 +715,7 @@ function AppCenter() {
                                         onClear={() => setQuery("")}
                                         onUpdate={install}
                                         onOpen={open}
-                                        onDetails={(item) =>
-                                            setSelected(item.appId)
-                                        }
+                                        onDetails={openDetail}
                                         onRemove={remove}
                                     />
                                 ) : (
@@ -831,8 +891,6 @@ function AppCenter() {
                     username={user?.username}
                     updates={updates.length}
                     pending={pendingCount}
-                    query={query}
-                    onSearch={setQuery}
                     onNavigate={navigate}
                 />
             )}

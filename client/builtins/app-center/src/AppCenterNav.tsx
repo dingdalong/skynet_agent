@@ -1,34 +1,50 @@
 import {
+    Avatar,
     Badge,
     Drawer,
     DrawerHeader,
     HStack,
-    Icon,
     Layout,
     LayoutContent,
     LayoutFooter,
     SideNav,
-    SideNavHeading,
     SideNavItem,
-    SideNavSection,
-    StackItem,
     Text,
     TextInput,
-    Token,
     VStack,
 } from "@astryxdesign/core";
 import {
+    AdjustmentsHorizontalIcon,
     ArrowDownTrayIcon,
-    ShieldCheckIcon,
     Squares2X2Icon,
 } from "@heroicons/react/24/outline";
+import {
+    AdjustmentsHorizontalIcon as AdjustmentsHorizontalSolidIcon,
+    ArrowDownTrayIcon as ArrowDownTraySolidIcon,
+    Squares2X2Icon as Squares2X2SolidIcon,
+} from "@heroicons/react/24/solid";
 
 export type StorePage = "explore" | "installed" | "services";
 
 const tabs = [
-    { id: "explore", label: "探索", icon: Squares2X2Icon },
-    { id: "installed", label: "已安装", icon: ArrowDownTrayIcon },
-    { id: "services", label: "服务管理", icon: ShieldCheckIcon },
+    {
+        id: "explore",
+        label: "探索",
+        icon: Squares2X2Icon,
+        selectedIcon: Squares2X2SolidIcon,
+    },
+    {
+        id: "installed",
+        label: "已安装",
+        icon: ArrowDownTrayIcon,
+        selectedIcon: ArrowDownTraySolidIcon,
+    },
+    {
+        id: "services",
+        label: "服务管理",
+        icon: AdjustmentsHorizontalIcon,
+        selectedIcon: AdjustmentsHorizontalSolidIcon,
+    },
 ] as const;
 
 export function storePageLabel(page: StorePage) {
@@ -39,10 +55,12 @@ export function StoreSearch({
     query,
     onChange,
     page,
+    width = "100%",
 }: {
     query: string;
     onChange: (query: string) => void;
     page: StorePage;
+    width?: string;
 }) {
     const label = page === "services" ? "搜索服务" : "搜索应用";
     return (
@@ -55,7 +73,7 @@ export function StoreSearch({
             hasClear
             enterKeyHint="search"
             startIcon="search"
-            width="100%"
+            width={width}
             value={query}
             onChange={onChange}
         />
@@ -68,12 +86,10 @@ interface NavSharedProps {
     username?: string;
     updates: number;
     pending: number;
-    query: string;
-    onSearch: (query: string) => void;
     onNavigate: (page: StorePage) => void;
 }
 
-function renderNavSections({
+function renderNavItems({
     page,
     administrator,
     updates,
@@ -97,49 +113,36 @@ function renderNavSections({
             />
         ) : undefined;
     };
-    const item = (entry: (typeof tabs)[number]) => (
+    return tabs.map((entry) => (
         <SideNavItem
             key={entry.id}
             label={entry.label}
             aria-label={entry.label}
             icon={entry.icon}
+            selectedIcon={entry.selectedIcon}
             isSelected={page === entry.id}
             endContent={count(entry.id)}
             onClick={() => onNavigate(entry.id)}
         />
-    );
-    return (
-        <>
-            <SideNavSection title="应用">
-                {tabs.filter((entry) => entry.id !== "services").map(item)}
-            </SideNavSection>
-            <SideNavSection title={administrator ? "管理" : "开发与服务"}>
-                {item(tabs[2])}
-            </SideNavSection>
-        </>
-    );
+    ));
 }
 
 function AccountFooter({
     username,
-    administrator,
+    collapsed = false,
 }: {
     username: string;
-    administrator: boolean;
+    collapsed?: boolean;
 }) {
+    if (collapsed) {
+        return <Avatar name={username} size={24} tooltip={username} />;
+    }
     return (
         <HStack gap={2} vAlign="center" width="100%">
-            <StackItem size="fill" style={{ minWidth: 0 }}>
-                <Text type="supporting" color="secondary" maxLines={1}>
-                    {username}
-                </Text>
-            </StackItem>
-            <Token
-                size="sm"
-                color={administrator ? "blue" : "default"}
-                label={administrator ? "管理员" : "普通用户"}
-                style={{ flexShrink: 0 }}
-            />
+            <Avatar name={username} size={24} tooltip={false} />
+            <Text size="sm" weight="medium" maxLines={1}>
+                {username}
+            </Text>
         </HStack>
     );
 }
@@ -150,8 +153,6 @@ export function AppCenterSideNav({
     username,
     updates,
     pending,
-    query,
-    onSearch,
     onNavigate,
     collapsed,
     onCollapse,
@@ -162,46 +163,27 @@ export function AppCenterSideNav({
     return (
         <SideNav
             aria-label="应用中心导航"
-            header={
-                <SideNavHeading
-                    heading="应用中心"
-                    icon={<Icon icon={Squares2X2Icon} />}
-                />
-            }
-            topContent={
-                !collapsed && (
-                    <StoreSearch
-                        query={query}
-                        onChange={onSearch}
-                        page={page}
-                    />
-                )
-            }
             footer={
-                !collapsed &&
-                username && (
-                    <AccountFooter
-                        username={username}
-                        administrator={administrator}
-                    />
-                )
+                username ? (
+                    <AccountFooter username={username} collapsed={collapsed} />
+                ) : undefined
             }
-            collapsible={{
-                hasButton: true,
-                buttonLabel: collapsed
-                    ? "展开应用中心导航"
-                    : "收起应用中心导航",
-            }}
+            footerIcons={
+                collapsed && username ? (
+                    <AccountFooter username={username} collapsed />
+                ) : undefined
+            }
+            collapsible={{ hasButton: false }}
             resizable={{
-                defaultWidth: 220,
-                minWidth: 190,
-                maxWidth: 300,
+                defaultWidth: 216,
+                minWidth: 184,
+                maxWidth: 280,
                 autoSaveId: "skynet.app-center.sidebar",
                 isCollapsed: collapsed,
                 onCollapseChange: onCollapse,
             }}
         >
-            {renderNavSections({
+            {renderNavItems({
                 page,
                 administrator,
                 updates,
@@ -220,8 +202,6 @@ export function AppCenterDrawer({
     username,
     updates,
     pending,
-    query,
-    onSearch,
     onNavigate,
 }: NavSharedProps & {
     isOpen: boolean;
@@ -232,7 +212,7 @@ export function AppCenterDrawer({
             isOpen={isOpen}
             onOpenChange={onOpenChange}
             side="start"
-            width={280}
+            width={268}
             label="应用中心导航"
         >
             <Layout
@@ -245,39 +225,29 @@ export function AppCenterDrawer({
                 }
                 content={
                     <LayoutContent style={{ overscrollBehavior: "contain" }}>
-                        <VStack gap={3}>
-                            <StoreSearch
-                                query={query}
-                                onChange={onSearch}
-                                page={page}
-                            />
-                            <VStack
-                                as="nav"
-                                aria-label="应用中心导航"
-                                gap={2}
-                                width="100%"
-                            >
-                                {renderNavSections({
-                                    page,
-                                    administrator,
-                                    updates,
-                                    pending,
-                                    onNavigate: (next) => {
-                                        onNavigate(next);
-                                        onOpenChange(false);
-                                    },
-                                })}
-                            </VStack>
+                        <VStack
+                            as="nav"
+                            aria-label="应用中心导航"
+                            gap={1}
+                            width="100%"
+                        >
+                            {renderNavItems({
+                                page,
+                                administrator,
+                                updates,
+                                pending,
+                                onNavigate: (next) => {
+                                    onNavigate(next);
+                                    onOpenChange(false);
+                                },
+                            })}
                         </VStack>
                     </LayoutContent>
                 }
                 footer={
                     username ? (
                         <LayoutFooter hasDivider>
-                            <AccountFooter
-                                username={username}
-                                administrator={administrator}
-                            />
+                            <AccountFooter username={username} />
                         </LayoutFooter>
                     ) : undefined
                 }

@@ -1292,16 +1292,19 @@ final class WebViewTests: XCTestCase {
             username: "app-center-test")
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["app-center"]))
         defer { harness.close() }
-        try await harness.until("document.querySelectorAll('article').length === 3")
+        try await harness.until("document.querySelectorAll('[data-discover-app]').length === 3")
         try await harness.untilToolbar("refresh", labelContaining: "刷新")
         try await harness.until(
             """
-            Array.from(document.images).filter(image => image.naturalWidth > 0).length === 2
-                && document.querySelectorAll('article')[2].innerText.includes('日历')
+            Array.from(document.querySelectorAll('[data-discover-app] img')).filter(image => image.complete && image.naturalWidth > 0).length === 2
+                && document.querySelector('[data-discover-app="calendar"] [data-app-icon-tile="fallback"] svg') !== null
+                && document.querySelector('[data-discover-app="calendar"]').innerText.includes('日历')
+                && document.querySelectorAll('nav button[aria-label*="导航"]').length === 0
             """)
         let positions =
-            "Array.from(document.querySelectorAll('article'), item => item.getBoundingClientRect())"
-        try await harness.until("\(positions)[0].top === \(positions)[1].top")
+            "Array.from(document.querySelectorAll('[data-discover-app]'), item => item.getBoundingClientRect())"
+        // Explore uses a clean single-column list at both wide and narrow widths.
+        try await harness.until("\(positions)[1].top >= \(positions)[0].bottom")
         harness.web.setFrameSize(NSSize(width: 320, height: 640))
         try await harness.until(
             """
@@ -1309,7 +1312,9 @@ final class WebViewTests: XCTestCase {
                 && document.documentElement.scrollWidth <= innerWidth
             """)
         // The product page exposes permissions before showing the install confirmation.
-        try await harness.click("查看 日历 详情")
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-discover-app=\"calendar\"] button:not([data-discover-action])')?.click()"
+        )
         try await harness.until("document.body.innerText.includes('权限与隐私')")
         try await harness.click("获取")
         try await harness.until(
@@ -1325,6 +1330,9 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('dialog[open]') === null && document.body.innerText.includes('打开')")
         try await harness.click("返回探索")
+        try await harness.until(
+            "document.activeElement?.closest('[data-discover-app]')?.dataset.discoverApp === 'calendar'"
+        )
         try await harness.activateToolbar("sidebar")
         try await harness.until("document.querySelector('dialog[open]') !== null")
         try await harness.click("已安装")
@@ -1334,9 +1342,9 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.querySelector('dialog[open]') !== null")
         try await harness.click("探索")
         try await harness.until("document.querySelector('dialog[open]') === null")
-        try await harness.until("document.querySelectorAll('article').length === 3")
+        try await harness.until("document.querySelectorAll('[data-discover-app]').length === 3")
 
-        // Discover search filters results and clear restores catalog.
+        // Discover search filters results, preserves query & focus across detail return, and clear restores catalog.
         _ = try await harness.web.evaluateJavaScript(
             """
             (() => {
@@ -1345,7 +1353,18 @@ final class WebViewTests: XCTestCase {
                 search.dispatchEvent(new Event('input', {bubbles:true}));
             })()
             """)
-        try await harness.until("document.querySelectorAll('article').length === 1")
+        try await harness.until("document.querySelectorAll('[data-discover-app]').length === 1")
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-discover-app=\"calendar\"] button:not([data-discover-action])')?.click()"
+        )
+        try await harness.until("document.body.innerText.includes('权限与隐私')")
+        try await harness.click("返回探索")
+        try await harness.until(
+            """
+            document.querySelector('input[placeholder*="搜索"]')?.value === '日历'
+                && document.querySelectorAll('[data-discover-app]').length === 1
+                && document.activeElement?.closest('[data-discover-app]')?.dataset.discoverApp === 'calendar'
+            """)
         _ = try await harness.web.evaluateJavaScript(
             """
             (() => {
@@ -1354,7 +1373,7 @@ final class WebViewTests: XCTestCase {
                 search.dispatchEvent(new Event('input', {bubbles:true}));
             })()
             """)
-        try await harness.until("document.querySelectorAll('article').length === 3")
+        try await harness.until("document.querySelectorAll('[data-discover-app]').length === 3")
 
         try await harness.activateToolbar("sidebar")
         try await harness.until("document.querySelector('dialog[open]') !== null")

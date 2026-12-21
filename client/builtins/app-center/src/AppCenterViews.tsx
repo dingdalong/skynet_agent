@@ -1,18 +1,18 @@
-import type { ReactNode } from "react";
-import { formatPackageSize } from "@skynet/contracts";
 import {
     AspectRatio,
+    Avatar,
     Badge,
     Banner,
     Button,
     Card,
     Center,
-    ClickableCard,
     Grid,
     Heading,
     HStack,
     Icon,
     IconButton,
+    List,
+    ListItem,
     Section,
     Skeleton,
     StackItem,
@@ -23,6 +23,7 @@ import {
     VStack,
 } from "@astryxdesign/core";
 import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
+import { builtinAppArtworkSrc } from "../../../packages/tokens/artwork";
 import {
     coverForApp,
     formatMemoryMiB,
@@ -33,45 +34,108 @@ import {
     serviceStatusMeta,
     shortImageId,
     summarizeAiReview,
+    type StoreAction,
     type StoreApp,
     type Service,
     type ServiceSummary,
 } from "./presentation";
 
-export function DiscoverSkeletonGrid() {
+const DISCOVER_ACTION_LABELS: Record<StoreAction, string> = {
+    get: "获取",
+    update: "更新",
+    open: "打开",
+    browse: "仅浏览",
+    "other-source": "来源受限",
+    unavailable: "仅服务端",
+};
+
+export function StoreAppIcon({
+    item,
+    size = 48,
+}: {
+    item: Pick<StoreApp, "appId" | "name" | "localApp">;
+    size?: 24 | 32 | 48 | 60;
+}) {
+    const artworkSrc = builtinAppArtworkSrc({
+        id: item.appId,
+        source: item.localApp?.source,
+    });
+    if (artworkSrc) {
+        return (
+            <HStack
+                as="span"
+                width={size}
+                height={size}
+                align="center"
+                justify="center"
+                aria-hidden="true"
+                data-app-icon-tile="artwork"
+                data-app-icon-id={item.appId}
+            >
+                <Avatar
+                    src={artworkSrc}
+                    name={item.name}
+                    alt=""
+                    size={size}
+                    shape="square"
+                    tooltip={false}
+                />
+            </HStack>
+        );
+    }
     return (
-        <Grid
-            columns={{ minWidth: 248, max: 3, repeat: "fill" }}
+        <HStack
+            as="span"
+            width={size}
+            height={size}
+            align="center"
+            justify="center"
+            aria-hidden="true"
+            data-app-icon-tile="fallback"
+            data-app-icon-id={item.appId}
+        >
+            <Center axis="both" width="100%" height="100%">
+                <Icon
+                    icon={CubeIcon}
+                    size={size <= 24 ? "sm" : size <= 48 ? "md" : "lg"}
+                    color="secondary"
+                />
+            </Center>
+        </HStack>
+    );
+}
+
+export function DiscoverSkeletonList() {
+    return (
+        <VStack
             gap={4}
             width="100%"
+            role="status"
+            aria-label="正在加载应用目录"
         >
             {[0, 1, 2, 3].map((index) => (
-                <Card key={index} padding={0} elevation="low">
-                    <AspectRatio ratio={3 / 2} aria-hidden="true">
-                        <Skeleton
-                            width="100%"
-                            height="100%"
-                            radius="none"
-                            index={index}
-                        />
-                    </AspectRatio>
-                    <VStack padding={4} gap={2}>
-                        <Skeleton
-                            width="45%"
-                            height={20}
-                            radius={1}
-                            index={index}
-                        />
-                        <Skeleton
-                            width="70%"
-                            height={14}
-                            radius={1}
-                            index={index}
-                        />
-                    </VStack>
-                </Card>
+                <HStack key={index} gap={3} vAlign="center" width="100%">
+                    <Skeleton width={48} height={48} radius={3} index={index} />
+                    <StackItem size="fill" style={{ minWidth: 0 }}>
+                        <VStack gap={1.5}>
+                            <Skeleton
+                                width="28%"
+                                height={18}
+                                radius={1}
+                                index={index}
+                            />
+                            <Skeleton
+                                width="64%"
+                                height={16}
+                                radius={1}
+                                index={index}
+                            />
+                        </VStack>
+                    </StackItem>
+                    <Skeleton width={56} height={32} radius={2} index={index} />
+                </HStack>
             ))}
-        </Grid>
+        </VStack>
     );
 }
 
@@ -96,94 +160,101 @@ export function AppArtwork({ cover }: { cover?: string }) {
     );
 }
 
-export function AppGallery({
+export function DiscoverAppList({
     items,
+    busyId,
+    actionFor,
     onSelect,
-    action,
+    onAction,
 }: {
     items: StoreApp[];
+    busyId?: string;
+    actionFor: (item: StoreApp) => StoreAction;
     onSelect: (item: StoreApp) => void;
-    action: (item: StoreApp) => ReactNode;
+    onAction: (item: StoreApp) => void;
 }) {
+    const nameCounts = new Map<string, number>();
+    for (const item of items) {
+        const key = item.name.trim();
+        nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
+
     return (
-        <Grid
-            columns={{ minWidth: 248, max: 3, repeat: "fill" }}
-            gap={4}
-            width="100%"
+        <List
+            aria-label="探索应用"
+            density="spacious"
+            hasDividers
+            edge="flush"
+            data-discover-list="true"
         >
             {items.map((item) => {
-                const version =
-                    item.client?.version ||
-                    item.localApp?.version ||
-                    item.version;
+                const action = actionFor(item);
+                const actionable =
+                    action === "get" ||
+                    action === "update" ||
+                    action === "open";
+                const rawDescription =
+                    item.client?.description ||
+                    item.localApp?.description ||
+                    "暂无简介";
+                const duplicateName =
+                    (nameCounts.get(item.name.trim()) ?? 0) > 1;
+                const description = duplicateName
+                    ? `${item.appId} · ${rawDescription}`
+                    : rawDescription;
                 return (
-                    <Card
+                    <ListItem
                         key={item.key}
-                        padding={0}
-                        elevation="low"
-                        height="100%"
-                    >
-                        <VStack
-                            as="article"
-                            gap={0}
-                            height="100%"
-                            style={{ justifyContent: "space-between" }}
-                            data-discover-app={item.appId}
-                        >
-                            <ClickableCard
-                                padding={0}
-                                elevation="none"
-                                label={"查看 " + item.name + " 详情"}
-                                onClick={() => onSelect(item)}
+                        data-discover-app={item.appId}
+                        startContent={<StoreAppIcon item={item} size={48} />}
+                        label={
+                            <Heading
+                                level={3}
+                                accessibilityLevel={2}
+                                weight="semibold"
+                                style={{ overflowWrap: "anywhere" }}
                             >
-                                <AppArtwork cover={item.cover} />
-                                <VStack padding={4} gap={1}>
-                                    <Heading
-                                        level={3}
-                                        maxLines={2}
-                                        style={{ overflowWrap: "anywhere" }}
-                                    >
-                                        {item.name}
-                                    </Heading>
-                                    <Text
-                                        type="supporting"
-                                        color="secondary"
-                                        maxLines={2}
-                                    >
-                                        {item.client?.description ||
-                                            item.localApp?.description ||
-                                            "暂无简介"}
-                                    </Text>
-                                    <Text
-                                        type="supporting"
-                                        color="secondary"
-                                        maxLines={1}
-                                        hasTabularNumbers
-                                    >
-                                        {[
-                                            version,
-                                            item.client &&
-                                                formatPackageSize(
-                                                    item.client.size,
-                                                ),
-                                        ]
-                                            .filter(Boolean)
-                                            .join(" · ") || "仅服务端"}
-                                    </Text>
-                                </VStack>
-                            </ClickableCard>
-                            <HStack
-                                padding={4}
-                                paddingBlockStart={0}
-                                hAlign="end"
+                                {item.name}
+                            </Heading>
+                        }
+                        description={
+                            <Text
+                                color="secondary"
+                                style={{ overflowWrap: "anywhere" }}
                             >
-                                {action(item)}
-                            </HStack>
-                        </VStack>
-                    </Card>
+                                {description}
+                            </Text>
+                        }
+                        endContent={
+                            actionable ? (
+                                <Button
+                                    data-discover-action=""
+                                    size="sm"
+                                    variant="secondary"
+                                    label={DISCOVER_ACTION_LABELS[action]}
+                                    isLoading={busyId === item.appId}
+                                    isDisabled={busyId === item.appId}
+                                    style={{ flexShrink: 0 }}
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        onAction(item);
+                                    }}
+                                />
+                            ) : (
+                                <Text
+                                    size="sm"
+                                    color="secondary"
+                                    style={{ flexShrink: 0 }}
+                                >
+                                    {DISCOVER_ACTION_LABELS[action]}
+                                </Text>
+                            )
+                        }
+                        onClick={() => onSelect(item)}
+                    />
                 );
             })}
-        </Grid>
+        </List>
     );
 }
 

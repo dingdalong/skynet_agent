@@ -223,7 +223,11 @@ export function formatUpdateTransition(
     const current = localVersion?.trim() ?? "";
     const next = nextVersion?.trim() ?? "";
     const versionPart =
-        current && next ? `${current} → ${next}` : next || current;
+        current && next
+            ? current === next
+                ? `${next} · 有新构建`
+                : `${current} → ${next}`
+            : next || current;
     return [versionPart, sizeLabel?.trim() ?? ""].filter(Boolean).join(" · ");
 }
 

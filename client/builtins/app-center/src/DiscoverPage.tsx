@@ -1,7 +1,11 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Banner, Button, EmptyState, HStack, VStack } from "@astryxdesign/core";
-import { AppGallery, DiscoverSkeletonGrid } from "./AppCenterViews";
-import { discoverEmptyState, type StoreApp } from "./presentation";
+import { DiscoverAppList, DiscoverSkeletonList } from "./AppCenterViews";
+import {
+    discoverEmptyState,
+    type StoreAction,
+    type StoreApp,
+} from "./presentation";
 
 const PAGE_SIZE = 24;
 
@@ -10,19 +14,23 @@ export function DiscoverPage({
     loading,
     query,
     updates,
+    busyId,
+    actionFor,
     onUpdates,
     onClear,
     onSelect,
-    action,
+    onAction,
 }: {
     items: StoreApp[];
     loading: boolean;
     query: string;
     updates: number;
+    busyId?: string;
+    actionFor: (item: StoreApp) => StoreAction;
     onUpdates: () => void;
     onClear: () => void;
     onSelect: (item: StoreApp) => void;
-    action: (item: StoreApp) => ReactNode;
+    onAction: (item: StoreApp) => void;
 }) {
     const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
     useEffect(() => {
@@ -48,13 +56,15 @@ export function DiscoverPage({
                 />
             )}
             {loading ? (
-                <DiscoverSkeletonGrid />
+                <DiscoverSkeletonList />
             ) : items.length ? (
                 <VStack gap={4} width="100%">
-                    <AppGallery
+                    <DiscoverAppList
                         items={visibleItems}
+                        busyId={busyId}
+                        actionFor={actionFor}
                         onSelect={onSelect}
-                        action={action}
+                        onAction={onAction}
                     />
                     {remaining > 0 && (
                         <HStack hAlign="center" width="100%">
