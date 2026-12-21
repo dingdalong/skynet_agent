@@ -544,34 +544,66 @@ describe("native interaction guard", () => {
             path.join(tmpdir(), "skynet-scaffold-test-"),
         );
         try {
-            for (const withProtocol of [false, true]) {
-                const dir = path.join(
-                    tempRoot,
-                    withProtocol ? "with-proto" : "plain",
-                );
-                await createAppScaffold({
-                    id: withProtocol ? "demo-proto" : "demo-plain",
+            const sampleNames = [
+                {
+                    slug: "long-zh",
                     name: "这是一个用于验收换行与排版的超长中文独立应用名称",
-                    destination: dir,
-                    withProtocol,
-                });
-                const view = await readFile(
-                    path.join(dir, "src/view.tsx"),
-                    "utf8",
-                );
-                const code = await compile(view);
-                const nativeTags = [
-                    ...code.matchAll(/\bauditElement\(\s*"([^"]+)"/g),
-                ].map((m) => m[1]);
-                expect(nativeTags).toEqual([]);
-                expect(auditJsxTypography(code, "src/view.tsx")).toEqual([]);
-                expect(
-                    auditSubappThemeAndLocale(view, code, "src/view.tsx"),
-                ).toEqual([]);
-                expect(view).toContain("AppBoundary");
-                expect(view).toContain("EmptyState");
-                expect(view).toContain("Heading");
-                expect(view).toContain("Banner");
+                },
+                {
+                    slug: "braces",
+                    name: "数学笔记 {x}",
+                },
+                {
+                    slug: "angle",
+                    name: "研发 < 内测版 & 测试>",
+                },
+            ];
+            for (const withProtocol of [false, true]) {
+                for (const sample of sampleNames) {
+                    const dir = path.join(
+                        tempRoot,
+                        `${withProtocol ? "proto" : "plain"}-${sample.slug}`,
+                    );
+                    await createAppScaffold({
+                        id: `${withProtocol ? "demo-proto" : "demo-plain"}-${sample.slug}`,
+                        name: sample.name,
+                        destination: dir,
+                        withProtocol,
+                    });
+                    const view = await readFile(
+                        path.join(dir, "src/view.tsx"),
+                        "utf8",
+                    );
+                    const html = await readFile(
+                        path.join(dir, "index.html"),
+                        "utf8",
+                    );
+                    const code = await compile(view);
+                    const nativeTags = [
+                        ...code.matchAll(/\bauditElement\(\s*"([^"]+)"/g),
+                    ].map((m) => m[1]);
+                    expect(nativeTags).toEqual([]);
+                    expect(auditJsxTypography(code, "src/view.tsx")).toEqual(
+                        [],
+                    );
+                    expect(
+                        auditSubappThemeAndLocale(view, code, "src/view.tsx"),
+                    ).toEqual([]);
+                    expect(view).toContain(
+                        `const APP_NAME = ${JSON.stringify(sample.name)};`,
+                    );
+                    expect(view).toContain("AppBoundary");
+                    expect(view).toContain("EmptyState");
+                    expect(view).toContain("Heading");
+                    expect(view).toContain("Banner");
+                    if (sample.name.includes("<")) {
+                        expect(html).toContain("&lt;");
+                        expect(html).toContain("&amp;");
+                        expect(html).not.toContain(
+                            `<title>${sample.name}</title>`,
+                        );
+                    }
+                }
             }
         } finally {
             await rm(tempRoot, { recursive: true, force: true });

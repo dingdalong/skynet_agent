@@ -26,6 +26,15 @@ function appProtoPrefix(id) {
         .join("");
 }
 
+function escapeHtmlText(value) {
+    return String(value)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+}
+
 export async function createAppScaffold({
     id,
     name = id,
@@ -192,6 +201,8 @@ import { app } from "@skynet/app-sdk";
 import { AppBoundary, useAppSnapshot } from "@skynet/app-sdk/react";
 import type { AppState } from "./runtime";
 
+const APP_NAME = ${JSON.stringify(displayName)};
+
 function App() {
     const snapshot = useAppSnapshot<AppState>();
     const [commandError, setCommandError] = useState("");
@@ -252,7 +263,7 @@ function App() {
                             level={1}
                             style={{ overflowWrap: "anywhere" }}
                         >
-                            ${displayName}
+                            {APP_NAME}
                         </Heading>
                         <Badge
                             variant={state.online ? "success" : "neutral"}
@@ -365,6 +376,8 @@ import { app } from "@skynet/app-sdk";
 import { AppBoundary, useAppSnapshot } from "@skynet/app-sdk/react";
 import type { AppState } from "./runtime";
 
+const APP_NAME = ${JSON.stringify(displayName)};
+
 function App() {
     const snapshot = useAppSnapshot<AppState>();
     const [commandError, setCommandError] = useState("");
@@ -413,7 +426,7 @@ function App() {
             header={
                 <LayoutHeader hasDivider padding={4}>
                     <Heading level={1} style={{ overflowWrap: "anywhere" }}>
-                        ${displayName}
+                        {APP_NAME}
                     </Heading>
                 </LayoutHeader>
             }
@@ -493,7 +506,7 @@ createRoot(document.getElementById("root")!).render(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <title>${displayName}</title>
+  <title>${escapeHtmlText(displayName)}</title>
 </head>
 <body>
   <div id="root"></div>
