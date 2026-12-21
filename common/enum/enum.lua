@@ -9,4 +9,23 @@ enum.message_status = {
     failed = 4,
 }
 
+---@enum enum.ai_review_status
+enum.ai_review_status = {
+    completed = "completed",
+    failed = "failed",
+}
+
+---@enum enum.ai_review_verdict
+enum.ai_review_verdict = {
+    pass = "pass",
+    warn = "warn",
+    block = "block",
+}
+
+---@enum enum.ai_review_severity
+enum.ai_review_severity = {
+    warn = "warn",
+    block = "block",
+}
+
 return enum

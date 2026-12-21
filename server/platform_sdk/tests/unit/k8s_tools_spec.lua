@@ -257,4 +257,94 @@ describe("k8s.kubectl 与 k8s.crane", function()
             crane.export_paths(pinned, root .. "/out-big", { bin = fake_crane, max_bytes = 64 })
         end, "提取文件总大小超出上限")
     end)
+
+    it("crane.export_review_sources 仅导出明文源码与清单，跳过 ui 与 runtime.js，超限跳过留样且拒绝软链与穿越", function()
+        local pinned = "registry.local:15000/calc@sha256:" .. string.rep("e", 64)
+        local fake_crane = root .. "/fake-crane-review"
+        local tar_path = root .. "/review.tar"
+        local tar_data = table.concat({
+            tar_entry("opt/skynet/deploy.json", '{"schemaVersion":1,"main":{"schema":"calc/schema.proto"}}\n', "0"),
+            tar_entry("opt/skynet/server/app/VERSION", "0.1.0\n", "0"),
+            tar_entry("opt/skynet/client/manifest.json", '{"id":"calc","name":"计算器"}\n', "0"),
+            tar_entry("opt/skynet/client/runtime.js", string.rep("P", 1024), "0"),
+            tar_entry("opt/skynet/client/ui/index.html", "<html>bundle</html>", "0"),
+            tar_entry("opt/skynet/common/proto/calc/schema.proto", "syntax = \"proto3\";\n", "0"),
+            tar_entry("opt/skynet/server/app/src/service/calc/init.lua", "return {}\n", "0"),
+            tar_entry("opt/skynet/server/app/src/lualib/calc/math.lua", "return 42\n", "0"),
+            tar_entry("opt/skynet/server/app/src/lualib/calc/ignored.txt", "not lua", "0"),
+            tar_entry("usr/bin/noise", "noise", "0"),
+            string.rep("\0", 1024),
+        })
+        do
+            local f <close> = assert(io.open(tar_path, "wb"))
+            assert(f:write(tar_data))
+        end
+        write_executable(fake_crane, "#!/bin/sh\ncat " .. tar_path .. "\n")
+
+        local out_dir = root .. "/out-review"
+        local stats = crane.export_review_sources(pinned, out_dir, { bin = fake_crane })
+        assert.are.equal(6, stats.files)
+        assert.are.equal(0, stats.skipped_file_count)
+        assert.same({}, stats.skipped_files)
+        assert.same({
+            "VERSION",
+            "client/manifest.json",
+            "deploy.json",
+            "proto/calc/schema.proto",
+            "src/lualib/calc/math.lua",
+            "src/service/calc/init.lua",
+        }, stats.paths)
+        assert.is_nil(lfs.attributes(out_dir .. "/client/runtime.js"))
+        assert.is_nil(lfs.attributes(out_dir .. "/client/ui"))
+
+        -- 超限大文件跳过计入 skipped_file_count 与最多 10 条样例，不中断导出
+        local parts = {
+            tar_entry("opt/skynet/deploy.json", '{"schemaVersion":1}\n', "0"),
+        }
+        for i = 1, 15 do
+            parts[#parts + 1] = tar_entry(
+                string.format("opt/skynet/server/app/src/lualib/big_%02d.lua", i),
+                string.rep("x", 200),
+                "0"
+            )
+        end
+        parts[#parts + 1] = string.rep("\0", 1024)
+        local skip_tar = root .. "/skip.tar"
+        do
+            local f <close> = assert(io.open(skip_tar, "wb"))
+            assert(f:write(table.concat(parts)))
+        end
+        write_executable(fake_crane, "#!/bin/sh\ncat " .. skip_tar .. "\n")
+        local skip_stats = crane.export_review_sources(pinned, root .. "/out-skip", {
+            bin = fake_crane,
+            max_file_bytes = 128,
+        })
+        assert.are.equal(1, skip_stats.files)
+        assert.are.equal(15, skip_stats.skipped_file_count)
+        assert.are.equal(10, #skip_stats.skipped_files)
+        assert.are.equal("src/lualib/big_01.lua", skip_stats.skipped_files[1])
+
+        -- 拒绝白名单内符号链接与目录穿越
+        local link_tar = root .. "/link-review.tar"
+        do
+            local f <close> = assert(io.open(link_tar, "wb"))
+            assert(f:write(tar_entry("opt/skynet/server/app/src/service/evil.lua", "", "2", "/etc/passwd")
+                .. string.rep("\0", 1024)))
+        end
+        write_executable(fake_crane, "#!/bin/sh\ncat " .. link_tar .. "\n")
+        assert.error_matches(function()
+            crane.export_review_sources(pinned, root .. "/out-link", { bin = fake_crane })
+        end, "仅允许普通文件")
+
+        local trav_tar = root .. "/trav-review.tar"
+        do
+            local f <close> = assert(io.open(trav_tar, "wb"))
+            assert(f:write(tar_entry("opt/skynet/server/app/src/service/../escape.lua", "return 1", "0")
+                .. string.rep("\0", 1024)))
+        end
+        write_executable(fake_crane, "#!/bin/sh\ncat " .. trav_tar .. "\n")
+        assert.error_matches(function()
+            crane.export_review_sources(pinned, root .. "/out-trav", { bin = fake_crane })
+        end, "镜像内源码路径非法")
+    end)
 end)

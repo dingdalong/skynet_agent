@@ -155,6 +155,16 @@ function Deployment.logs(app_id, tail_lines)
     }, ACTION_TIMEOUT_TICKS.logs)
 end
 
+function Deployment.inspect_source(app_id, image_id)
+    validate_app({ app_id = app_id, image = image_id })
+    assert(image_id:find("@sha256:", 1, true), "抽码镜像必须锁定 @sha256 摘要")
+    return run_container({
+        action = "inspect-source",
+        app_id = app_id,
+        image = image_id,
+    }, config.app_center.client_package_timeout_ticks)
+end
+
 function Deployment.start(center, app)
     local doc = center.documents[app.app_id]
     local is_test = app.slot == "test"

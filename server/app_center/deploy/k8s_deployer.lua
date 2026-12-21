@@ -72,6 +72,9 @@ local function operate()
         require("deploy.client_package_extract").cleanup(project, app ~= "" and app or nil, req.root, req.extract_id)
         return {}
     end
+    if action == "inspect-source" then
+        return require("deploy.review_source_extract").inspect(image)
+    end
 
     if action == "retain" then
         assert(type(image) == "string" and image:find("@sha256:", 1, true), "待批准主镜像必须锁定 @sha256 摘要")

@@ -315,3 +315,120 @@ describe("客户端包提取与校验", function()
         assert.same({}, temp_leftovers(root))
     end)
 end)
+
+describe("AI 审查不可变镜像抽码（review_source_extract）", function()
+    local root, scope, review_extract, export_review_fn
+    local pinned_image = "registry.local:15000/calc@sha256:" .. string.rep("b", 64)
+
+    before_each(function()
+        root = os.tmpname()
+        os.remove(root)
+        assert(lfs.mkdir(root))
+        export_review_fn = nil
+        scope = Scope.new({
+            ["deploy.review_source_extract"] = false,
+            ["k8s.crane"] = {
+                export_review_sources = function(img, out_dir, opts)
+                    return assert(export_review_fn)(img, out_dir, opts)
+                end,
+            },
+        })
+        review_extract = require("deploy.review_source_extract")
+    end)
+
+    after_each(function()
+        scope:restore()
+        Store.remove_tree(root)
+    end)
+
+    it("按优先级打包带 L<n>: 行号的源码、跳过非 UTF-8 并在退出后清理临时目录", function()
+        export_review_fn = function(_, out_dir)
+            write_bytes(out_dir .. "/src/lualib/b.lua", "return 2\n")
+            write_bytes(out_dir .. "/src/service/calc/init.lua", "local a = 1\r\nlocal b = 2\r\n")
+            write_bytes(out_dir .. "/proto/calc/schema.proto", "syntax = \"proto3\";\nmessage CalcReq {}\n")
+            write_bytes(out_dir .. "/client/manifest.json", '{"id":"calc"}\n')
+            write_bytes(out_dir .. "/VERSION", "0.1.0\n")
+            write_bytes(out_dir .. "/deploy.json", '{"schemaVersion":1}\n')
+            write_bytes(out_dir .. "/src/lualib/bad_utf8.lua", "\255\254\0binary")
+            return {
+                files = 7,
+                bytes = 128,
+                paths = {},
+                skipped_file_count = 0,
+                skipped_files = {},
+            }
+        end
+
+        local res = review_extract.inspect(pinned_image, { tmp_root = root })
+        assert.are.equal(6, #res.files)
+        assert.are.equal("deploy.json", res.files[1].path)
+        assert.are.equal("VERSION", res.files[2].path)
+        assert.are.equal("client/manifest.json", res.files[3].path)
+        assert.are.equal("proto/calc/schema.proto", res.files[4].path)
+        assert.are.equal("src/service/calc/init.lua", res.files[5].path)
+        assert.are.equal(2, res.files[5].line_count)
+        assert.are.equal("L1: local a = 1\nL2: local b = 2", res.files[5].content)
+        assert.are.equal("src/lualib/b.lua", res.files[6].path)
+        assert.are.equal(1, res.skipped_file_count)
+        assert.same({ "src/lualib/bad_utf8.lua" }, res.skipped_files)
+
+        -- 临时导出目录必须在 inspect 返回后自动清理干净
+        local leftovers = {}
+        for name in lfs.dir(root) do
+            if name ~= "." and name ~= ".." then leftovers[#leftovers + 1] = name end
+        end
+        assert.same({}, leftovers)
+    end)
+
+    it("按实际 JSON 编码字节严控 200 KiB 预算（含大量转义字符），20 个超限文件准确计数并保留 10 条样例", function()
+        -- 每个文件含大量引号/反斜杠/换行（JSON 转义后膨胀近 2 倍）
+        local escaped_line = string.rep('\\"\n', 4000) -- 12 KiB 原文，JSON 编码后 > 24 KiB
+        export_review_fn = function(_, out_dir)
+            write_bytes(out_dir .. "/deploy.json", '{"schemaVersion":1}\n')
+            for i = 1, 20 do
+                write_bytes(string.format("%s/src/lualib/m_%02d.lua", out_dir, i), escaped_line)
+            end
+            return {
+                files = 21,
+                bytes = 20 * #escaped_line,
+                paths = {},
+                skipped_file_count = 0,
+                skipped_files = {},
+            }
+        end
+
+        local res = review_extract.inspect(pinned_image, { tmp_root = root })
+        local encoded = json.encode({ value = res })
+        assert.is_true(#encoded <= review_extract.MAX_JSON_BYTES,
+            "实际 JSON 编码大小不得超过 200 KiB: " .. tostring(#encoded))
+        assert.is_true(#encoded < 256 * 1024)
+        assert.are.equal("deploy.json", res.files[1].path)
+        assert.is_true(res.skipped_file_count > 10)
+        assert.are.equal(10, #res.skipped_files)
+    end)
+
+    it("合并 crane 阶段预跳过计数与样例且总数 20 时保留 10 条样例", function()
+        local pre_skipped = {}
+        for i = 1, 10 do
+            pre_skipped[i] = string.format("src/lualib/pre_%02d.lua", i)
+        end
+        export_review_fn = function(_, out_dir)
+            write_bytes(out_dir .. "/deploy.json", '{"schemaVersion":1}\n')
+            for i = 1, 5 do
+                write_bytes(string.format("%s/src/lualib/post_%02d.lua", out_dir, i), string.rep("a", 5000))
+            end
+            return {
+                files = 6,
+                bytes = 25000,
+                paths = {},
+                skipped_file_count = 15,
+                skipped_files = pre_skipped,
+            }
+        end
+
+        local res = review_extract.inspect(pinned_image, { tmp_root = root, max_json_bytes = 2048 })
+        assert.are.equal(20, res.skipped_file_count)
+        assert.are.equal(10, #res.skipped_files)
+        assert.are.equal("src/lualib/pre_01.lua", res.skipped_files[1])
+    end)
+end)

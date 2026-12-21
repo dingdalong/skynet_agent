@@ -9,6 +9,11 @@ M.CRANE_BIN = "/usr/local/bin/crane"
 M.DEFAULT_TIMEOUT_MS = 45000
 M.DEFAULT_MAX_FILES = 2048
 M.DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+M.REVIEW_MAX_FILE_BYTES = 128 * 1024
+M.REVIEW_MAX_FILES = 128
+M.REVIEW_MAX_BYTES = 2 * 1024 * 1024
+M.REVIEW_MAX_SKIPPED_SAMPLES = 10
+M.REVIEW_MAX_SKIPPED_PATH_BYTES = 128
 
 local function ensure_dir(path)
     local current = path:sub(1, 1) == "/" and "/" or ""
@@ -111,6 +116,14 @@ local function normalize_tar_path(raw)
     return (path:gsub("/+$", ""))
 end
 
+local function assert_safe_segments(rel, raw_path, err_prefix)
+    for segment in rel:gmatch("[^/]+") do
+        if segment == "." or segment == ".." or segment:find("[%z\r\n]") then
+            error(err_prefix .. raw_path)
+        end
+    end
+end
+
 local function match_allowed_target(raw_path)
     local path = normalize_tar_path(raw_path)
     if path == "opt/skynet/deploy.json" then
@@ -123,12 +136,37 @@ local function match_allowed_target(raw_path)
     if not rel then
         return nil, false
     end
-    for segment in rel:gmatch("[^/]+") do
-        if segment == "." or segment == ".." or segment:find("[%z\r\n]") then
-            error("镜像内客户端包路径非法: " .. raw_path)
-        end
-    end
+    assert_safe_segments(rel, raw_path, "镜像内客户端包路径非法: ")
     return "client/" .. rel, true
+end
+
+local function match_review_source(raw_path)
+    local path = normalize_tar_path(raw_path)
+    if path == "opt/skynet/deploy.json" then
+        return "deploy.json", true
+    end
+    if path == "opt/skynet/server/app/VERSION" then
+        return "VERSION", true
+    end
+    if path == "opt/skynet/client/manifest.json" then
+        return "client/manifest.json", true
+    end
+    local proto_rel = path:match("^opt/skynet/common/proto/(.+%.proto)$")
+    if proto_rel then
+        assert_safe_segments(proto_rel, raw_path, "镜像内源码路径非法: ")
+        return "proto/" .. proto_rel, true
+    end
+    local service_rel = path:match("^opt/skynet/server/app/src/service/(.+%.lua)$")
+    if service_rel then
+        assert_safe_segments(service_rel, raw_path, "镜像内源码路径非法: ")
+        return "src/service/" .. service_rel, true
+    end
+    local lualib_rel = path:match("^opt/skynet/server/app/src/lualib/(.+%.lua)$")
+    if lualib_rel then
+        assert_safe_segments(lualib_rel, raw_path, "镜像内源码路径非法: ")
+        return "src/lualib/" .. lualib_rel, true
+    end
+    return nil, false
 end
 
 local function write_entry_to_file(reader, dest, size)
@@ -144,12 +182,18 @@ local function write_entry_to_file(reader, dest, size)
     assert(file:flush())
 end
 
----流式调用 crane export 并经 libarchive 按白名单仅落盘 /opt/skynet/deploy.json 与 /opt/skynet/client/...
+local function truncate_path(path, limit)
+    if #path <= limit then return path end
+    if limit <= 3 then return path:sub(1, limit) end
+    return path:sub(1, limit - 3) .. "..."
+end
+
+---公共流式 crane export 骨架：负责子进程启动、超时、libarchive 读取与资源清理。
 ---@param pinned_image string
 ---@param out_dir string
 ---@param opts table?
----@return { deploy_json: string?, client_dir: string?, files: integer, bytes: integer }
-function M.export_paths(pinned_image, out_dir, opts)
+---@param on_entry fun(reader: table, path: string, kind: string, size: integer)
+local function stream_export(pinned_image, out_dir, opts, on_entry)
     opts = opts or {}
     assert(type(pinned_image) == "string" and pinned_image:find("@sha256:", 1, true), "导出必须使用 @sha256 锁定镜像")
     assert(type(out_dir) == "string" and out_dir ~= "", "缺少导出目标目录")
@@ -160,8 +204,6 @@ function M.export_paths(pinned_image, out_dir, opts)
     args[#args + 1] = "-"
 
     local timeout_ms = opts.timeout_ms or M.DEFAULT_TIMEOUT_MS
-    local max_files = opts.max_files or M.DEFAULT_MAX_FILES
-    local max_bytes = opts.max_bytes or M.DEFAULT_MAX_BYTES
     local deadline = process_runner.monotonic_ms() + timeout_ms
 
     local child = process_runner.spawn(opts.bin or M.CRANE_BIN, args, opts)
@@ -188,34 +230,13 @@ function M.export_paths(pinned_image, out_dir, opts)
     })
 
     assert(open_out, "crane 导出缺少 stdout 管道")
-    local seen = {}
-    local stats = { deploy_json = nil, client_dir = nil, files = 0, bytes = 0 }
     local reader_err = ""
     do
         local reader <close> = agent_archive.open_fd(open_out, open_err or -1, timeout_ms)
         while true do
             local path, kind, size = reader:next()
             if not path then break end
-            local target_rel, matched = match_allowed_target(path)
-            if not matched or kind == "dir" then
-                reader:skip()
-            elseif kind == "file" then
-                assert(not seen[target_rel], "镜像内存在重复路径: " .. target_rel)
-                seen[target_rel] = true
-                stats.files = stats.files + 1
-                stats.bytes = stats.bytes + size
-                assert(stats.files <= max_files, "提取文件数量超出上限")
-                assert(stats.bytes <= max_bytes, "提取文件总大小超出上限")
-                local dest = out_dir .. "/" .. target_rel
-                write_entry_to_file(reader, dest, size)
-                if target_rel == "deploy.json" then
-                    stats.deploy_json = dest
-                elseif target_rel:sub(1, 7) == "client/" then
-                    stats.client_dir = out_dir .. "/client"
-                end
-            else
-                error("镜像目标路径仅允许普通文件: " .. path)
-            end
+            on_entry(reader, path, kind, size)
         end
         reader_err = reader:stderr()
     end
@@ -225,6 +246,97 @@ function M.export_paths(pinned_image, out_dir, opts)
     local status, stderr, timed_out = process_runner.finish_stream(proc, out_fd, err_fd, deadline, reader_err)
     assert(not timed_out, "等待 crane export 退出超时")
     assert(status == 0, "crane export 失败 code=" .. tostring(status) .. ": " .. stderr)
+end
+
+---流式调用 crane export 并经 libarchive 按白名单仅落盘 /opt/skynet/deploy.json 与 /opt/skynet/client/...
+---@param pinned_image string
+---@param out_dir string
+---@param opts table?
+---@return { deploy_json: string?, client_dir: string?, files: integer, bytes: integer }
+function M.export_paths(pinned_image, out_dir, opts)
+    opts = opts or {}
+    local max_files = opts.max_files or M.DEFAULT_MAX_FILES
+    local max_bytes = opts.max_bytes or M.DEFAULT_MAX_BYTES
+    local seen = {}
+    local stats = { deploy_json = nil, client_dir = nil, files = 0, bytes = 0 }
+
+    stream_export(pinned_image, out_dir, opts, function(reader, path, kind, size)
+        local target_rel, matched = match_allowed_target(path)
+        if not matched or kind == "dir" then
+            reader:skip()
+        elseif kind == "file" then
+            assert(not seen[target_rel], "镜像内存在重复路径: " .. target_rel)
+            seen[target_rel] = true
+            stats.files = stats.files + 1
+            stats.bytes = stats.bytes + size
+            assert(stats.files <= max_files, "提取文件数量超出上限")
+            assert(stats.bytes <= max_bytes, "提取文件总大小超出上限")
+            local dest = out_dir .. "/" .. target_rel
+            write_entry_to_file(reader, dest, size)
+            if target_rel == "deploy.json" then
+                stats.deploy_json = dest
+            elseif target_rel:sub(1, 7) == "client/" then
+                stats.client_dir = out_dir .. "/client"
+            end
+        else
+            error("镜像目标路径仅允许普通文件: " .. path)
+        end
+    end)
+
+    return stats
+end
+
+---流式调用 crane export 导出供 AI 审查的明文源码与配置清单（跳过 client/ui 与 client/runtime.js），
+---单文件或总量超限时跳过并计数留样，不中断整次导出。
+---@param pinned_image string
+---@param out_dir string
+---@param opts table?
+---@return { files: integer, bytes: integer, paths: string[], skipped_file_count: integer, skipped_files: string[] }
+function M.export_review_sources(pinned_image, out_dir, opts)
+    opts = opts or {}
+    local max_file_bytes = opts.max_file_bytes or M.REVIEW_MAX_FILE_BYTES
+    local max_files = opts.max_files or M.REVIEW_MAX_FILES
+    local max_bytes = opts.max_bytes or M.REVIEW_MAX_BYTES
+    local max_samples = opts.max_skipped_samples or M.REVIEW_MAX_SKIPPED_SAMPLES
+    local max_path_bytes = opts.max_skipped_path_bytes or M.REVIEW_MAX_SKIPPED_PATH_BYTES
+    local seen = {}
+    local stats = {
+        files = 0,
+        bytes = 0,
+        paths = {},
+        skipped_file_count = 0,
+        skipped_files = {},
+    }
+
+    local function record_skipped(rel)
+        stats.skipped_file_count = stats.skipped_file_count + 1
+        if #stats.skipped_files < max_samples then
+            stats.skipped_files[#stats.skipped_files + 1] = truncate_path(rel, max_path_bytes)
+        end
+    end
+
+    stream_export(pinned_image, out_dir, opts, function(reader, path, kind, size)
+        local target_rel, matched = match_review_source(path)
+        if not matched or kind == "dir" then
+            reader:skip()
+        elseif kind == "file" then
+            assert(not seen[target_rel], "镜像内存在重复路径: " .. target_rel)
+            seen[target_rel] = true
+            if size > max_file_bytes or stats.files + 1 > max_files or stats.bytes + size > max_bytes then
+                reader:skip()
+                record_skipped(target_rel)
+                return
+            end
+            stats.files = stats.files + 1
+            stats.bytes = stats.bytes + size
+            stats.paths[#stats.paths + 1] = target_rel
+            write_entry_to_file(reader, out_dir .. "/" .. target_rel, size)
+        else
+            error("镜像目标路径仅允许普通文件: " .. path)
+        end
+    end)
+
+    table.sort(stats.paths)
     return stats
 end
 

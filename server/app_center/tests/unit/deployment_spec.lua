@@ -389,4 +389,26 @@ describe("应用容器操作", function()
         assert.is_true(#warnings >= 1)
         assert.matches("drain_timeout", warnings[1].tag)
     end)
+
+    it("Deployment.inspect_source 强制校验 @sha256 摘要并沿用 client_package_timeout_ticks", function()
+        local pinned = "registry.local/demo@sha256:" .. string.rep("f", 64)
+        exec_override = function(req, res_file)
+            assert.are.equal("inspect-source", req.action)
+            assert.are.equal("demo", req.app_id)
+            assert.are.equal(pinned, req.image)
+            local out <close> = assert(io.open(res_file, "wb"))
+            assert(out:write(json.encode({
+                value = { files = { { path = "deploy.json", line_count = 1, content = "L1: {}" } }, skipped_file_count = 0, skipped_files = {} },
+            })))
+            assert(out:flush())
+            return true, "", "", 0, false
+        end
+        local res = Deployment.inspect_source("demo", pinned)
+        assert.are.equal(1, #res.files)
+        assert.are.equal(200, spawned[1].opts.timeout_ms)
+
+        assert.error_matches(function()
+            Deployment.inspect_source("demo", "registry.local/demo:latest")
+        end, "@sha256")
+    end)
 end)
