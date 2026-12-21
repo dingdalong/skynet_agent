@@ -2,13 +2,17 @@ import { describe, expect, it } from "vitest";
 import type { AppSummary } from "@skynet/contracts";
 import {
     addedGrants,
+    availableServiceScopes,
+    buildSettingInputs,
     buildStoreApps,
     coverForApp,
+    defaultServiceScope,
     discoverEmptyState,
     filterServices,
     filterStoreApps,
     formatMemoryMiB,
     formatPackageMeta,
+    formatSettingsError,
     formatUpdateTransition,
     formatVersionBadge,
     hasPendingMissingRequired,
@@ -16,14 +20,18 @@ import {
     installedStoreApps,
     missingRequiredSettings,
     pendingNeedsInspect,
+    productionSaveActionMeta,
     serviceDisplayName,
     servicePendingBadges,
+    serviceScopeLabel,
     servicesEmptyState,
     serviceStatusMeta,
     shortImageId,
     storeAction,
     summarizeAiReview,
     summarizeServices,
+    testSaveActionMeta,
+    validateSettingDefs,
     type Directory,
     type Service,
 } from "../builtins/app-center/src/presentation";
@@ -872,5 +880,134 @@ describe("app-center presentation helpers", () => {
                 }),
             ),
         ).toBe(true);
+    });
+
+    it("resolves service detail scopes, validates setting definitions, distinguishes zero/default/secret/clear, and maps errors to titles", () => {
+        const prodAndPending = makeService({
+            app_id: "echo",
+            enabled: true,
+            desired: true,
+            approved: {
+                name: "Echo",
+                request_id: "r1",
+                image: "echo:1",
+                image_id: "sha256:1",
+                accepted: true,
+                reviewer: "admin",
+            },
+            test_slot: {
+                image: "echo:2-test",
+                image_id: "sha256:2",
+                enabled: false,
+                instances: 0,
+            },
+            pending: {
+                name: "Echo",
+                request_id: "r2",
+                image: "echo:2",
+                image_id: "sha256:2",
+                accepted: false,
+                reviewer: "",
+            },
+        });
+        expect(availableServiceScopes(prodAndPending)).toEqual([
+            "production",
+            "test",
+            "pending",
+        ]);
+        expect(defaultServiceScope(prodAndPending)).toBe("production");
+        expect(defaultServiceScope(prodAndPending, "pending")).toBe("pending");
+        expect(serviceScopeLabel("production")).toBe("正式服务");
+        expect(serviceScopeLabel("test")).toBe("隔离测试槽");
+        expect(serviceScopeLabel("pending")).toBe("待审申请");
+
+        const pendingOnly = makeService({
+            app_id: "new-app",
+            pending_create: {
+                request_id: "rc1",
+                name: "新应用",
+                applicant_user_id: "u1",
+                applicant_username: "dev",
+            },
+        });
+        expect(availableServiceScopes(pendingOnly)).toEqual(["pending"]);
+        expect(defaultServiceScope(pendingOnly)).toBe("pending");
+
+        // Setting definition validation rejects missing or duplicate display titles so users never fill blindly.
+        expect(
+            validateSettingDefs([
+                { key: "WORKERS", title: "实例数", default_value: "2" },
+                { key: "API_KEY", title: "上游密钥", secret: true },
+            ]),
+        ).toEqual({ valid: true });
+        expect(
+            validateSettingDefs([{ key: "RAW_ONLY", title: "   " }]).valid,
+        ).toBe(false);
+        expect(
+            validateSettingDefs([
+                { key: "A", title: "超时时间" },
+                { key: "B", title: "超时时间" },
+            ]).valid,
+        ).toBe(false);
+
+        // Distinguish default vs explicit zero vs leave-blank-unchanged secret vs explicit clear.
+        const defs = [
+            {
+                key: "QUOTA",
+                title: "云端存储上限 (MiB)",
+                default_value: "10240",
+            },
+            { key: "RETRIES", title: "重试次数", default_value: "3" },
+            { key: "API_KEY", title: "上游密钥", secret: true },
+            { key: "NOTE", title: "备注" },
+        ];
+        const saved = [
+            { key: "RETRIES", value: "2", configured: true },
+            { key: "API_KEY", value: "", configured: true },
+            { key: "NOTE", value: "old", configured: true },
+        ];
+        // Leaving blank secret or matching saved value produces no spurious writes; explicit "0" IS emitted; clear emits clear:true.
+        expect(
+            buildSettingInputs(
+                defs,
+                saved,
+                { QUOTA: "0", RETRIES: "2", API_KEY: "" },
+                { NOTE: true },
+            ),
+        ).toEqual([
+            { key: "QUOTA", value: "0" },
+            { key: "NOTE", clear: true },
+        ]);
+        // Typing a non-empty secret value emits overwrite; clearing a saved secret emits clear:true.
+        expect(
+            buildSettingInputs(defs, saved, { API_KEY: "new-secret" }, {}),
+        ).toEqual([{ key: "API_KEY", value: "new-secret" }]);
+        expect(buildSettingInputs(defs, saved, {}, { API_KEY: true })).toEqual([
+            { key: "API_KEY", clear: true },
+        ]);
+
+        // Backend errors mentioning raw keys map cleanly to human titles.
+        expect(
+            formatSettingsError(
+                "参数 QUOTA 必须为正整数，API_KEY 不能为空",
+                defs,
+            ),
+        ).toBe(
+            "参数 「云端存储上限 (MiB)」 必须为正整数，「上游密钥」 不能为空",
+        );
+
+        // Action labels reflect real runtime impact.
+        expect(
+            productionSaveActionMeta({ enabled: true, desired: true }),
+        ).toMatchObject({ buttonLabel: "保存并重启" });
+        expect(
+            productionSaveActionMeta({ enabled: false, desired: false }),
+        ).toMatchObject({ buttonLabel: "保存参数" });
+        expect(testSaveActionMeta({ enabled: true })).toMatchObject({
+            buttonLabel: "保存并重启",
+        });
+        expect(testSaveActionMeta({ enabled: false })).toMatchObject({
+            buttonLabel: "保存并启动测试槽",
+        });
     });
 });

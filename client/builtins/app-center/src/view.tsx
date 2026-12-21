@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import {
     AlertDialog,
     AppShell,
+    Badge,
     Banner,
     Button,
     Dialog,
@@ -42,17 +43,21 @@ import {
 import { AppPage } from "./AppPage";
 import { DiscoverPage } from "./DiscoverPage";
 import { InstalledPage } from "./InstalledPage";
-import { ServiceDetailDrawer } from "./ServiceDetailDrawer";
+import { ServiceDetailPage, type ActionOutcome } from "./ServiceDetailPage";
 import { ServicesPage } from "./ServicesPage";
 import {
     addedGrants,
     buildStoreApps,
+    defaultServiceScope,
     filterStoreApps,
     installedStoreApps,
     serviceDisplayName,
+    serviceScopeLabel,
+    serviceStatusMeta,
     storeAction,
     type Directory,
     type Service,
+    type ServiceDetailScope,
     type ServiceFilter,
     type SettingInput,
     type StoreApp,
@@ -78,6 +83,8 @@ function AppCenter() {
     const [page, setPage] = useState<StorePage>("explore");
     const [selected, setSelected] = useState<string>();
     const [serviceId, setServiceId] = useState<string>();
+    const [serviceScope, setServiceScope] =
+        useState<ServiceDetailScope>("production");
     const [collapsed, setCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [filter, setFilter] = useState<ServiceFilter>("all");
@@ -103,6 +110,9 @@ function AppCenter() {
     const savedScrollRef = useRef(0);
     const lastOpenedAppIdRef = useRef<string | null>(null);
     const pendingReturnFocusRef = useRef<string | null>(null);
+    const savedServiceScrollRef = useRef(0);
+    const lastOpenedServiceIdRef = useRef<string | null>(null);
+    const pendingReturnServiceRef = useRef<string | null>(null);
     const query = queries[page];
     const setQuery = (value: string) =>
         setQueries((prev) => ({ ...prev, [page]: value }));
@@ -223,6 +233,19 @@ function AppCenter() {
         setSelected(undefined);
     }
 
+    function openServiceDetail(service: Service, scope?: ServiceDetailScope) {
+        savedServiceScrollRef.current = contentRef.current?.scrollTop ?? 0;
+        lastOpenedServiceIdRef.current = service.app_id;
+        setServiceScope(defaultServiceScope(service, scope));
+        setServiceId(service.app_id);
+        if (contentRef.current) contentRef.current.scrollTop = 0;
+    }
+
+    function closeServiceDetail() {
+        pendingReturnServiceRef.current = lastOpenedServiceIdRef.current;
+        setServiceId(undefined);
+    }
+
     useLayoutEffect(() => {
         if (visibleApp || !pendingReturnFocusRef.current) return;
         const returnId = pendingReturnFocusRef.current;
@@ -240,13 +263,30 @@ function AppCenter() {
         trigger?.focus({ preventScroll: true });
     }, [visibleApp]);
 
+    useLayoutEffect(() => {
+        if (detailService || !pendingReturnServiceRef.current) return;
+        const returnId = pendingReturnServiceRef.current;
+        pendingReturnServiceRef.current = null;
+        if (contentRef.current) {
+            contentRef.current.scrollTop = savedServiceScrollRef.current;
+        }
+        const scope = contentRef.current ?? document;
+        const row = Array.from(
+            scope.querySelectorAll<HTMLElement>("[data-service-id]"),
+        ).find((el) => el.dataset.serviceId === returnId);
+        const trigger =
+            row?.querySelector<HTMLElement>("button[data-service-inspect]") ??
+            row?.querySelector<HTMLElement>("button");
+        trigger?.focus({ preventScroll: true });
+    }, [detailService]);
+
     async function perform(
         id: string,
         run: () => Promise<unknown>,
         refresh: "local" | "remote" | "none",
         success?: string,
-    ) {
-        if (operation.current) return;
+    ): Promise<ActionOutcome> {
+        if (operation.current) return { ok: false };
         operation.current = true;
         setBusyId(id);
         try {
@@ -266,16 +306,19 @@ function AppCenter() {
                         uniqueID: "store-success",
                     });
             }
+            return { ok: true };
         } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
             toast({
                 type: "error",
-                body: error instanceof Error ? error.message : String(error),
+                body: msg,
                 uniqueID: "store-error",
             });
             if (refresh === "local") {
                 void refreshSnapshot().catch(() => {});
                 setReload((value) => value + 1);
             }
+            return { ok: false, error: msg };
         } finally {
             operation.current = false;
             setBusyId(undefined);
@@ -357,8 +400,8 @@ function AppCenter() {
         accept: boolean,
         settings?: SettingInput[],
         forceApprove?: boolean,
-    ) {
-        if (!service.pending?.request_id) return;
+    ): Promise<ActionOutcome> {
+        if (!service.pending?.request_id) return Promise.resolve({ ok: false });
         const fields: Record<string, Json> = {
             request_id: service.pending.request_id,
             approve: accept,
@@ -373,7 +416,7 @@ function AppCenter() {
                 ...(item.clear ? { clear: true } : {}),
             }));
         }
-        void perform(
+        return perform(
             service.app_id,
             serviceRequest(service, "review", fields),
             "remote",
@@ -381,9 +424,12 @@ function AppCenter() {
         );
     }
 
-    function saveSettings(service: Service, settings: SettingInput[]) {
-        if (!settings.length) return;
-        void perform(
+    function saveSettings(
+        service: Service,
+        settings: SettingInput[],
+    ): Promise<ActionOutcome> {
+        if (!settings.length) return Promise.resolve({ ok: false });
+        return perform(
             service.app_id,
             serviceRequest(service, "settingsSet", {
                 settings: settings.map((item) => ({
@@ -397,8 +443,11 @@ function AppCenter() {
         );
     }
 
-    function saveTestSettings(service: Service, settings: SettingInput[]) {
-        void perform(
+    function saveTestSettings(
+        service: Service,
+        settings: SettingInput[],
+    ): Promise<ActionOutcome> {
+        return perform(
             service.app_id,
             serviceRequest(service, "testSettingsSet", {
                 settings: settings.map((item) => ({
@@ -530,6 +579,15 @@ function AppCenter() {
             service.pending_test_quota,
     ).length;
 
+    const inServiceDetail =
+        currentPage === "services" && Boolean(detailService);
+    const activeServiceScope = detailService
+        ? defaultServiceScope(detailService, serviceScope)
+        : "production";
+    const activeServiceStatus = detailService
+        ? serviceStatusMeta(detailService)
+        : null;
+
     return (
         <>
             <AppShell
@@ -554,7 +612,7 @@ function AppCenter() {
             >
                 <Layout
                     height="fill"
-                    contentWidth="60rem"
+                    contentWidth={inServiceDetail ? "48rem" : "60rem"}
                     header={
                         visibleApp ? (
                             <LayoutHeader padding={wide ? 5 : 4}>
@@ -572,6 +630,53 @@ function AppCenter() {
                                             />
                                         }
                                         onClick={closeDetail}
+                                    />
+                                </HStack>
+                            </LayoutHeader>
+                        ) : inServiceDetail &&
+                          detailService &&
+                          activeServiceStatus ? (
+                            <LayoutHeader hasDivider padding={wide ? 5 : 4}>
+                                <HStack
+                                    hAlign="between"
+                                    vAlign="center"
+                                    gap={3}
+                                    wrap="wrap"
+                                    width="100%"
+                                >
+                                    <HStack
+                                        gap={2}
+                                        vAlign="center"
+                                        wrap="wrap"
+                                        style={{ minWidth: 0 }}
+                                    >
+                                        <Button
+                                            label="返回服务管理"
+                                            variant="ghost"
+                                            size="sm"
+                                            icon={
+                                                <Icon
+                                                    icon={ChevronLeftIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={closeServiceDetail}
+                                        />
+                                        <Heading
+                                            level={1}
+                                            style={{
+                                                overflowWrap: "anywhere",
+                                            }}
+                                        >
+                                            {`${serviceDisplayName(detailService)} · ${serviceScopeLabel(activeServiceScope)}`}
+                                        </Heading>
+                                    </HStack>
+                                    <Badge
+                                        variant={
+                                            activeServiceStatus.badgeVariant
+                                        }
+                                        label={activeServiceStatus.label}
+                                        style={{ flexShrink: 0 }}
                                     />
                                 </HStack>
                             </LayoutHeader>
@@ -621,7 +726,10 @@ function AppCenter() {
                             isScrollable
                             padding={wide ? 5 : 4}
                             style={{
-                                paddingBlockStart: visibleApp ? undefined : 0,
+                                paddingBlockStart:
+                                    visibleApp || inServiceDetail
+                                        ? undefined
+                                        : 0,
                                 overscrollBehavior: "contain",
                             }}
                         >
@@ -722,6 +830,24 @@ function AppCenter() {
                                         onDetails={openDetail}
                                         onRemove={remove}
                                     />
+                                ) : inServiceDetail && detailService ? (
+                                    <ServiceDetailPage
+                                        service={detailService}
+                                        scope={activeServiceScope}
+                                        onScopeChange={setServiceScope}
+                                        administrator={administrator}
+                                        iosPlatform={iosPlatform}
+                                        busy={!!busyId}
+                                        onToggleEnabled={toggle}
+                                        onReview={review}
+                                        onReviewCreate={reviewCreate}
+                                        onReviewTestQuota={reviewTestQuota}
+                                        onOpenTest={openTest}
+                                        onRemoveTest={removeTest}
+                                        onSaveSettings={saveSettings}
+                                        onSaveTestSettings={saveTestSettings}
+                                        onRequestRemove={removeService}
+                                    />
                                 ) : (
                                     <ServicesPage
                                         services={services}
@@ -735,9 +861,7 @@ function AppCenter() {
                                             setCreateError("");
                                             setCreatingApp(true);
                                         }}
-                                        onInspect={(service) =>
-                                            setServiceId(service.app_id)
-                                        }
+                                        onInspect={openServiceDetail}
                                         onToggle={toggle}
                                         onReview={review}
                                         onReviewCreate={reviewCreate}
@@ -752,22 +876,6 @@ function AppCenter() {
                             </VStack>
                         </LayoutContent>
                     }
-                />
-                <ServiceDetailDrawer
-                    service={detailService}
-                    administrator={administrator}
-                    iosPlatform={iosPlatform}
-                    busy={!!busyId}
-                    onClose={() => setServiceId(undefined)}
-                    onToggleEnabled={toggle}
-                    onReview={review}
-                    onReviewCreate={reviewCreate}
-                    onReviewTestQuota={reviewTestQuota}
-                    onOpenTest={openTest}
-                    onRemoveTest={removeTest}
-                    onSaveSettings={saveSettings}
-                    onSaveTestSettings={saveTestSettings}
-                    onRequestRemove={removeService}
                 />
                 <Dialog
                     isOpen={creatingApp}

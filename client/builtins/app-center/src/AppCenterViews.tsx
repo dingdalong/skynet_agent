@@ -6,7 +6,6 @@ import {
     Button,
     Card,
     Center,
-    Grid,
     Heading,
     HStack,
     Icon,
@@ -18,7 +17,6 @@ import {
     StackItem,
     StatusDot,
     Text,
-    Token,
     Thumbnail,
     VStack,
 } from "@astryxdesign/core";
@@ -26,7 +24,6 @@ import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
 import { formatReleaseVersion } from "@skynet/contracts";
 import { builtinAppArtworkSrc } from "../../../packages/tokens/artwork";
 import {
-    coverForApp,
     formatMemoryMiB,
     missingRequiredSettings,
     pendingNeedsInspect,
@@ -38,7 +35,7 @@ import {
     type StoreAction,
     type StoreApp,
     type Service,
-    type ServiceSummary,
+    type ServiceDetailScope,
 } from "./presentation";
 
 const DISCOVER_ACTION_LABELS: Record<StoreAction, string> = {
@@ -259,66 +256,6 @@ export function DiscoverAppList({
     );
 }
 
-export function ServiceSummaryStrip({ summary }: { summary: ServiceSummary }) {
-    const metrics: {
-        key: string;
-        label: string;
-        value: number;
-        dot: "neutral" | "success" | "warning" | "error";
-    }[] = [
-        {
-            key: "total",
-            label: "全部服务",
-            value: summary.total,
-            dot: "neutral",
-        },
-        {
-            key: "running",
-            label: "运行中",
-            value: summary.running,
-            dot: summary.running > 0 ? "success" : "neutral",
-        },
-        {
-            key: "pending",
-            label: "待审批",
-            value: summary.pending,
-            dot: summary.pending > 0 ? "warning" : "neutral",
-        },
-        {
-            key: "attention",
-            label: "需关注",
-            value: summary.attention,
-            dot: summary.attention > 0 ? "error" : "neutral",
-        },
-    ];
-    return (
-        <Grid
-            columns={{ minWidth: 120, max: 4, repeat: "fit" }}
-            gap={3}
-            width="100%"
-        >
-            {metrics.map((metric) => (
-                <Card key={metric.key} padding={3}>
-                    <VStack gap={1}>
-                        <HStack gap={1.5} vAlign="center">
-                            <StatusDot
-                                variant={metric.dot}
-                                label={metric.label}
-                            />
-                            <Text type="supporting" color="secondary">
-                                {metric.label}
-                            </Text>
-                        </HStack>
-                        <Text size="lg" weight="semibold" hasTabularNumbers>
-                            {metric.value.toLocaleString("zh-CN")}
-                        </Text>
-                    </VStack>
-                </Card>
-            ))}
-        </Grid>
-    );
-}
-
 export function ServiceSkeletonList() {
     return (
         <VStack gap={3} width="100%">
@@ -375,11 +312,10 @@ export function ServiceCard({
     onReviewCreate: (approve: boolean) => void;
     onReviewTestQuota: (approve: boolean) => void;
     onRemove: () => void;
-    onInspect: () => void;
+    onInspect: (scope?: ServiceDetailScope) => void;
 }) {
     const status = serviceStatusMeta(service);
     const displayName = serviceDisplayName(service);
-    const cover = coverForApp(service.app_id);
     const clientPkg =
         service.pending?.client ??
         service.approved?.client ??
@@ -392,8 +328,17 @@ export function ServiceCard({
     const missingRequired = missingRequiredSettings(service.pending?.deploy);
     const needsInspect = pendingNeedsInspect(service);
     const subtitleParts = [
-        service.app_id,
         `${service.instances.toLocaleString("zh-CN")} 个实例`,
+        clientVersion
+            ? `客户端 ${clientVersion}`
+            : clientPkg
+              ? "含客户端包"
+              : "仅服务端",
+        service.test_slot
+            ? service.test_slot.enabled
+                ? "测试槽运行中"
+                : "含测试槽"
+            : "",
         service.approved?.image,
     ].filter(Boolean);
 
@@ -406,36 +351,24 @@ export function ServiceCard({
         >
             <Card padding={4} elevation="none">
                 <VStack gap={3}>
-                    <HStack hAlign="between" vAlign="start" wrap="wrap" gap={3}>
+                    <HStack
+                        hAlign="between"
+                        vAlign="center"
+                        wrap="wrap"
+                        gap={3}
+                    >
                         <StackItem
                             size="fill"
                             style={{ flexBasis: "14rem", minWidth: 0 }}
                         >
-                            <HStack gap={3} vAlign="start" width="100%">
-                                {cover ? (
-                                    <Thumbnail
-                                        src={cover}
-                                        alt=""
-                                        style={{ flexShrink: 0 }}
-                                    />
-                                ) : (
-                                    <Card
-                                        variant="muted"
-                                        padding={0}
-                                        elevation="none"
-                                        width="4rem"
-                                        height="4rem"
-                                        style={{ flexShrink: 0 }}
-                                    >
-                                        <Center axis="both" height="100%">
-                                            <Icon
-                                                icon={CubeIcon}
-                                                size="md"
-                                                color="secondary"
-                                            />
-                                        </Center>
-                                    </Card>
-                                )}
+                            <HStack gap={3} vAlign="center" width="100%">
+                                <StoreAppIcon
+                                    item={{
+                                        appId: service.app_id,
+                                        name: displayName,
+                                    }}
+                                    size={48}
+                                />
                                 <StackItem size="fill" style={{ minWidth: 0 }}>
                                     <VStack gap={1}>
                                         <HStack
@@ -464,27 +397,6 @@ export function ServiceCard({
                                                 label={status.label}
                                                 style={{ flexShrink: 0 }}
                                             />
-                                            {clientPkg ? (
-                                                <Token
-                                                    label={
-                                                        clientVersion
-                                                            ? `客户端 ${clientVersion}`
-                                                            : "含客户端包"
-                                                    }
-                                                />
-                                            ) : (
-                                                <Token label="仅服务端" />
-                                            )}
-                                            {service.test_slot && (
-                                                <Token
-                                                    label={
-                                                        service.test_slot
-                                                            .enabled
-                                                            ? "测试槽在线"
-                                                            : "含测试槽"
-                                                    }
-                                                />
-                                            )}
                                             {servicePendingBadges(
                                                 service,
                                                 status.label,
@@ -515,14 +427,6 @@ export function ServiceCard({
                                                         }}
                                                     />
                                                 )}
-                                            {service.app_id ===
-                                                "app-center" && (
-                                                <Badge
-                                                    variant="neutral"
-                                                    label="平台核心"
-                                                    style={{ flexShrink: 0 }}
-                                                />
-                                            )}
                                         </HStack>
                                         <Text
                                             type="supporting"
@@ -586,7 +490,7 @@ export function ServiceCard({
                                         isDisabled={busy}
                                         onClick={
                                             needsInspect
-                                                ? onInspect
+                                                ? () => onInspect("pending")
                                                 : () => onReview(true)
                                         }
                                     />
@@ -622,12 +526,13 @@ export function ServiceCard({
                                     />
                                 )}
                             <IconButton
+                                data-service-inspect=""
                                 label={`查看 ${displayName} 详情`}
                                 tooltip="服务详情"
                                 size="sm"
                                 variant="ghost"
                                 icon={<Icon icon={ChevronRightIcon} />}
-                                onClick={onInspect}
+                                onClick={() => onInspect()}
                             />
                         </HStack>
                     </HStack>

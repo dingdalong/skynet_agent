@@ -95,7 +95,7 @@ await browserTest(async ({ url, context, page }) => {
     await ac.getByText("已批准上架申请", { exact: false }).first().waitFor({
         timeout: 30_000,
     });
-    await ac.getByRole("button", { name: "关闭", exact: true }).last().click();
+    await ac.getByRole("button", { name: "返回服务管理", exact: true }).click();
     await echoService
         .getByText("运行中", { exact: true })
         .first()
@@ -184,6 +184,13 @@ await browserTest(async ({ url, context, page }) => {
     await echoService
         .getByRole("button", { name: "查看 Echo 详情", exact: true })
         .click();
+    const testScopeBtn = ac
+        .getByRole("radio", { name: "隔离测试槽", exact: true })
+        .or(ac.getByRole("button", { name: "隔离测试槽", exact: true }))
+        .first();
+    if (await testScopeBtn.isVisible().catch(() => false)) {
+        await testScopeBtn.click();
+    }
     const openTestBtn = ac.getByRole("button", {
         name: "打开测试版",
         exact: true,

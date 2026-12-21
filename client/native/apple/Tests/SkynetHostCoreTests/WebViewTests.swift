@@ -1415,12 +1415,25 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "JSON.stringify(\(buttons)) === JSON.stringify(['','停用,下架','批准,拒绝','','','批准,拒绝,启用,下架'])")
 
-        // Service detail drawer shows metadata for selected service.
+        // Service detail renders in the main pane (no drawer) with scoped sections, and returning preserves filter & focus.
         try await harness.click("查看 Agent 详情")
         try await harness.until(
-            "document.querySelector('dialog[open]')?.innerText.includes('运行状态') === true")
-        try await harness.click("关闭")
-        try await harness.until("document.querySelector('dialog[open]') === null")
+            "document.querySelector('[data-service-detail=\"agent\"]')?.innerText.includes('运行状态') === true && document.querySelector('dialog[open]') === null"
+        )
+        try await harness.click("返回服务管理")
+        try await harness.until(
+            "document.querySelector('[data-service-detail]') === null && document.querySelectorAll('article').length === 6 && document.activeElement?.closest('[data-service-id]')?.dataset.serviceId === 'agent'"
+        )
+        try await harness.click("查看 已上架 详情")
+        try await harness.until(
+            "document.querySelector('[data-service-detail=\"update\"]') !== null && document.body.innerText.includes('正式服务') && document.body.innerText.includes('待审申请')"
+        )
+        try await harness.click("待审申请")
+        try await harness.until(
+            "document.querySelector('[data-service-scope=\"pending\"]')?.innerText.includes('版本更新待审批') === true"
+        )
+        try await harness.click("返回服务管理")
+        try await harness.until("document.querySelectorAll('article').length === 6")
 
         try await harness.click("停用")
         try await harness.until("document.querySelector('[role=alertdialog]') !== null")

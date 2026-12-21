@@ -179,6 +179,176 @@ export interface StoreApp {
 export type ServiceFilter =
     "all" | "pending" | "running" | "stopped" | "attention";
 
+export type ServiceDetailScope = "production" | "test" | "pending";
+
+export interface SettingDefsValidation {
+    valid: boolean;
+    reason?: string;
+}
+
+export function serviceHasPending(service: Service): boolean {
+    return Boolean(
+        service.pending || service.pending_create || service.pending_test_quota,
+    );
+}
+
+export function availableServiceScopes(service: Service): ServiceDetailScope[] {
+    const scopes: ServiceDetailScope[] = [];
+    const hasPending = serviceHasPending(service);
+    if (
+        service.approved ||
+        service.can_set_enabled ||
+        (!service.test_slot && !hasPending)
+    ) {
+        scopes.push("production");
+    }
+    if (service.test_slot) {
+        scopes.push("test");
+    }
+    if (hasPending) {
+        scopes.push("pending");
+    }
+    return scopes;
+}
+
+export function defaultServiceScope(
+    service: Service,
+    preferred?: ServiceDetailScope,
+): ServiceDetailScope {
+    const scopes = availableServiceScopes(service);
+    if (preferred && scopes.includes(preferred)) return preferred;
+    if (!service.approved && scopes.includes("pending")) return "pending";
+    if (!service.approved && scopes.includes("test")) return "test";
+    return scopes[0] ?? "production";
+}
+
+export function serviceScopeLabel(scope: ServiceDetailScope): string {
+    switch (scope) {
+        case "production":
+            return "正式服务";
+        case "test":
+            return "隔离测试槽";
+        case "pending":
+            return "待审申请";
+    }
+}
+
+export function validateSettingDefs(
+    defs: ReadonlyArray<SettingDef>,
+): SettingDefsValidation {
+    const seenKeys = new Set<string>();
+    const seenTitles = new Set<string>();
+    for (const def of defs) {
+        const key = def.key?.trim() ?? "";
+        const title = def.title?.trim() ?? "";
+        if (!key || !title) {
+            return {
+                valid: false,
+                reason: "部分运行参数缺少显示名称或标识，为避免误配置已暂停保存，请联系开发者修正部署定义。",
+            };
+        }
+        if (seenKeys.has(key) || seenTitles.has(title)) {
+            return {
+                valid: false,
+                reason: "存在重名且无法区分的运行参数，为避免误配置已暂停保存，请联系开发者修正部署定义。",
+            };
+        }
+        seenKeys.add(key);
+        seenTitles.add(title);
+    }
+    return { valid: true };
+}
+
+export function buildSettingInputs(
+    defs: ReadonlyArray<SettingDef>,
+    saved: ReadonlyArray<SettingValue> = [],
+    drafts: Record<string, string> = {},
+    clears: Record<string, boolean> = {},
+): SettingInput[] {
+    const savedByKey = new Map(saved.map((item) => [item.key, item]));
+    const inputs: SettingInput[] = [];
+    for (const def of defs) {
+        const stored = savedByKey.get(def.key);
+        const hasSaved = Boolean(stored?.configured);
+        if (clears[def.key]) {
+            if (hasSaved) inputs.push({ key: def.key, clear: true });
+            continue;
+        }
+        if (!Object.hasOwn(drafts, def.key)) continue;
+        const raw = drafts[def.key];
+        if (def.secret) {
+            if (raw !== "") inputs.push({ key: def.key, value: raw });
+            continue;
+        }
+        if (hasSaved) {
+            if (raw !== (stored?.value ?? "")) {
+                inputs.push({ key: def.key, value: raw });
+            }
+        } else if (raw !== "") {
+            inputs.push({ key: def.key, value: raw });
+        }
+    }
+    return inputs;
+}
+
+function escapeRegExp(raw: string): string {
+    return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function formatSettingsError(
+    rawError: string,
+    defs: ReadonlyArray<SettingDef>,
+): string {
+    let text = rawError.trim();
+    if (!text) return "保存运行参数失败，请检查填写内容后重试。";
+    const sorted = [...defs]
+        .filter((def) => def.key.trim() && def.title.trim())
+        .sort((a, b) => b.key.length - a.key.length);
+    for (const def of sorted) {
+        const key = def.key.trim();
+        const title = def.title.trim();
+        const pattern = new RegExp(
+            `(?<![A-Za-z0-9_])${escapeRegExp(key)}(?![A-Za-z0-9_])`,
+            "g",
+        );
+        text = text.replace(pattern, `「${title}」`);
+    }
+    return text;
+}
+
+export function productionSaveActionMeta(
+    service: Pick<Service, "enabled" | "desired">,
+): { buttonLabel: string; impactText: string } {
+    if (service.enabled || service.desired) {
+        return {
+            buttonLabel: "保存并重启",
+            impactText: "保存后，正在运行的服务将自动重启。",
+        };
+    }
+    return {
+        buttonLabel: "保存参数",
+        impactText: "服务当前未运行，保存的参数将在下次启用时生效。",
+    };
+}
+
+export function testSaveActionMeta(testSlot: Pick<TestSlot, "enabled">): {
+    buttonLabel: string;
+    impactText: string;
+} {
+    if (testSlot.enabled) {
+        return {
+            buttonLabel: "保存并重启",
+            impactText:
+                "仅用于隔离测试槽，与正式环境隔离；保存后将自动重启测试槽。",
+        };
+    }
+    return {
+        buttonLabel: "保存并启动测试槽",
+        impactText:
+            "仅用于隔离测试槽，与正式环境隔离；保存后将自动启动测试槽。",
+    };
+}
+
 export interface ServiceStatusMeta {
     label: string;
     description: string;
