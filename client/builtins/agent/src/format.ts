@@ -1097,6 +1097,22 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         };
     }
 
+    if (
+        tool.name === "ai_review_release" &&
+        typeof parsed?.app_id === "string"
+    ) {
+        return {
+            ...presentation,
+            node: "AI 审查",
+            target: `上架前 AI 审查 ${parsed.app_id}`,
+            detailCode: {
+                title: "上架前 AI 审查参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
     if (tool.name === "submit_release" && typeof parsed?.app_id === "string") {
         return {
             ...presentation,

@@ -10,6 +10,7 @@ local TRUNCATED_MARKER = "\n…（展示已截断）"
 
 ---内置工具静态注册列表（按名称排序，避免运行时扫描目录）。
 local builtin_modules = {
+    "agent.tools.buildin.ai_review_release",
     "agent.tools.buildin.apply_patch",
     "agent.tools.buildin.ask_user",
     "agent.tools.buildin.browser",

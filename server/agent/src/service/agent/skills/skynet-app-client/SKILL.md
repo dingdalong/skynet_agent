@@ -37,6 +37,7 @@ client/
 ```
 
 - `id` 必须与服务端 `app_id` 完全一致；`version` 必须为 `X.Y.Z` 语义化版本；`description` ≤ 120 字符。
+- 名称与简介（`name`、`description`）须如实反映应用实际功能，避免触碰上架审查 **R5** 欺骗红线；`permissions` 与 `networkOrigins` 严格按最小权限声明，避免触碰 **R3** 权限冗余或滥用红线。
 - 仅按需声明最小权限：
   - `gateway`：通过宿主唯一 WebSocket 连接向本应用服务端发送 Protobuf 请求并接收实时推送，同时复用宿主代理的 `/apps/<app_id>/...` 流式 HTTP 文件与媒体通道（推荐，无需额外鉴权）。
   - `user.identity`：读取当前登录用户的 `userId`、`username` 和 `url`。

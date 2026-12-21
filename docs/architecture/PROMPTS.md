@@ -6,7 +6,7 @@
 ## 文本与运行时事实
 
 `agent.prompts` 负责加载文本和组装消息。Markdown 模板位于
-`server/agent/src/service/agent/prompts/templates/`，按基础行为、工具使用、权限说明、独立权限判断和上下文压缩拆分。
+`server/agent/src/service/agent/prompts/templates/`，按基础行为、工具使用、权限说明、独立权限判断、上下文压缩与上架前 AI 辅助审查（`ai_review.md`，`R1`–`R7` 单一真源）拆分。
 基础行为适用于通用助手；工具与权限说明只在实际提供工具时加入。
 基础行为作为首条 system 消息发送，不使用 Responses API 顶层的 `instructions` 参数。
 
@@ -60,7 +60,7 @@ Agent 在新会话首次启动时检查会话根目录，优先使用 `AGENTS.ov
 ## 独立权限判断
 
 权限检查按风险分级执行，不维护额外正则规则层：
-- **直接免检放行**：`/workspace` 与只读平台参考目录（`/opt/skynet`、`/usr/local/share/skynet-testkit`）内的专用只读工具（`read_file`、`find_files`、`grep_search`）、内置只读技能读取工具（`read_skill`）、测试槽日志读取工具（`get_test_logs`）、结构化提问工具（`ask_user`）、不含删除且不触碰 `.git` 元数据的 `apply_patch`，以及 `browser` 中除 `navigate`、`evaluate` 以外的页面交互（含同源 `reload` 与批量 `click`）与截图动作；非法浏览器协议（非 `http`/`https`）在工具参数校验阶段直接拒绝。
+- **直接免检放行**：`/workspace` 与只读平台参考目录（`/opt/skynet`、`/usr/local/share/skynet-testkit`）内的专用只读工具（`read_file`、`find_files`、`grep_search`）、内置只读技能读取工具（`read_skill`）、测试槽日志读取工具（`get_test_logs`）、上架前 AI 辅助审查工具（`ai_review_release`）、结构化提问工具（`ask_user`）、不含删除且不触碰 `.git` 元数据的 `apply_patch`，以及 `browser` 中除 `navigate`、`evaluate` 以外的页面交互（含同源 `reload` 与批量 `click`）与截图动作；非法浏览器协议（非 `http`/`https`）在工具参数校验阶段直接拒绝。
 - **送独立权限模型判断**：`exec_command`、`browser.navigate`、`browser.evaluate`、`deploy_test_app`、`submit_release`，以及含删除操作、越界路径或触碰 `.git` 元数据的 `apply_patch`。
 
 权限模型使用独立的判断模板与 Responses API 结构化输出（`json_schema`，`strict: true`），约束返回 `{ "allowed": boolean, "reason": string }`；供应商不支持或响应格式不合规范时直接拒绝，不回退自由文本解析。送检证据固定为极简安检单：仅包含最近 1–3 条真实用户原文、主模型通过可选 `reason` 参数提供的执行意图、最近 3–5 步工具调用的名称与参数摘要，以及本次完整动作与原始参数，**绝不传入工具返回正文、截图、思考块、助手回复或项目规则**，从源头隔绝工具输出中的提示词注入。

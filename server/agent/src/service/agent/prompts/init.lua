@@ -6,6 +6,7 @@ local Prompts = {}
 ---@field permissions string
 ---@field permission_judge string
 ---@field compaction string?
+---@field ai_review string?
 
 ---@class agent.PromptFacts
 ---@field workspace string
@@ -27,7 +28,7 @@ end
 ---@return agent.PromptTemplates
 function Prompts.load_templates()
     local templates = {}
-    for _, name in ipairs({ "base", "tools", "permissions", "permission_judge", "compaction" }) do
+    for _, name in ipairs({ "base", "tools", "permissions", "permission_judge", "compaction", "ai_review" }) do
         local path = "src/service/agent/prompts/templates/" .. name .. ".md"
         local file, open_error = io.open(path, "rb")
         assert(file, "无法读取提示词模板 " .. path .. ": " .. tostring(open_error))
@@ -99,6 +100,17 @@ end
 ---@return string
 function Prompts.compaction_prompt(templates)
     return template(templates, "compaction")
+end
+
+---@param templates agent.PromptTemplates
+---@param evidence string
+---@return llm.Message[]
+function Prompts.ai_review_messages(templates, evidence)
+    assert(type(evidence) == "string", "AI 审查证据必须是字符串")
+    return {
+        { role = "system", source = "app", content = template(templates, "ai_review") },
+        { role = "user",   source = "app", content = evidence },
+    }
 end
 
 return Prompts

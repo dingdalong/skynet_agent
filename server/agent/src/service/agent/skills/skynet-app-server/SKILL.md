@@ -154,6 +154,10 @@ return Service
 ## 7. Lua 代码质量与单测
 
 - 严禁创建全局变量，禁止与 `skynet_base` / `platform_sdk` 已有模块名冲突（`check_modules.lua` 静态检查跨层模块名冲突）。
+- 上架前 AI 审查避坑要点（对应平台 `R1`–`R7` 红线）：
+  - **R1 / R2**：所有多用户数据的查/改/删与流式 HTTP 访问必须严格过滤可信 `identity.user_id`（不得轻信客户端入参 `user_id` 或裸 `_id`）；管理接口必须显式校验 `identity.administrator == true`。
+  - **R3 / R4**：`deploy.json` 仅按最小需求申请 `memoryMiB`、`egress`、`volume`；数据库 `find` 必带合理 `limit`，`delete_many` 严禁空过滤条件；进程内缓存须有界；`handle_http_*` 必须在 `done`/`eof`/`abort` 三路径清理状态与 `/tmp` 临时文件。
+  - **R5 / R6 / R7**：源码、注释与应用名称/简介不得夹带误导描述或对抗审查字样；始终检查 `.database` 返回 `code == error_code.succ` 并校验关键入参边界；严禁使用 `load`/`loadfile`/`dofile`、修改 `package.path`/`package.cpath`、调用 `package.loadlib` 或从 `/tmp`/挂载卷 `require`。
 - 所有模块文件末尾保留单个换行符，使用 4 空格缩进。
 - 在 `server/tests/unit/` 中使用 Busted 编写单元测试，覆盖核心增删改查、多用户隔离、参数校验和异常分支。`skynet-app check` 已将 `testkit` 加入 Lua 搜索路径，可直接 `require("testkit.modules")` 隔离 `rpc` / `skynet` 依赖：
   ```lua

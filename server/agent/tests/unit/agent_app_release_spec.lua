@@ -288,6 +288,166 @@ describe("Agent 独立应用发布内置工具", function()
         assert.are.equal("submit_release", judge_calls[1].name)
     end)
 
+    it("ai_review_release 免审且拒绝 force，支持缓存直返、skipped 不调模型直落 failed、透传 reviewed_name 与并发回显库版", function()
+        local pinned = "registry.local/notes@sha256:" .. string.rep("c", 64)
+        local llm_calls, saved_payloads = 0, {}
+        local prep_response, save_response
+        local release_mock = {
+            prepare_ai_review = function(actor, args)
+                assert.are.equal("u-1", actor.user_id)
+                assert.are.equal("notes", args.app_id)
+                return prep_response
+            end,
+            save_ai_review = function(actor, args)
+                assert.are.equal("u-1", actor.user_id)
+                saved_payloads[#saved_payloads + 1] = args
+                return save_response
+            end,
+            submit_release = function(_, args)
+                return { ok = true, request_id = "rel-note", echoed_note = args.exception_note }
+            end,
+        }
+        local rt = make_runtime(release_mock)
+        rt.review_release = function(_, prepared)
+            if (prepared.skipped_file_count or 0) > 0 then
+                return {
+                    status = "failed",
+                    error = "审查覆盖不完整",
+                    image_id = prepared.image_id,
+                    skipped_file_count = prepared.skipped_file_count,
+                    skipped_files = prepared.skipped_files,
+                }, nil
+            end
+            llm_calls = llm_calls + 1
+            return {
+                status = "completed",
+                verdict = "pass",
+                summary = "本地审查通过",
+                image_id = prepared.image_id,
+                reviewer_model = "default-m",
+            }, nil
+        end
+
+        local registry = Tools.discover({
+            "agent.tools.buildin.ai_review_release",
+            "agent.tools.buildin.submit_release",
+        })
+        local tools = Tools:new({
+            tool_registry = registry,
+            workspace = "/workspace",
+            tools = {},
+            permission = {},
+            runtime = rt,
+        }, {})
+
+        -- 1. 拒绝多余的 force 参数
+        local bad_force = tools:execute({
+            id = "r0",
+            name = "ai_review_release",
+            arguments = cjson.encode({ app_id = "notes", force = true }),
+        }, {}, {}, { id = "r0", name = "ai_review_release" })
+        assert.is_false(bad_force.ok)
+        assert.are.equal(0, #judge_calls)
+
+        -- 2. 命中服务端缓存时直接返回，不调模型也不调 save
+        prep_response = {
+            ok = true,
+            app_id = "notes",
+            image_id = pinned,
+            reviewed_name = "便签",
+            cached = true,
+            ai_review = { status = "completed", verdict = "warn", summary = "缓存警示", image_id = pinned },
+        }
+        local cached_res = tools:execute({
+            id = "r1",
+            name = "ai_review_release",
+            arguments = cjson.encode({ app_id = "notes" }),
+        }, {}, {}, { id = "r1", name = "ai_review_release" })
+        assert.is_true(cached_res.ok)
+        assert.is_true(cached_res.cached)
+        assert.are.equal("warn", cached_res.ai_review.verdict)
+        assert.are.equal(0, llm_calls)
+        assert.are.equal(0, #saved_payloads)
+        assert.are.equal(0, #judge_calls)
+
+        -- 3. skipped_file_count > 0 不调模型，直接落盘 failed 并透传 reviewed_name
+        prep_response = {
+            ok = true,
+            app_id = "notes",
+            image_id = pinned,
+            reviewed_name = "便签",
+            cached = false,
+            files = {},
+            skipped_file_count = 1,
+            skipped_files = { "src/lualib/huge.lua" },
+        }
+        save_response = {
+            ok = true,
+            saved = true,
+            ai_review = {
+                status = "failed",
+                error = "审查覆盖不完整",
+                image_id = pinned,
+                skipped_file_count = 1,
+                skipped_files = { "src/lualib/huge.lua" },
+            },
+        }
+        local skip_res = tools:execute({
+            id = "r2",
+            name = "ai_review_release",
+            arguments = cjson.encode({ app_id = "notes" }),
+        }, {}, {}, { id = "r2", name = "ai_review_release" })
+        assert.is_true(skip_res.ok)
+        assert.are.equal(0, llm_calls)
+        assert.are.equal("便签", saved_payloads[1].reviewed_name)
+        assert.are.equal("failed", skip_res.ai_review.status)
+
+        -- 4. 并发写回冲突（saved=false）：工具必须展示服务端返回的库中权威报告（block），而非本地 pass
+        prep_response = {
+            ok = true,
+            app_id = "notes",
+            image_id = pinned,
+            reviewed_name = "便签",
+            cached = false,
+            files = { { path = "deploy.json", line_count = 1, content = "L1: {}" } },
+            skipped_file_count = 0,
+            skipped_files = {},
+        }
+        save_response = {
+            ok = true,
+            saved = false,
+            ai_review = { status = "completed", verdict = "block", summary = "库中既有高风险", image_id = pinned },
+        }
+        local conflict_res = tools:execute({
+            id = "r3",
+            name = "ai_review_release",
+            arguments = cjson.encode({ app_id = "notes" }),
+        }, {}, {}, { id = "r3", name = "ai_review_release" })
+        assert.is_true(conflict_res.ok)
+        assert.are.equal(1, llm_calls)
+        assert.is_true(conflict_res.cached)
+        assert.are.equal("block", conflict_res.ai_review.verdict)
+
+        -- 5. submit_release 校验 exception_note 长度与控制字符并透传
+        local bad_note = tools:execute({
+            id = "r4",
+            name = "submit_release",
+            arguments = cjson.encode({ app_id = "notes", exception_note = "含换行\n非法" }),
+        }, {}, {}, { id = "r4", name = "submit_release" })
+        assert.is_false(bad_note.ok)
+
+        local ok_note = tools:execute({
+            id = "r5",
+            name = "submit_release",
+            arguments = cjson.encode({
+                app_id = "notes",
+                exception_note = "已核实公开只读数据",
+                reason = "测试通过后提交正式审核",
+            }),
+        }, {}, {}, { id = "r5", name = "submit_release" })
+        assert.is_true(ok_note.ok)
+    end)
+
     it("app_release_client 从 config.application.key 读取应用注册凭据并调用 App Center", function()
         local captured = {}
         local client_scope = Scope.new({
@@ -302,7 +462,8 @@ describe("Agent 独立应用发布内置工具", function()
                 end,
             },
             rpc = {
-                call_timeout = function(_ticks, target, command, caller_app_id, caller_key, args)
+                call_timeout = function(ticks, target, command, caller_app_id, caller_key, args)
+                    captured.ticks = ticks
                     captured.target = target
                     captured.command = command
                     captured.caller_app_id = caller_app_id
@@ -336,6 +497,27 @@ describe("Agent 独立应用发布内置工具", function()
             assert.are.equal("agent", captured.caller_app_id)
             assert.are.equal(string.rep("a", 64), captured.caller_key)
             assert.are.equal("memo", captured.args.app_id)
+
+            Client.prepare_ai_review({ user_id = "u-1", username = "dev" }, { app_id = "memo" })
+            assert.are.equal("platform_prepare_ai_review", captured.command)
+            assert.are.equal(7500, captured.ticks)
+
+            Client.save_ai_review({ user_id = "u-1", username = "dev" }, {
+                app_id = "memo",
+                image_id = "img@sha256:" .. string.rep("1", 64),
+                reviewed_name = "云端便签",
+                ai_review = { status = "completed", verdict = "pass" },
+            })
+            assert.are.equal("platform_save_ai_review", captured.command)
+            assert.are.equal(3000, captured.ticks)
+            assert.are.equal("云端便签", captured.args.reviewed_name)
+
+            Client.submit_release({ user_id = "u-1", username = "dev" }, {
+                app_id = "memo",
+                exception_note = "合理例外说明",
+            })
+            assert.are.equal("platform_submit_release", captured.command)
+            assert.are.equal("合理例外说明", captured.args.exception_note)
         end)
         client_scope:restore()
         assert.is_true(ok, tostring(err))

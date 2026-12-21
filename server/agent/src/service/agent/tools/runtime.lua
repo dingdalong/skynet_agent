@@ -159,6 +159,8 @@ function Runtime:ctor(options)
     self.config = options.tools
     self.skill_registry = options.skill_registry
     self.app_release = options.app_release
+    self.prompt_templates = options.prompt_templates
+    self.ai_reviewer = options.ai_reviewer
     self.app_id = options.app_id or (self.config and self.config.app_id) or "agent"
     self.binding = options.project
     self.owner = options.owner
@@ -427,6 +429,18 @@ function Runtime:release_client()
         self.app_release = require("agent.tools.app_release_client")
     end
     return self.app_release
+end
+
+function Runtime:review_release(prepared, run)
+    if type(self.ai_reviewer) == "function" then
+        return self.ai_reviewer(prepared, run)
+    end
+    local provider = self.owner and self.owner.owner and self.owner.owner.model_provider or nil
+    return require("agent.ai_review").run(prepared, {
+        run = run,
+        templates = self.prompt_templates,
+        provider = provider,
+    })
 end
 
 function Runtime:actor()

@@ -13,6 +13,9 @@ local config = require("etc.cfg")
 local CHUNK_BYTES = 128 * 1024
 local UPLOAD_TIMEOUT_TICKS = 30000
 local CENTER_RPC_TIMEOUT_TICKS = 6000
+-- App Center 内部 _call_gateway 鉴权最多占 15s：prepare 需叠加 crane 45s + 余量取 75s，save 取 30s。
+local PREPARE_REVIEW_TIMEOUT_TICKS = 7500
+local SAVE_REVIEW_TIMEOUT_TICKS = 3000
 
 local Client = {}
 
@@ -52,7 +55,7 @@ local function connect_tcp(addr)
     end
 end
 
-local function call_center(command, args)
+local function call_center(command, args, timeout_ticks)
     local app_cfg = config.application or {}
     local caller_app_id = assert(app_cfg.id, "缺少当前应用 ID")
     local caller_key = assert(app_cfg.key, "缺少当前应用注册凭据")
@@ -60,7 +63,14 @@ local function call_center(command, args)
     if not ok_proxy or not center then
         return { ok = false, error = "无法连接应用中心" }
     end
-    local code, result = rpc.call_timeout(CENTER_RPC_TIMEOUT_TICKS, center, command, caller_app_id, caller_key, args)
+    local code, result = rpc.call_timeout(
+        timeout_ticks or CENTER_RPC_TIMEOUT_TICKS,
+        center,
+        command,
+        caller_app_id,
+        caller_key,
+        args
+    )
     if code ~= error_code.succ then
         if nodes.reconnect then nodes.reconnect("center") end
         return { ok = false, error = "应用中心控制面调用失败" }
@@ -101,10 +111,36 @@ end
 ---@param actor { user_id: string, username: string }
 ---@param args table
 ---@return table
+function Client.prepare_ai_review(actor, args)
+    return call_center("platform_prepare_ai_review", {
+        app_id = args.app_id,
+        user_id = actor.user_id,
+        username = actor.username,
+    }, PREPARE_REVIEW_TIMEOUT_TICKS)
+end
+
+---@param actor { user_id: string, username: string }
+---@param args table
+---@return table
+function Client.save_ai_review(actor, args)
+    return call_center("platform_save_ai_review", {
+        app_id = args.app_id,
+        image_id = args.image_id,
+        reviewed_name = args.reviewed_name,
+        ai_review = args.ai_review,
+        user_id = actor.user_id,
+        username = actor.username,
+    }, SAVE_REVIEW_TIMEOUT_TICKS)
+end
+
+---@param actor { user_id: string, username: string }
+---@param args table
+---@return table
 function Client.submit_release(actor, args)
     return call_center("platform_submit_release", {
         app_id = args.app_id,
         name = args.name,
+        exception_note = args.exception_note,
         user_id = actor.user_id,
         username = actor.username,
     })
