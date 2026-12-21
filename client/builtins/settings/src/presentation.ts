@@ -33,6 +33,54 @@ export interface OnlineNode {
     version: string;
 }
 
+export interface ManageableApplication {
+    id: string;
+    name: string;
+}
+
+const BUILTIN_MANAGEABLE_APPLICATIONS: ReadonlyArray<ManageableApplication> = [
+    { id: "app-center", name: "应用中心" },
+    { id: "agent", name: "Agent" },
+];
+
+export function buildManageableApplications(
+    accounts: ReadonlyArray<{ app_admin_ids?: ReadonlyArray<string> }>,
+    installedApps: ReadonlyArray<Pick<AppSummary, "id" | "name">> = [],
+): ManageableApplication[] {
+    const installedNames = new Map<string, string>();
+    for (const entry of installedApps) {
+        const id = entry.id.trim();
+        const name = entry.name.trim();
+        if (id && name) installedNames.set(id, name);
+    }
+
+    const builtinIds = new Set<string>();
+    const builtins = BUILTIN_MANAGEABLE_APPLICATIONS.map((entry) => {
+        builtinIds.add(entry.id);
+        return {
+            id: entry.id,
+            name: installedNames.get(entry.id) ?? entry.name,
+        };
+    });
+
+    const extraIds = new Set<string>();
+    for (const account of accounts) {
+        for (const rawId of account.app_admin_ids ?? []) {
+            const id = rawId.trim();
+            if (id && !builtinIds.has(id)) extraIds.add(id);
+        }
+    }
+
+    const extras = [...extraIds]
+        .sort((a, b) => a.localeCompare(b))
+        .map((id) => ({
+            id,
+            name: installedNames.get(id) ?? id,
+        }));
+
+    return [...builtins, ...extras];
+}
+
 export interface AboutAppRow extends Record<string, unknown> {
     id: string;
     name: string;

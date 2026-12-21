@@ -3,6 +3,7 @@ import type { AppSummary, HostCapabilities } from "@skynet/contracts";
 import {
     appStatusMeta,
     buildAboutAppRows,
+    buildManageableApplications,
     capabilitiesSummary,
     filterAboutRows,
     filterSettingsApps,
@@ -288,5 +289,48 @@ describe("settings presentation helpers", () => {
         expect(roleLabel("admin")).toBe("系统管理员");
         expect(roleLabel("super_admin")).toBe("超级管理员");
         expect(roleLabel("auditor")).toBe("auditor");
+    });
+
+    it("builds manageable application list with built-ins plus deduplicated business app admin IDs", () => {
+        expect(buildManageableApplications([])).toEqual([
+            { id: "app-center", name: "应用中心" },
+            { id: "agent", name: "Agent" },
+        ]);
+
+        const installed: AppSummary[] = [
+            makeApp({ id: "agent", name: "Agent" }),
+            makeApp({ id: "app-center", name: "应用中心" }),
+            makeApp({
+                id: "test-calculator",
+                name: "计算器",
+                source: "catalog",
+            }),
+        ];
+
+        expect(
+            buildManageableApplications(
+                [
+                    {
+                        app_admin_ids: [
+                            "zeta-tool",
+                            "test-calculator",
+                            "agent",
+                            "   ",
+                        ],
+                    },
+                    {
+                        app_admin_ids: ["test-calculator", "alpha-notes"],
+                    },
+                    {},
+                ],
+                installed,
+            ),
+        ).toEqual([
+            { id: "app-center", name: "应用中心" },
+            { id: "agent", name: "Agent" },
+            { id: "alpha-notes", name: "alpha-notes" },
+            { id: "test-calculator", name: "计算器" },
+            { id: "zeta-tool", name: "zeta-tool" },
+        ]);
     });
 });

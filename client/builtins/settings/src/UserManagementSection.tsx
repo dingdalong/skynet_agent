@@ -33,8 +33,9 @@ import {
     PlusIcon,
 } from "@heroicons/react/24/outline";
 import { request } from "@skynet/app-sdk";
-import type { Json, SystemRole } from "@skynet/contracts";
+import type { AppSummary, Json, SystemRole } from "@skynet/contracts";
 import {
+    buildManageableApplications,
     roleLabel,
     SYSTEM_ROLE_OPTIONS,
     validateUsername,
@@ -47,17 +48,14 @@ type Account = {
     app_admin_ids?: string[];
 };
 
-const applications = [
-    { id: "app-center", name: "应用中心" },
-    { id: "agent", name: "Agent" },
-];
-
 export function UserManagementSection({
     role,
     revision,
+    apps = [],
 }: {
     role: SystemRole;
     revision?: number;
+    apps?: ReadonlyArray<AppSummary>;
 }) {
     const [page, setPage] = useState<Account[]>([]);
     const [next, setNext] = useState("");
@@ -119,6 +117,11 @@ export function UserManagementSection({
             current = false;
         };
     }, [cursor, revision, refresh, superAdmin]);
+
+    const applications = useMemo(
+        () => buildManageableApplications(page, apps),
+        [page, apps],
+    );
 
     const visibleAccounts = useMemo(() => {
         const trimmed = query.trim().toLowerCase();

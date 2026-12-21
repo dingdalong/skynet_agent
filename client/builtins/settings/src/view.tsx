@@ -243,6 +243,7 @@ function Settings() {
                                                     revision={
                                                         snapshot.permissionsRevision
                                                     }
+                                                    apps={snapshot.apps}
                                                 />
                                             )}
                                         {section === "about" && (
