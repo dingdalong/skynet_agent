@@ -792,6 +792,8 @@ function AppCatalog.save_ai_review(center, id, args)
     local current_name = slot.name or doc.name or id
     assert(type(args.reviewed_name) == "string" and current_name == args.reviewed_name,
         "测试槽应用名称已变更，本次 AI 审查结果已过期")
+    assert(not (type(doc.pending) == "table" and doc.pending.image_id == args.image_id),
+        "该镜像已提交待审，审查结果随申请冻结；如需重审请等待管理员驳回")
     if type(slot.ai_review) == "table"
         and slot.ai_review.image_id == args.image_id
         and slot.ai_review.status == enum.ai_review_status.completed then

@@ -1073,6 +1073,8 @@ function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
         local slot = assert(doc.test_slot, "当前没有已部署的测试槽版本可供审查")
         assert(type(slot.image_id) == "string" and slot.image_id:find("@sha256:", 1, true),
             "测试槽镜像缺少不可变 @sha256 摘要")
+        assert(not (type(doc.pending) == "table" and doc.pending.image_id == slot.image_id),
+            "该镜像已提交待审，审查结果随申请冻结；如需重审请等待管理员驳回")
         local reviewed_name = slot.name or doc.name or app_id
         if type(slot.ai_review) == "table"
             and slot.ai_review.image_id == slot.image_id

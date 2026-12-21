@@ -2042,11 +2042,59 @@ describe("应用中心审批与写入边界", function()
         local fail_sub = c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" })
         assert.is_true(fail_sub.ok)
 
+        -- 4.1 镜像已提交待审期间冻结审查结果：prepare 与 save 均拒绝，不污染 block_image_count；驳回后恢复允许重审
+        local block_before_freeze = c.documents.gate.block_image_count or 0
+        local frozen_prep = c:platform_prepare_ai_review({}, "agent", agent_key, {
+            app_id = "gate",
+            user_id = "u-dev",
+        })
+        assert.is_false(frozen_prep.ok)
+        assert.matches("审查结果随申请冻结", frozen_prep.error)
+        local frozen_save = c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "gate",
+            user_id = "u-dev",
+            image_id = img_2,
+            reviewed_name = "门禁测试",
+            ai_review = {
+                status = "completed",
+                verdict = "block",
+                summary = "待审期间重跑发现高风险",
+                findings = {
+                    {
+                        rule_id = "R1",
+                        severity = "block",
+                        file = "src/service/gate/init.lua",
+                        line = 8,
+                        title = "越权访问",
+                        detail = "缺少 user_id 过滤",
+                        suggestion = "绑定 identity.user_id",
+                    },
+                },
+            },
+        })
+        assert.is_false(frozen_save.ok)
+        assert.matches("审查结果随申请冻结", frozen_save.error)
+        assert.are.equal(block_before_freeze, c.documents.gate.block_image_count or 0)
+        assert.are.equal("failed", c.documents.gate.test_slot.ai_review.status)
+
+        -- 管理员驳回后，同一镜像解除冻结，允许重新落盘并再次提交
+        AppCatalog.review(c, "gate", { request_id = fail_sub.request_id, approve = false }, "admin")
+        assert.is_nil(c.documents.gate.pending)
+        assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "gate",
+            user_id = "u-dev",
+            image_id = img_2,
+            reviewed_name = "门禁测试",
+            ai_review = { status = "failed", error = "模型超时" },
+        }).ok)
+        local fail_sub_2 = c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" })
+        assert.is_true(fail_sub_2.ok)
+
         assert.error_matches(function()
-            AppCatalog.review(c, "gate", { request_id = fail_sub.request_id, approve = true }, "admin")
+            AppCatalog.review(c, "gate", { request_id = fail_sub_2.request_id, approve = true }, "admin")
         end, "AI 辅助审查未完成")
         AppCatalog.review(c, "gate", {
-            request_id = fail_sub.request_id,
+            request_id = fail_sub_2.request_id,
             approve = true,
             force_approve = true,
         }, "admin")
