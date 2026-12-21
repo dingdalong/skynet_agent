@@ -102,9 +102,7 @@
     }
 }
 @media (max-height: 320px) {
-    .agent-welcome-subtitle,
-    .agent-welcome-badges,
-    .agent-welcome-cards {
+    .agent-welcome-examples {
         display: none;
     }
     .agent-chat:has(#agent-message :focus) .composer-options {

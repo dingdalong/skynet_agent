@@ -996,8 +996,27 @@ final class WebViewTests: XCTestCase {
         try await harness.untilToolbar("sidebar", labelContaining: "会话列表")
         try await harness.untilToolbar("new", labelContaining: "新建会话")
         try await harness.until("document.querySelector('button[aria-label=\"服务器连接：已连接\"]') !== null")
-        try await harness.until("document.body.innerText.includes('与 Agent 开始一个新任务')")
+        try await harness.until("document.body.innerText.includes('想完成什么任务？')")
         try await harness.until("document.body.innerText.includes('请先选择项目')")
+        // Clicking a starter template before choosing a project fills the draft without warning alarms,
+        // keeps Send disabled, and hides Project Files until a project is confirmed.
+        try await harness.click("排查问题")
+        try await harness.until(
+            """
+            (() => {
+                const text = document.querySelector('#agent-message [contenteditable]')?.textContent ?? '';
+                const sendBtn = document.querySelector('button[aria-label="发送"]');
+                const hasProjectFiles = Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '项目文件');
+                const hasWarning = document.body.innerText.includes('请先在上方选择或新建云端项目');
+                const hasDuplicateModelBadge = document.body.innerText.includes('模型 · ');
+                return text.includes('定位根因')
+                    && (sendBtn?.disabled === true || sendBtn?.getAttribute('aria-disabled') === 'true')
+                    && !hasProjectFiles
+                    && !hasWarning
+                    && !hasDuplicateModelBadge;
+            })()
+            """
+        )
         try await harness.click("选择项目")
         try await harness.until(
             "Array.from(document.querySelectorAll('[role=menuitem]')).some(e=>e.textContent.includes('新建项目'))"
@@ -1013,9 +1032,22 @@ final class WebViewTests: XCTestCase {
             input.dispatchEvent(new Event('input',{bubbles:true}));})()
             """)
         try await harness.click("创建项目")
+        // Creating/selecting a project keeps the draft, displays the project name once (with Project Files in composer drawer), and enables Send.
         try await harness.until(
-            "!document.querySelector('dialog[open]') && document.body.innerText.includes('交互验收')")
-        try await harness.click("梳理项目结构与入口")
+            """
+            (() => {
+                const draftText = document.querySelector('#agent-message [contenteditable]')?.textContent ?? '';
+                const hasProjectFiles = Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '项目文件');
+                const projectTopBarCount = document.querySelectorAll('header button').length;
+                return !document.querySelector('dialog[open]')
+                    && document.body.innerText.includes('交互验收')
+                    && draftText.includes('定位根因')
+                    && hasProjectFiles
+                    && projectTopBarCount === 0;
+            })()
+            """
+        )
+        try await harness.click("梳理结构")
         try await harness.until(
             "document.querySelector('#agent-message [contenteditable]')?.textContent?.includes('梳理当前工作目录') === true"
         )
@@ -1199,7 +1231,7 @@ final class WebViewTests: XCTestCase {
             "innerWidth === 420 && document.querySelector('dialog nav[aria-label=\"会话列表\"]') !== null"
         )
         try await harness.activateToolbar("new")
-        try await harness.until("document.body.innerText.includes('与 Agent 开始一个新任务')")
+        try await harness.until("document.body.innerText.includes('想完成什么任务？')")
         try await harness.activateToolbar("sidebar")
         try await harness.until(
             "Array.from(document.querySelectorAll('dialog[open] nav[aria-label=\"会话列表\"] button')).some(button => button.textContent.trim() === 'Native Agent')"

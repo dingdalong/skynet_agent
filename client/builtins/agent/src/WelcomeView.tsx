@@ -1,16 +1,14 @@
 import {
-    Badge,
     Button,
-    ClickableCard,
+    DropdownMenu,
     EmptyState,
-    Grid,
     Heading,
     HStack,
     Icon,
     StatusDot,
-    Text,
     VStack,
 } from "@astryxdesign/core";
+import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
     BeakerIcon,
     BugAntIcon,
@@ -48,6 +46,9 @@ export function WelcomeView({
     const canReconnect =
         status === "offline" || status === "error" || status === "unavailable";
     const connection = connectionStatusMeta(status, state.syncing);
+    const compactHeight = useMediaQuery("(max-height: 460px)");
+    const compactWidth = useMediaQuery("(max-width: 440px)");
+    const collapseExamples = compactHeight || compactWidth;
 
     if (!online) {
         const title =
@@ -83,89 +84,90 @@ export function WelcomeView({
         );
     }
 
-    const modelName = state.models.find(
-        (model) => model.id === state.defaultModelId,
-    )?.name;
+    const featured = STARTER_PROMPTS.slice(0, 2);
+    const remaining = STARTER_PROMPTS.slice(2);
+    const toMenuItem = (item: StarterPrompt) => ({
+        id: item.id,
+        label: item.title,
+        description: item.description,
+        icon: PROMPT_ICONS[item.icon],
+        onClick: () => onPickPrompt(item.prompt),
+    });
+
     return (
         <VStack
-            gap={wide ? 6 : 4}
+            gap={wide ? 4 : 3}
             hAlign="center"
             width="100%"
-            style={{ maxWidth: 680, marginInline: "auto" }}
+            style={{ maxWidth: 640, marginInline: "auto" }}
             padding={wide ? 4 : 2}
         >
-            <VStack
-                gap={2}
-                hAlign="center"
-                width="100%"
+            <Heading
+                level={1}
+                justify="center"
                 style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
             >
-                <Icon icon={SparklesIcon} size="lg" color="accent" />
-                <Heading
-                    level={2}
-                    justify="center"
-                    style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
-                >
-                    与 Agent 开始一个新任务
-                </Heading>
-                <Text
-                    type="body"
-                    color="secondary"
-                    justify="center"
-                    className="agent-welcome-subtitle"
-                    style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
-                >
-                    选个模板，或直接描述你的任务
-                </Text>
-                <HStack
-                    gap={1.5}
-                    hAlign="center"
-                    wrap="wrap"
-                    width="100%"
-                    className="agent-welcome-badges"
-                >
-                    {modelName && (
-                        <Badge
-                            variant="neutral"
-                            label={`模型 · ${modelName}`}
-                            style={{ maxWidth: "100%" }}
-                        />
-                    )}
-                </HStack>
-            </VStack>
+                想完成什么任务？
+            </Heading>
 
-            <Grid
-                className="agent-welcome-cards"
-                columns={{ minWidth: 220, max: 2, repeat: "fit" }}
-                gap={3}
+            <HStack
+                className="agent-welcome-examples"
+                gap={2}
+                hAlign="center"
+                vAlign="center"
+                wrap="wrap"
                 width="100%"
             >
-                {STARTER_PROMPTS.map((item: StarterPrompt) => (
-                    <ClickableCard
-                        key={item.id}
-                        label={item.title}
-                        variant="muted"
-                        padding={3}
-                        onClick={() => onPickPrompt(item.prompt)}
-                    >
-                        <VStack gap={1.5}>
-                            <HStack gap={2} vAlign="center">
+                {collapseExamples ? (
+                    <DropdownMenu
+                        presentation="adaptive"
+                        button={{
+                            label: "示例提示",
+                            variant: "secondary",
+                            size: "sm",
+                            icon: (
                                 <Icon
-                                    icon={PROMPT_ICONS[item.icon]}
+                                    icon={SparklesIcon}
                                     size="sm"
-                                    color="accent"
+                                    color="secondary"
                                 />
-                                <Text type="label" weight="semibold">
-                                    {item.title}
-                                </Text>
-                            </HStack>
-                            <Text type="supporting" color="secondary">
-                                {item.description}
-                            </Text>
-                        </VStack>
-                    </ClickableCard>
-                ))}
-            </Grid>
+                            ),
+                        }}
+                        items={STARTER_PROMPTS.map(toMenuItem)}
+                    />
+                ) : (
+                    <>
+                        {featured.map((item) => (
+                            <Button
+                                key={item.id}
+                                label={item.shortTitle}
+                                tooltip={item.description}
+                                variant="secondary"
+                                size="sm"
+                                icon={
+                                    <Icon
+                                        icon={PROMPT_ICONS[item.icon]}
+                                        size="sm"
+                                        color="secondary"
+                                    />
+                                }
+                                onClick={() => onPickPrompt(item.prompt)}
+                            />
+                        ))}
+                        {remaining.length > 0 && (
+                            <DropdownMenu
+                                presentation="adaptive"
+                                button={{
+                                    label: "更多示例",
+                                    variant: "ghost",
+                                    size: "sm",
+                                }}
+                                items={remaining.map(toMenuItem)}
+                            />
+                        )}
+                    </>
+                )}
+            </HStack>
         </VStack>
     );
 }

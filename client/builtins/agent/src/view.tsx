@@ -80,6 +80,7 @@ function Agent() {
         if (wide) setDrawerOpen(false);
     }, [wide]);
     const composerHandle = useRef<ComposerHandle>(null);
+    const hadSessionRef = useRef(false);
     const send = useCallback<Send>(async (name, payload = {}) => {
         try {
             await app.command(name, payload);
@@ -282,11 +283,18 @@ function Agent() {
         session?.cloud_project ||
         (currentProjectId ? "云端项目" : "");
     const showProjectTopBar = Boolean(
+        session &&
         currentProjectId &&
         !shortViewport &&
-        !session?.needs_workspace &&
-        (session || currentProject),
+        !session.needs_workspace,
     );
+    useLayoutEffect(() => {
+        const hasSession = Boolean(session);
+        if (!hadSessionRef.current && hasSession) {
+            composerHandle.current?.focus();
+        }
+        hadSessionRef.current = hasSession;
+    }, [session]);
     const canRetryLast =
         !!last &&
         canRetryUserMessage(previousUser) &&
@@ -553,6 +561,7 @@ function Agent() {
                                         send={send}
                                         wide={wide}
                                         shortViewport={shortViewport}
+                                        onOpenProjectFiles={openProjectFiles}
                                         handleRef={composerHandle}
                                     />
                                 </VStack>
@@ -563,6 +572,7 @@ function Agent() {
                                     send={send}
                                     wide={wide}
                                     shortViewport={shortViewport}
+                                    onOpenProjectFiles={openProjectFiles}
                                     handleRef={composerHandle}
                                 />
                             )

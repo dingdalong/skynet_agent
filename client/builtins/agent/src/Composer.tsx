@@ -33,6 +33,7 @@ import {
     CpuChipIcon,
     DocumentTextIcon,
     ExclamationTriangleIcon,
+    FolderOpenIcon,
     PaperClipIcon,
     XMarkIcon,
 } from "@heroicons/react/24/outline";
@@ -104,10 +105,12 @@ export function Composer({
     send,
     wide = true,
     shortViewport = false,
+    onOpenProjectFiles,
     handleRef,
 }: Props & {
     wide?: boolean;
     shortViewport?: boolean;
+    onOpenProjectFiles?: (projectId: string) => void;
     handleRef?: Ref<ComposerHandle>;
 }) {
     const saved = state.drafts[state.selectedId] ?? "";
@@ -393,8 +396,7 @@ export function Composer({
                                 }
                               : attachmentNotice
                                 ? attachmentNotice
-                                : missingProject &&
-                                    (projectHint || !!draft.trim())
+                                : missingProject && projectHint
                                   ? {
                                         type: "warning" as const,
                                         message: creating
@@ -724,6 +726,7 @@ export function Composer({
 
     function changeDraft(value: string) {
         if (value === draft) return;
+        setProjectHint(false);
         setOverflowNotice(null);
         setDraft(value);
         if (utf8ByteLength(value) <= maxMessageBytes) {
@@ -739,6 +742,7 @@ export function Composer({
             },
             applyDraft: (text: string) => {
                 const clipped = clampUtf8Bytes(text, maxMessageBytes);
+                setProjectHint(false);
                 setOverflowNotice(clipped !== text ? "clipped" : null);
                 setDraft(clipped);
                 void send("draft.set", {
@@ -866,16 +870,50 @@ export function Composer({
                     >
                         <VStack gap={2} width="100%">
                             {!session && (
-                                <ProjectPicker
-                                    state={state}
-                                    send={send}
-                                    disabled={
-                                        !online ||
-                                        sending ||
-                                        state.syncing ||
-                                        creating
-                                    }
-                                />
+                                <HStack
+                                    hAlign="between"
+                                    vAlign="center"
+                                    gap={2}
+                                    wrap="wrap"
+                                    width="100%"
+                                >
+                                    <ProjectPicker
+                                        state={state}
+                                        send={send}
+                                        disabled={
+                                            !online ||
+                                            sending ||
+                                            state.syncing ||
+                                            creating
+                                        }
+                                    />
+                                    {projectId && onOpenProjectFiles ? (
+                                        <Button
+                                            label="项目文件"
+                                            size="sm"
+                                            variant="ghost"
+                                            icon={
+                                                <Icon
+                                                    icon={FolderOpenIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            isDisabled={!online}
+                                            onClick={() =>
+                                                onOpenProjectFiles(projectId)
+                                            }
+                                        />
+                                    ) : (
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            {creating
+                                                ? "正在创建项目…"
+                                                : "请先选择项目"}
+                                        </Text>
+                                    )}
+                                </HStack>
                             )}
                             {queuedSteers.length > 0 && (
                                 <VStack
@@ -1142,14 +1180,11 @@ export function Composer({
                     />
                 ) : wide &&
                   !coarsePointer &&
+                  !missingProject &&
                   !session?.read_only &&
                   !session?.needs_workspace ? (
                     <Text type="supporting" color="secondary">
-                        {missingProject
-                            ? creating
-                                ? "正在创建项目…"
-                                : "请先选择项目"
-                            : "Enter 发送"}
+                        Enter 发送
                     </Text>
                 ) : undefined
             }

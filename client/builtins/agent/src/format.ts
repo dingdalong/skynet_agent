@@ -200,6 +200,7 @@ export function formatAttachmentMeta(attachment: {
 
 export interface StarterPrompt {
     id: string;
+    shortTitle: string;
     title: string;
     description: string;
     prompt: string;
@@ -209,6 +210,7 @@ export interface StarterPrompt {
 export const STARTER_PROMPTS: readonly StarterPrompt[] = [
     {
         id: "debug",
+        shortTitle: "排查问题",
         title: "排查问题与定位根因",
         description: "分析报错日志与调用链路，给出最小改动修复方案",
         prompt: "帮我排查下面这个问题，先定位根因并说明最小修复方案：\n",
@@ -216,6 +218,7 @@ export const STARTER_PROMPTS: readonly StarterPrompt[] = [
     },
     {
         id: "architecture",
+        shortTitle: "梳理结构",
         title: "梳理项目结构与入口",
         description: "快速了解当前目录模块划分、核心数据流和关键入口",
         prompt: "帮我梳理当前工作目录的模块结构、核心入口和数据流。",
@@ -223,6 +226,7 @@ export const STARTER_PROMPTS: readonly StarterPrompt[] = [
     },
     {
         id: "test",
+        shortTitle: "补充测试",
         title: "补充测试并运行验证",
         description: "针对关键分支和边界条件编写测试用例并执行回归",
         prompt: "帮我检查最近改动，补充覆盖正常、边界与异常场景的测试并运行验证。",
@@ -230,6 +234,7 @@ export const STARTER_PROMPTS: readonly StarterPrompt[] = [
     },
     {
         id: "refactor",
+        shortTitle: "简化代码",
         title: "重构与简化实现",
         description: "在不改变外部行为的前提下消除重复逻辑并提升可读性",
         prompt: "帮我审阅并简化以下代码的复杂度，保持行为一致：\n",

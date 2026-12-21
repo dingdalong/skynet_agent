@@ -113,10 +113,15 @@ export function ProjectActions({
         setDialog(null);
         setNameError("");
     };
-    const unavailable = !online ? "请先连接服务器" : "原目录不可用";
-    const createLabel =
-        group.project && online ? `在「${group.name}」中新建会话` : unavailable;
     const items: DropdownMenuOption[] = [
+        {
+            label: "在此项目新建会话",
+            icon: PencilSquareIcon,
+            isDisabled: !group.project || !online,
+            onClick: () => {
+                if (group.project) onCreate(group.project);
+            },
+        },
         {
             label: "查看项目文件",
             icon: FolderOpenIcon,
@@ -160,15 +165,6 @@ export function ProjectActions({
     return (
         <>
             <ActionsMenu label={`项目「${group.name}」的操作`} items={items} />
-            <IconButton
-                label={createLabel}
-                tooltip={createLabel}
-                variant="ghost"
-                size="sm"
-                icon={<Icon icon={PencilSquareIcon} size="sm" />}
-                isDisabled={!group.project || !online}
-                onClick={() => group.project && onCreate(group.project)}
-            />
             <Dialog
                 purpose="form"
                 isOpen={dialog === "edit"}
