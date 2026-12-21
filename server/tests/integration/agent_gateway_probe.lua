@@ -420,8 +420,49 @@ local function configure_fixture(admin, login, config)
     local first = user:send_message(nil, "[e2e:before-rotation]")
     support.equal(last(first).content, "E2E 成功")
     local peer, identity = login("skynet-test-app-admin")
-    support.equal(admin:request("UserManagementSetAppAdminReq", {
-        user_id = identity.user_id, app_id = "agent", enabled = true }).ret, 1)
+    -- 1. 一次保存权限：末项无效整批原子拒绝（无部分写入）
+    local invalid_batch = admin:request("UserManagementSetPermissionsReq", {
+        user_id = identity.user_id,
+        expected_system_role = "user",
+        expected_app_admin_ids = {},
+        app_admin_changes = {
+            { app_id = "agent",           enabled = true },
+            { app_id = "user-management", enabled = true },
+        },
+    })
+    assert(invalid_batch.ret ~= 1)
+    assert(not peer:request(get).model_provider)
+    -- 2. 正确基线一次提交多个授权
+    local granted_peer = admin:request("UserManagementSetPermissionsReq", {
+        user_id = identity.user_id,
+        expected_system_role = "user",
+        expected_app_admin_ids = {},
+        app_admin_changes = {
+            { app_id = "agent",      enabled = true },
+            { app_id = "app-center", enabled = true },
+        },
+    })
+    support.equal(granted_peer.ret, 1)
+    support.equal(granted_peer.account.system_role, "user")
+    -- 3. 过期基线触发并发冲突，不覆盖已有授权
+    local conflict_res = admin:request("UserManagementSetPermissionsReq", {
+        user_id = identity.user_id,
+        expected_system_role = "user",
+        expected_app_admin_ids = {},
+        app_admin_changes = { { app_id = "agent", enabled = false } },
+    })
+    assert(conflict_res.ret ~= 1)
+    assert(conflict_res.error and conflict_res.error.message:find("权限已被他人更新", 1, true))
+    -- 4. 明确收回 app-center 同时保留 agent
+    local revoked_center = admin:request("UserManagementSetPermissionsReq", {
+        user_id = identity.user_id,
+        expected_system_role = "user",
+        expected_app_admin_ids = { "app-center", "agent" },
+        app_admin_changes = { { app_id = "app-center", enabled = false } },
+    })
+    support.equal(revoked_center.ret, 1)
+    support.equal(#(revoked_center.account.app_admin_ids or {}), 1)
+    support.equal(revoked_center.account.app_admin_ids[1], "agent")
     local view = peer:request(get).model_provider
     assert(view.api_key_configured and not view.api_key)
     local rotated = { base_url = create.base_url, models = create.models, default_model_id = create.default_model_id }

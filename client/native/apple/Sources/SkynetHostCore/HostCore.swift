@@ -490,17 +490,15 @@ public final class HostCore {
                                 return ["online": entries.filter { $0["online"] as? Bool == true }]
                             })
                     }
-                case "user-management.list", "user-management.create", "user-management.setSystemRole",
-                    "user-management.setAppAdmin", "user-management.registration",
-                    "user-management.setRegistration":
+                case "user-management.list", "user-management.create", "user-management.setPermissions",
+                    "user-management.registration", "user-management.setRegistration":
                     guard appId == "settings", self.appCatalog.entries[appId]?.builtin == true else {
                         throw failure("permission", "需要内置设置应用")
                     }
                     let messages = [
                         "user-management.list": "UserManagementListReq",
                         "user-management.create": "UserManagementCreateReq",
-                        "user-management.setSystemRole": "UserManagementSetSystemRoleReq",
-                        "user-management.setAppAdmin": "UserManagementSetAppAdminReq",
+                        "user-management.setPermissions": "UserManagementSetPermissionsReq",
                         "user-management.registration": "UserManagementRegistrationReq",
                         "user-management.setRegistration": "UserManagementSetRegistrationReq",
                     ]

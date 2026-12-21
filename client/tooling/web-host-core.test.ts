@@ -1563,3 +1563,147 @@ describe("browser host apps.openTest and test_scope", () => {
         host.gateway.close();
     });
 });
+
+describe("browser host user-management permissions boundary", () => {
+    it("allows only builtin settings to call user-management.setPermissions and rejects removed legacy actions", async () => {
+        const sentFrames: Array<{
+            app: string;
+            id: number;
+            bytes: Uint8Array;
+        }> = [];
+        const sockets: FakeSocket[] = [];
+        const factoryOverride = () => {
+            const socket: FakeSocket = {
+                readyState: WebSocket.OPEN,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null,
+                onmessage: null,
+                onclose: null,
+                onerror: null,
+                send(bytes) {
+                    const frame = readFrame(toBase64(bytes));
+                    sentFrames.push({
+                        app: frame.app,
+                        id: frame.id,
+                        bytes: new Uint8Array(bytes),
+                    });
+                    if (frame.app === "user-management") {
+                        const isSelf =
+                            sentFrames.filter(
+                                (entry) => entry.app === "user-management",
+                            ).length === 1;
+                        queueMicrotask(() =>
+                            deliver(
+                                socket,
+                                isSelf
+                                    ? encodePacket(
+                                          "UserManagementSelfRes",
+                                          frame.id,
+                                          {
+                                              ret: 1,
+                                              system_role: "super_admin",
+                                          },
+                                      )
+                                    : encodePacket(
+                                          "UserManagementSetPermissionsRes",
+                                          frame.id,
+                                          {
+                                              ret: 1,
+                                              account: {
+                                                  user_id: "u-target",
+                                                  username: "tester",
+                                                  system_role: "admin",
+                                                  app_admin_ids: ["agent"],
+                                              },
+                                          },
+                                      ),
+                            ),
+                        );
+                    }
+                },
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            sockets.push(socket);
+            queueMicrotask(() => socket.onopen?.());
+            return socket as unknown as WebSocket;
+        };
+
+        const settingsFixture = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            {
+                entry: { id: "settings", name: "设置" },
+                factoryOverride,
+            },
+        );
+        await settingsFixture.open();
+
+        // Builtin settings succeeds on unified user-management.setPermissions.
+        const saved = (await settingsFixture.host.appRequest(
+            "settings",
+            "user-management.setPermissions",
+            {
+                user_id: "u-target",
+                expected_system_role: "user",
+                expected_app_admin_ids: ["app-center"],
+                system_role: "admin",
+                app_admin_changes: [
+                    { app_id: "app-center", enabled: false },
+                    { app_id: "agent", enabled: true },
+                ],
+            },
+        )) as {
+            account: {
+                user_id: string;
+                system_role: string;
+                app_admin_ids: string[];
+            };
+        };
+        expect(saved.account).toMatchObject({
+            user_id: "u-target",
+            system_role: "admin",
+            app_admin_ids: ["agent"],
+        });
+
+        // Removed legacy write actions are rejected even for builtin settings.
+        await expect(
+            settingsFixture.host.appRequest(
+                "settings",
+                "user-management.setSystemRole",
+                { user_id: "u-target", system_role: "admin" },
+            ),
+        ).rejects.toThrow("Web 不支持此应用请求");
+        await expect(
+            settingsFixture.host.appRequest(
+                "settings",
+                "user-management.setAppAdmin",
+                { user_id: "u-target", app_id: "agent", enabled: true },
+            ),
+        ).rejects.toThrow("Web 不支持此应用请求");
+        settingsFixture.host.gateway.close();
+
+        // Non-settings apps (e.g. agent) cannot invoke user-management.setPermissions.
+        const agentFixture = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            {
+                entry: { id: "agent", name: "Agent" },
+            },
+        );
+        await agentFixture.open();
+        await expect(
+            agentFixture.host.appRequest(
+                "agent",
+                "user-management.setPermissions",
+                {
+                    user_id: "u-target",
+                    expected_system_role: "user",
+                    expected_app_admin_ids: [],
+                    app_admin_changes: [{ app_id: "agent", enabled: true }],
+                },
+            ),
+        ).rejects.toThrow("应用没有该宿主权限");
+        agentFixture.host.gateway.close();
+    });
+});

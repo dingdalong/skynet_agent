@@ -3969,10 +3969,11 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         const revokedSession = await openAndRedeem();
         assert.equal(
             (
-                await admin.send("UserManagementSetAppAdminReq", {
+                await admin.send("UserManagementSetPermissionsReq", {
                     user_id: devAlice.userId,
-                    app_id: "echo",
-                    enabled: false,
+                    expected_system_role: "user",
+                    expected_app_admin_ids: ["echo"],
+                    app_admin_changes: [{ app_id: "echo", enabled: false }],
                 })
             ).ret,
             1,
@@ -3995,10 +3996,11 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         // 2) 恢复权限、再开测试会话后彻底下架 echo -> 正式槽+测试槽 K8s 对象全清空、测试会话失效、立项与管理员权限收回
         assert.equal(
             (
-                await admin.send("UserManagementSetAppAdminReq", {
+                await admin.send("UserManagementSetPermissionsReq", {
                     user_id: devAlice.userId,
-                    app_id: "echo",
-                    enabled: true,
+                    expected_system_role: "user",
+                    expected_app_admin_ids: [],
+                    app_admin_changes: [{ app_id: "echo", enabled: true }],
                 })
             ).ret,
             1,

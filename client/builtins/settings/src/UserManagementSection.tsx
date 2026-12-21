@@ -1,14 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+    useCallback,
+    useEffect,
+    useLayoutEffect,
+    useMemo,
+    useRef,
+    useState,
+} from "react";
 import {
     Avatar,
-    Badge,
     Banner,
     Button,
     Card,
     Dialog,
     DialogHeader,
-    Drawer,
-    DrawerHeader,
     EmptyState,
     FormLayout,
     Heading,
@@ -18,14 +22,15 @@ import {
     Layout,
     LayoutContent,
     LayoutFooter,
+    LayoutHeader,
     List,
     ListItem,
-    RadioList,
-    RadioListItem,
     Switch,
     Text,
     TextInput,
+    Token,
     VStack,
+    useToast,
 } from "@astryxdesign/core";
 import {
     ArrowPathIcon,
@@ -36,37 +41,56 @@ import { request } from "@skynet/app-sdk";
 import type { AppSummary, Json, SystemRole } from "@skynet/contracts";
 import {
     buildManageableApplications,
+    classifyPermissionsSaveError,
+    normalizeAppIdSet,
     roleLabel,
-    SYSTEM_ROLE_OPTIONS,
     validateUsername,
+    type PermissionsAccount,
 } from "./presentation";
+import {
+    UserPermissionsPage,
+    type AccountLookupResult,
+} from "./UserPermissionsPage";
 
-type Account = {
-    user_id: string;
-    username: string;
-    system_role: SystemRole;
-    app_admin_ids?: string[];
-};
+const MAX_RECONCILE_PAGES = 50;
 
 export function UserManagementSection({
     role,
     revision,
     apps = [],
+    wide,
+    currentUserId,
+    shellError,
+    snapshotError,
+    leaveRequestNonce,
+    onDismissShellError,
+    onEditingChange,
+    onDirtyChange,
+    onPermissionLost,
 }: {
     role: SystemRole;
     revision?: number;
     apps?: ReadonlyArray<AppSummary>;
+    wide: boolean;
+    currentUserId?: string;
+    shellError?: string;
+    snapshotError?: string;
+    leaveRequestNonce: number;
+    onDismissShellError?: () => void;
+    onEditingChange: (editing: boolean) => void;
+    onDirtyChange: (dirty: boolean) => void;
+    onPermissionLost: (message?: string) => void;
 }) {
-    const [page, setPage] = useState<Account[]>([]);
+    const showToast = useToast();
+    const [page, setPage] = useState<PermissionsAccount[]>([]);
     const [next, setNext] = useState("");
     const [cursors, setCursors] = useState([""]);
-    const [selected, select] = useState("");
-    const [desiredRole, setDesiredRole] = useState<SystemRole>("user");
+    const [editingAccount, setEditingAccount] =
+        useState<PermissionsAccount | null>(null);
     const [creating, setCreating] = useState(false);
     const [username, setUsername] = useState("");
     const [password, setPassword] = useState("");
     const [createError, setCreateError] = useState("");
-    const [drawerError, setDrawerError] = useState("");
     const [createFieldErrors, setCreateFieldErrors] = useState<{
         username?: string;
         password?: string;
@@ -78,15 +102,25 @@ export function UserManagementSection({
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const [feedback, setFeedback] = useState("");
+
+    const rowButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+    const pendingReturnUserIdRef = useRef<string | null>(null);
+    const listScrollRef = useRef<HTMLDivElement>(null);
+    const savedScrollTopRef = useRef(0);
+
     const superAdmin = role === "super_admin";
     const cursor = cursors.at(-1) ?? "";
-    const target = page.find(({ user_id }) => selected === user_id);
-    const targetUserIdRef = useRef(target && !loading ? target.user_id : "");
-    targetUserIdRef.current = target && !loading ? target.user_id : "";
 
     useEffect(() => {
-        setDrawerError("");
-    }, [target?.user_id]);
+        onEditingChange(editingAccount !== null);
+    }, [editingAccount, onEditingChange]);
+
+    useEffect(() => {
+        return () => {
+            onEditingChange(false);
+            onDirtyChange(false);
+        };
+    }, [onEditingChange, onDirtyChange]);
 
     useEffect(() => {
         let current = true;
@@ -100,15 +134,23 @@ export function UserManagementSection({
         ])
             .then(([list, registration]) => {
                 if (!current) return;
-                setPage((list.accounts ?? []) as unknown as Account[]);
+                const accounts = (
+                    (list.accounts ?? []) as unknown as PermissionsAccount[]
+                ).map((item) => ({
+                    ...item,
+                    app_admin_ids: normalizeAppIdSet(item.app_admin_ids),
+                }));
+                setPage(accounts);
                 setNext(String(list.after ?? ""));
                 setRegistrationOpen(registration.enabled === true);
             })
             .catch((reason) => {
                 if (!current) return;
+                const detail =
+                    reason instanceof Error ? reason.message : String(reason);
                 setPage([]);
                 setNext("");
-                setError(String(reason.message ?? reason));
+                setError(detail);
             })
             .finally(() => {
                 if (current) setLoading(false);
@@ -118,10 +160,38 @@ export function UserManagementSection({
         };
     }, [cursor, revision, refresh, superAdmin]);
 
+    useLayoutEffect(() => {
+        if (editingAccount) return;
+        if (listScrollRef.current && savedScrollTopRef.current > 0) {
+            listScrollRef.current.scrollTop = savedScrollTopRef.current;
+        }
+        const targetId = pendingReturnUserIdRef.current;
+        if (!targetId) return;
+        pendingReturnUserIdRef.current = null;
+        rowButtonRefs.current.get(targetId)?.focus({ preventScroll: true });
+    }, [editingAccount, page]);
+
     const applications = useMemo(
         () => buildManageableApplications(page, apps),
         [page, apps],
     );
+
+    const editorApplications = useMemo(
+        () =>
+            buildManageableApplications(
+                editingAccount ? [editingAccount, ...page] : page,
+                apps,
+            ),
+        [editingAccount, page, apps],
+    );
+
+    const usernameCounts = useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const item of page) {
+            counts.set(item.username, (counts.get(item.username) ?? 0) + 1);
+        }
+        return counts;
+    }, [page]);
 
     const visibleAccounts = useMemo(() => {
         const trimmed = query.trim().toLowerCase();
@@ -133,15 +203,68 @@ export function UserManagementSection({
         );
     }, [page, query]);
 
+    const findAccountById = useCallback(
+        async (userId: string): Promise<AccountLookupResult> => {
+            let after = "";
+            const visited = new Set<string>();
+            let truncated = false;
+            try {
+                for (let step = 0; step < MAX_RECONCILE_PAGES; step += 1) {
+                    if (visited.has(after)) break;
+                    visited.add(after);
+                    const list = await request("user-management.list", {
+                        after,
+                    });
+                    const accounts = (list.accounts ??
+                        []) as unknown as PermissionsAccount[];
+                    const found = accounts.find(
+                        (item) => item.user_id === userId,
+                    );
+                    if (found) {
+                        return {
+                            status: "found",
+                            account: {
+                                ...found,
+                                app_admin_ids: normalizeAppIdSet(
+                                    found.app_admin_ids,
+                                ),
+                            },
+                        };
+                    }
+                    const nextCursor = String(list.after ?? "");
+                    if (!nextCursor) break;
+                    if (step === MAX_RECONCILE_PAGES - 1) {
+                        truncated = true;
+                        break;
+                    }
+                    after = nextCursor;
+                }
+                if (truncated) {
+                    return {
+                        status: "error",
+                        message:
+                            "账号列表页数较多，暂未定位到目标账号，请返回用户列表重新打开。",
+                    };
+                }
+                return { status: "not_found" };
+            } catch (reason) {
+                const message =
+                    reason instanceof Error ? reason.message : String(reason);
+                if (classifyPermissionsSaveError(message) === "forbidden") {
+                    return { status: "forbidden", message };
+                }
+                return { status: "error", message };
+            }
+        },
+        [],
+    );
+
     async function change(
         operation: string,
         input: Record<string, Json>,
         message: string,
         done?: () => void,
-        modalError?: {
-            isOpen?: () => boolean;
-            set: (message: string) => void;
-        },
+        modalError?: { set: (message: string) => void },
     ) {
         if (busy || loading) return;
         setBusy(true);
@@ -156,7 +279,7 @@ export function UserManagementSection({
         } catch (reason) {
             const detail =
                 reason instanceof Error ? reason.message : String(reason);
-            if (modalError && (modalError.isOpen?.() ?? true)) {
+            if (modalError) {
                 modalError.set(detail);
             } else {
                 setError(detail);
@@ -181,210 +304,443 @@ export function UserManagementSection({
         setCreateFieldErrors({});
     }
 
-    return (
-        <VStack gap={4} width="100%" aria-busy={loading || busy}>
-            {superAdmin && !loading && (
-                <Card padding={4} width="100%">
-                    <Switch
-                        label="开放公开注册"
-                        description={
-                            registrationOpen
-                                ? "允许新用户自行注册普通账号"
-                                : "关闭后仅管理员可创建账号"
-                        }
-                        labelPosition="start"
-                        labelSpacing="spread"
-                        value={registrationOpen}
-                        isDisabled={busy}
-                        onChange={(enabled) =>
-                            void change(
-                                "setRegistration",
-                                { enabled },
-                                "公开注册设置已更新",
-                            )
-                        }
-                    />
-                </Card>
-            )}
+    function openEditorFor(row: PermissionsAccount) {
+        if (busy) return;
+        savedScrollTopRef.current = listScrollRef.current?.scrollTop ?? 0;
+        setEditingAccount({
+            ...row,
+            app_admin_ids: normalizeAppIdSet(row.app_admin_ids),
+        });
+    }
 
-            <Card padding={4} width="100%">
-                <VStack gap={3} width="100%">
-                    <HStack
-                        wrap="wrap"
-                        hAlign="between"
-                        vAlign="center"
-                        gap={2}
+    const handleCancelEditor = useCallback(
+        (userId: string) => {
+            pendingReturnUserIdRef.current = userId;
+            setEditingAccount(null);
+            onDirtyChange(false);
+        },
+        [onDirtyChange],
+    );
+
+    const handleAccountRefreshed = useCallback((latest: PermissionsAccount) => {
+        setEditingAccount((prev) =>
+            prev && prev.user_id === latest.user_id ? latest : prev,
+        );
+        setPage((prev) =>
+            prev.map((item) =>
+                item.user_id === latest.user_id ? latest : item,
+            ),
+        );
+    }, []);
+
+    const handleSavedEditor = useCallback(
+        (updated: PermissionsAccount, toastBody?: string) => {
+            pendingReturnUserIdRef.current = updated.user_id;
+            setPage((prev) =>
+                prev.map((item) =>
+                    item.user_id === updated.user_id ? updated : item,
+                ),
+            );
+            setEditingAccount(null);
+            onDirtyChange(false);
+            showToast({
+                type: "info",
+                body: toastBody ?? `已更新「${updated.username}」的权限`,
+                uniqueID: "perm-saved",
+                autoHideDuration: 2200,
+            });
+            if (
+                currentUserId &&
+                updated.user_id === currentUserId &&
+                updated.system_role === "user"
+            ) {
+                onPermissionLost();
+                return;
+            }
+            setRefresh((value) => value + 1);
+        },
+        [currentUserId, onDirtyChange, onPermissionLost, showToast],
+    );
+
+    if (editingAccount) {
+        return (
+            <UserPermissionsPage
+                key={editingAccount.user_id}
+                account={editingAccount}
+                viewerRole={role}
+                currentUserId={currentUserId}
+                duplicateUsername={
+                    (usernameCounts.get(editingAccount.username) ?? 0) > 1
+                }
+                applications={editorApplications}
+                wide={wide}
+                leaveRequestNonce={leaveRequestNonce}
+                onDirtyChange={onDirtyChange}
+                onCancel={handleCancelEditor}
+                onSaved={handleSavedEditor}
+                onAccountRefreshed={handleAccountRefreshed}
+                onPermissionLost={onPermissionLost}
+                findAccountById={findAccountById}
+            />
+        );
+    }
+
+    return (
+        <>
+            <Layout
+                height="fill"
+                contentWidth="48rem"
+                header={
+                    <LayoutHeader hasDivider padding={wide ? 5 : 4}>
+                        <HStack
+                            hAlign="between"
+                            vAlign="center"
+                            gap={3}
+                            width="100%"
+                        >
+                            <Heading level={1}>用户管理</Heading>
+                        </HStack>
+                    </LayoutHeader>
+                }
+                content={
+                    <LayoutContent
+                        ref={listScrollRef}
+                        isScrollable
+                        padding={wide ? 5 : 4}
+                        style={{ overscrollBehavior: "contain" }}
                     >
-                        <Heading level={2}>账号列表</Heading>
-                        <HStack gap={1.5} vAlign="center">
-                            <IconButton
-                                label="刷新账号"
-                                tooltip="刷新账号"
-                                variant="ghost"
-                                size="sm"
-                                icon={
-                                    <Icon
-                                        icon={ArrowPathIcon}
-                                        size="sm"
-                                        className={
-                                            loading ? "skynet-spin" : undefined
+                        <VStack
+                            as="section"
+                            data-settings-content
+                            gap={4}
+                            width="100%"
+                            aria-busy={loading || busy}
+                        >
+                            {shellError && (
+                                <Banner
+                                    data-selectable="true"
+                                    status="error"
+                                    title="操作未完成"
+                                    description={shellError}
+                                    onDismiss={onDismissShellError}
+                                />
+                            )}
+                            {snapshotError && (
+                                <Banner
+                                    data-selectable="true"
+                                    status="error"
+                                    title="应用运行时已停止"
+                                    description={snapshotError}
+                                />
+                            )}
+
+                            {superAdmin && !loading && (
+                                <Card padding={4} width="100%">
+                                    <Switch
+                                        label="开放公开注册"
+                                        description={
+                                            registrationOpen
+                                                ? "允许新用户自行注册普通账号"
+                                                : "关闭后仅管理员可创建账号"
+                                        }
+                                        labelPosition="start"
+                                        labelSpacing="spread"
+                                        value={registrationOpen}
+                                        isDisabled={busy}
+                                        onChange={(enabled) =>
+                                            void change(
+                                                "setRegistration",
+                                                { enabled },
+                                                "公开注册设置已更新",
+                                            )
                                         }
                                     />
-                                }
-                                isDisabled={busy || loading}
-                                onClick={() => setRefresh((value) => value + 1)}
-                            />
-                            <Button
-                                label="创建账号"
-                                variant="secondary"
-                                size="sm"
-                                icon={<Icon icon={PlusIcon} size="sm" />}
-                                isDisabled={busy}
-                                onClick={openCreate}
-                            />
-                        </HStack>
-                    </HStack>
+                                </Card>
+                            )}
 
-                    {(page.length > 6 || Boolean(query)) && (
-                        <TextInput
-                            type="search"
-                            enterKeyHint="search"
-                            label="筛选当前页账号"
-                            isLabelHidden
-                            size="sm"
-                            placeholder="搜索用户名或角色…"
-                            startIcon="search"
-                            hasClear
-                            width="100%"
-                            value={query}
-                            onChange={setQuery}
-                        />
-                    )}
-
-                    {error && (
-                        <Banner
-                            data-selectable="true"
-                            status="error"
-                            title="用户管理操作未完成"
-                            description={error}
-                        />
-                    )}
-                    {feedback && (
-                        <Text role="status" size="sm" color="secondary">
-                            {feedback}
-                        </Text>
-                    )}
-                    {loading && (
-                        <Text role="status" size="sm" color="secondary">
-                            正在读取账号…
-                        </Text>
-                    )}
-                    {!loading && !visibleAccounts.length && !error && (
-                        <EmptyState
-                            isCompact
-                            title={
-                                query ? "没有匹配的账号" : "没有可管理的账号"
-                            }
-                            actions={
-                                query ? (
-                                    <Button
-                                        label="清除搜索"
-                                        size="sm"
-                                        variant="secondary"
-                                        onClick={() => setQuery("")}
-                                    />
-                                ) : undefined
-                            }
-                        />
-                    )}
-                    {visibleAccounts.length > 0 && (
-                        <List
-                            aria-label="可管理的账号"
-                            density="compact"
-                            hasDividers
-                            edge="flush"
-                        >
-                            {visibleAccounts.map((row) => (
-                                <ListItem
-                                    key={row.user_id}
-                                    label={row.username}
-                                    startContent={
-                                        <Avatar name={row.username} size={24} />
-                                    }
-                                    description={
-                                        row.system_role === "super_admin"
-                                            ? "全部应用"
-                                            : applications
-                                                  .filter(({ id }) =>
-                                                      row.app_admin_ids?.includes(
-                                                          id,
-                                                      ),
-                                                  )
-                                                  .map(({ name }) => name)
-                                                  .join("、") || "无应用管理"
-                                    }
-                                    endContent={
+                            <Card padding={4} width="100%">
+                                <VStack gap={3} width="100%">
+                                    <HStack
+                                        wrap="wrap"
+                                        hAlign="between"
+                                        vAlign="center"
+                                        gap={2}
+                                    >
+                                        <Heading level={2}>账号列表</Heading>
                                         <HStack gap={1.5} vAlign="center">
-                                            <Badge
-                                                variant="neutral"
-                                                label={roleLabel(
-                                                    row.system_role,
-                                                )}
-                                                style={{ flexShrink: 0 }}
-                                            />
                                             <IconButton
+                                                label="刷新账号"
+                                                tooltip="刷新账号"
                                                 variant="ghost"
                                                 size="sm"
-                                                label={`管理 ${row.username}`}
-                                                tooltip="编辑权限"
                                                 icon={
                                                     <Icon
-                                                        icon={PencilSquareIcon}
+                                                        icon={ArrowPathIcon}
                                                         size="sm"
+                                                        className={
+                                                            loading
+                                                                ? "skynet-spin"
+                                                                : undefined
+                                                        }
                                                     />
                                                 }
                                                 isDisabled={busy || loading}
+                                                onClick={() =>
+                                                    setRefresh(
+                                                        (value) => value + 1,
+                                                    )
+                                                }
+                                            />
+                                            <Button
+                                                label="创建账号"
+                                                variant="secondary"
+                                                size="sm"
+                                                icon={
+                                                    <Icon
+                                                        icon={PlusIcon}
+                                                        size="sm"
+                                                    />
+                                                }
+                                                isDisabled={busy}
+                                                onClick={openCreate}
+                                            />
+                                        </HStack>
+                                    </HStack>
+
+                                    {(page.length > 6 || Boolean(query)) && (
+                                        <TextInput
+                                            type="search"
+                                            enterKeyHint="search"
+                                            label="筛选当前页账号"
+                                            isLabelHidden
+                                            size="sm"
+                                            placeholder="搜索用户名或角色…"
+                                            startIcon="search"
+                                            hasClear
+                                            width="100%"
+                                            value={query}
+                                            onChange={setQuery}
+                                        />
+                                    )}
+
+                                    {error && (
+                                        <Banner
+                                            data-selectable="true"
+                                            status="error"
+                                            title="用户管理操作未完成"
+                                            description={error}
+                                        />
+                                    )}
+                                    {feedback && (
+                                        <Text
+                                            role="status"
+                                            size="sm"
+                                            color="secondary"
+                                        >
+                                            {feedback}
+                                        </Text>
+                                    )}
+                                    {loading && (
+                                        <Text
+                                            role="status"
+                                            size="sm"
+                                            color="secondary"
+                                        >
+                                            正在读取账号…
+                                        </Text>
+                                    )}
+                                    {!loading &&
+                                        !visibleAccounts.length &&
+                                        !error && (
+                                            <EmptyState
+                                                isCompact
+                                                title={
+                                                    query
+                                                        ? "没有匹配的账号"
+                                                        : "没有可管理的账号"
+                                                }
+                                                actions={
+                                                    query ? (
+                                                        <Button
+                                                            label="清除搜索"
+                                                            size="sm"
+                                                            variant="secondary"
+                                                            onClick={() =>
+                                                                setQuery("")
+                                                            }
+                                                        />
+                                                    ) : undefined
+                                                }
+                                            />
+                                        )}
+                                    {visibleAccounts.length > 0 && (
+                                        <List
+                                            aria-label="可管理的账号"
+                                            density="balanced"
+                                            hasDividers
+                                            edge="flush"
+                                        >
+                                            {visibleAccounts.map((row) => {
+                                                const duplicate =
+                                                    (usernameCounts.get(
+                                                        row.username,
+                                                    ) ?? 0) > 1;
+                                                const appSummary =
+                                                    row.system_role ===
+                                                    "super_admin"
+                                                        ? "全部应用管理权限"
+                                                        : applications
+                                                              .filter(
+                                                                  ({ id }) =>
+                                                                      row.app_admin_ids?.includes(
+                                                                          id,
+                                                                      ),
+                                                              )
+                                                              .map(
+                                                                  ({ name }) =>
+                                                                      name,
+                                                              )
+                                                              .join("、") ||
+                                                          "无应用管理权限";
+                                                return (
+                                                    <ListItem
+                                                        key={row.user_id}
+                                                        data-user-row={
+                                                            row.user_id
+                                                        }
+                                                        label={
+                                                            <Text
+                                                                weight="semibold"
+                                                                style={{
+                                                                    overflowWrap:
+                                                                        "anywhere",
+                                                                }}
+                                                            >
+                                                                {row.username}
+                                                            </Text>
+                                                        }
+                                                        startContent={
+                                                            <Avatar
+                                                                name={
+                                                                    row.username
+                                                                }
+                                                                size={32}
+                                                                tooltip={false}
+                                                            />
+                                                        }
+                                                        description={
+                                                            <Text color="secondary">
+                                                                {duplicate
+                                                                    ? `ID: ${row.user_id} · ${appSummary}`
+                                                                    : appSummary}
+                                                            </Text>
+                                                        }
+                                                        endContent={
+                                                            <HStack
+                                                                gap={2}
+                                                                vAlign="center"
+                                                            >
+                                                                <Token
+                                                                    label={roleLabel(
+                                                                        row.system_role,
+                                                                    )}
+                                                                />
+                                                                <Button
+                                                                    ref={(
+                                                                        node,
+                                                                    ) => {
+                                                                        if (
+                                                                            node
+                                                                        ) {
+                                                                            rowButtonRefs.current.set(
+                                                                                row.user_id,
+                                                                                node,
+                                                                            );
+                                                                        } else {
+                                                                            rowButtonRefs.current.delete(
+                                                                                row.user_id,
+                                                                            );
+                                                                        }
+                                                                    }}
+                                                                    data-edit-user={
+                                                                        row.user_id
+                                                                    }
+                                                                    variant="secondary"
+                                                                    size="sm"
+                                                                    label="编辑权限"
+                                                                    aria-label={`编辑 ${row.username} 权限`}
+                                                                    icon={
+                                                                        <Icon
+                                                                            icon={
+                                                                                PencilSquareIcon
+                                                                            }
+                                                                            size="sm"
+                                                                        />
+                                                                    }
+                                                                    isDisabled={
+                                                                        busy ||
+                                                                        loading
+                                                                    }
+                                                                    onClick={(
+                                                                        event,
+                                                                    ) => {
+                                                                        event.stopPropagation();
+                                                                        openEditorFor(
+                                                                            row,
+                                                                        );
+                                                                    }}
+                                                                />
+                                                            </HStack>
+                                                        }
+                                                        onClick={() => {
+                                                            if (busy || loading)
+                                                                return;
+                                                            openEditorFor(row);
+                                                        }}
+                                                    />
+                                                );
+                                            })}
+                                        </List>
+                                    )}
+                                    {(cursor || next) && (
+                                        <HStack gap={2} hAlign="end">
+                                            <Button
+                                                label="上一页"
+                                                variant="secondary"
+                                                size="sm"
+                                                isDisabled={
+                                                    !cursor || loading || busy
+                                                }
                                                 onClick={() => {
-                                                    select(row.user_id);
-                                                    setDesiredRole(
-                                                        row.system_role,
+                                                    setQuery("");
+                                                    setCursors(
+                                                        cursors.slice(0, -1),
                                                     );
                                                 }}
                                             />
+                                            <Button
+                                                label="下一页"
+                                                variant="secondary"
+                                                size="sm"
+                                                isDisabled={
+                                                    !next || loading || busy
+                                                }
+                                                onClick={() => {
+                                                    setQuery("");
+                                                    setCursors([
+                                                        ...cursors,
+                                                        next,
+                                                    ]);
+                                                }}
+                                            />
                                         </HStack>
-                                    }
-                                />
-                            ))}
-                        </List>
-                    )}
-                    {(cursor || next) && (
-                        <HStack gap={2} hAlign="end">
-                            <Button
-                                label="上一页"
-                                variant="secondary"
-                                size="sm"
-                                isDisabled={!cursor || loading || busy}
-                                onClick={() => {
-                                    select("");
-                                    setQuery("");
-                                    setCursors(cursors.slice(0, -1));
-                                }}
-                            />
-                            <Button
-                                label="下一页"
-                                variant="secondary"
-                                size="sm"
-                                isDisabled={!next || loading || busy}
-                                onClick={() => {
-                                    select("");
-                                    setQuery("");
-                                    setCursors([...cursors, next]);
-                                }}
-                            />
-                        </HStack>
-                    )}
-                </VStack>
-            </Card>
+                                    )}
+                                </VStack>
+                            </Card>
+                        </VStack>
+                    </LayoutContent>
+                }
+            />
 
             <Dialog
                 isOpen={creating}
@@ -459,8 +815,8 @@ export function UserManagementSection({
                                     <TextInput
                                         label="用户名"
                                         value={username}
-                                        onChange={(next) => {
-                                            setUsername(next);
+                                        onChange={(nextValue) => {
+                                            setUsername(nextValue);
                                             if (
                                                 createFieldErrors.username ||
                                                 createError
@@ -495,8 +851,8 @@ export function UserManagementSection({
                                         label="初始密码"
                                         type="password"
                                         value={password}
-                                        onChange={(next) => {
-                                            setPassword(next);
+                                        onChange={(nextValue) => {
+                                            setPassword(nextValue);
                                             if (
                                                 createFieldErrors.password ||
                                                 createError
@@ -553,166 +909,6 @@ export function UserManagementSection({
                     }
                 />
             </Dialog>
-
-            <Drawer
-                isOpen={Boolean(target && !loading)}
-                onOpenChange={(open) => {
-                    if (!open && !busy) {
-                        setDrawerError("");
-                        select("");
-                    }
-                }}
-                side="end"
-                width={360}
-                label={target ? `${target.username} 的权限` : "权限编辑"}
-            >
-                {target && (
-                    <Layout
-                        header={
-                            <DrawerHeader
-                                title={`${target.username} 的权限`}
-                                hasDivider
-                                onOpenChange={(open) => {
-                                    if (!open && !busy) {
-                                        setDrawerError("");
-                                        select("");
-                                    }
-                                }}
-                            />
-                        }
-                        content={
-                            <LayoutContent
-                                style={{ overscrollBehavior: "contain" }}
-                            >
-                                <VStack gap={4}>
-                                    {drawerError && (
-                                        <Banner
-                                            data-selectable="true"
-                                            status="error"
-                                            title="权限更新失败"
-                                            description={drawerError}
-                                            onDismiss={() => setDrawerError("")}
-                                        />
-                                    )}
-                                    {superAdmin && (
-                                        <VStack
-                                            as="form"
-                                            gap={3}
-                                            onSubmit={(event) => {
-                                                event.preventDefault();
-                                                setDrawerError("");
-                                                const targetId = target.user_id;
-                                                void change(
-                                                    "setSystemRole",
-                                                    {
-                                                        user_id: targetId,
-                                                        system_role:
-                                                            desiredRole,
-                                                    },
-                                                    "系统角色已更新",
-                                                    undefined,
-                                                    {
-                                                        isOpen: () =>
-                                                            targetUserIdRef.current ===
-                                                            targetId,
-                                                        set: setDrawerError,
-                                                    },
-                                                );
-                                            }}
-                                        >
-                                            <RadioList
-                                                label="系统角色"
-                                                value={desiredRole}
-                                                onChange={(value) =>
-                                                    setDesiredRole(
-                                                        value as SystemRole,
-                                                    )
-                                                }
-                                            >
-                                                {SYSTEM_ROLE_OPTIONS.map(
-                                                    ({ value, label }) => (
-                                                        <RadioListItem
-                                                            key={value}
-                                                            value={value}
-                                                            label={label}
-                                                        />
-                                                    ),
-                                                )}
-                                            </RadioList>
-                                            <Button
-                                                type="submit"
-                                                size="sm"
-                                                label="保存系统角色"
-                                                variant="primary"
-                                                isDisabled={
-                                                    busy ||
-                                                    desiredRole ===
-                                                        target.system_role
-                                                }
-                                            />
-                                        </VStack>
-                                    )}
-                                    {target.system_role === "super_admin" ? (
-                                        <Text size="sm" color="secondary">
-                                            超级管理员自动拥有全部应用管理权限。
-                                        </Text>
-                                    ) : (
-                                        <VStack gap={2}>
-                                            <Heading level={3}>
-                                                应用管理员权限
-                                            </Heading>
-                                            {applications.map(
-                                                ({ id, name }) => {
-                                                    const granted =
-                                                        target.app_admin_ids?.includes(
-                                                            id,
-                                                        ) === true;
-                                                    return (
-                                                        <Switch
-                                                            key={id}
-                                                            label={`${name}管理员`}
-                                                            labelPosition="start"
-                                                            labelSpacing="spread"
-                                                            value={granted}
-                                                            isDisabled={busy}
-                                                            onChange={(
-                                                                enabled,
-                                                            ) => {
-                                                                setDrawerError(
-                                                                    "",
-                                                                );
-                                                                const targetId =
-                                                                    target.user_id;
-                                                                void change(
-                                                                    "setAppAdmin",
-                                                                    {
-                                                                        user_id:
-                                                                            targetId,
-                                                                        app_id: id,
-                                                                        enabled,
-                                                                    },
-                                                                    `${name}授权已更新`,
-                                                                    undefined,
-                                                                    {
-                                                                        isOpen: () =>
-                                                                            targetUserIdRef.current ===
-                                                                            targetId,
-                                                                        set: setDrawerError,
-                                                                    },
-                                                                );
-                                                            }}
-                                                        />
-                                                    );
-                                                },
-                                            )}
-                                        </VStack>
-                                    )}
-                                </VStack>
-                            </LayoutContent>
-                        }
-                    />
-                )}
-            </Drawer>
-        </VStack>
+        </>
     );
 }

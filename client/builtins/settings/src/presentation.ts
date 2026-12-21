@@ -4,6 +4,7 @@ import {
     type AppSnapshot,
     type AppSummary,
     type HostCapabilities,
+    type SystemRole,
     type Wallpaper,
 } from "@skynet/contracts";
 
@@ -36,6 +37,117 @@ export interface OnlineNode {
 export interface ManageableApplication {
     id: string;
     name: string;
+}
+
+export interface PermissionsAccount {
+    user_id: string;
+    username: string;
+    system_role: SystemRole;
+    app_admin_ids?: string[];
+}
+
+export interface PermissionsAppChange {
+    app_id: string;
+    enabled: boolean;
+}
+
+export interface PermissionsSavePayload {
+    user_id: string;
+    expected_system_role: SystemRole;
+    expected_app_admin_ids: string[];
+    system_role?: SystemRole;
+    app_admin_changes: PermissionsAppChange[];
+}
+
+export type PermissionsErrorKind =
+    "conflict" | "uncertain" | "forbidden" | "error";
+
+export function normalizeAppIdSet(ids?: ReadonlyArray<string>): string[] {
+    const seen = new Set<string>();
+    for (const raw of ids ?? []) {
+        const trimmed = raw.trim();
+        if (trimmed) seen.add(trimmed);
+    }
+    return [...seen].sort((a, b) => a.localeCompare(b));
+}
+
+export function sameAppIdSet(
+    left?: ReadonlyArray<string>,
+    right?: ReadonlyArray<string>,
+): boolean {
+    const a = normalizeAppIdSet(left);
+    const b = normalizeAppIdSet(right);
+    return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
+export function buildPermissionsSavePayload(input: {
+    account: PermissionsAccount;
+    canEditRole: boolean;
+    draftRole: SystemRole;
+    draftAppIds: ReadonlyArray<string>;
+    manageableAppIds: ReadonlyArray<string>;
+}): PermissionsSavePayload | null {
+    const baselineRole = input.account.system_role;
+    const baselineApps = normalizeAppIdSet(input.account.app_admin_ids);
+    const baselineSet = new Set(baselineApps);
+    const roleChanged = input.canEditRole && input.draftRole !== baselineRole;
+    const effectiveRole = roleChanged ? input.draftRole : baselineRole;
+    const changes: PermissionsAppChange[] = [];
+    if (effectiveRole !== "super_admin") {
+        const draftSet = new Set(normalizeAppIdSet(input.draftAppIds));
+        const seen = new Set<string>();
+        for (const rawId of input.manageableAppIds) {
+            const appId = rawId.trim();
+            if (!appId || seen.has(appId)) continue;
+            seen.add(appId);
+            const had = baselineSet.has(appId);
+            const want = draftSet.has(appId);
+            if (had !== want) {
+                changes.push({ app_id: appId, enabled: want });
+            }
+        }
+    }
+    if (!roleChanged && changes.length === 0) return null;
+    return {
+        user_id: input.account.user_id,
+        expected_system_role: baselineRole,
+        expected_app_admin_ids: baselineApps,
+        ...(roleChanged ? { system_role: input.draftRole } : {}),
+        app_admin_changes: changes,
+    };
+}
+
+export function accountMatchesPermissionsPayload(
+    account: PermissionsAccount,
+    payload: PermissionsSavePayload,
+): boolean {
+    const expectedRole = payload.system_role ?? payload.expected_system_role;
+    if (account.system_role !== expectedRole) return false;
+    const expectedApps = new Set(
+        normalizeAppIdSet(payload.expected_app_admin_ids),
+    );
+    for (const change of payload.app_admin_changes) {
+        if (change.enabled) expectedApps.add(change.app_id);
+        else expectedApps.delete(change.app_id);
+    }
+    return sameAppIdSet(account.app_admin_ids, [...expectedApps]);
+}
+
+export function classifyPermissionsSaveError(
+    message: string,
+): PermissionsErrorKind {
+    if (message.includes("权限已被他人更新")) return "conflict";
+    if (/待确认|未确认|超时|已断开|已关闭|不可用|已失效/.test(message)) {
+        return "uncertain";
+    }
+    if (
+        /需要系统管理员权限|需要超级管理员权限|账号不可管理|登录会话已过期/.test(
+            message,
+        )
+    ) {
+        return "forbidden";
+    }
+    return "error";
 }
 
 const BUILTIN_MANAGEABLE_APPLICATIONS: ReadonlyArray<ManageableApplication> = [

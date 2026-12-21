@@ -17,6 +17,11 @@ const names = [
     "AppCenterReviewReq",
     "AppCenterOpenTestReq",
     "UserManagementSelfReq",
+    "UserManagementListReq",
+    "UserManagementRegistrationReq",
+    "UserManagementSetRegistrationReq",
+    "UserManagementCreateReq",
+    "UserManagementSetPermissionsReq",
     "AppCenterSetReq",
     "AgentSnapshotReq",
     "AgentModelProviderGetReq",
@@ -250,6 +255,30 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             }
             step();
             sendJson(res, 200, { ok: true });
+            return;
+        }
+        if (path === "/fixture/requests" && req.method === "GET") {
+            const filterName = parsedUrl.searchParams.get("name");
+            const items = filterName
+                ? requests.filter((entry) => entry.name === filterName)
+                : requests;
+            sendJson(res, 200, { count: items.length, items });
+            return;
+        }
+        if (
+            path === "/fixture/push-permissions-changed" &&
+            req.method === "POST"
+        ) {
+            let sent = 0;
+            for (const client of server.clients) {
+                if (client.readyState !== client.OPEN) continue;
+                const role = client._skynetFixtureRole ?? "user";
+                send(client, "UserManagementChangedNtf", 0, {
+                    system_role: role,
+                });
+                sent += 1;
+            }
+            sendJson(res, 200, { ok: true, sent });
             return;
         }
         if (path.startsWith("/apps/")) {
@@ -809,6 +838,53 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         let administrator = false;
         let agentEnabled = true;
         let calendarVersion = 0;
+        let viewerRole = "user";
+        let registrationOpen = true;
+        let conflictInjected = false;
+        let uncertainInjected = false;
+        const fixtureAccounts = [
+            {
+                user_id: "user-permissions-super",
+                username: "permissions-super",
+                system_role: "super_admin",
+                app_admin_ids: ["app-center"],
+            },
+            {
+                user_id: "u-target",
+                username: "skynet-test-user",
+                system_role: "user",
+                app_admin_ids: ["app-center"],
+            },
+            {
+                user_id: "u-ops",
+                username: "ops-admin",
+                system_role: "admin",
+                app_admin_ids: ["agent"],
+            },
+            {
+                user_id: "u-conflict",
+                username: "conflict-user",
+                system_role: "user",
+                app_admin_ids: ["app-center"],
+            },
+            {
+                user_id: "u-uncertain",
+                username: "uncertain-user",
+                system_role: "user",
+                app_admin_ids: [],
+            },
+        ];
+        const normalizeIds = (ids) =>
+            [
+                ...new Set(
+                    (ids ?? []).map((id) => String(id).trim()).filter(Boolean),
+                ),
+            ].sort();
+        const sameIdSet = (left, right) => {
+            const a = normalizeIds(left);
+            const b = normalizeIds(right);
+            return a.length === b.length && a.every((v, idx) => v === b[idx]);
+        };
         const id = randomUUID();
         const snapshot = {
             username: "native-agent",
@@ -833,6 +909,12 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             group.add(socket);
             socket.once("close", () => group.delete(socket));
             administrator = auth.session.username === "app-center-test";
+            if (auth.session.username === "permissions-super") {
+                viewerRole = "super_admin";
+            } else if (auth.session.username === "permissions-admin") {
+                viewerRole = "admin";
+            }
+            socket._skynetFixtureRole = viewerRole;
             snapshot.username = auth.session.username;
             snapshot.user_id = auth.session.userId;
             if (persistChats)
@@ -901,11 +983,222 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 name,
                 connectionId: id,
                 resumed: auth?.session?.resumed === true,
+                ...(name === "UserManagementSetPermissionsReq"
+                    ? {
+                          user_id: request.user_id,
+                          system_role: request.system_role,
+                          app_admin_changes: (
+                              request.app_admin_changes ?? []
+                          ).map((item) => ({
+                              app_id: item.app_id,
+                              enabled: item.enabled,
+                          })),
+                      }
+                    : {}),
             });
             if (name === "UserManagementSelfReq") {
                 send(socket, "UserManagementSelfRes", requestId, {
                     ret: 1,
+                    system_role: viewerRole,
+                });
+                return;
+            }
+            if (name === "UserManagementRegistrationReq") {
+                if (viewerRole !== "super_admin") {
+                    send(socket, "UserManagementRegistrationRes", requestId, {
+                        ret: 2,
+                        error: { message: "需要超级管理员权限" },
+                    });
+                    return;
+                }
+                send(socket, "UserManagementRegistrationRes", requestId, {
+                    ret: 1,
+                    enabled: registrationOpen,
+                });
+                return;
+            }
+            if (name === "UserManagementSetRegistrationReq") {
+                if (viewerRole !== "super_admin") {
+                    send(
+                        socket,
+                        "UserManagementSetRegistrationRes",
+                        requestId,
+                        {
+                            ret: 2,
+                            error: { message: "需要超级管理员权限" },
+                        },
+                    );
+                    return;
+                }
+                registrationOpen = request.enabled === true;
+                send(socket, "UserManagementSetRegistrationRes", requestId, {
+                    ret: 1,
+                    enabled: registrationOpen,
+                });
+                return;
+            }
+            if (name === "UserManagementListReq") {
+                if (viewerRole !== "super_admin" && viewerRole !== "admin") {
+                    send(socket, "UserManagementListRes", requestId, {
+                        ret: 2,
+                        error: { message: "需要系统管理员权限" },
+                    });
+                    return;
+                }
+                const visible =
+                    viewerRole === "super_admin"
+                        ? fixtureAccounts
+                        : fixtureAccounts.filter(
+                              (acc) => acc.system_role === "user",
+                          );
+                send(socket, "UserManagementListRes", requestId, {
+                    ret: 1,
+                    accounts: visible.map((acc) => ({
+                        user_id: acc.user_id,
+                        username: acc.username,
+                        system_role: acc.system_role,
+                        app_admin_ids: normalizeIds(acc.app_admin_ids),
+                    })),
+                    after: "",
+                });
+                return;
+            }
+            if (name === "UserManagementCreateReq") {
+                if (viewerRole !== "super_admin" && viewerRole !== "admin") {
+                    send(socket, "UserManagementCreateRes", requestId, {
+                        ret: 2,
+                        error: { message: "需要系统管理员权限" },
+                    });
+                    return;
+                }
+                const created = {
+                    user_id: "u-" + randomUUID().slice(0, 8),
+                    username: String(request.username ?? "").trim(),
                     system_role: "user",
+                    app_admin_ids: [],
+                };
+                fixtureAccounts.push(created);
+                send(socket, "UserManagementCreateRes", requestId, {
+                    ret: 1,
+                    account: created,
+                });
+                return;
+            }
+            if (name === "UserManagementSetPermissionsReq") {
+                if (viewerRole !== "super_admin" && viewerRole !== "admin") {
+                    send(socket, "UserManagementSetPermissionsRes", requestId, {
+                        ret: 2,
+                        error: { message: "需要系统管理员权限" },
+                    });
+                    return;
+                }
+                const target = fixtureAccounts.find(
+                    (acc) => acc.user_id === request.user_id,
+                );
+                if (!target) {
+                    send(socket, "UserManagementSetPermissionsRes", requestId, {
+                        ret: 2,
+                        error: { message: "目标账号不存在" },
+                    });
+                    return;
+                }
+                if (viewerRole === "admin") {
+                    if (request.role_change === "system_role") {
+                        send(
+                            socket,
+                            "UserManagementSetPermissionsRes",
+                            requestId,
+                            {
+                                ret: 2,
+                                error: { message: "需要超级管理员权限" },
+                            },
+                        );
+                        return;
+                    }
+                    if (target.system_role !== "user") {
+                        send(
+                            socket,
+                            "UserManagementSetPermissionsRes",
+                            requestId,
+                            {
+                                ret: 2,
+                                error: { message: "账号不可管理" },
+                            },
+                        );
+                        return;
+                    }
+                }
+                if (target.user_id === "u-conflict" && !conflictInjected) {
+                    conflictInjected = true;
+                    target.app_admin_ids = ["app-center", "agent"];
+                    send(socket, "UserManagementSetPermissionsRes", requestId, {
+                        ret: 2,
+                        error: {
+                            message:
+                                "权限已被他人更新，请先加载最新权限后再核对保存",
+                        },
+                    });
+                    return;
+                }
+                if (
+                    target.system_role !== request.expected_system_role ||
+                    !sameIdSet(
+                        target.app_admin_ids,
+                        request.expected_app_admin_ids,
+                    )
+                ) {
+                    send(socket, "UserManagementSetPermissionsRes", requestId, {
+                        ret: 2,
+                        error: {
+                            message:
+                                "权限已被他人更新，请先加载最新权限后再核对保存",
+                        },
+                    });
+                    return;
+                }
+                const nextRole =
+                    request.role_change === "system_role"
+                        ? request.system_role
+                        : target.system_role;
+                if (
+                    target.system_role === "super_admin" &&
+                    nextRole !== "super_admin" &&
+                    fixtureAccounts.filter(
+                        (acc) => acc.system_role === "super_admin",
+                    ).length <= 1
+                ) {
+                    send(socket, "UserManagementSetPermissionsRes", requestId, {
+                        ret: 2,
+                        error: { message: "系统至少需要保留一名超级管理员" },
+                    });
+                    return;
+                }
+                const nextApps = new Set(normalizeIds(target.app_admin_ids));
+                for (const change of request.app_admin_changes ?? []) {
+                    if (change.enabled) nextApps.add(change.app_id);
+                    else nextApps.delete(change.app_id);
+                }
+                target.system_role = nextRole;
+                target.app_admin_ids = normalizeIds([...nextApps]);
+                if (target.user_id === "u-uncertain" && !uncertainInjected) {
+                    uncertainInjected = true;
+                    send(socket, "UserManagementSetPermissionsRes", requestId, {
+                        ret: 2,
+                        error: {
+                            message:
+                                "权限保存结果待确认，请刷新核对最新权限后再试",
+                        },
+                    });
+                    return;
+                }
+                send(socket, "UserManagementSetPermissionsRes", requestId, {
+                    ret: 1,
+                    account: {
+                        user_id: target.user_id,
+                        username: target.username,
+                        system_role: target.system_role,
+                        app_admin_ids: [...target.app_admin_ids],
+                    },
                 });
                 return;
             }

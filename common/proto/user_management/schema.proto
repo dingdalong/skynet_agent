@@ -38,25 +38,27 @@ message UserManagementCreateRes {
   UserManagementAccount account = 3;
 }
 
-message UserManagementSetSystemRoleReq {
-  string user_id = 1;
-  string system_role = 2;
-}
-message UserManagementSetSystemRoleRes {
-  int32 ret = 1;
-  ErrorInfo error = 2;
-}
-
-message UserManagementSetAppAdminReq {
-  string user_id = 1;
-  string app_id = 2;
+message UserManagementAppAdminChange {
+  string app_id = 1;
   oneof change {
-    bool enabled = 3;
+    bool enabled = 2;
   }
 }
-message UserManagementSetAppAdminRes {
+
+message UserManagementSetPermissionsReq {
+  string user_id = 1;
+  string expected_system_role = 2;
+  repeated string expected_app_admin_ids = 3;
+  oneof role_change {
+    string system_role = 4;
+  }
+  repeated UserManagementAppAdminChange app_admin_changes = 5;
+}
+
+message UserManagementSetPermissionsRes {
   int32 ret = 1;
   ErrorInfo error = 2;
+  UserManagementAccount account = 3;
 }
 
 message UserManagementRegistrationReq {}

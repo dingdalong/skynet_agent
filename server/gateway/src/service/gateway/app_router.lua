@@ -20,8 +20,7 @@ local PLATFORM_REQUESTS = {
     UserManagementSelfReq = true,
     UserManagementListReq = true,
     UserManagementCreateReq = true,
-    UserManagementSetSystemRoleReq = true,
-    UserManagementSetAppAdminReq = true,
+    UserManagementSetPermissionsReq = true,
     UserManagementRegistrationReq = true,
     UserManagementSetRegistrationReq = true,
 }

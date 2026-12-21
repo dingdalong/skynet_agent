@@ -390,10 +390,11 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
             end
             return orig_call(address, command, ...)
         end
-        local perm_set = store:platform_request(admin.session, "UserManagementSetAppAdminReq", {
+        local perm_set = store:platform_request(admin.session, "UserManagementSetPermissionsReq", {
             user_id = bob.account.user_id,
-            app_id = "agent",
-            enabled = true,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = { { app_id = "agent", enabled = true } },
         })
         assert.are.equal(error_code.call_fail, perm_set.ret)
         assert.is_true(perm_set.error.retryable)
@@ -419,12 +420,14 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
         })
         assert.are.equal(error_code.succ, store:open_connection(bob_login.token).ret)
 
-        local granted = store:platform_request(admin.session, "UserManagementSetAppAdminReq", {
+        local granted = store:platform_request(admin.session, "UserManagementSetPermissionsReq", {
             user_id = created.account.user_id,
-            app_id = "agent",
-            enabled = true,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = { { app_id = "agent", enabled = true } },
         })
         assert.are.equal(error_code.succ, granted.ret)
+        assert.same({ "agent" }, granted.account.app_admin_ids)
         assert.are.equal(1, #perm_pushes)
         assert.are.equal("bob", perm_pushes[1].username)
         assert.same({ "agent" }, store.sessions[bob_login.session].permissions.app_admin_ids)
@@ -484,10 +487,11 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
         assert.is_true(t2.ok)
 
         -- 收回 bob 的 notes 管理员权限：立即踢掉在线测试会话、删除库内会话并作废未兑换票据
-        local revoked = store:platform_request(admin.session, "UserManagementSetAppAdminReq", {
+        local revoked = store:platform_request(admin.session, "UserManagementSetPermissionsReq", {
             user_id = bob.account.user_id,
-            app_id = "notes",
-            enabled = false,
+            expected_system_role = "user",
+            expected_app_admin_ids = { "notes" },
+            app_admin_changes = { { app_id = "notes", enabled = false } },
         })
         assert.are.equal(error_code.succ, revoked.ret)
         assert.is_nil(store.sessions[redeemed.session])
@@ -513,5 +517,218 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
         assert.is_nil(store.sessions[r3.session])
         assert.is_nil(sessions[r3.session])
         assert.is_nil(sessions[r4.session])
+    end)
+
+    it("一次保存权限支持角色与多应用原子提交、基线冲突拦截、越权拒绝与上限校验", function()
+        local super = register_first("super", true)
+        assert.are.equal(error_code.succ, store:open_connection(super.token).ret)
+        local bob = store:platform_request(super.session, "UserManagementCreateReq", {
+            username = "bob",
+            password = "bob-password",
+        })
+        assert.are.equal(error_code.succ, bob.ret)
+        local ops = store:platform_request(super.session, "UserManagementCreateReq", {
+            username = "ops",
+            password = "ops-password",
+        })
+        assert.are.equal(error_code.succ, ops.ret)
+
+        -- 1. 单次请求同时修改系统角色与多个应用授权，仅写入一次数据库且返回最新账号
+        local replace_calls = 0
+        local orig_call = package.loaded.rpc.call
+        package.loaded.rpc.call = function(address, command, ...)
+            if command == "replace_one" then replace_calls = replace_calls + 1 end
+            return orig_call(address, command, ...)
+        end
+        local updated = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = ops.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            system_role = "admin",
+            app_admin_changes = {
+                { app_id = "app-center", enabled = true },
+                { app_id = "agent",      enabled = true },
+            },
+        })
+        assert.are.equal(error_code.succ, updated.ret)
+        assert.are.equal(1, replace_calls)
+        assert.are.equal("admin", updated.account.system_role)
+        assert.same({ "agent", "app-center" }, updated.account.app_admin_ids)
+
+        -- 2. 并发基线冲突：旧基线被拒绝且绝不写库；集合比较忽略数组顺序
+        local conflict = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = ops.account.user_id,
+            expected_system_role = "admin",
+            expected_app_admin_ids = { "agent" },
+            app_admin_changes = { { app_id = "notes", enabled = true } },
+        })
+        assert.are.equal(error_code.fail, conflict.ret)
+        assert.is_truthy(conflict.error.message:find("权限已被他人更新", 1, true))
+        assert.are.equal(1, replace_calls)
+
+        -- 3. 末项无效 / 缺 enabled / 重复 app_id / 超出 128 上限：整批原子拒绝，零部分写入
+        local bad_last = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = {
+                { app_id = "agent",           enabled = true },
+                { app_id = "user-management", enabled = true },
+            },
+        })
+        assert.are.equal(error_code.invalid_param, bad_last.ret)
+        assert.is_nil(accounts.bob.app_admin_ids)
+        assert.are.equal(1, replace_calls)
+
+        local missing_enabled = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = { { app_id = "agent" } },
+        })
+        assert.are.equal(error_code.invalid_param, missing_enabled.ret)
+
+        local dup = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = {
+                { app_id = "agent", enabled = true },
+                { app_id = "agent", enabled = false },
+            },
+        })
+        assert.are.equal(error_code.invalid_param, dup.ret)
+
+        local too_many = {}
+        for i = 1, 129 do
+            too_many[i] = { app_id = "app-" .. i, enabled = true }
+        end
+        local over_limit = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = too_many,
+        })
+        assert.are.equal(error_code.invalid_param, over_limit.ret)
+        assert.are.equal(1, replace_calls)
+
+        -- 4. 边界数量 128 项成功一次写入；非目标变更（未展示的授权）不丢失
+        local exact_changes = {}
+        for i = 1, 128 do
+            exact_changes[i] = { app_id = string.format("app-%03d", i), enabled = true }
+        end
+        local max_ok = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = exact_changes,
+        })
+        assert.are.equal(error_code.succ, max_ok.ret)
+        assert.are.equal(128, #max_ok.account.app_admin_ids)
+        assert.are.equal(2, replace_calls)
+
+        -- 仅收回其中一个，其余 127 项显式授权完整保留
+        local revoke_one = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = max_ok.account.app_admin_ids,
+            app_admin_changes = { { app_id = "app-001", enabled = false } },
+        })
+        assert.are.equal(error_code.succ, revoke_one.ret)
+        assert.are.equal(127, #revoke_one.account.app_admin_ids)
+        assert.are.equal(3, replace_calls)
+
+        -- 5. 升为超管时拒绝夹带应用变更且保留原显式授权；降级时完整保留并允许调整
+        local super_with_apps = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = ops.account.user_id,
+            expected_system_role = "admin",
+            expected_app_admin_ids = { "app-center", "agent" },
+            system_role = "super_admin",
+            app_admin_changes = { { app_id = "agent", enabled = false } },
+        })
+        assert.are.equal(error_code.invalid_param, super_with_apps.ret)
+        assert.are.equal("admin", accounts.ops.system_role)
+
+        local promoted = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = ops.account.user_id,
+            expected_system_role = "admin",
+            expected_app_admin_ids = { "app-center", "agent" },
+            system_role = "super_admin",
+        })
+        assert.are.equal(error_code.succ, promoted.ret)
+        assert.are.equal("super_admin", promoted.account.system_role)
+        assert.same({ "agent", "app-center" }, promoted.account.app_admin_ids)
+
+        -- 6. 降级最后一位超级管理员被拒（先把 ops 降回 admin，再试图降级 super）
+        local demoted_ops = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = ops.account.user_id,
+            expected_system_role = "super_admin",
+            expected_app_admin_ids = { "agent", "app-center" },
+            system_role = "admin",
+        })
+        assert.are.equal(error_code.succ, demoted_ops.ret)
+
+        local last_super = store:platform_request(super.session, "UserManagementSetPermissionsReq", {
+            user_id = super.identity.user_id,
+            expected_system_role = "super_admin",
+            expected_app_admin_ids = {},
+            system_role = "admin",
+        })
+        assert.are.equal(error_code.fail, last_super.ret)
+        assert.are.equal("不能降级最后一位超级管理员", last_super.error.message)
+
+        -- 7. 越权边界：系统管理员不能提交 system_role、不能改非普通用户；普通用户无权访问
+        local ops_login = store:http_auth("login", {
+            username = "ops",
+            password = "ops-password",
+            remember_me = false,
+        })
+        assert.are.equal(error_code.succ, store:open_connection(ops_login.token).ret)
+        local admin_role_denied = store:platform_request(ops_login.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = revoke_one.account.app_admin_ids,
+            system_role = "admin",
+        })
+        assert.are.equal(error_code.fail, admin_role_denied.ret)
+        assert.are.equal("需要超级管理员权限", admin_role_denied.error.message)
+
+        local admin_target_super = store:platform_request(ops_login.session, "UserManagementSetPermissionsReq", {
+            user_id = super.identity.user_id,
+            expected_system_role = "super_admin",
+            expected_app_admin_ids = {},
+            app_admin_changes = { { app_id = "agent", enabled = true } },
+        })
+        assert.are.equal(error_code.fail, admin_target_super.ret)
+        assert.are.equal("账号不可管理", admin_target_super.error.message)
+
+        local bob_login = store:http_auth("login", {
+            username = "bob",
+            password = "bob-password",
+            remember_me = false,
+        })
+        assert.are.equal(error_code.succ, store:open_connection(bob_login.token).ret)
+        local user_denied = store:platform_request(bob_login.session, "UserManagementSetPermissionsReq", {
+            user_id = bob.account.user_id,
+            expected_system_role = "user",
+            expected_app_admin_ids = revoke_one.account.app_admin_ids,
+            app_admin_changes = { { app_id = "agent", enabled = true } },
+        })
+        assert.are.equal(error_code.fail, user_denied.ret)
+        assert.are.equal("需要系统管理员权限", user_denied.error.message)
+
+        -- 8. 旧双入口已移除，调用直接被拒绝
+        local legacy_role = store:platform_request(super.session, "UserManagementSetSystemRoleReq", {
+            user_id = bob.account.user_id,
+            system_role = "admin",
+        })
+        assert.are_not.equal(error_code.succ, legacy_role.ret)
+        local legacy_app = store:platform_request(super.session, "UserManagementSetAppAdminReq", {
+            user_id = bob.account.user_id,
+            app_id = "agent",
+            enabled = true,
+        })
+        assert.are_not.equal(error_code.succ, legacy_app.ret)
+        package.loaded.rpc.call = orig_call
     end)
 end)

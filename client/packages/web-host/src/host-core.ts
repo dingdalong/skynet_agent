@@ -1208,8 +1208,7 @@ export class HostCore {
                 };
             case "user-management.list":
             case "user-management.create":
-            case "user-management.setSystemRole":
-            case "user-management.setAppAdmin":
+            case "user-management.setPermissions":
             case "user-management.registration":
             case "user-management.setRegistration": {
                 this.requireApp(actor, "settings");

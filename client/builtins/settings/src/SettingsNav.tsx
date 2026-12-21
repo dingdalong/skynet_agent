@@ -348,10 +348,7 @@ export function SettingsSideNav({
                     </VStack>
                 ) : undefined
             }
-            collapsible={{
-                hasButton: true,
-                buttonLabel: isCollapsed ? "展开设置导航" : "收起设置导航",
-            }}
+            collapsible={{ hasButton: false }}
             resizable={{
                 defaultWidth: 236,
                 minWidth: 204,

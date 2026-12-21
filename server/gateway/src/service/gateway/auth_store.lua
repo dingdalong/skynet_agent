@@ -26,6 +26,7 @@ local RESUME_RATE_LIMIT = 1200
 local FAILURE_TICKS = 60 * 100
 local ROLES = { user = true, admin = true, super_admin = true }
 local APPS = { ["app-center"] = true }
+local MAX_PERMISSION_APPS = 128
 
 ---@class gateway.OnlineSession
 ---@field id string 会话标识（不作为外部密钥传递）
@@ -862,6 +863,43 @@ function AuthStore:http_auth(action, args)
     return self:_enqueue_auth(self._password_login, name, payload)
 end
 
+local function valid_manageable_app(app_id)
+    return type(app_id) == "string"
+        and (APPS[app_id] or (Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id)))
+end
+
+local function normalize_app_set(list, label)
+    if list == nil then return {} end
+    if type(list) ~= "table" then
+        return nil, failure(label .. "格式无效", error_code.invalid_param)
+    end
+    if #list > MAX_PERMISSION_APPS then
+        return nil, failure(label .. "数量超过单次上限（" .. MAX_PERMISSION_APPS .. "）", error_code.invalid_param)
+    end
+    local seen = {}
+    local sorted = {}
+    for index, app_id in ipairs(list) do
+        if not valid_manageable_app(app_id) then
+            return nil, failure("应用权限项无效：" .. tostring(app_id), error_code.invalid_param)
+        end
+        if seen[app_id] then
+            return nil, failure("应用权限项重复：" .. app_id, error_code.invalid_param)
+        end
+        seen[app_id] = true
+        sorted[index] = app_id
+    end
+    table.sort(sorted)
+    return sorted
+end
+
+local function same_string_list(left, right)
+    if #left ~= #right then return false end
+    for index = 1, #left do
+        if left[index] ~= right[index] then return false end
+    end
+    return true
+end
+
 local function apply_role(target, role)
     if not ROLES[role] then return failure("系统角色无效", error_code.invalid_param) end
     if target.system_role == "super_admin" and role ~= "super_admin" then
@@ -872,7 +910,7 @@ local function apply_role(target, role)
 end
 
 local function apply_app(target, app_id, enabled)
-    if not APPS[app_id] and not (Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id)) then
+    if not valid_manageable_app(app_id) then
         return failure("此应用未开放管理员授权", error_code.invalid_param)
     end
     if type(enabled) ~= "boolean" then return failure("请选择授予或收回权限", error_code.invalid_param) end
@@ -1077,6 +1115,98 @@ function AuthStore:_sync_permissions(doc)
     self.gateway:apply_permissions(doc._id, updated)
 end
 
+function AuthStore:_set_permissions(actor, args)
+    local super = actor.system_role == "super_admin"
+    if type(args) ~= "table" or type(args.user_id) ~= "string" or args.user_id == "" then
+        return failure("缺少目标用户标识", error_code.invalid_param)
+    end
+    if not ROLES[args.expected_system_role] then
+        return failure("缺少或无效的原系统角色基线", error_code.invalid_param)
+    end
+    local expected_apps, baseline_err = normalize_app_set(args.expected_app_admin_ids, "原应用授权基线")
+    if baseline_err then return baseline_err end
+
+    local has_role_change = args.system_role ~= nil
+    if has_role_change then
+        if not super then return failure("需要超级管理员权限") end
+        if not ROLES[args.system_role] then return failure("系统角色无效", error_code.invalid_param) end
+    end
+
+    local raw_changes = args.app_admin_changes
+    if raw_changes ~= nil and type(raw_changes) ~= "table" then
+        return failure("应用授权变更格式无效", error_code.invalid_param)
+    end
+    raw_changes = raw_changes or {}
+    if #raw_changes > MAX_PERMISSION_APPS then
+        return failure("应用授权变更数量超过单次上限（" .. MAX_PERMISSION_APPS .. "）", error_code.invalid_param)
+    end
+    local seen_changes = {}
+    for _, item in ipairs(raw_changes) do
+        if type(item) ~= "table" or not valid_manageable_app(item.app_id) then
+            return failure("此应用未开放管理员授权", error_code.invalid_param)
+        end
+        if seen_changes[item.app_id] then
+            return failure("应用授权变更包含重复项：" .. item.app_id, error_code.invalid_param)
+        end
+        if type(item.enabled) ~= "boolean" then
+            return failure("请选择授予或收回权限", error_code.invalid_param)
+        end
+        seen_changes[item.app_id] = true
+    end
+    if not has_role_change and #raw_changes == 0 then
+        return failure("未提交任何权限变更", error_code.invalid_param)
+    end
+
+    local target = db("find_one", ACCOUNT, { user_id = args.user_id })
+    if not target or not ROLES[target.system_role] or (not super and target.system_role ~= "user") then
+        return failure("账号不可管理")
+    end
+
+    local current_apps = target.app_admin_ids and table.copy(target.app_admin_ids) or {}
+    table.sort(current_apps)
+    if target.system_role ~= args.expected_system_role or not same_string_list(current_apps, expected_apps) then
+        log.info("gateway.auth", "set_permissions", "actor=%s user_id=%s result=conflict", actor.user_id, target.user_id)
+        return failure("权限已被他人更新，请先加载最新权限后再核对保存")
+    end
+
+    local candidate = table.deep_copy(target)
+    if has_role_change then
+        local err = apply_role(candidate, args.system_role)
+        if err then return err end
+    end
+    if #raw_changes > 0 then
+        if candidate.system_role == "super_admin" then
+            return failure("超级管理员默认拥有全部应用管理权限，无需单独调整应用授权", error_code.invalid_param)
+        end
+        for _, item in ipairs(raw_changes) do
+            local err = apply_app(candidate, item.app_id, item.enabled)
+            if err then return err end
+        end
+    end
+    local next_apps = candidate.app_admin_ids or {}
+    if candidate.system_role == target.system_role and same_string_list(current_apps, next_apps) then
+        return failure("权限未发生变化", error_code.invalid_param)
+    end
+
+    local ok, written = pcall(db, "replace_one", ACCOUNT, { _id = candidate._id }, candidate)
+    if not ok or written ~= 1 then
+        self.dirty_permissions[candidate._id] = true
+        local read_ok, fresh = pcall(db, "find_one", ACCOUNT, { _id = candidate._id })
+        if read_ok and fresh then
+            self:_sync_permissions(fresh)
+            self.dirty_permissions[candidate._id] = nil
+        end
+        log.info("gateway.auth", "set_permissions", "actor=%s user_id=%s result=uncertain", actor.user_id,
+            candidate.user_id)
+        return failure("权限保存结果待确认，请刷新核对最新权限后再试", error_code.call_fail, true)
+    end
+    self.dirty_permissions[candidate._id] = nil
+    self:_sync_permissions(candidate)
+    log.info("gateway.auth", "set_permissions", "actor=%s user_id=%s role=%s->%s app_changes=%d result=ok",
+        actor.user_id, candidate.user_id, target.system_role, candidate.system_role, #raw_changes)
+    return { ret = error_code.succ, account = account(candidate) }
+end
+
 function AuthStore:_manage(actor, name, args)
     local super = actor.system_role == "super_admin"
     if name == "UserManagementCreateReq" then
@@ -1103,33 +1233,10 @@ function AuthStore:_manage(actor, name, args)
         log.info("gateway.auth", "registration", "actor=%s enabled=%s", actor.user_id, tostring(args.enabled == true))
         return { ret = error_code.succ }
     end
-    if name ~= "UserManagementSetSystemRoleReq" and name ~= "UserManagementSetAppAdminReq" then
-        return failure("需要超级管理员权限")
+    if name == "UserManagementSetPermissionsReq" then
+        return self:_set_permissions(actor, args)
     end
-    if name == "UserManagementSetSystemRoleReq" and not super then return failure("需要超级管理员权限") end
-    local target = db("find_one", ACCOUNT, { user_id = args.user_id })
-    if not target or (not super and target.system_role ~= "user") then return failure("账号不可管理") end
-    local err
-    if name == "UserManagementSetSystemRoleReq" then
-        err = apply_role(target, args.system_role)
-    else
-        err = apply_app(target, args.app_id, args.enabled)
-    end
-    if err then return err end
-    local ok, written = pcall(db, "replace_one", ACCOUNT, { _id = target._id }, target)
-    if not ok or written ~= 1 then
-        self.dirty_permissions[target._id] = true
-        local read_ok, fresh = pcall(db, "find_one", ACCOUNT, { _id = target._id })
-        if read_ok and fresh then
-            self:_sync_permissions(fresh)
-            self.dirty_permissions[target._id] = nil
-        end
-        return failure("权限修改结果未确认，请刷新后重试", error_code.call_fail, true)
-    end
-    self.dirty_permissions[target._id] = nil
-    self:_sync_permissions(target)
-    log.info("gateway.auth", "permission", "actor=%s user_id=%s request=%s", actor.user_id, target.user_id, name)
-    return { ret = error_code.succ }
+    return failure("需要超级管理员权限")
 end
 
 function AuthStore:_platform(session_id, name, args)

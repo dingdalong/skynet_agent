@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+    AlertDialog,
     AppShell,
     Banner,
     Card,
@@ -63,6 +64,10 @@ function Settings() {
     const [error, setError] = useState("");
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
+    const [permissionsEditing, setPermissionsEditing] = useState(false);
+    const [permissionsDirty, setPermissionsDirty] = useState(false);
+    const [pendingSection, setPendingSection] = useState<Section | null>(null);
+    const [usersLeaveNonce, setUsersLeaveNonce] = useState(0);
 
     const role = snapshot?.systemRole ?? "user";
     const canManageUsers = role === "admin" || role === "super_admin";
@@ -80,6 +85,14 @@ function Settings() {
     const failedAppCount =
         snapshot?.apps.filter((item) => item.status === "failed").length ?? 0;
 
+    useEffect(() => {
+        if (section !== "users" || !canManageUsers) {
+            setPermissionsEditing(false);
+            setPermissionsDirty(false);
+            setPendingSection(null);
+        }
+    }, [section, canManageUsers]);
+
     const run = useCallback(async (operation: () => Promise<unknown>) => {
         setError("");
         try {
@@ -93,10 +106,33 @@ function Settings() {
 
     const navigate = useCallback(
         (next: Section) => {
-            if (next === section) return;
+            if (next === section) {
+                if (section === "users" && permissionsEditing) {
+                    setUsersLeaveNonce((value) => value + 1);
+                }
+                return;
+            }
+            if (section === "users" && permissionsDirty) {
+                setPendingSection(next);
+                return;
+            }
             void run(() => app.command("navigate", { section: next }));
         },
-        [run, section],
+        [permissionsDirty, permissionsEditing, run, section],
+    );
+
+    const handlePermissionLost = useCallback(
+        (message?: string) => {
+            setPermissionsDirty(false);
+            setPermissionsEditing(false);
+            setPendingSection(null);
+            void run(() =>
+                app.command("navigate", { section: "appearance" }),
+            ).then(() => {
+                if (message) setError(message);
+            });
+        },
+        [run],
     );
 
     const requestLogout = useCallback(() => {
@@ -149,112 +185,124 @@ function Settings() {
                     ) : undefined
                 }
             >
-                <Layout
-                    height="fill"
-                    contentWidth="48rem"
-                    header={
-                        <LayoutHeader hasDivider padding={wide ? 5 : 4}>
-                            <HStack
-                                hAlign="between"
-                                vAlign="center"
-                                gap={3}
-                                width="100%"
+                {section === "users" &&
+                canManageUsers &&
+                preferences &&
+                snapshot ? (
+                    <UserManagementSection
+                        role={role}
+                        revision={snapshot.permissionsRevision}
+                        apps={snapshot.apps}
+                        wide={wide}
+                        currentUserId={snapshot.user?.userId}
+                        shellError={error}
+                        snapshotError={snapshot.error ?? undefined}
+                        leaveRequestNonce={usersLeaveNonce}
+                        onDismissShellError={() => setError("")}
+                        onEditingChange={setPermissionsEditing}
+                        onDirtyChange={setPermissionsDirty}
+                        onPermissionLost={handlePermissionLost}
+                    />
+                ) : (
+                    <Layout
+                        height="fill"
+                        contentWidth="48rem"
+                        header={
+                            <LayoutHeader hasDivider padding={wide ? 5 : 4}>
+                                <HStack
+                                    hAlign="between"
+                                    vAlign="center"
+                                    gap={3}
+                                    width="100%"
+                                >
+                                    <Heading level={1}>
+                                        {currentSection.label}
+                                    </Heading>
+                                </HStack>
+                            </LayoutHeader>
+                        }
+                        content={
+                            <LayoutContent
+                                isScrollable
+                                padding={wide ? 5 : 4}
+                                style={{ overscrollBehavior: "contain" }}
                             >
-                                <Heading level={1}>
-                                    {currentSection.label}
-                                </Heading>
-                            </HStack>
-                        </LayoutHeader>
-                    }
-                    content={
-                        <LayoutContent
-                            isScrollable
-                            padding={wide ? 5 : 4}
-                            style={{ overscrollBehavior: "contain" }}
-                        >
-                            <VStack
-                                as="section"
-                                data-settings-content
-                                gap={4}
-                                width="100%"
-                            >
-                                {error && (
-                                    <Banner
-                                        data-selectable="true"
-                                        status="error"
-                                        title="操作未完成"
-                                        description={error}
-                                        onDismiss={() => setError("")}
-                                    />
-                                )}
-                                {snapshot?.error && (
-                                    <Banner
-                                        data-selectable="true"
-                                        status="error"
-                                        title="应用运行时已停止"
-                                        description={snapshot.error}
-                                    />
-                                )}
+                                <VStack
+                                    as="section"
+                                    data-settings-content
+                                    gap={4}
+                                    width="100%"
+                                >
+                                    {error && (
+                                        <Banner
+                                            data-selectable="true"
+                                            status="error"
+                                            title="操作未完成"
+                                            description={error}
+                                            onDismiss={() => setError("")}
+                                        />
+                                    )}
+                                    {snapshot?.error && (
+                                        <Banner
+                                            data-selectable="true"
+                                            status="error"
+                                            title="应用运行时已停止"
+                                            description={snapshot.error}
+                                        />
+                                    )}
 
-                                {!preferences || !snapshot ? (
-                                    <LoadingSkeleton />
-                                ) : (
-                                    <>
-                                        {section === "appearance" && (
-                                            <AppearanceSection
-                                                preferences={preferences}
-                                                compact={compact}
-                                                onChangeAppearance={(
-                                                    appearance,
-                                                ) =>
-                                                    void run(() =>
-                                                        app.setPreferences({
-                                                            appearance,
-                                                        }),
-                                                    )
-                                                }
-                                                onChangeWallpaper={(
-                                                    wallpaper,
-                                                ) =>
-                                                    void run(() =>
-                                                        app.setPreferences({
-                                                            wallpaper,
-                                                        }),
-                                                    )
-                                                }
-                                                onChangeReduceMotion={(
-                                                    reduceMotion,
-                                                ) =>
-                                                    void run(() =>
-                                                        app.setPreferences({
-                                                            reduceMotion,
-                                                        }),
-                                                    )
-                                                }
-                                            />
-                                        )}
-                                        {section === "apps" && (
-                                            <AppsSection apps={snapshot.apps} />
-                                        )}
-                                        {section === "users" &&
-                                            canManageUsers && (
-                                                <UserManagementSection
-                                                    role={role}
-                                                    revision={
-                                                        snapshot.permissionsRevision
+                                    {!preferences || !snapshot ? (
+                                        <LoadingSkeleton />
+                                    ) : (
+                                        <>
+                                            {section === "appearance" && (
+                                                <AppearanceSection
+                                                    preferences={preferences}
+                                                    compact={compact}
+                                                    onChangeAppearance={(
+                                                        appearance,
+                                                    ) =>
+                                                        void run(() =>
+                                                            app.setPreferences({
+                                                                appearance,
+                                                            }),
+                                                        )
                                                     }
+                                                    onChangeWallpaper={(
+                                                        wallpaper,
+                                                    ) =>
+                                                        void run(() =>
+                                                            app.setPreferences({
+                                                                wallpaper,
+                                                            }),
+                                                        )
+                                                    }
+                                                    onChangeReduceMotion={(
+                                                        reduceMotion,
+                                                    ) =>
+                                                        void run(() =>
+                                                            app.setPreferences({
+                                                                reduceMotion,
+                                                            }),
+                                                        )
+                                                    }
+                                                />
+                                            )}
+                                            {section === "apps" && (
+                                                <AppsSection
                                                     apps={snapshot.apps}
                                                 />
                                             )}
-                                        {section === "about" && (
-                                            <About snapshot={snapshot} />
-                                        )}
-                                    </>
-                                )}
-                            </VStack>
-                        </LayoutContent>
-                    }
-                />
+                                            {section === "about" && (
+                                                <About snapshot={snapshot} />
+                                            )}
+                                        </>
+                                    )}
+                                </VStack>
+                            </LayoutContent>
+                        }
+                    />
+                )}
             </AppShell>
             {!wide && (
                 <SettingsDrawer
@@ -268,6 +316,28 @@ function Settings() {
                     snapshot={snapshot}
                 />
             )}
+            <AlertDialog
+                isOpen={pendingSection !== null}
+                onOpenChange={(open) => {
+                    if (!open) setPendingSection(null);
+                }}
+                title="放弃尚未保存的权限修改？"
+                description="切换设置页面将丢弃本次编辑草稿，不会向服务器提交任何变更。"
+                actionLabel="放弃修改"
+                actionVariant="destructive"
+                cancelLabel="继续编辑"
+                onAction={() => {
+                    const next = pendingSection;
+                    setPendingSection(null);
+                    setPermissionsDirty(false);
+                    setPermissionsEditing(false);
+                    if (next) {
+                        void run(() =>
+                            app.command("navigate", { section: next }),
+                        );
+                    }
+                }}
+            />
         </>
     );
 }

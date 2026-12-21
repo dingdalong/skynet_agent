@@ -1530,6 +1530,316 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(agent.presentations[0]["dark"] as? Bool, true)
     }
 
+    func testSettingsPermissionsEditorSingleSaveConflictAndFocus() async throws {
+        _ = NSApplication.shared
+        let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let client = native.deletingLastPathComponent()
+        let gatewayURL = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
+        let data = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "skynet-webkit-\(UUID().uuidString)")
+        let core = try HostCore(
+            dataRoot: data, builtins: client.appendingPathComponent("dist/builtins"),
+            launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
+            executable: testRuntimeExecutable(native: native),
+            credentials: InMemoryCredentialStore())
+        _ = try await login(core, url: gatewayURL, username: "permissions-super")
+        let settingsEntry = try XCTUnwrap(core.appCatalog.entries["settings"])
+        let agentEntry = try XCTUnwrap(core.appCatalog.entries["agent"])
+        let harness = WebHarness(core: core, entry: settingsEntry)
+        defer {
+            harness.close()
+            core.shutdown()
+            try? FileManager.default.removeItem(at: data)
+        }
+
+        // 1. Apple HostCore boundary: non-settings app cannot call setPermissions, and legacy actions are rejected.
+        let agentLease = core.attach(appId: agentEntry.manifest.id) { _ in }
+        defer { core.detach(agentLease) }
+        do {
+            _ = try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<[String: Any], Error>) in
+                core.request(
+                    lease: agentLease,
+                    kind: "user-management.setPermissions",
+                    input: [
+                        "user_id": "u-target",
+                        "expected_system_role": "user",
+                        "expected_app_admin_ids": ["app-center"],
+                        "app_admin_changes": [["app_id": "agent", "enabled": true]],
+                    ]
+                ) { result in
+                    continuation.resume(with: result)
+                }
+            }
+            XCTFail("Expected non-settings app to be rejected from user-management.setPermissions")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("需要内置设置应用"))
+        }
+
+        let settingsLease = core.attach(appId: settingsEntry.manifest.id) { _ in }
+        defer { core.detach(settingsLease) }
+        for legacyKind in ["user-management.setSystemRole", "user-management.setAppAdmin"] {
+            do {
+                _ = try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<[String: Any], Error>) in
+                    core.request(lease: settingsLease, kind: legacyKind, input: ["user_id": "u-target"]) {
+                        result in
+                        continuation.resume(with: result)
+                    }
+                }
+                XCTFail("Expected removed action \(legacyKind) to be rejected")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("Unsupported bridge operation"))
+            }
+        }
+
+        func fetchFixtureRequests(_ name: String) async throws -> (Int, [[String: Any]]) {
+            let url = try XCTUnwrap(URL(string: "\(gatewayURL)/fixture/requests?name=\(name)"))
+            let (raw, response) = try await URLSession.shared.data(from: url)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+            let count = json["count"] as? Int ?? 0
+            let items = json["items"] as? [[String: Any]] ?? []
+            return (count, items)
+        }
+
+        func pushPermissionsChanged() async throws {
+            let url = try XCTUnwrap(URL(string: "\(gatewayURL)/fixture/push-permissions-changed"))
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            let (_, response) = try await URLSession.shared.data(for: req)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        }
+
+        try await harness.until("document.body.innerText.includes('外观与显示')")
+        try await harness.until("document.body.innerText.includes('用户管理')")
+        try await harness.click("用户管理")
+        try await harness.until(
+            "document.querySelector('[data-user-row=\"u-target\"]') !== null && document.querySelector('[data-user-row=\"u-ops\"]') !== null"
+        )
+
+        let (writesBefore, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
+
+        // 2. Open ops-admin: verify super_admin hides app list, downgrade restores explicit grants, cancel emits 0 writes & 0 toast & restores exact user_id focus.
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-edit-user=\"u-ops\"]')?.click()")
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor=\"true\"][data-target-user=\"u-ops\"]') !== null"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('input[type=\"radio\"][value=\"super_admin\"]')?.click()")
+        try await harness.until(
+            "document.querySelector('[data-super-admin-note=\"true\"]')?.textContent.includes('超级管理员拥有所有应用的管理权限') === true && document.querySelector('[data-app-permissions-group]') === null"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('input[type=\"radio\"][value=\"admin\"]')?.click()")
+        try await harness.until(
+            """
+            (()=>{
+                const group=document.querySelector('[data-app-permissions-group]');
+                if(!group)return false;
+                const label=Array.from(group.querySelectorAll('label')).find(l=>l.textContent.includes('Agent'));
+                const agent=label?.htmlFor ? document.getElementById(label.htmlFor) : null;
+                return agent?.checked === true;
+            })()
+            """)
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (()=>{
+                const group=document.querySelector('[data-app-permissions-group]');
+                const label=Array.from(group.querySelectorAll('label')).find(l=>l.textContent.includes('应用中心'));
+                if(label?.htmlFor) document.getElementById(label.htmlFor)?.click();
+            })()
+            """)
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor=\"true\"]')?.dataset.dirty === 'true'")
+        let (writesWhileEditing, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
+        XCTAssertEqual(writesWhileEditing, writesBefore)
+
+        try await harness.click("取消")
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor]') === null && document.querySelector('[data-edit-user=\"u-ops\"]') !== null"
+        )
+        let cancelCheck =
+            try await harness.web.evaluateJavaScript(
+                """
+                ({
+                    activeEditUser: document.activeElement?.getAttribute('data-edit-user') ?? null,
+                    toastCount: document.querySelectorAll('[data-toast-id]').length
+                })
+                """) as? [String: Any]
+        XCTAssertEqual(cancelCheck?["activeEditUser"] as? String, "u-ops")
+        XCTAssertEqual(cancelCheck?["toastCount"] as? Int, 0)
+        let (writesAfterCancel, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
+        XCTAssertEqual(writesAfterCancel, writesBefore)
+
+        // 3. Open skynet-test-user: verify 0px radio/checkbox left alignment, background refresh preserves draft, single Save sends role + explicit false + true.
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-edit-user=\"u-target\"]')?.click()")
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor=\"true\"][data-target-user=\"u-target\"]') !== null"
+        )
+        let leftDelta =
+            try await harness.web.evaluateJavaScript(
+                """
+                (()=>{
+                    const radio=document.querySelector('input[type=\"radio\"]')?.parentElement;
+                    const cb=document.querySelector('[data-app-permissions-group] input[type=\"checkbox\"]')?.parentElement;
+                    if(!radio||!cb)return 999;
+                    return Math.abs(radio.getBoundingClientRect().left - cb.getBoundingClientRect().left);
+                })()
+                """) as? Double
+        XCTAssertLessThanOrEqual(leftDelta ?? 999, 1.5)
+
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (()=>{
+                document.querySelector('input[type=\"radio\"][value=\"admin\"]')?.click();
+                const group=document.querySelector('[data-app-permissions-group]');
+                const labels=Array.from(group.querySelectorAll('label'));
+                const ac=labels.find(l=>l.textContent.includes('应用中心'));
+                const ag=labels.find(l=>l.textContent.includes('Agent'));
+                if(ac?.htmlFor) document.getElementById(ac.htmlFor)?.click();
+                if(ag?.htmlFor) document.getElementById(ag.htmlFor)?.click();
+            })()
+            """)
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor=\"true\"]')?.dataset.dirty === 'true'")
+
+        // Trigger a real background UserManagementChangedNtf refresh while editor is open with unsaved draft.
+        let (listsBeforePush, _) = try await fetchFixtureRequests("UserManagementListReq")
+        try await pushPermissionsChanged()
+        for _ in 0..<50 {
+            let (listsNow, _) = try await fetchFixtureRequests("UserManagementListReq")
+            if listsNow > listsBeforePush { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let (listsAfterPush, _) = try await fetchFixtureRequests("UserManagementListReq")
+        XCTAssertGreaterThan(listsAfterPush, listsBeforePush)
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor=\"true\"][data-target-user=\"u-target\"][data-dirty=\"true\"]') !== null"
+        )
+
+        try await harness.click("保存")
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor]') === null && document.querySelector('[data-user-row=\"u-target\"]')?.innerText.includes('系统管理员') === true && document.querySelector('[data-user-row=\"u-target\"]')?.innerText.includes('Agent') === true"
+        )
+        let focusAfterSave =
+            try await harness.web.evaluateJavaScript(
+                "document.activeElement?.getAttribute('data-edit-user') ?? null") as? String
+        XCTAssertEqual(focusAfterSave, "u-target")
+
+        let (writesAfterSave, saveItems) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
+        XCTAssertEqual(writesAfterSave, writesBefore + 1)
+        let savedReq = try XCTUnwrap(saveItems.last)
+        XCTAssertEqual(savedReq["user_id"] as? String, "u-target")
+        XCTAssertEqual(savedReq["system_role"] as? String, "admin")
+        let savedChanges = savedReq["app_admin_changes"] as? [[String: Any]] ?? []
+        XCTAssertTrue(
+            savedChanges.contains {
+                ($0["app_id"] as? String) == "app-center" && ($0["enabled"] as? Bool) == false
+            })
+        XCTAssertTrue(
+            savedChanges.contains { ($0["app_id"] as? String) == "agent" && ($0["enabled"] as? Bool) == true }
+        )
+
+        // 4. Short window 375x380 concurrent conflict: disables Save, scrolls alert automatically into view, reload latest & retry succeeds.
+        harness.web.setFrameSize(NSSize(width: 375, height: 380))
+        try await harness.until("innerWidth === 375 && innerHeight === 380")
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-edit-user=\"u-conflict\"]')?.click()")
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor=\"true\"][data-target-user=\"u-conflict\"]') !== null"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (()=>{
+                const group=document.querySelector('[data-app-permissions-group]');
+                const label=Array.from(group.querySelectorAll('label')).find(l=>l.textContent.includes('Agent'));
+                if(label?.htmlFor) document.getElementById(label.htmlFor)?.click();
+                const scroller=document.querySelector('[data-settings-content]')?.parentElement;
+                if(scroller) scroller.scrollTop = scroller.scrollHeight;
+            })()
+            """)
+        try await harness.click("保存")
+        try await harness.until(
+            "document.querySelector('[data-permissions-alert=\"true\"][data-alert-kind=\"conflict\"]') !== null"
+        )
+        let conflictInfo =
+            try await harness.web.evaluateJavaScript(
+                """
+                (()=>{
+                    const alert=document.querySelector('[data-permissions-alert=\"true\"]');
+                    const rect=alert.getBoundingClientRect();
+                    const saveBtn=Array.from(document.querySelectorAll('[data-permissions-actions] button')).find(b=>b.textContent.trim()==='保存');
+                    return {
+                        blocking: document.querySelector('[data-permissions-editor]')?.dataset.blocking === 'true',
+                        saveDisabled: saveBtn?.disabled === true || saveBtn?.getAttribute('aria-disabled') === 'true',
+                        inView: rect.top >= -2 && rect.bottom <= window.innerHeight + 2
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(conflictInfo?["blocking"] as? Bool, true)
+        XCTAssertEqual(conflictInfo?["saveDisabled"] as? Bool, true)
+        XCTAssertEqual(conflictInfo?["inView"] as? Bool, true)
+
+        // Clicking disabled Save during conflict must emit zero extra write requests.
+        let (writesDuringConflict, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
+        try await harness.click("保存")
+        try await Task.sleep(for: .milliseconds(150))
+        let (writesAfterBlockedSave, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
+        XCTAssertEqual(writesAfterBlockedSave, writesDuringConflict)
+
+        try await harness.click("加载最新权限")
+        try await harness.until(
+            """
+            (()=>{
+                if(document.querySelector('[data-permissions-alert]') !== null)return false;
+                const group=document.querySelector('[data-app-permissions-group]');
+                const label=Array.from(group.querySelectorAll('label')).find(l=>l.textContent.includes('Agent'));
+                const agent=label?.htmlFor ? document.getElementById(label.htmlFor) : null;
+                return agent?.checked === true;
+            })()
+            """)
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (()=>{
+                const group=document.querySelector('[data-app-permissions-group]');
+                const label=Array.from(group.querySelectorAll('label')).find(l=>l.textContent.includes('应用中心'));
+                if(label?.htmlFor) document.getElementById(label.htmlFor)?.click();
+            })()
+            """)
+        try await harness.click("保存")
+        try await harness.until("document.querySelector('[data-permissions-editor]') === null")
+
+        // 5. Uncertain timeout / write-result unknown: shows 保存结果待确认, blocks Save, reconciles via 核对最新权限.
+        harness.web.setFrameSize(NSSize(width: 1200, height: 780))
+        try await harness.until("innerWidth === 1200")
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-edit-user=\"u-uncertain\"]')?.click()")
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor=\"true\"][data-target-user=\"u-uncertain\"]') !== null"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (()=>{
+                const group=document.querySelector('[data-app-permissions-group]');
+                const label=Array.from(group.querySelectorAll('label')).find(l=>l.textContent.includes('Agent'));
+                if(label?.htmlFor) document.getElementById(label.htmlFor)?.click();
+            })()
+            """)
+        try await harness.click("保存")
+        try await harness.until(
+            "document.querySelector('[data-permissions-alert=\"true\"][data-alert-kind=\"uncertain\"]') !== null && document.querySelector('[data-permissions-editor]')?.dataset.blocking === 'true'"
+        )
+        try await harness.click("核对最新权限")
+        try await harness.until(
+            "document.querySelector('[data-permissions-editor]') === null && document.querySelector('[data-user-row=\"u-uncertain\"]')?.innerText.includes('Agent') === true"
+        )
+    }
+
     func testNativeAppWebViewInteractionBaseline() async throws {
         _ = NSApplication.shared
         let config = WKWebViewConfiguration()

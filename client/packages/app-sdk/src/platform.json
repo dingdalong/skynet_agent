@@ -394,6 +394,13 @@
                     "username": { "id": 2, "type": "string" }
                   }
                 },
+                "UserManagementAppAdminChange": {
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "enabled": { "id": 2, "type": "bool" }
+                  },
+                  "oneofs": { "change": { "oneof": ["enabled"] } }
+                },
                 "UserManagementChangedNtf": { "fields": {} },
                 "UserManagementCreateReq": {
                   "fields": {
@@ -439,16 +446,27 @@
                     "system_role": { "id": 3, "type": "string" }
                   }
                 },
-                "UserManagementSetAppAdminReq": {
+                "UserManagementSetPermissionsReq": {
                   "fields": {
-                    "app_id": { "id": 2, "type": "string" },
-                    "enabled": { "id": 3, "type": "bool" },
+                    "app_admin_changes": {
+                      "id": 5,
+                      "rule": "repeated",
+                      "type": "UserManagementAppAdminChange"
+                    },
+                    "expected_app_admin_ids": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "expected_system_role": { "id": 2, "type": "string" },
+                    "system_role": { "id": 4, "type": "string" },
                     "user_id": { "id": 1, "type": "string" }
                   },
-                  "oneofs": { "change": { "oneof": ["enabled"] } }
+                  "oneofs": { "role_change": { "oneof": ["system_role"] } }
                 },
-                "UserManagementSetAppAdminRes": {
+                "UserManagementSetPermissionsRes": {
                   "fields": {
+                    "account": { "id": 3, "type": "UserManagementAccount" },
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "ret": { "id": 1, "type": "int32" }
                   }
@@ -458,18 +476,6 @@
                   "oneofs": { "change": { "oneof": ["enabled"] } }
                 },
                 "UserManagementSetRegistrationRes": {
-                  "fields": {
-                    "error": { "id": 2, "type": "ErrorInfo" },
-                    "ret": { "id": 1, "type": "int32" }
-                  }
-                },
-                "UserManagementSetSystemRoleReq": {
-                  "fields": {
-                    "system_role": { "id": 2, "type": "string" },
-                    "user_id": { "id": 1, "type": "string" }
-                  }
-                },
-                "UserManagementSetSystemRoleRes": {
                   "fields": {
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "ret": { "id": 1, "type": "int32" }

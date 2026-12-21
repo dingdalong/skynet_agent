@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { AppSummary, HostCapabilities } from "@skynet/contracts";
 import {
+    accountMatchesPermissionsPayload,
     appStatusMeta,
     buildAboutAppRows,
     buildManageableApplications,
+    buildPermissionsSavePayload,
     capabilitiesSummary,
+    classifyPermissionsSaveError,
     filterAboutRows,
     filterSettingsApps,
     formatDiagnosticSummary,
@@ -332,5 +335,123 @@ describe("settings presentation helpers", () => {
             { id: "test-calculator", name: "计算器" },
             { id: "zeta-tool", name: "zeta-tool" },
         ]);
+    });
+
+    it("builds atomic permissions save payloads, hides super-admin app deltas, and reconciles server state", () => {
+        const account = {
+            user_id: "u-1",
+            username: "tester",
+            system_role: "user" as const,
+            app_admin_ids: ["app-center", "unshown-app"],
+        };
+
+        // No-op returns null so Save stays disabled.
+        expect(
+            buildPermissionsSavePayload({
+                account,
+                canEditRole: true,
+                draftRole: "user",
+                draftAppIds: ["app-center"],
+                manageableAppIds: ["app-center", "agent"],
+            }),
+        ).toBeNull();
+
+        // Single payload captures role change + explicit grant + explicit revoke (false),
+        // without touching unshown app grants outside manageableAppIds.
+        const combined = buildPermissionsSavePayload({
+            account,
+            canEditRole: true,
+            draftRole: "admin",
+            draftAppIds: ["agent"],
+            manageableAppIds: ["app-center", "agent"],
+        });
+        expect(combined).toEqual({
+            user_id: "u-1",
+            expected_system_role: "user",
+            expected_app_admin_ids: ["app-center", "unshown-app"],
+            system_role: "admin",
+            app_admin_changes: [
+                { app_id: "app-center", enabled: false },
+                { app_id: "agent", enabled: true },
+            ],
+        });
+
+        // Reconciling uncertain saves compares full resulting set (preserving unshown-app).
+        expect(
+            accountMatchesPermissionsPayload(
+                {
+                    ...account,
+                    system_role: "admin",
+                    app_admin_ids: ["unshown-app", "agent"],
+                },
+                combined!,
+            ),
+        ).toBe(true);
+        expect(
+            accountMatchesPermissionsPayload(
+                {
+                    ...account,
+                    system_role: "admin",
+                    app_admin_ids: ["agent"],
+                },
+                combined!,
+            ),
+        ).toBe(false);
+
+        // Promoting to super_admin never emits hidden app_admin_changes.
+        const promoted = buildPermissionsSavePayload({
+            account,
+            canEditRole: true,
+            draftRole: "super_admin",
+            draftAppIds: ["agent"],
+            manageableAppIds: ["app-center", "agent"],
+        });
+        expect(promoted).toEqual({
+            user_id: "u-1",
+            expected_system_role: "user",
+            expected_app_admin_ids: ["app-center", "unshown-app"],
+            system_role: "super_admin",
+            app_admin_changes: [],
+        });
+
+        // System admin cannot emit system_role field even if draftRole differs.
+        const adminOnly = buildPermissionsSavePayload({
+            account,
+            canEditRole: false,
+            draftRole: "super_admin",
+            draftAppIds: ["app-center", "agent"],
+            manageableAppIds: ["app-center", "agent"],
+        });
+        expect(adminOnly).toEqual({
+            user_id: "u-1",
+            expected_system_role: "user",
+            expected_app_admin_ids: ["app-center", "unshown-app"],
+            app_admin_changes: [{ app_id: "agent", enabled: true }],
+        });
+
+        // Error classification distinguishes conflict, uncertain, forbidden, and definite business errors.
+        expect(
+            classifyPermissionsSaveError(
+                "权限已被他人更新，请先加载最新权限后再核对保存",
+            ),
+        ).toBe("conflict");
+        expect(
+            classifyPermissionsSaveError(
+                "权限保存结果待确认，请刷新核对最新权限后再试",
+            ),
+        ).toBe("uncertain");
+        expect(classifyPermissionsSaveError("等待网关响应超时")).toBe(
+            "uncertain",
+        );
+        expect(classifyPermissionsSaveError("网关连接已断开")).toBe(
+            "uncertain",
+        );
+        expect(classifyPermissionsSaveError("需要系统管理员权限")).toBe(
+            "forbidden",
+        );
+        expect(classifyPermissionsSaveError("账号不可管理")).toBe("forbidden");
+        expect(
+            classifyPermissionsSaveError("系统至少需要保留一名超级管理员"),
+        ).toBe("error");
     });
 });
