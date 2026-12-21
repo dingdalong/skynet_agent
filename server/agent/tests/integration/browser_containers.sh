@@ -391,6 +391,7 @@ kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c "cat > /work/$dir_aa/index.ht
   <label for="name-input">名称</label>
   <input id="name-input" type="text" placeholder="输入名称" />
   <button id="submit-btn">提交</button>
+  <button id="disabled-btn" disabled>禁用按钮</button>
   <div id="result">尚未提交</div>
   <iframe title="SubApp" srcdoc="<!doctype html><html><body><button id='inner-btn'>子应用按钮</button><span id='inner-out'>0</span><script>let n=0;document.getElementById('inner-btn').onclick=()=>{n++;document.getElementById('inner-out').textContent='clicked-'+n;};</script></body></html>"></iframe>
   <script>
@@ -507,6 +508,41 @@ printf '%s\n' "$after_inner" | jq -r '.snapshot' | grep -q 'clicked-1'
 
 browser_task aa '{"kind":"browser","session_id":"s1","action":"console"}' | jq -e '.ok == true and (.console | map(.text) | any(. == "preview-warn"))' >/dev/null
 browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","frame":"SubApp","script":"document.getElementById(\"inner-out\").textContent"}' | jq -e '.ok == true and .value == "clicked-1"' >/dev/null
+
+# 2b. 验证 reload（未导航报错、已导航保留 Cookie）、批量 click（重复引用与卡死不重置会话）及 evaluate 边界
+browser_task aa '{"kind":"browser","session_id":"s-fresh","action":"reload"}' | jq -e '.ok == false' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s-fresh","action":"close"}' >/dev/null
+
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"document.title;"}' | jq -e '.ok == true and .value == "子应用预览页"' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"1 + 2 // 行尾注释"}' | jq -e '.ok == true and .value == "3"' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"const a = 4; const b = 5; return a * b;"}' | jq -e '.ok == true and .value == "20"' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"new Promise((resolve) => setTimeout(() => resolve(\"async-ok\"), 20))"}' | jq -e '.ok == true and .value == "async-ok"' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"(() => { window.__evalRuns = (window.__evalRuns || 0) + 1; throw new Error(\"runtime-boom\"); })()"}' | jq -e '.ok == false and (.error | contains("runtime-boom"))' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"window.__evalRuns"}' | jq -e '.ok == true and .value == "1"' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"document.cookie = \"test_sid=alive; path=/\"; return document.cookie;"}' | jq -e '.ok == true and (.value | contains("test_sid=alive"))' >/dev/null
+
+reloaded=$(browser_task aa '{"kind":"browser","session_id":"s1","action":"reload"}')
+printf '%s\n' "$reloaded" | jq -e '.ok == true and .status == 200 and .title == "子应用预览页"' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"document.cookie"}' | jq -e '.ok == true and (.value | contains("test_sid=alive"))' >/dev/null
+
+inner_batch_ref=$(printf '%s\n' "$reloaded" | jq -r '.snapshot' | sed -n 's/^- @\(e[0-9]*\) button "子应用按钮".*/\1/p')
+submit_batch_ref=$(printf '%s\n' "$reloaded" | jq -r '.snapshot' | sed -n 's/^- @\(e[0-9]*\) button "提交".*/\1/p')
+disabled_batch_ref=$(printf '%s\n' "$reloaded" | jq -r '.snapshot' | sed -n 's/^- @\(e[0-9]*\) button "禁用按钮".*/\1/p')
+test -n "$inner_batch_ref" && test -n "$submit_batch_ref" && test -n "$disabled_batch_ref"
+
+batch_dup=$(browser_task aa "$(jq -cn --arg r "$inner_batch_ref" '{kind:"browser",session_id:"s1",action:"click",refs:[$r,$r]}')")
+printf '%s\n' "$batch_dup" | jq -e '.ok == true and .clicked == 2' >/dev/null
+printf '%s\n' "$batch_dup" | jq -r '.snapshot' | grep -q 'clicked-2'
+
+submit_stuck_ref=$(printf '%s\n' "$batch_dup" | jq -r '.snapshot' | sed -n 's/^- @\(e[0-9]*\) button "提交".*/\1/p')
+disabled_stuck_ref=$(printf '%s\n' "$batch_dup" | jq -r '.snapshot' | sed -n 's/^- @\(e[0-9]*\) button "禁用按钮".*/\1/p')
+test -n "$submit_stuck_ref" && test -n "$disabled_stuck_ref"
+
+batch_fail=$(browser_task aa "$(jq -cn --arg r1 "$submit_stuck_ref" --arg r2 "$disabled_stuck_ref" '{kind:"browser",session_id:"s1",action:"click",refs:[$r1,$r2],timeout_ms:5000}')")
+printf '%s\n' "$batch_fail" | jq -e '.ok == false and .failed_step == 2 and .total_steps == 2 and (.error | contains("第 2 步失败")) and (.snapshot | type == "string" and length > 0)' >/dev/null
+# 验证中途单步超时未重置会话，Cookie 与快照仍存活，无需重新 navigate。
+browser_task aa '{"kind":"browser","session_id":"s1","action":"evaluate","script":"document.cookie"}' | jq -e '.ok == true and (.value | contains("test_sid=alive"))' >/dev/null
+browser_task aa '{"kind":"browser","session_id":"s1","action":"snapshot"}' | jq -e '.ok == true and .title == "子应用预览页"' >/dev/null
 
 # 3. 校验 >64 KiB 大截图与 write_binary、符号链接拒绝
 browser_task aa '{"kind":"browser","session_id":"s1","action":"navigate","url":"http://127.0.0.1:4173/big.html"}' | jq -e '.ok == true' >/dev/null

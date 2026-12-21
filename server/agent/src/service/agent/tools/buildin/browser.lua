@@ -4,6 +4,7 @@ local Browser = {}
 
 local valid_actions = {
     navigate = true,
+    reload = true,
     snapshot = true,
     click = true,
     fill = true,
@@ -19,14 +20,19 @@ local valid_actions = {
     close = true,
 }
 
+local MAX_BATCH_CLICK_REFS = 20
+
 Browser.spec = {
     type = "function",
     name = "browser",
     description =
         "在服务端隔离浏览器容器（Playwright Chromium）中打开、操作和验收网页。"
         .. "可访问本项目内启动的本地预览服务（http://127.0.0.1:<端口>）以及允许的公网网页。"
-        .. "navigate/snapshot 会返回主文档与子 iframe 的交互元素引用（@e1、@e2…），"
+        .. "navigate/reload/snapshot 会返回主文档与子 iframe 的交互元素引用（@e1、@e2…），"
         .. "可直接用于 click/fill/select/hover/scroll/screenshot；"
+        .. "reload 免权限审查，在当前已授权页面上同源刷新并保留 Cookie 与测试会话；"
+        .. "click 支持单目标 ref/selector，或用 refs 数组按顺序批量点击 1–20 个引用（允许重复引用，免权限审查，末尾统一快照，中途失败保留会话并返回失败步骤与最新快照）；"
+        .. "evaluate 支持自动等待异步 Promise：单表达式自动返回值，多语句脚本须自行写 return；"
         .. "screenshot 会截取页面图像并传回视觉上下文，指定 path 时同时保存到项目工作区。"
         .. "操作超时或被取消后，当前浏览器会话会被自动重置，后续需重新 navigate。",
     parameters = {
@@ -35,13 +41,17 @@ Browser.spec = {
             action = {
                 type = "string",
                 enum = {
-                    "navigate", "snapshot", "click", "fill", "press", "select",
+                    "navigate", "reload", "snapshot", "click", "fill", "press", "select",
                     "hover", "scroll", "wait", "screenshot", "console",
                     "evaluate", "viewport", "close"
                 }
             },
             url = { type = "string" },
             ref = { type = "string" },
+            refs = {
+                type = "array",
+                items = { type = "string" },
+            },
             selector = { type = "string" },
             frame = { type = "string" },
             value = { type = "string" },
@@ -114,7 +124,19 @@ function Browser.prepare(action, runtime)
     action.needs_permission = (op == "navigate" or op == "evaluate")
     if op == "navigate" then
         action.browser_url = validate_url(args.url)
-    elseif op == "click" or op == "hover" then
+    elseif op == "click" then
+        if args.refs ~= nil then
+            assert(not has_target(args), "click 批量模式 refs 不能与 ref 或 selector 同时使用")
+            assert(#args.refs >= 1 and #args.refs <= MAX_BATCH_CLICK_REFS,
+                "refs 必须包含 1 到 " .. tostring(MAX_BATCH_CLICK_REFS) .. " 个元素引用")
+            for i = 1, #args.refs do
+                assert(type(args.refs[i]) == "string" and args.refs[i]:match("%S"),
+                    "refs[" .. tostring(i) .. "] 必须为非空元素引用")
+            end
+        else
+            assert(has_target(args), "click 操作需要提供 ref、selector 或 refs")
+        end
+    elseif op == "hover" then
         assert(has_target(args), op .. " 操作需要提供 ref 或 selector")
     elseif op == "fill" or op == "select" then
         assert(has_target(args), op .. " 操作需要提供 ref 或 selector")
@@ -132,6 +154,9 @@ function Browser.prepare(action, runtime)
     elseif op == "screenshot" and args.path ~= nil then
         local save_path = validate_save_path(args.path, action.workspace)
         action.paths = { save_path }
+    end
+    if op ~= "click" then
+        assert(args.refs == nil, "仅 click 操作支持 refs 参数")
     end
     if args.wait_ms ~= nil then
         assert(math.type(args.wait_ms) == "integer" and args.wait_ms >= 50 and args.wait_ms <= 15000,
@@ -202,6 +227,7 @@ function Browser.execute(action, processes, run, record)
         action = args.action,
         url = args.url,
         ref = args.ref,
+        refs = args.refs,
         selector = args.selector,
         frame = args.frame,
         value = args.value,

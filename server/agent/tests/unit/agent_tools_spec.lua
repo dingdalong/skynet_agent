@@ -233,6 +233,34 @@ describe("Agent 工作区与内置工具", function()
             assert.is_nil(no_img_result._image_url)
             assert.is_string(Tools.format_model_output(no_img_result))
 
+            -- reload 与批量 click(refs) 免权限审查，允许重复引用并正确透传参数。
+            local judge_calls = 0
+            tools.judge = {
+                decide = function()
+                    judge_calls = judge_calls + 1
+                    return true, "ok"
+                end,
+            }
+            local reload_res = tools:execute({
+                name = "browser",
+                arguments = json.encode({ action = "reload", wait_until = "domcontentloaded" })
+            }, {}, {}, {})
+            assert.is_true(reload_res.ok)
+            assert.are.equal("reload", received_task.action)
+            assert.are.equal("domcontentloaded", received_task.wait_until)
+            assert.are.equal(0, judge_calls)
+
+            local batch_res = tools:execute({
+                name = "browser",
+                arguments = json.encode({ action = "click", refs = { "@e1", "@e1", "@e2" } })
+            }, {}, {}, {})
+            assert.is_true(batch_res.ok)
+            assert.are.same({ "@e1", "@e1", "@e2" }, received_task.refs)
+            assert.are.equal(0, judge_calls)
+
+            local too_many_refs = {}
+            for i = 1, 21 do too_many_refs[i] = "@e" .. tostring(i) end
+
             for _, bad in ipairs({
                 { action = "navigate",   url = "web-host" },
                 { action = "navigate",   url = "file:///etc/passwd" },
@@ -240,6 +268,12 @@ describe("Agent 工作区与内置工具", function()
                 { action = "navigate",   url = "data:text/html,<h1>x</h1>" },
                 { action = "navigate",   url = "ftp://example.com/file" },
                 { action = "click" },
+                { action = "click",      refs = {} },
+                { action = "click",      refs = { "@e1", "   " } },
+                { action = "click",      refs = too_many_refs },
+                { action = "click",      ref = "@e1",                      refs = { "@e1" } },
+                { action = "click",      selector = "#btn",                refs = { "@e1" } },
+                { action = "hover",      ref = "@e1",                      refs = { "@e1" } },
                 { action = "fill",       ref = "e1" },
                 { action = "viewport",   width = 100,                      height = 800 },
                 { action = "screenshot", path = "../escape.jpg" },
@@ -250,6 +284,7 @@ describe("Agent 工作区与内置工具", function()
                 local bad_res = tools:execute({ name = "browser", arguments = json.encode(bad) }, {}, {}, {})
                 assert.is_false(bad_res.ok)
             end
+            assert.are.equal(0, judge_calls)
 
             -- 含中文的超长浏览器快照按 UTF-8 边界安全截断。
             local orig_handler = tools.config.browser_handler

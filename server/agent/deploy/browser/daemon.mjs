@@ -11,6 +11,10 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 60_000;
 const DEADLINE_BUFFER_MS = 15_000;
 const MAX_DEADLINE_MS = 75_000;
+const MAX_BATCH_CLICK_REFS = 20;
+const PER_BATCH_CLICK_TIMEOUT_MS = 3_000;
+const BATCH_SNAPSHOT_RESERVE_MS = 3_000;
+const MIN_BATCH_CLICK_TIMEOUT_MS = 250;
 const MAX_CONSOLE_ENTRIES = 50;
 const MAX_ERROR_ENTRIES = 30;
 const MAX_SCREENSHOT_BYTES = 512 * 1024;
@@ -355,7 +359,7 @@ class BrowserDaemon {
         return captured;
     }
 
-    async executeInSession(session, task) {
+    async executeInSession(session, task, deadlineAt = null) {
         const action = String(task.action || "").trim();
         const timeout = clampTimeout(task.timeout_ms);
         const page = session.page;
@@ -404,6 +408,51 @@ class BrowserDaemon {
             };
         }
 
+        if (action === "reload") {
+            const currentUrl = page.url();
+            let parsedCurrent = null;
+            try {
+                parsedCurrent = new URL(currentUrl);
+            } catch {
+                parsedCurrent = null;
+            }
+            if (
+                !parsedCurrent ||
+                (parsedCurrent.protocol !== "http:" && parsedCurrent.protocol !== "https:")
+            ) {
+                throw new Error("当前页面尚未导航到有效网页，无法执行 reload，请先使用 browser.navigate");
+            }
+            const waitUntil = ["load", "domcontentloaded", "networkidle"].includes(task.wait_until)
+                ? task.wait_until
+                : "load";
+            session.blockedNavigation = null;
+            let response;
+            try {
+                response = await page.reload({ waitUntil, timeout });
+            } catch (error) {
+                if (session.blockedNavigation) {
+                    const blocked = session.blockedNavigation;
+                    session.blockedNavigation = null;
+                    throw new Error(`刷新触发了跨源跳转到未授权地址 (${blocked})，请使用 browser.navigate 显式导航`);
+                }
+                throw error;
+            }
+            if (session.blockedNavigation) {
+                const blocked = session.blockedNavigation;
+                session.blockedNavigation = null;
+                throw new Error(`刷新触发了跨源跳转到未授权地址 (${blocked})，请使用 browser.navigate 显式导航`);
+            }
+            const snap = await this.runSnapshot(session, task);
+            return {
+                ok: true,
+                action,
+                status: response ? response.status() : null,
+                ...(await this.diagnostics(session)),
+                frames: snap.frames,
+                snapshot: snap.snapshot,
+            };
+        }
+
         if (action === "snapshot") {
             const snap = await this.runSnapshot(session, task);
             return {
@@ -416,8 +465,100 @@ class BrowserDaemon {
         }
 
         if (action === "click") {
-            const { locator } = await this.locateTarget(session, task);
             const button = task.button === "right" || task.button === "middle" ? task.button : "left";
+            if (task.refs !== undefined) {
+                if (
+                    (typeof task.ref === "string" && task.ref.trim()) ||
+                    (typeof task.selector === "string" && task.selector.trim())
+                ) {
+                    throw new Error("click 批量模式 refs 不能与 ref 或 selector 同时使用");
+                }
+                if (
+                    !Array.isArray(task.refs) ||
+                    task.refs.length < 1 ||
+                    task.refs.length > MAX_BATCH_CLICK_REFS
+                ) {
+                    throw new Error(`refs 必须包含 1 到 ${MAX_BATCH_CLICK_REFS} 个元素引用`);
+                }
+                const normalizedRefs = task.refs.map((raw, index) => {
+                    if (typeof raw !== "string" || !normalizeRef(raw)) {
+                        throw new Error(`refs[${index + 1}] 必须为非空元素引用`);
+                    }
+                    return normalizeRef(raw);
+                });
+                const now = Date.now();
+                const softDeadlineAt = now + timeout;
+                const hardSafeDeadlineAt =
+                    typeof deadlineAt === "number" ? deadlineAt - BATCH_SNAPSHOT_RESERVE_MS : softDeadlineAt;
+                const batchDeadlineAt = Math.min(softDeadlineAt, hardSafeDeadlineAt);
+
+                for (let index = 0; index < normalizedRefs.length; index += 1) {
+                    const stepNo = index + 1;
+                    const refKey = normalizedRefs[index];
+                    const remainingBudgetMs = batchDeadlineAt - Date.now();
+                    if (remainingBudgetMs < MIN_BATCH_CLICK_TIMEOUT_MS) {
+                        const snap = await this.runSnapshot(session, task).catch(() => null);
+                        return {
+                            ok: false,
+                            action,
+                            error: `批量点击第 ${stepNo} 步失败（共 ${normalizedRefs.length} 步，目标 @${refKey}）：剩余超时预算不足`,
+                            failed_step: stepNo,
+                            completed_steps: index,
+                            total_steps: normalizedRefs.length,
+                            ...(await this.diagnostics(session)),
+                            ...(snap ? { frames: snap.frames, snapshot: snap.snapshot } : {}),
+                        };
+                    }
+                    const clickTimeout = Math.min(PER_BATCH_CLICK_TIMEOUT_MS, remainingBudgetMs);
+                    session.blockedNavigation = null;
+                    try {
+                        const { locator } = await this.locateTarget(session, { ref: refKey });
+                        if (task.double_click) {
+                            await locator.dblclick({ button, timeout: clickTimeout });
+                        } else {
+                            await locator.click({ button, timeout: clickTimeout });
+                        }
+                        const settleMs = index + 1 < normalizedRefs.length ? 30 : 120;
+                        await page.waitForTimeout(settleMs);
+                        if (session.blockedNavigation) {
+                            const blocked = session.blockedNavigation;
+                            session.blockedNavigation = null;
+                            throw new Error(
+                                `操作触发了跨源跳转到未授权地址 (${blocked})，请使用 browser.navigate 显式导航`,
+                            );
+                        }
+                    } catch (error) {
+                        let detail = error?.message || String(error);
+                        if (session.blockedNavigation) {
+                            const blocked = session.blockedNavigation;
+                            session.blockedNavigation = null;
+                            detail = `操作触发了跨源跳转到未授权地址 (${blocked})，请使用 browser.navigate 显式导航`;
+                        }
+                        const snap = await this.runSnapshot(session, task).catch(() => null);
+                        return {
+                            ok: false,
+                            action,
+                            error: `批量点击第 ${stepNo} 步失败（共 ${normalizedRefs.length} 步，目标 @${refKey}）：${detail}`,
+                            failed_step: stepNo,
+                            completed_steps: index,
+                            total_steps: normalizedRefs.length,
+                            ...(await this.diagnostics(session)),
+                            ...(snap ? { frames: snap.frames, snapshot: snap.snapshot } : {}),
+                        };
+                    }
+                }
+                const snap = await this.runSnapshot(session, task);
+                return {
+                    ok: true,
+                    action,
+                    clicked: normalizedRefs.length,
+                    ...(await this.diagnostics(session)),
+                    frames: snap.frames,
+                    snapshot: snap.snapshot,
+                };
+            }
+
+            const { locator } = await this.locateTarget(session, task);
             session.blockedNavigation = null;
             if (task.double_click) {
                 await locator.dblclick({ button, timeout });
@@ -648,9 +789,21 @@ class BrowserDaemon {
                 throw new Error("evaluate 脚本过长");
             }
             const frame = await resolveFrame(page, task.frame);
-            const evaluated = await frame.evaluate((source) => {
-                const fn = new Function(`return (${source});`);
-                const value = fn();
+            const evaluated = await frame.evaluate(async (source) => {
+                const raw = String(source);
+                const exprSource = raw.trim().replace(/;+\s*$/, "");
+                let fn;
+                if (exprSource.length > 0) {
+                    try {
+                        fn = new Function(`return (async () => (\n${exprSource}\n))();`);
+                    } catch (error) {
+                        if (!(error instanceof SyntaxError)) throw error;
+                        fn = new Function(`return (async () => {\n${raw}\n})();`);
+                    }
+                } else {
+                    fn = new Function(`return (async () => {\n${raw}\n})();`);
+                }
+                const value = await fn();
                 if (value === undefined) return { kind: "undefined" };
                 if (typeof value === "string") return { kind: "string", value };
                 return { kind: "json", value: JSON.stringify(value) };
@@ -722,6 +875,7 @@ class BrowserDaemon {
             }
             const stepTimeout = clampTimeout(task.timeout_ms);
             const deadlineMs = Math.min(MAX_DEADLINE_MS, stepTimeout + DEADLINE_BUFFER_MS);
+            const deadlineAt = Date.now() + deadlineMs;
             session.busy = true;
             session.lastUsed = Date.now();
             let timer = null;
@@ -750,7 +904,7 @@ class BrowserDaemon {
                         triggerReset("浏览器操作已取消，会话已重置");
                     }
                 });
-                const execPromise = this.executeInSession(session, task);
+                const execPromise = this.executeInSession(session, task, deadlineAt);
                 execPromise.catch(() => {});
                 const result = await Promise.race([execPromise, guardPromise]);
                 if (resetError) {
