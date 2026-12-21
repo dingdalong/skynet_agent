@@ -72,6 +72,7 @@ import {
 export type Send = (name: string, payload?: Json) => Promise<void>;
 export interface ComposerHandle {
     applyDraft: (text: string) => void;
+    getDraft: () => string;
     focus: () => void;
 }
 type Props = { state: AgentState; projectId: string; send: Send };
@@ -740,6 +741,7 @@ export function Composer({
             focus: () => {
                 inputHandle.current?.focus();
             },
+            getDraft: () => draftRef.current,
             applyDraft: (text: string) => {
                 const clipped = clampUtf8Bytes(text, maxMessageBytes);
                 setProjectHint(false);

@@ -32,6 +32,7 @@ import {
     accountMatchesPermissionsPayload,
     buildPermissionsSavePayload,
     classifyPermissionsSaveError,
+    formatPermissionsConflictDescription,
     normalizeAppIdSet,
     roleLabel,
     SYSTEM_ROLE_OPTIONS,
@@ -319,7 +320,7 @@ export function UserPermissionsPage({
             if (kind === "conflict") {
                 showEditorAlert({
                     kind: "conflict",
-                    message: detail,
+                    message: formatPermissionsConflictDescription(detail),
                 });
             } else if (kind === "uncertain") {
                 showEditorAlert({

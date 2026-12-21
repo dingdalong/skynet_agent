@@ -15,12 +15,16 @@ import {
     ChatLayout,
     ChatMessageList,
     ChatSystemMessage,
+    Dialog,
+    DialogHeader,
     Divider,
     EmptyState,
     HStack,
     Icon,
     LayerProvider,
     Layout,
+    LayoutContent,
+    LayoutFooter,
     LayoutHeader,
     Spinner,
     Text,
@@ -58,9 +62,12 @@ import { QuestionCard } from "./QuestionCard";
 import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
 import { WelcomeView } from "./WelcomeView";
 import {
+    appendStarterPromptToDraft,
     connectionStatusMeta,
+    isPresetStarterDraft,
     messageDateLabel,
     shouldShowDateDivider,
+    type StarterPrompt,
 } from "./format";
 import "./styles.css";
 
@@ -74,6 +81,10 @@ function Agent() {
     const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
     const [filesProjectId, setFilesProjectId] = useState<string | null>(null);
     const [bridgeError, setBridgeError] = useState("");
+    const [pendingPrompt, setPendingPrompt] = useState<{
+        item: StarterPrompt;
+        targetSessionId: string;
+    } | null>(null);
     const wide = useMediaQuery("(min-width: 720px)");
     const wideFilesExpanded = useMediaQuery("(min-width: 1080px)");
     const wideFilesCollapsed = useMediaQuery("(min-width: 900px)");
@@ -272,6 +283,53 @@ function Agent() {
     const reconnect = useCallback(() => {
         void send("connection.reconnect");
     }, [send]);
+    useEffect(() => {
+        setPendingPrompt(null);
+    }, [state?.selectedId, hasSession]);
+    const handlePickPrompt = useCallback(
+        (item: StarterPrompt) => {
+            const currentDraft =
+                composerHandle.current?.getDraft() ??
+                state?.drafts?.[state?.selectedId ?? ""] ??
+                "";
+            if (isPresetStarterDraft(currentDraft)) {
+                composerHandle.current?.applyDraft(item.prompt);
+                return;
+            }
+            setPendingPrompt({
+                item,
+                targetSessionId: state?.selectedId ?? "",
+            });
+        },
+        [state?.drafts, state?.selectedId],
+    );
+    const keepOriginalDraft = useCallback(() => {
+        setPendingPrompt(null);
+        requestAnimationFrame(() => composerHandle.current?.focus());
+    }, []);
+    const appendPendingPrompt = useCallback(() => {
+        if (!pendingPrompt) return;
+        if ((state?.selectedId ?? "") === pendingPrompt.targetSessionId) {
+            const currentDraft =
+                composerHandle.current?.getDraft() ??
+                state?.drafts?.[state?.selectedId ?? ""] ??
+                "";
+            composerHandle.current?.applyDraft(
+                appendStarterPromptToDraft(
+                    currentDraft,
+                    pendingPrompt.item.prompt,
+                ),
+            );
+        }
+        setPendingPrompt(null);
+    }, [pendingPrompt, state?.drafts, state?.selectedId]);
+    const replacePendingPrompt = useCallback(() => {
+        if (!pendingPrompt) return;
+        if ((state?.selectedId ?? "") === pendingPrompt.targetSessionId) {
+            composerHandle.current?.applyDraft(pendingPrompt.item.prompt);
+        }
+        setPendingPrompt(null);
+    }, [pendingPrompt, state?.selectedId]);
     useLayoutEffect(() => {
         if (
             filesDrawerOpen &&
@@ -402,6 +460,22 @@ function Agent() {
         "retrying",
         "unavailable",
     ].includes(state.connection.status);
+    const hasHeaderContent =
+        showProjectTopBar ||
+        showOfflineBanner ||
+        Boolean(session?.recovery_notice) ||
+        Boolean(error || state.notice);
+    const composerElement = (
+        <Composer
+            state={state}
+            projectId={currentProjectId}
+            send={send}
+            wide={wide}
+            shortViewport={shortViewport}
+            onOpenProjectFiles={toggleProjectFiles}
+            handleRef={composerHandle}
+        />
+    );
     return (
         <Fragment>
             <AppShell
@@ -443,291 +517,286 @@ function Agent() {
                         }}
                     >
                         <Layout
+                            height="fill"
                             padding={0}
                             header={
-                                <LayoutHeader padding={0}>
-                                    {showProjectTopBar && currentProjectId && (
-                                        <VStack gap={0} width="100%">
-                                            <HStack
-                                                hAlign="between"
-                                                vAlign="center"
-                                                gap={2}
-                                                width="100%"
-                                                paddingInline={wide ? 5 : 3}
-                                                paddingBlock={2}
-                                            >
-                                                <HStack
-                                                    gap={1.5}
-                                                    vAlign="center"
-                                                >
-                                                    <Icon
-                                                        icon={FolderIcon}
-                                                        size="sm"
-                                                        color="secondary"
-                                                    />
-                                                    <Text
-                                                        size="sm"
-                                                        weight="medium"
-                                                        color="primary"
-                                                        maxLines={1}
-                                                    >
-                                                        {currentProjectName}
-                                                    </Text>
-                                                </HStack>
-                                                <Button
-                                                    label="项目文件"
-                                                    size="sm"
-                                                    variant="secondary"
-                                                    icon={
-                                                        <Icon
-                                                            icon={
-                                                                FolderOpenIcon
-                                                            }
-                                                            size="sm"
-                                                        />
-                                                    }
-                                                    isDisabled={!online}
-                                                    onClick={() =>
-                                                        toggleProjectFiles(
-                                                            currentProjectId,
-                                                        )
-                                                    }
-                                                />
-                                            </HStack>
-                                            <Divider />
-                                        </VStack>
-                                    )}
-                                    {showOfflineBanner && (
-                                        <Banner
-                                            status={
-                                                state.connection.status ===
-                                                "error"
-                                                    ? "error"
-                                                    : "warning"
-                                            }
-                                            title={connection.label}
-                                            description={connection.description}
-                                            endContent={
-                                                canReconnectBanner ? (
-                                                    <Button
-                                                        label="重新连接"
-                                                        variant="secondary"
-                                                        size="sm"
-                                                        onClick={() =>
-                                                            void send(
-                                                                "connection.reconnect",
-                                                            )
+                                hasHeaderContent ? (
+                                    <LayoutHeader padding={0}>
+                                        {showProjectTopBar &&
+                                            currentProjectId && (
+                                                <VStack gap={0} width="100%">
+                                                    <HStack
+                                                        hAlign="between"
+                                                        vAlign="center"
+                                                        gap={2}
+                                                        width="100%"
+                                                        paddingInline={
+                                                            wide ? 5 : 3
                                                         }
-                                                    />
-                                                ) : undefined
-                                            }
-                                        />
-                                    )}
-                                    {session?.recovery_notice && (
-                                        <Banner
-                                            status="warning"
-                                            title={session.recovery_notice}
-                                            description={
-                                                session.read_only
-                                                    ? "可阅读已恢复的消息，请另开会话继续。"
-                                                    : undefined
-                                            }
-                                            endContent={
-                                                session.read_only ||
-                                                session.needs_workspace ? (
-                                                    <HStack gap={1.5}>
-                                                        {session.needs_workspace &&
-                                                            !session.read_only &&
-                                                            session.cloud_project && (
-                                                                <Button
-                                                                    label="重建项目目录"
-                                                                    variant="primary"
-                                                                    size="sm"
-                                                                    isLoading={
-                                                                        restoringProject
-                                                                    }
-                                                                    isDisabled={
-                                                                        !online ||
-                                                                        state.syncing
-                                                                    }
-                                                                    onClick={() =>
-                                                                        void send(
-                                                                            "project.restore",
-                                                                        )
-                                                                    }
-                                                                />
-                                                            )}
+                                                        paddingBlock={2}
+                                                    >
+                                                        <HStack
+                                                            gap={1.5}
+                                                            vAlign="center"
+                                                        >
+                                                            <Icon
+                                                                icon={
+                                                                    FolderIcon
+                                                                }
+                                                                size="sm"
+                                                                color="secondary"
+                                                            />
+                                                            <Text
+                                                                size="sm"
+                                                                weight="medium"
+                                                                color="primary"
+                                                                maxLines={1}
+                                                            >
+                                                                {
+                                                                    currentProjectName
+                                                                }
+                                                            </Text>
+                                                        </HStack>
                                                         <Button
-                                                            label="新建会话"
-                                                            variant="secondary"
+                                                            label="项目文件"
                                                             size="sm"
-                                                            onClick={
-                                                                createSession
+                                                            variant="secondary"
+                                                            icon={
+                                                                <Icon
+                                                                    icon={
+                                                                        FolderOpenIcon
+                                                                    }
+                                                                    size="sm"
+                                                                />
+                                                            }
+                                                            isDisabled={!online}
+                                                            onClick={() =>
+                                                                toggleProjectFiles(
+                                                                    currentProjectId,
+                                                                )
                                                             }
                                                         />
                                                     </HStack>
-                                                ) : undefined
-                                            }
-                                        />
-                                    )}
-                                    {(error || state.notice) && (
-                                        <Banner
-                                            status={error ? "error" : "warning"}
-                                            title={
-                                                error
-                                                    ? "需要处理"
-                                                    : "发送结果未确认"
-                                            }
-                                            description={error || state.notice}
-                                            data-selectable="true"
-                                            isDismissable
-                                            dismissLabel="关闭提示"
-                                            onDismiss={() => {
-                                                setBridgeError("");
-                                                void send("error.dismiss");
-                                            }}
-                                            endContent={
-                                                ["retrying", "error"].includes(
-                                                    state.connection.status,
-                                                ) && (
-                                                    <Button
-                                                        label="重新连接"
-                                                        variant="secondary"
-                                                        onClick={() =>
-                                                            void send(
-                                                                "connection.reconnect",
-                                                            )
-                                                        }
-                                                    />
-                                                )
-                                            }
-                                        />
-                                    )}
-                                </LayoutHeader>
-                            }
-                        >
-                            <ChatLayout
-                                key={state.selectedId}
-                                ref={scroll}
-                                onWheel={(event) => {
-                                    if (hideChat) return;
-                                    const el = event.currentTarget;
-                                    const top = el.scrollTop;
-                                    previousTop.current = top;
-                                    savedChatScrollRef.current = top;
-                                    wasAtBottomRef.current =
-                                        el.scrollHeight -
-                                            el.clientHeight -
-                                            top <=
-                                        16;
-                                    if (
-                                        event.deltaY < 0 &&
-                                        top <= 64 &&
-                                        start > 0
-                                    )
-                                        loadHistory();
-                                }}
-                                onScroll={(event) => {
-                                    if (hideChat) return;
-                                    const el = event.currentTarget;
-                                    const top = el.scrollTop;
-                                    if (
-                                        top < previousTop.current &&
-                                        top <= 64 &&
-                                        start > 0
-                                    )
-                                        loadHistory();
-                                    previousTop.current = top;
-                                    savedChatScrollRef.current = top;
-                                    wasAtBottomRef.current =
-                                        el.scrollHeight -
-                                            el.clientHeight -
-                                            top <=
-                                        16;
-                                }}
-                                className="agent-chat"
-                                aria-label="消息记录"
-                                density={wide ? "spacious" : "compact"}
-                                scrollButton={
-                                    !session || shortViewport ? null : undefined
-                                }
-                                composer={
-                                    currentQuestion ? (
-                                        <VStack gap={2} width="100%">
-                                            <QuestionCard
-                                                key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
-                                                question={currentQuestion}
-                                                disabled={
-                                                    !online ||
-                                                    state.syncing ||
-                                                    cancellingRun
+                                                    <Divider />
+                                                </VStack>
+                                            )}
+                                        {showOfflineBanner && (
+                                            <Banner
+                                                status={
+                                                    state.connection.status ===
+                                                    "error"
+                                                        ? "error"
+                                                        : "warning"
                                                 }
-                                                submitting={answeringQuestion}
-                                                onSubmit={(answers) =>
-                                                    void send(
-                                                        "question.answer",
-                                                        {
-                                                            target: state.selectedId,
-                                                            runId: currentQuestion.run_id,
-                                                            callId: currentQuestion.call_id,
-                                                            answers:
-                                                                answers.map(
-                                                                    ({
-                                                                        question_id,
-                                                                        selected,
-                                                                        other_text,
-                                                                    }) => ({
-                                                                        question_id,
-                                                                        selected,
-                                                                        other_text,
-                                                                    }),
-                                                                ),
-                                                        },
+                                                title={connection.label}
+                                                description={
+                                                    connection.description
+                                                }
+                                                endContent={
+                                                    canReconnectBanner ? (
+                                                        <Button
+                                                            label="重新连接"
+                                                            variant="secondary"
+                                                            size="sm"
+                                                            onClick={() =>
+                                                                void send(
+                                                                    "connection.reconnect",
+                                                                )
+                                                            }
+                                                        />
+                                                    ) : undefined
+                                                }
+                                            />
+                                        )}
+                                        {session?.recovery_notice && (
+                                            <Banner
+                                                status="warning"
+                                                title={session.recovery_notice}
+                                                description={
+                                                    session.read_only
+                                                        ? "可阅读已恢复的消息，请另开会话继续。"
+                                                        : undefined
+                                                }
+                                                endContent={
+                                                    session.read_only ||
+                                                    session.needs_workspace ? (
+                                                        <HStack gap={1.5}>
+                                                            {session.needs_workspace &&
+                                                                !session.read_only &&
+                                                                session.cloud_project && (
+                                                                    <Button
+                                                                        label="重建项目目录"
+                                                                        variant="primary"
+                                                                        size="sm"
+                                                                        isLoading={
+                                                                            restoringProject
+                                                                        }
+                                                                        isDisabled={
+                                                                            !online ||
+                                                                            state.syncing
+                                                                        }
+                                                                        onClick={() =>
+                                                                            void send(
+                                                                                "project.restore",
+                                                                            )
+                                                                        }
+                                                                    />
+                                                                )}
+                                                            <Button
+                                                                label="新建会话"
+                                                                variant="secondary"
+                                                                size="sm"
+                                                                onClick={
+                                                                    createSession
+                                                                }
+                                                            />
+                                                        </HStack>
+                                                    ) : undefined
+                                                }
+                                            />
+                                        )}
+                                        {(error || state.notice) && (
+                                            <Banner
+                                                status={
+                                                    error ? "error" : "warning"
+                                                }
+                                                title={
+                                                    error
+                                                        ? "需要处理"
+                                                        : "发送结果未确认"
+                                                }
+                                                description={
+                                                    error || state.notice
+                                                }
+                                                data-selectable="true"
+                                                isDismissable
+                                                dismissLabel="关闭提示"
+                                                onDismiss={() => {
+                                                    setBridgeError("");
+                                                    void send("error.dismiss");
+                                                }}
+                                                endContent={
+                                                    [
+                                                        "retrying",
+                                                        "error",
+                                                    ].includes(
+                                                        state.connection.status,
+                                                    ) && (
+                                                        <Button
+                                                            label="重新连接"
+                                                            variant="secondary"
+                                                            onClick={() =>
+                                                                void send(
+                                                                    "connection.reconnect",
+                                                                )
+                                                            }
+                                                        />
                                                     )
                                                 }
                                             />
-                                            <Composer
-                                                state={state}
-                                                projectId={currentProjectId}
-                                                send={send}
-                                                wide={wide}
-                                                shortViewport={shortViewport}
-                                                onOpenProjectFiles={
-                                                    toggleProjectFiles
-                                                }
-                                                handleRef={composerHandle}
-                                            />
-                                        </VStack>
-                                    ) : (
-                                        <Composer
-                                            state={state}
-                                            projectId={currentProjectId}
-                                            send={send}
-                                            wide={wide}
-                                            shortViewport={shortViewport}
-                                            onOpenProjectFiles={
-                                                toggleProjectFiles
-                                            }
-                                            handleRef={composerHandle}
-                                        />
-                                    )
-                                }
-                                emptyState={
-                                    <WelcomeView
-                                        state={state}
-                                        wide={wide}
-                                        onPickPrompt={(prompt) =>
-                                            composerHandle.current?.applyDraft(
-                                                prompt,
-                                            )
-                                        }
-                                        onReconnect={() =>
-                                            void send("connection.reconnect")
-                                        }
-                                    />
-                                }
-                            >
-                                {session ? (
+                                        )}
+                                    </LayoutHeader>
+                                ) : undefined
+                            }
+                        >
+                            {!session ? (
+                                <WelcomeView
+                                    state={state}
+                                    wide={wide}
+                                    composer={composerElement}
+                                    onPickPrompt={handlePickPrompt}
+                                    onReconnect={reconnect}
+                                />
+                            ) : (
+                                <ChatLayout
+                                    key={state.selectedId}
+                                    ref={scroll}
+                                    onWheel={(event) => {
+                                        if (hideChat) return;
+                                        const el = event.currentTarget;
+                                        const top = el.scrollTop;
+                                        previousTop.current = top;
+                                        savedChatScrollRef.current = top;
+                                        wasAtBottomRef.current =
+                                            el.scrollHeight -
+                                                el.clientHeight -
+                                                top <=
+                                            16;
+                                        if (
+                                            event.deltaY < 0 &&
+                                            top <= 64 &&
+                                            start > 0
+                                        )
+                                            loadHistory();
+                                    }}
+                                    onScroll={(event) => {
+                                        if (hideChat) return;
+                                        const el = event.currentTarget;
+                                        const top = el.scrollTop;
+                                        if (
+                                            top < previousTop.current &&
+                                            top <= 64 &&
+                                            start > 0
+                                        )
+                                            loadHistory();
+                                        previousTop.current = top;
+                                        savedChatScrollRef.current = top;
+                                        wasAtBottomRef.current =
+                                            el.scrollHeight -
+                                                el.clientHeight -
+                                                top <=
+                                            16;
+                                    }}
+                                    className="agent-chat"
+                                    aria-label="消息记录"
+                                    density={wide ? "spacious" : "compact"}
+                                    scrollButton={
+                                        shortViewport ? null : undefined
+                                    }
+                                    composer={
+                                        currentQuestion ? (
+                                            <VStack gap={2} width="100%">
+                                                <QuestionCard
+                                                    key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
+                                                    question={currentQuestion}
+                                                    disabled={
+                                                        !online ||
+                                                        state.syncing ||
+                                                        cancellingRun
+                                                    }
+                                                    submitting={
+                                                        answeringQuestion
+                                                    }
+                                                    onSubmit={(answers) =>
+                                                        void send(
+                                                            "question.answer",
+                                                            {
+                                                                target: state.selectedId,
+                                                                runId: currentQuestion.run_id,
+                                                                callId: currentQuestion.call_id,
+                                                                answers:
+                                                                    answers.map(
+                                                                        ({
+                                                                            question_id,
+                                                                            selected,
+                                                                            other_text,
+                                                                        }) => ({
+                                                                            question_id,
+                                                                            selected,
+                                                                            other_text,
+                                                                        }),
+                                                                    ),
+                                                            },
+                                                        )
+                                                    }
+                                                />
+                                                {composerElement}
+                                            </VStack>
+                                        ) : (
+                                            composerElement
+                                        )
+                                    }
+                                >
                                     <ChatMessageList
                                         isStreaming={last?.status === 1}
                                     >
@@ -799,8 +868,8 @@ function Agent() {
                                             );
                                         })}
                                     </ChatMessageList>
-                                ) : null}
-                            </ChatLayout>
+                                </ChatLayout>
+                            )}
                         </Layout>
                     </VStack>
                     {settingsOpen && (
@@ -876,6 +945,62 @@ function Agent() {
                     send={send}
                     close={() => setConnectionOpen(false)}
                 />
+            )}
+            {pendingPrompt && (
+                <Dialog
+                    isOpen
+                    width={420}
+                    purpose="form"
+                    data-draft-prompt-dialog="true"
+                    onOpenChange={(open) => {
+                        if (!open) keepOriginalDraft();
+                    }}
+                >
+                    <Layout
+                        header={
+                            <DialogHeader
+                                title="已有未发送的草稿"
+                                hasDivider
+                                onOpenChange={(open) => {
+                                    if (!open) keepOriginalDraft();
+                                }}
+                            />
+                        }
+                        content={
+                            <LayoutContent>
+                                <Text>
+                                    {`当前输入框已有你编写的内容，选择「${pendingPrompt.item.shortTitle}」示例时希望如何处理？`}
+                                </Text>
+                            </LayoutContent>
+                        }
+                        footer={
+                            <LayoutFooter hasDivider>
+                                <HStack
+                                    hAlign="end"
+                                    gap={2}
+                                    wrap="wrap"
+                                    width="100%"
+                                >
+                                    <Button
+                                        label="保留原文"
+                                        variant="ghost"
+                                        onClick={keepOriginalDraft}
+                                    />
+                                    <Button
+                                        label="替换草稿"
+                                        variant="secondary"
+                                        onClick={replacePendingPrompt}
+                                    />
+                                    <Button
+                                        label="追加到末尾"
+                                        variant="primary"
+                                        onClick={appendPendingPrompt}
+                                    />
+                                </HStack>
+                            </LayoutFooter>
+                        }
+                    />
+                </Dialog>
             )}
         </Fragment>
     );

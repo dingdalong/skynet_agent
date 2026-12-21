@@ -916,7 +916,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             }
             group.add(socket);
             socket.once("close", () => group.delete(socket));
-            administrator = auth.session.username === "app-center-test";
+            administrator =
+                auth.session.username === "app-center-test" ||
+                auth.session.username === "app-center-polish";
             if (auth.session.username === "permissions-super") {
                 viewerRole = "super_admin";
             } else if (auth.session.username === "permissions-admin") {
@@ -1211,6 +1213,74 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "AppCenterListReq") {
+                if (snapshot.username === "app-center-polish") {
+                    const catalog = Array.from({ length: 26 }, (_, idx) => {
+                        const n = idx + 1;
+                        const id = `app-${String(n).padStart(2, "0")}`;
+                        return {
+                            app_id: id,
+                            name: `扩展应用 ${n}`,
+                            online: true,
+                            version: "1.2.0",
+                            client: {
+                                version: "1.2.0",
+                                build: `b${n}`,
+                                digest: `sha256:${id}`,
+                                size: 42_000 + n * 100,
+                                description: `用于验证扩展应用 ${n} 的单次简介展示与分页返回。`,
+                                permissions: ["storage"],
+                                network_origins: [],
+                            },
+                        };
+                    });
+                    const services = Array.from({ length: 26 }, (_, idx) => {
+                        const n = idx + 1;
+                        const id = `svc-${String(n).padStart(2, "0")}`;
+                        return {
+                            app_id: id,
+                            name: `服务 ${n}`,
+                            approved: {
+                                request_id: `req-${n}`,
+                                name: `服务 ${n}`,
+                                image: `skynet/${id}:1.0.0`,
+                                image_id: `sha256:${id}`,
+                                accepted: true,
+                                reviewer: "admin",
+                                deploy: {
+                                    memory_mib: 512,
+                                    egress: false,
+                                    settings: [
+                                        {
+                                            key: "APP_INSTANCES",
+                                            title: "实例数",
+                                            default_value: "2",
+                                            secret: false,
+                                            required: false,
+                                        },
+                                    ],
+                                },
+                            },
+                            settings: [
+                                {
+                                    key: "APP_INSTANCES",
+                                    value: "2",
+                                    configured: true,
+                                },
+                            ],
+                            can_set_enabled: true,
+                            enabled: true,
+                            desired: true,
+                            instances: 2,
+                        };
+                    });
+                    send(socket, "AppCenterListRes", requestId, {
+                        ret: 1,
+                        catalog,
+                        administrator: true,
+                        services,
+                    });
+                    return;
+                }
                 send(socket, "AppCenterListRes", requestId, {
                     ret: 1,
                     catalog: [

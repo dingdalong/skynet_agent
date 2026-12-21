@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
 import { QuestionCard } from "../builtins/agent/src/QuestionCard";
+import { WelcomeView } from "../builtins/agent/src/WelcomeView";
 import {
     initialModelRows,
     ModelProviderSettings,
@@ -15,6 +16,8 @@ import type {
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
+    STARTER_PROMPTS,
+    appendStarterPromptToDraft,
     assistantParts,
     assistantSteps,
     buildAttachmentUploadUrl,
@@ -34,6 +37,7 @@ import {
     groupSessionsByProject,
     inferCodeLanguage,
     isCompressibleSuccessTool,
+    isPresetStarterDraft,
     isPreviewableImageName,
     isValidTimestampMs,
     messageDateLabel,
@@ -1837,5 +1841,71 @@ describe("agent UI presentation helpers", () => {
         expect(formatFileMtime(1_700_000_000)).toMatch(
             /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/,
         );
+    });
+
+    it("detects preset starter drafts, appends cleanly, and groups landing heading, composer, and examples", () => {
+        expect(isPresetStarterDraft("")).toBe(true);
+        expect(isPresetStarterDraft("   \n  ")).toBe(true);
+        expect(isPresetStarterDraft(STARTER_PROMPTS[0].prompt)).toBe(true);
+        expect(isPresetStarterDraft(STARTER_PROMPTS[1].prompt.trim())).toBe(
+            true,
+        );
+        expect(
+            isPresetStarterDraft("请只检查今天新增的代码，先不要修改文件。"),
+        ).toBe(false);
+        expect(
+            isPresetStarterDraft(`${STARTER_PROMPTS[0].prompt}额外说明`),
+        ).toBe(false);
+
+        expect(appendStarterPromptToDraft("", STARTER_PROMPTS[0].prompt)).toBe(
+            STARTER_PROMPTS[0].prompt,
+        );
+        expect(
+            appendStarterPromptToDraft(
+                "先只读排查，不要改代码。",
+                STARTER_PROMPTS[0].prompt,
+            ),
+        ).toBe(`先只读排查，不要改代码。\n${STARTER_PROMPTS[0].prompt}`);
+        expect(
+            appendStarterPromptToDraft(
+                "先只读排查。\n\n",
+                STARTER_PROMPTS[0].prompt,
+            ),
+        ).toBe(`先只读排查。\n${STARTER_PROMPTS[0].prompt}`);
+
+        const html = renderToStaticMarkup(
+            createElement(WelcomeView, {
+                state: {
+                    version: 1,
+                    selectedId: "",
+                    sessions: {},
+                    drafts: {},
+                    models: [],
+                    modelId: "",
+                    projects: [],
+                    draftProject: "",
+                    connection: {
+                        status: "online",
+                        pending: {},
+                    },
+                    syncing: false,
+                    error: "",
+                    notice: "",
+                } as unknown as Parameters<typeof WelcomeView>[0]["state"],
+                wide: true,
+                composer: createElement("div", {
+                    "data-test-composer": "true",
+                }),
+                onPickPrompt: () => {},
+                onReconnect: () => {},
+            }),
+        );
+        const headingIdx = html.indexOf("想完成什么任务？");
+        const composerIdx = html.indexOf('data-test-composer="true"');
+        const examplesIdx = html.indexOf('data-welcome-examples="true"');
+        expect(html).toContain('data-agent-landing="true"');
+        expect(headingIdx).toBeGreaterThan(0);
+        expect(composerIdx).toBeGreaterThan(headingIdx);
+        expect(examplesIdx).toBeGreaterThan(composerIdx);
     });
 });

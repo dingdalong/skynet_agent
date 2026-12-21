@@ -242,6 +242,20 @@ export const STARTER_PROMPTS: readonly StarterPrompt[] = [
     },
 ];
 
+export function isPresetStarterDraft(draft: string): boolean {
+    const trimmed = draft.trim();
+    if (!trimmed) return true;
+    return STARTER_PROMPTS.some((item) => item.prompt.trim() === trimmed);
+}
+
+export function appendStarterPromptToDraft(
+    existing: string,
+    prompt: string,
+): string {
+    if (!existing.trim()) return prompt;
+    return `${existing.replace(/\n+$/, "")}\n${prompt}`;
+}
+
 export type ConnectionStatus = AgentState["connection"]["status"];
 
 export interface ConnectionStatusMeta {

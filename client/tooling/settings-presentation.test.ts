@@ -10,6 +10,7 @@ import {
     filterAboutRows,
     filterSettingsApps,
     formatDiagnosticSummary,
+    formatPermissionsConflictDescription,
     formatServerHost,
     formatVersion,
     platformLabel,
@@ -493,5 +494,13 @@ describe("settings presentation helpers", () => {
         expect(
             classifyPermissionsSaveError("系统至少需要保留一名超级管理员"),
         ).toBe("error");
+        expect(
+            formatPermissionsConflictDescription(
+                "权限已被他人更新，请先加载最新权限后再核对保存",
+            ),
+        ).toBe("请先加载最新权限后再核对保存");
+        expect(formatPermissionsConflictDescription("权限已被他人更新")).toBe(
+            "请先加载最新权限后再核对保存。",
+        );
     });
 });

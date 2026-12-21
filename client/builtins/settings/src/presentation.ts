@@ -148,6 +148,14 @@ export function classifyPermissionsSaveError(
     return "error";
 }
 
+export function formatPermissionsConflictDescription(detail: string): string {
+    const trimmed = detail
+        .trim()
+        .replace(/^权限已被他人更新[，,：:。.\s]*/, "")
+        .trim();
+    return trimmed || "请先加载最新权限后再核对保存。";
+}
+
 const BUILTIN_MANAGEABLE_APPLICATIONS: ReadonlyArray<ManageableApplication> = [
     { id: "app-center", name: "应用中心" },
     { id: "agent", name: "Agent" },

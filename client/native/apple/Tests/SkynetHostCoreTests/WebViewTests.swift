@@ -998,6 +998,21 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.querySelector('button[aria-label=\"服务器连接：已连接\"]') !== null")
         try await harness.until("document.body.innerText.includes('想完成什么任务？')")
         try await harness.until("document.body.innerText.includes('请先选择项目')")
+        // New session landing groups heading, composer, and starter examples tightly together.
+        try await harness.until(
+            """
+            (() => {
+                const landing = document.querySelector('[data-agent-landing="true"]');
+                const composer = document.querySelector('#agent-message')?.closest('.astryx-chat-composer') ?? document.querySelector('#agent-message');
+                const examples = document.querySelector('[data-welcome-examples="true"]');
+                if (!landing || !composer || !examples) return false;
+                const cRect = composer.getBoundingClientRect();
+                const eRect = examples.getBoundingClientRect();
+                const gap = eRect.top - cRect.bottom;
+                return gap >= -4 && gap <= 64;
+            })()
+            """
+        )
         // Clicking a starter template before choosing a project fills the draft without warning alarms,
         // keeps Send disabled, and hides Project Files until a project is confirmed.
         try await harness.click("排查问题")
@@ -1050,6 +1065,51 @@ final class WebViewTests: XCTestCase {
         try await harness.click("梳理结构")
         try await harness.until(
             "document.querySelector('#agent-message [contenteditable]')?.textContent?.includes('梳理当前工作目录') === true"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (()=>{ const e=document.querySelector('#agent-message [contenteditable]');
+            e.textContent='WebKit chat';
+            e.dispatchEvent(new Event('input',{bubbles:true})); })()
+            """)
+        try await harness.until(
+            "document.querySelector('#agent-message [contenteditable]')?.textContent === 'WebKit chat'"
+        )
+        // Clicking a starter prompt with user-written draft asks instead of silently overwriting.
+        try await harness.click("排查问题")
+        try await harness.until(
+            """
+            (() => {
+                const dlg = document.querySelector('dialog[open][data-draft-prompt-dialog="true"]');
+                const draft = document.querySelector('#agent-message [contenteditable]')?.textContent ?? '';
+                return dlg !== null && dlg.innerText.includes('已有未发送的草稿') && draft === 'WebKit chat';
+            })()
+            """
+        )
+        try await harness.click("保留原文")
+        try await harness.until(
+            "document.querySelector('dialog[open]') === null && document.querySelector('#agent-message [contenteditable]')?.textContent === 'WebKit chat'"
+        )
+        try await harness.click("排查问题")
+        try await harness.until(
+            "document.querySelector('dialog[open][data-draft-prompt-dialog=\"true\"]') !== null")
+        try await harness.click("追加到末尾")
+        try await harness.until(
+            """
+            (() => {
+                const draft = document.querySelector('#agent-message [contenteditable]')?.textContent ?? '';
+                return document.querySelector('dialog[open]') === null
+                    && draft.includes('WebKit chat')
+                    && draft.includes('定位根因');
+            })()
+            """
+        )
+        try await harness.click("梳理结构")
+        try await harness.until(
+            "document.querySelector('dialog[open][data-draft-prompt-dialog=\"true\"]') !== null")
+        try await harness.click("替换草稿")
+        try await harness.until(
+            "document.querySelector('dialog[open]') === null && document.querySelector('#agent-message [contenteditable]')?.textContent?.includes('梳理当前工作目录') === true"
         )
         _ = try await harness.web.evaluateJavaScript(
             """
@@ -1492,6 +1552,121 @@ final class WebViewTests: XCTestCase {
         try await harness.until("document.documentElement.scrollWidth <= innerWidth")
     }
 
+    func testAppCenterPaginationLeaveGuardAndDetailOrder() async throws {
+        _ = NSApplication.shared
+        let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "app-center-polish-\(UUID().uuidString)")
+        let core = try HostCore(
+            dataRoot: data,
+            builtins: native.deletingLastPathComponent().appendingPathComponent("dist/builtins"),
+            launcher: native.appendingPathComponent(".build/c-core/process_launcher"),
+            executable: testRuntimeExecutable(native: native),
+            credentials: InMemoryCredentialStore())
+        defer {
+            core.shutdown()
+            try? FileManager.default.removeItem(at: data)
+        }
+        _ = try await login(
+            core, url: XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"]),
+            username: "app-center-polish")
+        let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["app-center"]))
+        defer { harness.close() }
+
+        // Explore starts with 24 items, expands to 26, opens #25, checks single description & ordering, and keeps 26 + focus on return.
+        try await harness.until("document.querySelectorAll('[data-discover-app]').length === 24")
+        try await harness.click("显示更多（剩余 2 项）")
+        try await harness.until("document.querySelectorAll('[data-discover-app]').length === 26")
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-discover-app=\"app-25\"] button:not([data-discover-action])')?.click()"
+        )
+        try await harness.until(
+            """
+            (() => {
+                const text = document.body.innerText;
+                const desc = '用于验证扩展应用 25 的单次简介展示与分页返回。';
+                const occurrences = text.split(desc).length - 1;
+                const permIdx = text.indexOf('权限与隐私');
+                const idIdx = text.indexOf('应用标识');
+                return occurrences === 1 && permIdx > 0 && idIdx > permIdx;
+            })()
+            """
+        )
+        try await harness.click("返回探索")
+        try await harness.until(
+            """
+            document.querySelectorAll('[data-discover-app]').length === 26
+                && document.activeElement?.closest('[data-discover-app]')?.dataset.discoverApp === 'app-25'
+            """
+        )
+
+        // Services expands to 26, opens #25, guards unsaved parameter edits on leave, and keeps 26 + focus on return.
+        try await harness.click("服务管理")
+        try await harness.until("document.querySelectorAll('article[data-service-id]').length === 24")
+        try await harness.click("显示更多（剩余 2 项）")
+        try await harness.until("document.querySelectorAll('article[data-service-id]').length === 26")
+        try await harness.click("查看 服务 25 详情")
+        try await harness.until(
+            """
+            (() => {
+                const detail = document.querySelector('[data-service-detail="svc-25"]');
+                if (!detail) return false;
+                const hasDuplicateScopeHeading = Array.from(detail.querySelectorAll('h2')).some(h => h.textContent.trim() === '正式服务');
+                return !hasDuplicateScopeHeading && detail.innerText.includes('实例数');
+            })()
+            """
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (() => {
+                const label = Array.from(document.querySelectorAll('label')).find(l => l.textContent.includes('实例数'));
+                const input = label?.htmlFor ? document.getElementById(label.htmlFor) : document.querySelector('[data-service-detail="svc-25"] input');
+                if (!input) return false;
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '7');
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                return true;
+            })()
+            """
+        )
+        try await harness.until(
+            """
+            (() => {
+                const label = Array.from(document.querySelectorAll('label')).find(l => l.textContent.includes('实例数'));
+                const input = label?.htmlFor ? document.getElementById(label.htmlFor) : document.querySelector('[data-service-detail="svc-25"] input');
+                return input?.value === '7';
+            })()
+            """
+        )
+        try await harness.click("返回服务管理")
+        try await harness.until(
+            "document.querySelector('[role=alertdialog]')?.innerText.includes('放弃未保存的参数修改？') === true"
+        )
+        try await harness.click("继续编辑")
+        try await harness.until(
+            """
+            (() => {
+                if (document.querySelector('[role=alertdialog]') !== null) return false;
+                const label = Array.from(document.querySelectorAll('label')).find(l => l.textContent.includes('实例数'));
+                const input = label?.htmlFor ? document.getElementById(label.htmlFor) : document.querySelector('[data-service-detail="svc-25"] input');
+                return input?.value === '7';
+            })()
+            """
+        )
+        try await harness.click("返回服务管理")
+        try await harness.until(
+            "document.querySelector('[role=alertdialog]')?.innerText.includes('放弃未保存的参数修改？') === true"
+        )
+        try await harness.click("放弃修改")
+        try await harness.until(
+            """
+            document.querySelector('[data-service-detail]') === null
+                && document.querySelectorAll('article[data-service-id]').length === 26
+                && document.activeElement?.closest('[data-service-id]')?.dataset.serviceId === 'svc-25'
+            """
+        )
+    }
+
     func testPackagedSettingsBridgeThemeAndResponsiveLayout() async throws {
         _ = NSApplication.shared
         let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -1884,16 +2059,19 @@ final class WebViewTests: XCTestCase {
                     const alert=document.querySelector('[data-permissions-alert=\"true\"]');
                     const rect=alert.getBoundingClientRect();
                     const saveBtn=Array.from(document.querySelectorAll('[data-permissions-actions] button')).find(b=>b.textContent.trim()==='保存');
+                    const conflictHeadingCount = (alert.innerText.split('权限已被他人更新').length - 1);
                     return {
                         blocking: document.querySelector('[data-permissions-editor]')?.dataset.blocking === 'true',
                         saveDisabled: saveBtn?.disabled === true || saveBtn?.getAttribute('aria-disabled') === 'true',
-                        inView: rect.top >= -2 && rect.bottom <= window.innerHeight + 2
+                        inView: rect.top >= -2 && rect.bottom <= window.innerHeight + 2,
+                        conflictHeadingCount
                     };
                 })()
                 """) as? [String: Any]
         XCTAssertEqual(conflictInfo?["blocking"] as? Bool, true)
         XCTAssertEqual(conflictInfo?["saveDisabled"] as? Bool, true)
         XCTAssertEqual(conflictInfo?["inView"] as? Bool, true)
+        XCTAssertEqual(conflictInfo?["conflictHeadingCount"] as? Int, 1)
 
         // Clicking disabled Save during conflict must emit zero extra write requests.
         let (writesDuringConflict, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
