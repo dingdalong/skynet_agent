@@ -174,6 +174,7 @@ local function operate()
             project = project,
             app_id = app,
             slot = slot,
+            is_platform_app = req.is_platform_app == true,
             image = image,
             core_namespace = core_ns,
             apps_namespace = apps_ns,

@@ -128,6 +128,7 @@ return Service
 - `main.schema` **必填**：相对 `.proto` 路径，与 `proto/<main.schema>` 严格对应；App Center 会统一注入环境变量 `APP_SCHEMA`。
 - `main.memoryMiB`：64 ~ 16384（默认 512）；`main.egress`：默认 `false`，不需要出网的应用保持 `false`。
 - `main.volume.mountPath`（可选）：仅需文件持久化时声明安全绝对路径（如 `/data`），禁止系统/平台保留路径。配合第 6 节流式 HTTP 上传的文件如需跨重启长期保存，须写入此处挂载目录或存入应用数据库。
+- **只读根文件系统与可写目录**：独立业务应用容器运行期根文件系统为只读（`readOnlyRootFilesystem: true`），严禁写入 `/opt/skynet` 等镜像内路径；仅 `/tmp`（有界临时目录，容器重启后清空）与已声明的 `main.volume.mountPath` 可写。写入 `/tmp` 的临时文件必须在请求结束或中止（`done`/`eof`/`abort`）时及时删除，避免耗尽配额引发容器驱逐。
 - `settings`（可选）：仅限纯字符串参数，不得覆盖平台保留环境变量（`APP_ID`、`APP_SCHEMA`、`APP_DATABASE_CONFIG`、`APP_REGISTRATION_KEY`、`LD_*` 等）；机密参数（`secret: true`）不得声明非空 `default`。
 - 普通独立业务应用**严禁声明 `sandboxes`**，否则会被 App Center 拒绝。
 

@@ -193,6 +193,7 @@ function Deployment.start(center, app)
         end
     end
     local started = Deployment.manage(app, "start", {
+        is_platform_app = is_platform_app(app.app_id),
         deploy = deploy,
         test_quota = test_quota,
         sandbox = sandbox,

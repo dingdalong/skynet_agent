@@ -5,6 +5,12 @@ local names = require("k8s.names")
 local M = {}
 
 M.APP_CLUSTER_PORT = 18090
+-- 非平台独立业务应用初始资源与临时目录硬约束：
+-- /tmp 上限参考网关全局并发流 32 × 单流上传上限 64 MiB = 2 GiB（按需占用磁盘，不预分配）；
+-- CPU 显式设置较小 requests 避免 K8s 在仅设 limits 时默认 requests == limits 导致小节点 Pending。
+M.BUSINESS_TMP_SIZE_LIMIT = "2Gi"
+M.BUSINESS_CPU_REQUEST = "50m"
+M.BUSINESS_CPU_LIMIT = "1"
 
 -- 与 server/agent/deploy/browser/proxy.mjs 的 isBlockedIpv4 保持完全一致。
 M.BLOCKED_IPV4_CIDRS = {
@@ -275,6 +281,7 @@ function M.deployment(opts)
         env_secret_name = M.env_secret_name(opts.app_id, assert(env_hash, "缺少 env_hash 或 env_secret_name"), slot)
     end
     local memory_mib = math.tointeger(deploy.memory_mib) or 512
+    local is_platform = opts.is_platform_app == true
 
     local container = {
         name = "app",
@@ -315,6 +322,7 @@ function M.deployment(opts)
     }
 
     local volumes = {}
+    local volume_mounts = {}
     if type(deploy.volume_mount_path) == "string" and deploy.volume_mount_path ~= "" then
         volumes[#volumes + 1] = {
             name = "app-vol",
@@ -322,12 +330,32 @@ function M.deployment(opts)
                 claimName = M.pvc_name(opts.app_id, slot),
             },
         }
-        container.volumeMounts = {
-            {
-                name = "app-vol",
-                mountPath = deploy.volume_mount_path,
+        volume_mounts[#volume_mounts + 1] = {
+            name = "app-vol",
+            mountPath = deploy.volume_mount_path,
+        }
+    end
+    if not is_platform then
+        -- 独立业务应用启用只读根文件系统（阻断运行期改写 src/*.lua 借 /tmp/skynet-hotfix 绕过代码审查），
+        -- 单独挂载有界 /tmp emptyDir，并配置 CPU 申请/上限。
+        container.securityContext.readOnlyRootFilesystem = true
+        container.resources.requests = {
+            cpu = M.BUSINESS_CPU_REQUEST,
+        }
+        container.resources.limits.cpu = M.BUSINESS_CPU_LIMIT
+        volumes[#volumes + 1] = {
+            name = "tmp",
+            emptyDir = {
+                sizeLimit = M.BUSINESS_TMP_SIZE_LIMIT,
             },
         }
+        volume_mounts[#volume_mounts + 1] = {
+            name = "tmp",
+            mountPath = "/tmp",
+        }
+    end
+    if #volume_mounts > 0 then
+        container.volumeMounts = volume_mounts
     end
 
     local pod_spec = {

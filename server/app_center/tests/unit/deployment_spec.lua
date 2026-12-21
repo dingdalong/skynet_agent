@@ -88,6 +88,9 @@ describe("应用容器操作", function()
                     client_package_root = root .. "/packages",
                     client_package_timeout_ticks = 20,
                     sandbox_manager_addr = "127.0.0.1:18091",
+                    platform_apps = {
+                        { app_id = "agent" },
+                    },
                 },
             },
             ["app_center.deployment"] = false,
@@ -163,6 +166,7 @@ describe("应用容器操作", function()
         Deployment.start(center, reused)
         assert.are.equal(1, #spawned)
         assert.are.equal("start", spawned[1].req.action)
+        assert.is_false(spawned[1].req.is_platform_app)
         assert.are.equal(reg_key, spawned[1].req.registration_key)
         assert.are.equal("secret", spawned[1].req.database.password)
         assert.same({ NOTE = "default-note", TOKEN = "s$1" }, spawned[1].req.app_env)
@@ -236,6 +240,7 @@ describe("应用容器操作", function()
         Deployment.start(center, test_app)
         assert.are.equal(1, #spawned)
         assert.are.equal("test", spawned[1].req.slot)
+        assert.is_false(spawned[1].req.is_platform_app)
         assert.same({ NOTE = "default-note" }, spawned[1].req.app_env)
         assert.is_nil(spawned[1].req.app_env.TOKEN)
         assert.is_nil(spawned[1].req.app_env.SECRET_DEFAULT)
@@ -247,6 +252,21 @@ describe("应用容器操作", function()
         assert.are.equal(2, #spawned)
         assert.same({ NOTE = "test-override", TOKEN = "test-secret-token" }, spawned[2].req.app_env)
         assert.is_nil(spawned[2].req.app_env.SECRET_DEFAULT)
+
+        -- 平台内置应用启动时显式透传 is_platform_app = true
+        center.documents.agent = {
+            approved = { deploy = deploy },
+            registration_key = reg_key,
+            database = { name = "app_agent", username = "app_agent", password = "pw" },
+        }
+        Deployment.start(center, {
+            app_id = "agent",
+            image = "registry.local/agent@sha256:" .. string.rep("b", 64),
+            key = reg_key,
+            host = "127.0.0.1",
+            address = 201,
+        })
+        assert.is_true(spawned[3].req.is_platform_app)
     end)
 
     it("等待应用注册期间 freezing 置位后立即失败退出，不再等到 60 秒超时", function()

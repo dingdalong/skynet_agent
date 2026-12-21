@@ -55,6 +55,7 @@ describe("k8s_compiler", function()
         local opts = {
             project = "skynet-agent",
             app_id = "agent",
+            is_platform_app = true,
             image = digest_img,
             core_namespace = "skynet-agent-core",
             apps_namespace = "skynet-agent-apps",
@@ -99,6 +100,10 @@ describe("k8s_compiler", function()
         assert.is_false(dep.spec.template.spec.automountServiceAccountToken)
         assert.are.equal(digest_img, dep.spec.template.spec.containers[1].image)
         assert.are.equal("1024Mi", dep.spec.template.spec.containers[1].resources.limits.memory)
+        assert.is_nil(dep.spec.template.spec.containers[1].securityContext.readOnlyRootFilesystem)
+        assert.is_nil(dep.spec.template.spec.containers[1].resources.requests)
+        assert.is_nil(dep.spec.template.spec.containers[1].resources.limits.cpu)
+        assert.are.equal(1, #dep.spec.template.spec.containers[1].volumeMounts)
         assert.are.equal("/work", dep.spec.template.spec.containers[1].volumeMounts[1].mountPath)
 
         local runtime_env = compiler.runtime_env({
@@ -126,6 +131,7 @@ describe("k8s_compiler", function()
         local opts = {
             project = "skynet-agent",
             app_id = "agent",
+            is_platform_app = true,
             image = digest_img,
             core_namespace = "skynet-agent-core",
             apps_namespace = "skynet-agent-apps",
@@ -228,6 +234,33 @@ describe("k8s_compiler", function()
         assert.are.equal("app-test", test_dep.spec.selector.matchLabels["skynet.io/role"])
         assert.are.equal("test", test_dep.metadata.labels["skynet.io/slot"])
         assert.are.equal("vol-test-" .. hash, compiler.pvc(test_opts).metadata.name)
+        local test_container = test_dep.spec.template.spec.containers[1]
+        assert.is_true(test_container.securityContext.readOnlyRootFilesystem)
+        assert.are.equal("50m", test_container.resources.requests.cpu)
+        assert.are.equal("1", test_container.resources.limits.cpu)
+        assert.are.equal(2, #test_container.volumeMounts)
+        assert.are.equal("/data", test_container.volumeMounts[1].mountPath)
+        assert.are.equal("/tmp", test_container.volumeMounts[2].mountPath)
+        assert.are.equal("2Gi", test_dep.spec.template.spec.volumes[2].emptyDir.sizeLimit)
+
+        -- 无 PVC 的非平台业务正式槽同样默认启用只读根、/tmp 2Gi 与 CPU 配额
+        local prod_business_dep = compiler.deployment({
+            project = "skynet-agent",
+            app_id = "calc",
+            is_platform_app = false,
+            image = digest_img,
+            core_namespace = "skynet-agent-core",
+            apps_namespace = "skynet-agent-apps",
+            env = test_env,
+            deploy = { schema = "calc/schema.proto", memory_mib = 256 },
+        })
+        local prod_c = prod_business_dep.spec.template.spec.containers[1]
+        assert.is_true(prod_c.securityContext.readOnlyRootFilesystem)
+        assert.are.equal("256Mi", prod_c.resources.limits.memory)
+        assert.are.equal("50m", prod_c.resources.requests.cpu)
+        assert.are.equal("1", prod_c.resources.limits.cpu)
+        assert.same({ { name = "tmp", mountPath = "/tmp" } }, prod_c.volumeMounts)
+        assert.same({ { name = "tmp", emptyDir = { sizeLimit = "2Gi" } } }, prod_business_dep.spec.template.spec.volumes)
 
         local agent_opts = {
             project = "skynet-agent",
