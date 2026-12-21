@@ -305,26 +305,42 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
         assert.is_nil(rep3)
         assert.are.equal(AiReview.ERR_INVALID_OUTPUT, err3)
 
-        -- 构造不含 reviewed_at 恰好落于 6120–6144 字节临界区的报告，验证裁剪后加上 reviewed_at 仍 <= 6144 字节
+        -- 构造不含 reviewed_at 精确为 6136 字节（<= 6144 但加上 reviewed_at 会超限）的临界报告，验证必须触发裁剪且落盘不超 6 KiB
         local findings = {}
-        for i = 1, 7 do
+        for i = 1, 6 do
             findings[i] = {
                 rule_id = "R1",
                 severity = "block",
                 file = "src/service/calc/init.lua",
                 line = 2,
                 title = "t" .. i .. string.rep("a", 80),
-                detail = string.rep("b", 600),
+                detail = string.rep("b", 580),
                 suggestion = string.rep("c", 140),
             }
         end
-        local boundary_raw = cjson.encode({
-            verdict = "block",
-            summary = string.rep("s", 120),
-            findings = findings,
-        })
         local model_256 = "provider/" .. string.rep("m", 247)
         assert.are.equal(256, #model_256)
+        local probe_report = {
+            status = enum.ai_review_status.completed,
+            verdict = "block",
+            summary = "s",
+            findings = findings,
+            reviewer_model = model_256,
+            image_id = pinned,
+        }
+        local pad = (AiReview.MAX_REPORT_BYTES - 8) - #cjson.encode(probe_report)
+        assert.is_true(pad >= 1 and pad <= 1020)
+        local exact_summary = string.rep("s", 1 + pad)
+        probe_report.summary = exact_summary
+        assert.are.equal(AiReview.MAX_REPORT_BYTES - 8, #cjson.encode(probe_report))
+        probe_report.reviewed_at = 9999999999
+        assert.is_true(#cjson.encode(probe_report) > AiReview.MAX_REPORT_BYTES)
+
+        local boundary_raw = cjson.encode({
+            verdict = "block",
+            summary = exact_summary,
+            findings = findings,
+        })
         local rep_ok, err_ok = AiReview.validate_output(boundary_raw, valid_files, model_256, pinned)
         assert.is_nil(err_ok)
         assert.is_table(rep_ok)

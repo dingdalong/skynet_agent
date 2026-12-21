@@ -1989,7 +1989,9 @@ describe("应用中心审批与写入边界", function()
         AppCatalog.review(c, "gate", { request_id = "legacy-no-review", approve = false }, "admin")
         assert.is_nil(c.documents.gate.pending)
 
-        -- 3. block 报告允许提交；批准未传 force_approve 被拒，传 force_approve=true 通过并记 override_risk 与 WARN 审计日志
+        -- 3. block 报告允许提交（含对齐归档上限的长源码路径）；批准未传 force_approve 被拒，传 force_approve=true 通过并记 override_risk 与 WARN 审计日志
+        local long_file_path = "src/service/gate/" .. string.rep("deep/", 52) .. "init.lua"
+        assert.is_true(#long_file_path > 256 and #long_file_path <= 1024)
         assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
             app_id = "gate",
             user_id = "u-dev",
@@ -2003,7 +2005,7 @@ describe("应用中心审批与写入边界", function()
                     {
                         rule_id = "R7",
                         severity = "block",
-                        file = "src/service/gate/init.lua",
+                        file = long_file_path,
                         line = 5,
                         title = "动态加载代码",
                         detail = "调用 load()",

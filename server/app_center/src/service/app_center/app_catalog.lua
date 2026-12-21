@@ -110,7 +110,7 @@ local function sanitize_ai_review(raw, image_id)
                         "AI 审查规则编号无效")
                     assert(item.severity == enum.ai_review_severity.warn
                         or item.severity == enum.ai_review_severity.block, "AI 审查发现级别无效")
-                    assert(valid_utf8_bytes(item.file, 1, 256, false), "AI 审查发现文件路径无效")
+                    assert(valid_utf8_bytes(item.file, 1, 1024, false), "AI 审查发现文件路径无效")
                     assert(math.type(item.line) == "integer" and item.line >= 1, "AI 审查发现行号无效")
                     assert(valid_utf8_bytes(item.title, 1, 256, false), "AI 审查发现标题无效")
                     assert(valid_utf8_bytes(item.detail, 1, 1024, true), "AI 审查发现详情无效")
