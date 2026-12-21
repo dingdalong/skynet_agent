@@ -167,6 +167,21 @@ describe("内置只读 Skills 与 read_skill 工具", function()
         assert.are.equal("completed", record.status)
         assert.are.equal(res.content, record.output)
 
+        local client_rec = { id = "c1b", name = "read_skill" }
+        local client_skill = tools:execute({
+            id = "c1b",
+            name = "read_skill",
+            arguments = '{"name":"skynet-app-client"}',
+        }, {}, {}, client_rec)
+        assert.are.equal(0, judged)
+        assert.is_true(client_skill.ok)
+        assert.are.equal("skynet-app-client", client_skill.name)
+        assert.is_not_nil(client_skill.content:find("AppBoundary", 1, true))
+        assert.is_not_nil(client_skill.content:find("astryx --zh docs layout", 1, true))
+        assert.is_not_nil(client_skill.content:find("astryx --zh template", 1, true))
+        assert.is_not_nil(client_skill.content:find("defineTheme", 1, true))
+        assert.are.equal("completed", client_rec.status)
+
         local missing_rec = { id = "c2", name = "read_skill" }
         local missing = tools:execute({
             id = "c2",

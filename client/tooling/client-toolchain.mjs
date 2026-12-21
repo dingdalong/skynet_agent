@@ -5,6 +5,11 @@ import path from "node:path";
 import { transform } from "esbuild";
 import { clientRoot, tsconfigPaths } from "./app-aliases.mjs";
 import { packageApp } from "./build-apps.mjs";
+import {
+    auditCssTypography,
+    auditJsxTypography,
+    auditSubappThemeAndLocale,
+} from "./check-boundaries.mjs";
 import { createAppScaffold, validateAppId } from "./create-app.mjs";
 import { loadProtocol } from "./load-protocol.mjs";
 import { staticAppProtocol } from "./static-web-protocol.mjs";
@@ -137,12 +142,18 @@ async function auditClientSources(clientDir) {
             }
             const rel = path.relative(clientDir, full);
             const source = await readFile(full, "utf8");
+            if (entry.name.endsWith(".css")) {
+                failures.push(...auditCssTypography(source, rel));
+                continue;
+            }
+            let transformedCode = "";
             if (entry.name.endsWith(".tsx")) {
                 const { code } = await transform(source, {
                     loader: "tsx",
                     jsx: "transform",
                     jsxFactory: "auditElement",
                 });
+                transformedCode = code;
                 const nativeTags = [
                     ...code.matchAll(/\bauditElement\(\s*"([^"]+)"/g),
                 ].map((m) => m[1]);
@@ -151,6 +162,12 @@ async function auditClientSources(clientDir) {
                         `${rel}: 禁止手写原生标签 ${[...new Set(nativeTags)].join(", ")}，请改用 @astryxdesign/core 组件`,
                     );
                 }
+                failures.push(...auditJsxTypography(code, rel));
+            }
+            if (/\.(tsx?|jsx?)$/.test(entry.name)) {
+                failures.push(
+                    ...auditSubappThemeAndLocale(source, transformedCode, rel),
+                );
             }
             if (rel === path.join("src", "runtime.ts")) {
                 if (

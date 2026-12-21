@@ -87,20 +87,21 @@ client/
 
 ## 4. Astryx UI、常用能力与交互规范（`src/view.tsx`）
 
-- 视图层通过 `@skynet/app-sdk` 的 `app.command(type, payload)` 向 `runtime.ts` 发指令，通过 `@skynet/app-sdk/react` 的 `useAppSnapshot<State>()` 订阅状态，并用 `<AppBoundary>` 包裹根组件（`AppBoundary` 已自动注入 Astryx 样式、中文语言包与深浅色主题）。
+- 视图层通过 `@skynet/app-sdk` 的 `app.command(type, payload)` 向 `runtime.ts` 发指令，通过 `@skynet/app-sdk/react` 的 `useAppSnapshot<State>()` 订阅状态，并用 `<AppBoundary>` 包裹根组件。
+- **复用官方 Neutral 主题与中文语言包，禁止另设主题或自建控件层**：`<AppBoundary>` 已统一注入锁定版本的 Astryx Neutral 预编译主题、中文语言包与深浅色/减少动态效果适配。**禁止**在子应用中再次包裹 `<Theme>` / `<I18nProvider>`、导入 `@astryxdesign/theme-*`、调用 `defineTheme` 派生或覆写主题令牌，也不要在官方组件外再包装一套私有控件库或用 CSS 重画控件。
 - **读取用户身份与管理权限**：声明 `user.identity` 后，视图层可从 `useAppSnapshot()` 读取 `snapshot?.user`（`{ userId, username, url }`）；不要依赖 `snapshot?.systemRole`（macOS 宿主仅下发给内置设置应用），若界面需要区分本应用管理员身份，由服务端根据 `identity.administrator` 在业务接口返回。
 - **文件上传、下载与图片预览（复用 `gateway` 权限）**：
   - 视图层使用 `@skynet/app-sdk` 的 `http.request`、`http.upload`、`http.download`、`http.assetUrl` 与 `AppHttpError`：`path` 必须以 `/` 开头、不能含 `..` 或非法编码，宿主自动代理到 `/apps/<app_id><path>`，单次上传上限 `64 MiB`。
   - 渲染服务端图片使用 `@skynet/app-sdk/react` 的 `useAppAssetUrl(path)`，返回 `{ url, loading, error, status, retry }`（自动管理资源释放；加载失败时可用 `retry` 实现“重新加载”按钮）。
 - **严禁**在视图层直接建立 WebSocket/fetch、创建 Worker 或跨应用读写数据。
-- **离线查阅 Astryx 组件文档**：工作区内置离线 `astryx` CLI，**全局参数 `--zh` 必须写在子命令前面**：
-  - 查单个组件 Props：`astryx --zh component <Name> --props`（仅输出 Props 列表，省上下文）。
-  - 按关键词搜索组件：`astryx search <关键词>`（拿到结果里的组件名后改跑 `astryx --zh component <Name> --props`，**不要运行结果中附带的 `npx` 命令**，断网沙盒内会失败）。
-- **只使用 Astryx 组件（`@astryxdesign/core`）**：
-  - 布局与容器：`Layout` / `LayoutHeader` / `LayoutContent` / `LayoutFooter` / `VStack` / `HStack` / `StackItem` / `Card` / `Section` / `Drawer` / `Dialog` / `AlertDialog` / `Divider`。
-  - 排版与控件：`Heading` / `Text` / `Button`（禁用属性为 `isDisabled`）/ `IconButton` / `TextInput` / `TextArea` / `Field` / `Selector` / `CheckboxInput` / `Switch` / `Badge` / `Banner`（错误提示用 `<Banner status="error" title={...} />`）/ `EmptyState` / `List` / `Spinner` / `Skeleton`。
-  - Props 命名习惯：`Button`、`Badge`、`Tabs` 等控件的文案走 `label`（`Text`、`Heading` 走 children）；布尔属性以 `is` / `has` 开头（如 `isDisabled`、`isOpen`、`isLoading`）；输入控件统一用 `value` + `onChange`。
-  - **禁止手写原生 `<div>`、`<span>`、`<button>`、`<input>`**，也不要硬编码亮/暗色值（使用 Astryx 语义令牌以自动适配浅色与深色模式）。
-  - 所有用户可见提示、占位符、按钮和报错信息必须使用清晰简洁的中文。
-- 窄屏与宽屏自适应：使用响应容器宽度布局，长文本设置 `overflowWrap: "anywhere"` 或合理 `maxLines`，避免溢出或遮挡。
-- 运行 `skynet-app check` 会自动同步 `protocol.json` 并执行 `tsc --noEmit` 与 `astryx doctor --built`，必须确保零错误、零原生 DOM 违规。
+- **先查官方布局、页面模板与组合示例再动手**（工作区内置离线 `astryx` CLI，**全局参数 `--zh` 必须写在子命令前面**，**不要运行输出中的 `npx` 命令**）：
+  - 布局与评审原则：`astryx --zh docs layout`、`astryx --zh docs is-my-code-good`。
+  - 按任务找官方模板或组合示例：`astryx --zh build "<任务描述>"`、`astryx --zh template <模板名>`（参考其页面框架、间距与响应方式后接回本应用 `Layout` / `AppBoundary`，不照搬外层壳或额外依赖）。
+  - 查单个组件 Props：`astryx --zh component <Name> --props`（或先 `astryx search <关键词>` 再查 `--props`）。
+- **按任务组织界面与只使用官方组件（`@astryxdesign/core`）**：
+  - 结构与层次：外层用 `Layout`（`height="fill"`，短表单/详情起手 `contentWidth="40rem"`，混合内容 `60rem`）+ `LayoutHeader`（单个 `<Heading level={1}>`）+ `LayoutContent`（`isScrollable`）；同一页保持单一主动作（`variant="primary"`），同一操作不放重复常驻入口。
+  - 控件选型：图文浏览用单列 `List`（主标题 `Heading` + 14px 次级说明 + 独立尾部按钮），多列对比用 `Table`，编辑用 `FormLayout` + `RadioList` / `CheckboxInput` / `TextInput` / `Selector` / `Switch`，独立区块才用 `Card`（避免卡片嵌卡片）。
+  - 完整状态覆盖：加载中用 `Spinner` / `Skeleton`；空态用 `EmptyState` 给出明确下一步；断网或失败用 `Banner` 并附可执行的「重试」按钮；正常填表不用黄色警告，提交期间用 `isLoading` / `isDisabled` 防重入。
+  - Props 与中文排版：`Button`、`Badge`、`Tabs` 等文案走 `label`（`Text`、`Heading` 走 children）；布尔属性以 `is` / `has` 开头；输入控件用 `value` + `onChange`。正文保持默认 14px，辅助说明最小 12px（`type="supporting"` / `size="sm"`），**禁止**使用低于 12px 的字号（`size="xsm"` / `2xs` / `3xs` / `4xs` / `--font-size-xs`）或将 `type="code"` 缩至 `size="sm"`。
+  - **禁止手写原生 `<div>`、`<span>`、`<button>`、`<input>`**，也不要硬编码亮/暗色值；所有可见文案、占位符、按钮和报错均使用清晰简洁的中文。
+- **宽窄屏与真实体验核对**：使用响应容器宽度布局，长中英文与路径设置 `overflowWrap: "anywhere"` 或合理 `maxLines`，避免溢出或遮挡；交付前除确保 `skynet-app check`（自动同步 `protocol.json`、边界检查、`tsc --noEmit` 与 `astryx doctor --built`）零错误外，还需在测试槽实际打开页面核对宽窄屏、浅深色、长中文、空态、断网和失败重试。

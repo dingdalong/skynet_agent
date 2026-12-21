@@ -64,6 +64,46 @@ export function auditCssTypography(css, relative) {
         : [];
 }
 
+export function auditSubappThemeAndLocale(source, transformedCode, relative) {
+    const issues = [];
+    const imports = [
+        ...source.matchAll(
+            /(?:from\s*|import\s*|require\s*\(\s*)["']([^"']+)["']/g,
+        ),
+    ].map((match) => match[1]);
+    for (const name of imports) {
+        if (
+            name.startsWith("@astryxdesign/theme-") ||
+            name.startsWith("@astryxdesign/core/i18n")
+        ) {
+            issues.push(
+                `${relative}: 子应用直接复用 AppBoundary 注入的 Neutral 主题与中文语言包，禁止导入 ${name}`,
+            );
+        }
+    }
+    const stripped = source
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/[^\n]*/g, "");
+    if (/\bdefineTheme\s*\(/.test(stripped)) {
+        issues.push(
+            `${relative}: 子应用禁止调用 defineTheme 自建或派生主题，请复用 AppBoundary 注入的官方 Neutral 主题`,
+        );
+    }
+    if (transformedCode) {
+        const forbiddenProviders = [
+            ...transformedCode.matchAll(
+                /\bauditElement\(\s*(Theme|I18nProvider)\s*,/g,
+            ),
+        ].map((match) => match[1]);
+        if (forbiddenProviders.length) {
+            issues.push(
+                `${relative}: 子应用禁止另行包裹 <${[...new Set(forbiddenProviders)].join("> / <")}>，请复用 AppBoundary 注入的主题与语言`,
+            );
+        }
+    }
+    return issues;
+}
+
 export function auditJsxTypography(transformedCode, relative) {
     const issues = [];
     for (const props of findTextPropsExpressions(transformedCode)) {
@@ -112,12 +152,14 @@ async function inspect(folder) {
         const isBridge = relative.startsWith("packages/host-bridge/");
         const webUI = relative.startsWith("apps/host/web/");
         const webHost = relative.startsWith("packages/web-host/");
+        let transformedCode = "";
         if (entry.name.endsWith(".tsx")) {
             const { code } = await transform(source, {
                 loader: "tsx",
                 jsx: "transform",
                 jsxFactory: "auditElement",
             });
+            transformedCode = code;
             const nativeTags = [
                 ...code.matchAll(/\bauditElement\(\s*"([^"]+)"/g),
             ].map((match) => match[1]);
@@ -126,6 +168,11 @@ async function inspect(folder) {
                     `${relative}: 使用 Astryx 官方组件替代直接绘制的 ${[...new Set(nativeTags)].join(", ")}`,
                 );
             failures.push(...auditJsxTypography(code, relative));
+        }
+        if (isBuiltin) {
+            failures.push(
+                ...auditSubappThemeAndLocale(source, transformedCode, relative),
+            );
         }
         const imports = [
             ...source.matchAll(

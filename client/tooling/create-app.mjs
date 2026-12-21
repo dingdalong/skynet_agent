@@ -66,27 +66,37 @@ const { encodeBody, decodeBody } = createCodec([
 
 export interface AppState {
     online: boolean;
+    pending: boolean;
     seq: number;
     lastReply: string;
     error: string;
 }
 
 export default defineApp<AppState>({
-    initialState: () => ({ online: false, seq: 0, lastReply: "", error: "" }),
+    initialState: () => ({
+        online: false,
+        pending: false,
+        seq: 0,
+        lastReply: "",
+        error: "",
+    }),
     reduce: (state, command) => {
         if (command.type === "$gateway") {
             const payload = command.payload as Record<string, unknown> | null;
             if (payload?.kind === "status") {
+                const online = payload.status === "online";
                 return {
                     state: {
                         ...state,
-                        online: payload.status === "online",
+                        online,
+                        pending: online ? state.pending : false,
                     },
                 };
             }
             return { state };
         }
         if (command.type === "ping") {
+            if (!state.online || state.pending) return { state };
             const seq = state.seq + 1;
             const text =
                 typeof command.payload === "string" && command.payload.trim()
@@ -99,7 +109,7 @@ export default defineApp<AppState>({
                 gatewayMaxMessageBytes,
             );
             return {
-                state: { ...state, seq, error: "" },
+                state: { ...state, seq, pending: true, error: "" },
                 effects: [
                     {
                         id: \`ping:\${seq}\`,
@@ -113,7 +123,11 @@ export default defineApp<AppState>({
             const payload = command.payload as Record<string, unknown> | null;
             if (payload?.error) {
                 return {
-                    state: { ...state, error: String(payload.error) },
+                    state: {
+                        ...state,
+                        pending: false,
+                        error: String(payload.error),
+                    },
                 };
             }
             const value = payload?.value as Record<string, unknown> | null;
@@ -123,12 +137,14 @@ export default defineApp<AppState>({
                     return {
                         state: {
                             ...state,
+                            pending: false,
                             lastReply: String(decoded.body.text ?? ""),
                             error: "",
                         },
                     };
                 }
             }
+            return { state: { ...state, pending: false } };
         }
         return { state };
     },
@@ -146,37 +162,179 @@ export default defineApp<AppState>({
         if (command.type === "increment") {
             return { state: { count: state.count + 1 } };
         }
+        if (command.type === "reset") {
+            return { state: { count: 0 } };
+        }
         return { state };
     },
 });
 `;
     const viewSource = withProtocol
-        ? `import { createRoot } from "react-dom/client";
-import { Banner, Button, Heading, Text, VStack } from "@astryxdesign/core";
+        ? `import { useCallback, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+    Badge,
+    Banner,
+    Button,
+    Card,
+    Center,
+    EmptyState,
+    Heading,
+    HStack,
+    Layout,
+    LayoutContent,
+    LayoutHeader,
+    Spinner,
+    Text,
+    VStack,
+} from "@astryxdesign/core";
 import { app } from "@skynet/app-sdk";
 import { AppBoundary, useAppSnapshot } from "@skynet/app-sdk/react";
 import type { AppState } from "./runtime";
 
 function App() {
     const snapshot = useAppSnapshot<AppState>();
+    const [commandError, setCommandError] = useState("");
     const state = snapshot?.state;
+
+    const sendPing = useCallback(() => {
+        setCommandError("");
+        void app.command("ping", "hello").catch((error: unknown) => {
+            setCommandError(
+                error instanceof Error ? error.message : String(error),
+            );
+        });
+    }, []);
+
+    if (!snapshot) {
+        return (
+            <Center axis="both" height="100dvh" padding={6}>
+                <Spinner label="正在载入应用…" />
+            </Center>
+        );
+    }
+
+    if (snapshot.error || !state) {
+        return (
+            <Center axis="both" height="100dvh" padding={6}>
+                <EmptyState
+                    headingLevel={2}
+                    title="应用暂时不可用"
+                    description={snapshot.error || "应用运行时未返回有效状态。"}
+                    actions={
+                        <Button
+                            label="重新载入"
+                            variant="primary"
+                            onClick={() => location.reload()}
+                        />
+                    }
+                />
+            </Center>
+        );
+    }
+
+    const errorMessage = commandError || state.error;
+
     return (
-        <VStack as="main" gap={4} padding={4}>
-            <Heading level={1}>${displayName}</Heading>
-            {state?.error ? (
-                <Banner status="error" title={state.error} />
-            ) : null}
-            <Text>
-                {state?.lastReply
-                    ? \`服务端响应：\${state.lastReply}\`
-                    : "点击按钮验证前后端通道"}
-            </Text>
-            <Button
-                label="发送 Ping"
-                isDisabled={!state?.online}
-                onClick={() => void app.command("ping", "hello")}
-            />
-        </VStack>
+        <Layout
+            height="fill"
+            contentWidth="40rem"
+            header={
+                <LayoutHeader hasDivider padding={4}>
+                    <HStack
+                        gap={2}
+                        hAlign="between"
+                        vAlign="center"
+                        wrap="wrap"
+                        width="100%"
+                    >
+                        <Heading
+                            level={1}
+                            style={{ overflowWrap: "anywhere" }}
+                        >
+                            ${displayName}
+                        </Heading>
+                        <Badge
+                            variant={state.online ? "success" : "neutral"}
+                            label={state.online ? "已连接" : "未连接"}
+                        />
+                    </HStack>
+                </LayoutHeader>
+            }
+            content={
+                <LayoutContent
+                    isScrollable
+                    padding={4}
+                    style={{ overscrollBehavior: "contain" }}
+                >
+                    <VStack as="main" gap={4} width="100%">
+                        {!state.online && (
+                            <Banner
+                                status="warning"
+                                title="当前未连接服务器"
+                                description="请检查网络连接，恢复后即可重新发送请求。"
+                            />
+                        )}
+                        {errorMessage && (
+                            <Banner
+                                status="error"
+                                title="请求未完成"
+                                description={errorMessage}
+                                data-selectable="true"
+                                endContent={
+                                    <Button
+                                        label="重试"
+                                        variant="secondary"
+                                        size="sm"
+                                        isDisabled={
+                                            !state.online || state.pending
+                                        }
+                                        onClick={sendPing}
+                                    />
+                                }
+                            />
+                        )}
+                        {state.lastReply ? (
+                            <Card padding={4} width="100%">
+                                <VStack gap={3} width="100%">
+                                    <Heading level={2}>服务端响应</Heading>
+                                    <Text
+                                        data-selectable="true"
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
+                                        {state.lastReply}
+                                    </Text>
+                                    <HStack gap={2} wrap="wrap">
+                                        <Button
+                                            label="再次发送"
+                                            variant="primary"
+                                            isLoading={state.pending}
+                                            isDisabled={!state.online}
+                                            onClick={sendPing}
+                                        />
+                                    </HStack>
+                                </VStack>
+                            </Card>
+                        ) : (
+                            <EmptyState
+                                headingLevel={2}
+                                title="尚未收到服务端响应"
+                                description="点击下方按钮验证当前应用与服务端的双向通道。"
+                                actions={
+                                    <Button
+                                        label="发送请求"
+                                        variant="primary"
+                                        isLoading={state.pending}
+                                        isDisabled={!state.online}
+                                        onClick={sendPing}
+                                    />
+                                }
+                            />
+                        )}
+                    </VStack>
+                </LayoutContent>
+            }
+        />
     );
 }
 
@@ -186,23 +344,136 @@ createRoot(document.getElementById("root")!).render(
     </AppBoundary>,
 );
 `
-        : `import { createRoot } from "react-dom/client";
-import { Button, Heading, VStack } from "@astryxdesign/core";
+        : `import { useCallback, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+    Banner,
+    Button,
+    Card,
+    Center,
+    EmptyState,
+    Heading,
+    HStack,
+    Layout,
+    LayoutContent,
+    LayoutHeader,
+    Spinner,
+    Text,
+    VStack,
+} from "@astryxdesign/core";
 import { app } from "@skynet/app-sdk";
 import { AppBoundary, useAppSnapshot } from "@skynet/app-sdk/react";
 import type { AppState } from "./runtime";
 
 function App() {
     const snapshot = useAppSnapshot<AppState>();
-    const count = snapshot?.state?.count ?? 0;
+    const [commandError, setCommandError] = useState("");
+    const state = snapshot?.state;
+
+    const runCommand = useCallback((name: "increment" | "reset") => {
+        setCommandError("");
+        void app.command(name).catch((error: unknown) => {
+            setCommandError(
+                error instanceof Error ? error.message : String(error),
+            );
+        });
+    }, []);
+
+    if (!snapshot) {
+        return (
+            <Center axis="both" height="100dvh" padding={6}>
+                <Spinner label="正在载入应用…" />
+            </Center>
+        );
+    }
+
+    if (snapshot.error || !state) {
+        return (
+            <Center axis="both" height="100dvh" padding={6}>
+                <EmptyState
+                    headingLevel={2}
+                    title="应用暂时不可用"
+                    description={snapshot.error || "应用运行时未返回有效状态。"}
+                    actions={
+                        <Button
+                            label="重新载入"
+                            variant="primary"
+                            onClick={() => location.reload()}
+                        />
+                    }
+                />
+            </Center>
+        );
+    }
+
     return (
-        <VStack as="main" gap={4} padding={4}>
-            <Heading level={1}>${displayName}</Heading>
-            <Button
-                label={\`计数 \${count}\`}
-                onClick={() => void app.command("increment")}
-            />
-        </VStack>
+        <Layout
+            height="fill"
+            contentWidth="40rem"
+            header={
+                <LayoutHeader hasDivider padding={4}>
+                    <Heading level={1} style={{ overflowWrap: "anywhere" }}>
+                        ${displayName}
+                    </Heading>
+                </LayoutHeader>
+            }
+            content={
+                <LayoutContent
+                    isScrollable
+                    padding={4}
+                    style={{ overscrollBehavior: "contain" }}
+                >
+                    <VStack as="main" gap={4} width="100%">
+                        {commandError && (
+                            <Banner
+                                status="error"
+                                title="操作未完成"
+                                description={commandError}
+                                data-selectable="true"
+                            />
+                        )}
+                        {state.count > 0 ? (
+                            <Card padding={4} width="100%">
+                                <VStack gap={3} width="100%">
+                                    <Heading level={2}>当前记录</Heading>
+                                    <Text hasTabularNumbers>
+                                        已记录{" "}
+                                        {state.count.toLocaleString("zh-CN")} 次
+                                    </Text>
+                                    <HStack gap={2} wrap="wrap">
+                                        <Button
+                                            label="再记一次"
+                                            variant="primary"
+                                            onClick={() =>
+                                                runCommand("increment")
+                                            }
+                                        />
+                                        <Button
+                                            label="清零"
+                                            variant="secondary"
+                                            onClick={() => runCommand("reset")}
+                                        />
+                                    </HStack>
+                                </VStack>
+                            </Card>
+                        ) : (
+                            <EmptyState
+                                headingLevel={2}
+                                title="还没有记录"
+                                description="点击下方按钮记录第一次操作，状态会自动随当前账号保存。"
+                                actions={
+                                    <Button
+                                        label="记录一次"
+                                        variant="primary"
+                                        onClick={() => runCommand("increment")}
+                                    />
+                                }
+                            />
+                        )}
+                    </VStack>
+                </LayoutContent>
+            }
+        />
     );
 }
 

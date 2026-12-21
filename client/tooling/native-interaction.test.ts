@@ -465,4 +465,116 @@ describe("native interaction guard", () => {
             ),
         ).toEqual([]);
     });
+
+    it("blocks custom theme/locale providers in subapps and validates both createAppScaffold templates", async () => {
+        const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+        const { tmpdir } = await import("node:os");
+        const path = await import("node:path");
+        const { transform } = await import("esbuild");
+        const boundariesModuleUrl = new URL(
+            "./check-boundaries.mjs",
+            import.meta.url,
+        ).href;
+        const scaffoldModuleUrl = new URL("./create-app.mjs", import.meta.url)
+            .href;
+        const { auditJsxTypography, auditSubappThemeAndLocale } = (await import(
+            boundariesModuleUrl
+        )) as {
+            auditJsxTypography: (code: string, relative: string) => string[];
+            auditSubappThemeAndLocale: (
+                source: string,
+                code: string,
+                relative: string,
+            ) => string[];
+        };
+        const { createAppScaffold } = (await import(scaffoldModuleUrl)) as {
+            createAppScaffold: (opts: {
+                id: string;
+                name: string;
+                destination: string;
+                withProtocol?: boolean;
+            }) => Promise<unknown>;
+        };
+        const compile = async (tsx: string) =>
+            (
+                await transform(tsx, {
+                    loader: "tsx",
+                    jsx: "transform",
+                    jsxFactory: "auditElement",
+                })
+            ).code;
+
+        const badThemeSource = `
+            import { Theme } from "@astryxdesign/core";
+            import { neutralTheme } from "@astryxdesign/theme-neutral/built";
+            export function Bad() { return <Theme theme={neutralTheme}>hi</Theme>; }
+        `;
+        expect(
+            auditSubappThemeAndLocale(
+                badThemeSource,
+                await compile(badThemeSource),
+                "bad.tsx",
+            ).length,
+        ).toBeGreaterThanOrEqual(2);
+
+        const badDefineTheme = `
+            import { defineTheme } from "@astryxdesign/core";
+            const custom = defineTheme({ name: "custom" });
+            export default custom;
+        `;
+        expect(
+            auditSubappThemeAndLocale(badDefineTheme, "", "custom.ts"),
+        ).toHaveLength(1);
+
+        const okAppSource = `
+            // <Theme> in comment must be ignored
+            import { AppBoundary } from "@skynet/app-sdk/react";
+            import { Heading } from "@astryxdesign/core";
+            export function Ok() { return <AppBoundary><Heading level={1}>标题</Heading></AppBoundary>; }
+        `;
+        expect(
+            auditSubappThemeAndLocale(
+                okAppSource,
+                await compile(okAppSource),
+                "ok.tsx",
+            ),
+        ).toEqual([]);
+
+        const tempRoot = await mkdtemp(
+            path.join(tmpdir(), "skynet-scaffold-test-"),
+        );
+        try {
+            for (const withProtocol of [false, true]) {
+                const dir = path.join(
+                    tempRoot,
+                    withProtocol ? "with-proto" : "plain",
+                );
+                await createAppScaffold({
+                    id: withProtocol ? "demo-proto" : "demo-plain",
+                    name: "这是一个用于验收换行与排版的超长中文独立应用名称",
+                    destination: dir,
+                    withProtocol,
+                });
+                const view = await readFile(
+                    path.join(dir, "src/view.tsx"),
+                    "utf8",
+                );
+                const code = await compile(view);
+                const nativeTags = [
+                    ...code.matchAll(/\bauditElement\(\s*"([^"]+)"/g),
+                ].map((m) => m[1]);
+                expect(nativeTags).toEqual([]);
+                expect(auditJsxTypography(code, "src/view.tsx")).toEqual([]);
+                expect(
+                    auditSubappThemeAndLocale(view, code, "src/view.tsx"),
+                ).toEqual([]);
+                expect(view).toContain("AppBoundary");
+                expect(view).toContain("EmptyState");
+                expect(view).toContain("Heading");
+                expect(view).toContain("Banner");
+            }
+        } finally {
+            await rm(tempRoot, { recursive: true, force: true });
+        }
+    });
 });
