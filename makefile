@@ -84,6 +84,7 @@ format: client-preflight client-dev-image
 
 check: check-workspace-format
 	@$(MAKE) client-check
+	@python3 deploy/check-versions.py
 
 check-workspace-format: client-preflight client-dev-image
 	@$(MAKE) -C "$(SERVER_DIR)" check-basic

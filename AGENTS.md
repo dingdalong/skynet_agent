@@ -18,6 +18,7 @@
 
 - 当前项目尚未上线，无需兼容旧版本或安排系统过渡期。实现变更需要清理旧数据时，先确认删除范围与授权，再清理受影响的数据。
 - 本地部署用于开发和验收。需要更新、重启或停服时可以直接执行，允许服务中断。
+- 凡改动组件运行期代码或共享层（`skynet_base`、`platform_sdk`、`common`、`client/packages`、`client/native`），出方案与收尾独立审查时均须核对全部受影响组件的发布号（`server/*/VERSION`、`client/builtins/*/manifest.json`、`client/apps/host/package.json`，规则见[隐式约定](隐式约定.md#组件版本)），并运行 `python3 deploy/check-versions.py` 核查漏升版。
 - 任务结束时，清理本次测试创建的临时进程、容器、测试镜像标签、Namespace、Pod、PVC、带项目前缀的集群级 VAP、网络、卷和测试客户端。用于用户继续验收的本机日常服务保持运行；已打开并用于交付验收的日常客户端可以保留。交付时说明实际 Gateway 地址、已验证版本、客户端打开方式和服务停止命令（`./server/control.sh stop` 或对应 `kubectl` 命令）。用户明确要求关闭时，按要求关闭。
 
 ## 按任务查阅
