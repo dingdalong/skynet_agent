@@ -162,11 +162,11 @@ export async function verifyClientPackages({
             );
         });
 
-        // 写入足够多的分页记录后重建 app-center Pod，验证 PVC 持久化与 64 KiB 目录分页。
+        // 写入足够多的分页记录后重建 app-center Pod，验证 PVC 持久化与 192 KiB 目录分页。
         await mongo(`
             const client = {version: "1.0.0", description: "目录分页".repeat(24),
                 permissions: Array.from({length: 50}, (_, i) => "apps.call:echo:a" + "b".repeat(130) + i)};
-            apps.insertMany(Array.from({length: 12}, (_, i) => ({
+            apps.insertMany(Array.from({length: 32}, (_, i) => ({
                 _id: "page-" + String(i).padStart(2, "0"),
                 pending: {name: "分页测试", client}
             })));
@@ -191,7 +191,7 @@ export async function verifyClientPackages({
                 .filter(({ app_id }) => app_id.startsWith("page-"))
                 .map(({ app_id }) => app_id),
             Array.from(
-                { length: 12 },
+                { length: 32 },
                 (_, index) => "page-" + String(index).padStart(2, "0"),
             ),
         );

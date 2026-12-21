@@ -39,6 +39,27 @@ message AppCenterSettingInput {
   string value = 2;
   bool clear = 3;
 }
+message AppCenterAiReviewFinding {
+  string rule_id = 1;
+  string severity = 2;
+  string file = 3;
+  uint32 line = 4;
+  string title = 5;
+  string detail = 6;
+  string suggestion = 7;
+}
+message AppCenterAiReview {
+  string status = 1;
+  string verdict = 2;
+  string summary = 3;
+  repeated AppCenterAiReviewFinding findings = 4;
+  string reviewer_model = 5;
+  uint64 reviewed_at = 6;
+  string image_id = 7;
+  string error = 8;
+  uint32 skipped_file_count = 9;
+  repeated string skipped_files = 10;
+}
 message AppCenterVersion {
   string request_id = 1;
   string name = 2;
@@ -48,6 +69,10 @@ message AppCenterVersion {
   string reviewer = 6;
   AppCenterClientPackage client = 7;
   AppCenterDeploySummary deploy = 8;
+  AppCenterAiReview ai_review = 9;
+  string exception_note = 10;
+  uint32 block_count = 11;
+  bool override_risk = 12;
 }
 message AppCenterCreatePending {
   string request_id = 1;
@@ -189,6 +214,7 @@ message AppCenterReviewReq {
   string request_id = 2;
   bool approve = 3;
   repeated AppCenterSettingInput settings = 4;
+  bool force_approve = 5;
 }
 message AppCenterReviewRes {
   int32 ret = 1;

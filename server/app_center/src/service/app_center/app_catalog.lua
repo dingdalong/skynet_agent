@@ -1,5 +1,7 @@
 local rpc = require("rpc")
 local error_code = require("error_code")
+local enum = require("enum")
+local cjson = require("cjson")
 local queue = require("skynet.queue")
 local crypt = require("skynet.crypt")
 local crypto = require("helper.crypto")
@@ -21,6 +23,121 @@ end
 
 local function store(command, ...)
     return rpc.call_timeout(180, ".database", command, "app_center", ...)
+end
+
+local MAX_EXCEPTION_NOTE_CHARS = 500
+local MAX_AI_REVIEW_BYTES = 6 * 1024
+local MAX_AI_REVIEW_FINDINGS = 32
+local MAX_AI_REVIEW_SKIPPED_FILES = 10
+local MAX_AI_REVIEW_SKIPPED_PATH_BYTES = 128
+
+local function valid_utf8_bytes(text, min_bytes, max_bytes, allow_newline)
+    if type(text) ~= "string" then return false end
+    if #text < min_bytes or #text > max_bytes or not utf8.len(text) then return false end
+    if allow_newline then
+        return not text:find("[%z\1-\8\11\12\14-\31\127]")
+    end
+    return not text:find("%c")
+end
+
+local function normalize_exception_note(note)
+    if note == nil or note == "" then
+        return nil
+    end
+    assert(type(note) == "string", "例外说明必须是字符串")
+    local len = utf8.len(note)
+    assert(len and len <= MAX_EXCEPTION_NOTE_CHARS and not note:find("%c"),
+        "例外说明无效（最多 500 字且不含控制字符）")
+    if not note:match("%S") then
+        return nil
+    end
+    return note
+end
+
+local function sanitize_ai_review(raw, image_id)
+    assert(type(raw) == "table", "AI 审查报告格式无效")
+    assert(type(image_id) == "string" and image_id:find("@sha256:", 1, true), "AI 审查镜像摘要无效")
+    local status = raw.status
+    assert(status == enum.ai_review_status.completed or status == enum.ai_review_status.failed,
+        "AI 审查报告状态无效")
+
+    local clean = {
+        status = status,
+        image_id = image_id,
+        reviewed_at = os.time(),
+    }
+    if raw.reviewer_model ~= nil and raw.reviewer_model ~= "" then
+        assert(valid_utf8_bytes(raw.reviewer_model, 1, 128, false), "AI 审查模型标识无效")
+        clean.reviewer_model = raw.reviewer_model
+    end
+    local skipped_count = raw.skipped_file_count
+    if skipped_count ~= nil then
+        assert(math.type(skipped_count) == "integer" and skipped_count >= 0, "AI 审查跳过文件数无效")
+        if skipped_count > 0 then clean.skipped_file_count = skipped_count end
+    end
+    if raw.skipped_files ~= nil then
+        assert(type(raw.skipped_files) == "table" and #raw.skipped_files <= MAX_AI_REVIEW_SKIPPED_FILES,
+            "AI 审查跳过文件样例超出上限")
+        if #raw.skipped_files > 0 then
+            local samples = {}
+            for i = 1, #raw.skipped_files do
+                local path = raw.skipped_files[i]
+                assert(valid_utf8_bytes(path, 1, MAX_AI_REVIEW_SKIPPED_PATH_BYTES, false),
+                    "AI 审查跳过文件路径无效")
+                samples[i] = path
+            end
+            clean.skipped_files = samples
+        end
+    end
+
+    if status == enum.ai_review_status.completed then
+        local verdict = raw.verdict
+        assert(verdict == enum.ai_review_verdict.pass
+            or verdict == enum.ai_review_verdict.warn
+            or verdict == enum.ai_review_verdict.block, "AI 审查结论无效")
+        assert(valid_utf8_bytes(raw.summary, 1, 1024, true), "AI 审查总评无效")
+        clean.verdict = verdict
+        clean.summary = raw.summary
+        if raw.findings ~= nil then
+            assert(type(raw.findings) == "table" and #raw.findings <= MAX_AI_REVIEW_FINDINGS,
+                "AI 审查发现条数超出上限")
+            if #raw.findings > 0 then
+                local findings = {}
+                for i = 1, #raw.findings do
+                    local item = raw.findings[i]
+                    assert(type(item) == "table", "AI 审查发现项无效")
+                    assert(type(item.rule_id) == "string" and item.rule_id:match("^R%d+$"),
+                        "AI 审查规则编号无效")
+                    assert(item.severity == enum.ai_review_severity.warn
+                        or item.severity == enum.ai_review_severity.block, "AI 审查发现级别无效")
+                    assert(valid_utf8_bytes(item.file, 1, 256, false), "AI 审查发现文件路径无效")
+                    assert(math.type(item.line) == "integer" and item.line >= 1, "AI 审查发现行号无效")
+                    assert(valid_utf8_bytes(item.title, 1, 256, false), "AI 审查发现标题无效")
+                    assert(valid_utf8_bytes(item.detail, 1, 1024, true), "AI 审查发现详情无效")
+                    local entry = {
+                        rule_id = item.rule_id,
+                        severity = item.severity,
+                        file = item.file,
+                        line = item.line,
+                        title = item.title,
+                        detail = item.detail,
+                    }
+                    if item.suggestion ~= nil and item.suggestion ~= "" then
+                        assert(valid_utf8_bytes(item.suggestion, 1, 512, true), "AI 审查修复建议无效")
+                        entry.suggestion = item.suggestion
+                    end
+                    findings[i] = entry
+                end
+                clean.findings = findings
+            end
+        end
+    else
+        assert(valid_utf8_bytes(raw.error, 1, 256, false), "AI 审查失败原因无效")
+        clean.error = raw.error
+    end
+
+    assert(#cjson.encode(clean) <= MAX_AI_REVIEW_BYTES, "AI 审查报告体积超过 6 KiB 上限")
+    return clean
 end
 
 local function valid_app_name(name)
@@ -104,7 +221,7 @@ function AppCatalog.lock(center, id)
     return center.locks[id]
 end
 
-local function decision(pending, accepted, reviewer)
+local function decision(pending, accepted, reviewer, override_risk)
     return {
         request_id = pending.request_id,
         accepted = accepted,
@@ -114,6 +231,7 @@ local function decision(pending, accepted, reviewer)
         image_id = pending.image_id,
         client = pending.client,
         deploy = pending.deploy,
+        override_risk = override_risk == true or nil,
     }
 end
 
@@ -139,6 +257,7 @@ function AppCatalog.purge_database(center, id)
     doc.test_slot, doc.test_desired, doc.test_registration_key = nil, nil, nil
     doc.test_settings, doc.test_secret_keys, doc.test_settings_revision = nil, nil, nil
     doc.test_quota, doc.pending_test_quota = nil, nil
+    doc.block_image_count = nil
     save(center, doc)
 end
 
@@ -584,6 +703,15 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
         doc.test_settings_revision = (doc.test_settings_revision or 0) + 1
     end
     local prev_reset = doc.test_slot and doc.test_slot.reset_revision or 0
+    -- 仅当同摘要且应用名称完全未变时继承当前测试槽已有 AI 审查报告；改名重部署正常放行，但不继承旧报告。
+    local inherited_ai_review
+    if type(doc.test_slot) == "table"
+        and doc.test_slot.image_id == packaged.image_id
+        and (doc.test_slot.name or doc.name or id) == name
+        and type(doc.test_slot.ai_review) == "table"
+        and doc.test_slot.ai_review.image_id == packaged.image_id then
+        inherited_ai_review = table.deep_copy(doc.test_slot.ai_review)
+    end
     doc.test_slot = {
         build_id = report.build_id,
         name = name,
@@ -593,6 +721,7 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
             or (client and client.version) or "",
         client = client,
         deploy = deploy,
+        ai_review = inherited_ai_review,
         updated_by = type(opts) == "table" and opts.updated_by or "",
         updated_at = os.time(),
         reset_revision = prev_reset + ((type(opts) == "table" and opts.reset == true) and 1 or 0),
@@ -643,10 +772,44 @@ function AppCatalog.purge_test_slot(center, id)
     save(center, doc)
 end
 
+---保存测试槽不可变镜像对应的 AI 辅助审查报告（同镜像已 completed 时不覆盖直接返回库版）。
+---@param center app_center.Service
+---@param id string
+---@param args { image_id: string, reviewed_name: string, ai_review: table }
+---@return table report
+---@return boolean saved
+function AppCatalog.save_ai_review(center, id, args)
+    assert(not AppCatalog.is_platform_app(id), "平台内置应用无需保存测试槽 AI 审查报告")
+    assert(type(args) == "table", "缺少 AI 审查报告参数")
+    local doc = table.deep_copy(assert(center.documents[id], "应用未立项"))
+    assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
+    if AppCatalog.has_pending_removal(doc) then
+        retryable_error("下架清理未完成，请重试")
+    end
+    local slot = assert(doc.test_slot, "当前没有已部署的测试槽")
+    assert(type(args.image_id) == "string" and slot.image_id == args.image_id,
+        "测试槽镜像已变更，本次 AI 审查结果已过期")
+    local current_name = slot.name or doc.name or id
+    assert(type(args.reviewed_name) == "string" and current_name == args.reviewed_name,
+        "测试槽应用名称已变更，本次 AI 审查结果已过期")
+    if type(slot.ai_review) == "table"
+        and slot.ai_review.image_id == args.image_id
+        and slot.ai_review.status == enum.ai_review_status.completed then
+        return table.deep_copy(slot.ai_review), false
+    end
+    local clean = sanitize_ai_review(args.ai_review, args.image_id)
+    slot.ai_review = clean
+    if clean.status == enum.ai_review_status.completed and clean.verdict == enum.ai_review_verdict.block then
+        doc.block_image_count = (math.tointeger(doc.block_image_count) or 0) + 1
+    end
+    save(center, doc)
+    return table.deep_copy(clean), true
+end
+
 ---将测试槽已验证的不可变 @sha256 镜像晋升提交为正式发布待审申请。
 ---@param center app_center.Service
 ---@param id string
----@param args { name?: string }?
+---@param args { name?: string, exception_note?: string }?
 ---@return string request_id
 function AppCatalog.submit_release(center, id, args)
     assert(not AppCatalog.is_platform_app(id), "平台内置应用不可通过测试槽提交发布")
@@ -658,20 +821,31 @@ function AppCatalog.submit_release(center, id, args)
     local slot = assert(doc.test_slot, "当前没有已部署的测试槽版本可供正式发布")
     assert(type(slot.image_id) == "string" and slot.image_id:find("@sha256:", 1, true),
         "测试槽镜像缺少不可变 @sha256 摘要")
+    local reviewed_name = slot.name or doc.name or id
     local name = (type(args) == "table" and type(args.name) == "string" and args.name ~= "" and args.name)
-        or slot.name or doc.name or id
+        or reviewed_name
     assert(valid_app_name(name), "应用名称无效")
-    assert(not slot.client or not slot.name or name == slot.name,
-        "含客户端包的应用正式发布名称必须与测试槽清单一致")
+    assert(name == reviewed_name, "正式发布应用名称必须与已审测试槽一致")
+    local exception_note = normalize_exception_note(type(args) == "table" and args.exception_note or nil)
+    local ai_review
+    if type(slot.ai_review) == "table" and slot.ai_review.image_id == slot.image_id then
+        ai_review = table.deep_copy(slot.ai_review)
+    end
+    local block_count = math.tointeger(doc.block_image_count) or 0
     local candidate = {
         name = name,
         image = slot.image,
         image_id = slot.image_id,
         client = slot.client and table.deep_copy(slot.client) or nil,
         deploy = slot.deploy and table.deep_copy(slot.deploy) or nil,
+        ai_review = ai_review,
+        exception_note = exception_note,
+        block_count = block_count > 0 and block_count or nil,
     }
     if doc.pending then
         assert(same(doc.pending, candidate), "已有其他待审正式发布申请")
+        assert((doc.pending.exception_note or "") == (candidate.exception_note or ""),
+            "已有同版本待审申请，但例外说明与原申请不一致")
         return doc.pending.request_id
     end
     assert(doc.removed or not same(doc.approved, candidate), "此版本已正式发布")
@@ -725,9 +899,17 @@ function AppCatalog.review(center, id, args, reviewer)
         end
         doc.created = true
         doc.name = doc.name or pending.name
-        doc.last = decision(pending, true, reviewer)
+        doc.last = decision(pending, true, reviewer, false)
         if not doc.approved or doc.removed then doc.desired = true end
-        doc.approved, doc.removed, doc.pending = pending, nil, nil
+        local approved_version = table.deep_copy(pending)
+        approved_version.ai_review = nil
+        approved_version.exception_note = nil
+        approved_version.block_count = nil
+        approved_version.override_risk = nil
+        local deducted = math.max(0,
+            (math.tointeger(doc.block_image_count) or 0) - (math.tointeger(pending.block_count) or 0))
+        doc.block_image_count = deducted > 0 and deducted or nil
+        doc.approved, doc.removed, doc.pending = approved_version, nil, nil
     else
         if not doc.database then
             local code = rpc.call_no_timeout(".database", "revoke", "app_" .. pending.request_id)
@@ -762,6 +944,7 @@ function AppCatalog.remove(center, id)
     doc.test_desired = false
     doc.test_settings, doc.test_secret_keys, doc.test_settings_revision = nil, nil, nil
     doc.test_quota, doc.pending_test_quota = nil, nil
+    doc.block_image_count = nil
     doc.revoke_admins_pending = true
     doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil
     save(center, doc)

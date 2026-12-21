@@ -83,10 +83,11 @@ describe("应用中心公开目录", function()
         assert.are_not.equal(1, read("runtime.js", 0, string.rep("d", 64)).ret)
     end)
 
-    it("按实际 64 KiB 帧预算分页，不丢失上架记录", function()
+    it("按实际 192 KiB 单帧预算分页，并支持单条超大记录（>192 KiB 且 <4 MiB）独立成页且前后游标不丢不重", function()
+        local limits = Frame.limits()
         local client = { description = string.rep("应用", 120), permissions = {}, network_origins = {} }
         for index = 1, 50 do client.permissions[index] = "apps.call:example:" .. string.rep("a", 140) end
-        for index = 1, 12 do
+        for index = 1, 24 do
             local id = string.format("test-%02d", index)
             local version = { name = id, client = client }
             center.documents[id] = { pending = version, approved = version, last = version }
@@ -97,7 +98,7 @@ describe("应用中心公开目录", function()
             assert.are.equal(1, page.ret)
             pages = pages + 1
             local frame = Frame.pack(Frame.response, 1, "app-center", center.codec:encode_body("AppCenterListRes", page))
-            assert.is_true(#frame <= 65536)
+            assert.is_true(#frame <= limits.fragment_chunk_bytes)
             for _, item in ipairs(page.catalog) do
                 assert.is_nil(ids[item.app_id])
                 ids[item.app_id] = true
@@ -105,7 +106,102 @@ describe("应用中心公开目录", function()
             after = page.next_app_id or ""
         until after == ""
         assert.is_true(pages > 1)
-        for index = 1, 12 do assert.is_true(ids[string.format("test-%02d", index)]) end
+        for index = 1, 24 do assert.is_true(ids[string.format("test-%02d", index)]) end
+
+        -- 构造单条超过 192 KiB 单帧上限（48 个满额参数 + 测试槽 + 待审 + 正式 + 满额 AI 报告与例外说明）
+        -- 的应用夹在普通记录前后，验证单条独立成页且不超过 4 MiB 整包上限、前后游标推进无重复无遗漏。
+        center.documents = {}
+        local big_settings_defs = {}
+        local big_settings_vals = {}
+        for i = 1, 48 do
+            local key = string.format("SETTING_KEY_%02d", i)
+            big_settings_defs[i] = {
+                key = key,
+                title = string.rep("参", 24) .. tostring(i),
+                default_value = string.rep("v", 1600),
+                secret = false,
+                required = false,
+            }
+            big_settings_vals[key] = string.rep("x", 1600)
+        end
+        local big_deploy = { memory_mib = 512, egress = false, settings = big_settings_defs }
+        local big_review = {
+            status = "completed",
+            verdict = "warn",
+            summary = string.rep("总", 200),
+            reviewer_model = "review-model",
+            reviewed_at = 1700000000,
+            image_id = "registry.local/mid@sha256:" .. string.rep("a", 64),
+            findings = {
+                {
+                    rule_id = "R4",
+                    severity = "warn",
+                    file = "src/service/mid/init.lua",
+                    line = 42,
+                    title = string.rep("示", 40),
+                    detail = string.rep("详", 200),
+                    suggestion = string.rep("建", 100),
+                },
+            },
+        }
+        center.documents["aa-before"] = {
+            created = true,
+            name = "前置普通应用",
+            approved = { name = "前置普通应用" },
+        }
+        center.documents["mm-oversized"] = {
+            created = true,
+            name = "超大参数应用",
+            approved = { name = "超大参数应用", deploy = big_deploy },
+            pending = {
+                request_id = "req-big",
+                name = "超大参数应用",
+                image = "registry.local/mid:v2",
+                image_id = "registry.local/mid@sha256:" .. string.rep("a", 64),
+                deploy = big_deploy,
+                ai_review = big_review,
+                exception_note = string.rep("说", 500),
+                block_count = 2,
+            },
+            test_slot = {
+                name = "超大参数应用",
+                image = "registry.local/mid:v2",
+                image_id = "registry.local/mid@sha256:" .. string.rep("a", 64),
+                deploy = big_deploy,
+            },
+            settings = big_settings_vals,
+            test_settings = big_settings_vals,
+        }
+        center.documents["zz-after"] = {
+            created = true,
+            name = "后置普通应用",
+            approved = { name = "后置普通应用" },
+        }
+
+        local seen_services, oversized_page_bytes = {}, nil
+        after = ""
+        repeat
+            local page = center:handle_request({ administrator = true }, "AppCenterListReq", { after_app_id = after })
+            assert.are.equal(1, page.ret)
+            local frame = Frame.pack(Frame.response, 1, "app-center", center.codec:encode_body("AppCenterListRes", page))
+            assert.is_true(#frame <= limits.max_message_bytes)
+            for _, svc in ipairs(page.services) do
+                assert.is_nil(seen_services[svc.app_id])
+                seen_services[svc.app_id] = svc
+                if svc.app_id == "mm-oversized" then
+                    oversized_page_bytes = #frame
+                    assert.are.equal(1, #page.services)
+                end
+            end
+            after = page.next_app_id or ""
+        until after == ""
+        assert.is_truthy(oversized_page_bytes and oversized_page_bytes > limits.fragment_chunk_bytes,
+            "预期超大单条记录触发 >192 KiB 透明分片路径，实际字节=" .. tostring(oversized_page_bytes))
+        assert.is_truthy(seen_services["aa-before"])
+        assert.is_truthy(seen_services["mm-oversized"])
+        assert.is_truthy(seen_services["zz-after"])
+        assert.are.equal(string.rep("说", 500), seen_services["mm-oversized"].pending.exception_note)
+        assert.are.equal(2, seen_services["mm-oversized"].pending.block_count)
     end)
 
     it("网关重连取得完整路由，同代次相同版本无需重传", function()
@@ -1431,5 +1527,311 @@ describe("应用中心审批与写入边界", function()
         })
         assert.is_true(after_rm.ok)
         assert.are.equal("pending_create", after_rm.status)
+    end)
+
+    it("AI 审查跨节点白名单、抽码防落盘、同摘要同名继承、exception_note 透传、非丢损计数与转正剥离", function()
+        -- 1. 核对 etc/cfg/common.lua 的 cluster.exposed 与 Center.commands 均放行新增跨节点 RPC
+        local common_cfg_chunk = assert(loadfile("etc/cfg/common.lua"))
+        local cfg_scope = Scope.new({
+            skynet = {},
+            ["platform.config"] = {
+                defaults = function() return {} end,
+                mongo_database = function() return {} end,
+            },
+        })
+        local common_defaults = common_cfg_chunk()
+        cfg_scope:restore()
+        local exposed_cmds = common_defaults.cluster.exposed[".app_center"].commands
+        assert.is_true(exposed_cmds.platform_prepare_ai_review)
+        assert.is_true(exposed_cmds.platform_save_ai_review)
+
+        local agent_key = string.rep("9", 64)
+        local img_a = "registry.local/calc@sha256:" .. string.rep("1", 64)
+        local img_b = "registry.local/calc@sha256:" .. string.rep("2", 64)
+        local inspect_calls = 0
+        local inspect_fail = false
+
+        local test_cfg = {
+            cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082" } },
+            app_center = {
+                client_package_root = "/unused",
+                platform_apps = { { app_id = "agent" }, { app_id = "other-platform" } },
+            },
+        }
+        local seq = 0
+        local test_scope = Scope.new({
+            skynet = { now = function() return 100 end, fork = function(fn) fn() end },
+            ["skynet.crypt"] = {
+                randomkey = function()
+                    seq = seq + 1
+                    return string.format("k%07d", seq)
+                end,
+                hexencode = function(s)
+                    local out = {}
+                    for i = 1, #s do out[i] = string.format("%02x", s:byte(i)) end
+                    return table.concat(out)
+                end,
+            },
+            ["skynet.cluster"] = { proxy = function() return 77 end },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["platform.nodes"] = {},
+            ["app_center.deployment"] = {
+                manage = function() return { exit_code = 0 } end,
+                inspect_source = function(app_id, image_id)
+                    inspect_calls = inspect_calls + 1
+                    if inspect_fail then error("crane registry unreachable", 0) end
+                    return {
+                        files = {
+                            { path = "deploy.json",                           line_count = 1, content = "L1: {}" },
+                            { path = "src/service/" .. app_id .. "/init.lua", line_count = 2, content = "L1: local a\nL2: return a" },
+                        },
+                        skipped_file_count = 0,
+                        skipped_files = {},
+                    }
+                end,
+            },
+            ["etc.cfg"] = test_cfg,
+            log = { info = function() end, failure = function() end },
+            rpc = {
+                call_timeout = function(_, target, cmd, ...)
+                    if target == ".database" then return error_code.succ, 1 end
+                    if target == 77 and cmd == "check_app_admin" then
+                        local _, uid = ...
+                        return error_code.succ, {
+                            ok = true,
+                            user_id = uid,
+                            username = uid == "u-dev" and "dev" or "other",
+                            is_app_admin = uid == "u-dev",
+                            is_center_admin = false,
+                        }
+                    end
+                    return error_code.succ, true
+                end,
+                call_no_timeout = function(_, target, cmd, name)
+                    if target == ".database" and cmd == "provision" then
+                        return error_code.succ, { name = "db_" .. tostring(name), username = "u", password = "p" }
+                    end
+                    return error_code.succ, true
+                end,
+            },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+        })
+        finally(function() test_scope:restore() end)
+
+        local AppCatalog = require("app_center.app_catalog")
+        local CenterMod = require("app_center")
+        assert.is_true(CenterMod.commands.platform_prepare_ai_review)
+        assert.is_true(CenterMod.commands.platform_save_ai_review)
+        local c = CenterMod:new()
+        c.codec:init("app-center")
+        c.key, c.epoch, c.gateway = "gw-key", "ep", 77
+        c.apps["app-center"] = { enabled = true, version = "1.11.0" }
+        c.documents.agent = { _id = "agent", registration_key = agent_key }
+        c.documents["other-platform"] = { _id = "other-platform", registration_key = agent_key }
+        c.documents.calc = {
+            _id = "calc",
+            created = true,
+            name = "计算器",
+            description = "服务端计算器",
+            test_slot = {
+                build_id = "b1",
+                name = "计算器",
+                image = "registry.local/calc:t1",
+                image_id = img_a,
+                deploy = { schema = "calc/schema.proto", memory_mib = 256, egress = false },
+            },
+            test_database = { name = "app_test_calc", username = "u", password = "p" },
+            test_registration_key = string.rep("8", 64),
+        }
+
+        -- 非 agent 调用方与非应用管理员均被拒
+        local bad_caller = c:platform_prepare_ai_review({}, "other-platform", agent_key,
+            { app_id = "calc", user_id = "u-dev" })
+        assert.is_false(bad_caller.ok)
+        local bad_user = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-other" })
+        assert.is_false(bad_user.ok)
+
+        -- 抽码基础设施失败时返回 ok=false 且不落盘任何报告
+        inspect_fail = true
+        local fail_prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
+        assert.is_false(fail_prep.ok)
+        assert.is_nil(c.documents.calc.test_slot.ai_review)
+
+        -- 抽码成功返回 reviewed_name、app_meta 与 files
+        inspect_fail = false
+        local prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
+        assert.is_true(prep.ok)
+        assert.is_false(prep.cached)
+        assert.are.equal(img_a, prep.image_id)
+        assert.are.equal("计算器", prep.reviewed_name)
+        assert.are.equal("服务端计算器", prep.app_meta.description)
+        assert.are.equal(2, #prep.files)
+
+        -- reviewed_name 不匹配时拒绝落盘
+        local wrong_name_save = c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            image_id = img_a,
+            reviewed_name = "伪装名称",
+            ai_review = { status = "completed", verdict = "pass", summary = "通过" },
+        })
+        assert.is_false(wrong_name_save.ok)
+
+        -- 先落盘 failed，允许被后续 completed(block) 覆盖
+        local saved_fail = c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            image_id = img_a,
+            reviewed_name = "计算器",
+            ai_review = { status = "failed", error = "模型超时", reviewer_model = "m1" },
+        })
+        assert.is_true(saved_fail.ok)
+        assert.is_true(saved_fail.saved)
+        assert.are.equal("failed", saved_fail.ai_review.status)
+
+        local block_report = {
+            status = "completed",
+            verdict = "block",
+            summary = "发现未隔离用户数据",
+            reviewer_model = "m1",
+            findings = {
+                {
+                    rule_id = "R1",
+                    severity = "block",
+                    file = "src/service/calc/init.lua",
+                    line = 2,
+                    title = "缺少 user_id 过滤",
+                    detail = "查询未绑定 identity.user_id",
+                    suggestion = "在 filter 中加入 user_id = identity.user_id",
+                },
+            },
+        }
+        local saved_block = c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            image_id = img_a,
+            reviewed_name = "计算器",
+            ai_review = block_report,
+        })
+        assert.is_true(saved_block.ok)
+        assert.is_true(saved_block.saved)
+        assert.are.equal("block", saved_block.ai_review.verdict)
+        assert.are.equal(1, c.documents.calc.block_image_count)
+
+        -- 并发冲突：同一镜像已有 completed，再次 save 尝试覆盖为 pass 不会覆盖且直返库中 block 报告；prepare 命中缓存不调抽码
+        local calls_before = inspect_calls
+        local cached_prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
+        assert.is_true(cached_prep.ok)
+        assert.is_true(cached_prep.cached)
+        assert.are.equal("block", cached_prep.ai_review.verdict)
+        assert.are.equal(calls_before, inspect_calls)
+
+        local conflict_save = c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            image_id = img_a,
+            reviewed_name = "计算器",
+            ai_review = { status = "completed", verdict = "pass", summary = "企图洗白" },
+        })
+        assert.is_true(conflict_save.ok)
+        assert.is_false(conflict_save.saved)
+        assert.are.equal("block", conflict_save.ai_review.verdict)
+        assert.are.equal(1, c.documents.calc.block_image_count)
+
+        -- 同摘要且同名称重部署继承原报告；同摘要改名重部署正常放行但不继承旧报告
+        AppCatalog.apply_test_build(c, "calc",
+            { build_id = "b2", name = "计算器", image = "registry.local/calc:t2", image_id = img_a },
+            { image_id = img_a, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
+        assert.is_table(c.documents.calc.test_slot.ai_review)
+        assert.are.equal("block", c.documents.calc.test_slot.ai_review.verdict)
+
+        AppCatalog.apply_test_build(c, "calc",
+            { build_id = "b3", name = "新名字计算器", image = "registry.local/calc:t3", image_id = img_a },
+            { image_id = img_a, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
+        assert.is_nil(c.documents.calc.test_slot.ai_review)
+
+        -- 恢复名称并保存 img_a 报告（使 block_image_count 保持 1：这次存 pass）后提交，验证名称一致与 exception_note 透传及幂等
+        AppCatalog.apply_test_build(c, "calc",
+            { build_id = "b4", name = "计算器", image = "registry.local/calc:t4", image_id = img_a },
+            { image_id = img_a, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
+        c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            image_id = img_a,
+            reviewed_name = "计算器",
+            ai_review = { status = "completed", verdict = "pass", summary = "已修复" },
+        })
+
+        -- 纯服务端应用提交不同 name 必须被拒；控制字符或超长 exception_note 必须被拒
+        local bad_name_sub = c:platform_submit_release({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            name = "偷换名字",
+        })
+        assert.is_false(bad_name_sub.ok)
+
+        local bad_note_sub = c:platform_submit_release({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            exception_note = "非法换行\n说明",
+        })
+        assert.is_false(bad_note_sub.ok)
+
+        -- 合法提交透传 exception_note 并经目录协议返回；同 note 幂等，改 note 报错
+        local sub1 = c:platform_submit_release({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            exception_note = "合理例外：只读公开词典",
+        })
+        assert.is_true(sub1.ok)
+        local sub_same = c:platform_submit_release({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            exception_note = "合理例外：只读公开词典",
+        })
+        assert.is_true(sub_same.ok)
+        assert.are.equal(sub1.request_id, sub_same.request_id)
+
+        local sub_diff = c:platform_submit_release({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            exception_note = "换了说明",
+        })
+        assert.is_false(sub_diff.ok)
+
+        local list_page = c:handle_request({ administrator = true }, "AppCenterListReq", {})
+        local calc_svc
+        for _, svc in ipairs(list_page.services) do
+            if svc.app_id == "calc" then calc_svc = svc end
+        end
+        assert.is_truthy(calc_svc and calc_svc.pending)
+        assert.are.equal("合理例外：只读公开词典", calc_svc.pending.exception_note)
+        assert.are.equal(1, calc_svc.pending.block_count)
+        assert.are.equal("pass", calc_svc.pending.ai_review.verdict)
+
+        -- 非丢损计数：A（block_count=1）待审期间测试槽构建 B 并再获 block（总计 2），批准 A 后应剩 1（保留 B），且 approved 剥离报告和说明
+        AppCatalog.apply_test_build(c, "calc",
+            { build_id = "b5", name = "计算器", image = "registry.local/calc:t5", image_id = img_b },
+            { image_id = img_b, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
+        local saved_b = c:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "calc",
+            user_id = "u-dev",
+            image_id = img_b,
+            reviewed_name = "计算器",
+            ai_review = block_report,
+        })
+        assert.is_true(saved_b.ok)
+        assert.are.equal(2, c.documents.calc.block_image_count)
+
+        AppCatalog.review(c, "calc", { request_id = sub1.request_id, approve = true }, "admin")
+        assert.are.equal(1, c.documents.calc.block_image_count)
+        assert.is_nil(c.documents.calc.approved.ai_review)
+        assert.is_nil(c.documents.calc.approved.exception_note)
+        assert.is_nil(c.documents.calc.approved.block_count)
+
+        -- 下架后彻底清零 block_image_count
+        AppCatalog.remove(c, "calc")
+        assert.is_nil(c.documents.calc.block_image_count)
     end)
 end)

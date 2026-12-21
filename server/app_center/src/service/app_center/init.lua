@@ -2,6 +2,7 @@ local class = require("class")
 local skynet = require("skynet")
 local rpc = require("rpc")
 local error_code = require("error_code")
+local enum = require("enum")
 local config = require("etc.cfg")
 local cluster = require("skynet.cluster")
 local crypt = require("skynet.crypt")
@@ -17,7 +18,6 @@ local Packages = require("app_center.client_package_store")
 local K8sCompiler = require("k8s_compiler")
 
 local HEARTBEAT_TIMEOUT_TICKS = 500
-local CATALOG_PAGE_MAX_BYTES = 64 * 1024
 local BUILD_TICKET_TTL_SECONDS = 900
 local MAX_PENDING_BUILD_TICKETS = 256
 
@@ -51,6 +51,8 @@ Center.commands = {
     platform_issue_build_ticket = true,
     platform_get_test_logs = true,
     platform_submit_release = true,
+    platform_prepare_ai_review = true,
+    platform_save_ai_review = true,
     verify_build_ticket = true,
     precheck_build = true,
     complete_build = true,
@@ -1033,11 +1035,131 @@ function Center:platform_submit_release(_, caller_app_id, caller_key, args)
     if not perm.ok or not perm.is_app_admin then
         return { ok = false, error = "当前用户不是该应用的管理员，无权提交正式发布" }
     end
-    local res = self:_manage(app_id, AppCatalog.submit_release, { name = args.name })
+    local res = self:_manage(app_id, AppCatalog.submit_release, {
+        name = args.name,
+        exception_note = args.exception_note,
+    })
     if res.ret ~= error_code.succ then
         return { ok = false, error = res.error and res.error.message or "提交正式发布失败" }
     end
     return { ok = true, app_id = app_id, request_id = res.request_id }
+end
+
+---平台应用内部 RPC：仅限 agent 调用，鉴权并从当前测试槽不可变 @sha256 镜像抽码供无状态 AI 审查。
+function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
+    if caller_app_id ~= "agent" then
+        return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查准备接口" }
+    end
+    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
+    if not ok_caller then return { ok = false, error = caller_err } end
+    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
+    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+        return { ok = false, error = "应用 ID 无效" }
+    end
+    local app_id = args.app_id
+    if AppCatalog.is_platform_app(app_id) then
+        return { ok = false, error = "平台内置应用无需执行测试槽 AI 审查" }
+    end
+    local perm = self:_check_user_permission(args.user_id, app_id)
+    if not perm.ok or not perm.is_app_admin then
+        return { ok = false, error = "当前用户不是该应用的管理员，无权执行上架前 AI 审查" }
+    end
+    local snap_ok, snap = pcall(AppCatalog.lock(self, app_id), function()
+        assert(not self.freezing and not self.closed, "节点正在关闭")
+        AppCatalog.refresh(self, app_id)
+        local doc = assert(self.documents[app_id], "应用未立项")
+        assert(AppCatalog.is_created(doc), "应用尚未完成立项审批")
+        assert(not AppCatalog.has_pending_removal(doc), "下架清理未完成，请重试")
+        local slot = assert(doc.test_slot, "当前没有已部署的测试槽版本可供审查")
+        assert(type(slot.image_id) == "string" and slot.image_id:find("@sha256:", 1, true),
+            "测试槽镜像缺少不可变 @sha256 摘要")
+        local reviewed_name = slot.name or doc.name or app_id
+        if type(slot.ai_review) == "table"
+            and slot.ai_review.image_id == slot.image_id
+            and slot.ai_review.status == enum.ai_review_status.completed then
+            return {
+                cached = true,
+                image_id = slot.image_id,
+                reviewed_name = reviewed_name,
+                ai_review = table.deep_copy(slot.ai_review),
+            }
+        end
+        return {
+            cached = false,
+            image_id = slot.image_id,
+            reviewed_name = reviewed_name,
+            app_meta = {
+                app_id = app_id,
+                name = reviewed_name,
+                description = (slot.client and slot.client.description) or doc.description or "",
+            },
+        }
+    end)
+    if not snap_ok then
+        return { ok = false, error = extract_error_message(snap, "读取待审测试槽状态失败") }
+    end
+    if snap.cached then
+        return {
+            ok = true,
+            app_id = app_id,
+            image_id = snap.image_id,
+            reviewed_name = snap.reviewed_name,
+            cached = true,
+            ai_review = snap.ai_review,
+        }
+    end
+    -- 在锁外执行耗时的不可变镜像流式抽码；基础设施失败时不落盘报告，交由人工排查。
+    local ok_extract, extracted = pcall(Deployment.inspect_source, app_id, snap.image_id)
+    if not ok_extract or type(extracted) ~= "table" then
+        log.failure("app_center", "inspect_source app=" .. app_id, extracted)
+        return { ok = false, error = "提取待审镜像源码失败: " .. extract_error_message(extracted, "抽码失败") }
+    end
+    return {
+        ok = true,
+        app_id = app_id,
+        image_id = snap.image_id,
+        reviewed_name = snap.reviewed_name,
+        cached = false,
+        app_meta = snap.app_meta,
+        files = extracted.files or {},
+        skipped_file_count = extracted.skipped_file_count or 0,
+        skipped_files = extracted.skipped_files or {},
+    }
+end
+
+---平台应用内部 RPC：仅限 agent 调用，持久化 AI 审查报告并绑定当前测试槽镜像与名称。
+function Center:platform_save_ai_review(_, caller_app_id, caller_key, args)
+    if caller_app_id ~= "agent" then
+        return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查保存接口" }
+    end
+    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
+    if not ok_caller then return { ok = false, error = caller_err } end
+    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
+    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+        return { ok = false, error = "应用 ID 无效" }
+    end
+    local app_id = args.app_id
+    local perm = self:_check_user_permission(args.user_id, app_id)
+    if not perm.ok or not perm.is_app_admin then
+        return { ok = false, error = "当前用户不是该应用的管理员，无权保存 AI 审查报告" }
+    end
+    local res = self:_manage(app_id, function(center, id)
+        local report, saved = AppCatalog.save_ai_review(center, id, {
+            image_id = args.image_id,
+            reviewed_name = args.reviewed_name,
+            ai_review = args.ai_review,
+        })
+        return { ret = error_code.succ, ai_review = report, saved = saved }
+    end)
+    if res.ret ~= error_code.succ then
+        return { ok = false, error = res.error and res.error.message or "保存 AI 审查报告失败" }
+    end
+    return {
+        ok = true,
+        app_id = app_id,
+        ai_review = res.ai_review,
+        saved = res.saved == true,
+    }
 end
 
 local function build_test_slot_view(slot_doc, test_app)
@@ -1084,6 +1206,8 @@ function Center:_catalog_page(identity, after)
     for id in pairs(self.documents) do ids[#ids + 1] = id end
     table.sort(ids)
     local page = { ret = error_code.succ, catalog = {}, services = {}, administrator = administrator }
+    local limits = Frame.limits()
+    local page_target_bytes = limits.fragment_chunk_bytes
     local count = 0
     for _, id in ipairs(ids) do
         if id > after then
@@ -1161,15 +1285,21 @@ function Center:_catalog_page(identity, after)
                 if service then page.services[#page.services + 1] = service end
                 local previous = page.next_app_id
                 page.next_app_id = id
-                -- 限制整页的实际编码长度，控制在单帧上限以内。
-                if count == 64 or #self.codec:encode_body("AppCenterListRes", page) + 6 + #"app-center" > CATALOG_PAGE_MAX_BYTES then
-                    if count == 0 then return failure("应用目录单条记录超过消息上限") end
+                -- 常规分页按单帧无分片阈值（192 KiB）控制；单条极限记录放宽至整包上限（4 MiB）交由网关透明分片下发。
+                local encoded_len = #self.codec:encode_body("AppCenterListRes", page) + 6 + #"app-center"
+                if count == 0 then
+                    if encoded_len > limits.max_message_bytes then
+                        return failure("应用目录单条记录超过消息上限")
+                    end
+                    count = 1
+                elseif count == 64 or encoded_len > page_target_bytes then
                     if catalog then table.remove(page.catalog) end
                     if service then table.remove(page.services) end
                     page.next_app_id = previous
                     return page
+                else
+                    count = count + 1
                 end
-                count = count + 1
             end
         end
     end

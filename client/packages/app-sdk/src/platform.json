@@ -6,6 +6,39 @@
           "nested": {
             "v1": {
               "nested": {
+                "AppCenterAiReview": {
+                  "fields": {
+                    "error": { "id": 8, "type": "string" },
+                    "findings": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "AppCenterAiReviewFinding"
+                    },
+                    "image_id": { "id": 7, "type": "string" },
+                    "reviewed_at": { "id": 6, "type": "uint64" },
+                    "reviewer_model": { "id": 5, "type": "string" },
+                    "skipped_file_count": { "id": 9, "type": "uint32" },
+                    "skipped_files": {
+                      "id": 10,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "status": { "id": 1, "type": "string" },
+                    "summary": { "id": 3, "type": "string" },
+                    "verdict": { "id": 2, "type": "string" }
+                  }
+                },
+                "AppCenterAiReviewFinding": {
+                  "fields": {
+                    "detail": { "id": 6, "type": "string" },
+                    "file": { "id": 3, "type": "string" },
+                    "line": { "id": 4, "type": "uint32" },
+                    "rule_id": { "id": 1, "type": "string" },
+                    "severity": { "id": 2, "type": "string" },
+                    "suggestion": { "id": 7, "type": "string" },
+                    "title": { "id": 5, "type": "string" }
+                  }
+                },
                 "AppCenterCatalogEntry": {
                   "fields": {
                     "app_id": { "id": 1, "type": "string" },
@@ -163,6 +196,7 @@
                   "fields": {
                     "app_id": { "id": 1, "type": "string" },
                     "approve": { "id": 3, "type": "bool" },
+                    "force_approve": { "id": 5, "type": "bool" },
                     "request_id": { "id": 2, "type": "string" },
                     "settings": {
                       "id": 4,
@@ -328,11 +362,15 @@
                 "AppCenterVersion": {
                   "fields": {
                     "accepted": { "id": 5, "type": "bool" },
+                    "ai_review": { "id": 9, "type": "AppCenterAiReview" },
+                    "block_count": { "id": 11, "type": "uint32" },
                     "client": { "id": 7, "type": "AppCenterClientPackage" },
                     "deploy": { "id": 8, "type": "AppCenterDeploySummary" },
+                    "exception_note": { "id": 10, "type": "string" },
                     "image": { "id": 3, "type": "string" },
                     "image_id": { "id": 4, "type": "string" },
                     "name": { "id": 2, "type": "string" },
+                    "override_risk": { "id": 12, "type": "bool" },
                     "request_id": { "id": 1, "type": "string" },
                     "reviewer": { "id": 6, "type": "string" }
                   }
