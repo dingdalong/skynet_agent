@@ -1,6 +1,7 @@
 import {
     Fragment,
     useCallback,
+    useEffect,
     useLayoutEffect,
     useRef,
     useState,
@@ -75,6 +76,9 @@ function Agent() {
     const [bridgeError, setBridgeError] = useState("");
     const wide = useMediaQuery("(min-width: 720px)");
     const shortViewport = useMediaQuery("(max-height: 240px)");
+    useEffect(() => {
+        if (wide) setDrawerOpen(false);
+    }, [wide]);
     const composerHandle = useRef<ComposerHandle>(null);
     const send = useCallback<Send>(async (name, payload = {}) => {
         try {

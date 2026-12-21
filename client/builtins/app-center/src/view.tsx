@@ -130,6 +130,10 @@ function AppCenter() {
     const currentPage = page;
 
     useEffect(() => {
+        if (wide) setDrawerOpen(false);
+    }, [wide]);
+
+    useEffect(() => {
         if (!user) return;
         let active = true;
         loadingList.current = true;

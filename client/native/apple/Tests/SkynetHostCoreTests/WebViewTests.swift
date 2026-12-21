@@ -854,7 +854,7 @@ final class WebViewTests: XCTestCase {
             "window.__commands.some(c => c.name === 'close' && c.input.appId === 'agent')",
             message: "Swiping up on the Overview card preview area closes the app")
 
-        // 5. Overview close-all + empty state + Toast
+        // 5. Overview close-all via labeled menu with impact description + empty state + Toast
         _ = try await web.evaluateJavaScript(
             """
             window.__snapshot = {
@@ -865,10 +865,16 @@ final class WebViewTests: XCTestCase {
             window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
             """)
         try await until(
-            "document.querySelector('button[aria-label=\"全部关闭\"]') !== null",
-            message: "Overview close-all button visible")
+            "document.querySelector('button[aria-label=\"更多操作\"]') !== null",
+            message: "Overview actions menu visible")
         _ = try await web.evaluateJavaScript(
-            "document.querySelector('button[aria-label=\"全部关闭\"]').click()"
+            "document.querySelector('button[aria-label=\"更多操作\"]').click()"
+        )
+        try await until(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).some(i => i.textContent.includes('关闭全部后台应用') && i.textContent.includes('2 个运行中的应用'))",
+            message: "Close-all menu item explains impact before firing")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).find(i => i.textContent.includes('关闭全部后台应用')).click()"
         )
         try await until(
             "document.body.innerText.includes('暂无后台应用') && Array.from(document.querySelectorAll('[data-toast-id]')).some(n => n.textContent.includes('已关闭全部后台应用') && n.closest('[popover]')?.matches(':popover-open') === true)",
@@ -891,6 +897,20 @@ final class WebViewTests: XCTestCase {
         try await until(
             "document.querySelector('[data-drop-area=desktop]') !== null && document.querySelector('.skynet-pane-enter') !== null",
             message: "Clicking non-card Overview backdrop returns to desktop with transition")
+
+        // Keyboard launcher move equivalent: Alt+ArrowUp moves Dock app to desktop.
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                window.__commands = [];
+                const btn = document.querySelector('[data-drop-area=dock] [data-launcher=agent] [data-launcher-button]');
+                btn?.focus();
+                btn?.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true}));
+            })()
+            """)
+        try await until(
+            "window.__commands.some(c => c.name === 'undock' && c.input.appId === 'agent')",
+            message: "Keyboard Alt+ArrowUp moves Dock app to desktop")
 
         // 6. Narrow viewport (390px) has no horizontal overflow across desktop, overview, and login
         web.frame = CGRect(x: 0, y: 0, width: 390, height: 760)
@@ -932,8 +952,9 @@ final class WebViewTests: XCTestCase {
             "Array.from(document.querySelectorAll('dialog[open] button')).find(b => b.textContent.trim() === '退出登录').click()"
         )
         try await until(
-            "document.querySelector('#gateway-url') !== null && document.documentElement.scrollWidth <= 390",
-            message: "Confirmed logout returned to login without overflow at 390px")
+            "document.querySelector('#gateway-url') !== null && document.body.innerText.includes('连续 7 天未使用，或登录满 30 天后，再次连接需重新登录') && document.documentElement.scrollWidth <= 390",
+            message:
+                "Confirmed logout returned to login with updated remember-me copy and no overflow at 390px")
     }
 
     func testPackagedAgentChatDraftReloadAndNarrowLayout() async throws {
@@ -1528,6 +1549,26 @@ final class WebViewTests: XCTestCase {
         try await agent.untilToolbar("new", labelContaining: "新建会话")
         try await agent.waitForPresentation(1)
         XCTAssertEqual(agent.presentations[0]["dark"] as? Bool, true)
+        // Verify unified single sidebar toggle across Settings and Agent: SideNav never renders a second collapse button.
+        let duplicateCollapseButtons =
+            try await agent.web.evaluateJavaScript(
+                "document.querySelectorAll('nav[aria-label=\"会话列表\"] button[aria-label*=\"收起\"], nav[aria-label=\"会话列表\"] button[aria-label*=\"展开\"]').length"
+            ) as? Int
+        XCTAssertEqual(duplicateCollapseButtons, 0)
+        // Verify Settings SideNav also has zero duplicate heading/collapse button and zero bottom version card.
+        let settingsNavClean =
+            try await harness.web.evaluateJavaScript(
+                """
+                (()=>{
+                    const nav=document.querySelector('nav[aria-label=\"设置导航\"]');
+                    if(!nav)return false;
+                    const hasDuplicateHeading=Array.from(nav.querySelectorAll('h1,h2,h3')).some(h=>h.textContent.trim()==='设置');
+                    const hasCollapseBtn=nav.querySelector('button[aria-label*=\"收起\"], button[aria-label*=\"展开\"]')!==null;
+                    const hasVersionFooter=nav.innerText.includes('macOS ·');
+                    return !hasDuplicateHeading && !hasCollapseBtn && !hasVersionFooter;
+                })()
+                """) as? Bool
+        XCTAssertEqual(settingsNavClean, true)
     }
 
     func testSettingsPermissionsEditorSingleSaveConflictAndFocus() async throws {

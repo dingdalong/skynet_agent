@@ -130,6 +130,7 @@ const control = (
     icon:
         "chevronLeft" | "chevronsLeft" | "chevronsRight" | "close" | "overview",
     click: () => void,
+    tooltip = label,
 ) => (
     <IconButton
         icon={
@@ -144,7 +145,7 @@ const control = (
             />
         }
         label={label}
-        tooltip={label}
+        tooltip={tooltip}
         variant="ghost"
         onClick={click}
     />
@@ -585,6 +586,7 @@ function PanelToolbar({
     width,
     isSplit,
     isActive,
+    showOverview,
     recentCount,
     onPlacementPreview,
 }: Pick<ShellProps, "activate" | "execute"> & {
@@ -595,6 +597,7 @@ function PanelToolbar({
     width: number;
     isSplit: boolean;
     isActive: boolean;
+    showOverview: boolean;
     recentCount: number;
     onPlacementPreview?: (edge: Placement | undefined) => void;
 }) {
@@ -708,12 +711,17 @@ function PanelToolbar({
                 "收起此面板",
                 index === 0 ? "chevronsLeft" : "chevronsRight",
                 collapse,
+                "收起此面板（保留后台运行）",
             ),
-            menu: { label: "收起此面板", onClick: collapse },
+            menu: {
+                label: "收起此面板",
+                description: "退出分屏并保留在后台运行",
+                onClick: collapse,
+            },
         });
     }
-    endActions.push(
-        {
+    if (showOverview) {
+        endActions.push({
             id: "overview",
             control: (
                 <IconButton
@@ -729,13 +737,18 @@ function PanelToolbar({
                 />
             ),
             menu: { label: "后台应用", onClick: overview },
+        });
+    }
+    endActions.push({
+        id: "close",
+        control: control(`关闭${app.name}`, "close", close),
+        menu: {
+            label: `关闭${app.name}`,
+            description: "退出并关闭应用",
+            variant: "destructive" as const,
+            onClick: close,
         },
-        {
-            id: "close",
-            control: control(`关闭${app.name}`, "close", close),
-            menu: { label: `关闭${app.name}`, onClick: close },
-        },
-    );
+    });
 
     return (
         <Toolbar
@@ -811,7 +824,7 @@ function PanelToolbar({
             }
             endContent={
                 <OverflowList
-                    gap={0.5}
+                    gap={1.5}
                     overflowRenderer={(hidden) => (
                         <MoreMenu
                             label="更多"
@@ -1235,15 +1248,26 @@ export function Workspace(props: ShellProps) {
                                         onClick={() => setPaletteOpen(true)}
                                     />
                                     {recentApps.length > 0 && (
-                                        <IconButton
-                                            icon={<Icon icon={TrashIcon} />}
-                                            label="全部关闭"
-                                            tooltip="全部关闭"
-                                            variant="ghost"
-                                            isLoading={closingAll}
-                                            onClick={() =>
-                                                void handleCloseAll()
-                                            }
+                                        <MoreMenu
+                                            label="更多操作"
+                                            alignment="end"
+                                            isDisabled={closingAll}
+                                            items={[
+                                                {
+                                                    id: "close-all",
+                                                    label: "关闭全部后台应用",
+                                                    description: `退出当前 ${recentApps.length.toLocaleString("zh-CN")} 个运行中的应用`,
+                                                    icon: (
+                                                        <Icon
+                                                            icon={TrashIcon}
+                                                            size="sm"
+                                                        />
+                                                    ),
+                                                    variant: "destructive",
+                                                    onClick: () =>
+                                                        void handleCloseAll(),
+                                                },
+                                            ]}
                                         />
                                     )}
                                 </HStack>
@@ -1861,6 +1885,11 @@ function Panes({
                                             isSplit,
                                             isActive,
                                         }}
+                                        showOverview={
+                                            !isSplit ||
+                                            index === 1 ||
+                                            panes[1] === null
+                                        }
                                         onPlacementPreview={setPlacementPreview}
                                         recentCount={
                                             snapshot.workspace.recent.length

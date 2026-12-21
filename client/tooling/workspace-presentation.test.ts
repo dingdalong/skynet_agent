@@ -414,6 +414,19 @@ describe("workspace presentation", () => {
         expect(splitIds).toContain("workspace:split-exit");
         expect(splitIds).toContain("workspace:close-all");
         expect(splitIds).toContain("account:logout");
+        // Routine open/home/swap commands omit redundant descriptions; position/risk commands keep concise explanations.
+        expect(
+            splitCommands.find((item) => item.id === "workspace:home")
+                ?.auxiliaryData?.description,
+        ).toBeUndefined();
+        expect(
+            splitCommands.find((item) => item.id === "workspace:split-swap")
+                ?.auxiliaryData?.description,
+        ).toBeUndefined();
+        expect(
+            splitCommands.find((item) => item.id === "workspace:close-all")
+                ?.auxiliaryData?.description,
+        ).toContain("2 个运行中的应用");
         const exitItem = splitCommands.find(
             (item) => item.id === "workspace:split-exit",
         );

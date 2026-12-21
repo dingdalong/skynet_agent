@@ -18,7 +18,6 @@ import {
     LayoutContent,
     LayoutFooter,
     SideNav,
-    SideNavHeading,
     SideNavItem,
     SideNavSection,
     StackItem,
@@ -34,7 +33,6 @@ import {
     Cog6ToothIcon,
     EllipsisHorizontalIcon,
     SignalIcon,
-    SparklesIcon,
 } from "@heroicons/react/24/outline";
 import { draftProject } from "@skynet/agent-client/selectors";
 import type { AgentState, ChatSession } from "@skynet/agent-client/types";
@@ -644,17 +642,6 @@ export function SessionSideNav({
     return (
         <SideNav
             aria-label="会话列表"
-            header={
-                <SideNavHeading
-                    heading="Agent"
-                    subheading={
-                        sessions.length
-                            ? `${sessions.length.toLocaleString("zh-CN")} 个会话`
-                            : undefined
-                    }
-                    icon={<Icon icon={SparklesIcon} size="md" />}
-                />
-            }
             topContent={
                 !isCollapsed ? (
                     <SidebarFilterBar
@@ -698,14 +685,11 @@ export function SessionSideNav({
                     </>
                 ) : undefined
             }
-            collapsible={{
-                hasButton: true,
-                buttonLabel: isCollapsed ? "展开会话列表" : "收起会话列表",
-            }}
+            collapsible={{ hasButton: false }}
             resizable={{
-                defaultWidth: 260,
-                minWidth: 210,
-                maxWidth: 360,
+                defaultWidth: 248,
+                minWidth: 204,
+                maxWidth: 320,
                 autoSaveId: "skynet.agent.sidebar",
                 isCollapsed,
                 onCollapseChange: onCollapsedChange,

@@ -86,6 +86,10 @@ function Settings() {
         snapshot?.apps.filter((item) => item.status === "failed").length ?? 0;
 
     useEffect(() => {
+        if (wide) setDrawerOpen(false);
+    }, [wide]);
+
+    useEffect(() => {
         if (section !== "users" || !canManageUsers) {
             setPermissionsEditing(false);
             setPermissionsDirty(false);

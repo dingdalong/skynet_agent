@@ -2,8 +2,6 @@ import { useMemo, useState } from "react";
 import {
     Avatar,
     Button,
-    Card,
-    ClickableCard,
     Drawer,
     DrawerHeader,
     EmptyState,
@@ -14,7 +12,6 @@ import {
     LayoutContent,
     LayoutFooter,
     SideNav,
-    SideNavHeading,
     SideNavItem,
     SideNavSection,
     StatusDot,
@@ -24,9 +21,6 @@ import {
 } from "@astryxdesign/core";
 import {
     ArrowRightStartOnRectangleIcon,
-    Cog6ToothIcon,
-    ComputerDesktopIcon,
-    DevicePhoneMobileIcon,
     InformationCircleIcon,
     MagnifyingGlassIcon,
     Squares2X2Icon,
@@ -42,11 +36,8 @@ import {
 import type { AppSnapshot } from "@skynet/contracts";
 import type { Section } from "./runtime";
 import {
-    SETTINGS_GROUPS,
     SETTINGS_SECTIONS,
     formatServerHost,
-    formatVersion,
-    platformLabel,
     searchSettings,
 } from "./presentation";
 
@@ -65,85 +56,45 @@ const SECTION_ICONS: Record<
 
 function AccountFooter({
     snapshot,
-    onSelectAbout,
     onRequestLogout,
 }: {
-    snapshot?: Pick<AppSnapshot, "about" | "capabilities" | "user">;
-    onSelectAbout: () => void;
+    snapshot?: Pick<AppSnapshot, "user">;
     onRequestLogout: () => void;
 }) {
-    const platform = platformLabel(snapshot?.capabilities?.platform);
-    const clientVersion = formatVersion(snapshot?.about?.clientVersion);
-    const PlatformIcon =
-        snapshot?.capabilities?.platform === "ios"
-            ? DevicePhoneMobileIcon
-            : ComputerDesktopIcon;
-
+    if (!snapshot?.user) return null;
+    const host = formatServerHost(snapshot.user.url);
     return (
-        <VStack gap={2} width="100%">
-            {snapshot?.user && (
-                <Card variant="muted" padding={2} width="100%">
-                    <HStack gap={2} vAlign="center" hAlign="between">
-                        <HStack
-                            gap={2}
-                            vAlign="center"
-                            style={{ flex: 1, minWidth: 0 }}
-                        >
-                            <Avatar name={snapshot.user.username} size={32} />
-                            <VStack gap={0} style={{ flex: 1, minWidth: 0 }}>
-                                <Text
-                                    type="label"
-                                    weight="semibold"
-                                    maxLines={1}
-                                >
-                                    {snapshot.user.username}
-                                </Text>
-                                {formatServerHost(snapshot.user.url) && (
-                                    <Text
-                                        type="supporting"
-                                        color="secondary"
-                                        maxLines={1}
-                                    >
-                                        {formatServerHost(snapshot.user.url)}
-                                    </Text>
-                                )}
-                            </VStack>
-                        </HStack>
-                        <IconButton
-                            label="退出登录"
-                            tooltip="退出登录"
-                            variant="ghost"
-                            size="sm"
-                            icon={
-                                <Icon
-                                    icon={ArrowRightStartOnRectangleIcon}
-                                    size="sm"
-                                />
-                            }
-                            onClick={onRequestLogout}
-                        />
-                    </HStack>
-                </Card>
-            )}
-            <ClickableCard
-                label={`${platform} · ${clientVersion}`}
-                variant="muted"
-                padding={2}
-                width="100%"
-                onClick={onSelectAbout}
-            >
-                <HStack gap={2} vAlign="center" width="100%">
-                    <Icon icon={PlatformIcon} size="sm" color="secondary" />
-                    <Text type="supporting" maxLines={1}>
-                        {platform} · {clientVersion}
+        <HStack gap={2} vAlign="center" hAlign="between" width="100%">
+            <HStack gap={2} vAlign="center" style={{ flex: 1, minWidth: 0 }}>
+                <Avatar
+                    name={snapshot.user.username}
+                    size={24}
+                    tooltip={false}
+                />
+                <VStack gap={0} style={{ flex: 1, minWidth: 0 }}>
+                    <Text type="label" weight="medium" maxLines={1}>
+                        {snapshot.user.username}
                     </Text>
-                </HStack>
-            </ClickableCard>
-        </VStack>
+                    {host && (
+                        <Text type="supporting" color="secondary" maxLines={1}>
+                            {host}
+                        </Text>
+                    )}
+                </VStack>
+            </HStack>
+            <IconButton
+                label="退出登录"
+                tooltip="退出登录"
+                variant="ghost"
+                size="sm"
+                icon={<Icon icon={ArrowRightStartOnRectangleIcon} size="sm" />}
+                onClick={onRequestLogout}
+            />
+        </HStack>
     );
 }
 
-function SettingsNavSections({
+function SettingsNavItems({
     section,
     canManageUsers,
     failedAppCount,
@@ -223,36 +174,30 @@ function SettingsNavSections({
 
     return (
         <>
-            {SETTINGS_GROUPS.map((group) => (
-                <SideNavSection key={group.id} title={group.title}>
-                    {SETTINGS_SECTIONS.filter(
-                        (item) =>
-                            item.group === group.id &&
-                            (item.id !== "users" || canManageUsers),
-                    ).map((item) => {
-                        const icons = SECTION_ICONS[item.id];
-                        const endContent =
-                            item.id === "apps" && failedAppCount > 0 ? (
-                                <StatusDot
-                                    variant="error"
-                                    label={`${failedAppCount} 个应用运行异常`}
-                                />
-                            ) : undefined;
-                        return (
-                            <SideNavItem
-                                key={item.id}
-                                label={item.label}
-                                aria-label={item.label}
-                                icon={icons.outline}
-                                selectedIcon={icons.solid}
-                                isSelected={section === item.id}
-                                endContent={endContent}
-                                onClick={() => onSelectSection(item.id)}
-                            />
-                        );
-                    })}
-                </SideNavSection>
-            ))}
+            {SETTINGS_SECTIONS.filter(
+                (item) => item.id !== "users" || canManageUsers,
+            ).map((item) => {
+                const icons = SECTION_ICONS[item.id];
+                const endContent =
+                    item.id === "apps" && failedAppCount > 0 ? (
+                        <StatusDot
+                            variant="error"
+                            label={`${failedAppCount} 个应用运行异常`}
+                        />
+                    ) : undefined;
+                return (
+                    <SideNavItem
+                        key={item.id}
+                        label={item.label}
+                        aria-label={item.label}
+                        icon={icons.outline}
+                        selectedIcon={icons.solid}
+                        isSelected={section === item.id}
+                        endContent={endContent}
+                        onClick={() => onSelectSection(item.id)}
+                    />
+                );
+            })}
         </>
     );
 }
@@ -274,25 +219,13 @@ export function SettingsSideNav({
     onRequestLogout: () => void;
     failedAppCount: number;
     canManageUsers: boolean;
-    snapshot?: Pick<AppSnapshot, "about" | "capabilities" | "user">;
+    snapshot?: Pick<AppSnapshot, "user">;
 }) {
     const [searchQuery, setSearchQuery] = useState("");
-    const platform = platformLabel(snapshot?.capabilities?.platform);
-    const clientVersion = formatVersion(snapshot?.about?.clientVersion);
-    const PlatformIcon =
-        snapshot?.capabilities?.platform === "ios"
-            ? DevicePhoneMobileIcon
-            : ComputerDesktopIcon;
 
     return (
         <SideNav
             aria-label="设置导航"
-            header={
-                <SideNavHeading
-                    heading="设置"
-                    icon={<Icon icon={Cog6ToothIcon} size="md" />}
-                />
-            }
             topContent={
                 !isCollapsed ? (
                     <TextInput
@@ -311,54 +244,41 @@ export function SettingsSideNav({
                 ) : undefined
             }
             footer={
-                !isCollapsed ? (
+                !isCollapsed && snapshot?.user ? (
                     <AccountFooter
                         snapshot={snapshot}
-                        onSelectAbout={() => onSelectSection("about")}
                         onRequestLogout={onRequestLogout}
                     />
                 ) : undefined
             }
             footerIcons={
-                isCollapsed ? (
-                    <VStack gap={1} align="center">
-                        {snapshot?.user && (
-                            <IconButton
-                                label="退出登录"
-                                tooltip="退出登录"
-                                variant="ghost"
+                isCollapsed && snapshot?.user ? (
+                    <IconButton
+                        label="退出登录"
+                        tooltip={`退出登录（${snapshot.user.username}）`}
+                        variant="ghost"
+                        size="sm"
+                        icon={
+                            <Icon
+                                icon={ArrowRightStartOnRectangleIcon}
                                 size="sm"
-                                icon={
-                                    <Icon
-                                        icon={ArrowRightStartOnRectangleIcon}
-                                        size="sm"
-                                    />
-                                }
-                                onClick={onRequestLogout}
                             />
-                        )}
-                        <IconButton
-                            label={`关于（${platform} · ${clientVersion}）`}
-                            tooltip={`${platform} · ${clientVersion}`}
-                            variant="ghost"
-                            size="sm"
-                            icon={<Icon icon={PlatformIcon} size="sm" />}
-                            onClick={() => onSelectSection("about")}
-                        />
-                    </VStack>
+                        }
+                        onClick={onRequestLogout}
+                    />
                 ) : undefined
             }
             collapsible={{ hasButton: false }}
             resizable={{
-                defaultWidth: 236,
-                minWidth: 204,
-                maxWidth: 310,
+                defaultWidth: 224,
+                minWidth: 196,
+                maxWidth: 288,
                 autoSaveId: "skynet.settings.sidebar",
                 isCollapsed,
                 onCollapseChange: onCollapsedChange,
             }}
         >
-            <SettingsNavSections
+            <SettingsNavItems
                 section={section}
                 canManageUsers={canManageUsers}
                 failedAppCount={failedAppCount}
@@ -388,7 +308,7 @@ export function SettingsDrawer({
     onRequestLogout: () => void;
     failedAppCount: number;
     canManageUsers: boolean;
-    snapshot?: Pick<AppSnapshot, "about" | "capabilities" | "user">;
+    snapshot?: Pick<AppSnapshot, "user">;
 }) {
     const [searchQuery, setSearchQuery] = useState("");
     return (
@@ -396,7 +316,7 @@ export function SettingsDrawer({
             isOpen={isOpen}
             onOpenChange={onOpenChange}
             side="start"
-            width={288}
+            width={280}
             label="设置导航"
         >
             <Layout
@@ -423,8 +343,8 @@ export function SettingsDrawer({
                                 value={searchQuery}
                                 onChange={setSearchQuery}
                             />
-                            <VStack as="nav" aria-label="设置导航" gap={2}>
-                                <SettingsNavSections
+                            <VStack as="nav" aria-label="设置导航" gap={1}>
+                                <SettingsNavItems
                                     section={section}
                                     canManageUsers={canManageUsers}
                                     failedAppCount={failedAppCount}
@@ -441,19 +361,17 @@ export function SettingsDrawer({
                     </LayoutContent>
                 }
                 footer={
-                    <LayoutFooter hasDivider>
-                        <AccountFooter
-                            snapshot={snapshot}
-                            onSelectAbout={() => {
-                                onSelectSection("about");
-                                onOpenChange(false);
-                            }}
-                            onRequestLogout={() => {
-                                onOpenChange(false);
-                                onRequestLogout();
-                            }}
-                        />
-                    </LayoutFooter>
+                    snapshot?.user ? (
+                        <LayoutFooter hasDivider>
+                            <AccountFooter
+                                snapshot={snapshot}
+                                onRequestLogout={() => {
+                                    onOpenChange(false);
+                                    onRequestLogout();
+                                }}
+                            />
+                        </LayoutFooter>
+                    ) : undefined
                 }
             />
         </Drawer>

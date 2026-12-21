@@ -338,10 +338,8 @@ export function buildWorkspaceCommands(
                 description: isActive
                     ? "当前活动面板"
                     : isVisible
-                      ? "切换到此分屏面板"
-                      : isRunning
-                        ? "从后台恢复"
-                        : "启动应用",
+                      ? "切换至分屏面板"
+                      : undefined,
                 badge: isRunning ? "运行中" : undefined,
                 keywords: [app.id, app.name, "open", "打开", "应用"],
                 app,
@@ -377,7 +375,7 @@ export function buildWorkspaceCommands(
                 label: `与 ${app.name} 并排分屏`,
                 auxiliaryData: {
                     group: "应用",
-                    description: "在右侧打开并保持当前应用可见",
+                    description: "在右侧并排打开",
                     keywords: [app.id, app.name, "split", "分屏", "并排"],
                     app,
                     icon: "split",
@@ -393,7 +391,6 @@ export function buildWorkspaceCommands(
             label: "返回桌面",
             auxiliaryData: {
                 group: "工作区",
-                description: "回到主屏幕与应用网格",
                 shortcut: "mod+shift+h",
                 keywords: ["home", "desktop", "桌面", "主屏幕", "返回"],
                 icon: "home",
@@ -408,9 +405,9 @@ export function buildWorkspaceCommands(
             label: "后台应用",
             auxiliaryData: {
                 group: "工作区",
-                description: workspace.recent.length
-                    ? `查看 ${workspace.recent.length} 个运行中的应用`
-                    : "查看后台应用列表",
+                badge: workspace.recent.length
+                    ? workspace.recent.length.toLocaleString("zh-CN")
+                    : undefined,
                 shortcut: "mod+e",
                 keywords: ["overview", "recent", "后台", "切换", "任务"],
                 icon: "overview",
@@ -426,7 +423,7 @@ export function buildWorkspaceCommands(
                 label: "开启分屏",
                 auxiliaryData: {
                     group: "工作区",
-                    description: "将当前应用放到左侧并在右侧选择应用",
+                    description: "当前应用移至左侧并在右侧选择应用",
                     keywords: ["split", "分屏", "并排"],
                     icon: "split",
                     action: {
@@ -448,7 +445,7 @@ export function buildWorkspaceCommands(
                     label: "取消分屏",
                     auxiliaryData: {
                         group: "工作区",
-                        description: "收起空白分屏区域并恢复单栏",
+                        description: "收起空白分屏并恢复单栏",
                         keywords: ["cancel", "collapse", "取消分屏", "单栏"],
                         icon: "collapse",
                         action: {
@@ -473,7 +470,6 @@ export function buildWorkspaceCommands(
                         label: "交换左右分屏",
                         auxiliaryData: {
                             group: "工作区",
-                            description: "对调当前两个并排应用的位置",
                             keywords: ["swap", "交换", "分屏", "左右"],
                             icon: "swap",
                             action: {
@@ -497,7 +493,6 @@ export function buildWorkspaceCommands(
                         label: "恢复等宽分屏 (50% / 50%)",
                         auxiliaryData: {
                             group: "工作区",
-                            description: "将左右两栏重置为均分宽度",
                             keywords: ["balance", "50", "等宽", "均分", "比例"],
                             icon: "balance",
                             action: {
@@ -516,7 +511,7 @@ export function buildWorkspaceCommands(
                     label: "退出分屏（保留当前应用）",
                     auxiliaryData: {
                         group: "工作区",
-                        description: "收起另一侧面板，回到单栏视图",
+                        description: "收起另一侧并保留在后台运行",
                         keywords: ["collapse", "single", "退出分屏", "单栏"],
                         icon: "collapse",
                         action: {
@@ -540,7 +535,7 @@ export function buildWorkspaceCommands(
             label: "关闭全部后台应用",
             auxiliaryData: {
                 group: "工作区",
-                description: `关闭当前 ${workspace.recent.length.toLocaleString("zh-CN")} 个运行中的应用`,
+                description: `退出当前 ${workspace.recent.length.toLocaleString("zh-CN")} 个运行中的应用`,
                 keywords: ["close", "clear", "全部关闭", "关闭"],
                 icon: "closeAll",
                 action: { kind: "closeAll" },

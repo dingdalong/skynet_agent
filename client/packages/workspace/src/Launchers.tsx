@@ -169,6 +169,7 @@ export function Launchers({
     const [liftedApp, setLiftedApp] = useState<AppSummary | null>(null);
     const [dockFullHover, setDockFullHover] = useState(false);
     const [notice, setNotice] = useState("");
+    const pendingFocusAppIdRef = useRef<string | null>(null);
 
     const setPreviewPlacement = (next: Placement | null) => {
         const resolved = nextPreviewPlacement(placementRef.current, next);
@@ -548,6 +549,47 @@ export function Launchers({
         if (root.current?.hasPointerCapture(source.pointer))
             root.current.releasePointerCapture(source.pointer);
     };
+    useLayoutEffect(() => {
+        const targetId = pendingFocusAppIdRef.current;
+        if (!targetId) return;
+        pendingFocusAppIdRef.current = null;
+        root.current
+            ?.querySelector<HTMLButtonElement>(
+                `[data-launcher="${CSS.escape(targetId)}"] [data-launcher-button]`,
+            )
+            ?.focus({ preventScroll: true });
+    }, [tierLayout.desktop, tierLayout.dock]);
+
+    const moveLauncherByKeyboard = (
+        app: AppSummary,
+        docked: boolean,
+        key: "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown",
+    ) => {
+        const area: LauncherArea = docked ? "dock" : "desktop";
+        const list = docked ? tierLayout.dock : tierLayout.desktop;
+        const idx = list.indexOf(app.id);
+        if (idx < 0) return;
+
+        let destination: Destination | null = null;
+
+        if (key === "ArrowLeft" || key === "ArrowRight") {
+            const targetIdx = key === "ArrowLeft" ? idx - 1 : idx + 1;
+            if (targetIdx < 0 || targetIdx >= list.length) return;
+            const remaining = list.filter((entry) => entry !== app.id);
+            const before =
+                targetIdx < remaining.length ? remaining[targetIdx] : "";
+            destination = { area, before };
+        } else if (key === "ArrowDown" && !docked) {
+            destination = { area: "dock", before: "" };
+        } else if (key === "ArrowUp" && docked) {
+            destination = { area: "desktop", before: "" };
+        }
+
+        if (!destination) return;
+        pendingFocusAppIdRef.current = app.id;
+        move(app.id, destination);
+    };
+
     const launcher = (
         id: string,
         docked: boolean,
@@ -599,7 +641,15 @@ export function Launchers({
                         data-launcher-button={isLeaving ? undefined : ""}
                         label={app.name}
                         tooltip={docked ? app.name : undefined}
-                        aria-description={running ? "已打开" : undefined}
+                        aria-description={
+                            embedded
+                                ? running
+                                    ? "已打开"
+                                    : undefined
+                                : running
+                                  ? "已打开，按 Alt 加方向键可调整位置"
+                                  : "按 Alt 加方向键可调整位置"
+                        }
                         variant="ghost"
                         elevation="low"
                         width={size}
@@ -612,6 +662,25 @@ export function Launchers({
                                 : docked
                                   ? "none"
                                   : "pan-y",
+                        }}
+                        onKeyDown={(event) => {
+                            if (
+                                embedded ||
+                                !event.altKey ||
+                                event.ctrlKey ||
+                                event.metaKey
+                            )
+                                return;
+                            if (
+                                event.key === "ArrowLeft" ||
+                                event.key === "ArrowRight" ||
+                                event.key === "ArrowUp" ||
+                                event.key === "ArrowDown"
+                            ) {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                moveLauncherByKeyboard(app, docked, event.key);
+                            }
                         }}
                         onPointerDownCapture={(event) => {
                             if (

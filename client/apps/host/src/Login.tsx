@@ -25,6 +25,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { agentArtwork } from "../../../packages/tokens/artwork";
 import {
+    formatServerHost,
     parseServerAddress,
     validateLoginInput,
 } from "../../../packages/workspace/src/presentation";
@@ -434,18 +435,20 @@ export function Login({
                                             ? "连接服务器"
                                             : registration
                                               ? action
-                                              : "登录工作区"}
+                                              : "登录"}
                                     </Heading>
-                                    <Text
-                                        color="secondary"
-                                        size="sm"
-                                        justify="center"
-                                        role="status"
-                                    >
-                                        {checking
-                                            ? "正在检查注册状态…"
-                                            : "连接受信任的服务器以进入工作空间"}
-                                    </Text>
+                                    {(checking || connecting) && (
+                                        <Text
+                                            color="secondary"
+                                            size="sm"
+                                            justify="center"
+                                            role="status"
+                                        >
+                                            {checking
+                                                ? "正在检查注册状态…"
+                                                : "连接后将先核对服务器注册状态"}
+                                        </Text>
+                                    )}
                                 </VStack>
                                 {error ? (
                                     <Banner
@@ -467,13 +470,17 @@ export function Login({
                                 <FormLayout defaultOptionality="required">
                                     {gateway.isFixed ? (
                                         <Text
+                                            type="supporting"
+                                            color="secondary"
                                             data-selectable="true"
                                             style={{
                                                 maxWidth: "100%",
                                                 overflowWrap: "anywhere",
                                             }}
                                         >
-                                            服务器地址 {gateway.url}
+                                            服务器：
+                                            {formatServerHost(gateway.url) ||
+                                                gateway.url}
                                         </Text>
                                     ) : (
                                         <TextInput
@@ -750,7 +757,7 @@ export function Login({
                                             )}
                                             <CheckboxInput
                                                 label="保持登录状态"
-                                                description="7 天内自动免登录，30 天后需重新验证密码"
+                                                description="连续 7 天未使用，或登录满 30 天后，再次连接需重新登录"
                                                 htmlName="remember-me"
                                                 isOptional
                                                 isDisabled={busy}
