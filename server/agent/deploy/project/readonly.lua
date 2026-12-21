@@ -116,12 +116,37 @@ local function cap_line(line, max_bytes)
     return clean:sub(1, cut) .. "…", true
 end
 
----在项目根目录内做词法归一化并逐级拒绝符号链接，防止目录逃逸。
+---@param input string
+---@return string
+local function lexical_normalize_abs(input)
+    local abs_parts = {}
+    for part in input:gmatch("[^/]+") do
+        if part == ".." then
+            table.remove(abs_parts)
+        elseif part ~= "." then
+            abs_parts[#abs_parts + 1] = part
+        end
+    end
+    return "/" .. table.concat(abs_parts, "/")
+end
+
+---@param path string
+---@param base string
+---@return boolean
+local function is_same_or_under(path, base)
+    if base == "/" then return true end
+    return path == base or path:sub(1, #base + 1) == base .. "/"
+end
+
+---在项目根目录或附加只读参考目录内解析目标路径：
+---工作区路径维持词法归一化并逐级拒绝符号链接；
+---不可写只读附加根先经 fs.realpath 归一化再校验结果仍位于该只读根内，并返回规范绝对路径。
 ---@param root string
 ---@param raw_path string?
 ---@param allow_root boolean
+---@param extra_roots string[]?
 ---@return string, string, string?
-local function resolve_inside_root(root, raw_path, allow_root)
+local function resolve_inside_root(root, raw_path, allow_root, extra_roots)
     local canonical_root = assert(fs.realpath(root), "项目工作目录不可用")
     assert(lfs.attributes(canonical_root, "mode") == "directory", "项目工作目录必须是目录")
     local input = raw_path == nil and "." or raw_path
@@ -130,21 +155,39 @@ local function resolve_inside_root(root, raw_path, allow_root)
 
     local relative
     if input:sub(1, 1) == "/" then
-        -- 允许传入 /workspace/... 形式的绝对路径，但严格限制在项目根目录内。
-        local abs_parts = {}
-        for part in input:gmatch("[^/]+") do
-            if part == ".." then
-                table.remove(abs_parts)
-            elseif part ~= "." then
-                abs_parts[#abs_parts + 1] = part
-            end
-        end
-        local normalized = "/" .. table.concat(abs_parts, "/")
+        -- 允许传入 /workspace/... 或只读附加根下的绝对路径。
+        local normalized = lexical_normalize_abs(input)
         if normalized == canonical_root then
             relative = ""
         elseif normalized:sub(1, #canonical_root + 1) == canonical_root .. "/" then
             relative = normalized:sub(#canonical_root + 2)
         else
+            if type(extra_roots) == "table" then
+                for _, raw_extra in ipairs(extra_roots) do
+                    if type(raw_extra) == "string" and raw_extra:sub(1, 1) == "/" then
+                        local canonical_extra = fs.realpath(raw_extra)
+                        local lexical_extra = lexical_normalize_abs(raw_extra)
+                        if canonical_extra
+                            and lfs.attributes(canonical_extra, "mode") == "directory"
+                            and (is_same_or_under(normalized, canonical_extra)
+                                or is_same_or_under(normalized, lexical_extra))
+                        then
+                            local real = fs.realpath(normalized)
+                            if not real then
+                                if lfs.symlinkattributes(normalized, "mode") == "link" then
+                                    error("路径指向无效符号链接: " .. input, 0)
+                                end
+                                return normalized, normalized, nil
+                            end
+                            if not is_same_or_under(real, canonical_extra) then
+                                error("路径超出只读参考目录: " .. input, 0)
+                            end
+                            local final_mode = lfs.symlinkattributes(real, "mode")
+                            return real, real, final_mode
+                        end
+                    end
+                end
+            end
             error("路径超出当前项目: " .. input, 0)
         end
     else
@@ -365,9 +408,11 @@ end
 ---在沙盒容器内按行安全读取普通文本文件。
 ---@param root string
 ---@param task table
+---@param opts table?
 ---@return table
-function Readonly.read_file(root, task)
-    local resolved, display_rel, mode = resolve_inside_root(root, task.path, false)
+function Readonly.read_file(root, task, opts)
+    local extra_roots = type(opts) == "table" and opts.extra_roots or nil
+    local resolved, display_rel, mode = resolve_inside_root(root, task.path, false, extra_roots)
     if not mode then
         return { ok = false, error = "文件不存在: " .. display_rel }
     end
@@ -482,7 +527,8 @@ end
 ---@return table
 function Readonly.find_files(root, task, ctx)
     local canonical_root = assert(fs.realpath(root), "项目工作目录不可用")
-    local resolved, display_rel, mode = resolve_inside_root(canonical_root, task.path, true)
+    local extra_roots = type(ctx) == "table" and ctx.extra_roots or nil
+    local resolved, display_rel, mode = resolve_inside_root(canonical_root, task.path, true, extra_roots)
     if not mode then
         return { ok = false, error = "目录不存在: " .. display_rel }
     end
@@ -553,7 +599,8 @@ function Readonly.grep_search(root, task, ctx)
     assert(type(task.pattern) == "string" and task.pattern ~= "" and not task.pattern:find("%z"),
         "pattern 不能为空")
     local canonical_root = assert(fs.realpath(root), "项目工作目录不可用")
-    local resolved, display_rel, mode = resolve_inside_root(canonical_root, task.path, true)
+    local extra_roots = type(ctx) == "table" and ctx.extra_roots or nil
+    local resolved, display_rel, mode = resolve_inside_root(canonical_root, task.path, true, extra_roots)
     if not mode then
         return { ok = false, error = "搜索路径不存在: " .. display_rel }
     end

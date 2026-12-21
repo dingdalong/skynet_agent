@@ -1175,6 +1175,145 @@ describe("Agent 只读专用工具与容器内 readonly 实现", function()
         assert.is_false(stub_fatal.ok)
         assert.matches("fatal parse error", stub_fatal.error)
     end)
+
+    it("readonly 只读附加根支持 realpath 校验与绝对路径检索，同时严拒根外逃逸与补丁写入", function()
+        local readonly = require("deploy.project.readonly")
+        local extra_root = os.tmpname()
+        assert(os.remove(extra_root))
+        workspace.mkdir(extra_root)
+        extra_root = assert(filesystem.realpath(extra_root))
+
+        local extra_prefix_evil = extra_root .. "-evil"
+        workspace.mkdir(extra_prefix_evil)
+
+        local outside_root = os.tmpname()
+        assert(os.remove(outside_root))
+        workspace.mkdir(outside_root)
+        outside_root = assert(filesystem.realpath(outside_root))
+
+        local function rm_tree(path)
+            local mode = lfs.symlinkattributes(path, "mode")
+            if not mode then return end
+            if mode == "directory" then
+                for name in lfs.dir(path) do
+                    if name ~= "." and name ~= ".." then rm_tree(path .. "/" .. name) end
+                end
+                lfs.rmdir(path)
+            else
+                os.remove(path)
+            end
+        end
+
+        local ok_run, err_run = pcall(function()
+            workspace.mkdir(extra_root .. "/common/enum")
+            workspace.mkdir(extra_root .. "/packages/sdk")
+            filesystem.atomic_write(extra_root .. "/common/enum/error_code.lua",
+                "return { succ = 0, invalid_param = 2 }\n", false)
+            filesystem.atomic_write(extra_root .. "/packages/sdk/index.d.ts",
+                "export interface SdkClient { id: string }\n", false)
+            filesystem.atomic_write(extra_prefix_evil .. "/secret.txt", "PREFIX_COLLISION\n", false)
+            filesystem.atomic_write(outside_root .. "/secret.txt", "OUTSIDE_SECRET\n", false)
+
+            -- 只读附加根内的合法内部软链（文件与目录）与非法根外软链、断链。
+            assert(lfs.link(extra_root .. "/packages/sdk/index.d.ts", extra_root .. "/sdk-link.d.ts", true))
+            assert(lfs.link(extra_root .. "/packages/sdk", extra_root .. "/sdk-dir-link", true))
+            assert(lfs.link(outside_root .. "/secret.txt", extra_root .. "/escape-file.txt", true))
+            assert(lfs.link(outside_root, extra_root .. "/escape-dir", true))
+            assert(lfs.link(extra_root .. "/missing-target.txt", extra_root .. "/broken.link", true))
+
+            -- 工作区内仍严格逐级拒绝软链，即使指向只读附加根也不允许。
+            assert(lfs.link(extra_root .. "/common/enum/error_code.lua", root .. "/ws-link.lua", true))
+
+            local extra_opts = { extra_roots = { extra_root } }
+            local extra_ctx = { launcher = launcher, watch_stdin = false, extra_roots = { extra_root } }
+
+            -- 1. 只读附加根内普通文件与根内软链均可直接 read_file，且返回规范绝对路径。
+            local err_code_res = readonly.read_file(root,
+                { path = extra_root .. "/common/enum/error_code.lua" }, extra_opts)
+            assert.is_true(err_code_res.ok)
+            assert.are.equal(extra_root .. "/common/enum/error_code.lua", err_code_res.path)
+            assert.matches("invalid_param = 2", err_code_res.content)
+
+            local link_file_res = readonly.read_file(root,
+                { path = extra_root .. "/sdk-link.d.ts" }, extra_opts)
+            assert.is_true(link_file_res.ok)
+            assert.are.equal(extra_root .. "/packages/sdk/index.d.ts", link_file_res.path)
+            assert.matches("SdkClient", link_file_res.content)
+
+            local link_dir_file_res = readonly.read_file(root,
+                { path = extra_root .. "/sdk-dir-link/index.d.ts" }, extra_opts)
+            assert.is_true(link_dir_file_res.ok)
+            assert.are.equal(extra_root .. "/packages/sdk/index.d.ts", link_dir_file_res.path)
+
+            -- 2. find_files 与 grep_search 搜索只读附加根返回规范绝对路径，可直接传给 read_file。
+            local found = readonly.find_files(root, { path = extra_root .. "/common" }, extra_ctx)
+            assert.is_true(found.ok)
+            assert.are.same({ extra_root .. "/common/enum/error_code.lua" }, found.files)
+            assert.is_true(readonly.read_file(root, { path = found.files[1] }, extra_opts).ok)
+
+            local found_via_link = readonly.find_files(root, { path = extra_root .. "/sdk-dir-link" }, extra_ctx)
+            assert.is_true(found_via_link.ok)
+            assert.are.same({ extra_root .. "/packages/sdk/index.d.ts" }, found_via_link.files)
+
+            local grepped = readonly.grep_search(root,
+                { path = extra_root .. "/packages", pattern = "SdkClient" }, extra_ctx)
+            assert.is_true(grepped.ok)
+            assert.are.same({ extra_root .. "/packages/sdk/index.d.ts:1:export interface SdkClient { id: string }" },
+                grepped.matches)
+
+            -- 3. 缺失文件返回 ok=false，目录读取提示改用 find_files。
+            assert.is_false(readonly.read_file(root, { path = extra_root .. "/not-found.lua" }, extra_opts).ok)
+            assert.is_false(readonly.read_file(root, { path = extra_root }, extra_opts).ok)
+
+            -- 4. 根外软链、断链、.. 逃逸、前缀碰撞、未授权绝对路径与工作区软链全部拒绝。
+            assert.has_error(function()
+                readonly.read_file(root, { path = extra_root .. "/escape-file.txt" }, extra_opts)
+            end)
+            assert.has_error(function()
+                readonly.read_file(root, { path = extra_root .. "/escape-dir/secret.txt" }, extra_opts)
+            end)
+            assert.has_error(function()
+                readonly.find_files(root, { path = extra_root .. "/escape-dir" }, extra_ctx)
+            end)
+            assert.has_error(function()
+                readonly.grep_search(root, { path = extra_root .. "/escape-dir", pattern = "SECRET" }, extra_ctx)
+            end)
+            assert.has_error(function()
+                readonly.read_file(root, { path = extra_root .. "/broken.link" }, extra_opts)
+            end)
+            assert.has_error(function()
+                readonly.read_file(root, { path = extra_root .. "/../" .. outside_root:match("[^/]+$") .. "/secret.txt" },
+                    extra_opts)
+            end)
+            assert.has_error(function()
+                readonly.read_file(root, { path = extra_prefix_evil .. "/secret.txt" }, extra_opts)
+            end)
+            assert.has_error(function()
+                readonly.read_file(root, { path = "/etc/passwd" }, extra_opts)
+            end)
+            assert.has_error(function()
+                readonly.read_file(root, { path = "ws-link.lua" }, extra_opts)
+            end)
+
+            -- 5. 写边界不动：prepare_patch / apply_patch 对只读附加根绝对路径必须拒绝。
+            local json = require("cjson")
+            local patch_text = table.concat({
+                "*** Begin Patch",
+                "*** Update File: " .. extra_root .. "/common/enum/error_code.lua",
+                "@@",
+                "-return { succ = 0, invalid_param = 2 }",
+                "+return { succ = 99 }",
+                "*** End Patch",
+            }, "\n")
+            assert.is_false(json.decode(filesystem.prepare_patch(patch_text, root)).ok)
+            assert.is_false(json.decode(filesystem.apply_patch(patch_text, root)).ok)
+        end)
+
+        rm_tree(extra_root)
+        rm_tree(extra_prefix_evil)
+        rm_tree(outside_root)
+        assert.is_true(ok_run, tostring(err_run))
+    end)
 end)
 
 describe("Agent 沙盒连接 DNS 解析", function()

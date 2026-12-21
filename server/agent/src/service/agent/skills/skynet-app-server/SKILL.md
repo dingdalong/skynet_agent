@@ -27,6 +27,11 @@ server/
 重要约束：
 - 独立业务应用**必须是纯 Lua**，不得依赖自定义 C 编译扩展或额外系统二进制；运行时直接叠加在 `skynet-platform-sdk-app` 底座镜像之上。
 - 启动入口固定复用底座的 `platform.app_host.start()`（`app_main.lua`），无需自写 `etc/config` 或 `main.lua`。
+- 平台只读源码参考路径（均可用 `read_file` / `grep_search` / `find_files` 直接查阅，无需调用 `exec_command`）：
+  - 公共错误码枚举：`/opt/skynet/common/enum/error_code.lua`
+  - 数据库基类与可用命令：`/opt/skynet/server/skynet_base/src/service/database/base.lua`
+  - 节点内 RPC 封装：`/opt/skynet/server/skynet_base/src/lualib/base/rpc.lua`
+  - Busted 测试模块隔离工具：`/usr/local/share/skynet-testkit/testkit/modules.lua`
 - `app_id` 只允许小写字母、数字和连字符（`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`，最长 63 字节），不得使用平台保留 ID（`login`、`app-center`、`user-management`）。
 
 ## 2. Protobuf 协议规范
@@ -88,14 +93,16 @@ return Service
 
 平台已自动启动本地服务 `.database`（隔离到当前应用专属库和账号），通过 `rpc.call_timeout` 调用：
 
-- 可用命令：`find`、`find_one`、`find_page`、`insert`、`replace_one`、`store_fields`、`update_fields`、`delete_one`、`find_and_modify`。
+- 可用命令：`find`、`find_one`、`find_page`、`insert`、`replace_one`、`store_fields`、`update_fields`、`delete_one`、`delete_many`（要求非空 `filter`，按 `limit = 0` 批量删除并返回删除条数）、`find_and_modify`。
 - 示例：
   ```lua
   local code, docs = rpc.call_timeout(150, ".database", "find", "notes",
       { user_id = identity.user_id }, { sort = { updated_at = -1 }, limit = 100 })
   assert(code == error_code.succ, "读取数据失败")
   ```
-- 文档结构建议显式保存 `schema_version = 1`、业务主键 `_id`、归属 `user_id` 与毫秒时间戳 `updated_at`。
+- 文档结构建议显式保存 `schema_version = 1`、业务主键 `_id`、归属 `user_id` 与毫秒时间戳 `updated_at`：
+  - 毫秒时间戳：`math.floor(skynet.time() * 1000)`（Busted 单测未接入 `skynet.time` 时可注入时钟或回退 `os.time() * 1000`）；
+  - 唯一 ID：优先用 `require("skynet.crypt").hexencode(require("skynet.crypt").randomkey())`（如 16 位十六进制随机串，必要时拼时间戳），不依赖外部 UUID 库。
 - 始终检查返回 `code == error_code.succ`，写操作失败返回清晰错误码与中文提示，不要静默吞错。
 
 ## 5. 必填部署清单 `server/deploy.json`

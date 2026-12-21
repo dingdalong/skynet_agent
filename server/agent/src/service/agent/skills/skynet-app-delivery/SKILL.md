@@ -67,11 +67,13 @@ skynet-app pack
    - 测试槽默认额度为 `512 MiB` 内存、关闭出网、无持久化存储卷；若 `deploy.json` 申请超出已批准额度，构建器会在推镜前直接拦截并提交测试资源额度审批、返回 `pending_test_quota`（不会推送无用镜像），须等应用中心管理员批准后再调用 `deploy_test_app`；
    - 测试槽使用与正式版完全隔离的独立运行参数 `test_settings`（绝不读取正式槽机密参数）。若 `deploy.json` 声明了尚未配置的必填或机密参数，`deploy_test_app` 会先登记测试镜像并返回 `needs_test_settings`，提醒用户前往「应用中心 → 服务管理 → 应用详情 → 隔离测试槽」填写并保存测试参数后自动启动；
    - 立项、额度与必填测试参数均就绪且当前用户为该应用管理员时，自动执行 `skynet-app pack`、向独立构建器推镜并拉起隔离测试槽（含独立测试库、独立测试参数与测试 `.skapp`，绝不影响正式版）；
-   - 如需清库重置测试数据，传入 `reset: true`；如需以普通用户视角验收权限隔离，传入 `as_admin: false`；
+   - 如需清库重置测试数据再显式传 `reset: true`（**常规部署与回归默认不传 `reset`**，避免无故清空测试库与测试卷）；如需以普通用户视角验收权限隔离，传入 `as_admin: false`；
    - 成功时返回不可变 `@sha256` 摘要与一次性测试子域链接（`http://skynet-test-<hash>-<port>.localhost:<port>/#test-ticket=...`）。
 2. **真实浏览器端到端验收**：
    - 立即使用 `browser` 工具 `navigate` 打开返回的 `test_url`：Web 宿主会自动兑换 2 小时测试会话、下载并直接打开测试槽 `.skapp`；
-   - 通过 `snapshot` / `click` / `fill` / `wait` / `console` / `screenshot` 验证完整交互、刷新后的数据持久化、异常输入与视觉布局；
+   - 通过 `snapshot` / `click` / `fill` / `reload` / `wait` / `console` / `screenshot` 验证完整交互、刷新后的数据持久化、异常输入与视觉布局：
+     - 验证刷新持久化请直接调用免审的 **`browser(action="reload")`**（依靠已兑换的测试会话 Cookie 恢复登录），**不要重复 `navigate` 一次性 `#test-ticket` 链接**；
+     - 连续点击多个按钮（如按键面板、步骤按钮）优先用免审批量 **`click(refs=[...])`**（支持重复引用），减少反复快照与 `evaluate` 拼脚本；
    - 若服务端启动或运行异常，调用 `get_test_logs(app_id)` 查看测试槽 Pod 尾部日志定位修复，再重新 `skynet-app check` → `deploy_test_app`；验收完毕后调用 `browser` 的 `close` 关闭会话。
 3. **提交正式发布**：
    - 功能、持久化与界面全部验收通过后，调用 `submit_release(app_id)` 将测试槽已验证的同一个 `@sha256` 镜像提交为应用中心正式发布待审申请；

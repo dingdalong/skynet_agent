@@ -485,6 +485,9 @@ task aa '{"kind":"grep_search","pattern":"needle","glob":"**/*"}' | jq -e '.ok =
 task aa '{"kind":"find_files","path":"locked"}' | jq -e '.ok == false' >/dev/null
 task aa '{"kind":"read_file","path":"bin.dat"}' | jq -e '.ok == false' >/dev/null
 task aa '{"kind":"read_file","path":"escape.link"}' | jq -e '.ok == false' >/dev/null
+task aa '{"kind":"read_file","path":"/opt/skynet/common/enum/error_code.lua","start_line":1,"end_line":20}' | jq -e '.ok == true and .path == "/opt/skynet/common/enum/error_code.lua" and (.content | contains("succ"))' >/dev/null
+task aa '{"kind":"find_files","path":"/opt/skynet/common/enum"}' | jq -e '.ok == true and (.files | index("/opt/skynet/common/enum/error_code.lua") != null)' >/dev/null
+task aa '{"kind":"read_file","path":"/etc/passwd"}' | jq -e '.ok == false' >/dev/null
 shell_task aa 'chmod 700 locked' >/dev/null
 
 # 5b. 反复制造孤儿进程后验证 tini 正常回收，容器内无僵尸进程

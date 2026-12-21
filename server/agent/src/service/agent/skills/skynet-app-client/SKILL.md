@@ -52,8 +52,10 @@ client/
   - `start?(state)`：仅在业务实例首次启动时执行一次。注意此时网关通道可能尚未就绪，首次加载数据建议在收到 `$gateway` 在线状态后触发。
   - `reduce(state, command)`：**必须是纯同步函数**（严禁 `async`/Promise/DOM/fetch），返回 `{ state, result?, effects? }`。
 - **状态持久化**：宿主默认自动保存每次 `reduce` 提交的 `state`，**不需要**声明 `storage` 权限；单应用 `state` 上限约 `1 MiB`（声明 `gateway` 时略高），列表等业务数据应以服务端为准。仅希望在本次登录期间留在内存、不落盘的顶层临时字段，在 `manifest.json` 的 `sessionDefaults` 中声明初始值。
+- **平台只读 SDK 参考路径**：如需核对 `@skynet/app-sdk`、`@skynet/app-runtime` 或 `@skynet/contracts` 的准确导出与类型定义，直接用 `read_file` / `find_files` / `grep_search` 查阅 `/opt/skynet/client/packages`（搜索时请指定该子目录，不要扫整个 `/opt/skynet`），无需走 `exec_command`。
 - **Protobuf 编解码与静态编译（严格 CSP 安全）**：
   - `skynet-app init` / `check` / `pack` 会自动从 `server/proto/<main.schema>` 同步生成 `client/src/protocol.json`，并在打包 `runtime.js` 时静态预编译无 `eval` 编解码器（兼容 Web Worker 严格 CSP 与 Apple JSC）。
+  - **字段命名映射规则**：`server/proto` 中的 `snake_case` 字段（如 `created_at`、`user_id`、`error_message`）在生成的 `protocol.json` 与前端 TypeScript 编解码对象中自动转为 **`camelCase`**（`createdAt`、`userId`、`errorMessage`）；前端 `encodeBody` 入参和 `decodeBody` 解码结果均使用 `camelCase`，服务端 Lua 仍按 `.proto` 原样使用 `snake_case`。
   - 在 `runtime.ts` 中通过 `@skynet/app-sdk/protocol` 创建编解码器：
     ```ts
     import { createCodec, gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";

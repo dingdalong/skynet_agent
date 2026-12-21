@@ -13,6 +13,10 @@ local workspace = require("agent.workspace")
 local root = arg[1] or "/workspace"
 local launcher = arg[2] or "/usr/local/libexec/skynet/process_launcher"
 local sandbox = arg[3] or "/usr/local/libexec/workspace-sandbox"
+local READONLY_EXTRA_ROOTS = {
+    "/opt/skynet",
+    "/usr/local/share/skynet-testkit",
+}
 
 local function run_tool(task)
     local kind = task.kind
@@ -29,13 +33,23 @@ local function run_tool(task)
         return workspace.write_binary(root, task.path, task.data_base64)
     end
     if kind == "read_file" then
-        return readonly.read_file(root, task)
+        return readonly.read_file(root, task, { extra_roots = READONLY_EXTRA_ROOTS })
     end
     if kind == "find_files" then
-        return readonly.find_files(root, task, { launcher = launcher, sandbox = sandbox, watch_stdin = true })
+        return readonly.find_files(root, task, {
+            launcher = launcher,
+            sandbox = sandbox,
+            watch_stdin = true,
+            extra_roots = READONLY_EXTRA_ROOTS,
+        })
     end
     if kind == "grep_search" then
-        return readonly.grep_search(root, task, { launcher = launcher, sandbox = sandbox, watch_stdin = true })
+        return readonly.grep_search(root, task, {
+            launcher = launcher,
+            sandbox = sandbox,
+            watch_stdin = true,
+            extra_roots = READONLY_EXTRA_ROOTS,
+        })
     end
     assert(kind == "prepare_patch" or kind == "patch", "未知项目工具")
     local patch = kind == "prepare_patch" and fs.prepare_patch or fs.apply_patch

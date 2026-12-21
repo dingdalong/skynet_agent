@@ -14,7 +14,7 @@ DeployTestApp.spec = {
         .. "若 app_id 尚未立项，会幂等提交新建应用立项申请并提示等待管理员批准；"
         .. "已立项且当前用户为该应用管理员时，自动执行 skynet-app pack、向 App Center 申领一次性 build_ticket、"
         .. "流式上传给独立 App Builder 叠层推镜并启动隔离测试槽，返回测试槽不可变摘要与一次性测试子域链接。"
-        .. "支持 reset=true 一键清库并重置测试卷，支持 as_admin=true/false 切换管理员或普通用户验收视角。",
+        .. "默认不传 reset（保留测试库与测试卷数据），仅在需要彻底清库重测时才显式传 reset=true；支持 as_admin=true/false 切换管理员或普通用户验收视角。",
     parameters = {
         type = "object",
         properties = {

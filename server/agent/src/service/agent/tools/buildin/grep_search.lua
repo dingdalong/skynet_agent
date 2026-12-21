@@ -6,7 +6,9 @@ GrepSearch.spec = {
     type = "function",
     name = "grep_search",
     description =
-        "基于 ripgrep（rg）在当前项目工作区内搜索代码内容，免权限审查且支持并发调用。"
+        "基于 ripgrep（rg）在当前项目工作区或只读平台参考目录（/opt/skynet、/usr/local/share/skynet-testkit）内搜索代码内容，免权限审查且支持并发调用。"
+        ..
+        "搜索只读参考目录时返回绝对路径，可直接传给 read_file；搜索 /opt/skynet 时请通过 path 指定具体子目录（如 /opt/skynet/common、/opt/skynet/client/packages），避免扫描 node_modules。"
         .. "自动跳过 .git、.gitignore 与二进制文件，返回 path:line:text，默认最多 50 条（上限 200 条）。"
         .. "glob 仅匹配文件名（自动忽略开头的 **/，可用 ! 开头排除，指定目录请用 path，排除目录请写 !目录名），且始终遵守 .git 与 .gitignore 忽略规则。"
         .. "若结果中 partial 为 true，表示搜索时跳过了部分无法读取的目录或文件，其余可读结果已返回。",

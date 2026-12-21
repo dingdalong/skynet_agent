@@ -6,8 +6,8 @@ ReadFile.spec = {
     type = "function",
     name = "read_file",
     description =
-        "按行读取当前项目工作区内的普通文本文件并返回行号，免权限审查且支持并发调用。"
-        .. "自动拒绝符号链接与二进制文件，默认返回 250 行（单次最多 500 行或 32 KiB）。",
+        "按行读取当前项目工作区及只读平台参考目录（/opt/skynet、/usr/local/share/skynet-testkit）内的普通文本文件并返回行号，免权限审查且支持并发调用。"
+        .. "工作区内自动拒绝符号链接，只读参考目录解析至目录内真实文件；拒绝二进制文件，默认返回 250 行（单次最多 500 行或 32 KiB）。",
     parameters = {
         type = "object",
         properties = {
