@@ -684,6 +684,98 @@ skynet.start(function()
                 spec.app_id,
                 "/tmp/rel_bundle.tar.gz"
             )
+        elseif spec.op == "fake_ai_review" then
+            local pcode, prepared = rpc.call_timeout(7500, center, "platform_prepare_ai_review", app_id, reg_key, {
+                app_id = spec.app_id,
+                user_id = spec.user_id,
+                username = spec.username,
+            })
+            assert(pcode == error_code.succ, "prepare_ai_review rpc failed: " .. tostring(pcode))
+            if type(prepared) ~= "table" or prepared.ok ~= true then
+                return { stage = "prepare_error", prepared = prepared }
+            end
+            if prepared.cached == true then
+                return { stage = "cached", prepared = prepared }
+            end
+            if spec.override_skipped == true then
+                prepared.skipped_file_count = 1
+                prepared.skipped_files = { "src/service/echo/big.lua" }
+            end
+            local AiReview = require("agent.ai_review")
+            local Prompts = require("agent.prompts")
+            local fake_provider = {
+                base_url = "https://fake.invalid/v1",
+                api_key = "sk-fake",
+                default_model_id = "fake-review-model",
+                models = {
+                    {
+                        id = "fake-review-model",
+                        name = "Fake Review",
+                        image_input = false,
+                        context_window = 128000,
+                    },
+                },
+            }
+            local llm_called = false
+            local report = AiReview.run(prepared, {
+                templates = Prompts.load_templates(),
+                provider = fake_provider,
+                llm_factory = function()
+                    return {
+                        stream = function()
+                            llm_called = true
+                            if spec.mode == "timeout" then
+                                return nil, {
+                                    code = "timeout",
+                                    message = "request timed out https://internal-secret.local/v1",
+                                }
+                            elseif spec.mode == "invalid_ref" then
+                                return json.encode({
+                                    verdict = "block",
+                                    summary = "非法文件路径引用",
+                                    findings = {
+                                        {
+                                            rule_id = "R1",
+                                            severity = "block",
+                                            file = "not/in/manifest.lua",
+                                            line = 1,
+                                            title = "虚构路径",
+                                            detail = "应被服务端行号校验整份判失败",
+                                        },
+                                    },
+                                })
+                            elseif spec.mode == "pass" then
+                                return '{"verdict":"pass","summary":"假模型确定性审查通过","findings":[]}'
+                            end
+                            error("unexpected fake_ai_review mode: " .. tostring(spec.mode))
+                        end,
+                    }
+                end,
+            })
+            if spec.save == false then
+                return {
+                    stage = "review_only",
+                    llm_called = llm_called,
+                    prepared = prepared,
+                    report = report,
+                }
+            end
+            local scode, saved = rpc.call_timeout(3000, center, "platform_save_ai_review", app_id, reg_key, {
+                app_id = spec.app_id,
+                image_id = prepared.image_id,
+                reviewed_name = prepared.reviewed_name,
+                ai_review = report,
+                user_id = spec.user_id,
+                username = spec.username,
+            })
+            assert(scode == error_code.succ, "save_ai_review rpc failed: " .. tostring(scode))
+            return {
+                stage = "saved",
+                llm_called = llm_called,
+                prepared = prepared,
+                report = report,
+                saved = saved,
+            }
         end
         error("unknown op: " .. tostring(spec.op))
     end, function(err)
@@ -1039,9 +1131,251 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     assert.equal(bobDeniedLogs.ok, false);
     assert.match(bobDeniedLogs.error || "", /管理员/);
 
-    // 从测试槽不可变摘要晋升正式发布并批准上线正式槽。
-    const echoReqId = await submitRelease("echo", "Echo");
-    assert.equal((await review("echo", echoReqId, true)).ret, 1);
+    // 3f. 跨节点 AI 辅助审查、提交门禁、场景 D（假模型降级+强确认+覆盖重跑）与 exception_note 透传验证
+    const unreviewedSubmit = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_submit_release",
+        args: {
+            app_id: "echo",
+            name: "Echo",
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(unreviewedSubmit.ok, false, "未完成 AI 审查不得提交正式发布");
+    assert.match(unreviewedSubmit.error || "", /AI|审查|ai_review_release/);
+
+    const bobDeniedPrepare = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_prepare_ai_review",
+        args: {
+            app_id: "echo",
+            user_id: devBob.userId,
+            username: devBob.username,
+        },
+    });
+    assert.equal(bobDeniedPrepare.ok, false);
+    assert.match(bobDeniedPrepare.error || "", /管理员/);
+
+    // 真实跨节点 crane 抽码 + 假模型输出非法文件名/行号 → 整份降级为 failed("输出格式无效")
+    const invalidRefRun = await runReleaseOp({
+        op: "fake_ai_review",
+        app_id: "echo",
+        mode: "invalid_ref",
+        save: false,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(invalidRefRun.stage, "review_only");
+    assert.equal(invalidRefRun.llm_called, true);
+    assert.equal(invalidRefRun.prepared.image_id, firstTestDeploy.image_id);
+    assert.equal(invalidRefRun.prepared.reviewed_name, "Echo");
+    assert.equal(invalidRefRun.prepared.app_meta?.app_id, "echo");
+    assert.equal(invalidRefRun.prepared.app_meta?.name, "Echo");
+    assert.equal(invalidRefRun.prepared.skipped_file_count, 0);
+    const extractedPaths = (invalidRefRun.prepared.files ?? []).map(
+        (f) => f.path,
+    );
+    for (const expectedPath of [
+        "deploy.json",
+        "VERSION",
+        "proto/echo.proto",
+        "src/service/echo/init.lua",
+    ]) {
+        assert.ok(
+            extractedPaths.includes(expectedPath),
+            `抽码结果缺少 ${expectedPath}: ${JSON.stringify(extractedPaths)}`,
+        );
+    }
+    assert.match(
+        invalidRefRun.prepared.files.find((f) => f.path === "deploy.json")
+            ?.content || "",
+        /^L1: /,
+        "抽码源码必须带行号前缀",
+    );
+    assert.equal(invalidRefRun.report.status, "failed");
+    assert.equal(invalidRefRun.report.error, "输出格式无效");
+
+    // 覆盖不完整（skipped_file_count > 0）→ 绝不调模型，直接落 failed("审查覆盖不完整")
+    const incompleteRun = await runReleaseOp({
+        op: "fake_ai_review",
+        app_id: "echo",
+        mode: "incomplete",
+        override_skipped: true,
+        save: false,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(incompleteRun.stage, "review_only");
+    assert.equal(
+        incompleteRun.llm_called,
+        false,
+        "覆盖不完整时不应调用模型浪费预算",
+    );
+    assert.equal(incompleteRun.report.status, "failed");
+    assert.equal(incompleteRun.report.error, "审查覆盖不完整");
+    assert.equal(incompleteRun.report.skipped_file_count, 1);
+
+    // 模型超时 → 落盘固定分类文案("模型超时"，绝不泄漏供应商内部地址)并允许提交 + 强确认拦截
+    const timeoutRun = await runReleaseOp({
+        op: "fake_ai_review",
+        app_id: "echo",
+        mode: "timeout",
+        save: true,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(timeoutRun.stage, "saved");
+    assert.equal(timeoutRun.report.status, "failed");
+    assert.equal(timeoutRun.report.error, "模型超时");
+    assert.ok(
+        !JSON.stringify(timeoutRun.report).includes("internal-secret.local"),
+        "failed 报告不得回显供应商原始地址",
+    );
+    assert.equal(timeoutRun.saved?.ok, true);
+    assert.equal(timeoutRun.saved?.ai_review?.status, "failed");
+
+    // 名称防篡改：提交与已审测试槽不一致的 name 必须被拒
+    const wrongNameSubmit = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_submit_release",
+        args: {
+            app_id: "echo",
+            name: "EchoTampered",
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(
+        wrongNameSubmit.ok,
+        false,
+        "提交与测试槽不一致的应用名必须被拒",
+    );
+    assert.match(wrongNameSubmit.error || "", /名称|一致/);
+
+    // 带 exception_note 提交 failed 报告 → 验证幂等、冲突拒绝与目录协议透传
+    const failedNote = "场景 D 假模型超时例外说明";
+    const failedReqId = await submitRelease("echo", "Echo", {
+        aiReview: null,
+        exceptionNote: failedNote,
+    });
+    const idempotentSubmit = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_submit_release",
+        args: {
+            app_id: "echo",
+            name: "Echo",
+            exception_note: failedNote,
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(idempotentSubmit.ok, true);
+    assert.equal(
+        idempotentSubmit.request_id,
+        failedReqId,
+        "相同 exception_note 重复提交必须幂等返回原 request_id",
+    );
+    const conflictNoteSubmit = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_submit_release",
+        args: {
+            app_id: "echo",
+            name: "Echo",
+            exception_note: "改为另一段例外说明",
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(
+        conflictNoteSubmit.ok,
+        false,
+        "待审期间修改 exception_note 再次提交必须被拒",
+    );
+
+    const listWithFailed = await admin.send("AppCenterListReq");
+    const echoPendingView = (listWithFailed.services ?? []).find(
+        (s) => s.app_id === "echo",
+    );
+    assert.equal(echoPendingView?.pending?.ai_review?.status, "failed");
+    assert.equal(echoPendingView?.pending?.ai_review?.error, "模型超时");
+    assert.equal(echoPendingView?.pending?.exception_note, failedNote);
+
+    // 管理员不传 force_approve 批准 failed 申请必须被拒；驳回放行；带 force_approve=true 批准成功并记 override_risk
+    assert.notEqual(
+        (await review("echo", failedReqId, true)).ret,
+        1,
+        "AI 审查未完成时未勾选强行批准必须被服务端拒绝",
+    );
+    assert.equal(
+        (await review("echo", failedReqId, false)).ret,
+        1,
+        "管理员驳回 failed 申请应放行",
+    );
+
+    // 驳回后再次提交同一 failed 报告并带 force_approve=true 强行批准上线 Echo 1.0.0，验证 override_risk 与 approved 剥离
+    const forceReqId = await submitRelease("echo", "Echo", {
+        aiReview: null,
+        exceptionNote: "场景 D 强行批准验收",
+    });
+    assert.equal(
+        (await review("echo", forceReqId, true, undefined, true)).ret,
+        1,
+        "带 force_approve=true 批准 failed 版本应成功",
+    );
+    const listAfterForce = await admin.send("AppCenterListReq");
+    const echoApprovedView = (listAfterForce.services ?? []).find(
+        (s) => s.app_id === "echo",
+    );
+    assert.ok(echoApprovedView?.approved, "Echo 应已转入 approved");
+    assert.ok(
+        !echoApprovedView?.approved?.ai_review,
+        "转正后 approved 不得携带冗余 ai_review",
+    );
+    assert.ok(
+        !echoApprovedView?.approved?.exception_note,
+        "转正后 approved 不得携带冗余 exception_note",
+    );
+    assert.equal(
+        echoApprovedView?.last?.override_risk,
+        true,
+        "强行批准必须在 last 中记录 override_risk=true",
+    );
+
+    // 恢复正常假模型后重跑审查：可覆盖原 failed 报告为 completed/pass，再次调用直接命中缓存
+    const passRun = await runReleaseOp({
+        op: "fake_ai_review",
+        app_id: "echo",
+        mode: "pass",
+        save: true,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(
+        passRun.stage,
+        "saved",
+        "原 failed 报告允许被正常重跑覆盖为 completed",
+    );
+    assert.equal(passRun.saved?.ok, true);
+    assert.equal(passRun.saved?.ai_review?.status, "completed");
+    assert.equal(passRun.saved?.ai_review?.verdict, "pass");
+    const cachedPassRun = await runReleaseOp({
+        op: "fake_ai_review",
+        app_id: "echo",
+        mode: "timeout",
+        save: true,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(
+        cachedPassRun.stage,
+        "cached",
+        "同一测试槽已完成报告再次审查应直接命中缓存",
+    );
+    assert.equal(cachedPassRun.prepared?.ai_review?.verdict, "pass");
+    console.log(
+        "场景 D（跨节点抽码、假模型降级、提交门禁、exception_note 透传、failed 强确认与重跑覆盖）通过",
+    );
 
     await until(
         async () =>
@@ -1053,7 +1387,118 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "Echo K8s 正式槽上线就绪",
     );
 
-    const echoPod = await until(() => getAppPod("echo"), "Echo Pod");
+    // 3g. 场景 E：非平台业务应用 Pod 硬隔离（只读根、/tmp 2Gi 可写、CPU 配额 50m/1、0 重启与删 Pod 重建恢复）
+    const echoPodInitial = await until(
+        () => getAppPod("echo"),
+        "Echo 初始 Pod",
+    );
+    const echoPodSpec = JSON.parse(
+        (await kctl("-n", appsNs, "get", "pod", echoPodInitial, "-o", "json"))
+            .stdout,
+    );
+    const echoMainContainer = (echoPodSpec.spec?.containers ?? []).find(
+        (c) => c.name === "app",
+    );
+    assert.equal(
+        echoMainContainer?.securityContext?.readOnlyRootFilesystem,
+        true,
+        "业务应用主容器必须启用 readOnlyRootFilesystem",
+    );
+    assert.equal(echoMainContainer?.resources?.requests?.cpu, "50m");
+    assert.equal(echoMainContainer?.resources?.limits?.cpu, "1");
+    const echoTmpVol = (echoPodSpec.spec?.volumes ?? []).find(
+        (v) => v.name === "tmp",
+    );
+    assert.equal(
+        echoTmpVol?.emptyDir?.sizeLimit,
+        "2Gi",
+        "业务应用 /tmp 应挂 2Gi emptyDir",
+    );
+    const echoInitialRestarts =
+        echoPodSpec.status?.containerStatuses?.[0]?.restartCount ?? 0;
+    assert.equal(
+        echoInitialRestarts,
+        0,
+        `Echo 初始启动应为 0 重启，实际=${echoInitialRestarts}`,
+    );
+    await assert.rejects(
+        () =>
+            kctl(
+                "-n",
+                appsNs,
+                "exec",
+                echoPodInitial,
+                "--",
+                "sh",
+                "-c",
+                "touch /opt/skynet/server/app/src/readonly_probe.lua",
+            ),
+        /Read-only file system/i,
+        "只读根文件系统必须阻断改写应用 src 目录",
+    );
+    const tmpRwOut = (
+        await kctl(
+            "-n",
+            appsNs,
+            "exec",
+            echoPodInitial,
+            "--",
+            "sh",
+            "-ec",
+            "echo ok-tmp > /tmp/writable_probe.txt && cat /tmp/writable_probe.txt && rm -f /tmp/writable_probe.txt",
+        )
+    ).stdout.trim();
+    assert.equal(tmpRwOut, "ok-tmp", "业务应用 /tmp 必须可正常读写并清理");
+
+    const echoInitialUid = echoPodSpec.metadata?.uid;
+    await kctl("-n", appsNs, "delete", "pod", echoPodInitial);
+    const echoPod = await until(async () => {
+        const pod = await getAppPod("echo");
+        if (!pod) return false;
+        const uid = (
+            await kctl(
+                "-n",
+                appsNs,
+                "get",
+                "pod",
+                pod,
+                "-o",
+                "jsonpath={.metadata.uid}",
+            )
+        ).stdout.trim();
+        return uid && uid !== echoInitialUid ? pod : false;
+    }, "删 Pod 后 Echo 业务 Pod 重建就绪");
+    await until(
+        async () =>
+            (
+                await admin.send("EchoRepeatReq", {
+                    item: { echo_value: "after-delete-pod" },
+                })
+            ).item?.echo_value === "after-delete-pod",
+        "重建后 Echo 业务 Pod 恢复正常服务",
+    );
+    const echoRebuiltRestarts = Number(
+        (
+            await kctl(
+                "-n",
+                appsNs,
+                "get",
+                "pod",
+                echoPod,
+                "-o",
+                "jsonpath={.status.containerStatuses[0].restartCount}",
+            )
+        ).stdout.trim() || "0",
+    );
+    assert.equal(
+        echoRebuiltRestarts,
+        0,
+        `重建后 Echo Pod 重启次数应为 0，实际=${echoRebuiltRestarts}`,
+    );
+    console.log(
+        "场景 E（只读根拦截写 src、/tmp 2Gi 可写、CPU 50m/1 正常调度与删 Pod 0 重启恢复）通过",
+    );
+
     const echoPodUidBeforeReset = (
         await kctl(
             "-n",
@@ -1077,24 +1522,34 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         )
     ).stdout.trim();
 
-    // 验证非平台业务应用（echo Pod）直接向 App Center 18081 发起 platform_issue_build_ticket 被硬拒。
-    const echoCallerDenied = await runReleaseOp(
-        {
-            op: "center_rpc",
-            command: "platform_issue_build_ticket",
-            args: {
-                app_id: "echo",
-                name: "Echo",
-                user_id: devAlice.userId,
-                username: devAlice.username,
+    // 验证非平台业务应用（echo Pod）直接向 App Center 18081 发起发布与 AI 审查内部 RPC 全部被硬拒。
+    for (const cmd of [
+        "platform_issue_build_ticket",
+        "platform_prepare_ai_review",
+        "platform_save_ai_review",
+    ]) {
+        const echoCallerDenied = await runReleaseOp(
+            {
+                op: "center_rpc",
+                command: cmd,
+                args: {
+                    app_id: "echo",
+                    name: "Echo",
+                    user_id: devAlice.userId,
+                    username: devAlice.username,
+                },
             },
-        },
-        { pod: echoPod },
-    );
-    assert.equal(echoCallerDenied.ok, false);
-    assert.match(echoCallerDenied.error || "", /平台应用|无权/);
+            { pod: echoPod },
+        );
+        assert.equal(
+            echoCallerDenied.ok,
+            false,
+            `非平台应用调用 ${cmd} 必须被拒`,
+        );
+        assert.match(echoCallerDenied.error || "", /Agent|平台应用|无权/);
+    }
 
-    // 验证双槽完全隔离：带 reset=true 重置并重部署 Echo 测试槽，正式槽 Pod UID 与在线请求完全不受影响。
+    // 验证双槽完全隔离 + 同摘要同名继承报告 / 同摘要改名失效门禁
     const resetTestDeploy = await deployTestBundle(
         "echo",
         "Echo",
@@ -1102,6 +1557,66 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         { reset: true },
     );
     assert.equal(resetTestDeploy.status, "running");
+    assert.equal(
+        resetTestDeploy.image_id,
+        firstTestDeploy.image_id,
+        "相同确定性归档重构建应得到相同 @sha256 摘要",
+    );
+    const inheritedPrep = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_prepare_ai_review",
+        args: {
+            app_id: "echo",
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(inheritedPrep.ok, true);
+    assert.equal(
+        inheritedPrep.cached,
+        true,
+        "同摘要同名重部署测试槽应继承原 completed AI 审查报告",
+    );
+
+    const renamedDeploy = await deployTestBundle(
+        "echo",
+        "EchoRenamed",
+        baseEchoBundle,
+    );
+    assert.equal(renamedDeploy.status, "running");
+    assert.equal(renamedDeploy.image_id, firstTestDeploy.image_id);
+    const renamedPrep = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_prepare_ai_review",
+        args: {
+            app_id: "echo",
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(renamedPrep.ok, true);
+    assert.equal(
+        renamedPrep.cached,
+        false,
+        "同摘要改名重部署必须作废旧报告并要求重审",
+    );
+    const renamedUnreviewedSubmit = await runReleaseOp({
+        op: "center_rpc",
+        command: "platform_submit_release",
+        args: {
+            app_id: "echo",
+            name: "EchoRenamed",
+            user_id: devAlice.userId,
+            username: devAlice.username,
+        },
+    });
+    assert.equal(
+        renamedUnreviewedSubmit.ok,
+        false,
+        "同摘要改名后跳过重审直接提交必须被拒",
+    );
+    // 恢复测试槽名称为 Echo 以衔接后续测试。
+    await deployTestBundle("echo", "Echo", baseEchoBundle);
     assert.equal(
         (
             await kctl(

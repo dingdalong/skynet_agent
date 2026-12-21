@@ -232,7 +232,7 @@ export async function verifyClientPackages({
             );
         });
         console.log(
-            "K8s App Builder + crane 客户端包校验、重启保留、64 KiB 目录分页与分块下载通过",
+            "K8s App Builder + crane 客户端包校验、重启保留、192 KiB 目录分页与分块下载通过",
         );
     } finally {
         await rm(dir, { recursive: true, force: true });
