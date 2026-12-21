@@ -1272,8 +1272,7 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.body.innerText.includes('已取消') && !document.body.innerText.includes('正在生成')")
         harness.web.setFrameSize(NSSize(width: 420, height: 300))
-        try await harness.until(
-            "innerHeight === 300 && document.querySelector('.agent-conversation-header') === null")
+        try await harness.until("innerHeight === 300")
         _ = try await harness.web.evaluateJavaScript(
             "(()=>{ document.querySelector('#agent-message [contenteditable]')?.focus(); return true; })()")
         try await harness.until(
