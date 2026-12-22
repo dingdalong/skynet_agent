@@ -1524,7 +1524,14 @@ final class WebViewTests: XCTestCase {
         // Status filter narrows to pending items and resets back to all.
         try await harness.click("查看待审")
         try await harness.until("document.querySelectorAll('article').length === 2")
-        try await harness.click("全部")
+        // 320px 窄屏下状态筛选折叠进 OverflowList 溢出菜单，需打开「筛选：待审」菜单再选「全部」，不能穿透点击 inert 隐藏项。
+        try await harness.click("筛选：待审")
+        try await harness.until(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).some(item => item.textContent.trim() === '全部')"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).find(item => item.textContent.trim() === '全部').click()"
+        )
         try await harness.until("document.querySelectorAll('article').length === 6")
 
         let buttons =
@@ -2052,6 +2059,21 @@ final class WebViewTests: XCTestCase {
         )
 
         // 4. Short window 375x380 concurrent conflict: disables Save, scrolls alert automatically into view, reload latest & retry succeeds.
+        // WebHarness 未聚焦窗口下 Astryx Toast 会暂停自动关闭计时器与退场过渡，切 375x380 矮窗前先关闭上一条通知避免遮挡右下角「保存」。
+        try await harness.click("关闭通知")
+        try await harness.until(
+            """
+            (()=>{
+                if(document.visibilityState==='hidden'&&typeof document.getAnimations==='function'){
+                    for(const anim of document.getAnimations()){
+                        if(anim.effect?.getTiming().iterations!==Infinity&&anim.playState!=='finished'){
+                            try{anim.finish();}catch{}
+                        }
+                    }
+                }
+                return !document.body.innerText.includes('已更新「skynet-test-user」的权限');
+            })()
+            """)
         harness.web.setFrameSize(NSSize(width: 375, height: 380))
         try await harness.until("innerWidth === 375 && innerHeight === 380")
         _ = try await harness.web.evaluateJavaScript(
@@ -2464,33 +2486,87 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
     ) async throws {
         let json = String(data: try jsonData(label), encoding: .utf8)!
         let checkEnabled = requireEnabled ? "true" : "false"
+        var lastReason = "none"
         try await waitUntil(
             timeout: TestTimeouts.standard,
             description: "Click WebKit control: \(label) (requireEnabled=\(requireEnabled))",
-            diagnostics: { await self.diagnostics() },
+            diagnostics: {
+                let base = await self.diagnostics()
+                return "\(base)\nclickDiag=\(lastReason)"
+            },
             file: file,
             line: line,
             condition: {
-                let clicked =
+                let result =
                     try? await self.web.evaluateJavaScript(
                         """
                         (()=>{
+                            // WebHarness 的 WKWebView 不挂载到可见窗口，hidden 态下 WebKit 会暂停有限 CSS 过渡（如 Drawer 滑入、SideNavItem 展开）；
+                            // 推进这些已启动但被挂起的有限过渡到终态，不绕过真实遮挡、inert 或不可见校验。
+                            if(document.visibilityState==='hidden'&&typeof document.getAnimations==='function'){
+                                for(const anim of document.getAnimations()){
+                                    if(anim.effect?.getTiming().iterations!==Infinity&&anim.playState!=='finished'){
+                                        try{anim.finish();}catch{}
+                                    }
+                                }
+                            }
                             const dialogs=Array.from(document.querySelectorAll('dialog[open]'));
                             const root=dialogs[dialogs.length-1]??document;
-                            const match=b=>{
-                                if(b.closest('dialog:not([open])')||b.getClientRects().length===0)return false;
-                                if(b.getAttribute('aria-label')!==\(json)&&b.textContent.trim()!==\(json))return false;
-                                if(\(checkEnabled)&&(b.disabled||b.getAttribute('aria-disabled')==='true'))return false;
-                                return true;
+                            const isInert=el=>{
+                                for(let n=el;n;n=n.parentElement){
+                                    if(n.inert||n.hasAttribute('inert'))return true;
+                                }
+                                return false;
                             };
-                            // 有打开弹窗时只查最顶层弹窗内部，避免按钮暂时禁用时误点弹窗背后的同名控件。
-                            const b=Array.from(root.querySelectorAll('button')).find(match);
-                            if(!b)return false;
-                            b.click();
-                            return true;
+                            const reasons=[];
+                            const labelOf=b=>b.getAttribute('aria-label')||b.textContent.trim();
+                            const buttons=Array.from(root.querySelectorAll('button')).filter(b=>
+                                b.getAttribute('aria-label')===\(json)||b.textContent.trim()===\(json)
+                            );
+                            if(buttons.length===0)return {ok:false,reason:'no-button-in-'+(dialogs.length?'dialog':'document')};
+                            const visibleHit=b=>{
+                                const rect=b.getBoundingClientRect();
+                                if(rect.width<=0||rect.height<=0)return {ok:false,reason:'zero-rect'};
+                                const left=Math.max(0,rect.left),right=Math.min(window.innerWidth,rect.right);
+                                const top=Math.max(0,rect.top),bottom=Math.min(window.innerHeight,rect.bottom);
+                                if(right<=left||bottom<=top)return {ok:false,reason:'out-of-viewport:'+Math.round(rect.left)+','+Math.round(rect.top)+','+Math.round(rect.right)+','+Math.round(rect.bottom)+'/'+window.innerWidth+'x'+window.innerHeight};
+                                if(!\(checkEnabled))return {ok:true};
+                                const cx=left+(right-left)/2,cy=top+(bottom-top)/2;
+                                const hit=document.elementFromPoint(cx,cy);
+                                if(!hit||(hit!==b&&!b.contains(hit))){
+                                    return {ok:false,reason:'occluded-by:'+(hit?hit.tagName+'['+(hit.getAttribute('role')||'')+']('+((hit.textContent||'').trim().slice(0,24))+')':'null')+'@'+Math.round(cx)+','+Math.round(cy)};
+                                }
+                                return {ok:true};
+                            };
+                            // 有打开弹窗时只查最顶层弹窗内部，并校验可见性、inert 与命中区域（必要时滚动入视口）。
+                            for(const b of buttons){
+                                if(b.closest('[hidden], dialog:not([open])')){reasons.push('hidden-ancestor');continue;}
+                                if(isInert(b)){reasons.push('inert');continue;}
+                                if(b.getClientRects().length===0){reasons.push('no-rects');continue;}
+                                const style=getComputedStyle(b);
+                                if(style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse'||Number.parseFloat(style.opacity)===0){
+                                    reasons.push('style:'+style.display+'/'+style.visibility+'/opacity='+style.opacity);
+                                    continue;
+                                }
+                                if(\(checkEnabled)&&(b.disabled||b.getAttribute('aria-disabled')==='true'||style.pointerEvents==='none')){
+                                    reasons.push('disabled-or-pe:'+b.disabled+'/'+b.getAttribute('aria-disabled')+'/'+style.pointerEvents);
+                                    continue;
+                                }
+                                let check=visibleHit(b);
+                                if(!check.ok){
+                                    b.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+                                    check=visibleHit(b);
+                                }
+                                if(!check.ok){reasons.push(check.reason);continue;}
+                                b.click();
+                                return {ok:true};
+                            }
+                            return {ok:false,reason:reasons.join('; ')||'unmatched:'+labelOf(buttons[0])};
                         })()
-                        """) as? Bool
-                return clicked == true
+                        """) as? [String: Any]
+                if result?["ok"] as? Bool == true { return true }
+                if let reason = result?["reason"] as? String { lastReason = reason }
+                return false
             }
         )
     }

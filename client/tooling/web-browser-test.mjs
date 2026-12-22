@@ -191,16 +191,12 @@ try {
             await page.reload();
             await launcher(page).waitFor();
             await openAgent(page);
-            await waitOrSurfaceError(
+            await waitAppSnapshot(
                 page,
-                "agent",
-                waitAppSnapshot(
-                    page,
-                    "Agent",
-                    (snapshot) => !!snapshot?.state?.sessions?.session,
-                    "整页刷新后恢复 Agent 会话快照",
-                ),
+                "Agent",
+                (snapshot) => !!snapshot?.state?.sessions?.session,
                 "整页刷新后恢复 Agent 会话快照",
+                { appId: "agent" },
             );
             assert(gateway.requests.some((request) => request.resumed));
             assert.equal(
@@ -231,18 +227,13 @@ try {
             });
             await attachBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
             const agentFrame = await agentDocument(page);
-            await waitOrSurfaceError(
+            await waitAppSnapshot(
                 page,
-                "agent",
-                waitAppSnapshot(
-                    page,
-                    "Agent",
-                    (snapshot) =>
-                        !snapshot?.state?.sessions?.session?.session?.run_id,
-                    "Agent 会话运行完成",
-                    { timeout: TEST_TIMEOUTS.ui },
-                ),
+                "Agent",
+                (snapshot) =>
+                    !snapshot?.state?.sessions?.session?.session?.run_id,
                 "Agent 会话运行完成",
+                { appId: "agent", timeout: TEST_TIMEOUTS.ui },
             );
             await agentFrame.evaluate(async () => {
                 const canvas = document.createElement("canvas");

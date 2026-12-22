@@ -23,24 +23,19 @@ export async function verifyReleaseLimits(context, url, origin, watch) {
         );
         const app = await openAgent(history);
         await app.getByText("大消息验收", { exact: true }).first().click();
-        await waitOrSurfaceError(
+        await waitAppSnapshot(
             history,
-            "agent",
-            waitAppSnapshot(
-                history,
-                "Agent",
-                (snapshot) =>
-                    snapshot?.state?.sessions?.[
-                        "wire-history-fixture"
-                    ]?.session.messages.some((message) =>
-                        message.reasoning?.some(
-                            (block) => block.text.length === 180_000,
-                        ),
+            "Agent",
+            (snapshot) =>
+                snapshot?.state?.sessions?.[
+                    "wire-history-fixture"
+                ]?.session.messages.some((message) =>
+                    message.reasoning?.some(
+                        (block) => block.text.length === 180_000,
                     ),
-                "大消息历史（180KB 思考块）送达快照",
-                { timeout: TEST_TIMEOUTS.sync },
-            ),
+                ),
             "大消息历史（180KB 思考块）送达快照",
+            { appId: "agent", timeout: TEST_TIMEOUTS.sync },
         );
         const document = await agentDocument(history);
         // The blocked fetch below reports a CSP violation by design.
@@ -278,16 +273,31 @@ export async function verifyReleaseLimits(context, url, origin, watch) {
             `可恢复首屏超时不应触发速断：${waitError}`,
         );
 
-        // 3) 放行暂扣的入口 JS，验证迟到 view.ready 自动清错并正常呈现设置页。
+        // 3) 放行暂扣的入口 JS，验证迟到 view.ready 自动清错并解除 iframe inert / 恢复显示。
         await releaseHeldRoute();
         await recoveryWait;
         if (waitError) throw waitError;
-        assert.equal(
-            await timeoutPrompt.count(),
-            0,
-            "设置页迟到就绪后首屏超时提示应自动消失",
+        await timeoutPrompt.waitFor({
+            state: "hidden",
+            timeout: TEST_TIMEOUTS.ui,
+        });
+        await firstRenderPage.waitForFunction(
+            () => {
+                const frame = document.querySelector('iframe[title="设置"]');
+                return (
+                    frame instanceof HTMLIFrameElement &&
+                    !frame.inert &&
+                    frame.style.opacity === "1" &&
+                    frame.style.pointerEvents === "auto"
+                );
+            },
+            null,
+            { timeout: TEST_TIMEOUTS.ui },
         );
-        assert.equal(await settingsHeading.isVisible(), true);
+        await settingsHeading.waitFor({
+            state: "visible",
+            timeout: TEST_TIMEOUTS.ui,
+        });
     } finally {
         await releaseHeldRoute();
         await context.unroute(settingsAssetPattern).catch(() => {});

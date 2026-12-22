@@ -7,7 +7,6 @@ import {
     login,
     openAgent,
     waitAppSnapshot,
-    waitOrSurfaceError,
 } from "./web-test-support.mjs";
 
 const project = process.env.SKYNET_WEB_RECOVERY_PROJECT;
@@ -42,18 +41,14 @@ assert(username && password);
 await browserTest(async ({ page, url }) => {
     await login(page, url, username, password);
     await openAgent(page);
-    const session = await waitOrSurfaceError(
+    const session = await waitAppSnapshot(
         page,
-        "agent",
-        waitAppSnapshot(
-            page,
-            "Agent",
-            (snapshot) =>
-                snapshot?.state?.connection?.status === "online" &&
-                Object.keys(snapshot.state.sessions ?? {}).find(Boolean),
-            "等待 Agent 在线并恢复已有会话",
-        ),
+        "Agent",
+        (snapshot) =>
+            snapshot?.state?.connection?.status === "online" &&
+            Object.keys(snapshot.state.sessions ?? {}).find(Boolean),
         "等待 Agent 在线并恢复已有会话",
+        { appId: "agent" },
     );
     assert(session);
 
@@ -103,20 +98,15 @@ await browserTest(async ({ page, url }) => {
     }
     await page.getByRole("button", { name: "关闭Agent", exact: true }).click();
     await openAgent(page);
-    await waitOrSurfaceError(
+    await waitAppSnapshot(
         page,
-        "agent",
-        waitAppSnapshot(
-            page,
-            "Agent",
-            (snapshot) =>
-                snapshot?.state?.connection?.status === "online" &&
-                snapshot.state.sessions?.[session] &&
-                !snapshot.state.sessions[session].session.run_id,
-            "Agent Pod 重建后恢复会话历史",
-            { timeout: TEST_TIMEOUTS.rollout },
-        ),
+        "Agent",
+        (snapshot) =>
+            snapshot?.state?.connection?.status === "online" &&
+            snapshot.state.sessions?.[session] &&
+            !snapshot.state.sessions[session].session.run_id,
         "Agent Pod 重建后恢复会话历史",
+        { appId: "agent", timeout: TEST_TIMEOUTS.rollout },
     );
     assert.equal(
         await page
@@ -139,19 +129,14 @@ await browserTest(async ({ page, url }) => {
         "skynet.io/component=gateway",
         "--wait=true",
     ]);
-    await waitOrSurfaceError(
+    await waitAppSnapshot(
         page,
-        "agent",
-        waitAppSnapshot(
-            page,
-            "Agent",
-            (snapshot) =>
-                snapshot?.state?.connection?.status === "online" &&
-                snapshot.state.sessions?.[session],
-            "Gateway Pod 重建后单 WS 原地重连恢复",
-            { timeout: TEST_TIMEOUTS.rollout },
-        ),
+        "Agent",
+        (snapshot) =>
+            snapshot?.state?.connection?.status === "online" &&
+            snapshot.state.sessions?.[session],
         "Gateway Pod 重建后单 WS 原地重连恢复",
+        { appId: "agent", timeout: TEST_TIMEOUTS.rollout },
     );
     const webUidAfter = await kctl([
         "-n",
