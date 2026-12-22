@@ -148,13 +148,21 @@ function makeFakePage(options: {
 }
 
 describe("web-test-support", () => {
-    it("parses valid timeout scales and rejects invalid values", () => {
-        expect(parseTimeoutScale(undefined)).toBe(1);
-        expect(parseTimeoutScale("")).toBe(1);
-        expect(parseTimeoutScale("2")).toBe(2);
-        expect(parseTimeoutScale("5")).toBe(5);
-        for (const bad of ["0", "0.5", "5.1", "NaN", "undefined", "abc"]) {
-            expect(() => parseTimeoutScale(bad)).toThrow();
+    it("parses valid timeout scales independently of env and rejects invalid values", () => {
+        const previous = process.env.SKYNET_TEST_TIMEOUT_SCALE;
+        process.env.SKYNET_TEST_TIMEOUT_SCALE = "2";
+        try {
+            expect(parseTimeoutScale(undefined)).toBe(1);
+            expect(parseTimeoutScale("")).toBe(1);
+            expect(parseTimeoutScale("2")).toBe(2);
+            expect(parseTimeoutScale("5")).toBe(5);
+            for (const bad of ["0", "0.5", "5.1", "NaN", "undefined", "abc"]) {
+                expect(() => parseTimeoutScale(bad)).toThrow();
+            }
+        } finally {
+            if (previous === undefined)
+                delete process.env.SKYNET_TEST_TIMEOUT_SCALE;
+            else process.env.SKYNET_TEST_TIMEOUT_SCALE = previous;
         }
     });
 
@@ -330,6 +338,110 @@ describe("web-test-support", () => {
         await new Promise((resolve) => setTimeout(resolve, 250));
         expect(readCalls).toBe(readsAtFail);
         expect(predicateCalls).toBe(predicatesAtFail);
+    });
+
+    it("does not swallow protocol errors from elementHandle while still retrying TimeoutError", async () => {
+        let protocolAttempts = 0;
+        const protocolPage = {
+            isClosed: () => false,
+            evaluate: async () => null,
+            locator: () => ({
+                elementHandle: async () => {
+                    protocolAttempts += 1;
+                    throw Error("Protocol error: Target crashed");
+                },
+            }),
+        };
+        await expect(
+            waitAppSnapshot(
+                protocolPage,
+                "Agent",
+                () => true,
+                "elementHandle 协议异常直抛",
+                { timeout: 2_000 },
+            ),
+        ).rejects.toThrow("Protocol error: Target crashed");
+        expect(protocolAttempts).toBe(1);
+
+        const initScript = await captureInitScript();
+        const doc = createFakeIframeEnv(initScript, "p-1", {
+            revision: 1,
+            state: { mounted: true },
+        });
+        let timeoutAttempts = 0;
+        const delayedFramePage = makeFakePage({ getEnv: () => doc });
+        const origLocator = delayedFramePage.locator;
+        delayedFramePage.locator = () => ({
+            elementHandle: async () => {
+                timeoutAttempts += 1;
+                if (timeoutAttempts === 1) {
+                    const err = Error("Timeout 1000ms exceeded");
+                    err.name = "TimeoutError";
+                    throw err;
+                }
+                return await origLocator().elementHandle();
+            },
+        });
+        const result = await waitAppSnapshot(
+            delayedFramePage,
+            "Agent",
+            (snapshot) =>
+                (snapshot as { state?: { mounted?: boolean } })?.state?.mounted
+                    ? "mounted"
+                    : false,
+            "elementHandle 超时重试后挂载成功",
+            { timeout: 2_000 },
+        );
+        expect(result).toBe("mounted");
+        expect(timeoutAttempts).toBe(2);
+    });
+
+    it("enforces strict total timeout when snapshot read hangs with or without appId", async () => {
+        const makeSlowReadPage = () => ({
+            isClosed: () => false,
+            evaluate: async () => null,
+            locator: () => ({
+                elementHandle: async () => ({
+                    contentFrame: async () => ({
+                        evaluate: async () => {
+                            await new Promise((resolve) =>
+                                setTimeout(resolve, 260),
+                            );
+                            return {
+                                docId: "doc-slow",
+                                presentationId: "p-slow",
+                                seq: 1,
+                                snapshot: { revision: 1, state: { ok: true } },
+                            };
+                        },
+                    }),
+                }),
+            }),
+        });
+
+        const startedWithApp = Date.now();
+        await expect(
+            waitAppSnapshot(
+                makeSlowReadPage(),
+                "Agent",
+                () => true,
+                "带 appId 严格总超时",
+                { appId: "agent", timeout: 60 },
+            ),
+        ).rejects.toThrow(/超时（60ms）/);
+        expect(Date.now() - startedWithApp).toBeLessThan(200);
+
+        const startedPlain = Date.now();
+        await expect(
+            waitAppSnapshot(
+                makeSlowReadPage(),
+                "Agent",
+                () => true,
+                "不带 appId 严格总超时",
+                { timeout: 60 },
+            ),
+        ).rejects.toThrow(/超时（60ms/);
+        expect(Date.now() - startedPlain).toBeLessThan(200);
     });
 
     it("does not fast-fail on recoverable first-render timeout title", async () => {

@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright-core";
 
-export function parseTimeoutScale(raw = process.env.SKYNET_TEST_TIMEOUT_SCALE) {
+export function parseTimeoutScale(raw) {
     if (raw === undefined) return 1;
     const trimmed = String(raw).trim();
     if (trimmed === "") return 1;
@@ -14,7 +14,9 @@ export function parseTimeoutScale(raw = process.env.SKYNET_TEST_TIMEOUT_SCALE) {
     return parsed;
 }
 
-export const TEST_TIMEOUT_SCALE = parseTimeoutScale();
+export const TEST_TIMEOUT_SCALE = parseTimeoutScale(
+    process.env.SKYNET_TEST_TIMEOUT_SCALE,
+);
 export const TEST_TIMEOUTS = Object.freeze({
     ui: Math.round(15_000 * TEST_TIMEOUT_SCALE),
     sync: Math.round(30_000 * TEST_TIMEOUT_SCALE),
@@ -131,6 +133,17 @@ function isFrameDetachedError(error) {
     const text = error instanceof Error ? error.message : String(error);
     return /execution context was destroyed|cannot find context|frame was detached|not attached to the dom|most likely because of a navigation/i.test(
         text,
+    );
+}
+
+function isElementHandleRetryableError(error) {
+    if (error && typeof error === "object" && error.name === "TimeoutError") {
+        return true;
+    }
+    const text = error instanceof Error ? error.message : String(error);
+    return (
+        isFrameDetachedError(error) ||
+        /timeout\s+\d+ms\s+exceeded|timed out/i.test(text)
     );
 }
 
@@ -277,37 +290,90 @@ async function waitAppSnapshotCore(
     const deadline = Date.now() + timeout;
     let lastDiag = "尚未收到快照";
     const selector = `iframe[title=${JSON.stringify(title)}]`;
-
-    while (true) {
-        if (signal?.aborted) {
-            throw signal.reason ?? Error("等待已取消");
-        }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-            throw Error(
-                `等待应用「${title}」快照条件「${label}」超时（${timeout}ms；${lastDiag}）`,
-            );
-        }
-        const handle = await raceWithAbort(
-            page
-                .locator(selector)
-                .elementHandle({ timeout: Math.min(remaining, 1_000) })
-                .catch((error) => {
-                    if (page.isClosed?.()) throw error;
-                    return null;
-                }),
-            signal,
+    const timeoutError = () =>
+        Error(
+            `等待应用「${title}」快照条件「${label}」超时（${timeout}ms；${lastDiag}）`,
         );
-        let contentFrame = null;
-        if (handle) {
+    const timeoutController = new AbortController();
+    const deadlineTimer = setTimeout(() => {
+        timeoutController.abort(timeoutError());
+    }, timeout);
+    const effectiveSignal = signal
+        ? AbortSignal.any([signal, timeoutController.signal])
+        : timeoutController.signal;
+
+    try {
+        while (true) {
+            if (effectiveSignal.aborted) {
+                throw effectiveSignal.reason ?? timeoutError();
+            }
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+                throw timeoutError();
+            }
+            const handle = await raceWithAbort(
+                page
+                    .locator(selector)
+                    .elementHandle({ timeout: Math.min(remaining, 1_000) })
+                    .catch((error) => {
+                        if (
+                            effectiveSignal.aborted ||
+                            page.isClosed?.() ||
+                            !isElementHandleRetryableError(error)
+                        ) {
+                            throw error;
+                        }
+                        return null;
+                    }),
+                effectiveSignal,
+            );
+            let contentFrame = null;
+            if (handle) {
+                try {
+                    contentFrame = await raceWithAbort(
+                        handle.contentFrame(),
+                        effectiveSignal,
+                    );
+                } catch (error) {
+                    if (
+                        effectiveSignal.aborted ||
+                        page.isClosed?.() ||
+                        !isFrameDetachedError(error)
+                    ) {
+                        throw error;
+                    }
+                    lastDiag = `上下文切换重试：${error instanceof Error ? error.message : String(error)}`;
+                    const rest = deadline - Date.now();
+                    if (rest <= 0) continue;
+                    await sleepAbortable(Math.min(100, rest), effectiveSignal);
+                    continue;
+                }
+            }
+            if (!contentFrame) {
+                lastDiag = `未找到可用的 ${selector}`;
+                const rest = deadline - Date.now();
+                if (rest <= 0) continue;
+                // 等待 iframe 挂载或重载恢复，受外层 deadline 与 signal 约束。
+                await sleepAbortable(
+                    Math.min(100, Math.max(10, rest)),
+                    effectiveSignal,
+                );
+                continue;
+            }
+            let state;
             try {
-                contentFrame = await raceWithAbort(
-                    handle.contentFrame(),
-                    signal,
+                state = await raceWithAbort(
+                    contentFrame.evaluate(() => ({
+                        docId: window.__webTestDocId ?? null,
+                        presentationId: window.__skynetPresentationId ?? null,
+                        seq: window.__webTestSnapshotSeq ?? 0,
+                        snapshot: window.__webTestSnapshot,
+                    })),
+                    effectiveSignal,
                 );
             } catch (error) {
                 if (
-                    signal?.aborted ||
+                    effectiveSignal.aborted ||
                     page.isClosed?.() ||
                     !isFrameDetachedError(error)
                 ) {
@@ -316,105 +382,78 @@ async function waitAppSnapshotCore(
                 lastDiag = `上下文切换重试：${error instanceof Error ? error.message : String(error)}`;
                 const rest = deadline - Date.now();
                 if (rest <= 0) continue;
-                await sleepAbortable(Math.min(100, rest), signal);
+                await sleepAbortable(Math.min(100, rest), effectiveSignal);
                 continue;
             }
-        }
-        if (!contentFrame) {
-            lastDiag = `未找到可用的 ${selector}`;
-            const rest = deadline - Date.now();
-            if (rest <= 0) continue;
-            // 等待 iframe 挂载或重载恢复，受外层 deadline 与 signal 约束。
-            await sleepAbortable(Math.min(100, Math.max(10, rest)), signal);
-            continue;
-        }
-        let state;
-        try {
-            state = await raceWithAbort(
-                contentFrame.evaluate(() => ({
-                    docId: window.__webTestDocId ?? null,
-                    presentationId: window.__skynetPresentationId ?? null,
-                    seq: window.__webTestSnapshotSeq ?? 0,
-                    snapshot: window.__webTestSnapshot,
-                })),
-                signal,
-            );
-        } catch (error) {
-            if (
-                signal?.aborted ||
-                page.isClosed?.() ||
-                !isFrameDetachedError(error)
-            ) {
-                throw error;
+            if (effectiveSignal.aborted) {
+                throw effectiveSignal.reason ?? timeoutError();
             }
-            lastDiag = `上下文切换重试：${error instanceof Error ? error.message : String(error)}`;
-            const rest = deadline - Date.now();
-            if (rest <= 0) continue;
-            await sleepAbortable(Math.min(100, rest), signal);
-            continue;
-        }
-        if (signal?.aborted) {
-            throw signal.reason ?? Error("等待已取消");
-        }
-        if (state.snapshot !== undefined) {
-            lastDiag = `doc=${state.docId ?? "?"} presentation=${state.presentationId ?? "?"} seq=${state.seq} revision=${state.snapshot?.revision ?? "?"} error=${state.snapshot?.error ?? "none"}`;
-            const matched = await predicate(state.snapshot);
-            if (matched) return matched;
-        } else {
-            lastDiag = `doc=${state.docId ?? "?"} presentation=${state.presentationId ?? "?"} seq=${state.seq} 尚未收到首个 snapshot`;
-        }
-        if (signal?.aborted) {
-            throw signal.reason ?? Error("等待已取消");
-        }
-        const waitMs = deadline - Date.now();
-        if (waitMs <= 0) continue;
-        try {
-            await raceWithAbort(
-                contentFrame.evaluate(
-                    ([
-                        expectedDocId,
-                        expectedPresentationId,
-                        afterSeq,
-                        maxWait,
-                    ]) => {
-                        if (
-                            typeof window.__webTestNextSnapshot === "function"
-                        ) {
-                            return window.__webTestNextSnapshot(
-                                expectedDocId,
-                                expectedPresentationId,
-                                afterSeq,
-                                maxWait,
+            if (state.snapshot !== undefined) {
+                lastDiag = `doc=${state.docId ?? "?"} presentation=${state.presentationId ?? "?"} seq=${state.seq} revision=${state.snapshot?.revision ?? "?"} error=${state.snapshot?.error ?? "none"}`;
+                const matched = await raceWithAbort(
+                    Promise.resolve().then(() => predicate(state.snapshot)),
+                    effectiveSignal,
+                );
+                if (matched) return matched;
+            } else {
+                lastDiag = `doc=${state.docId ?? "?"} presentation=${state.presentationId ?? "?"} seq=${state.seq} 尚未收到首个 snapshot`;
+            }
+            if (effectiveSignal.aborted) {
+                throw effectiveSignal.reason ?? timeoutError();
+            }
+            const waitMs = deadline - Date.now();
+            if (waitMs <= 0) continue;
+            try {
+                await raceWithAbort(
+                    contentFrame.evaluate(
+                        ([
+                            expectedDocId,
+                            expectedPresentationId,
+                            afterSeq,
+                            maxWait,
+                        ]) => {
+                            if (
+                                typeof window.__webTestNextSnapshot ===
+                                "function"
+                            ) {
+                                return window.__webTestNextSnapshot(
+                                    expectedDocId,
+                                    expectedPresentationId,
+                                    afterSeq,
+                                    maxWait,
+                                );
+                            }
+                            // 极端早导航窗口下 initScript 尚未就绪时短暂让出重试。
+                            return new Promise((resolve) =>
+                                setTimeout(resolve, Math.min(100, maxWait)),
                             );
-                        }
-                        // 极端早导航窗口下 initScript 尚未就绪时短暂让出重试。
-                        return new Promise((resolve) =>
-                            setTimeout(resolve, Math.min(100, maxWait)),
-                        );
+                        },
+                        [state.docId, state.presentationId, state.seq, waitMs],
+                    ),
+                    effectiveSignal,
+                    () => {
+                        void contentFrame
+                            .evaluate(() => window.__webTestCancelWaiters?.())
+                            .catch(() => {});
                     },
-                    [state.docId, state.presentationId, state.seq, waitMs],
-                ),
-                signal,
-                () => {
-                    void contentFrame
-                        .evaluate(() => window.__webTestCancelWaiters?.())
-                        .catch(() => {});
-                },
-            );
-        } catch (error) {
-            if (
-                signal?.aborted ||
-                page.isClosed?.() ||
-                !isFrameDetachedError(error)
-            ) {
-                throw error;
+                );
+            } catch (error) {
+                if (
+                    effectiveSignal.aborted ||
+                    page.isClosed?.() ||
+                    !isFrameDetachedError(error)
+                ) {
+                    throw error;
+                }
+                lastDiag = `上下文切换重试：${error instanceof Error ? error.message : String(error)}`;
+                const rest = deadline - Date.now();
+                if (rest <= 0) continue;
+                // iframe 导航切换期间短间隔重试，受外层 deadline 与 signal 约束。
+                await sleepAbortable(Math.min(100, rest), effectiveSignal);
             }
-            lastDiag = `上下文切换重试：${error instanceof Error ? error.message : String(error)}`;
-            const rest = deadline - Date.now();
-            if (rest <= 0) continue;
-            // iframe 导航切换期间短间隔重试，受外层 deadline 与 signal 约束。
-            await sleepAbortable(Math.min(100, rest), signal);
         }
+    } finally {
+        clearTimeout(deadlineTimer);
     }
 }
 
@@ -437,6 +476,7 @@ export async function waitAppSnapshot(
                         : surfaceSignal,
                 }),
             label,
+            { timeout },
         );
     }
     return await waitAppSnapshotCore(page, title, predicate, label, {
