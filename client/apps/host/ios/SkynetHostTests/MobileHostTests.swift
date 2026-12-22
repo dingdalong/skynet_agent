@@ -532,7 +532,7 @@ final class MobileHostTests: XCTestCase {
                         const input = document.querySelector('#agent-message [contenteditable]');
                         const composer = input.closest('.astryx-chat-composer');
                         const pane = document.querySelector('.agent-chat');
-                        const empty = Array.from(pane.querySelectorAll('h1,h2,h3,h4')).find(heading => heading.textContent.includes('Agent'));
+                        const empty = Array.from(pane.querySelectorAll('h1,h2,h3,h4')).find(heading => heading.textContent.includes('想完成什么任务') || heading.textContent.includes('Agent'));
                         const event = new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true});
                         input.dispatchEvent(event);
                         pane.scrollTop = pane.scrollHeight;
