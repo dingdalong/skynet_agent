@@ -315,7 +315,10 @@ export class AppSurface {
                 return;
             }
             this.#pendingCatalog = undefined;
-            this.send("catalog.init", payload);
+            this.send("catalog.init", {
+                ...payload,
+                snapshot: this.#snapshot ?? payload.snapshot,
+            });
             return;
         }
         if (kind === "document.attached") {

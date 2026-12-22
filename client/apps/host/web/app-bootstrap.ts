@@ -10,8 +10,29 @@
             { ...value, channel: "skynet-view", presentationId },
             hostOrigin,
         );
+    let latestSnapshot = snapshot;
+    const acceptLatestSnapshot = (next: unknown) => {
+        if (!next || typeof next !== "object") return;
+        const candidate = next as {
+            generation?: unknown;
+            revision?: unknown;
+        };
+        if (
+            typeof candidate.generation !== "number" ||
+            typeof candidate.revision !== "number"
+        )
+            return;
+        if (
+            latestSnapshot &&
+            (candidate.generation < latestSnapshot.generation ||
+                (candidate.generation === latestSnapshot.generation &&
+                    candidate.revision < latestSnapshot.revision))
+        )
+            return;
+        latestSnapshot = next;
+    };
     Object.defineProperties(window, {
-        __skynetInitialSnapshot: { value: snapshot },
+        __skynetInitialSnapshot: { get: () => latestSnapshot },
         __skynetPresentationId: { value: presentationId },
         __skynetTransport: { value: Object.freeze({ postMessage: send }) },
     });
@@ -106,12 +127,12 @@
             capturePreview();
             return;
         }
-        if (
-            message.value?.kind === "snapshot" &&
-            message.value.value?.preferences
-        ) {
-            preferences = message.value.value.preferences;
-            applyTheme();
+        if (message.value?.kind === "snapshot" && message.value.value) {
+            acceptLatestSnapshot(message.value.value);
+            if (message.value.value.preferences) {
+                preferences = message.value.value.preferences;
+                applyTheme();
+            }
         }
         window.dispatchEvent(
             new CustomEvent(
