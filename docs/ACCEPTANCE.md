@@ -24,7 +24,7 @@ flowchart TD
 | --- | --- |
 | 日常迭代 | 按受影响端执行基础回归：仅改服务端跑 `make -C server check-basic`，仅改客户端跑 `make client-check`（Mac 默认含 Swift 和原生集成，Linux 默认含 Chromium 夹具）；改动 `common` 或跨端时跑 `make check`。 |
 | 任务收尾 | `make check` 两端基础回归通过，从实际入口验证本次改动的正常、边界和异常流程。修复缺陷时先复现，再用相同场景回归。 |
-| 推送与 PR（云端 CI） | GitHub Actions 按改动路径自动触发：`server-ci` 执行 `make -C server check`（格式、SDK 自检、单测及并行集成），`client-ci` 并行执行 Linux `make client-check`（含 Chromium）、macOS 原生测试与 iOS 模拟器测试，`client-core` 覆盖三端 C++ 核心。K8s 跨应用隔离、真实模型与实机界面留在本地验收。 |
+| 推送与 PR（云端 CI） | GitHub Actions 按改动路径自动触发：`server-ci` 执行 `make -C server check`（格式、SDK 自检、单测及并行集成），`client-ci` 在 `SKYNET_TEST_TIMEOUT_SCALE=2` 下并行执行 Linux `make client-check`（含 Chromium）、macOS 原生测试与 iOS 模拟器测试，`client-core` 覆盖三端 C++ 核心。K8s 跨应用隔离、真实模型与实机界面留在本地验收。 |
 | 公共协议、连接框架、跨子系统、阶段收尾或发布前 | `make check-full` 在基础回归之上增加服务端集成与 K8s 跨应用（含 VAP、全出网 NetworkPolicy 与安全边界）验收。界面改动另验实际操作。 |
 | 发布前，或生产资源、打包、权限、签名变更 | `make build` 构建服务端镜像和所选客户端，并验证最新产物。 |
 | Agent 交付 | 按第 5 节执行 `make test-live` 并完成对应界面场景。 |
@@ -52,6 +52,8 @@ flowchart TD
 | `make macos-test-app` | 构建固定标识的本机界面验收 App。同一客户端工作区的依赖安装和原生构建串行。 |
 | `make live-smoke` / `make live-smoke SCENARIO=web` | 独立部署的服务端或浏览器业务验收。 |
 | `make test-clean` | 列出测试资源。指定项目的回收步骤见第 8 节。 |
+
+客户端集成与端到端测试支持通过环境变量 `SKYNET_TEST_TIMEOUT_SCALE` 统一缩放等待超时（可用值 `1`–`5`，本机默认 `1`，GitHub Actions `client-ci` 默认 `2`，非法值立即报错退出），并在 `make client-test`（Web / macOS / iOS）、`make client-e2e` 与 `make live-smoke SCENARIO=web` 链路中自动透传并在日志首行打印生效倍率。
 
 真实模型验收使用日常 Agent 已保存的配置，会产生实际用量。独立部署将该配置通过标准输入交给首次配置探针或 Web 表单。退出前检查本轮日志和 Web 产物中的密钥泄漏。缺少配置或服务不可用时报告失败。
 

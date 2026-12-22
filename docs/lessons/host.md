@@ -89,3 +89,19 @@ Verified · Seen: 1× (2026-12-20)
 Vitest 假 `fetcher` 不检查 `this` 绑定，单测全部通过；进入真实浏览器 `WorkerGlobalScope` 后，把 `globalThis.fetch` 存为实例属性再以 `this.fetcher(...)` 调用会因接收者不是全局对象而抛出 `TypeError: Failed to execute 'fetch' on 'WorkerGlobalScope': Illegal invocation`。默认 `fetcher` 须包裹为 `(input, init) => globalThis.fetch(input, init)` 并在调用处解绑成局部变量 `const fetcher = this.fetcher`，单测中用检查 `this` 的严格桩函数回归防护。 [gateway-session.ts](../../client/packages/web-host/src/gateway-session.ts)、[web-host-core.test.ts](../../client/tooling/web-host-core.test.ts)
 
 Verified · Seen: 1× (2026-12-20)
+
+<a id="l-166"></a>
+
+### L-166 Web 目录应用多段异步启动时持续推进 `catalog.init` 与 `__skynetInitialSnapshot` 快照
+
+Web 目录应用经 `attach` → `/catalog-frame.html` → `catalog.frameReady` → `catalog.init` → `app-bootstrap.js` → `blob:` 业务脚本多段异步载入：`attach` 返回后后台 Worker 恢复出的新快照会先到于 `catalog.frameReady`，而 `document.attached` 补推的快照又会早于 `blob:` 脚本挂上 `skynet:message` 监听，若不把 `catalog.init` 替换为宿主最新快照并在 `app-bootstrap.js` 按代次/序号推进 `__skynetInitialSnapshot`，页面会永久停在空状态。升级或冷启动验收须通过路由暂扣 `catalog-frame.html` 等后台恢复后再放行来确定性回归。 [app-surface.ts](../../client/apps/host/web/app-surface.ts)、[app-bootstrap.ts](../../client/apps/host/web/app-bootstrap.ts)、[web-browser-test.mjs](../../client/tooling/web-browser-test.mjs)
+
+Verified · Seen: 1× (2026-12-22)
+
+<a id="l-167"></a>
+
+### L-167 未挂载窗口的 `WKWebView` 命中点击前须推进挂起的有限 CSS 过渡
+
+`WebHarness` 的 `WKWebView` 不挂载到可见窗口，处于 `visibilityState === "hidden"` 且 `!document.hasFocus()`，WebKit 会将 `@starting-style`（如 Drawer 滑入）与 `grid-template-rows`（如 SideNavItem 展开）等有限 CSS 过渡冻结在起帧，同时 Astryx `Toast` 会暂停自动隐藏计时器。测试点击引入 `elementFromPoint` 真实命中与 `inert` 校验时，须在 hidden 态先调用有限动画的 `anim.finish()` 推进终态，并在矮窗场景先关闭前序残留通知，避免误判正常界面为视口外或被遮挡。 [WebViewTests.swift](../../client/native/apple/Tests/SkynetHostCoreTests/WebViewTests.swift)
+
+Verified · Seen: 1× (2026-12-22)
