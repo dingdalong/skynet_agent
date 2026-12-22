@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
-    agentDocument,
+    TEST_TIMEOUTS,
     browserTest,
     login,
     openAgent,
+    waitAppSnapshot,
 } from "./web-test-support.mjs";
 
 const project = process.env.SKYNET_WEB_RECOVERY_PROJECT;
@@ -17,8 +18,8 @@ const kctl = (args) => {
     const full = process.env.KUBE_CONTEXT
         ? ["--context", process.env.KUBE_CONTEXT, ...args]
         : args;
-    return run("kubectl", full, { timeout: 60_000 }).then(({ stdout }) =>
-        stdout.trim(),
+    return run("kubectl", full, { timeout: TEST_TIMEOUTS.rollout }).then(
+        ({ stdout }) => stdout.trim(),
     );
 };
 
@@ -40,18 +41,14 @@ assert(username && password);
 await browserTest(async ({ page, url }) => {
     await login(page, url, username, password);
     await openAgent(page);
-    const session = await (
-        await agentDocument(page)
-    )
-        .waitForFunction(
-            () =>
-                window.__webTestSnapshot?.state?.connection?.status ===
-                    "online" &&
-                Object.keys(window.__webTestSnapshot.state.sessions).find(
-                    Boolean,
-                ),
-        )
-        .then((handle) => handle.jsonValue());
+    const session = await waitAppSnapshot(
+        page,
+        "Agent",
+        (snapshot) =>
+            snapshot?.state?.connection?.status === "online" &&
+            Object.keys(snapshot.state.sessions ?? {}).find(Boolean),
+        "等待 Agent 在线并恢复已有会话",
+    );
     assert(session);
 
     // 删除 Agent Pod 由 ReplicaSet 重建，验证保持登录、恢复历史且不续跑任务。
@@ -75,7 +72,8 @@ await browserTest(async ({ page, url }) => {
         "skynet.io/role=app,skynet.io/app=agent",
         "--wait=true",
     ]);
-    for (let attempt = 0; attempt < 60; attempt++) {
+    const podReadyDeadline = Date.now() + TEST_TIMEOUTS.rollout;
+    while (true) {
         const line = await kctl([
             "-n",
             appsNs,
@@ -91,20 +89,23 @@ await browserTest(async ({ page, url }) => {
             return uid && uid !== agentUidBefore && status === "True";
         });
         if (ready) break;
-        if (attempt === 59) throw new Error("ReplicaSet 重建 Agent Pod 未就绪");
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (Date.now() >= podReadyDeadline) {
+            throw new Error("ReplicaSet 重建 Agent Pod 未就绪");
+        }
+        // 轮询新 Agent Pod Ready 状态，截止时间受 TEST_TIMEOUTS.rollout 约束。
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
     await page.getByRole("button", { name: "关闭Agent", exact: true }).click();
     await openAgent(page);
-    await (
-        await agentDocument(page)
-    ).waitForFunction(
-        (id) =>
-            window.__webTestSnapshot?.state?.connection?.status === "online" &&
-            window.__webTestSnapshot.state.sessions[id] &&
-            !window.__webTestSnapshot.state.sessions[id].session.run_id,
-        session,
-        { timeout: 60_000 },
+    await waitAppSnapshot(
+        page,
+        "Agent",
+        (snapshot) =>
+            snapshot?.state?.connection?.status === "online" &&
+            snapshot.state.sessions?.[session] &&
+            !snapshot.state.sessions[session].session.run_id,
+        "Agent Pod 重建后恢复会话历史",
+        { timeout: TEST_TIMEOUTS.rollout },
     );
     assert.equal(
         await page
@@ -127,14 +128,14 @@ await browserTest(async ({ page, url }) => {
         "skynet.io/component=gateway",
         "--wait=true",
     ]);
-    await (
-        await agentDocument(page)
-    ).waitForFunction(
-        (id) =>
-            window.__webTestSnapshot?.state?.connection?.status === "online" &&
-            window.__webTestSnapshot.state.sessions[id],
-        session,
-        { timeout: 60_000 },
+    await waitAppSnapshot(
+        page,
+        "Agent",
+        (snapshot) =>
+            snapshot?.state?.connection?.status === "online" &&
+            snapshot.state.sessions?.[session],
+        "Gateway Pod 重建后单 WS 原地重连恢复",
+        { timeout: TEST_TIMEOUTS.rollout },
     );
     const webUidAfter = await kctl([
         "-n",
@@ -155,7 +156,7 @@ await browserTest(async ({ page, url }) => {
     await page
         .getByRole("button", { name: "Agent", exact: true })
         .first()
-        .waitFor({ timeout: 45_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.rollout });
     console.log(
         "Gateway Pod 重建且不重启 web-client 后，宿主单 WS 原地重连与 HttpOnly Cookie 免登录恢复通过",
     );

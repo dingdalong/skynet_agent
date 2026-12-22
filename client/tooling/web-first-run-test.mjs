@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import {
+    TEST_TIMEOUTS,
     browserTest,
+    createBrowserContext,
     launcher,
     login,
     logout,
@@ -54,7 +56,7 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     await catalog
         .getByText("运行中", { exact: true })
         .first()
-        .waitFor({ timeout: 90_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.rollout });
     await page.screenshot({ path: artifacts + "/first-run-approval.png" });
 
     await page.getByRole("button", { name: "返回桌面", exact: true }).click();
@@ -87,11 +89,9 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         .first()
         .waitFor();
     // 普通账号在管理员保存前就已在线，验证不重新登录也能拿到新清单。
-    const userContext = await browser.newContext({
-        viewport: { width: 1360, height: 950 },
-    });
+    const userContext = await createBrowserContext(browser);
     const userPage = await userContext.newPage();
-    userPage.setDefaultTimeout(15_000);
+    userPage.setDefaultTimeout(TEST_TIMEOUTS.ui);
     await login(userPage, url, username, password);
     const userAgent = await openAgent(userPage);
     const unconfigured = userAgent

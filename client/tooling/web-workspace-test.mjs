@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { editor, openAgent } from "./web-test-support.mjs";
+import { editor, openAgent, waitOrSurfaceError } from "./web-test-support.mjs";
 
 export async function verifyWorkspace(page) {
     await openAgent(page);
@@ -75,9 +75,14 @@ export async function verifyWorkspace(page) {
     await page.keyboard.press("Control+k");
     await page.getByText("与 设置 并排分屏", { exact: true }).click();
     const settings = page.frameLocator('iframe[title="设置"]');
-    await settings
-        .getByRole("heading", { name: "外观与显示", exact: true })
-        .waitFor();
+    await waitOrSurfaceError(
+        page,
+        "settings",
+        settings
+            .getByRole("heading", { name: "外观与显示", exact: true })
+            .waitFor(),
+        "并排分屏打开设置",
+    );
     const agentToolbar = page.getByRole("toolbar", {
         name: "Agent工具栏",
         exact: true,
@@ -243,7 +248,12 @@ export async function verifyWorkspace(page) {
 
     await page.getByRole("button", { name: "应用中心", exact: true }).click();
     const center = page.frameLocator('iframe[title="应用中心"]');
-    await center.getByRole("heading", { name: "探索", exact: true }).waitFor();
+    await waitOrSurfaceError(
+        page,
+        "app-center",
+        center.getByRole("heading", { name: "探索", exact: true }).waitFor(),
+        "打开应用中心探索页",
+    );
     assert.equal(
         await center.getByText("此设备仅浏览", { exact: true }).count(),
         0,

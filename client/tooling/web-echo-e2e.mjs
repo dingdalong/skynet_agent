@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { browserTest, login } from "./web-test-support.mjs";
+import {
+    TEST_TIMEOUTS,
+    browserTest,
+    login,
+    waitOrSurfaceError,
+} from "./web-test-support.mjs";
 
 const { SKYNET_TEST_USERNAME: username, SKYNET_TEST_PASSWORD: password } =
     process.env;
@@ -26,28 +31,33 @@ await browserTest(async ({ url, context, page }) => {
         return page.frameLocator('iframe[title="应用中心"]');
     };
 
-    const confirmDialogIfShown = async (ac, label) => {
+    // 仅对明确会触发确认弹窗的业务动作调用：首次获取、卸载、重装均必弹；Echo 1.0.2 → 1.0.3 权限未变，更新不弹窗。
+    const confirmDialog = async (ac, label) => {
         const dialogBtn = ac
             .getByRole("alertdialog")
             .or(ac.getByRole("dialog"))
             .getByRole("button", { name: label, exact: true });
-        if (await dialogBtn.isVisible({ timeout: 3_000 }).catch(() => false)) {
-            await dialogBtn.click();
-        }
+        await dialogBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
+        await dialogBtn.click();
     };
 
     // 1. 应用中心获取 Echo 1.0.2（真实 K8s App Center 分块下载 + 权限确认）
     const ac = await openAppCenter();
-    await ac.getByRole("heading", { name: "探索", exact: true }).waitFor();
+    await waitOrSurfaceError(
+        page,
+        "app-center",
+        ac.getByRole("heading", { name: "探索", exact: true }).waitFor(),
+        "应用中心探索页就绪",
+    );
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "获取", exact: true })
         .click();
-    await confirmDialogIfShown(ac, "获取");
+    await confirmDialog(ac, "获取");
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "打开", exact: true })
-        .waitFor({ timeout: 30_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "打开", exact: true })
@@ -55,15 +65,20 @@ await browserTest(async ({ url, context, page }) => {
 
     // 2. 在 Echo 中发送真实 EchoRepeatReq，核对真实 K8s Echo Pod 回包与推送通知
     const echo = page.frameLocator('iframe[title="Echo"]');
-    await echo
-        .getByRole("heading", { name: "Echo 1.0.2", exact: true })
-        .waitFor({ timeout: 20_000 });
+    await waitOrSurfaceError(
+        page,
+        "echo",
+        echo
+            .getByRole("heading", { name: "Echo 1.0.2", exact: true })
+            .waitFor({ timeout: TEST_TIMEOUTS.sync }),
+        "Echo 1.0.2 首次打开",
+    );
     await echo.getByRole("button", { name: "发送 Echo", exact: true }).click();
     await echo.getByText("reply:echo-web-1", { exact: true }).waitFor({
-        timeout: 20_000,
+        timeout: TEST_TIMEOUTS.sync,
     });
     await echo.getByText("ntf:echo-web-1", { exact: true }).waitFor({
-        timeout: 20_000,
+        timeout: TEST_TIMEOUTS.sync,
     });
     await echo.getByText("计数 1", { exact: true }).waitFor();
 
@@ -73,9 +88,14 @@ await browserTest(async ({ url, context, page }) => {
         .getByRole("button", { name: "Echo", exact: true })
         .first()
         .click();
-    await echo
-        .getByRole("heading", { name: "Echo 1.0.2", exact: true })
-        .waitFor({ timeout: 20_000 });
+    await waitOrSurfaceError(
+        page,
+        "echo",
+        echo
+            .getByRole("heading", { name: "Echo 1.0.2", exact: true })
+            .waitFor({ timeout: TEST_TIMEOUTS.sync }),
+        "刷新后恢复 Echo 1.0.2",
+    );
     await echo.getByText("reply:echo-web-1", { exact: true }).waitFor();
     await echo.getByText("计数 1", { exact: true }).waitFor();
 
@@ -93,13 +113,13 @@ await browserTest(async ({ url, context, page }) => {
         .click();
     await ac.getByRole("button", { name: "批准", exact: true }).click();
     await ac.getByText("已批准上架申请", { exact: false }).first().waitFor({
-        timeout: 30_000,
+        timeout: TEST_TIMEOUTS.sync,
     });
     await ac.getByRole("button", { name: "返回服务管理", exact: true }).click();
     await echoService
         .getByText("运行中", { exact: true })
         .first()
-        .waitFor({ timeout: 60_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.rollout });
 
     const exploreNav = ac
         .getByRole("tab", { name: /探索/ })
@@ -109,30 +129,36 @@ await browserTest(async ({ url, context, page }) => {
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "更新", exact: true })
-        .waitFor({ timeout: 30_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "更新", exact: true })
         .click();
-    await confirmDialogIfShown(ac, "更新");
+    // Echo 1.0.2 → 1.0.3 未新增权限或网络来源，不弹出确认框，直接等待更新完成后出现「打开」。
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "打开", exact: true })
-        .waitFor({ timeout: 30_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "打开", exact: true })
         .click();
 
-    await echo
-        .getByRole("heading", { name: "Echo 1.0.3", exact: true })
-        .waitFor({ timeout: 20_000 });
+    await waitOrSurfaceError(
+        page,
+        "echo",
+        echo
+            .getByRole("heading", { name: "Echo 1.0.3", exact: true })
+            .waitFor({ timeout: TEST_TIMEOUTS.sync }),
+        "Echo 1.0.3 更新后打开",
+    );
     await echo.getByText("计数 1", { exact: true }).waitFor();
-    const echoDeadline = Date.now() + 45_000;
+    const echoDeadline = Date.now() + TEST_TIMEOUTS.rollout;
     while (true) {
         await echo
             .getByRole("button", { name: "发送 Echo", exact: true })
             .click();
+        // 单次重试探针保持 3s 上限，避免放大后显著减少外层 rollout 窗口内的重试次数。
         const replied = await echo
             .getByText("reply:echo-web-2", { exact: true })
             .waitFor({ timeout: 3_000 })
@@ -142,10 +168,11 @@ await browserTest(async ({ url, context, page }) => {
         if (Date.now() >= echoDeadline) {
             throw Error("等待 Echo 1.0.3 服务端滚动上线并响应超时");
         }
+        // 滚动上线重试退避间隔，受外层 echoDeadline（TEST_TIMEOUTS.rollout）约束。
         await page.waitForTimeout(500);
     }
     await echo.getByText("ntf:echo-web-2", { exact: true }).waitFor({
-        timeout: 20_000,
+        timeout: TEST_TIMEOUTS.sync,
     });
     await echo.getByText("计数 2", { exact: true }).waitFor();
 
@@ -160,20 +187,25 @@ await browserTest(async ({ url, context, page }) => {
         .getByRole("button", { name: "Echo 更多操作", exact: true })
         .click();
     await ac.getByRole("menuitem", { name: "卸载", exact: true }).click();
-    await confirmDialogIfShown(ac, "卸载");
+    await confirmDialog(ac, "卸载");
     await ac
         .getByRole("button", { name: "获取", exact: true })
-        .waitFor({ timeout: 20_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
 
     await ac.getByRole("button", { name: "获取", exact: true }).click();
-    await confirmDialogIfShown(ac, "获取");
+    await confirmDialog(ac, "获取");
     await ac
         .getByRole("button", { name: "打开", exact: true })
-        .waitFor({ timeout: 30_000 });
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await ac.getByRole("button", { name: "打开", exact: true }).click();
-    await echo
-        .getByRole("heading", { name: "Echo 1.0.3", exact: true })
-        .waitFor({ timeout: 20_000 });
+    await waitOrSurfaceError(
+        page,
+        "echo",
+        echo
+            .getByRole("heading", { name: "Echo 1.0.3", exact: true })
+            .waitFor({ timeout: TEST_TIMEOUTS.sync }),
+        "Echo 1.0.3 重装后打开",
+    );
     await echo.getByText("计数 2", { exact: true }).waitFor();
 
     // 6. 在应用中心服务详情通过 apps.openTest（「打开测试版」）打开独立测试子域（1.0.4），
@@ -188,16 +220,15 @@ await browserTest(async ({ url, context, page }) => {
         .getByRole("radio", { name: "隔离测试槽", exact: true })
         .or(ac.getByRole("button", { name: "隔离测试槽", exact: true }))
         .first();
-    if (await testScopeBtn.isVisible().catch(() => false)) {
-        await testScopeBtn.click();
-    }
+    await testScopeBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
+    await testScopeBtn.click();
     const openTestBtn = ac.getByRole("button", {
         name: "打开测试版",
         exact: true,
     });
-    await openTestBtn.waitFor({ timeout: 20_000 });
+    await openTestBtn.waitFor({ timeout: TEST_TIMEOUTS.sync });
     const [testPage] = await Promise.all([
-        context.waitForEvent("page", { timeout: 20_000 }),
+        context.waitForEvent("page", { timeout: TEST_TIMEOUTS.sync }),
         openTestBtn.click(),
     ]);
     const testErrors = [];
@@ -207,9 +238,14 @@ await browserTest(async ({ url, context, page }) => {
     });
     await testPage.waitForLoadState("domcontentloaded");
     const testEcho = testPage.frameLocator('iframe[title="Echo"]');
-    await testEcho
-        .getByRole("heading", { name: "Echo 1.0.4", exact: true })
-        .waitFor({ timeout: 30_000 });
+    await waitOrSurfaceError(
+        testPage,
+        "echo",
+        testEcho
+            .getByRole("heading", { name: "Echo 1.0.4", exact: true })
+            .waitFor({ timeout: TEST_TIMEOUTS.sync }),
+        "测试子域 Echo 1.0.4 打开",
+    );
     assert.match(
         new URL(testPage.url()).hostname,
         /^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$/,
@@ -224,18 +260,23 @@ await browserTest(async ({ url, context, page }) => {
         .getByRole("button", { name: "发送 Echo", exact: true })
         .click();
     await testEcho.getByText("reply:echo-web-1", { exact: true }).waitFor({
-        timeout: 20_000,
+        timeout: TEST_TIMEOUTS.sync,
     });
     await testEcho.getByText("ntf:echo-web-1", { exact: true }).waitFor({
-        timeout: 20_000,
+        timeout: TEST_TIMEOUTS.sync,
     });
     await testEcho.getByText("计数 1", { exact: true }).waitFor();
 
     // 测试子域刷新（F5）经 /auth/status + /auth/resume 存活，状态保持为测试版计数 1。
     await testPage.reload();
-    await testEcho
-        .getByRole("heading", { name: "Echo 1.0.4", exact: true })
-        .waitFor({ timeout: 30_000 });
+    await waitOrSurfaceError(
+        testPage,
+        "echo",
+        testEcho
+            .getByRole("heading", { name: "Echo 1.0.4", exact: true })
+            .waitFor({ timeout: TEST_TIMEOUTS.sync }),
+        "测试子域刷新后恢复 Echo 1.0.4",
+    );
     await testEcho.getByText("计数 1", { exact: true }).waitFor();
     await testPage.close();
     assert.deepEqual(testErrors, [], "测试子域不应产生控制台或页面错误");
@@ -246,9 +287,14 @@ await browserTest(async ({ url, context, page }) => {
         .getByRole("button", { name: "Echo", exact: true })
         .first()
         .click();
-    await echo
-        .getByRole("heading", { name: "Echo 1.0.3", exact: true })
-        .waitFor({ timeout: 20_000 });
+    await waitOrSurfaceError(
+        page,
+        "echo",
+        echo
+            .getByRole("heading", { name: "Echo 1.0.3", exact: true })
+            .waitFor({ timeout: TEST_TIMEOUTS.sync }),
+        "主站刷新后恢复 Echo 1.0.3",
+    );
     await echo.getByText("计数 2", { exact: true }).waitFor();
 
     // 通过真实 Chromium + Nginx 向 /apps/echo 发送 20 MiB 提前拒收与中途拒收请求，验证 Gateway 排空后浏览器稳定读到 413 JSON（非网络重置）。
@@ -294,14 +340,17 @@ await browserTest(async ({ url, context, page }) => {
     await echoService
         .getByRole("button", { name: "查看 Echo 详情", exact: true })
         .click();
-    await testScopeBtn.waitFor({ timeout: 15_000 });
+    await testScopeBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
     await testScopeBtn.click();
     await ac.getByRole("button", { name: "清理测试槽", exact: true }).click();
     await ac
         .getByRole("alertdialog")
         .getByRole("button", { name: "清理测试槽", exact: true })
         .click();
-    await openTestBtn.waitFor({ state: "hidden", timeout: 30_000 });
+    await openTestBtn.waitFor({
+        state: "hidden",
+        timeout: TEST_TIMEOUTS.sync,
+    });
 
     assert.deepEqual(errors, [], "Web 动态 Echo 验收不应产生控制台或页面错误");
     console.log(

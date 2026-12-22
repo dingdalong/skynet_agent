@@ -5,6 +5,7 @@ import { fixtureGateway } from "./fixture-gateway.mjs";
 import { verifyReleaseLimits } from "./web-runtime-browser-test.mjs";
 import { verifyWorkspace } from "./web-workspace-test.mjs";
 import {
+    TEST_TIMEOUTS,
     agentDocument,
     browserTest,
     editor,
@@ -14,6 +15,8 @@ import {
     logout,
     openAgent,
     sendAgent,
+    waitAppSnapshot,
+    waitOrSurfaceError,
 } from "./web-test-support.mjs";
 
 const gateway = await fixtureGateway({
@@ -155,8 +158,16 @@ try {
             ).evaluate(() => window.__skynetPresentationId);
             await (
                 await agentDocument(page)
-            ).evaluate(() => setTimeout(() => location.reload(), 0));
-            await editor(page).waitFor();
+            ).evaluate(() => {
+                // 异步触发 iframe 自重载，确保 evaluate 在导航前正常返回。
+                setTimeout(() => location.reload(), 0);
+            });
+            await waitOrSurfaceError(
+                page,
+                "agent",
+                editor(page).waitFor(),
+                "Agent 自重载后恢复输入框",
+            );
             await (
                 await agentDocument(page)
             ).waitForFunction(
@@ -180,10 +191,11 @@ try {
             await page.reload();
             await launcher(page).waitFor();
             await openAgent(page);
-            await (
-                await agentDocument(page)
-            ).waitForFunction(
-                () => !!window.__webTestSnapshot?.state?.sessions?.session,
+            await waitAppSnapshot(
+                page,
+                "Agent",
+                (snapshot) => !!snapshot?.state?.sessions?.session,
+                "整页刷新后恢复 Agent 会话快照",
             );
             assert(gateway.requests.some((request) => request.resumed));
             assert.equal(
@@ -207,19 +219,20 @@ try {
             await appFrame
                 .getByText("binary✓", { exact: false })
                 .first()
-                .waitFor({ timeout: 15_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             const attachBtn = appFrame.getByRole("button", {
                 name: "添加附件",
                 exact: true,
             });
-            await attachBtn.waitFor({ timeout: 10_000 });
+            await attachBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
             const agentFrame = await agentDocument(page);
-            await agentFrame.waitForFunction(
-                () =>
-                    !window.__webTestSnapshot?.state?.sessions?.session?.session
-                        ?.run_id,
-                null,
-                { timeout: 10_000 },
+            await waitAppSnapshot(
+                page,
+                "Agent",
+                (snapshot) =>
+                    !snapshot?.state?.sessions?.session?.session?.run_id,
+                "Agent 会话运行完成",
+                { timeout: TEST_TIMEOUTS.ui },
             );
             await agentFrame.evaluate(async () => {
                 const canvas = document.createElement("canvas");
@@ -262,12 +275,13 @@ try {
             await appFrame
                 .locator('[data-draft-attachments="true"] img')
                 .first()
-                .waitFor({ timeout: 15_000 });
-            const uploadDeadline = Date.now() + 10_000;
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
+            const uploadDeadline = Date.now() + TEST_TIMEOUTS.ui;
             while (
                 gateway.agentHttpLog.uploads.length === 0 &&
                 Date.now() < uploadDeadline
             ) {
+                // 短间隔轮询内存中的夹具上传日志，截止时间受 TEST_TIMEOUTS.ui 约束。
                 await new Promise((r) => setTimeout(r, 50));
             }
             if (gateway.agentHttpLog.uploads.length !== 1) {
@@ -301,14 +315,14 @@ try {
             await appFrame
                 .getByText("收到 1 个附件", { exact: false })
                 .first()
-                .waitFor({ timeout: 15_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             const retryCard = appFrame
                 .locator("[data-attachment-error]")
                 .first();
-            await retryCard.waitFor({ timeout: 15_000 });
+            await retryCard.waitFor({ timeout: TEST_TIMEOUTS.ui });
             await retryCard
                 .getByText("图片加载失败", { exact: true })
-                .waitFor({ timeout: 5_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             assert.equal(
                 await appFrame.locator("[data-attachment-missing]").count(),
                 0,
@@ -320,14 +334,14 @@ try {
             const bubbleImg = appFrame
                 .locator('[data-message-attachments="true"] img')
                 .first();
-            await bubbleImg.waitFor({ timeout: 15_000 });
+            await bubbleImg.waitFor({ timeout: TEST_TIMEOUTS.ui });
             await bubbleImg.click();
             // 遵守 LC-051：等待 Lightbox 有限过渡动画全部完成后再断言终态并点击下载原图。
             const lightboxDownloadBtn = appFrame.getByRole("button", {
                 name: "下载原图",
                 exact: true,
             });
-            await lightboxDownloadBtn.waitFor({ timeout: 10_000 });
+            await lightboxDownloadBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
             await agentFrame.evaluate(async () => {
                 const anims = document
                     .getAnimations()
@@ -345,7 +359,7 @@ try {
             await page.keyboard.press("Escape");
             await lightboxDownloadBtn.waitFor({
                 state: "detached",
-                timeout: 10_000,
+                timeout: TEST_TIMEOUTS.ui,
             });
 
             // 阶段三浏览器实测：打开项目文件抽屉（遵守 LC-051 等有限过渡动画完成）→ 新建目录 → 上传与代码预览 → 前置重名确认覆盖 → 导出 .tar.gz → 删非空报错与删空目录。
@@ -369,7 +383,7 @@ try {
             const drawerBody = appFrame.locator(
                 '[data-project-files-drawer="true"]',
             );
-            await drawerBody.waitFor({ timeout: 10_000 });
+            await drawerBody.waitFor({ timeout: TEST_TIMEOUTS.ui });
             await waitAgentAnimations();
             await appFrame
                 .getByRole("button", { name: "新建目录", exact: true })
@@ -383,13 +397,13 @@ try {
                 .click();
             await appFrame
                 .getByRole("button", { name: "docs", exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await appFrame
                 .getByRole("button", { name: "docs", exact: true })
                 .click();
             await appFrame
                 .getByText("当前目录为空", { exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
 
             const projectFileInput = drawerBody.locator('input[type="file"]');
             await projectFileInput.setInputFiles({
@@ -399,7 +413,7 @@ try {
             });
             await appFrame
                 .getByRole("button", { name: "notes.txt", exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
 
             // 预览代码弹窗
             await appFrame
@@ -409,7 +423,7 @@ try {
             await appFrame
                 .getByText("hello-v1", { exact: false })
                 .first()
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await appFrame
                 .getByRole("dialog", { name: "notes.txt" })
                 .getByRole("button", { name: "关闭", exact: true })
@@ -425,14 +439,14 @@ try {
             });
             await appFrame
                 .getByText("检测到同名文件", { exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await waitAgentAnimations();
             await appFrame
                 .getByRole("button", { name: "覆盖", exact: true })
                 .click();
             await appFrame
                 .getByText("上传完成", { exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await appFrame
                 .getByRole("button", { name: "notes.txt", exact: true })
                 .click();
@@ -440,7 +454,7 @@ try {
             await appFrame
                 .getByText("hello-v2-overwrite", { exact: false })
                 .first()
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await appFrame
                 .getByRole("dialog", { name: "notes.txt" })
                 .getByRole("button", { name: "关闭", exact: true })
@@ -461,7 +475,7 @@ try {
             await appFrame.getByText("根目录", { exact: true }).first().click();
             await appFrame
                 .getByRole("button", { name: "docs", exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await appFrame
                 .getByRole("button", { name: "删除目录 docs", exact: true })
                 .click();
@@ -471,7 +485,7 @@ try {
                 .click();
             await appFrame
                 .getByText("目录非空，请先删除目录内文件", { exact: false })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
 
             await appFrame
                 .getByRole("button", { name: "docs", exact: true })
@@ -481,7 +495,7 @@ try {
                     name: "删除文件 notes.txt",
                     exact: true,
                 })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await appFrame
                 .getByRole("button", {
                     name: "删除文件 notes.txt",
@@ -494,12 +508,12 @@ try {
                 .click();
             await appFrame
                 .getByText("当前目录为空", { exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
 
             await appFrame.getByText("根目录", { exact: true }).first().click();
             await appFrame
                 .getByRole("button", { name: "删除目录 docs", exact: true })
-                .waitFor({ timeout: 10_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             await appFrame
                 .getByRole("button", { name: "删除目录 docs", exact: true })
                 .click();
@@ -509,7 +523,7 @@ try {
                 .click();
             await appFrame
                 .getByRole("button", { name: "docs", exact: true })
-                .waitFor({ state: "detached", timeout: 10_000 });
+                .waitFor({ state: "detached", timeout: TEST_TIMEOUTS.ui });
             await page.keyboard.press("Escape");
             await waitAgentAnimations();
 
@@ -526,10 +540,10 @@ try {
             const unsupportedCard = unsupportedFrame
                 .locator(`[data-attachment-unsupported="${uploadedImg.path}"]`)
                 .first();
-            await unsupportedCard.waitFor({ timeout: 15_000 });
+            await unsupportedCard.waitFor({ timeout: TEST_TIMEOUTS.ui });
             await unsupportedCard
                 .getByText("无法在线预览", { exact: true })
-                .waitFor({ timeout: 5_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             assert.equal(
                 await unsupportedCard
                     .getByRole("button", { name: "重试", exact: true })
@@ -551,10 +565,10 @@ try {
             const missingCard = reloadedFrame
                 .locator(`[data-attachment-missing="${uploadedImg.path}"]`)
                 .first();
-            await missingCard.waitFor({ timeout: 15_000 });
+            await missingCard.waitFor({ timeout: TEST_TIMEOUTS.ui });
             await missingCard
                 .getByText("原图已移除", { exact: true })
-                .waitFor({ timeout: 5_000 });
+                .waitFor({ timeout: TEST_TIMEOUTS.ui });
             assert.equal(
                 await missingCard
                     .getByRole("button", { name: "重试", exact: true })
@@ -622,9 +636,14 @@ try {
                     .getByRole("button", { name: "应用中心", exact: true })
                     .click();
                 const ac = catalogPage.frameLocator('iframe[title="应用中心"]');
-                await ac
-                    .getByRole("heading", { name: "探索", exact: true })
-                    .waitFor();
+                await waitOrSurfaceError(
+                    catalogPage,
+                    "app-center",
+                    ac
+                        .getByRole("heading", { name: "探索", exact: true })
+                        .waitFor(),
+                    "应用中心探索页就绪",
+                );
 
                 // 1. 损坏包必须被摘要校验拦截且不能入库。
                 await ac
@@ -654,20 +673,28 @@ try {
                 await ac
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "打开", exact: true })
-                    .waitFor({ timeout: 20_000 });
+                    .waitFor({ timeout: TEST_TIMEOUTS.sync });
                 await ac
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "打开", exact: true })
                     .click();
 
                 const cal = catalogPage.frameLocator('iframe[title="日历"]');
-                await cal
-                    .getByRole("heading", { name: "日历 1.0.0", exact: true })
-                    .waitFor();
+                await waitOrSurfaceError(
+                    catalogPage,
+                    "calendar",
+                    cal
+                        .getByRole("heading", {
+                            name: "日历 1.0.0",
+                            exact: true,
+                        })
+                        .waitFor(),
+                    "日历 1.0.0 首次打开",
+                );
                 // 校验目录应用在独立 iframe 中保留了 <head><style>、<html>/<body style> 并补发了 DOMContentLoaded/load。
                 await cal
                     .locator('body[data-loaded="yes"]')
-                    .waitFor({ timeout: 5_000 });
+                    .waitFor({ timeout: TEST_TIMEOUTS.ui });
                 const calStyleCheck = await cal.locator("h1").evaluate((h1) => {
                     const doc = h1.ownerDocument;
                     return {
@@ -715,7 +742,7 @@ try {
                 await ac
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "更新", exact: true })
-                    .waitFor({ timeout: 20_000 });
+                    .waitFor({ timeout: TEST_TIMEOUTS.sync });
                 await ac
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "更新", exact: true })
@@ -728,14 +755,22 @@ try {
                 await ac
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "打开", exact: true })
-                    .waitFor({ timeout: 20_000 });
+                    .waitFor({ timeout: TEST_TIMEOUTS.sync });
                 await ac
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "打开", exact: true })
                     .click();
-                await cal
-                    .getByRole("heading", { name: "日历 1.0.1", exact: true })
-                    .waitFor();
+                await waitOrSurfaceError(
+                    catalogPage,
+                    "calendar",
+                    cal
+                        .getByRole("heading", {
+                            name: "日历 1.0.1",
+                            exact: true,
+                        })
+                        .waitFor(),
+                    "日历 1.0.1 更新后打开",
+                );
                 await cal
                     .getByRole("button", { name: "计数 1", exact: true })
                     .click();
@@ -767,7 +802,7 @@ try {
                     .click();
                 await ac
                     .getByRole("button", { name: "获取", exact: true })
-                    .waitFor({ timeout: 20_000 });
+                    .waitFor({ timeout: TEST_TIMEOUTS.sync });
 
                 await ac
                     .getByRole("button", { name: "获取", exact: true })
@@ -779,13 +814,21 @@ try {
                     .click();
                 await ac
                     .getByRole("button", { name: "打开", exact: true })
-                    .waitFor({ timeout: 20_000 });
+                    .waitFor({ timeout: TEST_TIMEOUTS.sync });
                 await ac
                     .getByRole("button", { name: "打开", exact: true })
                     .click();
-                await cal
-                    .getByRole("heading", { name: "日历 1.0.1", exact: true })
-                    .waitFor();
+                await waitOrSurfaceError(
+                    catalogPage,
+                    "calendar",
+                    cal
+                        .getByRole("heading", {
+                            name: "日历 1.0.1",
+                            exact: true,
+                        })
+                        .waitFor(),
+                    "日历 1.0.1 重装后打开",
+                );
                 await cal
                     .getByRole("button", { name: "计数 2", exact: true })
                     .waitFor();

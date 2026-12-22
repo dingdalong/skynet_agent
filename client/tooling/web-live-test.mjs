@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
+    TEST_TIMEOUTS,
     agentDocument,
     browserTest,
     editor,
@@ -10,6 +11,8 @@ import {
     logout,
     openAgent,
     sendAgent,
+    waitAppSnapshot,
+    waitOrSurfaceError,
 } from "./web-test-support.mjs";
 
 const { SKYNET_TEST_USERNAME: username, SKYNET_TEST_PASSWORD: password } =
@@ -21,11 +24,12 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     );
     await login(page, url, username, password);
     const app = await openAgent(page);
-    const version = await (
-        await agentDocument(page)
-    )
-        .waitForFunction(() => window.__webTestSnapshot?.about?.gatewayVersion)
-        .then((handle) => handle.jsonValue());
+    const version = await waitAppSnapshot(
+        page,
+        "Agent",
+        (snapshot) => snapshot?.about?.gatewayVersion,
+        "读取 Gateway 版本",
+    );
     console.log(
         "Web",
         evidence.version + "+" + evidence.build,
@@ -40,14 +44,15 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     await app.getByRole("menuitem", { name: /新建项目/ }).click();
     await app.getByRole("textbox", { name: "项目名称" }).fill(marker);
     await app.getByRole("button", { name: "创建项目", exact: true }).click();
-    await (
-        await agentDocument(page)
-    ).waitForFunction(
-        (name) =>
-            window.__webTestSnapshot?.state?.projects?.some(
-                (project) => !project.removed && project.cloud_project === name,
+    await waitAppSnapshot(
+        page,
+        "Agent",
+        (snapshot) =>
+            snapshot?.state?.projects?.some(
+                (project) =>
+                    !project.removed && project.cloud_project === marker,
             ),
-        marker,
+        "新建云端项目入库",
     );
     const choose = app.getByRole("button", { name: "选择项目", exact: true });
     if (await choose.isVisible()) {
@@ -63,57 +68,60 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
             marker +
             "，然后实际用工具读回并验证。验证后删除这个验收文件，不修改其他文件。",
     );
-    const sessionId = await (
-        await agentDocument(page)
-    )
-        .waitForFunction(
-            (needle) => {
-                const sessions = Object.values(
-                    window.__webTestSnapshot?.state?.sessions ?? {},
+    const sessionId = await waitAppSnapshot(
+        page,
+        "Agent",
+        (snapshot) => {
+            const sessions = Object.values(snapshot?.state?.sessions ?? {});
+            const session = sessions.find(({ session }) => {
+                const messages = session.messages;
+                const own = messages.findIndex(
+                    (message) =>
+                        message.role === 1 && message.content.includes(marker),
                 );
-                const session = sessions.find(({ session }) => {
-                    const messages = session.messages;
-                    const own = messages.findIndex(
-                        (message) =>
-                            message.role === 1 &&
-                            message.content.includes(needle),
-                    );
-                    if (own < 0 || session.run_id) return false;
-                    const reply = messages
-                        .slice(own + 1)
-                        .findLast((message) => message.role === 2);
-                    const tools = reply?.tool_calls ?? [];
-                    return (
-                        reply?.status === 2 &&
-                        tools.some(
-                            (tool) =>
-                                tool.status === "completed" &&
-                                tool.output.includes(needle),
-                        ) &&
-                        tools.some(
-                            (tool) =>
-                                tool.status === "completed" &&
-                                (tool.arguments.includes(needle) ||
-                                    tool.changed_files?.some((f) =>
-                                        f.includes(needle),
-                                    )),
-                        )
-                    );
-                });
-                return session?.session.id;
-            },
-            marker,
-            { timeout: 180_000 },
-        )
-        .then((handle) => handle.jsonValue());
+                if (own < 0 || session.run_id) return false;
+                const reply = messages
+                    .slice(own + 1)
+                    .findLast((message) => message.role === 2);
+                const tools = reply?.tool_calls ?? [];
+                return (
+                    reply?.status === 2 &&
+                    tools.some(
+                        (tool) =>
+                            tool.status === "completed" &&
+                            tool.output.includes(marker),
+                    ) &&
+                    tools.some(
+                        (tool) =>
+                            tool.status === "completed" &&
+                            (tool.arguments.includes(marker) ||
+                                tool.changed_files?.some((f) =>
+                                    f.includes(marker),
+                                )),
+                    )
+                );
+            });
+            return session?.session.id;
+        },
+        "真实模型完成文件创建与验证",
+        { timeout: TEST_TIMEOUTS.liveModel },
+    );
     await app.getByText(marker, { exact: false }).first().waitFor();
     await page.screenshot({ path: artifacts + "/live-agent.png" });
     const document = await agentDocument(page);
     const presentation = await document.evaluate(
         () => window.__skynetPresentationId,
     );
-    await document.evaluate(() => setTimeout(() => location.reload(), 0));
-    await editor(page).waitFor();
+    await document.evaluate(() => {
+        // 异步触发 iframe 自重载，确保 evaluate 在导航前正常返回。
+        setTimeout(() => location.reload(), 0);
+    });
+    await waitOrSurfaceError(
+        page,
+        "agent",
+        editor(page).waitFor(),
+        "Agent 自重载后恢复输入框",
+    );
     await (
         await agentDocument(page)
     ).waitForFunction(
@@ -127,11 +135,11 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     await page.reload();
     await launcher(page).waitFor();
     await openAgent(page);
-    await (
-        await agentDocument(page)
-    ).waitForFunction(
-        (id) => !!window.__webTestSnapshot?.state?.sessions?.[id],
-        sessionId,
+    await waitAppSnapshot(
+        page,
+        "Agent",
+        (snapshot) => !!snapshot?.state?.sessions?.[sessionId],
+        "整页刷新后恢复会话记录",
     );
     const storageAfterReload = await page.evaluate(() => ({
         session: sessionStorage.getItem("skynet-host.resume"),
