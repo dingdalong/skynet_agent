@@ -9,6 +9,34 @@ import XCTest
 /// acceptance is separate; this catches scheme, CSP and bridge failures.
 @MainActor
 final class WebViewTests: XCTestCase {
+    private func waitForWeb(
+        _ web: WKWebView,
+        _ expr: String,
+        timeout: TimeInterval = TestTimeouts.standard,
+        description: String? = nil,
+        diagnostics: (() async -> String)? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        try await waitUntil(
+            timeout: timeout,
+            description: description ?? expr,
+            diagnostics: {
+                if let diagnostics { return await diagnostics() }
+                let text =
+                    (try? await web.evaluateJavaScript(
+                        "JSON.stringify({text:document.body?.innerText?.slice(0,400),readyState:document.readyState})"
+                    )) as? String ?? ""
+                return text
+            },
+            file: file,
+            line: line,
+            condition: {
+                (try? await web.evaluateJavaScript(expr)) as? Bool == true
+            }
+        )
+    }
+
     private func login(_ core: HostCore, url: String, username: String) async throws -> [String: Any] {
         try await withCheckedThrowingContinuation { continuation in
             core.workspace(
@@ -73,10 +101,8 @@ final class WebViewTests: XCTestCase {
                         });
                     })()
                     """
-                for _ in 0..<100 {
-                    if (try? await web.evaluateJavaScript(condition)) as? Bool == true { break }
-                    try await Task.sleep(for: .milliseconds(100))
-                }
+                try await waitForWeb(
+                    web, condition, description: "Workspace icons loaded for \(area) at \(width)")
                 let result = try await web.callAsyncJavaScript(
                     """
                     return Array.from(document.querySelectorAll(selector), tileEl => {
@@ -116,14 +142,11 @@ final class WebViewTests: XCTestCase {
                             agent:'\(previewDataUrl)', settings:'\(previewDataUrl)'
                         }}))
                         """)
-                    for _ in 0..<100 {
-                        if (try? await web.evaluateJavaScript(
-                            "document.querySelectorAll('[data-overview-preview] img').length === 2"
-                        )) as? Bool == true {
-                            break
-                        }
-                        try await Task.sleep(for: .milliseconds(100))
-                    }
+                    try await waitForWeb(
+                        web,
+                        "document.querySelectorAll('[data-overview-preview] img').length === 2",
+                        description: "Overview preview images loaded at \(width)"
+                    )
                     let rawPreviewBoxes =
                         try await web.evaluateJavaScript(
                             """
@@ -210,10 +233,8 @@ final class WebViewTests: XCTestCase {
                     let lightColor = try XCTUnwrap(light)
                     let isDark = "document.documentElement.dataset.theme === 'dark'"
                     let changed = "\(isDark) && \(surface).backgroundColor !== '\(lightColor)'"
-                    for _ in 0..<100 {
-                        if (try? await web.evaluateJavaScript(changed)) as? Bool == true { break }
-                        try await Task.sleep(for: .milliseconds(100))
-                    }
+                    try await waitForWeb(
+                        web, changed, description: "Dock surface adapts to dark workspace appearance")
                     let adapted = try await web.evaluateJavaScript(changed) as? Bool
                     XCTAssertEqual(adapted, true, "Dock surface follows the workspace appearance")
                     let dockText =
@@ -251,14 +272,11 @@ final class WebViewTests: XCTestCase {
                                 }}
                             }}))
                             """)
-                        for _ in 0..<100 {
-                            if (try? await web.evaluateJavaScript(
-                                "document.querySelectorAll('[data-drop-area=dock] [data-launcher-button]').length === 0"
-                            )) as? Bool == true {
-                                break
-                            }
-                            try await Task.sleep(for: .milliseconds(100))
-                        }
+                        try await waitForWeb(
+                            web,
+                            "document.querySelectorAll('[data-drop-area=dock] [data-launcher-button]').length === 0",
+                            description: "Empty dock cleared launcher buttons"
+                        )
                         let rawEmptySize =
                             try await web.evaluateJavaScript(
                                 "(() => { const r = document.querySelector('[data-drop-area=dock]').getBoundingClientRect(); return [r.width, r.height]; })()"
@@ -317,12 +335,10 @@ final class WebViewTests: XCTestCase {
         defer { web.stopLoading() }
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
 
-        func until(_ expr: String, message: String) async throws {
-            for _ in 0..<100 {
-                if (try? await web.evaluateJavaScript(expr)) as? Bool == true { return }
-                try await Task.sleep(for: .milliseconds(100))
-            }
-            XCTFail(message)
+        func until(
+            _ expr: String, message: String, file: StaticString = #filePath, line: UInt = #line
+        ) async throws {
+            try await waitForWeb(web, expr, description: message, file: file, line: line)
         }
 
         try await until(
@@ -553,16 +569,21 @@ final class WebViewTests: XCTestCase {
         defer { web.stopLoading() }
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
 
-        func until(_ expr: String, message: String = "") async throws {
-            for _ in 0..<120 {
-                if (try? await web.evaluateJavaScript(expr)) as? Bool == true { return }
-                try await Task.sleep(for: .milliseconds(100))
-            }
-            let diag = try? await web.evaluateJavaScript(
-                "JSON.stringify({text:document.body?.innerText?.slice(0,500),toasts:Array.from(document.querySelectorAll('[data-toast-id]')).map(n=>n.textContent),cmds:window.__commands,lastLayout:window.__layouts.at(-1)})"
+        func until(
+            _ expr: String, message: String = "", file: StaticString = #filePath, line: UInt = #line
+        ) async throws {
+            try await waitForWeb(
+                web,
+                expr,
+                description: message.isEmpty ? expr : message,
+                diagnostics: {
+                    (try? await web.evaluateJavaScript(
+                        "JSON.stringify({text:document.body?.innerText?.slice(0,500),toasts:Array.from(document.querySelectorAll('[data-toast-id]')).map(n=>n.textContent),cmds:window.__commands,lastLayout:window.__layouts.at(-1)})"
+                    )) as? String ?? ""
+                },
+                file: file,
+                line: line
             )
-            XCTFail("Timed out: \(message.isEmpty ? expr : message)\n\(diag ?? "")")
-            throw failure("webkit", "Timed out waiting for \(expr)")
         }
 
         // 1. First-run registration and the initialized Gateway login.
@@ -1236,8 +1257,8 @@ final class WebViewTests: XCTestCase {
             e.dispatchEvent(new WheelEvent('wheel',{deltaY:-300,bubbles:true}));
             e.scrollTop=230;e.dispatchEvent(new Event('scroll'));})()
             """)
-        // Let content-visibility and the scroller's observers settle before recording.
-        try await Task.sleep(for: .milliseconds(250))
+        // 等待 content-visibility 与滚动容器布局稳定后再记录基线位置。
+        try await harness.waitForScrollSettled(selector: ".agent-chat")
         let before =
             try await harness.web.evaluateJavaScript(
                 "document.querySelector('.agent-chat').scrollTop") as! Double
@@ -1252,6 +1273,7 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('button[aria-label=\"选择模型\"]')?.textContent.includes('Fixture 2') === true"
         )
+        // 负向观测窗口：停留 250ms 确认仅切换模型不会引起对话滚动位置迟到跳动。
         try await Task.sleep(for: .milliseconds(250))
         let after =
             try await harness.web.evaluateJavaScript(
@@ -1266,6 +1288,7 @@ final class WebViewTests: XCTestCase {
         )
         try await harness.click("返回对话")
         try await harness.until("document.querySelector('[data-agent-settings=\"true\"]') === null")
+        // 负向观测窗口：停留 250ms 确认从 Agent 设置返回后对话滚动位置不会迟到跳动。
         try await Task.sleep(for: .milliseconds(250))
         let afterSettings =
             try await harness.web.evaluateJavaScript(
@@ -1282,16 +1305,12 @@ final class WebViewTests: XCTestCase {
             """)
         try await harness.until(
             "document.querySelector('#agent-message [contenteditable]').textContent==='保留这份草稿'")
-        let persisted = expectation(description: "Agent draft durably committed")
-        var once = false
-        let observer = core.attach(appId: "agent") { snapshot in
-            if dictionary(dictionary(snapshot["state"])["drafts"])["session"] as? String == "保留这份草稿", !once {
-                once = true
-                persisted.fulfill()
-            }
-        }
-        await fulfillment(of: [persisted], timeout: 4)
-        core.detach(observer)
+        try await harness.waitForSnapshot(
+            matching: {
+                dictionary(dictionary($0["state"])["drafts"])["session"] as? String == "保留这份草稿"
+            },
+            description: "Agent draft durably committed"
+        )
         harness.web.reload()
         try await harness.until(
             "document.querySelector('#agent-message [contenteditable]')?.textContent==='保留这份草稿'")
@@ -1996,10 +2015,12 @@ final class WebViewTests: XCTestCase {
         // Trigger a real background UserManagementChangedNtf refresh while editor is open with unsaved draft.
         let (listsBeforePush, _) = try await fetchFixtureRequests("UserManagementListReq")
         try await pushPermissionsChanged()
-        for _ in 0..<50 {
+        try await waitUntil(
+            timeout: TestTimeouts.short,
+            description: "后台权限变更推送触发 UserManagementListReq 刷新"
+        ) {
             let (listsNow, _) = try await fetchFixtureRequests("UserManagementListReq")
-            if listsNow > listsBeforePush { break }
-            try await Task.sleep(for: .milliseconds(100))
+            return listsNow > listsBeforePush
         }
         let (listsAfterPush, _) = try await fetchFixtureRequests("UserManagementListReq")
         XCTAssertGreaterThan(listsAfterPush, listsBeforePush)
@@ -2075,7 +2096,8 @@ final class WebViewTests: XCTestCase {
 
         // Clicking disabled Save during conflict must emit zero extra write requests.
         let (writesDuringConflict, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
-        try await harness.click("保存")
+        try await harness.click("保存", requireEnabled: false)
+        // 负向观测窗口：等待 150ms 确认冲突态点击禁用的「保存」按钮不会发出异步写请求。
         try await Task.sleep(for: .milliseconds(150))
         let (writesAfterBlockedSave, _) = try await fetchFixtureRequests("UserManagementSetPermissionsReq")
         XCTAssertEqual(writesAfterBlockedSave, writesDuringConflict)
@@ -2181,10 +2203,7 @@ final class WebViewTests: XCTestCase {
 
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
         let readyCondition = "document.querySelector('[data-launcher-button]') !== null"
-        for _ in 0..<100 {
-            if (try? await web.evaluateJavaScript(readyCondition)) as? Bool == true { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
+        try await waitForWeb(web, readyCondition, description: "Workspace launcher rendered")
         let checks =
             try await web.evaluateJavaScript(
                 """
@@ -2232,6 +2251,7 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
     private var presentationId = UUID().uuidString
     private var toolbarItems: [[String: Any]] = []
     private(set) var presentations: [[String: Any]] = []
+    private var snapshotWaiters: [(id: UUID, predicate: ([String: Any]) -> Bool, resume: () -> Void)] = []
 
     init(core: HostCore, entry: AppCatalog.Entry) {
         self.core = core
@@ -2244,8 +2264,17 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
         web.navigationDelegate = self
         lease = core.attach(appId: entry.manifest.id) { [weak self] snapshot in
             DispatchQueue.main.async {
-                self?.snapshot = snapshot
                 guard let self else { return }
+                self.snapshot = snapshot
+                var remaining: [(id: UUID, predicate: ([String: Any]) -> Bool, resume: () -> Void)] = []
+                for waiter in self.snapshotWaiters {
+                    if waiter.predicate(snapshot) {
+                        waiter.resume()
+                    } else {
+                        remaining.append(waiter)
+                    }
+                }
+                self.snapshotWaiters = remaining
                 if self.loaded { self.emit(["kind": "snapshot", "value": snapshot]) }
                 if !self.started {
                     self.started = true
@@ -2315,72 +2344,178 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
         }
         web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
     }
-    func untilToolbar(_ action: String, labelContaining: String) async throws {
-        for _ in 0..<120 {
-            if toolbarItems.contains(where: {
-                $0["id"] as? String == action && ($0["label"] as? String)?.contains(labelContaining) == true
-            }) {
-                return
-            }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        throw failure("toolbar", "Missing toolbar action: \(action)")
+    private func diagnostics() async -> String {
+        let rev = snapshot?["revision"] ?? "nil"
+        let toolbars = toolbarItems.compactMap { $0["id"] as? String }.joined(separator: ",")
+        let webState =
+            (try? await web.evaluateJavaScript(
+                "JSON.stringify({readyState:document.readyState,visibility:document.visibilityState,identity:window.__skynetPresentationId,text:document.body?.innerText?.slice(0,400)})"
+            )) as? String ?? "<eval-failed>"
+        return "presentationId=\(presentationId) revision=\(rev) toolbar=[\(toolbars)] web=\(webState)"
     }
-    func activateToolbar(_ action: String) async throws {
-        for _ in 0..<120 {
-            let choices = toolbarItems.flatMap { ($0["choices"] as? [[String: Any]]) ?? [$0] }
-            if choices.contains(where: { $0["id"] as? String == action }) {
-                break
+
+    func waitForSnapshot(
+        matching predicate: @escaping ([String: Any]) -> Bool,
+        timeout: TimeInterval = TestTimeouts.standard,
+        description: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        if let current = snapshot, predicate(current) { return }
+        let waiterId = UUID()
+        let matched = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            var resumed = false
+            let finish: (Bool) -> Void = { ok in
+                guard !resumed else { return }
+                resumed = true
+                self.snapshotWaiters.removeAll { $0.id == waiterId }
+                continuation.resume(returning: ok)
             }
-            try await Task.sleep(for: .milliseconds(100))
+            self.snapshotWaiters.append((id: waiterId, predicate: predicate, resume: { finish(true) }))
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+                finish(false)
+            }
         }
-        let available = toolbarItems.flatMap { ($0["choices"] as? [[String: Any]]) ?? [$0] }
-        guard available.contains(where: { $0["id"] as? String == action }) else {
-            XCTFail("Missing declared action \(action), available: \(available.compactMap { $0["id"] })")
-            throw failure("toolbar", "Missing action \(action)")
+        if !matched {
+            let detail = await diagnostics()
+            XCTFail(
+                "Timed out after \(String(format: "%.1f", timeout))s waiting for snapshot: \(description)\n\(detail)",
+                file: file, line: line)
+            throw failure("snapshot", "Timed out waiting for snapshot: \(description)")
         }
+    }
+
+    func waitForScrollSettled(
+        selector: String,
+        timeout: TimeInterval = TestTimeouts.short,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let selectorJSON = String(data: try jsonData(selector), encoding: .utf8)!
+        var previous: Double?
+        var stableSamples = 0
+        // WebHarness 的 WKWebView 不挂载到可见窗口，避免依赖可能暂停的 requestAnimationFrame，
+        // 统一由 Swift 侧 waitUntil 控制总超时，连续两次采样 scrollTop 稳定即返回。
+        try await waitUntil(
+            timeout: timeout,
+            pollInterval: .milliseconds(50),
+            description: "Scroll settled for \(selector)",
+            diagnostics: { await self.diagnostics() },
+            file: file,
+            line: line,
+            condition: {
+                guard
+                    let current =
+                        (try? await self.web.evaluateJavaScript(
+                            "document.querySelector(\(selectorJSON))?.scrollTop")) as? Double,
+                    current.isFinite
+                else {
+                    previous = nil
+                    stableSamples = 0
+                    return false
+                }
+                if let prev = previous, abs(current - prev) < 0.5 {
+                    stableSamples += 1
+                    if stableSamples >= 2 { return true }
+                } else {
+                    stableSamples = 0
+                }
+                previous = current
+                return false
+            }
+        )
+    }
+
+    func untilToolbar(
+        _ action: String, labelContaining: String, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Missing toolbar action: \(action)",
+            diagnostics: { await self.diagnostics() },
+            file: file,
+            line: line,
+            condition: {
+                self.toolbarItems.contains(where: {
+                    $0["id"] as? String == action
+                        && ($0["label"] as? String)?.contains(labelContaining) == true
+                })
+            }
+        )
+    }
+    func activateToolbar(_ action: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Missing declared toolbar action: \(action)",
+            diagnostics: { await self.diagnostics() },
+            file: file,
+            line: line,
+            condition: {
+                let choices = self.toolbarItems.flatMap { ($0["choices"] as? [[String: Any]]) ?? [$0] }
+                return choices.contains(where: { $0["id"] as? String == action })
+            }
+        )
         _ = try await web.callAsyncJavaScript(
             "window.dispatchEvent(new CustomEvent('skynet:toolbar', {detail: {id, presentationId}}));",
             arguments: ["id": action, "presentationId": presentationId], in: nil, contentWorld: .page)
     }
-    func click(_ label: String) async throws {
+    func click(
+        _ label: String, requireEnabled: Bool = true, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
         let json = String(data: try jsonData(label), encoding: .utf8)!
-        let found =
-            try await web.evaluateJavaScript(
-                """
-                (()=>{
-                    const dialogs=Array.from(document.querySelectorAll('dialog[open]'));
-                    const root=dialogs[dialogs.length-1]??document;
-                    const match=b=>!b.closest('dialog:not([open])')&&b.getClientRects().length>0&&(b.getAttribute('aria-label')===\(json)||b.textContent.trim()===\(json));
-                    const b=Array.from(root.querySelectorAll('button')).find(match)??Array.from(document.querySelectorAll('button')).find(match);
-                    if(!b)return false;
-                    b.click();
-                    return true;
-                })()
-                """) as? Bool
-        XCTAssertEqual(found, true, "Missing WebKit control: \(label)")
-    }
-    func until(_ condition: String) async throws {
-        for _ in 0..<120 {
-            if (try? await web.evaluateJavaScript(condition)) as? Bool == true { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        let diagnostic = try? await web.evaluateJavaScript(
-            "JSON.stringify({text:document.body.innerText,secure:isSecureContext,uuid:typeof crypto.randomUUID})"
+        let checkEnabled = requireEnabled ? "true" : "false"
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Click WebKit control: \(label) (requireEnabled=\(requireEnabled))",
+            diagnostics: { await self.diagnostics() },
+            file: file,
+            line: line,
+            condition: {
+                let clicked =
+                    try? await self.web.evaluateJavaScript(
+                        """
+                        (()=>{
+                            const dialogs=Array.from(document.querySelectorAll('dialog[open]'));
+                            const root=dialogs[dialogs.length-1]??document;
+                            const match=b=>{
+                                if(b.closest('dialog:not([open])')||b.getClientRects().length===0)return false;
+                                if(b.getAttribute('aria-label')!==\(json)&&b.textContent.trim()!==\(json))return false;
+                                if(\(checkEnabled)&&(b.disabled||b.getAttribute('aria-disabled')==='true'))return false;
+                                return true;
+                            };
+                            const b=Array.from(root.querySelectorAll('button')).find(match)??Array.from(document.querySelectorAll('button')).find(match);
+                            if(!b)return false;
+                            b.click();
+                            return true;
+                        })()
+                        """) as? Bool
+                return clicked == true
+            }
         )
-        XCTFail("WebKit condition timed out: \(condition)\n\(diagnostic ?? "")")
-        throw failure("webkit", "Rendered UI did not reach expected state")
     }
-    func waitForPresentation(_ count: Int) async throws {
-        for _ in 0..<120 {
-            if presentations.count >= count { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        let diagnostic = try? await web.evaluateJavaScript(
-            "JSON.stringify({visibility:document.visibilityState,identity:window.__skynetPresentationId,readyState:document.readyState})"
+    func until(_ condition: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "WebKit condition: \(condition)",
+            diagnostics: { await self.diagnostics() },
+            file: file,
+            line: line,
+            condition: {
+                (try? await self.web.evaluateJavaScript(condition)) as? Bool == true
+            }
         )
-        XCTFail("Presentation \(count) did not become ready: \(diagnostic ?? "")")
-        throw failure("webkit", "Presentation did not become ready")
+    }
+    func waitForPresentation(_ count: Int, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Presentation \(count) ready",
+            diagnostics: { await self.diagnostics() },
+            file: file,
+            line: line,
+            condition: {
+                self.presentations.count >= count
+            }
+        )
     }
     func close() {
         if let lease { core.detach(lease) }

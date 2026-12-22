@@ -40,14 +40,14 @@ final class ProcessTests: XCTestCase {
             if case .failure(let error) = result { XCTFail(String(describing: error)) }
             online.fulfill()
         }
-        wait(for: [online], timeout: 5)
+        wait(for: [online], timeout: TestTimeouts.short)
         managerLease = host.attach(appId: "app-center") { _ in }
     }
 
     override func tearDownWithError() throws {
         let done = expectation(description: "shutdown")
         host.shutdown { done.fulfill() }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: TestTimeouts.short)
         host = nil
         try FileManager.default.removeItem(at: directory)
     }
@@ -90,7 +90,7 @@ final class ProcessTests: XCTestCase {
         }
         host.installPreparedCatalog(
             root, lease: managerLease, expectedPermissions: permissions, completion: complete)
-        wait(for: [done], timeout: 8)
+        wait(for: [done], timeout: TestTimeouts.standard)
         return response
     }
 
@@ -113,7 +113,7 @@ final class ProcessTests: XCTestCase {
                 response = $0
                 done.fulfill()
             }
-            wait(for: [done], timeout: 10)
+            wait(for: [done], timeout: TestTimeouts.standard)
             return try XCTUnwrap(response).get()
         }
         _ = try call { host.workspace("logout", completion: $0) }
@@ -253,7 +253,7 @@ final class ProcessTests: XCTestCase {
     func testCatalogTransactionsNeverCommitAfterFailureOrAcrossDistributors() throws {
         let stopped = expectation(description: "默认宿主已关闭")
         host.shutdown { stopped.fulfill() }
-        wait(for: [stopped], timeout: 5)
+        wait(for: [stopped], timeout: TestTimeouts.short)
         host = try HostCore(
             dataRoot: directory.appendingPathComponent("transactions"), builtins: builtins,
             launcher: launcher, executable: runtime,
@@ -270,7 +270,7 @@ final class ProcessTests: XCTestCase {
                 response = $0
                 done.fulfill()
             }
-            wait(for: [done], timeout: 10)
+            wait(for: [done], timeout: TestTimeouts.standard)
             return response ?? .failure(failure("test", "宿主没有回复"))
         }
         func code(_ result: Result<[String: Any], Error>) -> String? {
@@ -335,6 +335,7 @@ final class ProcessTests: XCTestCase {
 
         // No chunk arrives within the idle timeout: the update fails and late chunks never commit it.
         XCTAssertEqual(code(request("apps.install", try install(second, base: base))), "timeout")
+        // 负向观测窗口：等待超过 800ms 迟到分块到达，验证已失败更新绝不会补提交。
         Thread.sleep(forTimeInterval: 1)
         XCTAssertEqual(try installed()?["digest"] as? String, base)
         XCTAssertEqual(try downloads(), [])
@@ -349,9 +350,10 @@ final class ProcessTests: XCTestCase {
         XCTAssertEqual(code(request("apps.remove", ["appId": "calendar"])), "busy")
         XCTAssertEqual(code(request("apps.install", try install(second, base: base))), "busy")
         try logout()
-        wait(for: [interrupted], timeout: 5)
+        wait(for: [interrupted], timeout: TestTimeouts.short)
         let interruptedOutcome = try XCTUnwrap(outcome)
         XCTAssertNotNil(code(interruptedOutcome), "Expected HostError, got \(interruptedOutcome)")
+        // 负向观测窗口：等待迟到分块到达，验证退出登录中断的下载绝不替换旧包。
         Thread.sleep(forTimeInterval: 1)
         try login(primary)
         XCTAssertEqual(try installed()?["digest"] as? String, base)
@@ -392,7 +394,7 @@ final class ProcessTests: XCTestCase {
                 result = $0
                 done.fulfill()
             }
-            wait(for: [done], timeout: 15)
+            wait(for: [done], timeout: TestTimeouts.standard)
             return try XCTUnwrap(result).get()
         }
         _ = try call { host.workspace("logout", completion: $0) }
@@ -405,7 +407,7 @@ final class ProcessTests: XCTestCase {
             try call { host.request(lease: managerLease, kind: kind, input: input, completion: $0) }
         }
         func approve(_ image: String, version: String) throws -> [String: Any] {
-            let deadline = Date().addingTimeInterval(50)
+            let deadline = Date().addingTimeInterval(TestTimeouts.extended)
             repeat {
                 let list = try request("app-center.list")
                 XCTAssertEqual(list["administrator"] as? Bool, true)
@@ -425,6 +427,7 @@ final class ProcessTests: XCTestCase {
                     print("已审批 Echo \(version)，构建 \(client["build"] as? String ?? "")")
                     return client
                 }
+                // 轮询待审发布申请间隔，总等待上限由 TestTimeouts.extended 约束。
                 Thread.sleep(forTimeInterval: 0.3)
             } while Date() < deadline
             throw failure("fixture", "未找到预期的 Echo 待审镜像")
@@ -481,7 +484,7 @@ final class ProcessTests: XCTestCase {
                 started.fulfill()
             }
         }
-        wait(for: [started], timeout: 5)
+        wait(for: [started], timeout: TestTimeouts.short)
         let completed = expectation(description: "commands committed")
         completed.expectedFulfillmentCount = 32
         var results: [Int] = []
@@ -493,7 +496,7 @@ final class ProcessTests: XCTestCase {
                 completed.fulfill()
             }
         }
-        wait(for: [completed], timeout: 8)
+        wait(for: [completed], timeout: TestTimeouts.standard)
         XCTAssertEqual(results, Array(1...32))
         host.unobserve(observation)
         XCTAssertEqual(
@@ -507,7 +510,7 @@ final class ProcessTests: XCTestCase {
                 reloaded.fulfill()
             }
         }
-        wait(for: [reloaded], timeout: 3)
+        wait(for: [reloaded], timeout: TestTimeouts.short)
         host.detach(second)
     }
 
@@ -521,7 +524,7 @@ final class ProcessTests: XCTestCase {
                 do { snapshot = try result.get() } catch { XCTFail("\(error)") }
                 done.fulfill()
             }
-            wait(for: [done], timeout: 4)
+            wait(for: [done], timeout: TestTimeouts.short)
             return snapshot
         }
         _ = apply("open", ["appId": "test-left"])
@@ -533,7 +536,7 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual((try? result.get())?["result"] as? Int, 1)
             incremented.fulfill()
         }
-        wait(for: [incremented], timeout: 4)
+        wait(for: [incremented], timeout: TestTimeouts.short)
         let before = apply("resize", ["ratio": 1.0 / 3])
         let collapsed = apply("collapse", ["edge": "left"])
         XCTAssertEqual(dictionary(collapsed["workspace"])["panes"] as? [String], ["test-right"])
@@ -550,7 +553,7 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual((try? result.get())?["result"] as? Int, 2)
             resumed.fulfill()
         }
-        wait(for: [resumed], timeout: 4)
+        wait(for: [resumed], timeout: TestTimeouts.short)
         host.detach(background)
     }
 
@@ -562,15 +565,20 @@ final class ProcessTests: XCTestCase {
         let first = host.attach(appId: "test-hang") { _ in }
         let second = host.attach(appId: "test-healthy") { _ in }
         host.request(lease: first, kind: "command", input: ["name": "hang"]) { result in
-            if case .success = result { XCTFail("Hung app should time out") }
+            switch result {
+            case .success:
+                XCTFail("Hung app should time out")
+            case .failure(let error):
+                XCTAssertEqual((error as? HostError)?.code, "timeout")
+            }
             failed.fulfill()
         }
         host.request(lease: second, kind: "command", input: ["name": "increment"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 1)
             healthy.fulfill()
         }
-        wait(for: [healthy], timeout: 1.5)
-        wait(for: [failed], timeout: 4)
+        // 顺序断言：健康应用必须在卡死应用触发超时终止前先完成，不依赖短超时猜测。
+        wait(for: [healthy, failed], timeout: TestTimeouts.short, enforceOrder: true)
         host.detach(first)
         host.detach(second)
     }
@@ -581,7 +589,7 @@ final class ProcessTests: XCTestCase {
         let incremented = expectation(description: "old version committed")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { _ in incremented.fulfill()
         }
-        wait(for: [incremented], timeout: 4)
+        wait(for: [incremented], timeout: TestTimeouts.short)
         install(
             try package("test-update", code: "throw Error('broken update')", version: "2.0.0"),
             succeeds: false)
@@ -590,7 +598,7 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual((try? result.get())?["result"] as? Int, 2)
             checked.fulfill()
         }
-        wait(for: [checked], timeout: 3)
+        wait(for: [checked], timeout: TestTimeouts.short)
         host.detach(lease)
     }
 
@@ -607,14 +615,14 @@ final class ProcessTests: XCTestCase {
             if case .success = result { XCTFail("Missing permission accepted") }
             denied.fulfill()
         }
-        wait(for: [denied], timeout: 3)
+        wait(for: [denied], timeout: TestTimeouts.short)
         host.detach(lease)
         let stale = expectation(description: "expired lease rejected")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in
             if case .success = result { XCTFail("Expired lease accepted") }
             stale.fulfill()
         }
-        wait(for: [stale], timeout: 3)
+        wait(for: [stale], timeout: TestTimeouts.short)
     }
 
     func testMediatedActionChecksBothSchemasAndPermission() throws {
@@ -648,7 +656,7 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual((try? result.get())?["result"] as? Int, 3)
             called.fulfill()
         }
-        wait(for: [called], timeout: 5)
+        wait(for: [called], timeout: TestTimeouts.short)
         let denied = expectation(description: "invalid inputs and undeclared grants are rejected")
         denied.expectedFulfillmentCount = 2
         host.request(
@@ -665,7 +673,7 @@ final class ProcessTests: XCTestCase {
             if case .success = result { XCTFail("Undeclared action accepted") }
             denied.fulfill()
         }
-        wait(for: [denied], timeout: 3)
+        wait(for: [denied], timeout: TestTimeouts.short)
         let invalid = expectation(description: "invalid output not committed")
         host.request(
             lease: lease, kind: "action",
@@ -674,7 +682,7 @@ final class ProcessTests: XCTestCase {
             if case .success = result { XCTFail("Bad action result accepted") }
             invalid.fulfill()
         }
-        wait(for: [invalid], timeout: 3)
+        wait(for: [invalid], timeout: TestTimeouts.short)
         let unchanged = expectation(description: "state only changed by valid action")
         var fulfilled = false
         let targetLease = host.attach(appId: "test-target") { snapshot in
@@ -683,7 +691,7 @@ final class ProcessTests: XCTestCase {
                 unchanged.fulfill()
             }
         }
-        wait(for: [unchanged], timeout: 3)
+        wait(for: [unchanged], timeout: TestTimeouts.short)
         host.detach(lease)
         host.detach(targetLease)
     }
@@ -720,7 +728,7 @@ final class ProcessTests: XCTestCase {
             }
         }
         host.request(lease: first, kind: "command", input: ["name": "connect"]) { _ in }
-        wait(for: [connected], timeout: 5)
+        wait(for: [connected], timeout: TestTimeouts.short)
         host.detach(first)
         let received = expectation(description: "same native and server connection after reload")
         var receivedOnce = false
@@ -735,7 +743,7 @@ final class ProcessTests: XCTestCase {
         }
         host.request(lease: second, kind: "command", input: ["name": "ping"]) { _ in }
         host.request(lease: second, kind: "command", input: ["name": "ping"]) { _ in }
-        wait(for: [received], timeout: 6)
+        wait(for: [received], timeout: TestTimeouts.standard)
         host.detach(second)
     }
 
@@ -756,7 +764,7 @@ final class ProcessTests: XCTestCase {
                 response = $0
                 done.fulfill()
             }
-            wait(for: [done], timeout: 4)
+            wait(for: [done], timeout: TestTimeouts.short)
             let value = try XCTUnwrap(response).get()
             XCTAssertEqual(value["result"] as? Int, index)
         }
@@ -780,7 +788,7 @@ final class ProcessTests: XCTestCase {
             if case .failure(let error) = result { XCTAssertEqual((error as? HostError)?.code, "memory") }
             failed.fulfill()
         }
-        wait(for: [failed], timeout: 4)
+        wait(for: [failed], timeout: TestTimeouts.short)
         host.detach(lease)
     }
 
@@ -827,10 +835,10 @@ final class ProcessTests: XCTestCase {
                 connected.fulfill()
             }
         }
-        wait(for: [connected], timeout: 5)
+        wait(for: [connected], timeout: TestTimeouts.short)
         let sent = expectation(description: "binary and timer effects committed")
         host.request(lease: lease, kind: "command", input: ["name": "send"]) { _ in sent.fulfill() }
-        wait(for: [sent], timeout: 4)
+        wait(for: [sent], timeout: TestTimeouts.short)
         host.detach(lease)
         let received = expectation(description: "native resources outlive presentation")
         var receivedOnce = false
@@ -841,7 +849,7 @@ final class ProcessTests: XCTestCase {
                 received.fulfill()
             }
         }
-        wait(for: [received], timeout: 5)
+        wait(for: [received], timeout: TestTimeouts.short)
         let rejected = expectation(description: "malformed resource operations rejected independently")
         var rejectedOnce = false
         let third = host.attach(appId: "test-binary") { snapshot in
@@ -853,7 +861,7 @@ final class ProcessTests: XCTestCase {
             }
         }
         host.request(lease: second, kind: "command", input: ["name": "invalid"]) { _ in }
-        wait(for: [rejected], timeout: 5)
+        wait(for: [rejected], timeout: TestTimeouts.short)
         let settled = expectation(description: "closing a socket also settles its pending sends")
         var settledOnce = false
         let closing = host.attach(appId: "test-binary") { snapshot in
@@ -864,7 +872,7 @@ final class ProcessTests: XCTestCase {
             }
         }
         host.request(lease: second, kind: "command", input: ["name": "closeDuringSend"]) { _ in }
-        wait(for: [settled], timeout: 5)
+        wait(for: [settled], timeout: TestTimeouts.short)
         host.detach(second)
         host.detach(third)
         host.detach(closing)
@@ -882,7 +890,7 @@ final class ProcessTests: XCTestCase {
         defer {
             let shutdown = expectation(description: "packaged Agent host shutdown")
             host.shutdown { shutdown.fulfill() }
-            wait(for: [shutdown], timeout: 5)
+            wait(for: [shutdown], timeout: TestTimeouts.short)
         }
         let connected = expectation(description: "packaged Agent host login")
         let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
@@ -895,7 +903,7 @@ final class ProcessTests: XCTestCase {
             if case .failure(let error) = result { XCTFail(String(describing: error)) }
             connected.fulfill()
         }
-        wait(for: [connected], timeout: 5)
+        wait(for: [connected], timeout: TestTimeouts.short)
         let ready = expectation(description: "Agent receives initial data in actual JavaScriptCore")
         var once = false
         let first = host.attach(appId: "agent") { snapshot in
@@ -904,7 +912,7 @@ final class ProcessTests: XCTestCase {
                 ready.fulfill()
             }
         }
-        wait(for: [ready], timeout: 5)
+        wait(for: [ready], timeout: TestTimeouts.short)
         let online = expectation(description: "Agent logs in over binary socket")
         var onlineOnce = false
         var connectionEpoch = 0
@@ -916,7 +924,7 @@ final class ProcessTests: XCTestCase {
                 online.fulfill()
             }
         }
-        wait(for: [online], timeout: 6)
+        wait(for: [online], timeout: TestTimeouts.standard)
         let accepted = expectation(description: "chat acknowledged before detaching view")
         var acceptedOnce = false
         let progress = host.attach(appId: "agent") { snapshot in
@@ -936,7 +944,7 @@ final class ProcessTests: XCTestCase {
                 "name": "chat.send", "payload": ["target": "", "text": "native integration"],
             ]
         ) { _ in }
-        wait(for: [accepted], timeout: 6)
+        wait(for: [accepted], timeout: TestTimeouts.standard)
         host.detach(first)
         host.detach(observer)
         host.detach(progress)
@@ -961,7 +969,7 @@ final class ProcessTests: XCTestCase {
                 completed.fulfill()
             }
         }
-        wait(for: [completed], timeout: 6)
+        wait(for: [completed], timeout: TestTimeouts.standard)
         host.detach(reloaded)
     }
 
@@ -990,7 +998,7 @@ final class ProcessTests: XCTestCase {
                 denied.fulfill()
             }
         }
-        wait(for: [denied], timeout: 4)
+        wait(for: [denied], timeout: TestTimeouts.short)
         host.detach(lease)
     }
 
@@ -1007,7 +1015,7 @@ final class ProcessTests: XCTestCase {
                 outcome = $0
                 done.fulfill()
             }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
             return outcome ?? .failure(failure("test", "未收到回复"))
         }
 
@@ -1040,13 +1048,13 @@ final class ProcessTests: XCTestCase {
                 first.fulfill()
             }
         }
-        wait(for: [first], timeout: 5)
+        wait(for: [first], timeout: TestTimeouts.short)
         let logout = expectation(description: "revoked")
         host.workspace("logout") { response in
             XCTAssertTrue((try? response.get()["user"]) is NSNull)
             logout.fulfill()
         }
-        wait(for: [logout], timeout: 5)
+        wait(for: [logout], timeout: TestTimeouts.short)
         let denied = expectation(description: "login gate")
         denied.expectedFulfillmentCount = 2
         let reject: HostCore.Reply = { response in
@@ -1055,7 +1063,7 @@ final class ProcessTests: XCTestCase {
         }
         host.workspace("open", input: ["appId": "test-account"], completion: reject)
         host.request(lease: oldLease, kind: "snapshot", input: [:], completion: reject)
-        wait(for: [denied], timeout: 5)
+        wait(for: [denied], timeout: TestTimeouts.short)
         let login = expectation(description: "second user")
         let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         host.workspace(
@@ -1065,7 +1073,7 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual(dictionary(try? response.get()["user"])["username"] as? String, "another-user")
             login.fulfill()
         }
-        wait(for: [login], timeout: 5)
+        wait(for: [login], timeout: TestTimeouts.short)
     }
 
     func testLoginSessionOwnsWorkspacePagesAndPrivateAppData() throws {
@@ -1091,7 +1099,7 @@ final class ProcessTests: XCTestCase {
                 answer = $0
                 done.fulfill()
             }
-            wait(for: [done], timeout: 6)
+            wait(for: [done], timeout: TestTimeouts.standard)
             return try XCTUnwrap(answer).get()
         }
         func command(_ name: String, _ input: [String: Any] = [:]) throws -> [String: Any] {
@@ -1120,7 +1128,7 @@ final class ProcessTests: XCTestCase {
         for background in [true, false] {
             let ready = expectation(description: "suspension transition")
             host.setBackgrounded(background) { ready.fulfill() }
-            wait(for: [ready], timeout: 5)
+            wait(for: [ready], timeout: TestTimeouts.short)
         }
         XCTAssertEqual(try previousState()["page"] as? String, "detail")
         let expired = host.attach(appId: appId) { _ in }
@@ -1161,7 +1169,7 @@ final class ProcessTests: XCTestCase {
             }
         }
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { _ in }
-        wait(for: [ready], timeout: 5)
+        wait(for: [ready], timeout: TestTimeouts.short)
         XCTAssertGreaterThan(processId, 0)
         XCTAssertEqual(Darwin.kill(processId, SIGKILL), 0)
         let stopped = expectation(description: "native supervisor reports crash")
@@ -1172,20 +1180,20 @@ final class ProcessTests: XCTestCase {
                 stopped.fulfill()
             }
         }
-        wait(for: [stopped], timeout: 3)
+        wait(for: [stopped], timeout: TestTimeouts.short)
         let restarted = expectation(description: "restart")
         host.workspace("close", input: ["appId": "test-crash"])
         host.workspace("open", input: ["appId": "test-crash"]) { result in
             if case .failure(let error) = result { XCTFail("\(error)") }
             restarted.fulfill()
         }
-        wait(for: [restarted], timeout: 3)
+        wait(for: [restarted], timeout: TestTimeouts.short)
         let recovered = expectation(description: "committed state survives process crash")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 2)
             recovered.fulfill()
         }
-        wait(for: [recovered], timeout: 5)
+        wait(for: [recovered], timeout: TestTimeouts.short)
         host.detach(lease)
         host.detach(crashedView)
     }
@@ -1195,7 +1203,7 @@ final class ProcessTests: XCTestCase {
         let lease = host.attach(appId: "test-upgrade") { _ in }
         let initial = expectation(description: "old app state")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { _ in initial.fulfill() }
-        wait(for: [initial], timeout: 4)
+        wait(for: [initial], timeout: TestTimeouts.short)
         let upgraded = counter.replacingOccurrences(of: "state.count+1", with: "state.count+10")
         install(try package("test-upgrade", code: upgraded, version: "2.0.0"))
         let checked = expectation(description: "updated app uses saved state")
@@ -1203,7 +1211,7 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual((try? result.get())?["result"] as? Int, 11)
             checked.fulfill()
         }
-        wait(for: [checked], timeout: 4)
+        wait(for: [checked], timeout: TestTimeouts.short)
         host.detach(lease)
     }
 
@@ -1220,7 +1228,7 @@ final class ProcessTests: XCTestCase {
                 ready.fulfill()
             }
         }
-        wait(for: [ready], timeout: 4)
+        wait(for: [ready], timeout: TestTimeouts.short)
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let account = AccountSession.key(gateway: gateway, identity: "native")
         let key = InstalledApp(
@@ -1234,13 +1242,13 @@ final class ProcessTests: XCTestCase {
             if case .success = result { XCTFail("Uncommitted state reported as successful") }
             rejected.fulfill()
         }
-        wait(for: [rejected], timeout: 4)
+        wait(for: [rejected], timeout: TestTimeouts.short)
         let unchanged = expectation(description: "snapshot remains committed state")
         host.request(lease: lease, kind: "snapshot", input: [:]) { result in
             XCTAssertEqual(dictionary((try? result.get())?["state"])["count"] as? Int, 0)
             unchanged.fulfill()
         }
-        wait(for: [unchanged], timeout: 3)
+        wait(for: [unchanged], timeout: TestTimeouts.short)
         host.detach(lease)
     }
 
@@ -1271,17 +1279,17 @@ final class ProcessTests: XCTestCase {
         let lease = host.attach(appId: "test-tasks") { _ in }
         let started = expectation(description: "task started")
         host.request(lease: lease, kind: "command", input: ["name": "start"]) { _ in started.fulfill() }
-        wait(for: [started], timeout: 4)
+        wait(for: [started], timeout: TestTimeouts.short)
         let cancelled = expectation(description: "task cancelled")
         host.request(lease: lease, kind: "task.cancel", input: ["taskId": "work"]) { result in
             if case .failure(let error) = result { XCTFail("\(error)") }
             cancelled.fulfill()
         }
-        wait(for: [cancelled], timeout: 3)
+        wait(for: [cancelled], timeout: TestTimeouts.short)
         let drained = expectation(description: "target finished its prior action")
         let target = host.attach(appId: "test-slow") { _ in }
         host.request(lease: target, kind: "command", input: ["name": "barrier"]) { _ in drained.fulfill() }
-        wait(for: [drained], timeout: 4)
+        wait(for: [drained], timeout: TestTimeouts.short)
         let checked = expectation(description: "late success cannot overwrite cancellation")
         host.request(lease: lease, kind: "snapshot", input: [:]) { result in
             let events = dictionary((try? result.get())?["state"])["events"] as? [[String: Any]] ?? []
@@ -1289,7 +1297,7 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual(events.first?["error"] as? String, "cancelled")
             checked.fulfill()
         }
-        wait(for: [checked], timeout: 3)
+        wait(for: [checked], timeout: TestTimeouts.short)
         host.detach(lease)
         host.detach(target)
     }
@@ -1309,14 +1317,14 @@ final class ProcessTests: XCTestCase {
             if case .success = result { XCTFail("Removal committed without a writable host.json") }
             denied.fulfill()
         }
-        wait(for: [denied], timeout: 3)
+        wait(for: [denied], timeout: TestTimeouts.short)
         let lease = host.attach(appId: "test-remove") { _ in }
         let usable = expectation(description: "rolled-back application remains usable")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 1)
             usable.fulfill()
         }
-        wait(for: [usable], timeout: 4)
+        wait(for: [usable], timeout: TestTimeouts.short)
         host.detach(lease)
     }
 
@@ -1357,7 +1365,7 @@ final class ProcessTests: XCTestCase {
                 ready.fulfill()
             }
         }
-        wait(for: [ready], timeout: 4)
+        wait(for: [ready], timeout: TestTimeouts.short)
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         let account = AccountSession.key(gateway: gateway, identity: "native")
         let key = InstalledApp(
@@ -1379,7 +1387,7 @@ final class ProcessTests: XCTestCase {
                 rejected.fulfill()
             }
         }
-        wait(for: [rejected], timeout: 4)
+        wait(for: [rejected], timeout: TestTimeouts.short)
         try FileManager.default.removeItem(at: file)
         try FileManager.default.moveItem(at: backup, to: file)
         let committed = expectation(description: "effects persisted with committed state")
@@ -1387,7 +1395,7 @@ final class ProcessTests: XCTestCase {
             if case .failure(let error) = result { XCTFail("\(error)") }
             committed.fulfill()
         }
-        wait(for: [committed], timeout: 4)
+        wait(for: [committed], timeout: TestTimeouts.short)
         let saved = try jsonObject(Data(contentsOf: file))
         XCTAssertEqual(state(saved), vector.committed)
         XCTAssertEqual(saved["pendingTasks"] as? [String], vector.pendingAfterCommit)
@@ -1401,7 +1409,7 @@ final class ProcessTests: XCTestCase {
         }
         host.workspace("close", input: ["appId": id])
         host.workspace("open", input: ["appId": id])
-        wait(for: [restored], timeout: 4)
+        wait(for: [restored], timeout: TestTimeouts.short)
         host.detach(lease)
         host.detach(reloaded)
     }
@@ -1435,7 +1443,7 @@ final class ProcessTests: XCTestCase {
         let lease = host.attach(appId: "test-interrupted") { _ in }
         let started = expectation(description: "durable pending task")
         host.request(lease: lease, kind: "command", input: ["name": "start"]) { _ in started.fulfill() }
-        wait(for: [started], timeout: 4)
+        wait(for: [started], timeout: TestTimeouts.short)
         let interrupted = expectation(description: "new runtime receives interruption")
         var fulfilled = false
         let reloaded = host.attach(appId: "test-interrupted") { snapshot in
@@ -1446,20 +1454,20 @@ final class ProcessTests: XCTestCase {
         }
         host.workspace("close", input: ["appId": "test-interrupted"])
         host.workspace("open", input: ["appId": "test-interrupted"])
-        wait(for: [interrupted], timeout: 4)
+        wait(for: [interrupted], timeout: TestTimeouts.short)
         let target = host.attach(appId: "test-interrupted-target") { _ in }
         let finished = expectation(description: "only the original action executes")
         host.request(lease: target, kind: "command", input: ["name": "read"]) { result in
             XCTAssertEqual((try? result.get())?["result"] as? Int, 1)
             finished.fulfill()
         }
-        wait(for: [finished], timeout: 4)
+        wait(for: [finished], timeout: TestTimeouts.short)
         let checked = expectation(description: "old completion cannot affect new generation")
         host.request(lease: lease, kind: "snapshot", input: [:]) { result in
             XCTAssertEqual(dictionary((try? result.get())?["state"])["events"] as? [String], ["interrupted"])
             checked.fulfill()
         }
-        wait(for: [checked], timeout: 3)
+        wait(for: [checked], timeout: TestTimeouts.short)
         host.detach(lease)
         host.detach(reloaded)
         host.detach(target)
@@ -1581,7 +1589,7 @@ final class ProcessTests: XCTestCase {
             slowError = error
             slowDone.fulfill()
         }.resume()
-        wait(for: [slowDone], timeout: 15)
+        wait(for: [slowDone], timeout: TestTimeouts.standard)
         XCTAssertNil(slowError)
         XCTAssertEqual(slowStatus, 201)
         XCTAssertGreaterThan(Date().timeIntervalSince(startedAt), 2.5)
@@ -1597,7 +1605,7 @@ final class ProcessTests: XCTestCase {
             stallError = error
             stallDone.fulfill()
         }.resume()
-        wait(for: [stallDone], timeout: 8)
+        wait(for: [stallDone], timeout: TestTimeouts.standard)
         XCTAssertEqual((stallError as? URLError)?.code, .timedOut)
     }
 
@@ -1680,7 +1688,7 @@ final class ProcessTests: XCTestCase {
             errOut = error
             done.fulfill()
         }.resume()
-        wait(for: [done], timeout: 15)
+        wait(for: [done], timeout: TestTimeouts.standard)
         XCTAssertNil(errOut)
         XCTAssertEqual(status, 413)
         let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])

@@ -44,7 +44,7 @@ final class AutoLoginTests: XCTestCase {
             outcome = result
             done.fulfill()
         }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: TestTimeouts.short)
         return try XCTUnwrap(outcome).get()
     }
 
@@ -57,7 +57,7 @@ final class AutoLoginTests: XCTestCase {
             if let token { host.unobserve(token) }
             done.fulfill()
         }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: TestTimeouts.short)
         return snapshot
     }
 
@@ -81,18 +81,18 @@ final class AutoLoginTests: XCTestCase {
 
         let stopped = expectation(description: "first host shutdown")
         first.shutdown { stopped.fulfill() }
-        wait(for: [stopped], timeout: 5)
+        wait(for: [stopped], timeout: TestTimeouts.short)
 
         // Fresh host simulates relaunching the app: restores automatically with the same opaque token.
         let second = try makeHost(credentials: store)
         defer {
             let done = expectation(description: "second host shutdown")
             second.shutdown { done.fulfill() }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
         }
         let restored = expectation(description: "auto restore")
         second.restore { restored.fulfill() }
-        wait(for: [restored], timeout: 5)
+        wait(for: [restored], timeout: TestTimeouts.short)
 
         let snapshot = latestSnapshot(second)
         let user = try XCTUnwrap(snapshot["user"] as? [String: Any])
@@ -114,7 +114,7 @@ final class AutoLoginTests: XCTestCase {
         defer {
             let done = expectation(description: "shutdown")
             host.shutdown { done.fulfill() }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
         }
         _ = try workspace(
             host, "login",
@@ -137,7 +137,7 @@ final class AutoLoginTests: XCTestCase {
         let rejectedHost = try makeHost(credentials: rejectedStore)
         let rejectedDone = expectation(description: "rejected restore")
         rejectedHost.restore { rejectedDone.fulfill() }
-        wait(for: [rejectedDone], timeout: 5)
+        wait(for: [rejectedDone], timeout: TestTimeouts.short)
         XCTAssertNil(rejectedStore.load())
         let rejectedAuth = try XCTUnwrap(latestSnapshot(rejectedHost)["auth"] as? [String: Any])
         XCTAssertEqual(rejectedAuth["status"] as? String, "idle")
@@ -145,7 +145,7 @@ final class AutoLoginTests: XCTestCase {
         XCTAssertEqual(rejectedAuth["url"] as? String, gatewayURL)
         let shutdownRejected = expectation(description: "shutdown rejected")
         rejectedHost.shutdown { shutdownRejected.fulfill() }
-        wait(for: [shutdownRejected], timeout: 5)
+        wait(for: [shutdownRejected], timeout: TestTimeouts.short)
 
         // 2. Transient network failure preserves stored token and enters retry state until forgotten.
         let offlineURL = "http://127.0.0.1:1"
@@ -156,11 +156,11 @@ final class AutoLoginTests: XCTestCase {
         defer {
             let done = expectation(description: "shutdown offline")
             offlineHost.shutdown { done.fulfill() }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
         }
         let offlineDone = expectation(description: "offline restore")
         offlineHost.restore { offlineDone.fulfill() }
-        wait(for: [offlineDone], timeout: 5)
+        wait(for: [offlineDone], timeout: TestTimeouts.short)
         XCTAssertNotNil(offlineStore.load())
         let retryAuth = try XCTUnwrap(latestSnapshot(offlineHost)["auth"] as? [String: Any])
         XCTAssertEqual(retryAuth["status"] as? String, "retry")
@@ -180,7 +180,7 @@ final class AutoLoginTests: XCTestCase {
         defer {
             let done = expectation(description: "shutdown")
             host.shutdown { done.fulfill() }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
         }
         _ = try workspace(
             host, "login",
@@ -194,19 +194,19 @@ final class AutoLoginTests: XCTestCase {
 
         let bg1 = expectation(description: "bg1")
         host.setBackgrounded(true) { bg1.fulfill() }
-        wait(for: [bg1], timeout: 5)
+        wait(for: [bg1], timeout: TestTimeouts.short)
 
         // Rapid foreground immediately followed by a second background transition must not clear Keychain.
         let fg1 = expectation(description: "fg1")
         let bg2 = expectation(description: "bg2")
         host.setBackgrounded(false) { fg1.fulfill() }
         host.setBackgrounded(true) { bg2.fulfill() }
-        wait(for: [fg1, bg2], timeout: 5)
+        wait(for: [fg1, bg2], timeout: TestTimeouts.short)
         XCTAssertEqual(store.load()?.token, initial.token)
 
         let fg2 = expectation(description: "fg2")
         host.setBackgrounded(false) { fg2.fulfill() }
-        wait(for: [fg2], timeout: 5)
+        wait(for: [fg2], timeout: TestTimeouts.short)
         let snapshot = latestSnapshot(host)
         let user = try XCTUnwrap(snapshot["user"] as? [String: Any])
         XCTAssertEqual(user["username"] as? String, "bg-user")
@@ -239,11 +239,11 @@ final class AutoLoginTests: XCTestCase {
             defer {
                 let done = expectation(description: "shutdown \(label)")
                 host.shutdown { done.fulfill() }
-                wait(for: [done], timeout: 5)
+                wait(for: [done], timeout: TestTimeouts.short)
             }
             let restored = expectation(description: "restore \(label)")
             host.restore { restored.fulfill() }
-            wait(for: [restored], timeout: 5)
+            wait(for: [restored], timeout: TestTimeouts.short)
             XCTAssertNotNil(store.load(), "\(label) should preserve saved credentials")
             let auth = try XCTUnwrap(latestSnapshot(host)["auth"] as? [String: Any])
             XCTAssertEqual(auth["status"] as? String, "retry", "\(label) should enter retry state")
@@ -259,7 +259,7 @@ final class AutoLoginTests: XCTestCase {
         defer {
             let done = expectation(description: "shutdown bad status")
             host.shutdown { done.fulfill() }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
         }
         let done = expectation(description: "registration status fails")
         var failedCode: String?
@@ -270,7 +270,7 @@ final class AutoLoginTests: XCTestCase {
             }
             done.fulfill()
         }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: TestTimeouts.short)
         XCTAssertEqual(failedCode, "unavailable")
     }
 
@@ -290,7 +290,7 @@ final class AutoLoginTests: XCTestCase {
         defer {
             let done = expectation(description: "shutdown race")
             host.shutdown { done.fulfill() }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
         }
         let restoreDone = expectation(description: "restore done")
         host.restore { restoreDone.fulfill() }
@@ -298,7 +298,7 @@ final class AutoLoginTests: XCTestCase {
         XCTAssertNil(store.load())
         let auth = try XCTUnwrap(forgotten["auth"] as? [String: Any])
         XCTAssertEqual(auth["status"] as? String, "idle")
-        wait(for: [restoreDone], timeout: 5)
+        wait(for: [restoreDone], timeout: TestTimeouts.short)
         XCTAssertNil(store.load(), "in-flight restore must not rewrite forgotten credentials")
         XCTAssertNil(latestSnapshot(host)["user"] as? [String: Any])
     }
@@ -316,7 +316,7 @@ final class AutoLoginTests: XCTestCase {
         defer {
             let done = expectation(description: "shutdown status race")
             host.shutdown { done.fulfill() }
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: TestTimeouts.short)
         }
         let statusDone = expectation(description: "registration status completed")
         var statusValue: String?
@@ -334,7 +334,7 @@ final class AutoLoginTests: XCTestCase {
                 "rememberMe": false,
             ])
         XCTAssertEqual((loggedIn["user"] as? [String: Any])?["username"] as? String, "probe-race")
-        wait(for: [statusDone], timeout: 5)
+        wait(for: [statusDone], timeout: TestTimeouts.short)
         XCTAssertEqual(statusValue, "open")
         XCTAssertEqual((latestSnapshot(host)["user"] as? [String: Any])?["username"] as? String, "probe-race")
     }

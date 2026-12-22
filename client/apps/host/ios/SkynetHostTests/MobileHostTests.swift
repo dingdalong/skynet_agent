@@ -79,16 +79,32 @@ final class MobileHostTests: XCTestCase {
             ?? windows.first
     }
 
-    private func waitForWeb(_ web: WKWebView, _ condition: String) async throws {
-        for _ in 0..<150 {
-            if (try? await web.evaluateJavaScript(condition)) as? Bool == true { return }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        XCTFail("WebKit did not reach \(condition)")
-        throw NSError(domain: "WorkspaceToolbar", code: 1)
+    private func waitForWeb(
+        _ web: WKWebView,
+        _ condition: String,
+        timeout: TimeInterval = TestTimeouts.standard,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        try await waitUntil(
+            timeout: timeout,
+            description: "WebKit did not reach \(condition)",
+            diagnostics: {
+                (try? await web.evaluateJavaScript(
+                    "JSON.stringify({readyState:document.readyState,text:document.body?.innerText?.slice(0,400)})"
+                )) as? String ?? ""
+            },
+            file: file,
+            line: line,
+            condition: {
+                (try? await web.evaluateJavaScript(condition)) as? Bool == true
+            }
+        )
     }
 
-    private func waitForStableViewport(_ web: WKWebView, size: CGSize) async throws {
+    private func waitForStableViewport(
+        _ web: WKWebView, size: CGSize, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
         let targetWidth = Int(size.width)
         let targetHeight = Int(size.height)
         let condition = """
@@ -98,27 +114,31 @@ final class MobileHostTests: XCTestCase {
                 && document.documentElement.clientHeight === \(targetHeight)
             """
         var stableFrames = 0
-        for _ in 0..<200 {
-            let ready = (try? await web.evaluateJavaScript(condition)) as? Bool == true
-            if ready {
-                stableFrames += 1
-                if stableFrames >= 3 { return }
-                await displayFrame()
-                try await Task.sleep(for: .milliseconds(30))
-                continue
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            pollInterval: .milliseconds(30),
+            description: "WebKit viewport did not stabilize at \(targetWidth)x\(targetHeight)",
+            diagnostics: {
+                let diag =
+                    (try? await web.evaluateJavaScript(
+                        "`inner=${innerWidth}x${innerHeight} client=${document.documentElement.clientWidth}x${document.documentElement.clientHeight} scroll=${document.documentElement.scrollWidth} vv=${Math.round(visualViewport?.width ?? 0)}x${Math.round(visualViewport?.height ?? 0)}@${(visualViewport?.scale ?? 1).toFixed(2)}`"
+                    )) as? String ?? "unknown"
+                return "\(diag) zoom=\(web.scrollView.zoomScale)"
+            },
+            file: file,
+            line: line,
+            condition: {
+                let ready = (try? await web.evaluateJavaScript(condition)) as? Bool == true
+                if ready {
+                    stableFrames += 1
+                    if stableFrames >= 3 { return true }
+                } else {
+                    stableFrames = 0
+                }
+                await self.displayFrame()
+                return false
             }
-            stableFrames = 0
-            await displayFrame()
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        let diag =
-            (try? await web.evaluateJavaScript(
-                "`inner=${innerWidth}x${innerHeight} client=${document.documentElement.clientWidth}x${document.documentElement.clientHeight} scroll=${document.documentElement.scrollWidth} vv=${Math.round(visualViewport?.width ?? 0)}x${Math.round(visualViewport?.height ?? 0)}@${(visualViewport?.scale ?? 1).toFixed(2)}`"
-            )) as? String ?? "unknown"
-        XCTFail(
-            "WebKit viewport did not stabilize at \(targetWidth)x\(targetHeight): \(diag) zoom=\(web.scrollView.zoomScale)"
         )
-        throw NSError(domain: "WorkspaceToolbar", code: 1)
     }
 
     func testRetainedApplicationStaysHiddenAfterReturningHome() async throws {
@@ -133,6 +153,7 @@ final class MobileHostTests: XCTestCase {
             try await Task.sleep(nanoseconds: delay)
             _ = try await workspace(core, "home")
             try await eventually("Agent is still visible on the desktop") { scene.isHidden }
+            // 负向帧观测循环：连续 35 帧验证返回桌面后残留的 Agent 视图不会露底或重新合成显示。
             for _ in 0..<35 {
                 await displayFrame()
                 XCTAssertEqual(
@@ -167,6 +188,7 @@ final class MobileHostTests: XCTestCase {
             fade.toValue = 1
             fade.duration = 0.12
             transition.layer.add(fade, forKey: "test.late-frame")
+            // 负向帧观测循环：连续 20 帧验证原生动画回放无法揭开已隐藏的后台应用视图。
             for _ in 0..<20 {
                 await displayFrame()
                 XCTAssertEqual(opacity(transition), 0, accuracy: 0.001)
@@ -249,13 +271,22 @@ final class MobileHostTests: XCTestCase {
         return false
     }
 
-    private func eventually(_ message: String, _ condition: () -> Bool) async throws {
-        for _ in 0..<200 {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
+    private func eventually(
+        _ message: String,
+        timeout: TimeInterval = TestTimeouts.standard,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: @escaping () -> Bool
+    ) async throws {
+        try await waitUntil(
+            timeout: timeout,
+            pollInterval: .milliseconds(50),
+            description: message,
+            file: file,
+            line: line
+        ) {
+            condition()
         }
-        XCTFail(message)
-        throw NSError(domain: "WorkspacePresentation", code: 1)
     }
 
     func testPreferencesAndBuiltinStateSurviveDetachAndSystemSuspension() async throws {
@@ -315,22 +346,23 @@ final class MobileHostTests: XCTestCase {
                 let chat = object(object(state["sessions"])[id])
                 return object(chat["session"])["messages"] as? [[String: Any]] ?? []
             }
-            for _ in 0..<150 {
-                let snapshot = try await request(core, lease, "snapshot")
-                let state = object(snapshot["state"])
-                if object(state["connection"])["status"] as? String == "online",
-                    object(state["sessions"])[id] != nil
-                {
-                    break
-                }
-                try await Task.sleep(for: .milliseconds(100))
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                description: "Agent 在线并载入会话 \(id)"
+            ) {
+                let snapshot = try await self.request(core, lease, "snapshot")
+                let state = self.object(snapshot["state"])
+                return self.object(state["connection"])["status"] as? String == "online"
+                    && self.object(state["sessions"])[id] != nil
             }
             _ = try await request(core, lease, "command", ["name": "session.select", "payload": ["id": id]])
             var history: [[String: Any]] = []
-            for _ in 0..<150 {
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                description: "会话 \(id) 历史消息加载完成"
+            ) {
                 history = try await messages()
-                if !history.isEmpty { break }
-                try await Task.sleep(for: .milliseconds(100))
+                return !history.isEmpty
             }
             let blocks = history.flatMap { $0["reasoning"] as? [[String: Any]] ?? [] }
             XCTAssertEqual(blocks.first?["text"].flatMap { $0 as? String }?.utf8.count, 180_000)
@@ -348,16 +380,18 @@ final class MobileHostTests: XCTestCase {
                         "name": "chat.send",
                         "payload": ["target": id, "text": "验收续聊，请只回答前面约定的代号，无需工具。"],
                     ])
-                for _ in 0..<600 {
+                try await waitUntil(
+                    timeout: TestTimeouts.extended,
+                    pollInterval: .milliseconds(150),
+                    description: "原会话没有收到包含约定代号的完整回复"
+                ) {
                     let updated = try await messages()
-                    if updated.count > history.count, let last = updated.last, last["role"] as? Int == 2,
-                        last["status"] as? Int == 2, (last["content"] as? String)?.contains("青舟17") == true
-                    {
-                        return
-                    }
-                    try await Task.sleep(for: .milliseconds(150))
+                    guard updated.count > history.count, let last = updated.last else { return false }
+                    return last["role"] as? Int == 2
+                        && last["status"] as? Int == 2
+                        && (last["content"] as? String)?.contains("青舟17") == true
                 }
-                XCTFail("原会话没有收到包含约定代号的完整回复")
+                return
             }
         }
     }
@@ -374,18 +408,22 @@ final class MobileHostTests: XCTestCase {
         }
         let lease = core.attach(appId: "agent") { _ in }
         try await ready(core, lease)
-        for _ in 0..<100 {
-            let snapshot = try await request(core, lease, "snapshot")
-            let state = object(snapshot["state"])
-            let connection = object(state["connection"])
+        var onlineSnapshot: [String: Any] = [:]
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Mobile Agent did not connect"
+        ) {
+            let snapshot = try await self.request(core, lease, "snapshot")
+            let state = self.object(snapshot["state"])
+            let connection = self.object(state["connection"])
             if connection["status"] as? String == "online" {
-                XCTAssertEqual(object(snapshot["capabilities"])["runtimeIsolation"] as? String, "in-process")
-                core.detach(lease)
-                return
+                onlineSnapshot = snapshot
+                return true
             }
-            try await Task.sleep(nanoseconds: 100_000_000)
+            return false
         }
-        XCTFail("Mobile Agent did not connect")
+        XCTAssertEqual(object(onlineSnapshot["capabilities"])["runtimeIsolation"] as? String, "in-process")
+        core.detach(lease)
     }
 
     func testRealWebKitLoadsPackagedSettingsAndUsesMobileControls() async throws {
@@ -430,52 +468,51 @@ final class MobileHostTests: XCTestCase {
         }
         handler.web = web
         web.load(URLRequest(url: URL(string: "skynet-app://settings/ui/index.html")!))
-        for _ in 0..<150 {
-            if (try? await web.evaluateJavaScript("document.body?.innerText.includes('外观模式')")) as? Bool
-                == true
-            {
-                try await waitForStableViewport(web, size: targetSize)
-                let overflow =
-                    try await web.evaluateJavaScript("document.documentElement.scrollWidth>393") as? Bool
-                XCTAssertEqual(overflow, false)
-                // Astryx keeps the visual segment pill compact and expands its coarse-pointer
-                // touch hit area to >= 44px via `useTouchHitArea` on `::after`.
-                var touchHeight: Double = 0
-                var touchDetail = ""
-                for _ in 0..<100 {
-                    let measured =
-                        try await web.evaluateJavaScript(
-                            """
-                            (() => {
-                                const button = document.querySelector('button[role=radio]');
-                                if (!button) return { touchHeight: 0, detail: 'missing button[role=radio]' };
-                                const rect = button.getBoundingClientRect();
-                                const after = getComputedStyle(button, '::after');
-                                const hitHeight = after.content !== 'none' ? parseFloat(after.height) || 0 : 0;
-                                const topInset = button.style.getPropertyValue('--astryx-hit-inset-top') || 'unset';
-                                const bottomInset = button.style.getPropertyValue('--astryx-hit-inset-bottom') || 'unset';
-                                const anims = button.parentElement?.getAnimations?.({ subtree: true }).map(a => a.playState).join(',') ?? '';
-                                return {
-                                    touchHeight: Math.max(rect.height, hitHeight),
-                                    detail: `rect=${Math.round(rect.width)}x${Math.round(rect.height)}@${Math.round(rect.top)}..${Math.round(rect.bottom)} afterContent=${after.content} afterHeight=${after.height} insets=${topInset}/${bottomInset} size=${button.dataset.size ?? ''} coarse=${matchMedia('(pointer:coarse)').matches} vis=${document.visibilityState} inner=${innerWidth}x${innerHeight} anims=[${anims}]`
-                                };
-                            })()
-                            """) as? [String: Any]
-                    touchHeight = measured?["touchHeight"] as? Double ?? 0
-                    touchDetail = measured?["detail"] as? String ?? ""
-                    if touchHeight >= 44 { break }
-                    await displayFrame()
-                    try await Task.sleep(nanoseconds: 100_000_000)
-                }
-                XCTAssertGreaterThanOrEqual(
-                    touchHeight, 44,
-                    "\(touchDetail) readyCount=\(handler.readyCount) windowHidden=\(hostWindow.isHidden) key=\(hostWindow.isKeyWindow)"
-                )
-                return
+        try await waitForWeb(web, "document.body?.innerText.includes('外观模式')")
+        try await waitForStableViewport(web, size: targetSize)
+        let overflow =
+            try await web.evaluateJavaScript("document.documentElement.scrollWidth>393") as? Bool
+        XCTAssertEqual(overflow, false)
+        // Astryx keeps the visual segment pill compact and expands its coarse-pointer
+        // touch hit area to >= 44px via `useTouchHitArea` on `::after`.
+        var touchHeight: Double = 0
+        var touchDetail = ""
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Mobile segmented control touch hit area >= 44px",
+            diagnostics: {
+                "\(touchDetail) readyCount=\(handler.readyCount) windowHidden=\(hostWindow.isHidden) key=\(hostWindow.isKeyWindow)"
+            },
+            condition: {
+                let measured =
+                    try await web.evaluateJavaScript(
+                        """
+                        (() => {
+                            const button = document.querySelector('button[role=radio]');
+                            if (!button) return { touchHeight: 0, detail: 'missing button[role=radio]' };
+                            const rect = button.getBoundingClientRect();
+                            const after = getComputedStyle(button, '::after');
+                            const hitHeight = after.content !== 'none' ? parseFloat(after.height) || 0 : 0;
+                            const topInset = button.style.getPropertyValue('--astryx-hit-inset-top') || 'unset';
+                            const bottomInset = button.style.getPropertyValue('--astryx-hit-inset-bottom') || 'unset';
+                            const anims = button.parentElement?.getAnimations?.({ subtree: true }).map(a => a.playState).join(',') ?? '';
+                            return {
+                                touchHeight: Math.max(rect.height, hitHeight),
+                                detail: `rect=${Math.round(rect.width)}x${Math.round(rect.height)}@${Math.round(rect.top)}..${Math.round(rect.bottom)} afterContent=${after.content} afterHeight=${after.height} insets=${topInset}/${bottomInset} size=${button.dataset.size ?? ''} coarse=${matchMedia('(pointer:coarse)').matches} vis=${document.visibilityState} inner=${innerWidth}x${innerHeight} anims=[${anims}]`
+                            };
+                        })()
+                        """) as? [String: Any]
+                touchHeight = measured?["touchHeight"] as? Double ?? 0
+                touchDetail = measured?["detail"] as? String ?? ""
+                if touchHeight >= 44 { return true }
+                await self.displayFrame()
+                return false
             }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        XCTFail("Packaged Settings did not render in iOS WebKit")
+        )
+        XCTAssertGreaterThanOrEqual(
+            touchHeight, 44,
+            "\(touchDetail) readyCount=\(handler.readyCount) windowHidden=\(hostWindow.isHidden) key=\(hostWindow.isKeyWindow)"
+        )
     }
 
     func testAgentResponsiveViewportKeepsContentSeparateAndInputReachable() async throws {
@@ -607,39 +644,27 @@ final class MobileHostTests: XCTestCase {
             configuration.userContentController.removeScriptMessageHandler(forName: "skynet")
         }
         web.load(URLRequest(url: URL(string: "skynet-app://settings/ui/index.html")!))
-        for _ in 0..<150 {
-            if (try? await web.evaluateJavaScript("document.body?.innerText.includes('外观模式')")) as? Bool
-                == true
-            {
-                XCTAssertEqual(handler.readyCount, 0, "Default UI must stay covered while the VM initializes")
-                handler.snapshot = initialized
-                let data = try JSONSerialization.data(
-                    withJSONObject: ["kind": "snapshot", "value": initialized])
-                let json = try XCTUnwrap(String(data: data, encoding: .utf8))
-                _ = try await web.evaluateJavaScript(
-                    "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
-                for _ in 0..<100 {
-                    if handler.readyCount > 0 {
-                        let section =
-                            try await web.evaluateJavaScript(
-                                "document.querySelector('h1').textContent")
-                            as? String
-                        let dark =
-                            try await web.evaluateJavaScript(
-                                "document.documentElement.dataset.theme==='dark'") as? Bool
-                        XCTAssertEqual(section, "应用")
-                        XCTAssertEqual(dark, true)
-                        XCTAssertEqual(handler.readyCount, 1)
-                        return
-                    }
-                    try await Task.sleep(nanoseconds: 100_000_000)
-                }
-                XCTFail("Initialized state did not reveal the document")
-                return
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        try await waitForWeb(web, "document.body?.innerText.includes('外观模式')")
+        XCTAssertEqual(handler.readyCount, 0, "Default UI must stay covered while the VM initializes")
+        handler.snapshot = initialized
+        let data = try JSONSerialization.data(
+            withJSONObject: ["kind": "snapshot", "value": initialized])
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        _ = try await web.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Initialized state did not reveal the document"
+        ) {
+            handler.readyCount > 0
         }
-        XCTFail("Parallel document did not load")
+        let section =
+            try await web.evaluateJavaScript("document.querySelector('h1').textContent") as? String
+        let dark =
+            try await web.evaluateJavaScript("document.documentElement.dataset.theme==='dark'") as? Bool
+        XCTAssertEqual(section, "应用")
+        XCTAssertEqual(dark, true)
+        XCTAssertEqual(handler.readyCount, 1)
     }
 
     func testKeychainAutoLoginPersistsWithOpaqueTokenOnSimulator() async throws {
@@ -695,12 +720,13 @@ final class MobileHostTests: XCTestCase {
         }
     }
     private func ready(_ core: HostCore, _ lease: UUID) async throws {
-        for _ in 0..<100 {
-            let value = try await request(core, lease, "snapshot")
-            if (value["revision"] as? Int ?? 0) >= 2 { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        try await waitUntil(
+            timeout: TestTimeouts.standard,
+            description: "Built-in runtime did not become ready"
+        ) {
+            let value = try await self.request(core, lease, "snapshot")
+            return (value["revision"] as? Int ?? 0) >= 2
         }
-        XCTFail("Built-in runtime did not become ready")
     }
 }
 

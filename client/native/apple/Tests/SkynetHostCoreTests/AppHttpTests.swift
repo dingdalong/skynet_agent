@@ -69,7 +69,7 @@ final class AppHttpTests: XCTestCase {
             if case .failure(let error) = result { XCTFail(String(describing: error)) }
             online.fulfill()
         }
-        wait(for: [online], timeout: 5)
+        wait(for: [online], timeout: TestTimeouts.short)
         agentLease = host.attach(appId: "agent") { _ in }
         noPermLease = host.attach(appId: "plain") { _ in }
     }
@@ -77,7 +77,7 @@ final class AppHttpTests: XCTestCase {
     override func tearDownWithError() throws {
         let done = expectation(description: "shutdown")
         host.shutdown { done.fulfill() }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: TestTimeouts.short)
         host = nil
         try? FileManager.default.removeItem(at: directory)
     }
@@ -89,7 +89,7 @@ final class AppHttpTests: XCTestCase {
             outcome = $0
             done.fulfill()
         }
-        wait(for: [done], timeout: 10)
+        wait(for: [done], timeout: TestTimeouts.standard)
         return try XCTUnwrap(outcome).get()
     }
 
@@ -182,7 +182,7 @@ final class AppHttpTests: XCTestCase {
                 }
             }
         }
-        wait(for: expectations, timeout: 10)
+        wait(for: expectations, timeout: TestTimeouts.standard)
         XCTAssertEqual(peaks.count, 6)
         XCTAssertLessThanOrEqual(peaks.max() ?? 99, 3)
 
@@ -223,6 +223,6 @@ final class AppHttpTests: XCTestCase {
             }
             svgDone.fulfill()
         }
-        wait(for: [pngDone, svgDone], timeout: 10)
+        wait(for: [pngDone, svgDone], timeout: TestTimeouts.standard)
     }
 }
