@@ -24,10 +24,15 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     );
     await login(page, url, username, password);
     const app = await openAgent(page);
-    const version = await waitAppSnapshot(
+    const version = await waitOrSurfaceError(
         page,
-        "Agent",
-        (snapshot) => snapshot?.about?.gatewayVersion,
+        "agent",
+        waitAppSnapshot(
+            page,
+            "Agent",
+            (snapshot) => snapshot?.about?.gatewayVersion,
+            "读取 Gateway 版本",
+        ),
         "读取 Gateway 版本",
     );
     console.log(
@@ -44,14 +49,19 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     await app.getByRole("menuitem", { name: /新建项目/ }).click();
     await app.getByRole("textbox", { name: "项目名称" }).fill(marker);
     await app.getByRole("button", { name: "创建项目", exact: true }).click();
-    await waitAppSnapshot(
+    await waitOrSurfaceError(
         page,
-        "Agent",
-        (snapshot) =>
-            snapshot?.state?.projects?.some(
-                (project) =>
-                    !project.removed && project.cloud_project === marker,
-            ),
+        "agent",
+        waitAppSnapshot(
+            page,
+            "Agent",
+            (snapshot) =>
+                snapshot?.state?.projects?.some(
+                    (project) =>
+                        !project.removed && project.cloud_project === marker,
+                ),
+            "新建云端项目入库",
+        ),
         "新建云端项目入库",
     );
     const choose = app.getByRole("button", { name: "选择项目", exact: true });
@@ -68,43 +78,49 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
             marker +
             "，然后实际用工具读回并验证。验证后删除这个验收文件，不修改其他文件。",
     );
-    const sessionId = await waitAppSnapshot(
+    const sessionId = await waitOrSurfaceError(
         page,
-        "Agent",
-        (snapshot) => {
-            const sessions = Object.values(snapshot?.state?.sessions ?? {});
-            const session = sessions.find(({ session }) => {
-                const messages = session.messages;
-                const own = messages.findIndex(
-                    (message) =>
-                        message.role === 1 && message.content.includes(marker),
-                );
-                if (own < 0 || session.run_id) return false;
-                const reply = messages
-                    .slice(own + 1)
-                    .findLast((message) => message.role === 2);
-                const tools = reply?.tool_calls ?? [];
-                return (
-                    reply?.status === 2 &&
-                    tools.some(
-                        (tool) =>
-                            tool.status === "completed" &&
-                            tool.output.includes(marker),
-                    ) &&
-                    tools.some(
-                        (tool) =>
-                            tool.status === "completed" &&
-                            (tool.arguments.includes(marker) ||
-                                tool.changed_files?.some((f) =>
-                                    f.includes(marker),
-                                )),
-                    )
-                );
-            });
-            return session?.session.id;
-        },
+        "agent",
+        waitAppSnapshot(
+            page,
+            "Agent",
+            (snapshot) => {
+                const sessions = Object.values(snapshot?.state?.sessions ?? {});
+                const session = sessions.find(({ session }) => {
+                    const messages = session.messages;
+                    const own = messages.findIndex(
+                        (message) =>
+                            message.role === 1 &&
+                            message.content.includes(marker),
+                    );
+                    if (own < 0 || session.run_id) return false;
+                    const reply = messages
+                        .slice(own + 1)
+                        .findLast((message) => message.role === 2);
+                    const tools = reply?.tool_calls ?? [];
+                    return (
+                        reply?.status === 2 &&
+                        tools.some(
+                            (tool) =>
+                                tool.status === "completed" &&
+                                tool.output.includes(marker),
+                        ) &&
+                        tools.some(
+                            (tool) =>
+                                tool.status === "completed" &&
+                                (tool.arguments.includes(marker) ||
+                                    tool.changed_files?.some((f) =>
+                                        f.includes(marker),
+                                    )),
+                        )
+                    );
+                });
+                return session?.session.id;
+            },
+            "真实模型完成文件创建与验证",
+            { timeout: TEST_TIMEOUTS.liveModel },
+        ),
         "真实模型完成文件创建与验证",
-        { timeout: TEST_TIMEOUTS.liveModel },
     );
     await app.getByText(marker, { exact: false }).first().waitFor();
     await page.screenshot({ path: artifacts + "/live-agent.png" });
@@ -135,10 +151,15 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     await page.reload();
     await launcher(page).waitFor();
     await openAgent(page);
-    await waitAppSnapshot(
+    await waitOrSurfaceError(
         page,
-        "Agent",
-        (snapshot) => !!snapshot?.state?.sessions?.[sessionId],
+        "agent",
+        waitAppSnapshot(
+            page,
+            "Agent",
+            (snapshot) => !!snapshot?.state?.sessions?.[sessionId],
+            "整页刷新后恢复会话记录",
+        ),
         "整页刷新后恢复会话记录",
     );
     const storageAfterReload = await page.evaluate(() => ({

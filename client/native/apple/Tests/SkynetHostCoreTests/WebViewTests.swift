@@ -2483,7 +2483,8 @@ private final class WebHarness: NSObject, WKScriptMessageHandler, WKNavigationDe
                                 if(\(checkEnabled)&&(b.disabled||b.getAttribute('aria-disabled')==='true'))return false;
                                 return true;
                             };
-                            const b=Array.from(root.querySelectorAll('button')).find(match)??Array.from(document.querySelectorAll('button')).find(match);
+                            // 有打开弹窗时只查最顶层弹窗内部，避免按钮暂时禁用时误点弹窗背后的同名控件。
+                            const b=Array.from(root.querySelectorAll('button')).find(match);
                             if(!b)return false;
                             b.click();
                             return true;

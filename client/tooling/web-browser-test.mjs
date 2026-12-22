@@ -191,10 +191,15 @@ try {
             await page.reload();
             await launcher(page).waitFor();
             await openAgent(page);
-            await waitAppSnapshot(
+            await waitOrSurfaceError(
                 page,
-                "Agent",
-                (snapshot) => !!snapshot?.state?.sessions?.session,
+                "agent",
+                waitAppSnapshot(
+                    page,
+                    "Agent",
+                    (snapshot) => !!snapshot?.state?.sessions?.session,
+                    "整页刷新后恢复 Agent 会话快照",
+                ),
                 "整页刷新后恢复 Agent 会话快照",
             );
             assert(gateway.requests.some((request) => request.resumed));
@@ -226,13 +231,18 @@ try {
             });
             await attachBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
             const agentFrame = await agentDocument(page);
-            await waitAppSnapshot(
+            await waitOrSurfaceError(
                 page,
-                "Agent",
-                (snapshot) =>
-                    !snapshot?.state?.sessions?.session?.session?.run_id,
+                "agent",
+                waitAppSnapshot(
+                    page,
+                    "Agent",
+                    (snapshot) =>
+                        !snapshot?.state?.sessions?.session?.session?.run_id,
+                    "Agent 会话运行完成",
+                    { timeout: TEST_TIMEOUTS.ui },
+                ),
                 "Agent 会话运行完成",
-                { timeout: TEST_TIMEOUTS.ui },
             );
             await agentFrame.evaluate(async () => {
                 const canvas = document.createElement("canvas");
@@ -729,6 +739,8 @@ try {
                     .waitFor();
 
                 // 4. 服务端上架 1.0.1，应用中心确认新增来源后升级，验证新版本生效且状态保留。
+                //    同时暂扣升级触发的 catalog-frame.html，等后台 Worker 恢复「计数 1」（status=running）后再放行，
+                //    确定性回归验证 470764a（启动期 catalog.init 与 app-bootstrap.js 不丢失已恢复快照）。
                 gateway.advanceCalendar();
                 await catalogPage
                     .getByRole("button", { name: "返回桌面", exact: true })
@@ -743,19 +755,109 @@ try {
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "更新", exact: true })
                     .waitFor({ timeout: TEST_TIMEOUTS.sync });
-                await ac
-                    .locator('[data-discover-app="calendar"]')
-                    .getByRole("button", { name: "更新", exact: true })
-                    .click();
-                await ac
-                    .getByRole("alertdialog")
-                    .or(ac.getByRole("dialog"))
-                    .getByRole("button", { name: "更新", exact: true })
-                    .click();
-                await ac
-                    .locator('[data-discover-app="calendar"]')
-                    .getByRole("button", { name: "打开", exact: true })
-                    .waitFor({ timeout: TEST_TIMEOUTS.sync });
+                const catalogFramePattern = origin + "/catalog-frame.html*";
+                let heldCatalogFrame = null;
+                let catalogFrameHandled = false;
+                let resolveCatalogFrameHeld;
+                const catalogFrameHeld = new Promise((resolve) => {
+                    resolveCatalogFrameHeld = resolve;
+                });
+                const releaseCatalogFrame = async () => {
+                    if (!heldCatalogFrame) return;
+                    const route = heldCatalogFrame;
+                    heldCatalogFrame = null;
+                    await route.continue().catch(() => {});
+                };
+                try {
+                    await context.route(catalogFramePattern, async (route) => {
+                        if (
+                            !catalogFrameHandled &&
+                            route.request().resourceType() === "document"
+                        ) {
+                            catalogFrameHandled = true;
+                            heldCatalogFrame = route;
+                            resolveCatalogFrameHeld();
+                            return;
+                        }
+                        await route.continue();
+                    });
+                    await ac
+                        .locator('[data-discover-app="calendar"]')
+                        .getByRole("button", { name: "更新", exact: true })
+                        .click();
+                    await ac
+                        .getByRole("alertdialog")
+                        .or(ac.getByRole("dialog"))
+                        .getByRole("button", { name: "更新", exact: true })
+                        .click();
+                    await ac
+                        .locator('[data-discover-app="calendar"]')
+                        .getByRole("button", { name: "打开", exact: true })
+                        .waitFor({ timeout: TEST_TIMEOUTS.sync });
+                    let holdTimer;
+                    try {
+                        await Promise.race([
+                            catalogFrameHeld,
+                            new Promise((_, reject) => {
+                                holdTimer = setTimeout(
+                                    () =>
+                                        reject(
+                                            Error(
+                                                "升级日历 1.0.1 时未拦截到 catalog-frame.html 请求",
+                                            ),
+                                        ),
+                                    TEST_TIMEOUTS.ui,
+                                );
+                            }),
+                        ]);
+                    } finally {
+                        clearTimeout(holdTimer);
+                    }
+                    // 通过应用中心公开的 snapshot 桥接确认日历 1.0.1 后台 Worker 已恢复为 running，再放行 catalog-frame.html。
+                    const acFrame = await (
+                        await catalogPage
+                            .locator('iframe[title="应用中心"]')
+                            .elementHandle()
+                    ).contentFrame();
+                    await acFrame.waitForFunction(
+                        async () => {
+                            const reqId =
+                                "cal-ready-" +
+                                Math.random().toString(36).slice(2);
+                            const value = await new Promise((resolve) => {
+                                const onMsg = (event) => {
+                                    if (event.detail?.requestId === reqId) {
+                                        window.removeEventListener(
+                                            "skynet:message",
+                                            onMsg,
+                                        );
+                                        resolve(event.detail.value);
+                                    }
+                                };
+                                window.addEventListener(
+                                    "skynet:message",
+                                    onMsg,
+                                );
+                                window.__skynetTransport.postMessage({
+                                    kind: "snapshot",
+                                    requestId: reqId,
+                                    input: {},
+                                });
+                            });
+                            return (
+                                value?.apps?.find(
+                                    (item) => item.id === "calendar",
+                                )?.status === "running"
+                            );
+                        },
+                        null,
+                        { timeout: TEST_TIMEOUTS.ui },
+                    );
+                    await releaseCatalogFrame();
+                } finally {
+                    await releaseCatalogFrame();
+                    await context.unroute(catalogFramePattern).catch(() => {});
+                }
                 await ac
                     .locator('[data-discover-app="calendar"]')
                     .getByRole("button", { name: "打开", exact: true })
@@ -772,11 +874,38 @@ try {
                     "日历 1.0.1 更新后打开",
                 );
                 await cal
+                    .locator('body[data-loaded="yes"]')
+                    .waitFor({ timeout: TEST_TIMEOUTS.ui });
+                assert.equal(
+                    (await cal.locator("#inc").textContent())?.trim(),
+                    "计数 1",
+                    "放行 catalog-frame.html 后界面应直接显示已恢复的计数 1，不能停在空状态计数 0",
+                );
+                const calFrame = await (
+                    await catalogPage
+                        .locator('iframe[title="日历"]')
+                        .elementHandle()
+                ).contentFrame();
+                assert.equal(
+                    await calFrame.evaluate(
+                        () => window.__skynetInitialSnapshot?.state?.count,
+                    ),
+                    1,
+                    "暂扣 catalog-frame.html 待后台恢复后放行，启动快照应已包含计数 1",
+                );
+                await cal
                     .getByRole("button", { name: "计数 1", exact: true })
                     .click();
                 await cal
                     .getByRole("button", { name: "计数 2", exact: true })
                     .waitFor();
+                assert.equal(
+                    await calFrame.evaluate(
+                        () => window.__skynetInitialSnapshot?.state?.count,
+                    ),
+                    2,
+                    "宿主推送新快照后，启动快照视图应同步推进至计数 2",
+                );
 
                 // 5. 卸载后桌面移除，同来源重装后状态恢复为计数 2。
                 await catalogPage

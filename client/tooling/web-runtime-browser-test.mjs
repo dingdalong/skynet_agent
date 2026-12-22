@@ -23,19 +23,24 @@ export async function verifyReleaseLimits(context, url, origin, watch) {
         );
         const app = await openAgent(history);
         await app.getByText("大消息验收", { exact: true }).first().click();
-        await waitAppSnapshot(
+        await waitOrSurfaceError(
             history,
-            "Agent",
-            (snapshot) =>
-                snapshot?.state?.sessions?.[
-                    "wire-history-fixture"
-                ]?.session.messages.some((message) =>
-                    message.reasoning?.some(
-                        (block) => block.text.length === 180_000,
+            "agent",
+            waitAppSnapshot(
+                history,
+                "Agent",
+                (snapshot) =>
+                    snapshot?.state?.sessions?.[
+                        "wire-history-fixture"
+                    ]?.session.messages.some((message) =>
+                        message.reasoning?.some(
+                            (block) => block.text.length === 180_000,
+                        ),
                     ),
-                ),
+                "大消息历史（180KB 思考块）送达快照",
+                { timeout: TEST_TIMEOUTS.sync },
+            ),
             "大消息历史（180KB 思考块）送达快照",
-            { timeout: TEST_TIMEOUTS.sync },
         );
         const document = await agentDocument(history);
         // The blocked fetch below reports a CSP violation by design.

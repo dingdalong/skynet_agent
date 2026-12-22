@@ -63,11 +63,6 @@ export async function createBrowserContext(browser) {
             if (event.detail?.kind === "snapshot") {
                 window.__webTestSnapshot = event.detail.value;
                 window.__webTestSnapshotSeq += 1;
-                window.dispatchEvent(
-                    new CustomEvent("skynet:test-snapshot", {
-                        detail: event.detail.value,
-                    }),
-                );
                 for (const waiter of waiters.splice(0)) {
                     waiter.resolve(window.__webTestSnapshotSeq);
                 }
@@ -311,7 +306,9 @@ export async function openAgent(page) {
 }
 
 export async function logout(page, username) {
-    const back = page.getByRole("button", { name: "返回桌面", exact: true });
+    const back = page
+        .getByRole("button", { name: "返回桌面", exact: true })
+        .first();
     const account = page
         .getByText(username, { exact: true })
         .filter({ visible: true })

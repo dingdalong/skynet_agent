@@ -36,8 +36,18 @@ const names = [
     "AgentSessionModelSetReq",
 ];
 const sha = (data) => createHash("sha256").update(data).digest("hex");
-function clientPackage(id, version, origins, broken = false) {
+function clientPackage(
+    id,
+    version,
+    origins,
+    broken = false,
+    startupDelayMs = 0,
+) {
     const title = id === "calendar" ? "日历" : "损坏的包";
+    const startupDelay =
+        startupDelayMs > 0
+            ? `const __skynetStart = Date.now(); while (Date.now() - __skynetStart < ${startupDelayMs}) {}\n`
+            : "";
     const files = {
         "ui/index.html": Buffer.from(
             `<!doctype html><html class="cal-theme" data-cal="1" style="--cal-accent: rgb(18, 52, 86)"><head><meta charset="utf-8"><title>${title}</title><link rel="stylesheet" href="./style.css"><style>html.cal-theme h1 { color: var(--cal-accent); }</style></head><body style="padding-top: 12px"><h1>${title} ${version}</h1><button id="inc" type="button">计数 0</button><script defer src="./app.js"></script></body></html>`,
@@ -78,7 +88,8 @@ function clientPackage(id, version, origins, broken = false) {
 })();\n`,
         ),
         "runtime.js": Buffer.from(
-            "globalThis.SkynetApp = {initialState: () => ({count:0}), reduce: (s, c) => ({state:{count:s.count+1}, result:s.count+1})};",
+            startupDelay +
+                "globalThis.SkynetApp = {initialState: () => ({count:0}), reduce: (s, c) => ({state:{count:s.count+1}, result:s.count+1})};",
         ),
         "large.bin": Buffer.alloc(525001, 42),
     };
@@ -115,10 +126,13 @@ function clientPackage(id, version, origins, broken = false) {
 }
 const calendar = [
     clientPackage("calendar", "1.0.0", ["wss://calendar.example.test"]),
-    clientPackage("calendar", "1.0.1", [
-        "wss://calendar.example.test",
-        "wss://calendar-new.example.test",
-    ]),
+    clientPackage(
+        "calendar",
+        "1.0.1",
+        ["wss://calendar.example.test", "wss://calendar-new.example.test"],
+        false,
+        350,
+    ),
 ];
 const broken = clientPackage("broken", "1.0.0", [], true);
 const send = (socket, name, id, body) => {
