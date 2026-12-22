@@ -192,6 +192,8 @@ export type WorkspaceRect = {
     height: number;
 };
 
+export type OverlayInput = "window" | "area" | "none";
+
 export type WorkspaceLayout = {
     kind: "layout";
     revision: number;
@@ -201,7 +203,7 @@ export type WorkspaceLayout = {
     lightStatus: boolean;
     overlays: (WorkspaceRect & {
         radius: number;
-        capture: boolean;
+        input: OverlayInput;
         topLayer?: boolean;
     })[];
     modal: boolean;

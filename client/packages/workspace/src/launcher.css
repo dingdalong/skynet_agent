@@ -274,3 +274,8 @@ dialog[data-command-palette]::backdrop {
     object-fit: cover !important;
     object-position: top center !important;
 }
+
+/* Host shell tooltips pass clicks and scrolls straight through to app panes underneath. */
+[role="tooltip"] {
+    pointer-events: none;
+}

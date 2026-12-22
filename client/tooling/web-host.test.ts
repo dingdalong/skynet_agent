@@ -6,6 +6,7 @@ import { encodePacket } from "@skynet/app-sdk/platform";
 import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
 import {
     appPresentation,
+    blocksAppSurfaces,
     catalogPresentation,
     overlayClipPath,
 } from "../apps/host/web/app-presentation";
@@ -243,21 +244,71 @@ describe("browser runtime and presentation", () => {
         );
     });
 
-    it("clips non-top-layer overlays in the owning pane without clipping the modal", () => {
+    it("handles window, area, and none overlays across top-layer and clipped panes", () => {
         const pane = { x: 300, y: 70, width: 400, height: 500 };
-        const overlay = {
+        const base = {
             x: 350,
             y: 100,
             width: 90,
             height: 80,
             radius: 5,
-            capture: false,
         };
-        expect(overlayClipPath(pane, [{ ...overlay, topLayer: true }])).toBe(
+        const topLayerNone = {
+            ...base,
+            input: "none" as const,
+            topLayer: true,
+        };
+        const nonTopLayerNone = {
+            ...base,
+            input: "none" as const,
+            topLayer: false,
+        };
+        const areaToast = { ...base, input: "area" as const, topLayer: false };
+        const windowMenu = {
+            ...base,
+            input: "window" as const,
+            topLayer: false,
+        };
+
+        // Top-layer none does not punch a hole or block the iframe underneath.
+        expect(overlayClipPath(pane, [topLayerNone])).toBe("");
+        expect(
+            blocksAppSurfaces({ modal: false, overlays: [topLayerNone] }),
+        ).toBe(false);
+
+        // Non-top-layer none still punches a hole so the hint stays visible without blocking the rest of the pane.
+        expect(overlayClipPath(pane, [nonTopLayerNone])).toContain(
+            "M55 30 H135",
+        );
+        expect(
+            blocksAppSurfaces({ modal: false, overlays: [nonTopLayerNone] }),
+        ).toBe(false);
+
+        // Area overlays do not block the whole surface, while window or modal overlays block all app surfaces (stricter wins on overlap).
+        expect(blocksAppSurfaces({ modal: false, overlays: [areaToast] })).toBe(
+            false,
+        );
+        expect(
+            blocksAppSurfaces({
+                modal: false,
+                overlays: [topLayerNone, areaToast],
+            }),
+        ).toBe(false);
+        expect(
+            blocksAppSurfaces({
+                modal: false,
+                overlays: [topLayerNone, windowMenu],
+            }),
+        ).toBe(true);
+        expect(
+            blocksAppSurfaces({
+                modal: true,
+                overlays: [topLayerNone],
+            }),
+        ).toBe(true);
+        expect(overlayClipPath(pane, [{ ...nonTopLayerNone, x: 1000 }])).toBe(
             "",
         );
-        expect(overlayClipPath(pane, [overlay])).toContain("M55 30 H135");
-        expect(overlayClipPath(pane, [{ ...overlay, x: 1000 }])).toBe("");
     });
 });
 

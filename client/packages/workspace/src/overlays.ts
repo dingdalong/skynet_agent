@@ -1,4 +1,4 @@
-import type { WorkspaceLayout } from "@skynet/contracts";
+import type { OverlayInput, WorkspaceLayout } from "@skynet/contracts";
 
 export const OVERLAY_SELECTOR =
     'dialog[open], [role="menu"], [role="tooltip"], [role="dialog"][popover], [data-toast-id], [data-workspace-overlay]';
@@ -24,6 +24,36 @@ function isTopLayer(element: HTMLElement): boolean {
     } catch {
         return false;
     }
+}
+
+function classifyOverlayInput(element: HTMLElement): OverlayInput {
+    if (element.matches('dialog[open], [role="menu"]')) return "window";
+    if (
+        element.matches("[data-toast-id]") ||
+        element.querySelector("[data-toast-id]") !== null
+    ) {
+        return "area";
+    }
+    if (
+        element.matches('[role="tooltip"]') ||
+        element.querySelector('[role="tooltip"]') !== null
+    ) {
+        return "none";
+    }
+    if (
+        element.matches(
+            '[data-workspace-overlay="split-preview"], [data-workspace-overlay="placement-preview"]',
+        )
+    ) {
+        return "none";
+    }
+    if (
+        element.hasAttribute("popover") &&
+        element.getAttribute("popover") !== "manual"
+    ) {
+        return "window";
+    }
+    return "area";
 }
 
 export function collectShellOverlays(doc: Document): {
@@ -69,14 +99,6 @@ export function collectShellOverlays(doc: Document): {
             const computed = doc.defaultView?.getComputedStyle(surface);
             const radius =
                 parseFloat(computed?.borderTopLeftRadius ?? "0") || 0;
-            const capture =
-                element.matches('dialog[open], [role="menu"]') ||
-                (element.hasAttribute("popover") &&
-                    !element.matches('[role="tooltip"], [data-toast-id]') &&
-                    !element.querySelector(
-                        '[role="tooltip"], [data-toast-id]',
-                    ) &&
-                    element.getAttribute("popover") !== "manual");
             return [
                 {
                     x,
@@ -84,7 +106,7 @@ export function collectShellOverlays(doc: Document): {
                     width,
                     height,
                     radius,
-                    capture,
+                    input: classifyOverlayInput(element),
                     topLayer: isTopLayer(element),
                 },
             ];

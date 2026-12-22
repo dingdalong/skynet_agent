@@ -5,7 +5,7 @@ import type {
     WorkspaceLayout,
 } from "@skynet/contracts";
 import { AppSurface } from "./app-surface";
-import { overlayClipPath } from "./app-presentation";
+import { blocksAppSurfaces, overlayClipPath } from "./app-presentation";
 import type { HostChannel } from "./host-channel";
 
 export class WorkspaceHost {
@@ -141,8 +141,7 @@ export class WorkspaceHost {
             this.#surfaces.set(id, surface);
             void surface.reload();
         }
-        const blocked =
-            layout.modal || layout.overlays.some((overlay) => overlay.capture);
+        const blocked = blocksAppSurfaces(layout);
         for (const [id, surface] of this.#surfaces)
             surface.layout(
                 layout.frames[id],

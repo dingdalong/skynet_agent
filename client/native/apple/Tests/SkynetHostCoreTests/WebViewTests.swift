@@ -700,8 +700,8 @@ final class WebViewTests: XCTestCase {
             "Array.from(document.querySelectorAll('[role=toolbar] button')).find(b => b.textContent.includes('tester')).click()"
         )
         try await until(
-            "document.querySelector('[role=menu]') !== null && document.body.innerText.includes('127.0.0.1:18787')",
-            message: "Account menu opened with server host")
+            "document.querySelector('[role=menu]') !== null && document.body.innerText.includes('127.0.0.1:18787') && window.__layouts.at(-1)?.modal === false && window.__layouts.at(-1)?.overlays?.some(o => o.input === 'window' && !('capture' in o))",
+            message: "Account menu opened with server host and reports input:'window' overlay")
         _ = try await web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('[role=menuitem]')).find(i => i.textContent.includes('退出登录')).click()"
         )
@@ -709,7 +709,7 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('dialog[open]') !== null && document.body.innerText.includes('确认退出登录')",
             message: "Logout confirmation AlertDialog opened")
         try await until(
-            "window.__layouts.at(-1)?.modal === true && (window.__layouts.at(-1)?.overlays?.length ?? 0) >= 1 && window.__layouts.at(-1).overlays[0].radius > 0 && window.__layouts.at(-1).overlays[0].capture === true",
+            "window.__layouts.at(-1)?.modal === true && (window.__layouts.at(-1)?.overlays?.length ?? 0) >= 1 && window.__layouts.at(-1).overlays[0].radius > 0 && window.__layouts.at(-1).overlays[0].input === 'window' && !('capture' in window.__layouts.at(-1).overlays[0])",
             message: "Modal dialog reports overlays + modal=true")
         _ = try await web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('dialog[open] button')).find(b => b.textContent.trim() === '取消').click()"
@@ -768,7 +768,7 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('[data-pane-id=agent]').dataset.paneActive === 'true' && document.querySelector('[data-pane-id=settings]').dataset.paneActive === 'false'",
             message: "Clicking inactive split pane switched active indicator via restore")
 
-        // Hovering a toolbar icon reports a non-capturing tooltip overlay so native child WKWebViews never occlude it.
+        // Hovering a toolbar icon reports a pass-through (`input: "none"`) tooltip overlay so native child WKWebViews never occlude it or lose clicks underneath.
         _ = try await web.evaluateJavaScript(
             """
             (() => {
@@ -782,10 +782,17 @@ final class WebViewTests: XCTestCase {
             (() => {
                 const tip = document.querySelector('[role="tooltip"]:popover-open');
                 const last = window.__layouts.at(-1);
-                return Boolean(tip && last?.modal === false && last?.overlays?.some(o => o.capture === false && o.width > 10 && o.height > 10));
+                return Boolean(
+                    tip &&
+                    getComputedStyle(tip).pointerEvents === 'none' &&
+                    last?.modal === false &&
+                    last?.overlays?.some(o => o.input === 'none' && !('capture' in o) && o.width > 10 && o.height > 10)
+                );
             })()
             """,
-            message: "Toolbar tooltip reports a non-capturing overlay for native WebView cutout")
+            message:
+                "Toolbar tooltip reports an input:'none' overlay with pointer-events:none for native WebView cutout"
+        )
         _ = try await web.evaluateJavaScript(
             """
             (() => {

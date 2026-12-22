@@ -91,7 +91,7 @@ export async function verifyWorkspace(page) {
         name: "设置工具栏",
         exact: true,
     });
-    // Hovering the home icon button shows a tooltip that is never occluded by the iframe below.
+    // Hovering the home icon button shows a top-layer tooltip that never occludes or blocks clicks/scroll to the iframe below.
     await agentToolbar
         .getByRole("button", { name: "返回桌面", exact: true })
         .hover();
@@ -99,6 +99,111 @@ export async function verifyWorkspace(page) {
         .locator('[role="tooltip"]')
         .first()
         .waitFor({ state: "visible" });
+    const tooltipProbe = await page.evaluate(() => {
+        const tip = document.querySelector('[role="tooltip"]');
+        const iframe = document.querySelector('iframe[title="Agent"]');
+        if (!tip || !iframe) return null;
+        const tipRect = tip.getBoundingClientRect();
+        const frameRect = iframe.getBoundingClientRect();
+        const left = Math.max(tipRect.left, frameRect.left);
+        const right = Math.min(tipRect.right, frameRect.right);
+        const top = Math.max(tipRect.top, frameRect.top);
+        const bottom = Math.min(tipRect.bottom, frameRect.bottom);
+        const hitX = left + (right - left) / 2;
+        const hitY = top + (bottom - top) / 2;
+        const hitStack =
+            right > left && bottom > top
+                ? document
+                      .elementsFromPoint(hitX, hitY)
+                      .map((el) =>
+                          el === iframe
+                              ? "agent-iframe"
+                              : el.getAttribute("role") || el.tagName,
+                      )
+                : [];
+        return {
+            topLayer: tip.matches(":popover-open"),
+            pointerEvents: getComputedStyle(tip).pointerEvents,
+            iframeClipPath: getComputedStyle(iframe).clipPath,
+            iframeInert: iframe.inert,
+            iframePointerEvents: getComputedStyle(iframe).pointerEvents,
+            overlaps: right > left && bottom > top,
+            hitX,
+            hitY,
+            hitStack,
+        };
+    });
+    assert(tooltipProbe);
+    assert.equal(tooltipProbe.topLayer, true);
+    assert.equal(tooltipProbe.pointerEvents, "none");
+    assert.equal(tooltipProbe.iframeClipPath, "none");
+    assert.equal(tooltipProbe.iframeInert, false);
+    assert.equal(tooltipProbe.iframePointerEvents, "auto");
+    assert.equal(tooltipProbe.overlaps, true);
+    assert.equal(tooltipProbe.hitStack[0], "agent-iframe");
+
+    await agentFrame.evaluate(() => {
+        window.__tooltipPassThrough = { clicks: 0, wheels: 0 };
+        document.addEventListener(
+            "pointerdown",
+            () => {
+                window.__tooltipPassThrough.clicks += 1;
+            },
+            { once: true, capture: true },
+        );
+        document.addEventListener(
+            "wheel",
+            () => {
+                window.__tooltipPassThrough.wheels += 1;
+            },
+            { once: true, capture: true },
+        );
+    });
+    await page.mouse.move(tooltipProbe.hitX, tooltipProbe.hitY);
+    await page.mouse.wheel(0, 24);
+    await page.mouse.click(tooltipProbe.hitX, tooltipProbe.hitY);
+    const passThrough = await agentFrame.evaluate(
+        () => window.__tooltipPassThrough,
+    );
+    assert.equal(passThrough.wheels, 1);
+    assert.equal(passThrough.clicks, 1);
+    // Clicking through the tooltip into the inactive Agent pane also activated it.
+    await page.waitForFunction(
+        () =>
+            document.querySelector('[data-pane-toolbar="agent"]')?.dataset
+                .activePane === "true",
+    );
+
+    // Shell toast (`input: "area"`) leaves the app pane interactive outside its rect and handles its own button click once.
+    await page.evaluate(() => {
+        window.dispatchEvent(
+            new CustomEvent("workspace:error", { detail: "提示层输入检查" }),
+        );
+    });
+    const toast = page.locator("[data-toast-id]").first();
+    await toast.waitFor({ state: "visible" });
+    const toastState = await page.evaluate(() => {
+        const iframe = document.querySelector('iframe[title="Agent"]');
+        return iframe
+            ? {
+                  inert: iframe.inert,
+                  pointerEvents: getComputedStyle(iframe).pointerEvents,
+              }
+            : null;
+    });
+    assert(toastState);
+    assert.equal(toastState.inert, false);
+    assert.equal(toastState.pointerEvents, "auto");
+    const toastClose = toast.locator("button").first();
+    if ((await toastClose.count()) > 0) {
+        await toastClose.click();
+        await toast.waitFor({ state: "hidden" });
+    }
+
+    // Re-activate settings pane before checking toolbar layout and pane switching.
+    await settings
+        .getByRole("heading", { name: "外观与显示", exact: true })
+        .click();
     const toolbarLayout = await page.evaluate(() => {
         const toolbar = document.querySelector('[data-pane-toolbar="agent"]');
         if (!toolbar) return null;

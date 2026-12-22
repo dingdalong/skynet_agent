@@ -534,12 +534,14 @@ describe("workspace presentation", () => {
         expect(defaultOverviewViewMode(9, true)).toBe("grid");
     });
 
-    it("collects tooltip and dialog overlays with non-capturing tooltips", () => {
+    it("classifies shell overlays into window, area, and none input modes", () => {
         const makeEl = ({
             tag = "DIV",
             role = null as string | null,
             popover = null as string | null,
             popoverOpen = false,
+            toastId = null as string | null,
+            workspaceOverlay = null as string | null,
             rect = { left: 10, top: 20, width: 100, height: 32 },
             radius = 8,
         }) => {
@@ -557,10 +559,17 @@ describe("workspace presentation", () => {
                         ? role
                         : name === "popover"
                           ? popover
-                          : null,
+                          : name === "data-toast-id"
+                            ? toastId
+                            : name === "data-workspace-overlay"
+                              ? workspaceOverlay
+                              : null,
                 hasAttribute: (name: string) =>
                     (name === "popover" && popover !== null) ||
-                    (name === "open" && tag === "DIALOG"),
+                    (name === "open" && tag === "DIALOG") ||
+                    (name === "data-toast-id" && toastId !== null) ||
+                    (name === "data-workspace-overlay" &&
+                        workspaceOverlay !== null),
                 contains: () => false,
                 querySelector: () => null,
                 closest: () => null,
@@ -569,8 +578,17 @@ describe("workspace presentation", () => {
                     if (sel === "dialog[open]") return tag === "DIALOG";
                     if (sel === 'dialog[open], [role="menu"]')
                         return tag === "DIALOG" || role === "menu";
-                    if (sel === '[role="tooltip"], [data-toast-id]')
-                        return role === "tooltip";
+                    if (sel === "[data-toast-id]") return toastId !== null;
+                    if (sel === '[role="tooltip"]') return role === "tooltip";
+                    if (
+                        sel ===
+                        '[data-workspace-overlay="split-preview"], [data-workspace-overlay="placement-preview"]'
+                    ) {
+                        return (
+                            workspaceOverlay === "split-preview" ||
+                            workspaceOverlay === "placement-preview"
+                        );
+                    }
                     return false;
                 },
                 getBoundingClientRect: () => fullRect,
@@ -594,13 +612,51 @@ describe("workspace presentation", () => {
             popover: "manual",
             popoverOpen: false,
         });
+        const toast = makeEl({
+            toastId: "toast-1",
+            popover: "manual",
+            popoverOpen: true,
+            rect: { left: 40, top: 300, width: 240, height: 48 },
+            radius: 10,
+        });
+        const menu = makeEl({
+            role: "menu",
+            rect: { left: 200, top: 44, width: 160, height: 120 },
+            radius: 8,
+        });
         const dialog = makeEl({
             tag: "DIALOG",
             rect: { left: 100, top: 80, width: 320, height: 240 },
             radius: 12,
         });
+        const autoPopover = makeEl({
+            role: "dialog",
+            popover: "auto",
+            popoverOpen: true,
+            rect: { left: 240, top: 60, width: 180, height: 140 },
+            radius: 10,
+        });
+        const splitPreview = makeEl({
+            workspaceOverlay: "split-preview",
+            rect: { left: 300, top: 200, width: 96, height: 28 },
+            radius: 8,
+        });
+        const unknownOverlay = makeEl({
+            workspaceOverlay: "custom-widget",
+            rect: { left: 50, top: 150, width: 140, height: 40 },
+            radius: 6,
+        });
         const fakeDoc = {
-            querySelectorAll: () => [tooltip, closedPopover, dialog],
+            querySelectorAll: () => [
+                tooltip,
+                closedPopover,
+                toast,
+                menu,
+                dialog,
+                autoPopover,
+                splitPreview,
+                unknownOverlay,
+            ],
             defaultView: {
                 getComputedStyle: (el: Element) =>
                     (
@@ -619,20 +675,56 @@ describe("workspace presentation", () => {
 
         const { overlays, modal } = collectShellOverlays(fakeDoc);
         expect(modal).toBe(true);
-        expect(overlays).toHaveLength(2);
+        expect(overlays).toHaveLength(7);
+        expect(overlays.every((item) => !("capture" in item))).toBe(true);
         expect(overlays[0]).toMatchObject({
             x: 10,
             y: 20,
             width: 100,
             height: 32,
-            capture: false,
+            input: "none",
         });
         expect(overlays[1]).toMatchObject({
+            x: 40,
+            y: 300,
+            width: 240,
+            height: 48,
+            input: "area",
+        });
+        expect(overlays[2]).toMatchObject({
+            x: 200,
+            y: 44,
+            width: 160,
+            height: 120,
+            input: "window",
+        });
+        expect(overlays[3]).toMatchObject({
             x: 100,
             y: 80,
             width: 320,
             height: 240,
-            capture: true,
+            input: "window",
+        });
+        expect(overlays[4]).toMatchObject({
+            x: 240,
+            y: 60,
+            width: 180,
+            height: 140,
+            input: "window",
+        });
+        expect(overlays[5]).toMatchObject({
+            x: 300,
+            y: 200,
+            width: 96,
+            height: 28,
+            input: "none",
+        });
+        expect(overlays[6]).toMatchObject({
+            x: 50,
+            y: 150,
+            width: 140,
+            height: 40,
+            input: "area",
         });
     });
 

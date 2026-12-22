@@ -99,10 +99,48 @@ final class SurfaceToolbar {
     }
 }
 
-private struct OverlaySurface {
+enum OverlayInput: String {
+    case window
+    case area
+    case none
+}
+
+struct OverlaySurface {
     let rect: CGRect
     let radius: CGFloat
-    let capture: Bool
+    let input: OverlayInput
+
+    static func parse(_ items: [[String: Any]]) -> [OverlaySurface] {
+        items.compactMap { item in
+            guard let x = item["x"] as? Double, let y = item["y"] as? Double,
+                let width = item["width"] as? Double, let height = item["height"] as? Double,
+                width > 0, height > 0
+            else { return nil }
+            let radius = CGFloat(item["radius"] as? Double ?? 0)
+            let rawInput = item["input"] as? String ?? ""
+            let input = OverlayInput(rawValue: rawInput) ?? .area
+            return OverlaySurface(
+                rect: CGRect(x: x, y: y, width: width, height: height),
+                radius: max(0, radius),
+                input: input)
+        }
+    }
+
+    static func shouldRouteToShell(
+        modal: Bool, overlays: [OverlaySurface], at localPoint: CGPoint
+    ) -> Bool {
+        modal
+            || overlays.contains { overlay in
+                switch overlay.input {
+                case .window:
+                    return true
+                case .area:
+                    return overlay.rect.contains(localPoint)
+                case .none:
+                    return false
+                }
+            }
+    }
 }
 
 private final class ModalDimView: PlatformView {
@@ -401,18 +439,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             }
         }
         let wasModal = modal
-        overlays = (body["overlays"] as? [[String: Any]] ?? []).compactMap { item in
-            guard let x = item["x"] as? Double, let y = item["y"] as? Double,
-                let width = item["width"] as? Double, let height = item["height"] as? Double,
-                width > 0, height > 0
-            else { return nil }
-            let radius = CGFloat(item["radius"] as? Double ?? 0)
-            let capture = item["capture"] as? Bool == true
-            return OverlaySurface(
-                rect: CGRect(x: x, y: y, width: width, height: height),
-                radius: max(0, radius),
-                capture: capture)
-        }
+        overlays = OverlaySurface.parse(body["overlays"] as? [[String: Any]] ?? [])
         modal = body["modal"] as? Bool == true
         darkAppearance = body["lightStatus"] as? Bool == true
         #if os(macOS)
@@ -477,7 +504,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
         #endif
     }
     private func shouldRouteToShell(at localPoint: CGPoint) -> Bool {
-        modal || overlays.contains(where: { $0.capture || $0.rect.contains(localPoint) })
+        OverlaySurface.shouldRouteToShell(modal: modal, overlays: overlays, at: localPoint)
     }
     private func activateSurfaceIfNeeded(at localPoint: CGPoint) {
         guard !shouldRouteToShell(at: localPoint),

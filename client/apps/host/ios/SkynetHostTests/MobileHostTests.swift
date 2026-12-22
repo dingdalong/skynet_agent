@@ -719,6 +719,74 @@ final class MobileHostTests: XCTestCase {
             core.request(lease: lease, kind: kind, input: input) { continuation.resume(with: $0) }
         }
     }
+    func testOverlayInputRoutingAndOverlapPrecedence() async throws {
+        let parsed = OverlaySurface.parse([
+            [
+                "x": 10.0, "y": 20.0, "width": 80.0, "height": 28.0, "radius": 6.0,
+                "input": "none",
+            ],
+            [
+                "x": 40.0, "y": 20.0, "width": 160.0, "height": 44.0, "radius": 10.0,
+                "input": "area",
+            ],
+            [
+                "x": 200.0, "y": 60.0, "width": 140.0, "height": 120.0, "radius": 8.0,
+                "input": "window",
+            ],
+            [
+                "x": 12.0, "y": 140.0, "width": 90.0, "height": 36.0, "radius": 4.0,
+                "input": "unrecognized-kind",
+            ],
+        ])
+        XCTAssertEqual(parsed.count, 4)
+        XCTAssertEqual(parsed[0].input, .none)
+        XCTAssertEqual(parsed[1].input, .area)
+        XCTAssertEqual(parsed[2].input, .window)
+        XCTAssertEqual(parsed[3].input, .area, "Unknown overlay input must fall back to area")
+
+        let tooltip = parsed[0]
+        let toast = parsed[1]
+        let menu = parsed[2]
+
+        // Tooltip (`none`) passes clicks & scrolls through even inside its own rect.
+        XCTAssertFalse(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [tooltip], at: CGPoint(x: 25, y: 30)))
+        XCTAssertFalse(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [tooltip], at: CGPoint(x: 300, y: 300)))
+
+        // Toast (`area`) routes clicks inside its rect to shell, leaving outside interactive.
+        XCTAssertTrue(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [toast], at: CGPoint(x: 100, y: 40)))
+        XCTAssertFalse(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [toast], at: CGPoint(x: 300, y: 300)))
+
+        // Menu (`window`) and modal route the entire window to shell.
+        XCTAssertTrue(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [menu], at: CGPoint(x: 5, y: 5)))
+        XCTAssertTrue(
+            OverlaySurface.shouldRouteToShell(
+                modal: true, overlays: [tooltip], at: CGPoint(x: 5, y: 5)))
+
+        // Overlap precedence: stricter input wins (`window` > `area` > `none`).
+        XCTAssertTrue(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [tooltip, toast], at: CGPoint(x: 60, y: 30)),
+            "Overlapping tooltip + toast must route inside toast rect")
+        XCTAssertFalse(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [tooltip, toast], at: CGPoint(x: 20, y: 30)),
+            "Tooltip-only part outside toast rect must still pass through")
+        XCTAssertTrue(
+            OverlaySurface.shouldRouteToShell(
+                modal: false, overlays: [tooltip, menu], at: CGPoint(x: 20, y: 30)),
+            "Overlapping tooltip + window menu must route to shell")
+    }
+
     private func ready(_ core: HostCore, _ lease: UUID) async throws {
         try await waitUntil(
             timeout: TestTimeouts.standard,

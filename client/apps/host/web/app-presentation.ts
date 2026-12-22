@@ -220,6 +220,15 @@ export function appPresentation(
     return stripped.replace(/<head(?:\s[^>]*)?>/i, (head) => head + prelude);
 }
 
+export function blocksAppSurfaces(
+    layout: Pick<WorkspaceLayout, "modal" | "overlays">,
+) {
+    return (
+        layout.modal ||
+        layout.overlays.some((overlay) => overlay.input === "window")
+    );
+}
+
 export function overlayClipPath(
     rect: WorkspaceRect | undefined,
     overlays: WorkspaceLayout["overlays"],
