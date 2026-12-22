@@ -225,6 +225,25 @@ final class WebViewTests: XCTestCase {
                     }
                     let surface = "getComputedStyle(document.querySelector('[data-drop-area=dock]'))"
                     let light = try await web.evaluateJavaScript("\(surface).backgroundColor") as? String
+                    let glassReady = """
+                        (() => {
+                            const dock = document.querySelector('[data-drop-area=dock]');
+                            const canvas = dock?.querySelector('[data-dock-liquid-glass]');
+                            return dock?.dataset.dockGlass === 'webgl'
+                                && dock?.dataset.dockAppearance === 'light'
+                                && canvas instanceof HTMLCanvasElement
+                                && canvas.width > 0
+                                && canvas.height > 0;
+                        })()
+                        """
+                    for _ in 0..<100 {
+                        if (try? await web.evaluateJavaScript(glassReady)) as? Bool == true { break }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    let isGlassReady = try await web.evaluateJavaScript(glassReady) as? Bool
+                    XCTAssertEqual(
+                        isGlassReady, true,
+                        "Dock Liquid Glass WebGL surface renders in light mode at \(width)")
                     _ = try await web.evaluateJavaScript(
                         """
                         snapshot.preferences = {...snapshot.preferences, appearance:'dark'};
@@ -232,11 +251,156 @@ final class WebViewTests: XCTestCase {
                         """)
                     let lightColor = try XCTUnwrap(light)
                     let isDark = "document.documentElement.dataset.theme === 'dark'"
-                    let changed = "\(isDark) && \(surface).backgroundColor !== '\(lightColor)'"
+                    let changed = """
+                        (() => {
+                            const dock = document.querySelector('[data-drop-area=dock]');
+                            const canvas = dock?.querySelector('[data-dock-liquid-glass]');
+                            if (!dock || !(\(isDark))) return false;
+                            return dock.dataset.dockGlass === 'webgl'
+                                && dock.dataset.dockAppearance === 'dark'
+                                && canvas instanceof HTMLCanvasElement
+                                && canvas.width > 0
+                                && canvas.height > 0
+                                || getComputedStyle(dock).backgroundColor !== '\(lightColor)';
+                        })()
+                        """
                     try await waitForWeb(
                         web, changed, description: "Dock surface adapts to dark workspace appearance")
                     let adapted = try await web.evaluateJavaScript(changed) as? Bool
                     XCTAssertEqual(adapted, true, "Dock surface follows the workspace appearance")
+                    if width >= 900 {
+                        // 1. Reduced transparency hides glass layer and restores solid surface.
+                        _ = try await web.evaluateJavaScript(
+                            "document.documentElement.dataset.reduceTransparency = 'true'")
+                        let reducedFallback = """
+                            (() => {
+                                const dock = document.querySelector('[data-drop-area=dock]');
+                                const canvas = dock?.querySelector('[data-dock-liquid-glass]');
+                                if (!dock || !canvas) return false;
+                                const cs = getComputedStyle(dock);
+                                const bf = cs.webkitBackdropFilter || cs.backdropFilter || 'none';
+                                return !dock.dataset.dockGlass
+                                    && getComputedStyle(canvas).display === 'none'
+                                    && cs.backgroundColor !== 'rgba(0, 0, 0, 0)'
+                                    && bf === 'none';
+                            })()
+                            """
+                        for _ in 0..<40 {
+                            if (try? await web.evaluateJavaScript(reducedFallback)) as? Bool == true { break }
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                        let reducedOk = try await web.evaluateJavaScript(reducedFallback) as? Bool
+                        XCTAssertEqual(
+                            reducedOk, true,
+                            "Reduced transparency hides Dock Liquid Glass canvas and restores solid surface")
+                        _ = try await web.evaluateJavaScript(
+                            "delete document.documentElement.dataset.reduceTransparency")
+                        let restoredWebGL = """
+                            (() => {
+                                const dock = document.querySelector('[data-drop-area=dock]');
+                                const canvas = dock?.querySelector('[data-dock-liquid-glass]');
+                                return dock?.dataset.dockGlass === 'webgl'
+                                    && canvas && getComputedStyle(canvas).display === 'block';
+                            })()
+                            """
+                        for _ in 0..<40 {
+                            if (try? await web.evaluateJavaScript(restoredWebGL)) as? Bool == true { break }
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                        let restoredAfterReduce = try await web.evaluateJavaScript(restoredWebGL) as? Bool
+                        XCTAssertEqual(
+                            restoredAfterReduce, true,
+                            "Dock Liquid Glass restores cleanly when reduced transparency turns off")
+
+                        // 2. WebGL context loss falls back to frosted CSS and recovers on context restore.
+                        let lostFallback =
+                            try await web.evaluateJavaScript(
+                                """
+                                (() => {
+                                    const dock = document.querySelector('[data-drop-area=dock]');
+                                    const canvas = dock?.querySelector('[data-dock-liquid-glass]');
+                                    if (!dock || !canvas) return false;
+                                    const evt = new Event('webglcontextlost', { cancelable: true });
+                                    canvas.dispatchEvent(evt);
+                                    const cs = getComputedStyle(dock);
+                                    return evt.defaultPrevented
+                                        && !dock.dataset.dockGlass
+                                        && getComputedStyle(canvas).display === 'none'
+                                        && cs.backgroundColor !== 'rgba(0, 0, 0, 0)';
+                                })()
+                                """) as? Bool
+                        XCTAssertEqual(
+                            lostFallback, true,
+                            "WebGL context loss clears glass marker and falls back to frosted CSS")
+                        _ = try await web.evaluateJavaScript(
+                            "document.querySelector('[data-dock-liquid-glass]')?.dispatchEvent(new Event('webglcontextrestored'))"
+                        )
+                        for _ in 0..<40 {
+                            if (try? await web.evaluateJavaScript(restoredWebGL)) as? Bool == true { break }
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                        let recoveredAfterLost = try await web.evaluateJavaScript(restoredWebGL) as? Bool
+                        XCTAssertEqual(
+                            recoveredAfterLost, true,
+                            "Dock Liquid Glass recovers cleanly on webglcontextrestored")
+
+                        // 3. WebGL unavailable (getContext('webgl') === null) degrades cleanly to frosted CSS without errors.
+                        let unavailableFallback =
+                            try await web.evaluateJavaScript(
+                                """
+                                (() => {
+                                    const orig = HTMLCanvasElement.prototype.getContext;
+                                    HTMLCanvasElement.prototype.getContext = function(type, ...args) {
+                                        if (type === 'webgl') return null;
+                                        return orig.call(this, type, ...args);
+                                    };
+                                    // Force Launchers unmount/remount by switching workspace mode apps -> desktop
+                                    window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail:{
+                                        ...snapshot,
+                                        workspace:{...snapshot.workspace, mode:'apps', panes:['agent'], recent:['agent']}
+                                    }}));
+                                    window.__restoreGetContext = () => { HTMLCanvasElement.prototype.getContext = orig; };
+                                    return true;
+                                })()
+                                """) as? Bool
+                        XCTAssertEqual(unavailableFallback, true)
+                        for _ in 0..<40 {
+                            if (try? await web.evaluateJavaScript(
+                                "document.querySelector('[data-drop-area=dock]') === null")) as? Bool == true
+                            {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                        _ = try await web.evaluateJavaScript(
+                            """
+                            window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail:{
+                                ...snapshot,
+                                preferences: {...snapshot.preferences, appearance:'dark'},
+                                workspace:{...snapshot.workspace, mode:'desktop', panes:[], recent:[]}
+                            }}))
+                            """)
+                        let noWebGLOk = """
+                            (() => {
+                                const dock = document.querySelector('[data-drop-area=dock]');
+                                const canvas = dock?.querySelector('[data-dock-liquid-glass]');
+                                if (!dock || !canvas) return false;
+                                const cs = getComputedStyle(dock);
+                                return !dock.dataset.dockGlass
+                                    && getComputedStyle(canvas).display === 'none'
+                                    && cs.backgroundColor !== 'rgba(0, 0, 0, 0)';
+                            })()
+                            """
+                        for _ in 0..<40 {
+                            if (try? await web.evaluateJavaScript(noWebGLOk)) as? Bool == true { break }
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                        let degradedCleanly = try await web.evaluateJavaScript(noWebGLOk) as? Bool
+                        _ = try await web.evaluateJavaScript("window.__restoreGetContext?.()")
+                        XCTAssertEqual(
+                            degradedCleanly, true,
+                            "Dock falls back cleanly to frosted CSS when WebGL is unavailable")
+                    }
                     let dockText =
                         try await web.evaluateJavaScript(
                             "document.querySelector('[data-drop-area=dock]')?.innerText.trim() ?? ''"

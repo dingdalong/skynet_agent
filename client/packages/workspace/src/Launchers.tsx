@@ -59,9 +59,13 @@ import {
     type PointerSample,
     type TierDockState,
 } from "./launcherLayout";
+import {
+    attachDockLiquidGlass,
+    type DockLiquidGlassHandle,
+} from "./dockLiquidGlass";
 import { formatServerHost } from "./presentation";
 import { useLauncherMotion } from "./useLauncherMotion";
-import { wallpaperBackgroundStyle } from "./wallpaper";
+import { wallpaperArtworkSrc, wallpaperBackgroundStyle } from "./wallpaper";
 import "./launcher.css";
 
 const launcherIconSize = 60 as const;
@@ -249,6 +253,37 @@ export function Launchers({
         tierLayout.dock,
     );
     const dockKey = layout.dock.join("\0");
+    const dockGlassRef = useRef<DockLiquidGlassHandle | null>(null);
+    const wallpaperSrc = wallpaperArtworkSrc(
+        preferences.wallpaper,
+        effectiveDark,
+    );
+
+    useLayoutEffect(() => {
+        if (embedded) return;
+        const rootEl = root.current;
+        const dockEl =
+            dockRowRef.current?.querySelector<HTMLElement>(
+                '[data-drop-area="dock"]',
+            ) ?? null;
+        if (!rootEl || !dockEl) return;
+        const handle = attachDockLiquidGlass(
+            rootEl,
+            dockEl,
+            wallpaperSrc,
+            effectiveDark,
+        );
+        dockGlassRef.current = handle;
+        return () => {
+            dockGlassRef.current = null;
+            handle.destroy();
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- initial attachment; subsequent updates flow through update()
+    }, [embedded]);
+
+    useEffect(() => {
+        dockGlassRef.current?.update(wallpaperSrc, effectiveDark);
+    }, [wallpaperSrc, effectiveDark, layoutTier, dockKey]);
 
     useLayoutEffect(() => {
         const switchedTier = prevTierRef.current !== layoutTier;

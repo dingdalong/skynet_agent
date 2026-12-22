@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest";
 import type { AppSummary, HostSnapshot, Workspace } from "@skynet/contracts";
+import {
+    computeDockGlassGeometry,
+    DOCK_GLASS_ACTIVE_PARAMS,
+    DOCK_GLASS_FRAGMENT_SHADER,
+    DOCK_GLASS_PARAM_KEYS,
+    DOCK_GLASS_SHADOW_PAD,
+    shouldDisableDockGlass,
+} from "../packages/workspace/src/dockLiquidGlass";
 import { visiblePanes } from "../packages/workspace/src/Workspace";
 import {
     canAcceptDrop,
@@ -1008,5 +1016,133 @@ describe("workspace presentation", () => {
 
         // Extreme flick clamps to 100ms minimum.
         expect(overviewDismissDurationMs(150, -4000)).toBe(100);
+    });
+
+    it("computes Dock Liquid Glass geometry accurately under centered, asymmetric safe-area, and multi-width layouts", () => {
+        // Centered 3-slot Dock on 1280x800 desktop
+        expect(
+            computeDockGlassGeometry(
+                { left: 0, top: 0, width: 1280, height: 800 },
+                { left: 516, top: 688, width: 248, height: 92 },
+                28,
+            ),
+        ).toEqual({
+            viewportW: 1280,
+            viewportH: 800,
+            pillX: 516,
+            pillY: 688,
+            pillW: 248,
+            pillH: 92,
+            radius: 28,
+            canvasOriginX: 516 - DOCK_GLASS_SHADOW_PAD,
+            canvasOriginY: 688 - DOCK_GLASS_SHADOW_PAD,
+            canvasW: 248 + DOCK_GLASS_SHADOW_PAD * 2,
+            canvasH: 92 + DOCK_GLASS_SHADOW_PAD * 2,
+        });
+
+        // Asymmetric landscape iPhone safe area shifts Dock right of viewport centerline without distortion
+        const shifted = computeDockGlassGeometry(
+            { left: 0, top: 0, width: 844, height: 390 },
+            { left: 320, top: 274, width: 248, height: 92 },
+            28,
+        );
+        expect(shifted?.pillX).toBe(320);
+        expect(shifted?.canvasOriginX).toBe(320 - DOCK_GLASS_SHADOW_PAD);
+
+        // Radius clamps safely to half the shorter edge on compact heights
+        expect(
+            computeDockGlassGeometry(
+                { left: 0, top: 0, width: 400, height: 600 },
+                { left: 160, top: 520, width: 80, height: 40 },
+                28,
+            )?.radius,
+        ).toBe(20);
+
+        // Zero-sized unlaid-out elements return null instead of NaN uniforms
+        expect(
+            computeDockGlassGeometry(
+                { left: 0, top: 0, width: 0, height: 800 },
+                { left: 0, top: 0, width: 248, height: 92 },
+            ),
+        ).toBeNull();
+    });
+
+    it("disables Dock Liquid Glass whenever reduced transparency or high contrast is active", () => {
+        expect(
+            shouldDisableDockGlass({
+                reducedTransparency: false,
+                highContrast: false,
+                dataReduceTransparency: false,
+            }),
+        ).toBe(false);
+        expect(
+            shouldDisableDockGlass({
+                reducedTransparency: true,
+                highContrast: false,
+                dataReduceTransparency: false,
+            }),
+        ).toBe(true);
+        expect(
+            shouldDisableDockGlass({
+                reducedTransparency: false,
+                highContrast: true,
+                dataReduceTransparency: false,
+            }),
+        ).toBe(true);
+        expect(
+            shouldDisableDockGlass({
+                reducedTransparency: false,
+                highContrast: false,
+                dataReduceTransparency: true,
+            }),
+        ).toBe(true);
+    });
+
+    it("guards Dock Liquid Glass GLSL against reverse smoothstep and unguarded pow undefined behavior", () => {
+        // Strip single-line comments before static audit.
+        const glsl = DOCK_GLASS_FRAGMENT_SHADER.replace(/\/\/[^\n]*/g, "");
+        // 1. Every numeric smoothstep(edge0, edge1, x) must satisfy edge0 < edge1 per GLSL ES 1.00 §8.3.
+        const smoothsteps = [
+            ...glsl.matchAll(
+                /\bsmoothstep\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,/g,
+            ),
+        ];
+        expect(smoothsteps.length).toBeGreaterThan(0);
+        for (const [call, rawA, rawB] of smoothsteps) {
+            const a = Number(rawA);
+            const b = Number(rawB);
+            expect(a, `Reverse smoothstep is GLSL ES UB: ${call}`).toBeLessThan(
+                b,
+            );
+        }
+        // 2. Built-in pow() may only appear inside safePow() where base > 1e-6 is guaranteed.
+        const withoutSafePow = glsl.replace(
+            /float\s+safePow\s*\([^)]*\)\s*\{[^}]*\}/,
+            "",
+        );
+        const rawPows = [...withoutSafePow.matchAll(/\bpow\s*\(/g)];
+        expect(
+            rawPows.length,
+            "All pow() calls must go through safePow() to avoid <=0 base UB",
+        ).toBe(0);
+    });
+
+    it("keeps Dock Liquid Glass active optical parameters finite and matched to shader uniforms", () => {
+        expect(DOCK_GLASS_PARAM_KEYS.length).toBe(
+            Object.keys(DOCK_GLASS_ACTIVE_PARAMS).length,
+        );
+        for (const key of DOCK_GLASS_PARAM_KEYS) {
+            expect(
+                Number.isFinite(DOCK_GLASS_ACTIVE_PARAMS[key]),
+                `Non-finite optical param: ${key}`,
+            ).toBe(true);
+            expect(
+                DOCK_GLASS_FRAGMENT_SHADER,
+                `Missing GLSL uniform u_${key}`,
+            ).toContain(`uniform float u_${key};`);
+        }
+        expect(DOCK_GLASS_ACTIVE_PARAMS.cornerExp).toBeGreaterThanOrEqual(2.0);
+        expect(DOCK_GLASS_ACTIVE_PARAMS.bevelW).toBeGreaterThan(0);
+        expect(DOCK_GLASS_ACTIVE_PARAMS.blurCore).toBeGreaterThan(0);
     });
 });

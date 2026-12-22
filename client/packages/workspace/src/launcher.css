@@ -40,6 +40,8 @@
 .astryx-card[data-drop-area="dock"] {
     /* Keep symmetrical 16px outer inset around Dock icons using JS-provided half-gap */
     --dock-inset: calc(var(--spacing-4) - var(--dock-slot-half-gap, 0px));
+    position: relative;
+    isolation: isolate;
     display: flex;
     justify-content: center;
     align-items: center;
@@ -47,6 +49,34 @@
     overflow: visible;
     background-color: var(--color-background-surface);
     border-radius: var(--radius-page);
+}
+
+.astryx-card[data-drop-area="dock"] > :not([data-dock-liquid-glass]) {
+    position: relative;
+    z-index: 1;
+}
+
+[data-dock-liquid-glass] {
+    position: absolute;
+    inset: -28px;
+    width: calc(100% + 56px);
+    height: calc(100% + 56px);
+    pointer-events: none;
+    z-index: 0;
+    display: block;
+}
+
+.astryx-card[data-drop-area="dock"][data-dock-glass="webgl"] {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+.astryx-card[data-drop-area="dock"][data-dock-glass="webgl"][data-dock-full="true"] {
+    box-shadow: inset 0 0 0 1.5px
+        var(--color-border-emphasized, var(--color-border));
 }
 
 .astryx-card[data-drop-area="dock"][data-dock-full="true"] {
@@ -94,6 +124,19 @@
             var(--shadow-med);
     }
 
+    .astryx-card[data-drop-area="dock"][data-dock-glass="webgl"] {
+        background-color: transparent;
+        background-image: none;
+        box-shadow: none;
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    .astryx-card[data-drop-area="dock"][data-dock-glass="webgl"][data-dock-full="true"] {
+        box-shadow: inset 0 0 0 1.5px
+            var(--color-border-emphasized, var(--color-border));
+    }
+
     .skynet-overview-scrim {
         background-color: color-mix(
             in oklab,
@@ -127,8 +170,27 @@
         color-mix(in oklab, var(--color-on-light) 45%, transparent);
 }
 
+:root[data-reduce-transparency="true"] [data-dock-liquid-glass] {
+    display: none !important;
+}
+
+:root[data-reduce-transparency="true"] .astryx-card[data-drop-area="dock"],
+:root[data-reduce-transparency="true"]
+    .astryx-card[data-drop-area="dock"][data-dock-glass="webgl"] {
+    background-color: var(--color-background-surface);
+    background-image: none;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
 @media (prefers-reduced-transparency: reduce) {
-    .astryx-card[data-drop-area="dock"] {
+    [data-dock-liquid-glass] {
+        display: none !important;
+    }
+
+    .astryx-card[data-drop-area="dock"],
+    .astryx-card[data-drop-area="dock"][data-dock-glass="webgl"] {
         background-color: var(--color-background-surface);
         background-image: none;
         box-shadow: none;
@@ -144,7 +206,12 @@
 }
 
 @media (prefers-contrast: more) {
-    .astryx-card[data-drop-area="dock"] {
+    [data-dock-liquid-glass] {
+        display: none !important;
+    }
+
+    .astryx-card[data-drop-area="dock"],
+    .astryx-card[data-drop-area="dock"][data-dock-glass="webgl"] {
         background-color: var(--color-background-surface);
         background-image: none;
         box-shadow: none;
