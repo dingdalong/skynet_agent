@@ -294,6 +294,8 @@ await browserTest(async ({ url, context, page }) => {
     await echoService
         .getByRole("button", { name: "查看 Echo 详情", exact: true })
         .click();
+    await testScopeBtn.waitFor({ timeout: 15_000 });
+    await testScopeBtn.click();
     await ac.getByRole("button", { name: "清理测试槽", exact: true }).click();
     await ac
         .getByRole("alertdialog")
