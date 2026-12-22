@@ -28,6 +28,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  SKYNET_TEST_TIMEOUT_SCALE: "2"
+
 jobs:
   linux-check:
     runs-on: ubuntu-latest

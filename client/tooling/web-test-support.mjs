@@ -1,7 +1,36 @@
 import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright-core";
 
+export function parseTimeoutScale(raw = process.env.SKYNET_TEST_TIMEOUT_SCALE) {
+    if (raw === undefined) return 1;
+    const trimmed = String(raw).trim();
+    if (trimmed === "") return 1;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 5) {
+        throw Error(
+            `无效的 SKYNET_TEST_TIMEOUT_SCALE=${JSON.stringify(raw)}（需为 1 到 5 之间的数字）`,
+        );
+    }
+    return parsed;
+}
+
+export const TEST_TIMEOUT_SCALE = parseTimeoutScale();
+export const TEST_TIMEOUTS = Object.freeze({
+    ui: Math.round(15_000 * TEST_TIMEOUT_SCALE),
+    sync: Math.round(30_000 * TEST_TIMEOUT_SCALE),
+    rollout: Math.round(90_000 * TEST_TIMEOUT_SCALE),
+    liveModel: Math.round(180_000 * TEST_TIMEOUT_SCALE),
+});
+
+let loggedTimeoutScale = false;
+export function logTimeoutScaleOnce() {
+    if (loggedTimeoutScale) return;
+    loggedTimeoutScale = true;
+    console.log(`[test-timeout] scale=${TEST_TIMEOUT_SCALE}`);
+}
+
 export async function browserTest(run) {
+    logTimeoutScaleOnce();
     const url = process.env.SKYNET_WEB_ADDRESS;
     if (!url || new URL(url).hostname !== "127.0.0.1")
         throw Error("请提供被测 Web 回环地址");
@@ -14,15 +43,22 @@ export async function browserTest(run) {
         const context = await browser.newContext({
             viewport: { width: 1360, height: 950 },
         });
+        context.setDefaultTimeout(TEST_TIMEOUTS.sync);
         await context.addInitScript(() => {
             if (window === parent) return;
             window.addEventListener("skynet:message", (event) => {
-                if (event.detail?.kind === "snapshot")
+                if (event.detail?.kind === "snapshot") {
                     window.__webTestSnapshot = event.detail.value;
+                    window.dispatchEvent(
+                        new CustomEvent("skynet:test-snapshot", {
+                            detail: event.detail.value,
+                        }),
+                    );
+                }
             });
         });
         const page = await context.newPage();
-        page.setDefaultTimeout(15_000);
+        page.setDefaultTimeout(TEST_TIMEOUTS.ui);
         await run({ url, artifacts, browser, context, page });
     } finally {
         await browser.close();

@@ -43,6 +43,13 @@ const child = spawn(
             SKYNET_TEST_GATEWAY_ALT: `http://127.0.0.1:${altGateway.port}`,
             TEST_RUNNER_SKYNET_TEST_GATEWAY: `http://127.0.0.1:${gateway.port}`,
             SKYNET_TEST_AGENT_RUNTIME: agentRuntime,
+            ...(process.env.SKYNET_TEST_TIMEOUT_SCALE !== undefined &&
+            process.env.SKYNET_TEST_TIMEOUT_SCALE !== ""
+                ? {
+                      TEST_RUNNER_SKYNET_TEST_TIMEOUT_SCALE:
+                          process.env.SKYNET_TEST_TIMEOUT_SCALE,
+                  }
+                : {}),
         },
         stdio: "inherit",
     },

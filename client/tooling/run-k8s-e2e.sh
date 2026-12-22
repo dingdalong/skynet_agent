@@ -18,6 +18,7 @@ exec docker run --name "$runner" -e "SKYNET_E2E_RUNNER=$runner" --rm --init --ne
     --user "$(id -u):$(id -g)" --group-add "$socket_gid" \
     -e HOME=/tmp -e "SKYNET_E2E_REPOSITORY=$repository" \
     -e SKYNET_TEST_ADMIN_USERNAME -e SKYNET_TEST_USERNAME \
+    -e SKYNET_TEST_TIMEOUT_SCALE \
     -e KUBECONFIG=/tmp/kubeconfig \
     -e "KUBE_CONTEXT=${KUBE_CONTEXT:-}" \
     -e "BUILD_PROXY=${resolved_build_proxy:-off}" \

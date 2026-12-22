@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		2AEE5E8D73440E2DE2031371 /* EmbeddedRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18B7AA3F66C3EC732EDA4ED9 /* EmbeddedRuntimeTests.swift */; };
+		7A1100000000000000000002 /* TestWaiters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1100000000000000000001 /* TestWaiters.swift */; };
 		3F9D01C0E5C9810761A0D931 /* HostApplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18241E2725CF1B4870A71F41 /* HostApplication.swift */; };
 		5B777C8A6E62FBC85AE0802F /* AppSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = F75751119864FBF025218EE5 /* AppSurface.swift */; };
 		7814248F0818E37404BFF87C /* MobileHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 507C74B5778D071CD30964F9 /* MobileHostTests.swift */; };
@@ -33,6 +34,7 @@
 		157AB2E3690DC0A941627272 /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		18241E2725CF1B4870A71F41 /* HostApplication.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = HostApplication.swift; sourceTree = "<group>"; };
 		18B7AA3F66C3EC732EDA4ED9 /* EmbeddedRuntimeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = EmbeddedRuntimeTests.swift; path = ../../../../native/apple/Tests/SkynetHostCoreTests/EmbeddedRuntimeTests.swift; sourceTree = "<group>"; };
+		7A1100000000000000000001 /* TestWaiters.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TestWaiters.swift; path = ../../../../native/apple/Tests/SkynetHostCoreTests/TestWaiters.swift; sourceTree = "<group>"; };
 		40D1834638B0A1E42EC176E2 /* WorkspaceHost.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceHost.swift; sourceTree = "<group>"; };
 		507C74B5778D071CD30964F9 /* MobileHostTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MobileHostTests.swift; sourceTree = "<group>"; };
 		5D5BAF29A459520D4FA4B391 /* Skynet Agent.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Skynet Agent.app"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -106,6 +108,7 @@
 			children = (
 				507C74B5778D071CD30964F9 /* MobileHostTests.swift */,
 				18B7AA3F66C3EC732EDA4ED9 /* EmbeddedRuntimeTests.swift */,
+				7A1100000000000000000001 /* TestWaiters.swift */,
 			);
 			path = SkynetHostTests;
 			sourceTree = "<group>";
@@ -251,6 +254,7 @@
 			files = (
 				7814248F0818E37404BFF87C /* MobileHostTests.swift in Sources */,
 				2AEE5E8D73440E2DE2031371 /* EmbeddedRuntimeTests.swift in Sources */,
+				7A1100000000000000000002 /* TestWaiters.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

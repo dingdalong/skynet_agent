@@ -3110,10 +3110,33 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 `SKYNET_TEST_USERNAME=${adminUsername}`,
                 "-e",
                 `SKYNET_TEST_PASSWORD=${fixturePassword}`,
+                ...(process.env.SKYNET_TEST_TIMEOUT_SCALE !== undefined &&
+                process.env.SKYNET_TEST_TIMEOUT_SCALE !== ""
+                    ? [
+                          "-e",
+                          `SKYNET_TEST_TIMEOUT_SCALE=${process.env.SKYNET_TEST_TIMEOUT_SCALE}`,
+                      ]
+                    : []),
                 "skynet-agent-web-test:local",
                 "node",
                 "tooling/web-echo-e2e.mjs",
             );
+            const timeoutLogLine = browserRun.stdout
+                .split(/\r?\n/)
+                .find((line) => line.startsWith("[test-timeout] "));
+            if (timeoutLogLine) {
+                console.log(timeoutLogLine);
+            }
+            if (process.env.SKYNET_TEST_TIMEOUT_SCALE?.trim()) {
+                const expectedScale = Number(
+                    process.env.SKYNET_TEST_TIMEOUT_SCALE.trim(),
+                );
+                assert.equal(
+                    timeoutLogLine,
+                    `[test-timeout] scale=${expectedScale}`,
+                    `web-echo-e2e 未应用预期超时倍率: ${browserRun.stdout}`,
+                );
+            }
             assert.ok(
                 browserRun.stdout.includes(
                     "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、测试子域隔离、卸载与重装全部通过",

@@ -9,6 +9,10 @@ import XCTest
 /// mouse/keyboard events; actual Simulator acceptance is a separate step.
 @MainActor
 final class MobileHostTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        TestTimeouts.ensureInitialized()
+    }
     private func login(_ core: HostCore) async throws {
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         _ = try? await workspace(core, "logout")

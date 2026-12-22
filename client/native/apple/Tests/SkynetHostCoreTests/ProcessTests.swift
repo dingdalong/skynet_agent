@@ -13,6 +13,7 @@ final class ProcessTests: XCTestCase {
     var runtime: URL!
 
     override func setUpWithError() throws {
+        TestTimeouts.ensureInitialized()
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "skynet-\(UUID().uuidString)")
         builtins = directory.appendingPathComponent("builtins")

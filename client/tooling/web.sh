@@ -27,6 +27,7 @@ run_browser() {
     docker run --rm --init --network host --ipc host --user "$(id -u):$(id -g)" \
         -e HOME=/tmp -e SKYNET_TEST_USERNAME -e SKYNET_TEST_PASSWORD \
         -e SKYNET_WEB_ADDRESS -e SKYNET_WEB_GATEWAY_PORT \
+        -e SKYNET_TEST_TIMEOUT_SCALE \
         "$@" \
         --mount "type=bind,src=$artifacts,dst=/artifacts" \
         "$test_image" node "tooling/$script"
