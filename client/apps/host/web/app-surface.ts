@@ -257,7 +257,7 @@ export class AppSurface {
                 this.#loading = undefined;
                 if (id === this.#id && !this.#ready)
                     this.output.error("应用界面未能就绪，请重载");
-            }, 10_000);
+            }, 20_000);
         }
     }
 

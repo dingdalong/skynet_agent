@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+    RECOVERABLE_SURFACE_TIMEOUT_TITLE,
     TEST_TIMEOUTS,
     agentDocument,
     login,
@@ -160,5 +161,132 @@ export async function verifyReleaseLimits(context, url, origin, watch) {
         await context.clearCookies();
         await context.unroute(browserRoot + "runtime.js");
         await context.unroute(browserRoot + "manifest.json");
+    }
+
+    // 真实 Chromium 验证 Web AppSurface 首屏 20s 超时与放行入口 JS 后的迟到自动恢复：
+    // 严格在登录完成（内置资源校验结束）后才注册路由，且仅暂扣首个 resourceType === "script" 请求。
+    const settingsAssetPattern =
+        origin + "/builtins/settings.skapp/ui/assets/*.js";
+    let heldRoute = null;
+    let routeHandled = false;
+    let resolveHeld;
+    const heldReady = new Promise((resolve) => {
+        resolveHeld = resolve;
+    });
+    const releaseHeldRoute = async () => {
+        if (!heldRoute) return;
+        const route = heldRoute;
+        heldRoute = null;
+        await route.continue().catch(() => {});
+    };
+    const firstRenderPage = await context.newPage();
+    try {
+        await login(
+            firstRenderPage,
+            url,
+            "first-render-timeout",
+            "native-fixture-password",
+        );
+        await context.route(settingsAssetPattern, async (route) => {
+            if (!routeHandled && route.request().resourceType() === "script") {
+                routeHandled = true;
+                heldRoute = route;
+                resolveHeld();
+                return;
+            }
+            await route.continue();
+        });
+
+        await firstRenderPage
+            .getByRole("button", { name: "设置", exact: true })
+            .first()
+            .click();
+        const started = Date.now();
+        let heldTimer;
+        try {
+            await Promise.race([
+                heldReady,
+                new Promise((_, reject) => {
+                    heldTimer = setTimeout(
+                        () => reject(Error("未拦截到设置应用入口 script 请求")),
+                        TEST_TIMEOUTS.ui,
+                    );
+                }),
+            ]);
+        } finally {
+            clearTimeout(heldTimer);
+        }
+
+        const settingsSlot = firstRenderPage.locator(
+            '[data-app-slot="settings"]',
+        );
+        const timeoutPrompt = settingsSlot.getByText(
+            RECOVERABLE_SURFACE_TIMEOUT_TITLE,
+            { exact: true },
+        );
+        const settingsHeading = firstRenderPage
+            .frameLocator('iframe[title="设置"]')
+            .getByRole("heading", { name: "外观与显示", exact: true });
+
+        let waitSettled = false;
+        let waitError = null;
+        const recoveryWait = waitOrSurfaceError(
+            firstRenderPage,
+            "settings",
+            settingsHeading.waitFor({ timeout: TEST_TIMEOUTS.sync }),
+            "设置页 20s 首屏超时后迟到自动恢复",
+            { timeout: TEST_TIMEOUTS.sync },
+        ).then(
+            () => {
+                waitSettled = true;
+            },
+            (error) => {
+                waitSettled = true;
+                waitError = error;
+            },
+        );
+
+        // 1) 负向观测窗口：越过旧 10s 阈值满 11s 时不得提前报首屏超时。
+        const waitTo11s = Math.max(0, 11_000 - (Date.now() - started));
+        if (waitTo11s > 0) {
+            await new Promise((resolve) => setTimeout(resolve, waitTo11s));
+        }
+        assert.equal(
+            await timeoutPrompt.count(),
+            0,
+            "满 11s 时不应触发 20s 首屏超时提示",
+        );
+        assert.equal(waitSettled, false, "11s 时等待器不应提前结束");
+
+        // 2) 业务首屏超时固定为 20s（不乘测试倍率）：出现提示时耗时须 >= 19s，且 waitOrSurfaceError 不得误速断。
+        await timeoutPrompt.waitFor({ timeout: TEST_TIMEOUTS.ui });
+        const timeoutElapsed = Date.now() - started;
+        assert(
+            timeoutElapsed >= 19_000,
+            `Web 首屏超时不应早于 19s，实际耗时 ${timeoutElapsed}ms`,
+        );
+        // 负向观测窗口：跨过至少一个 waitOrSurfaceError 轮询周期，确认可恢复首屏超时不会触发速断。
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        assert.equal(
+            waitSettled,
+            false,
+            `可恢复首屏超时不应触发速断：${waitError}`,
+        );
+
+        // 3) 放行暂扣的入口 JS，验证迟到 view.ready 自动清错并正常呈现设置页。
+        await releaseHeldRoute();
+        await recoveryWait;
+        if (waitError) throw waitError;
+        assert.equal(
+            await timeoutPrompt.count(),
+            0,
+            "设置页迟到就绪后首屏超时提示应自动消失",
+        );
+        assert.equal(await settingsHeading.isVisible(), true);
+    } finally {
+        await releaseHeldRoute();
+        await context.unroute(settingsAssetPattern).catch(() => {});
+        await firstRenderPage.close();
+        await context.clearCookies();
     }
 }
