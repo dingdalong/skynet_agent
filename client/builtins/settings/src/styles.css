@@ -1,0 +1,11 @@
+/* Settings wallpaper selection: Apple-blue macOS 27 selection ring without heavy black border */
+.skynet-wallpaper-card[data-selected="true"] {
+    border-color: var(--color-info);
+    --_card-ring: inset 0 0 0 2px var(--color-info);
+}
+
+@media (prefers-contrast: more) {
+    .skynet-wallpaper-card[data-selected="true"] {
+        --_card-ring: inset 0 0 0 2.5px var(--color-info);
+    }
+}

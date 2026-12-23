@@ -569,7 +569,13 @@ export function UserPermissionsPage({
                                 <Heading level={1}>编辑权限</Heading>
                             </VStack>
 
-                            <HStack gap={3} vAlign="center" width="100%">
+                            <HStack
+                                data-macos-group="true"
+                                padding={4}
+                                gap={3}
+                                vAlign="center"
+                                width="100%"
+                            >
                                 <Avatar
                                     name={baseline.username}
                                     size={40}
@@ -601,133 +607,160 @@ export function UserPermissionsPage({
                             {alertBanner}
 
                             <FormLayout>
-                                <VStack gap={3} width="100%">
+                                <VStack gap={2} width="100%">
                                     <Heading
+                                        data-macos-section-label="true"
                                         level={3}
                                         accessibilityLevel={2}
                                         weight="semibold"
                                     >
                                         系统角色
                                     </Heading>
-                                    {canEditRole ? (
-                                        <VStack gap={2} width="100%">
-                                            <RadioList
-                                                label="系统角色"
-                                                isLabelHidden
-                                                value={draftRole}
-                                                isDisabled={
-                                                    saving || reconciling
-                                                }
-                                                width="100%"
-                                                controlStyle={{
-                                                    gap: "var(--spacing-3)",
-                                                }}
-                                                onChange={(value) =>
-                                                    setDraftRole(
-                                                        value as SystemRole,
-                                                    )
-                                                }
-                                            >
-                                                {SYSTEM_ROLE_OPTIONS.map(
-                                                    (
-                                                        { value, label },
-                                                        index,
-                                                    ) => (
-                                                        <Fragment key={value}>
-                                                            {index > 0 && (
-                                                                <Divider />
-                                                            )}
-                                                            <RadioListItem
-                                                                value={value}
-                                                                label={label}
-                                                            />
-                                                        </Fragment>
-                                                    ),
+                                    <VStack
+                                        data-macos-group="true"
+                                        padding={4}
+                                        gap={2}
+                                        width="100%"
+                                    >
+                                        {canEditRole ? (
+                                            <VStack gap={2} width="100%">
+                                                <RadioList
+                                                    label="系统角色"
+                                                    isLabelHidden
+                                                    value={draftRole}
+                                                    isDisabled={
+                                                        saving || reconciling
+                                                    }
+                                                    width="100%"
+                                                    controlStyle={{
+                                                        gap: "var(--spacing-3)",
+                                                    }}
+                                                    onChange={(value) =>
+                                                        setDraftRole(
+                                                            value as SystemRole,
+                                                        )
+                                                    }
+                                                >
+                                                    {SYSTEM_ROLE_OPTIONS.map(
+                                                        (
+                                                            { value, label },
+                                                            index,
+                                                        ) => (
+                                                            <Fragment
+                                                                key={value}
+                                                            >
+                                                                {index > 0 && (
+                                                                    <Divider />
+                                                                )}
+                                                                <RadioListItem
+                                                                    value={
+                                                                        value
+                                                                    }
+                                                                    label={
+                                                                        label
+                                                                    }
+                                                                />
+                                                            </Fragment>
+                                                        ),
+                                                    )}
+                                                </RadioList>
+                                                {roleConsequence && (
+                                                    <Text color="secondary">
+                                                        {roleConsequence}
+                                                    </Text>
                                                 )}
-                                            </RadioList>
-                                            {roleConsequence && (
-                                                <Text color="secondary">
-                                                    {roleConsequence}
-                                                </Text>
-                                            )}
-                                        </VStack>
-                                    ) : (
-                                        <Text color="secondary">
-                                            {roleLabel(baseline.system_role)}
-                                            （仅超级管理员可修改系统角色）
-                                        </Text>
-                                    )}
+                                            </VStack>
+                                        ) : (
+                                            <Text color="secondary">
+                                                {roleLabel(
+                                                    baseline.system_role,
+                                                )}
+                                                （仅超级管理员可修改系统角色）
+                                            </Text>
+                                        )}
+                                    </VStack>
                                 </VStack>
 
                                 <VStack
-                                    gap={3}
+                                    gap={2}
                                     paddingBlockStart={2}
                                     width="100%"
                                 >
                                     <Heading
+                                        data-macos-section-label="true"
                                         level={3}
                                         accessibilityLevel={2}
                                         weight="semibold"
                                     >
                                         应用管理权限
                                     </Heading>
-                                    {effectiveRole === "super_admin" ? (
-                                        <Text
-                                            color="secondary"
-                                            data-super-admin-note="true"
-                                        >
-                                            超级管理员拥有所有应用的管理权限。
-                                        </Text>
-                                    ) : (
-                                        <VStack
-                                            role="group"
-                                            aria-label="应用管理权限"
-                                            gap={3}
-                                            width="100%"
-                                            data-app-permissions-group="true"
-                                        >
-                                            {applications.map(
-                                                (entry, index) => {
-                                                    const duplicateName =
-                                                        (appNameCounts.get(
-                                                            entry.name,
-                                                        ) ?? 0) > 1 &&
-                                                        entry.name !== entry.id;
-                                                    const label = duplicateName
-                                                        ? `${entry.name}（${entry.id}）`
-                                                        : entry.name;
-                                                    return (
-                                                        <Fragment
-                                                            key={entry.id}
-                                                        >
-                                                            {index > 0 && (
-                                                                <Divider />
-                                                            )}
-                                                            <CheckboxInput
-                                                                label={label}
-                                                                value={draftAppIds.includes(
-                                                                    entry.id,
+                                    <VStack
+                                        data-macos-group="true"
+                                        padding={4}
+                                        width="100%"
+                                    >
+                                        {effectiveRole === "super_admin" ? (
+                                            <Text
+                                                color="secondary"
+                                                data-super-admin-note="true"
+                                            >
+                                                超级管理员拥有所有应用的管理权限。
+                                            </Text>
+                                        ) : (
+                                            <VStack
+                                                role="group"
+                                                aria-label="应用管理权限"
+                                                gap={3}
+                                                width="100%"
+                                                data-app-permissions-group="true"
+                                            >
+                                                {applications.map(
+                                                    (entry, index) => {
+                                                        const duplicateName =
+                                                            (appNameCounts.get(
+                                                                entry.name,
+                                                            ) ?? 0) > 1 &&
+                                                            entry.name !==
+                                                                entry.id;
+                                                        const label =
+                                                            duplicateName
+                                                                ? `${entry.name}（${entry.id}）`
+                                                                : entry.name;
+                                                        return (
+                                                            <Fragment
+                                                                key={entry.id}
+                                                            >
+                                                                {index > 0 && (
+                                                                    <Divider />
                                                                 )}
-                                                                isDisabled={
-                                                                    saving ||
-                                                                    reconciling
-                                                                }
-                                                                onChange={(
-                                                                    checked,
-                                                                ) =>
-                                                                    toggleAppPermission(
+                                                                <CheckboxInput
+                                                                    label={
+                                                                        label
+                                                                    }
+                                                                    value={draftAppIds.includes(
                                                                         entry.id,
-                                                                        checked ===
-                                                                            true,
-                                                                    )
-                                                                }
-                                                            />
-                                                        </Fragment>
-                                                    );
-                                                },
-                                            )}
-                                        </VStack>
-                                    )}
+                                                                    )}
+                                                                    isDisabled={
+                                                                        saving ||
+                                                                        reconciling
+                                                                    }
+                                                                    onChange={(
+                                                                        checked,
+                                                                    ) =>
+                                                                        toggleAppPermission(
+                                                                            entry.id,
+                                                                            checked ===
+                                                                                true,
+                                                                        )
+                                                                    }
+                                                                />
+                                                            </Fragment>
+                                                        );
+                                                    },
+                                                )}
+                                            </VStack>
+                                        )}
+                                    </VStack>
                                 </VStack>
                             </FormLayout>
 

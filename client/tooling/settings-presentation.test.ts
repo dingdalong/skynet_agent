@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { AppSummary, HostCapabilities } from "@skynet/contracts";
 import {
@@ -502,5 +503,30 @@ describe("settings presentation helpers", () => {
         expect(formatPermissionsConflictDescription("权限已被他人更新")).toBe(
             "请先加载最新权限后再核对保存。",
         );
+    });
+
+    it("shares elevated AppShell navigation and macOS 27 grouped surfaces across Settings and App Center", () => {
+        const settingsView = readFileSync(
+            new URL("../builtins/settings/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+        const appCenterView = readFileSync(
+            new URL("../builtins/app-center/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+        const settingsCss = readFileSync(
+            new URL("../builtins/settings/src/styles.css", import.meta.url),
+            "utf8",
+        ).replace(/\/\*[\s\S]*?\*\//g, "");
+
+        expect(settingsView).toContain('variant="elevated"');
+        expect(appCenterView).toContain('variant="elevated"');
+        expect(settingsCss).toContain(
+            '.skynet-wallpaper-card[data-selected="true"]',
+        );
+        expect(settingsCss).toContain("var(--color-info)");
+        expect(settingsCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(settingsCss).not.toContain("!important");
+        expect(settingsCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
     });
 });

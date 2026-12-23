@@ -12,7 +12,6 @@ import {
     ListItem,
     MetadataList,
     MetadataListItem,
-    Section,
     StackItem,
     Text,
     Token,
@@ -213,64 +212,62 @@ export function AppPage({
                 <Token label={service} />
                 <Token label={source} />
             </HStack>
-            <Section padding={4}>
-                <VStack gap={3}>
-                    <Heading level={3}>权限与隐私</Heading>
-                    {permissions.length ? (
-                        <List
-                            aria-label="应用权限"
-                            density="compact"
-                            edge="flush"
-                            hasDividers
-                        >
-                            {permissions.map((permission) => (
-                                <ListItem
-                                    key={permission}
-                                    label={permissionLabel(permission)}
-                                    description={
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                            data-selectable="true"
-                                            style={{ overflowWrap: "anywhere" }}
-                                        >
-                                            {permission}
-                                        </Text>
-                                    }
-                                />
-                            ))}
-                        </List>
-                    ) : (
-                        <Text color="secondary">没有声明权限</Text>
-                    )}
-                    <Heading level={4}>网络来源</Heading>
-                    {origins.length ? (
-                        <List
-                            aria-label="网络来源"
-                            density="compact"
-                            edge="flush"
-                            hasDividers
-                        >
-                            {origins.map((origin) => (
-                                <ListItem
-                                    key={origin}
-                                    label={
-                                        <Text
-                                            type="code"
-                                            data-selectable="true"
-                                            style={{ overflowWrap: "anywhere" }}
-                                        >
-                                            {origin}
-                                        </Text>
-                                    }
-                                />
-                            ))}
-                        </List>
-                    ) : (
-                        <Text color="secondary">没有声明网络来源</Text>
-                    )}
-                </VStack>
-            </Section>
+            <VStack data-macos-group="true" padding={4} gap={3} width="100%">
+                <Heading level={3}>权限与隐私</Heading>
+                {permissions.length ? (
+                    <List
+                        aria-label="应用权限"
+                        density="compact"
+                        edge="flush"
+                        hasDividers
+                    >
+                        {permissions.map((permission) => (
+                            <ListItem
+                                key={permission}
+                                label={permissionLabel(permission)}
+                                description={
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        data-selectable="true"
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
+                                        {permission}
+                                    </Text>
+                                }
+                            />
+                        ))}
+                    </List>
+                ) : (
+                    <Text color="secondary">没有声明权限</Text>
+                )}
+                <Heading level={4}>网络来源</Heading>
+                {origins.length ? (
+                    <List
+                        aria-label="网络来源"
+                        density="compact"
+                        edge="flush"
+                        hasDividers
+                    >
+                        {origins.map((origin) => (
+                            <ListItem
+                                key={origin}
+                                label={
+                                    <Text
+                                        type="code"
+                                        data-selectable="true"
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
+                                        {origin}
+                                    </Text>
+                                }
+                            />
+                        ))}
+                    </List>
+                ) : (
+                    <Text color="secondary">没有声明网络来源</Text>
+                )}
+            </VStack>
             <MetadataList title="信息" data-selectable="true">
                 <MetadataListItem label="应用标识">
                     <Text type="code" style={{ overflowWrap: "anywhere" }}>

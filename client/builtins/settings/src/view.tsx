@@ -30,6 +30,7 @@ import { UserManagementSection } from "./UserManagementSection";
 import { sectionMeta } from "./presentation";
 import type { Section, State } from "./runtime";
 import "../../../packages/tokens/theme.css";
+import "./styles.css";
 
 function LoadingSkeleton() {
     return (
@@ -170,7 +171,7 @@ function Settings() {
     return (
         <>
             <AppShell
-                variant="section"
+                variant="elevated"
                 height="fill"
                 style={iosPlatform ? { height: "100%" } : undefined}
                 mobileNav={{ breakpoint: "none" }}
@@ -212,7 +213,12 @@ function Settings() {
                         height="fill"
                         contentWidth="48rem"
                         header={
-                            <LayoutHeader hasDivider padding={wide ? 5 : 4}>
+                            <LayoutHeader
+                                padding={wide ? 5 : 4}
+                                style={{
+                                    paddingBlockEnd: "var(--spacing-1)",
+                                }}
+                            >
                                 <HStack
                                     hAlign="between"
                                     vAlign="center"
@@ -229,7 +235,10 @@ function Settings() {
                             <LayoutContent
                                 isScrollable
                                 padding={wide ? 5 : 4}
-                                style={{ overscrollBehavior: "contain" }}
+                                style={{
+                                    paddingBlockStart: "var(--spacing-3)",
+                                    overscrollBehavior: "contain",
+                                }}
                             >
                                 <VStack
                                     as="section"

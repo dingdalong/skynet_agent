@@ -3,7 +3,6 @@ import {
     Badge,
     Banner,
     Button,
-    Card,
     Center,
     Divider,
     EmptyState,
@@ -231,95 +230,84 @@ export function About({
     );
 
     return (
-        <VStack gap={4} width="100%">
-            <Card padding={4} width="100%">
-                <VStack gap={3}>
-                    <HStack
-                        hAlign="between"
-                        vAlign="center"
-                        gap={3}
-                        wrap="wrap"
-                    >
-                        <HStack gap={2} vAlign="center" wrap="wrap">
-                            <Heading level={2}>Skynet Agent</Heading>
-                            <Text
-                                color="secondary"
-                                hasTabularNumbers
-                                data-selectable="true"
-                            >
-                                {clientVersion}
+        <VStack gap={5} width="100%">
+            <VStack data-macos-group="true" padding={4} gap={3} width="100%">
+                <HStack hAlign="between" vAlign="center" gap={3} wrap="wrap">
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                        <Heading level={2}>Skynet Agent</Heading>
+                        <Text
+                            color="secondary"
+                            hasTabularNumbers
+                            data-selectable="true"
+                        >
+                            {clientVersion}
+                        </Text>
+                    </HStack>
+                    <HStack gap={1} vAlign="center">
+                        <IconButton
+                            label="刷新版本"
+                            tooltip="刷新版本"
+                            variant="ghost"
+                            size="sm"
+                            icon={
+                                <Icon
+                                    icon={ArrowPathIcon}
+                                    size="sm"
+                                    className={
+                                        loading ? "skynet-spin" : undefined
+                                    }
+                                />
+                            }
+                            isDisabled={loading}
+                            onClick={() =>
+                                setLocalRefresh((value) => value + 1)
+                            }
+                        />
+                        <IconButton
+                            label={isCopied ? "已复制信息" : "复制诊断信息"}
+                            tooltip={isCopied ? "已复制信息" : "复制诊断信息"}
+                            variant="secondary"
+                            size="sm"
+                            icon={
+                                <Icon
+                                    icon={
+                                        isCopied
+                                            ? CheckIcon
+                                            : ClipboardDocumentIcon
+                                    }
+                                    size="sm"
+                                    color={isCopied ? "success" : undefined}
+                                    className={
+                                        isCopied ? "skynet-pop" : undefined
+                                    }
+                                />
+                            }
+                            onClick={() => void handleCopyDiagnostics()}
+                        />
+                    </HStack>
+                </HStack>
+
+                <Divider />
+
+                <MetadataList data-selectable="true">
+                    <MetadataListItem label="Gateway">
+                        <HStack gap={1.5} vAlign="center">
+                            <StatusDot
+                                variant={
+                                    hasGatewayVersion ? "success" : "neutral"
+                                }
+                                label={gatewayVersion}
+                            />
+                            <Text type="body" hasTabularNumbers>
+                                {gatewayVersion}
                             </Text>
                         </HStack>
-                        <HStack gap={1} vAlign="center">
-                            <IconButton
-                                label="刷新版本"
-                                tooltip="刷新版本"
-                                variant="ghost"
-                                size="sm"
-                                icon={
-                                    <Icon
-                                        icon={ArrowPathIcon}
-                                        size="sm"
-                                        className={
-                                            loading ? "skynet-spin" : undefined
-                                        }
-                                    />
-                                }
-                                isDisabled={loading}
-                                onClick={() =>
-                                    setLocalRefresh((value) => value + 1)
-                                }
-                            />
-                            <IconButton
-                                label={isCopied ? "已复制信息" : "复制诊断信息"}
-                                tooltip={
-                                    isCopied ? "已复制信息" : "复制诊断信息"
-                                }
-                                variant="secondary"
-                                size="sm"
-                                icon={
-                                    <Icon
-                                        icon={
-                                            isCopied
-                                                ? CheckIcon
-                                                : ClipboardDocumentIcon
-                                        }
-                                        size="sm"
-                                        color={isCopied ? "success" : undefined}
-                                        className={
-                                            isCopied ? "skynet-pop" : undefined
-                                        }
-                                    />
-                                }
-                                onClick={() => void handleCopyDiagnostics()}
-                            />
-                        </HStack>
-                    </HStack>
-
-                    <Divider />
-
-                    <MetadataList data-selectable="true">
-                        <MetadataListItem label="Gateway">
-                            <HStack gap={1.5} vAlign="center">
-                                <StatusDot
-                                    variant={
-                                        hasGatewayVersion
-                                            ? "success"
-                                            : "neutral"
-                                    }
-                                    label={gatewayVersion}
-                                />
-                                <Text type="body" hasTabularNumbers>
-                                    {gatewayVersion}
-                                </Text>
-                            </HStack>
-                        </MetadataListItem>
-                    </MetadataList>
-                </VStack>
-            </Card>
+                    </MetadataListItem>
+                </MetadataList>
+            </VStack>
 
             <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                <HStack gap={2} vAlign="center">
+                <HStack data-macos-section-label="true" gap={2} vAlign="center">
                     <Heading level={2}>子应用</Heading>
                     <Badge
                         variant="neutral"
@@ -371,7 +359,7 @@ export function About({
             )}
 
             {loading && online === undefined && rows.length === 0 ? (
-                <Card padding={4} width="100%">
+                <VStack data-macos-group="true" padding={4} width="100%">
                     <VStack gap={2}>
                         {[0, 1, 2].map((index) => (
                             <Skeleton
@@ -383,9 +371,9 @@ export function About({
                             />
                         ))}
                     </VStack>
-                </Card>
+                </VStack>
             ) : visibleRows.length === 0 ? (
-                <Card padding={4} width="100%">
+                <VStack data-macos-group="true" padding={4} width="100%">
                     <EmptyState
                         isCompact
                         title={
@@ -404,10 +392,15 @@ export function About({
                             ) : undefined
                         }
                     />
-                </Card>
+                </VStack>
             ) : wideTable ? (
                 <VStack gap={3} width="100%">
-                    <Card padding={0} width="100%">
+                    <VStack
+                        data-macos-group="true"
+                        padding={0}
+                        width="100%"
+                        style={{ overflow: "hidden" }}
+                    >
                         <Table
                             data={displayedRows}
                             idKey="id"
@@ -416,7 +409,7 @@ export function About({
                             textOverflow="truncate"
                             hasHover
                         />
-                    </Card>
+                    </VStack>
                     {hasMoreRows && (
                         <Center>
                             <Button
@@ -432,7 +425,12 @@ export function About({
                 </VStack>
             ) : (
                 <VStack gap={3} width="100%">
-                    <Card padding={2} width="100%">
+                    <VStack
+                        data-macos-group="true"
+                        paddingInline={3}
+                        paddingBlock={1}
+                        width="100%"
+                    >
                         <List
                             aria-label="子应用版本"
                             density="compact"
@@ -487,7 +485,7 @@ export function About({
                                 );
                             })}
                         </List>
-                    </Card>
+                    </VStack>
                     {hasMoreRows && (
                         <Center>
                             <Button

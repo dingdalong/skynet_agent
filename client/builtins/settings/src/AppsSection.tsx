@@ -173,57 +173,70 @@ export function AppsSection({ apps }: { apps: AppSummary[] }) {
             ) : (
                 groups.map((group) => (
                     <VStack key={group.label} gap={2}>
-                        <Heading level={2}>{group.label}</Heading>
-                        {group.items.length > 0 ? (
-                            <List
-                                aria-label={group.label}
-                                density="compact"
-                                hasDividers
-                                edge="flush"
-                            >
-                                {group.items.map((item) => (
-                                    <ListItem
-                                        key={item.id}
-                                        data-settings-app={item.id}
-                                        label={item.name}
-                                        description={`${formatReleaseVersion(item.version) || "未上报"} · ${appSourceLabel(item.source)}`}
-                                        startContent={
-                                            <Icon
-                                                icon={
-                                                    icons.get(item.id) ??
-                                                    CubeIcon
-                                                }
-                                            />
-                                        }
-                                        endContent={
-                                            <HStack gap={1.5} vAlign="center">
-                                                {item.status === "failed" && (
-                                                    <StatusDot
-                                                        label="运行异常"
-                                                        variant="error"
-                                                    />
-                                                )}
+                        <Heading data-macos-section-label="true" level={2}>
+                            {group.label}
+                        </Heading>
+                        <VStack
+                            data-macos-group="true"
+                            paddingInline={4}
+                            paddingBlock={group.items.length > 0 ? 1 : 4}
+                            width="100%"
+                        >
+                            {group.items.length > 0 ? (
+                                <List
+                                    aria-label={group.label}
+                                    density="compact"
+                                    hasDividers
+                                    edge="flush"
+                                >
+                                    {group.items.map((item) => (
+                                        <ListItem
+                                            key={item.id}
+                                            data-settings-app={item.id}
+                                            label={item.name}
+                                            description={`${formatReleaseVersion(item.version) || "未上报"} · ${appSourceLabel(item.source)}`}
+                                            startContent={
                                                 <Icon
-                                                    icon={ChevronRightIcon}
-                                                    size="sm"
-                                                    color="secondary"
+                                                    icon={
+                                                        icons.get(item.id) ??
+                                                        CubeIcon
+                                                    }
                                                 />
-                                            </HStack>
-                                        }
-                                        onClick={() => openApp(item.id)}
-                                    />
-                                ))}
-                            </List>
-                        ) : (
-                            <EmptyState
-                                isCompact
-                                title={
-                                    group.label === "内置"
-                                        ? "暂无内置应用"
-                                        : "暂无额外安装的应用"
-                                }
-                            />
-                        )}
+                                            }
+                                            endContent={
+                                                <HStack
+                                                    gap={1.5}
+                                                    vAlign="center"
+                                                >
+                                                    {item.status ===
+                                                        "failed" && (
+                                                        <StatusDot
+                                                            label="运行异常"
+                                                            variant="error"
+                                                        />
+                                                    )}
+                                                    <Icon
+                                                        icon={ChevronRightIcon}
+                                                        size="sm"
+                                                        color="secondary"
+                                                    />
+                                                </HStack>
+                                            }
+                                            onClick={() => openApp(item.id)}
+                                        />
+                                    ))}
+                                </List>
+                            ) : (
+                                <EmptyState
+                                    isCompact
+                                    title={
+                                        group.label === "内置"
+                                            ? "暂无内置应用"
+                                            : "暂无额外安装的应用"
+                                    }
+                                />
+                            )}
+                        </VStack>
                     </VStack>
                 ))
             )}

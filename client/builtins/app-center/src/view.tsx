@@ -643,7 +643,7 @@ function AppCenter() {
     return (
         <>
             <AppShell
-                variant="section"
+                variant="elevated"
                 height="fill"
                 style={iosPlatform ? { height: "100%" } : undefined}
                 mobileNav={{ breakpoint: "none" }}
@@ -688,7 +688,12 @@ function AppCenter() {
                         ) : inServiceDetail &&
                           detailService &&
                           activeServiceStatus ? (
-                            <LayoutHeader hasDivider padding={wide ? 5 : 4}>
+                            <LayoutHeader
+                                padding={wide ? 5 : 4}
+                                style={{
+                                    paddingBlockEnd: "var(--spacing-1)",
+                                }}
+                            >
                                 <HStack
                                     hAlign="between"
                                     vAlign="center"

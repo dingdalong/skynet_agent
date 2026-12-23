@@ -10,7 +10,6 @@ import {
     Avatar,
     Banner,
     Button,
-    Card,
     Dialog,
     DialogHeader,
     EmptyState,
@@ -391,7 +390,12 @@ export function UserManagementSection({
                 height="fill"
                 contentWidth="48rem"
                 header={
-                    <LayoutHeader hasDivider padding={wide ? 5 : 4}>
+                    <LayoutHeader
+                        padding={wide ? 5 : 4}
+                        style={{
+                            paddingBlockEnd: "var(--spacing-1)",
+                        }}
+                    >
                         <HStack
                             hAlign="between"
                             vAlign="center"
@@ -407,12 +411,15 @@ export function UserManagementSection({
                         ref={listScrollRef}
                         isScrollable
                         padding={wide ? 5 : 4}
-                        style={{ overscrollBehavior: "contain" }}
+                        style={{
+                            paddingBlockStart: "var(--spacing-3)",
+                            overscrollBehavior: "contain",
+                        }}
                     >
                         <VStack
                             as="section"
                             data-settings-content
-                            gap={4}
+                            gap={5}
                             width="100%"
                             aria-busy={loading || busy}
                         >
@@ -435,7 +442,11 @@ export function UserManagementSection({
                             )}
 
                             {superAdmin && !loading && (
-                                <Card padding={4} width="100%">
+                                <VStack
+                                    data-macos-group="true"
+                                    padding={4}
+                                    width="100%"
+                                >
                                     <Switch
                                         label="开放公开注册"
                                         description={
@@ -455,10 +466,14 @@ export function UserManagementSection({
                                             )
                                         }
                                     />
-                                </Card>
+                                </VStack>
                             )}
 
-                            <Card padding={4} width="100%">
+                            <VStack
+                                data-macos-group="true"
+                                padding={4}
+                                width="100%"
+                            >
                                 <VStack gap={3} width="100%">
                                     <HStack
                                         wrap="wrap"
@@ -736,7 +751,7 @@ export function UserManagementSection({
                                         </HStack>
                                     )}
                                 </VStack>
-                            </Card>
+                            </VStack>
                         </VStack>
                     </LayoutContent>
                 }

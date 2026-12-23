@@ -1,7 +1,7 @@
 import { useState, type CSSProperties } from "react";
 import {
     AspectRatio,
-    Card,
+    Divider,
     Grid,
     Heading,
     HStack,
@@ -65,10 +65,23 @@ export function AppearanceSection({
     const effectiveLabel = effectiveDark ? "深色" : "浅色";
 
     return (
-        <VStack gap={4} width="100%">
-            <Card padding={4} width="100%">
-                <VStack gap={3}>
-                    <Heading level={2}>外观模式</Heading>
+        <VStack gap={5} width="100%">
+            <VStack data-macos-group="true" padding={4} gap={4} width="100%">
+                <HStack
+                    hAlign="between"
+                    vAlign="center"
+                    gap={3}
+                    wrap="wrap"
+                    width="100%"
+                >
+                    <VStack gap={0.5} style={{ minWidth: 0 }}>
+                        <Heading level={2}>外观模式</Heading>
+                        {preferences.appearance === "system" && (
+                            <Text type="supporting" color="secondary">
+                                当前跟随系统：{effectiveLabel}
+                            </Text>
+                        )}
+                    </VStack>
                     <SegmentedControl
                         label="外观模式"
                         size={coarsePointer ? "lg" : compact ? "sm" : "md"}
@@ -91,16 +104,11 @@ export function AppearanceSection({
                             />
                         ))}
                     </SegmentedControl>
-                    {preferences.appearance === "system" && (
-                        <Text type="supporting" color="secondary">
-                            当前跟随系统：{effectiveLabel}
-                        </Text>
-                    )}
-                </VStack>
-            </Card>
+                </HStack>
 
-            <Card padding={4} width="100%">
-                <VStack gap={3}>
+                <Divider />
+
+                <VStack gap={3} width="100%">
                     <Heading level={2}>桌面壁纸</Heading>
                     <Grid
                         data-wallpaper-choices
@@ -114,6 +122,7 @@ export function AppearanceSection({
                             return (
                                 <SelectableCard
                                     key={option.value}
+                                    className="skynet-wallpaper-card"
                                     label={option.label}
                                     isSelected={selected}
                                     padding={ultraNarrow ? 2 : 0}
@@ -168,7 +177,7 @@ export function AppearanceSection({
                                                 <Icon
                                                     icon={CheckIcon}
                                                     size="sm"
-                                                    color="accent"
+                                                    color="info"
                                                     className={
                                                         pickedWallpaper ===
                                                         option.value
@@ -210,7 +219,7 @@ export function AppearanceSection({
                                                     <Icon
                                                         icon={CheckIcon}
                                                         size="sm"
-                                                        color="accent"
+                                                        color="info"
                                                         className={
                                                             pickedWallpaper ===
                                                             option.value
@@ -227,22 +236,32 @@ export function AppearanceSection({
                         })}
                     </Grid>
                 </VStack>
-            </Card>
+            </VStack>
 
-            <Card padding={4} width="100%">
-                <Switch
-                    label="减少动态效果"
-                    description={
-                        systemReduced
-                            ? "系统已开启减少动态效果，当前优先遵循系统设置"
-                            : "关闭缩放和位移动画，系统开启减少动态效果时优先遵循系统设置"
-                    }
-                    labelPosition="start"
-                    labelSpacing="spread"
-                    value={preferences.reduceMotion}
-                    onChange={onChangeReduceMotion}
-                />
-            </Card>
+            <VStack gap={2} width="100%">
+                <Text
+                    data-macos-section-label="true"
+                    type="label"
+                    weight="semibold"
+                    color="secondary"
+                >
+                    动态效果
+                </Text>
+                <VStack data-macos-group="true" padding={4} width="100%">
+                    <Switch
+                        label="减少动态效果"
+                        description={
+                            systemReduced
+                                ? "系统已开启减少动态效果，当前优先遵循系统设置"
+                                : "关闭缩放和位移动画，系统开启减少动态效果时优先遵循系统设置"
+                        }
+                        labelPosition="start"
+                        labelSpacing="spread"
+                        value={preferences.reduceMotion}
+                        onChange={onChangeReduceMotion}
+                    />
+                </VStack>
+            </VStack>
         </VStack>
     );
 }
