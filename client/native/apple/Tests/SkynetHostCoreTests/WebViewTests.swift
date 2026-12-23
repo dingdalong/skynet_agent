@@ -1944,6 +1944,76 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.querySelector('input[aria-label=\"暮色\"]')?.checked === true"
         )
+        // Verify Liquid Glass intensity slider renders at default 35, respects Reduce Transparency without overwriting saved value, and re-enables cleanly.
+        try await harness.until(
+            """
+            (() => {
+                const slider = document.querySelector('[data-glass-intensity-section] [role="slider"]');
+                const valText = document.querySelector('[data-glass-intensity-value]')?.textContent ?? '';
+                return Boolean(slider && slider.getAttribute('aria-valuemin') === '0' && slider.getAttribute('aria-valuemax') === '100' && slider.getAttribute('aria-valuenow') === '35' && valText.includes('35'));
+            })()
+            """
+        )
+        let glassA11yOk =
+            try await harness.web.evaluateJavaScript(
+                """
+                (() => {
+                    document.documentElement.dataset.reduceTransparency = 'true';
+                    return true;
+                })()
+                """
+            ) as? Bool
+        XCTAssertEqual(glassA11yOk, true)
+        try await harness.until(
+            """
+            document.querySelector('[data-glass-intensity-section] [role="slider"]')?.getAttribute('aria-disabled') === 'true'
+                && document.querySelector('[data-glass-preview]')?.dataset.glassBlocked === 'true'
+            """
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "delete document.documentElement.dataset.reduceTransparency"
+        )
+        try await harness.until(
+            """
+            document.querySelector('[data-glass-intensity-section] [role="slider"]')?.getAttribute('aria-disabled') !== 'true'
+                && document.querySelector('[data-glass-intensity-section] [role="slider"]')?.getAttribute('aria-valuenow') === '35'
+                && document.querySelector('[data-glass-preview]')?.dataset.glassBlocked === 'false'
+            """
+        )
+        // Verify HostCore preferences.set strictly rejects Bool/String/NaN/Infinity/out-of-range and persists 0..100 cleanly.
+        let settingsLease = core.attach(appId: "settings") { _ in }
+        defer { core.detach(settingsLease) }
+        for badInput: [String: Any] in [
+            ["glassIntensity": true],
+            ["glassIntensity": false],
+            ["glassIntensity": "50"],
+            ["glassIntensity": -1],
+            ["glassIntensity": 101],
+            ["glassIntensity": NSNull()],
+            ["glassIntensity": Double.nan],
+            ["glassIntensity": Double.infinity],
+        ] {
+            let rejected = expectation(description: "invalid glassIntensity rejected")
+            core.request(lease: settingsLease, kind: "preferences.set", input: badInput) { result in
+                if case .success = result { XCTFail("Invalid glassIntensity accepted: \(badInput)") }
+                rejected.fulfill()
+            }
+            await fulfillment(of: [rejected], timeout: TestTimeouts.short)
+        }
+        for validVal in [0, 72, 100, AccountPreferences.defaultGlassIntensity] {
+            let saved = expectation(description: "valid glassIntensity \(validVal) accepted")
+            core.request(lease: settingsLease, kind: "preferences.set", input: ["glassIntensity": validVal]) {
+                result in
+                if case .failure(let err) = result {
+                    XCTFail("Valid glassIntensity \(validVal) rejected: \(err)")
+                }
+                saved.fulfill()
+            }
+            await fulfillment(of: [saved], timeout: TestTimeouts.short)
+            try await harness.until(
+                "document.querySelector('[data-glass-intensity-section] [role=\"slider\"]')?.getAttribute('aria-valuenow') === '\(validVal)'"
+            )
+        }
         try await harness.capture(client.appendingPathComponent("test-artifacts/settings-webkit.png"))
         harness.web.setFrameSize(NSSize(width: 420, height: 700))
         try await harness.until(

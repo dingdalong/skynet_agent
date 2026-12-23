@@ -1,14 +1,17 @@
-import type {
-    AppSnapshot,
-    AppSummary,
-    HostAuthState,
-    HostCapabilities,
-    HostSnapshot,
-    HostTestScope,
-    Json,
-    Preferences,
-    SystemRole,
-    Workspace,
+import {
+    DEFAULT_GLASS_INTENSITY,
+    isValidGlassIntensity,
+    normalizeGlassIntensity,
+    type AppSnapshot,
+    type AppSummary,
+    type HostAuthState,
+    type HostCapabilities,
+    type HostSnapshot,
+    type HostTestScope,
+    type Json,
+    type Preferences,
+    type SystemRole,
+    type Workspace,
 } from "@skynet/contracts";
 import { fromBase64, gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
 import {
@@ -80,6 +83,7 @@ const defaults: Preferences = {
     appearance: "system",
     wallpaper: "coast",
     reduceMotion: false,
+    glassIntensity: DEFAULT_GLASS_INTENSITY,
 };
 const maxPending = 64;
 const downloadChunkBytes = 192 * 1024;
@@ -566,6 +570,9 @@ export class HostCore {
                       appearance: saved.appearance,
                       wallpaper: saved.wallpaper,
                       reduceMotion: saved.reduceMotion,
+                      glassIntensity: normalizeGlassIntensity(
+                          saved.glassIntensity,
+                      ),
                   }
                 : { ...defaults };
             this.#workspace = initialWorkspace(this.known(), saved);
@@ -1489,6 +1496,8 @@ export class HostCore {
                 next.wallpaper = value;
             else if (key === "reduceMotion" && typeof value === "boolean")
                 next.reduceMotion = value;
+            else if (key === "glassIntensity" && isValidGlassIntensity(value))
+                next.glassIntensity = Math.round(value);
             else throw new HostError("preferences", "偏好值无效");
         }
         await this.store.write(account.key + "/preferences", {

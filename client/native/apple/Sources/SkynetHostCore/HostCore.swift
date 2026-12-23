@@ -1451,12 +1451,14 @@ public final class HostCore {
         return [
             "appearance": document.appearance, "wallpaper": document.wallpaper,
             "reduceMotion": document.reduceMotion,
+            "glassIntensity": document.glassIntensity,
         ]
     }
     private func setPreferences(_ input: [String: Any]) throws {
         guard let account else { throw failure("login", "登录已结束") }
         var candidate = account.preferences
-        guard Set(input.keys).isSubset(of: ["appearance", "wallpaper", "reduceMotion"]) else {
+        guard Set(input.keys).isSubset(of: ["appearance", "wallpaper", "reduceMotion", "glassIntensity"])
+        else {
             throw failure("preferences", "Unknown preference")
         }
         if let raw = input["appearance"] {
@@ -1482,6 +1484,19 @@ public final class HostCore {
                 throw failure("preferences", "Reduce motion must be a boolean")
             }
             candidate.reduceMotion = value.boolValue
+        }
+        if let raw = input["glassIntensity"] {
+            guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else {
+                throw failure("preferences", "Glass intensity must be a number")
+            }
+            let number = value.doubleValue
+            guard number.isFinite,
+                number >= Double(AccountPreferences.minGlassIntensity),
+                number <= Double(AccountPreferences.maxGlassIntensity)
+            else {
+                throw failure("preferences", "Invalid glass intensity")
+            }
+            candidate.glassIntensity = Int(number.rounded())
         }
         try account.save(candidate)
         publish()

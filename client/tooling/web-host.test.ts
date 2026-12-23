@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { DOCK_LIMITS } from "@skynet/contracts";
+import { DEFAULT_GLASS_INTENSITY, DOCK_LIMITS } from "@skynet/contracts";
 import { encodePacket } from "@skynet/app-sdk/platform";
 import { fromBase64, readFrame, toBase64 } from "@skynet/app-sdk/protocol";
 import {
@@ -1088,5 +1088,222 @@ describe("Web host dynamic catalog .skapp installation", () => {
                 networkOrigins: good.networkOrigins,
             }),
         ).rejects.toThrow("应用来源不同");
+    });
+
+    it("persists, validates, and isolates glassIntensity preferences per gateway and account", async () => {
+        const records = new Map<string, unknown>();
+        const store: DocumentStore = {
+            read: async <T>(key: string) =>
+                records.has(key)
+                    ? (structuredClone(records.get(key)) as T)
+                    : undefined,
+            write: async (key: string, value: unknown) => {
+                records.set(key, structuredClone(value));
+            },
+            remove: async (key: string) => {
+                records.delete(key);
+            },
+            close() {},
+        };
+        const wasmPath = process.env.SKYNET_WORKSPACE_WASM;
+        if (!wasmPath) throw Error("SKYNET_WORKSPACE_WASM is required");
+        const engine = new WorkspaceEngine(
+            await WebAssembly.compile(await readFile(wasmPath)),
+        );
+        const makeBuiltins = () =>
+            new Map<string, AppEntry>([
+                [
+                    "settings",
+                    {
+                        id: "settings",
+                        name: "设置",
+                        version: "1.5.4",
+                        build: "builtin",
+                        size: 0,
+                        networkOrigins: [],
+                        permissions: ["host.preferences"],
+                        defaults: {},
+                        actions: {},
+                        html: "<head></head>",
+                        runtime: "",
+                        source: "builtin",
+                    },
+                ],
+                [
+                    "agent",
+                    {
+                        id: "agent",
+                        name: "Agent",
+                        version: "1.13.10",
+                        build: "builtin",
+                        size: 0,
+                        networkOrigins: [],
+                        permissions: ["user.identity"],
+                        defaults: {},
+                        actions: {},
+                        html: "<head></head>",
+                        runtime: "",
+                        source: "builtin",
+                    },
+                ],
+            ]);
+        const makeHost = (origin: string, userId: string) => {
+            const makeSocket = () => {
+                const socket = {
+                    readyState: WebSocket.OPEN as number,
+                    bufferedAmount: 0,
+                    binaryType: "arraybuffer",
+                    onopen: null as (() => void) | null,
+                    onmessage: null as
+                        ((event: { data: ArrayBuffer }) => void) | null,
+                    onclose: null as ((event: { code: number }) => void) | null,
+                    onerror: null as (() => void) | null,
+                    send() {},
+                    close() {
+                        socket.readyState = WebSocket.CLOSED;
+                    },
+                };
+                queueMicrotask(() => socket.onopen?.());
+                return socket as unknown as WebSocket;
+            };
+            const auth: AuthClient = {
+                status: async () => ({ status: "open" }),
+                login: async (username) => ({
+                    ok: true,
+                    username,
+                    userId,
+                    gatewayVersion: "1.7.0",
+                }),
+                register: async (username) => ({
+                    ok: true,
+                    username,
+                    userId,
+                    gatewayVersion: "1.7.0",
+                }),
+                resume: async () => ({ ok: false, state: "none" }),
+                logout: async () => {},
+            };
+            return new HostCore(
+                origin,
+                makeBuiltins(),
+                store,
+                engine,
+                () => ({
+                    async request(input): Promise<Transition> {
+                        return { state: input.state ?? {}, result: null };
+                    },
+                    stop() {},
+                }),
+                makeSocket,
+                () => {},
+                { version: "0.19.6", build: "test" },
+                auth,
+            );
+        };
+
+        const originA = "http://skynet-18788.localhost:18788";
+        const hostA = makeHost(originA, "user-a");
+        await hostA.command("login", {
+            url: originA,
+            username: "alice",
+            password: "pw",
+        });
+        await hostA.command("open", { appId: "settings" });
+        await hostA.command("open", { appId: "agent" });
+
+        // Fresh account defaults to DEFAULT_GLASS_INTENSITY (35).
+        expect(hostA.snapshot().preferences.glassIntensity).toBe(
+            DEFAULT_GLASS_INTENSITY,
+        );
+
+        // Unauthorized non-settings app cannot mutate glassIntensity.
+        await expect(
+            hostA.appRequest("agent", "preferences.set", {
+                glassIntensity: 80,
+            }),
+        ).rejects.toThrow();
+
+        // Invalid types and out-of-range values are rejected without mutating state.
+        for (const bad of [
+            -1,
+            101,
+            Number.NaN,
+            Number.POSITIVE_INFINITY,
+            true,
+            false,
+            "50",
+            null,
+        ]) {
+            await expect(
+                hostA.appRequest("settings", "preferences.set", {
+                    glassIntensity: bad,
+                }),
+            ).rejects.toThrow("偏好值无效");
+        }
+        expect(hostA.snapshot().preferences.glassIntensity).toBe(
+            DEFAULT_GLASS_INTENSITY,
+        );
+
+        // Valid extreme 0 must be preserved (never silently reset to default 35!) alongside existing prefs.
+        await hostA.appRequest("settings", "preferences.set", {
+            appearance: "dark",
+            wallpaper: "forest",
+            glassIntensity: 0,
+        });
+        expect(hostA.snapshot().preferences).toEqual({
+            appearance: "dark",
+            wallpaper: "forest",
+            reduceMotion: false,
+            glassIntensity: 0,
+        });
+
+        // Re-login to same (gateway, userId) restores 0 cleanly.
+        await hostA.command("logout", {});
+        const hostARelaunch = makeHost(originA, "user-a");
+        await hostARelaunch.command("login", {
+            url: originA,
+            username: "alice",
+            password: "pw",
+        });
+        expect(hostARelaunch.snapshot().preferences.glassIntensity).toBe(0);
+
+        // Update to extreme 100 and verify rounding for finite decimals.
+        await hostARelaunch.command("open", { appId: "settings" });
+        await hostARelaunch.appRequest("settings", "preferences.set", {
+            glassIntensity: 100,
+        });
+        expect(hostARelaunch.snapshot().preferences.glassIntensity).toBe(100);
+        await hostARelaunch.appRequest("settings", "preferences.set", {
+            glassIntensity: 62.6,
+        });
+        expect(hostARelaunch.snapshot().preferences.glassIntensity).toBe(63);
+
+        // Second account on same gateway stays isolated at default 35.
+        const hostB = makeHost(originA, "user-b");
+        await hostB.command("login", {
+            url: originA,
+            username: "bob",
+            password: "pw",
+        });
+        expect(hostB.snapshot().preferences.glassIntensity).toBe(
+            DEFAULT_GLASS_INTENSITY,
+        );
+
+        // Legacy stored record missing glassIntensity decodes cleanly to default 35.
+        const prefKey = [...records.keys()].find((k) =>
+            k.endsWith("/preferences"),
+        )!;
+        const legacy = records.get(prefKey) as Record<string, unknown>;
+        delete legacy.glassIntensity;
+        records.set(prefKey, legacy);
+        const hostALegacy = makeHost(originA, "user-a");
+        await hostALegacy.command("login", {
+            url: originA,
+            username: "alice",
+            password: "pw",
+        });
+        expect(hostALegacy.snapshot().preferences.glassIntensity).toBe(
+            DEFAULT_GLASS_INTENSITY,
+        );
     });
 });

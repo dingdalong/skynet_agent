@@ -338,6 +338,29 @@ export async function verifyWorkspace(page) {
             .trim(),
     );
     assert.notEqual(restoredMedium, "0s");
+
+    // Verify Liquid Glass slider saves on commit, syncs host CSS vars, survives reload, and resets cleanly to default 35.
+    const glassSlider = settings.getByRole("slider", {
+        name: "液态玻璃质感",
+        exact: true,
+    });
+    await glassSlider.waitFor();
+    assert.equal(await glassSlider.getAttribute("aria-valuenow"), "35");
+    await glassSlider.focus();
+    await page.keyboard.press("End");
+    await settingsFrame.waitForFunction(
+        () =>
+            document
+                .querySelector('[data-glass-intensity-section] [role="slider"]')
+                ?.getAttribute("aria-valuenow") === "100",
+    );
+    await page.waitForFunction(
+        () =>
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-menu-blur")
+                .trim() === "46px",
+    );
+
     await page.reload();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await settings
@@ -348,6 +371,27 @@ export async function verifyWorkspace(page) {
     ).contentFrame();
     await reopened.waitForFunction(
         () => document.documentElement.dataset.theme === "dark",
+    );
+    await reopened.waitForFunction(
+        () =>
+            document
+                .querySelector('[data-glass-intensity-section] [role="slider"]')
+                ?.getAttribute("aria-valuenow") === "100",
+    );
+    await settings
+        .getByRole("button", { name: "恢复默认", exact: true })
+        .click();
+    await reopened.waitForFunction(
+        () =>
+            document
+                .querySelector('[data-glass-intensity-section] [role="slider"]')
+                ?.getAttribute("aria-valuenow") === "35",
+    );
+    await page.waitForFunction(
+        () =>
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-menu-blur")
+                .trim() === "36px",
     );
 
     await page.getByRole("button", { name: "返回桌面", exact: true }).click();

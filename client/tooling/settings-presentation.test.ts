@@ -11,10 +11,12 @@ import {
     filterAboutRows,
     filterSettingsApps,
     formatDiagnosticSummary,
+    formatGlassIntensityLabel,
     formatPermissionsConflictDescription,
     formatServerHost,
     formatVersion,
     platformLabel,
+    resolveGlassPreviewVars,
     roleLabel,
     searchSettings,
     sectionMeta,
@@ -52,6 +54,34 @@ describe("settings presentation helpers", () => {
         expect(
             searchSettings("reduce motion").map((item) => item.section),
         ).toEqual(["appearance"]);
+        expect(searchSettings("液态玻璃").map((item) => item.id)).toEqual([
+            "liquid-glass",
+        ]);
+        expect(searchSettings("liquid glass").map((item) => item.id)).toEqual([
+            "liquid-glass",
+        ]);
+        expect(searchSettings("通透").map((item) => item.section)).toEqual([
+            "appearance",
+        ]);
+        expect(formatGlassIntensityLabel(0)).toBe("0（偏通透）");
+        expect(formatGlassIntensityLabel(35)).toBe("35（默认）");
+        expect(formatGlassIntensityLabel(60)).toBe("60");
+        expect(formatGlassIntensityLabel(100)).toBe("100（偏厚重）");
+        const p0 = resolveGlassPreviewVars(0);
+        const p35 = resolveGlassPreviewVars(35);
+        const p100 = resolveGlassPreviewVars(100);
+        expect(Number.parseInt(p0.alphaLight, 10)).toBeLessThan(
+            Number.parseInt(p35.alphaLight, 10),
+        );
+        expect(Number.parseInt(p35.alphaLight, 10)).toBeLessThan(
+            Number.parseInt(p100.alphaLight, 10),
+        );
+        expect(Number.parseInt(p0.blur, 10)).toBeLessThan(
+            Number.parseInt(p35.blur, 10),
+        );
+        expect(Number.parseInt(p35.blur, 10)).toBeLessThan(
+            Number.parseInt(p100.blur, 10),
+        );
         expect(searchSettings("权限").map((item) => item.section)).toEqual([
             "apps",
             "users",
@@ -524,6 +554,12 @@ describe("settings presentation helpers", () => {
         expect(settingsCss).toContain(
             '.skynet-wallpaper-card[data-selected="true"]',
         );
+        expect(settingsCss).toContain(".skynet-glass-preview-pill");
+        expect(settingsCss).toContain(':root[data-reduce-transparency="true"]');
+        expect(settingsCss).toContain(
+            "@media (prefers-reduced-transparency: reduce)",
+        );
+        expect(settingsCss).toContain("@media (prefers-contrast: more)");
         expect(settingsCss).toContain("var(--color-info)");
         expect(settingsCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
         expect(settingsCss).not.toContain("!important");

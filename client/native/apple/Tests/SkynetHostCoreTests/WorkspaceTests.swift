@@ -289,4 +289,55 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertThrowsError(try Schema.check(malformed), "\(malformed)")
         }
     }
+
+    func testGlassIntensityDefaultsLegacyDecodingExtremesAndAccountIsolation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let apps: Set<String> = ["settings", "agent"]
+
+        // Legacy JSON missing glassIntensity decodes cleanly to default 35.
+        let legacyJSON = Data(
+            """
+            {"appearance":"dark","wallpaper":"forest","reduceMotion":true,"workspace":{"layouts":{"wide":{"dock":["agent"],"desktop":["settings"]},"narrow":{"dock":["agent"],"desktop":["settings"]}}}}
+            """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AccountPreferences.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.appearance, "dark")
+        XCTAssertEqual(decodedLegacy.wallpaper, "forest")
+        XCTAssertEqual(decodedLegacy.reduceMotion, true)
+        XCTAssertEqual(decodedLegacy.glassIntensity, AccountPreferences.defaultGlassIntensity)
+
+        // Out-of-range corrupted values normalize safely back to default.
+        let invalidJSON = Data(#"{"glassIntensity":150}"#.utf8)
+        XCTAssertEqual(
+            try JSONDecoder().decode(AccountPreferences.self, from: invalidJSON).glassIntensity,
+            AccountPreferences.defaultGlassIntensity)
+
+        // Extreme 0 and 100 survive relaunch per (gateway, userId) and stay isolated across accounts & gateways.
+        let userA = ["url": "http://localhost:18787", "username": "alice", "userId": "id-a"]
+        let userB = ["url": "http://localhost:18787", "username": "bob", "userId": "id-b"]
+        let userAGw2 = ["url": "http://localhost:19999", "username": "alice", "userId": "id-a"]
+
+        let sessionA = try AccountSession(dataRoot: root, user: userA, knownApps: apps)
+        XCTAssertEqual(sessionA.preferences.glassIntensity, AccountPreferences.defaultGlassIntensity)
+        var prefsA = sessionA.preferences
+        prefsA.glassIntensity = 0
+        try sessionA.save(prefsA)
+
+        let relaunchedA = try AccountSession(dataRoot: root, user: userA, knownApps: apps)
+        XCTAssertEqual(relaunchedA.preferences.glassIntensity, 0)
+
+        prefsA.glassIntensity = 100
+        try relaunchedA.save(prefsA)
+        XCTAssertEqual(
+            try AccountSession(dataRoot: root, user: userA, knownApps: apps).preferences.glassIntensity,
+            100)
+
+        // Different account on same gateway and same account on different gateway stay at default.
+        XCTAssertEqual(
+            try AccountSession(dataRoot: root, user: userB, knownApps: apps).preferences.glassIntensity,
+            AccountPreferences.defaultGlassIntensity)
+        XCTAssertEqual(
+            try AccountSession(dataRoot: root, user: userAGw2, knownApps: apps).preferences.glassIntensity,
+            AccountPreferences.defaultGlassIntensity)
+    }
 }

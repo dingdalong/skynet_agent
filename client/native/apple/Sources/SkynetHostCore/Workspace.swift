@@ -180,10 +180,50 @@ public struct Workspace: Codable {
 }
 
 struct AccountPreferences: Codable {
+    static let defaultGlassIntensity = 35
+    static let minGlassIntensity = 0
+    static let maxGlassIntensity = 100
+
     var workspace = Workspace()
     var appearance = "system"
     var wallpaper = "coast"
     var reduceMotion = false
+    var glassIntensity = AccountPreferences.defaultGlassIntensity
+
+    private enum CodingKeys: String, CodingKey {
+        case workspace, appearance, wallpaper, reduceMotion, glassIntensity
+    }
+
+    init(
+        workspace: Workspace = Workspace(),
+        appearance: String = "system",
+        wallpaper: String = "coast",
+        reduceMotion: Bool = false,
+        glassIntensity: Int = AccountPreferences.defaultGlassIntensity
+    ) {
+        self.workspace = workspace
+        self.appearance = appearance
+        self.wallpaper = wallpaper
+        self.reduceMotion = reduceMotion
+        self.glassIntensity = Self.normalizedGlassIntensity(glassIntensity)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        workspace = try container.decodeIfPresent(Workspace.self, forKey: .workspace) ?? Workspace()
+        appearance = try container.decodeIfPresent(String.self, forKey: .appearance) ?? "system"
+        wallpaper = try container.decodeIfPresent(String.self, forKey: .wallpaper) ?? "coast"
+        reduceMotion = try container.decodeIfPresent(Bool.self, forKey: .reduceMotion) ?? false
+        if let decoded = try container.decodeIfPresent(Int.self, forKey: .glassIntensity) {
+            glassIntensity = Self.normalizedGlassIntensity(decoded)
+        } else {
+            glassIntensity = Self.defaultGlassIntensity
+        }
+    }
+
+    static func normalizedGlassIntensity(_ raw: Int) -> Int {
+        (minGlassIntensity...maxGlassIntensity).contains(raw) ? raw : defaultGlassIntensity
+    }
 }
 
 /// One instance per login, including repeat logins to the same account.

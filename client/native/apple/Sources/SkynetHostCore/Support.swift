@@ -13,7 +13,18 @@ public struct HostError: Error, CustomStringConvertible {
 func failure(_ code: String, _ message: String) -> HostError { HostError(code, message) }
 
 func jsonData(_ value: Any) throws -> Data {
-    try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
+    let valid: Bool =
+        if JSONSerialization.isValidJSONObject(value) {
+            true
+        } else if value is String || value is NSNull {
+            true
+        } else if let number = value as? NSNumber {
+            CFGetTypeID(number) == CFBooleanGetTypeID() || number.doubleValue.isFinite
+        } else {
+            false
+        }
+    guard valid else { throw failure("invalid", "Invalid JSON value") }
+    return try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
 }
 
 func jsonObject(_ data: Data) throws -> [String: Any] {

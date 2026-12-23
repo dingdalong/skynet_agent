@@ -616,6 +616,12 @@ final class ProcessTests: XCTestCase {
             denied.fulfill()
         }
         wait(for: [denied], timeout: TestTimeouts.short)
+        let deniedGlass = expectation(description: "unprivileged view cannot mutate glassIntensity")
+        host.request(lease: lease, kind: "preferences.set", input: ["glassIntensity": 80]) { result in
+            if case .success = result { XCTFail("Missing permission accepted for glassIntensity") }
+            deniedGlass.fulfill()
+        }
+        wait(for: [deniedGlass], timeout: TestTimeouts.short)
         host.detach(lease)
         let stale = expectation(description: "expired lease rejected")
         host.request(lease: lease, kind: "command", input: ["name": "increment"]) { result in

@@ -102,10 +102,12 @@ function Settings() {
         setError("");
         try {
             await operation();
+            return true;
         } catch (failure) {
             setError(
                 failure instanceof Error ? failure.message : String(failure),
             );
+            return false;
         }
     }, []);
 
@@ -278,6 +280,15 @@ function Settings() {
                                                         void run(() =>
                                                             app.setPreferences({
                                                                 appearance,
+                                                            }),
+                                                        )
+                                                    }
+                                                    onChangeGlassIntensity={(
+                                                        glassIntensity,
+                                                    ) =>
+                                                        run(() =>
+                                                            app.setPreferences({
+                                                                glassIntensity,
                                                             }),
                                                         )
                                                     }
