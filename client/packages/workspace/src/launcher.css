@@ -459,55 +459,9 @@ dialog[data-command-palette]::backdrop {
 }
 
 /* ============================================================================
-   Stage 3A: macOS 27 Desktop Topbar Capsules, Window Toolbars & Spotlight Palette
+   Stage 3A: macOS 27 Window Toolbars & Spotlight Palette
+   (Shared <LiquidGlass> capsule & S1 region rules live in @skynet/ui)
    ============================================================================ */
-
-/* Desktop topbar floating glass capsule groups (shared S1 local-band WebGL layer + CSS fallback) */
-[role="toolbar"][aria-label="桌面"] {
-    position: relative;
-    isolation: isolate;
-    overflow: visible;
-}
-
-[role="toolbar"][aria-label="桌面"] > :not([data-shared-liquid-glass]) {
-    position: relative;
-    z-index: 1;
-}
-
-[data-shared-liquid-glass] {
-    position: absolute;
-    top: -2px;
-    left: -2px;
-    width: calc(100% + 4px);
-    height: calc(100% + 4px);
-    pointer-events: none;
-    z-index: 0;
-    display: block;
-}
-
-[data-desktop-pill="true"] {
-    box-sizing: border-box;
-    min-height: var(--size-element-md);
-    padding-inline: var(--spacing-1);
-    border-radius: var(--radius-full);
-    background-color: var(--color-background-surface);
-    box-shadow:
-        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
-        var(--shadow-low);
-}
-
-[data-desktop-pill="true"][data-glass-surface="webgl"] {
-    background-color: transparent;
-    background-image: none;
-    box-shadow: none;
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-}
-
-[data-desktop-pill="true"] .astryx-button,
-[data-desktop-pill="true"] .astryx-icon-button {
-    border-radius: var(--radius-full);
-}
 
 /* App window toolbar: Finder-inspired capsule button groups & active/inactive hierarchy */
 .skynet-pane-toolbar {
@@ -610,54 +564,6 @@ dialog[data-command-palette]
 @supports (
     (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
 ) {
-    [data-desktop-pill="true"] {
-        background-color: light-dark(
-            color-mix(
-                in oklab,
-                color-mix(
-                        in oklab,
-                        var(--color-background-surface) 82%,
-                        var(--color-background-body)
-                    )
-                    var(--skynet-pill-alpha-light, 74%),
-                transparent
-            ),
-            color-mix(
-                in oklab,
-                color-mix(
-                        in oklab,
-                        var(--color-background-surface) 84%,
-                        var(--color-on-dark)
-                    )
-                    var(--skynet-pill-alpha-dark, 64%),
-                transparent
-            )
-        );
-        box-shadow:
-            0 0 0 0.5px
-                light-dark(
-                    color-mix(in oklab, var(--color-on-light) 10%, transparent),
-                    color-mix(in oklab, var(--color-on-light) 32%, transparent)
-                ),
-            inset 0 0 0 1px
-                light-dark(
-                    color-mix(in oklab, var(--color-on-dark) 56%, transparent),
-                    color-mix(in oklab, var(--color-on-dark) 14%, transparent)
-                ),
-            var(--shadow-low);
-        -webkit-backdrop-filter: blur(var(--skynet-pill-blur, 28px))
-            saturate(1.45);
-        backdrop-filter: blur(var(--skynet-pill-blur, 28px)) saturate(1.45);
-    }
-
-    [data-desktop-pill="true"][data-glass-surface="webgl"] {
-        background-color: transparent;
-        background-image: none;
-        box-shadow: none;
-        -webkit-backdrop-filter: none;
-        backdrop-filter: none;
-    }
-
     dialog[data-command-palette] {
         background-color: light-dark(
             color-mix(
@@ -679,24 +585,8 @@ dialog[data-command-palette]
     }
 }
 
-:root[data-reduce-transparency="true"] [data-shared-liquid-glass] {
-    display: none;
-}
-
 :root[data-reduce-transparency="true"] .skynet-overview-scrim {
     background-color: var(--color-background-body);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-}
-
-:root[data-reduce-transparency="true"] [data-desktop-pill="true"],
-:root[data-reduce-transparency="true"]
-    [data-desktop-pill="true"][data-glass-surface="webgl"] {
-    background-color: var(--color-background-surface);
-    background-image: none;
-    box-shadow:
-        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
-        var(--shadow-low);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
 }
@@ -708,22 +598,6 @@ dialog[data-command-palette]
 }
 
 @media (prefers-reduced-transparency: reduce) {
-    [data-shared-liquid-glass] {
-        display: none;
-    }
-
-    [data-desktop-pill="true"],
-    [data-desktop-pill="true"][data-glass-surface="webgl"] {
-        background-color: var(--color-background-surface);
-        background-image: none;
-        box-shadow:
-            0 0 0 0.5px
-                color-mix(in oklab, var(--color-border) 90%, transparent),
-            var(--shadow-low);
-        -webkit-backdrop-filter: none;
-        backdrop-filter: none;
-    }
-
     dialog[data-command-palette] {
         background-color: var(--color-background-popover);
         -webkit-backdrop-filter: none;
@@ -732,24 +606,6 @@ dialog[data-command-palette]
 }
 
 @media (prefers-contrast: more) {
-    [data-shared-liquid-glass] {
-        display: none;
-    }
-
-    [data-desktop-pill="true"],
-    [data-desktop-pill="true"][data-glass-surface="webgl"],
-    :root[data-reduce-transparency="true"] [data-desktop-pill="true"],
-    :root[data-reduce-transparency="true"]
-        [data-desktop-pill="true"][data-glass-surface="webgl"] {
-        background-color: var(--color-background-surface);
-        background-image: none;
-        box-shadow:
-            inset 0 0 0 1px var(--color-border-emphasized, var(--color-border)),
-            var(--shadow-low);
-        -webkit-backdrop-filter: none;
-        backdrop-filter: none;
-    }
-
     .skynet-pane-toolbar {
         box-shadow: inset 0 -1px 0 0
             var(--color-border-emphasized, var(--color-border));

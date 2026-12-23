@@ -8,19 +8,20 @@ import {
     type HostSnapshot,
     type Workspace,
 } from "@skynet/contracts";
+import { computeDockGlassGeometry } from "../packages/workspace/src/dockLiquidGlass";
 import {
-    buildDockGlassFragmentShader,
-    computeDockGlassGeometry,
-    DOCK_GLASS_ACTIVE_PARAMS,
-    DOCK_GLASS_CANVAS_PAD,
-    DOCK_GLASS_FRAGMENT_SHADER,
-    DOCK_GLASS_PARAM_KEYS,
-    shouldDisableDockGlass,
-} from "../packages/workspace/src/dockLiquidGlass";
-import {
-    resolveGlassOpticalUniforms,
+    resolveGlassSurfaceCssVars,
     resolveHostGlassCssVars,
-} from "../packages/workspace/src/liquidGlass";
+} from "../packages/ui/src/glassMaterial";
+import {
+    buildLiquidGlassFragmentShader,
+    LIQUID_GLASS_ACTIVE_PARAMS,
+    LIQUID_GLASS_CANVAS_PAD,
+    LIQUID_GLASS_FRAGMENT_SHADER,
+    LIQUID_GLASS_PARAM_KEYS,
+    resolveGlassOpticalUniforms,
+    shouldDisableLiquidGlass,
+} from "../packages/ui/src/liquidGlassCore";
 import { visiblePanes } from "../packages/workspace/src/Workspace";
 import {
     canAcceptDrop,
@@ -1059,10 +1060,10 @@ describe("workspace presentation", () => {
             pillW: 248,
             pillH: 92,
             radius: 28,
-            canvasOriginX: 516 - DOCK_GLASS_CANVAS_PAD,
-            canvasOriginY: 688 - DOCK_GLASS_CANVAS_PAD,
-            canvasW: 248 + DOCK_GLASS_CANVAS_PAD * 2,
-            canvasH: 92 + DOCK_GLASS_CANVAS_PAD * 2,
+            canvasOriginX: 516 - LIQUID_GLASS_CANVAS_PAD,
+            canvasOriginY: 688 - LIQUID_GLASS_CANVAS_PAD,
+            canvasW: 248 + LIQUID_GLASS_CANVAS_PAD * 2,
+            canvasH: 92 + LIQUID_GLASS_CANVAS_PAD * 2,
         });
 
         // Asymmetric landscape iPhone safe area shifts Dock right of viewport centerline without distortion
@@ -1072,7 +1073,7 @@ describe("workspace presentation", () => {
             28,
         );
         expect(shifted?.pillX).toBe(320);
-        expect(shifted?.canvasOriginX).toBe(320 - DOCK_GLASS_CANVAS_PAD);
+        expect(shifted?.canvasOriginX).toBe(320 - LIQUID_GLASS_CANVAS_PAD);
 
         // Pre-sized centered canvas during transition preserves exact sub-pixel origin without buffer churn
         const presized = computeDockGlassGeometry(
@@ -1115,28 +1116,28 @@ describe("workspace presentation", () => {
 
     it("disables Dock Liquid Glass whenever reduced transparency or high contrast is active", () => {
         expect(
-            shouldDisableDockGlass({
+            shouldDisableLiquidGlass({
                 reducedTransparency: false,
                 highContrast: false,
                 dataReduceTransparency: false,
             }),
         ).toBe(false);
         expect(
-            shouldDisableDockGlass({
+            shouldDisableLiquidGlass({
                 reducedTransparency: true,
                 highContrast: false,
                 dataReduceTransparency: false,
             }),
         ).toBe(true);
         expect(
-            shouldDisableDockGlass({
+            shouldDisableLiquidGlass({
                 reducedTransparency: false,
                 highContrast: true,
                 dataReduceTransparency: false,
             }),
         ).toBe(true);
         expect(
-            shouldDisableDockGlass({
+            shouldDisableLiquidGlass({
                 reducedTransparency: false,
                 highContrast: false,
                 dataReduceTransparency: true,
@@ -1146,7 +1147,7 @@ describe("workspace presentation", () => {
 
     it("guards Dock Liquid Glass GLSL against reverse smoothstep and unguarded pow undefined behavior", () => {
         // Strip single-line comments before static audit.
-        const glsl = DOCK_GLASS_FRAGMENT_SHADER.replace(/\/\/[^\n]*/g, "");
+        const glsl = LIQUID_GLASS_FRAGMENT_SHADER.replace(/\/\/[^\n]*/g, "");
         // 1. Every numeric smoothstep(edge0, edge1, x) must satisfy edge0 < edge1 per GLSL ES 1.00 §8.3.
         const smoothsteps = [
             ...glsl.matchAll(
@@ -1174,8 +1175,8 @@ describe("workspace presentation", () => {
     });
 
     it("keeps shared S1 frozen shader at 10 runtime uniforms while staying single-source-of-truth with calibration mode", () => {
-        expect(DOCK_GLASS_CANVAS_PAD).toBe(2);
-        expect(DOCK_GLASS_PARAM_KEYS.length).toBe(28);
+        expect(LIQUID_GLASS_CANVAS_PAD).toBe(2);
+        expect(LIQUID_GLASS_PARAM_KEYS.length).toBe(28);
 
         // Production frozen shader exposes ONLY 8 geometry/texture uniforms + 2 intensity vec4 uniforms.
         const coreUniforms = [
@@ -1191,15 +1192,15 @@ describe("workspace presentation", () => {
         const intensityUniforms = ["u_optScale", "u_optTone"];
         const productionUniforms = [...coreUniforms, ...intensityUniforms];
         const frozenUniforms = [
-            ...DOCK_GLASS_FRAGMENT_SHADER.matchAll(
+            ...LIQUID_GLASS_FRAGMENT_SHADER.matchAll(
                 /^\s*uniform\s+\w+\s+(\w+);/gm,
             ),
         ].map((m) => m[1]);
         expect(frozenUniforms).toEqual(productionUniforms);
 
         // Non-tautological bidirectional check: every u_* optical symbol referenced in the GLSL body
-        // must match DOCK_GLASS_PARAM_KEYS with zero dead or undeclared optical parameters.
-        const shaderBody = DOCK_GLASS_FRAGMENT_SHADER.replace(
+        // must match LIQUID_GLASS_PARAM_KEYS with zero dead or undeclared optical parameters.
+        const shaderBody = LIQUID_GLASS_FRAGMENT_SHADER.replace(
             /^\s*(?:uniform|const)\s+[^\n;]+;\s*$/gm,
             "",
         );
@@ -1210,7 +1211,7 @@ describe("workspace presentation", () => {
                 .filter((name) => !prodSet.has(name)),
         );
         const declaredOptical = new Set(
-            DOCK_GLASS_PARAM_KEYS.map((key) => `u_${key}`),
+            LIQUID_GLASS_PARAM_KEYS.map((key) => `u_${key}`),
         );
         expect([...referencedOptical].sort()).toEqual(
             [...declaredOptical].sort(),
@@ -1218,21 +1219,21 @@ describe("workspace presentation", () => {
 
         // Calibration uniform mode shares the exact same GLSL body and exposes 8 core + 28 optical uniforms
         // (with u_optScale/u_optTone baked to identity so 1A calibration tools remain directly compatible).
-        const calibShader = buildDockGlassFragmentShader(
-            DOCK_GLASS_ACTIVE_PARAMS,
+        const calibShader = buildLiquidGlassFragmentShader(
+            LIQUID_GLASS_ACTIVE_PARAMS,
             "uniforms",
         );
         const calibUniforms = [
             ...calibShader.matchAll(/^\s*uniform\s+\w+\s+(\w+);/gm),
         ].map((m) => m[1]);
         expect(calibUniforms.length).toBe(coreUniforms.length + 28);
-        for (const key of DOCK_GLASS_PARAM_KEYS) {
+        for (const key of LIQUID_GLASS_PARAM_KEYS) {
             expect(
-                Number.isFinite(DOCK_GLASS_ACTIVE_PARAMS[key]),
+                Number.isFinite(LIQUID_GLASS_ACTIVE_PARAMS[key]),
                 `Non-finite optical param: ${key}`,
             ).toBe(true);
             expect(
-                DOCK_GLASS_FRAGMENT_SHADER,
+                LIQUID_GLASS_FRAGMENT_SHADER,
                 `Missing frozen GLSL const u_${key}`,
             ).toContain(`const float u_${key} =`);
             expect(
@@ -1240,8 +1241,8 @@ describe("workspace presentation", () => {
                 `Missing calibration GLSL uniform u_${key}`,
             ).toContain(`uniform float u_${key};`);
         }
-        expect(DOCK_GLASS_ACTIVE_PARAMS.bevelW).toBeGreaterThan(0);
-        expect(DOCK_GLASS_ACTIVE_PARAMS.blurCore).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.bevelW).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.blurCore).toBeGreaterThan(0);
     });
 
     it("maps glassIntensity continuously with exact Dock S1 default parity and bounded CSS frosted vars", () => {
@@ -1284,7 +1285,12 @@ describe("workspace presentation", () => {
             expect(dense.optTone[3]).toBeGreaterThan(0.45);
         }
 
-        // CSS host variables match Stage 2 / 3A defaults identically at 35 and stay within readable floors.
+        // CSS surface & host variables share one source of truth and match Stage 2 / 3A defaults at 35.
+        expect(resolveGlassSurfaceCssVars(DEFAULT_GLASS_INTENSITY)).toEqual({
+            "--skynet-pill-alpha-light": "74%",
+            "--skynet-pill-alpha-dark": "64%",
+            "--skynet-pill-blur": "28px",
+        });
         expect(resolveHostGlassCssVars(DEFAULT_GLASS_INTENSITY)).toEqual({
             "--skynet-menu-alpha-light": "76%",
             "--skynet-menu-alpha-dark": "66%",
@@ -1517,11 +1523,7 @@ describe("workspace presentation", () => {
         const stage3aCss = stripComments(
             launcherCss.slice(launcherCss.indexOf("*/", stage3aIndex) + 2),
         );
-        expect(stage3aCss).toContain('[data-desktop-pill="true"]');
-        expect(stage3aCss).toContain(
-            '[data-desktop-pill="true"][data-glass-surface="webgl"]',
-        );
-        expect(stage3aCss).toContain("[data-shared-liquid-glass]");
+        expect(stage3aCss).not.toContain('[role="toolbar"][aria-label="桌面"]');
         expect(stage3aCss).toContain(".skynet-pane-toolbar");
         expect(stage3aCss).toContain('[data-toolbar-capsule="start"]');
         expect(stage3aCss).toContain("dialog[data-command-palette]");
@@ -1533,6 +1535,40 @@ describe("workspace presentation", () => {
         expect(stage3aCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
         expect(stage3aCss).not.toContain("!important");
         expect(stage3aCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+
+        const uiGlassCss = stripComments(
+            readFileSync(
+                new URL("../packages/ui/src/glass.css", import.meta.url),
+                "utf8",
+            ),
+        );
+        expect(uiGlassCss).toContain('[data-liquid-glass="true"]');
+        expect(uiGlassCss).toContain(
+            '[data-liquid-glass="true"][data-glass-surface="webgl"]',
+        );
+        expect(uiGlassCss).toContain(':root[data-reduce-transparency="true"]');
+        expect(uiGlassCss).toContain(
+            "@media (prefers-reduced-transparency: reduce)",
+        );
+        expect(uiGlassCss).toContain("@media (prefers-contrast: more)");
+        expect(uiGlassCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(uiGlassCss).not.toContain("!important");
+        expect(uiGlassCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+
+        const uiRegionCss = stripComments(
+            readFileSync(
+                new URL(
+                    "../packages/ui/src/liquidGlassRegion.css",
+                    import.meta.url,
+                ),
+                "utf8",
+            ),
+        );
+        expect(uiRegionCss).toContain("[data-liquid-glass-region]");
+        expect(uiRegionCss).toContain("[data-liquid-glass-canvas]");
+        expect(uiRegionCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(uiRegionCss).not.toContain("!important");
+        expect(uiRegionCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
 
         const viewportCss = readFileSync(
             new URL("../packages/app-sdk/src/viewport.css", import.meta.url),

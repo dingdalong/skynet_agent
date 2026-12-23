@@ -18,6 +18,8 @@ export function sharedAppAliases(root = clientRoot) {
         "@skynet/app-sdk/protocol": `${root}packages/app-sdk/src/protocol.ts`,
         "@skynet/app-sdk/platform": `${root}packages/app-sdk/src/platform.ts`,
         "@skynet/app-sdk": `${root}packages/app-sdk/src/bridge.ts`,
+        "@skynet/ui/s1": `${root}packages/ui/src/s1.ts`,
+        "@skynet/ui": `${root}packages/ui/src/index.ts`,
         "@skynet/tokens": `${root}packages/tokens/theme.ts`,
     };
 }

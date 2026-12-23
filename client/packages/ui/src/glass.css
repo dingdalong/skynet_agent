@@ -1,0 +1,111 @@
+/* Shared <LiquidGlass> capsule surface: solid baseline, CSS frosted fallback, S1 active handoff & a11y fallbacks */
+[data-liquid-glass="true"] {
+    box-sizing: border-box;
+    min-height: var(--size-element-md);
+    padding-inline: var(--spacing-1);
+    border-radius: var(--radius-full);
+    background-color: var(--color-background-surface);
+    box-shadow:
+        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
+        var(--shadow-low);
+}
+
+[data-liquid-glass="true"] .astryx-button,
+[data-liquid-glass="true"] .astryx-icon-button {
+    border-radius: var(--radius-full);
+}
+
+@supports (
+    (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
+) {
+    [data-liquid-glass="true"] {
+        background-color: light-dark(
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 82%,
+                        var(--color-background-body)
+                    )
+                    var(--skynet-pill-alpha-light, 74%),
+                transparent
+            ),
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 84%,
+                        var(--color-on-dark)
+                    )
+                    var(--skynet-pill-alpha-dark, 64%),
+                transparent
+            )
+        );
+        box-shadow:
+            0 0 0 0.5px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-light) 10%, transparent),
+                    color-mix(in oklab, var(--color-on-light) 32%, transparent)
+                ),
+            inset 0 0 0 1px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-dark) 56%, transparent),
+                    color-mix(in oklab, var(--color-on-dark) 14%, transparent)
+                ),
+            var(--shadow-low);
+        -webkit-backdrop-filter: blur(var(--skynet-pill-blur, 28px))
+            saturate(1.45);
+        backdrop-filter: blur(var(--skynet-pill-blur, 28px)) saturate(1.45);
+    }
+}
+
+/* Yield CSS frosted paint only after an owning S1 region has successfully drawn this capsule */
+[data-liquid-glass="true"][data-glass-surface="webgl"] {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+:root[data-reduce-transparency="true"] [data-liquid-glass="true"],
+:root[data-reduce-transparency="true"]
+    [data-liquid-glass="true"][data-glass-surface="webgl"] {
+    background-color: var(--color-background-surface);
+    background-image: none;
+    box-shadow:
+        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
+        var(--shadow-low);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    [data-liquid-glass="true"],
+    [data-liquid-glass="true"][data-glass-surface="webgl"] {
+        background-color: var(--color-background-surface);
+        background-image: none;
+        box-shadow:
+            0 0 0 0.5px
+                color-mix(in oklab, var(--color-border) 90%, transparent),
+            var(--shadow-low);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+}
+
+@media (prefers-contrast: more) {
+    [data-liquid-glass="true"],
+    [data-liquid-glass="true"][data-glass-surface="webgl"],
+    :root[data-reduce-transparency="true"] [data-liquid-glass="true"],
+    :root[data-reduce-transparency="true"]
+        [data-liquid-glass="true"][data-glass-surface="webgl"] {
+        background-color: var(--color-background-surface);
+        background-image: none;
+        box-shadow:
+            inset 0 0 0 1px var(--color-border-emphasized, var(--color-border)),
+            var(--shadow-low);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+}

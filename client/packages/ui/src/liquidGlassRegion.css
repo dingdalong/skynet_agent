@@ -1,0 +1,53 @@
+/* Optional S1 local-region canvas host styles (loaded only by @skynet/ui/s1 and host S1 surfaces) */
+[data-liquid-glass-region] {
+    position: relative;
+    isolation: isolate;
+}
+
+[data-liquid-glass-region="true"] {
+    overflow: hidden;
+}
+
+[data-liquid-glass-region="bleed"] {
+    overflow: visible;
+}
+
+[data-liquid-glass-region] > :not([data-liquid-glass-canvas]) {
+    position: relative;
+    z-index: 1;
+}
+
+[data-liquid-glass-canvas] {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 0;
+    display: block;
+}
+
+[data-liquid-glass-region="bleed"] > [data-liquid-glass-canvas] {
+    top: -2px;
+    left: -2px;
+    right: auto;
+    bottom: auto;
+    width: calc(100% + 4px);
+    height: calc(100% + 4px);
+}
+
+:root[data-reduce-transparency="true"] [data-liquid-glass-canvas] {
+    display: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    [data-liquid-glass-canvas] {
+        display: none;
+    }
+}
+
+@media (prefers-contrast: more) {
+    [data-liquid-glass-canvas] {
+        display: none;
+    }
+}

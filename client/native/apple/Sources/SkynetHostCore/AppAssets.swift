@@ -29,6 +29,11 @@ public enum AppPresentation {
                     root.dataset.reduceMotion = String(preferences.reduceMotion);
                     root.toggleAttribute("data-astryx-reduced-motion", Boolean(preferences.reduceMotion));
                     root.dataset.reduceTransparency = "\(reduceTransparencyLiteral)";
+                    const rawIntensity = preferences.glassIntensity;
+                    const intensity = typeof rawIntensity === "number" && Number.isFinite(rawIntensity)
+                        ? Math.max(0, Math.min(100, Math.round(rawIntensity)))
+                        : 35;
+                    root.dataset.glassIntensity = String(intensity);
                 })();
                 """,
             injectionTime: .atDocumentStart, forMainFrameOnly: true)

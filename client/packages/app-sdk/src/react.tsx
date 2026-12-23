@@ -28,6 +28,7 @@ import "./viewport.css";
 import type { AppSnapshot, Json, PaneToolbarItem } from "@skynet/contracts";
 import { installNativeInteraction } from "../../tokens/native-interaction";
 import { installAutoHideScrollbars } from "../../tokens/scrollbars";
+import { applyDocumentGlassIntensity } from "../../ui/src/glassMaterial";
 import {
     AppHttpError,
     getSnapshot,
@@ -107,6 +108,12 @@ export function AppBoundary({ children }: { children: ReactNode }) {
     const snapshot = useSyncExternalStore(subscribe, getSnapshot);
     useEffect(() => installAutoHideScrollbars(), []);
     useEffect(() => installNativeInteraction(), []);
+    useLayoutEffect(() => {
+        applyDocumentGlassIntensity(
+            snapshot?.preferences.glassIntensity,
+            false,
+        );
+    }, [snapshot?.preferences.glassIntensity]);
     useLayoutEffect(() => {
         const reduceMotion = snapshot?.preferences.reduceMotion ?? false;
         document.documentElement.dataset.reduceMotion = String(reduceMotion);

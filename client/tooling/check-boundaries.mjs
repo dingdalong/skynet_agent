@@ -149,6 +149,11 @@ async function inspect(folder) {
         const isRuntime = isBuiltin && /runtime\.ts$/.test(relative);
         const isAgentClient = relative.startsWith("packages/agent-client/");
         const isWorkspace = relative.startsWith("packages/workspace/");
+        const isUi = relative.startsWith("packages/ui/");
+        const isUiMainEntry =
+            relative === "packages/ui/src/index.ts" ||
+            relative === "packages/ui/src/LiquidGlass.tsx" ||
+            relative === "packages/ui/src/glassMaterial.ts";
         const isBridge = relative.startsWith("packages/host-bridge/");
         const webUI = relative.startsWith("apps/host/web/");
         const webHost = relative.startsWith("packages/web-host/");
@@ -227,11 +232,36 @@ async function inspect(folder) {
                     `${relative}: host must not import subapp presentation`,
                 );
             if (
-                (isWorkspace || isBridge) &&
+                (isWorkspace || isBridge || isUi) &&
                 /^(@skynet\/app-sdk|node:)|apps\/host|builtins\//.test(name)
             )
                 failures.push(
                     `${relative}: shared layer imports platform or subapp code ${name}`,
+                );
+            if (
+                isUi &&
+                /(packages\/workspace|@skynet\/workspace|\.\.\/workspace)/.test(
+                    name,
+                )
+            )
+                failures.push(
+                    `${relative}: @skynet/ui must stay independent of workspace (${name})`,
+                );
+            if (
+                isUiMainEntry &&
+                /(liquidGlassCore|LiquidGlassRegion|\.\/s1|\.\.\/s1|@skynet\/ui\/s1|\.webp)/.test(
+                    name,
+                )
+            )
+                failures.push(
+                    `${relative}: lightweight @skynet/ui entry must not pull S1 or wallpaper (${name})`,
+                );
+            if (
+                (isBridge || webHost || isRuntime || isAgentClient) &&
+                /^@skynet\/ui(\/|$)/.test(name)
+            )
+                failures.push(
+                    `${relative}: non-UI layer must not import ${name}`,
                 );
             if (isBridge && /^react(-dom)?(\/|$)/.test(name))
                 failures.push(

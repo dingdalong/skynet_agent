@@ -68,10 +68,12 @@ import {
     attachDockLiquidGlass,
     type DockLiquidGlassHandle,
 } from "./dockLiquidGlass";
+import { LiquidGlass } from "@skynet/ui";
+import "../../ui/src/liquidGlassRegion.css";
 import {
-    attachSharedGlassSurface,
-    type SharedGlassSurfaceHandle,
-} from "./liquidGlass";
+    attachLiquidGlassRegion,
+    type LiquidGlassRegionHandle,
+} from "../../ui/src/liquidGlassCore";
 import { formatServerHost } from "./presentation";
 import { LayoutSnapshotBoundary, useLauncherMotion } from "./useLauncherMotion";
 import { wallpaperArtworkSrc, wallpaperBackgroundStyle } from "./wallpaper";
@@ -205,6 +207,7 @@ export function Launchers({
     const showToast = useToast();
     const root = useRef<HTMLElement>(null);
     const dockRowRef = useRef<HTMLElement>(null);
+    const topbarSectionRef = useRef<HTMLDivElement>(null);
     const previewRef = useRef<HTMLDivElement>(null);
     const liftedPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
     const placementRef = useRef<Placement | null>(null);
@@ -319,7 +322,7 @@ export function Launchers({
     }, [activeLiftedApp]);
 
     const dockGlassRef = useRef<DockLiquidGlassHandle | null>(null);
-    const topbarGlassRef = useRef<SharedGlassSurfaceHandle | null>(null);
+    const topbarGlassRef = useRef<LiquidGlassRegionHandle | null>(null);
     const wallpaperSrc = wallpaperArtworkSrc(
         preferences.wallpaper,
         effectiveDark,
@@ -332,8 +335,8 @@ export function Launchers({
         const dockEl = dockRowRef.current?.querySelector<HTMLElement>(
             '[data-drop-area="dock"]',
         );
-        const toolbarEl = rootEl?.querySelector<HTMLElement>(
-            '[role="toolbar"][aria-label="桌面"]',
+        const toolbarEl = topbarSectionRef.current?.querySelector<HTMLElement>(
+            '[data-liquid-glass-region="bleed"]',
         );
         if (!rootEl) return;
         const dockHandle = dockEl
@@ -346,14 +349,13 @@ export function Launchers({
               )
             : null;
         const topbarHandle = toolbarEl
-            ? attachSharedGlassSurface(
+            ? attachLiquidGlassRegion({
                   rootEl,
-                  toolbarEl,
-                  '[data-desktop-pill="true"]',
-                  wallpaperSrc,
-                  effectiveDark,
-                  glassIntensity,
-              )
+                  hostEl: toolbarEl,
+                  backgroundSrc: wallpaperSrc,
+                  dark: effectiveDark,
+                  intensity: glassIntensity,
+              })
             : null;
         dockGlassRef.current = dockHandle;
         topbarGlassRef.current = topbarHandle;
@@ -372,19 +374,12 @@ export function Launchers({
             effectiveDark,
             glassIntensity,
         );
-        topbarGlassRef.current?.update(
-            wallpaperSrc,
-            effectiveDark,
-            glassIntensity,
-        );
+        topbarGlassRef.current?.update({
+            backgroundSrc: wallpaperSrc,
+            dark: effectiveDark,
+            intensity: glassIntensity,
+        });
     }, [wallpaperSrc, effectiveDark, glassIntensity]);
-
-    const hasOpenPalette = Boolean(onOpenPalette);
-    const userLabel = snapshot.user?.username ?? "";
-    useEffect(() => {
-        if (embedded) return;
-        topbarGlassRef.current?.syncPills();
-    }, [embedded, compact, hasOpenPalette, userLabel]);
 
     useLayoutEffect(() => {
         const switchedTier = prevTierRef.current !== layoutTier;
@@ -1001,7 +996,9 @@ export function Launchers({
             >
                 {!embedded && (
                     <Toolbar
+                        ref={topbarSectionRef}
                         label="桌面"
+                        data-liquid-glass-region="bleed"
                         data-single-row-toolbar=""
                         style={{
                             paddingBlockStart:
@@ -1021,11 +1018,7 @@ export function Launchers({
                                 }}
                             >
                                 {onOpenPalette && (
-                                    <HStack
-                                        data-desktop-pill="true"
-                                        align="center"
-                                        gap={0.5}
-                                    >
+                                    <LiquidGlass>
                                         {compact ? (
                                             <IconButton
                                                 icon={
@@ -1064,15 +1057,12 @@ export function Launchers({
                                                 onClick={onOpenPalette}
                                             />
                                         )}
-                                    </HStack>
+                                    </LiquidGlass>
                                 )}
                             </HStack>
                         }
                         endContent={
-                            <HStack
-                                data-desktop-pill="true"
-                                align="center"
-                                gap={0.5}
+                            <LiquidGlass
                                 style={{ minWidth: 0, maxWidth: "100%" }}
                             >
                                 <IconButton
@@ -1203,7 +1193,7 @@ export function Launchers({
                                         ]}
                                     />
                                 )}
-                            </HStack>
+                            </LiquidGlass>
                         }
                     />
                 )}

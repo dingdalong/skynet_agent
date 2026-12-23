@@ -1,12 +1,12 @@
 import {
-    applyDockGlassOpticalUniforms,
-    buildDockGlassFragmentShader,
-    DOCK_GLASS_ACTIVE_PARAMS,
-    DOCK_GLASS_CANVAS_PAD,
-    DOCK_GLASS_VERTEX_SHADER,
+    applyLiquidGlassOpticalUniforms as applyDockGlassOpticalUniforms,
+    buildLiquidGlassFragmentShader as buildDockGlassFragmentShader,
+    LIQUID_GLASS_ACTIVE_PARAMS as DOCK_GLASS_ACTIVE_PARAMS,
+    LIQUID_GLASS_CANVAS_PAD as DOCK_GLASS_CANVAS_PAD,
+    LIQUID_GLASS_VERTEX_SHADER as DOCK_GLASS_VERTEX_SHADER,
     resolveOpticalUniformLocations,
-    type DockGlassOpticalParams,
-} from "../../packages/workspace/src/dockLiquidGlass";
+    type LiquidGlassOpticalParams as DockGlassOpticalParams,
+} from "../../packages/ui/src/liquidGlassCore";
 import {
     CAL_R2_FRAGMENT_SHADER,
     CAL_R3_1A_FRAGMENT_SHADER,

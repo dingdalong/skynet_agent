@@ -61,6 +61,8 @@ echo "[2/5] Bundling formal Fixed-Shell <Launchers /> + S1 verification harness 
 cp "$SCRIPT_DIR/wk-verify-dock.html" "$OUT_DIR/"
 "$CLIENT_DIR/node_modules/.bin/esbuild" "$SCRIPT_DIR/verify-dock-motion.tsx" \
     --bundle --format=iife --loader:.webp=file --loader:.css=css \
+    "--alias:@skynet/ui/s1=$CLIENT_DIR/packages/ui/src/s1.ts" \
+    "--alias:@skynet/ui=$CLIENT_DIR/packages/ui/src/index.ts" \
     --outfile="$OUT_DIR/verify-dock-motion.bundle.js"
 
 echo "[3/5] Running formal <Launchers /> + S1 interactive verification in real macOS 27 WKWebView"

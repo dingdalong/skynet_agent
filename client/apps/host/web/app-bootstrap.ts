@@ -39,7 +39,7 @@
     const root = document.documentElement;
     let preferences = snapshot.preferences;
     const applyTheme = () => {
-        const { appearance, reduceMotion } = preferences;
+        const { appearance, reduceMotion, glassIntensity } = preferences;
         root.dataset.astryxTheme = "neutral";
         if (appearance === "light" || appearance === "dark") {
             root.dataset.theme = appearance;
@@ -51,6 +51,12 @@
             "data-astryx-reduced-motion",
             Boolean(reduceMotion),
         );
+        const intensity =
+            typeof glassIntensity === "number" &&
+            Number.isFinite(glassIntensity)
+                ? Math.max(0, Math.min(100, Math.round(glassIntensity)))
+                : 35;
+        root.dataset.glassIntensity = String(intensity);
     };
     applyTheme();
 

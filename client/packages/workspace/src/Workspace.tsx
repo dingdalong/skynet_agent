@@ -72,6 +72,7 @@ import type {
     WorkspaceCommandName,
 } from "@skynet/contracts";
 import { tokens } from "@skynet/tokens";
+import { LiquidGlass } from "@skynet/ui";
 import { CommandPaletteModal } from "./CommandPaletteModal";
 import { AppArtwork, Launchers } from "./Launchers";
 import {
@@ -1175,18 +1176,13 @@ export function Workspace(props: ShellProps) {
                                             "var(--window-controls-end, 0px)",
                                     }}
                                 >
-                                    <HStack
-                                        data-desktop-pill="true"
-                                        align="center"
-                                        gap={0.5}
-                                        style={{ flexShrink: 0 }}
-                                    >
+                                    <LiquidGlass style={{ flexShrink: 0 }}>
                                         {control(
                                             "返回桌面",
                                             "chevronLeft",
                                             () => execute("home"),
                                         )}
-                                    </HStack>
+                                    </LiquidGlass>
                                     <Heading
                                         level={3}
                                         accessibilityLevel={1}
@@ -1210,11 +1206,7 @@ export function Workspace(props: ShellProps) {
                                 </HStack>
                             }
                             endContent={
-                                <HStack
-                                    data-desktop-pill="true"
-                                    align="center"
-                                    gap={0.5}
-                                >
+                                <LiquidGlass>
                                     {recentApps.length > 1 && (
                                         <IconButton
                                             icon={
@@ -1290,7 +1282,7 @@ export function Workspace(props: ShellProps) {
                                             ]}
                                         />
                                     )}
-                                </HStack>
+                                </LiquidGlass>
                             }
                         />
                         {showOverviewFilters && (
