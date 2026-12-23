@@ -130,6 +130,86 @@ function checkTimingBreakdown(
             lastIn > firstIn,
             `[FAIL] ${label}.lastEffectiveInputAtMs(${lastIn}) <= firstInputAtMs(${firstIn})`,
         );
+        check(
+            onsetAt > lastIn,
+            `[FAIL] ${label}.onsetAtMs(${onsetAt}) <= lastEffectiveInputAtMs(${lastIn}) (brief initial wiggle leaked into final expansion onset)`,
+        );
+        const onsetFromLast = reqNum(
+            obj?.onsetFromLastInputMs,
+            `${label}.onsetFromLastInputMs`,
+        );
+        if (onsetFromLast !== null) {
+            check(
+                onsetFromLast > 0 &&
+                    Math.abs(onsetAt - lastIn - onsetFromLast) <= 0.25,
+                `[FAIL] ${label}.onsetFromLastInputMs(${onsetFromLast}) !== onsetAtMs(${onsetAt}) - lastEffectiveInputAtMs(${lastIn})`,
+            );
+        }
+        const widthAtLast = reqNum(
+            obj?.widthAtLastEffectiveInputPt,
+            `${label}.widthAtLastEffectiveInputPt`,
+        );
+        const initialPeak = reqNum(
+            obj?.initialPeakDeltaPt,
+            `${label}.initialPeakDeltaPt`,
+        );
+        const finalBase = reqNum(
+            obj?.finalOnsetBaseWidthPt,
+            `${label}.finalOnsetBaseWidthPt`,
+        );
+        if (widthAtLast !== null) {
+            checkRange(
+                widthAtLast,
+                235.5,
+                308.5,
+                `${label}.widthAtLastEffectiveInputPt`,
+            );
+        }
+        if (initialPeak !== null) {
+            check(
+                initialPeak >= 0,
+                `[FAIL] ${label}.initialPeakDeltaPt=${initialPeak} < 0`,
+            );
+        }
+        if (finalBase !== null && widthAtLast !== null) {
+            check(
+                finalBase <= widthAtLast + 0.05 && finalBase >= 235.5,
+                `[FAIL] ${label}.finalOnsetBaseWidthPt=${finalBase} invalid vs widthAtLastEffectiveInputPt=${widthAtLast}`,
+            );
+        }
+        check(
+            typeof obj?.initialWiggleExceededHalfPt === "boolean",
+            `[MISSING] ${label}.initialWiggleExceededHalfPt must be boolean (${obj?.initialWiggleExceededHalfPt})`,
+        );
+        if (obj?.initialWiggleExceededHalfPt === true) {
+            const initOnset = reqNum(
+                obj?.initialOnsetAtMs,
+                `${label}.initialOnsetAtMs`,
+            );
+            if (initOnset !== null) {
+                check(
+                    initOnset >= firstIn && initOnset <= lastIn + 0.05,
+                    `[FAIL] ${label}.initialOnsetAtMs(${initOnset}) outside [firstInputAtMs(${firstIn}), lastEffectiveInputAtMs(${lastIn})]`,
+                );
+            }
+            if (initialPeak !== null) {
+                check(
+                    initialPeak >= 0.5,
+                    `[FAIL] ${label}.initialPeakDeltaPt(${initialPeak}) < 0.5 when initialWiggleExceededHalfPt=true`,
+                );
+            }
+        } else if (obj?.initialWiggleExceededHalfPt === false) {
+            check(
+                obj?.initialOnsetAtMs === null,
+                `[FAIL] ${label}.initialOnsetAtMs(${obj?.initialOnsetAtMs}) expected null when initialWiggleExceededHalfPt=false`,
+            );
+            if (initialPeak !== null) {
+                check(
+                    initialPeak < 0.5,
+                    `[FAIL] ${label}.initialPeakDeltaPt(${initialPeak}) >= 0.5 when initialWiggleExceededHalfPt=false`,
+                );
+            }
+        }
     } else {
         check(
             lastIn >= firstIn,

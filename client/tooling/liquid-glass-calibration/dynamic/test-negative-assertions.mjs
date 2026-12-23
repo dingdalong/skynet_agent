@@ -2,7 +2,7 @@
 /**
  * Negative-mutation self-test for assert-dynamic-metrics.mjs.
  * 1) Verifies the unmutated baseline PASSES assert-dynamic-metrics.mjs first (exit 0).
- * 2) Injects 18 deliberate faults into cloned copies of the passing baseline and verifies
+ * 2) Injects 22 deliberate faults into cloned copies of the passing baseline and verifies
  *    EVERY mutation is rejected (exit !== 0) specifically for its targeted metric.
  *
  * Usage: node test-negative-assertions.mjs <passing_verify_json>
@@ -184,6 +184,53 @@ const mutations = [
         /\[MISSING\] edgeWiggle\.preInputWaitMs/,
         (d) => {
             delete d.scenarios.edgeWiggle.preInputWaitMs;
+        },
+    ],
+    // 4 edgeWiggle brief-vs-final onset separation & hidden-delay guards
+    [
+        "edge-wiggle-onset-leaked-before-last-input",
+        /edgeWiggle\.onsetAtMs\([^)]+\) <= lastEffectiveInputAtMs/,
+        (d) => {
+            const w = d.scenarios.edgeWiggle;
+            w.onsetAtMs = +(w.firstInputAtMs + 28).toFixed(1);
+            w.onsetMs = +(w.onsetAtMs - w.firstInputAtMs).toFixed(1);
+            w.onsetFromLastInputMs = +(
+                w.onsetAtMs - w.lastEffectiveInputAtMs
+            ).toFixed(1);
+            w.t98FromOnsetMs = +(w.t98AtMs - w.onsetAtMs).toFixed(1);
+        },
+    ],
+    [
+        "edge-wiggle-initial-onset-after-last-input",
+        /edgeWiggle\.initialOnsetAtMs\([^)]+\) outside \[firstInputAtMs/,
+        (d) => {
+            const w = d.scenarios.edgeWiggle;
+            w.initialWiggleExceededHalfPt = true;
+            w.initialPeakDeltaPt = 1.2;
+            w.initialOnsetAtMs = +(w.lastEffectiveInputAtMs + 20).toFixed(1);
+        },
+    ],
+    [
+        "edge-wiggle-missing-width-at-last-input",
+        /\[MISSING\] edgeWiggle\.widthAtLastEffectiveInputPt/,
+        (d) => {
+            delete d.scenarios.edgeWiggle.widthAtLastEffectiveInputPt;
+        },
+    ],
+    [
+        "edge-wiggle-hidden-start-delay-after-last-input",
+        /edgeWiggle\.t98FromLastInputMs=370 outside \[220, 360\]/,
+        (d) => {
+            const w = d.scenarios.edgeWiggle;
+            // True motion duration stays healthy (266ms <= 290ms), but onset stalled 104ms after last input:
+            // overall response latency assertions MUST still reject it!
+            w.onsetAtMs = +(w.lastEffectiveInputAtMs + 104).toFixed(1);
+            w.t98AtMs = +(w.lastEffectiveInputAtMs + 370).toFixed(1);
+            w.onsetMs = +(w.onsetAtMs - w.firstInputAtMs).toFixed(1);
+            w.onsetFromLastInputMs = 104;
+            w.t98FromInputMs = +(w.t98AtMs - w.firstInputAtMs).toFixed(1);
+            w.t98FromLastInputMs = 370;
+            w.t98FromOnsetMs = 266;
         },
     ],
 ];

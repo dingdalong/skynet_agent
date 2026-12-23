@@ -17,6 +17,10 @@ import type {
 } from "@skynet/contracts";
 import { Launchers } from "../../../packages/workspace/src/Launchers";
 import { previewPlacement } from "../../../packages/workspace/src/launcherLayout";
+import {
+    analyzeExpandTrajectory,
+    type ExpandCurveOptions,
+} from "./expand-curve";
 
 declare global {
     interface Window {
@@ -659,78 +663,18 @@ function analyzeExpandCurve(
     startW: number,
     targetW: number,
     fixedIconIds: string[],
+    options: ExpandCurveOptions = {},
 ) {
-    const delta = targetW - startW;
-    const dir = Math.sign(delta);
-    const thresh98 = Math.abs(delta) * 0.98;
-    const timing = samples.timing ?? {
-        preInputWaitMs: 0,
-        firstInputAtMs: 0,
-        lastEffectiveInputAtMs: 0,
-    };
-
-    let onsetAtMs: number | null = null;
-    let t98AtMs: number | null = null;
-    let settleAtMs: number | null = null;
-    let wrongWayFramesAfterOnset = 0;
-
-    for (let i = 0; i < samples.length; i += 1) {
-        const progressed = (samples[i].dockW - startW) * dir;
-        if (onsetAtMs === null && progressed >= 0.5)
-            onsetAtMs = samples[i].tFromStartMs;
-        if (t98AtMs === null && progressed >= thresh98)
-            t98AtMs = samples[i].tFromStartMs;
-        if (
-            settleAtMs === null &&
-            Math.abs(samples[i].dockW - targetW) <= 0.35
-        ) {
-            settleAtMs = samples[i].tFromStartMs;
-        }
-        if (i > 0) {
-            const step = samples[i].dockW - samples[i - 1].dockW;
-            if (onsetAtMs !== null && t98AtMs === null && step * dir < -0.5) {
-                wrongWayFramesAfterOnset += 1;
-            }
-        }
-    }
-
+    const curve = analyzeExpandTrajectory(
+        samples,
+        startW,
+        targetW,
+        samples.timing,
+        options,
+    );
     const win = summarizeWindow(samples, fixedIconIds);
     return {
-        preInputWaitMs: timing.preInputWaitMs,
-        firstInputAtMs: timing.firstInputAtMs,
-        lastEffectiveInputAtMs: timing.lastEffectiveInputAtMs,
-        onsetAtMs: onsetAtMs !== null ? +onsetAtMs.toFixed(1) : null,
-        t98AtMs: t98AtMs !== null ? +t98AtMs.toFixed(1) : null,
-        settleAtMs: settleAtMs !== null ? +settleAtMs.toFixed(1) : null,
-        onsetMs:
-            onsetAtMs !== null
-                ? +(onsetAtMs - timing.firstInputAtMs).toFixed(1)
-                : null,
-        onsetFromLastInputMs:
-            onsetAtMs !== null
-                ? +(onsetAtMs - timing.lastEffectiveInputAtMs).toFixed(1)
-                : null,
-        t98FromInputMs:
-            t98AtMs !== null
-                ? +(t98AtMs - timing.firstInputAtMs).toFixed(1)
-                : null,
-        t98FromLastInputMs:
-            t98AtMs !== null
-                ? +(t98AtMs - timing.lastEffectiveInputAtMs).toFixed(1)
-                : null,
-        t98FromOnsetMs:
-            onsetAtMs !== null && t98AtMs !== null
-                ? +(t98AtMs - onsetAtMs).toFixed(1)
-                : null,
-        settleMs:
-            settleAtMs !== null
-                ? +(settleAtMs - timing.firstInputAtMs).toFixed(1)
-                : null,
-        intermediateFrames: samples.filter(
-            (s) =>
-                (s.dockW - startW) * dir > 3 && (targetW - s.dockW) * dir > 3,
-        ).length,
-        wrongWayFramesAfterOnset,
+        ...curve,
         ...win,
     };
 }
@@ -1058,13 +1002,19 @@ async function runSuite() {
         }
     });
     glState.capturing = false;
-    const wigCurve = analyzeExpandCurve(wigSamples, 236, 308, fixed3);
+    const wigCurve = analyzeExpandCurve(wigSamples, 236, 308, fixed3, {
+        separateInitialWiggle: true,
+    });
     const edgeWiggle = {
         ...wigCurve,
         dragOutAtMs:
             wigOutOffsetMs !== null
                 ? +(wigCurve.firstInputAtMs + wigOutOffsetMs).toFixed(1)
                 : null,
+        traceFrames: wigSamples.slice(0, 32).map((s) => ({
+            t: s.tFromStartMs,
+            w: s.dockW,
+        })),
         maxGlWidthLagPt: +glState.maxWidthLagPt.toFixed(3),
     };
     await cancelDragEscape(rootEl, pidWig);
