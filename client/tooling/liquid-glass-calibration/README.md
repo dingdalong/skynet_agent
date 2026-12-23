@@ -3,7 +3,7 @@
 本目录存放 **开发验收专用** 的 Liquid Glass 程序化光学标定工具链，用于针对 macOS 27 原生 `NSGlassEffectView (.clear)` 进行统一 sRGB 像素对齐、分区域去稀释误差评估、5 阶段数值自动标定、正式宽窄屏几何实测、亚像素平移探测与正式打包组件实拍。
 
 - **零运行时依赖**：本目录不进入任何正式客户端打包产物（`dist/workspace`、`dist/web`、macOS/iOS App）。
-- **单一真源**：`calibrator.ts` 与 `eval-render.ts` 直接导入正式着色器 `../../packages/workspace/src/dockLiquidGlass.ts`，确保标定与正式运行完全一致。
+- **单一真源**：`calibrator.ts` 与 `eval-render.ts` 直接导入正式着色器 `../../packages/ui/src/liquidGlassCore.ts`，确保标定与正式运行（Dock、桌面顶栏与 `<LiquidGlassRegion>`）完全一致。
 - **二进制产物隔离**：所有生成的测试图、原生真值截图、对照图与 JSON 报告均写入已 gitignore 的 `client/test-artifacts/liquid-glass/` 子目录。
 
 ## 文件清单
@@ -17,7 +17,7 @@
 | `baselines.ts`                                                  | 保留 `v4`（标定前）、`Cal-R2`（第 2 轮）、`Cal-R3`（阶段 1A 历史基线，28pt pad + 4-tap FD 法线）与实验性 `S2` 13 点模糊核，用于多方对照与历史基线复现                                                               |
 | `calibrator.ts`                                                 | 5 阶段 GPU 自动标定器：区分并同条件实测 `v4`、`Cal-R2`、`Cal-R3 (1A Historical, 28pt pad)` 与正式 `S1 (Simplified Cal-R3, 2pt pad)`，输出分区域误差、亚像素平移波动与正式宽度 GPU 耗时（`calibration-result.json`） |
 | `wk-calibrator.swift` / `wk-calibrator.html`                    | 在真机 macOS `WKWebView`（Metal WebGL）中运行 `calibrator.ts`                                                                                                                                                       |
-| `eval-render.ts` / `wk-eval-batch.swift` / `wk-eval-batch.html` | 使用正式 `S1`（`DOCK_GLASS_ACTIVE_PARAMS`）与历史基线（`v4`、`Cal-R2`、`Cal-R3 (1A Historical)`）批量渲染全部测试图、真实壁纸、正式宽窄屏与 3 行亚像素平移序列                                                      |
+| `eval-render.ts` / `wk-eval-batch.swift` / `wk-eval-batch.html` | 使用正式 `S1`（`LIQUID_GLASS_ACTIVE_PARAMS`）与历史基线（`v4`、`Cal-R2`、`Cal-R3 (1A Historical)`）批量渲染全部测试图、真实壁纸、正式宽窄屏与 3 行亚像素平移序列                                                    |
 | `measure-production-dock.swift`                                 | 加载正式打包 `workspace/index.html`，实测 `Launchers.tsx` 在宽屏与窄屏下的 `getBoundingClientRect()` 与 `borderRadius`                                                                                              |
 | `capture-prod-app.swift`                                        | 加载正式打包 `skynet agent test.app/Contents/Resources/workspace`，实拍 6 套壁纸与窄屏真实 Dock                                                                                                                     |
 | `make-eval-visuals.swift`                                       | 从实测图像与 `calibration-result.json` 动态读取全部指标，按严格 1:1 原比例合成对照图（含 `S1 vs Cal-R3(1A)` 留出对照）、误差热力图、六组光学曲线图、3 行亚像素探测图与正式组件实拍总览                              |
