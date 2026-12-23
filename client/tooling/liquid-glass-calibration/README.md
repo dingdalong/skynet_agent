@@ -22,6 +22,7 @@
 | `capture-prod-app.swift`                                        | 加载正式打包 `skynet agent test.app/Contents/Resources/workspace`，实拍 6 套壁纸与窄屏真实 Dock                                                                                                                     |
 | `make-eval-visuals.swift`                                       | 从实测图像与 `calibration-result.json` 动态读取全部指标，按严格 1:1 原比例合成对照图（含 `S1 vs Cal-R3(1A)` 留出对照）、误差热力图、六组光学曲线图、3 行亚像素探测图与正式组件实拍总览                              |
 | `dynamic/`                                                      | 阶段 1B Dock 动态标定与正式组件交互复现工具集（原生主动拖拽采集/追踪/曲线拟合 + 正式 `<Launchers />` + `S1` 全场景 `WKWebView` 验证与 1:1 图表生成），详见 [dynamic/README.md](dynamic/README.md)                   |
+| `shared/`                                                       | 阶段 3D.5 共享 S1 与公共 UI 验收工具集（真实折射负对照、区域动态增删与纯位置变化、滑块竞态/取消、真实 `app-bootstrap.ts` 沙盒 iframe 跨应用快照同步、图片引用释放与 `app-toolchain` 6 组合模板依赖校验）            |
 
 ## 资源源路径
 
@@ -63,3 +64,13 @@ bash client/tooling/liquid-glass-calibration/run-calibration.sh \
 ## 动态标定与 1B 正式交互复现
 
 详见 [dynamic/README.md](dynamic/README.md)，支持从全新空目录一键执行原生主动拖拽轨迹拟合与正式 `<Launchers />` + `S1` 全量交互验证。
+
+## 共享 S1 与公共 UI 复现验证（3D.5）
+
+从全新空目录一键执行 WKWebView、Chromium、真实 `app-bootstrap.ts` 沙盒 iframe、Docker `app-toolchain` 双模板 6 组合及 13 项负向变异自检：
+
+```bash
+bash client/tooling/liquid-glass-calibration/shared/run-shared-verify.sh \
+    client/test-artifacts/liquid-glass/shared-cleanroom \
+    --chromium --toolchain --negative-test
+```
