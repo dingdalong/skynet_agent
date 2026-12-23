@@ -161,7 +161,7 @@
                         var(--color-background-surface) 80%,
                         var(--color-background-body)
                     )
-                    76%,
+                    var(--skynet-menu-alpha-light, 76%),
                 transparent
             ),
             color-mix(
@@ -171,7 +171,7 @@
                         var(--color-background-surface) 84%,
                         var(--color-on-dark)
                     )
-                    66%,
+                    var(--skynet-menu-alpha-dark, 66%),
                 transparent
             )
         );
@@ -187,8 +187,9 @@
                     color-mix(in oklab, var(--color-on-dark) 14%, transparent)
                 ),
             var(--shadow-low);
-        -webkit-backdrop-filter: blur(36px) saturate(1.5);
-        backdrop-filter: blur(36px) saturate(1.5);
+        -webkit-backdrop-filter: blur(var(--skynet-menu-blur, 36px))
+            saturate(1.5);
+        backdrop-filter: blur(var(--skynet-menu-blur, 36px)) saturate(1.5);
     }
 }
 
@@ -461,7 +462,29 @@ dialog[data-command-palette]::backdrop {
    Stage 3A: macOS 27 Desktop Topbar Capsules, Window Toolbars & Spotlight Palette
    ============================================================================ */
 
-/* Desktop topbar floating glass capsule groups (fixed 36px height matches toolbar geometry) */
+/* Desktop topbar floating glass capsule groups (shared S1 local-band WebGL layer + CSS fallback) */
+[role="toolbar"][aria-label="桌面"] {
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+}
+
+[role="toolbar"][aria-label="桌面"] > :not([data-shared-liquid-glass]) {
+    position: relative;
+    z-index: 1;
+}
+
+[data-shared-liquid-glass] {
+    position: absolute;
+    top: -2px;
+    left: -2px;
+    width: calc(100% + 4px);
+    height: calc(100% + 4px);
+    pointer-events: none;
+    z-index: 0;
+    display: block;
+}
+
 [data-desktop-pill="true"] {
     box-sizing: border-box;
     min-height: var(--size-element-md);
@@ -471,6 +494,14 @@ dialog[data-command-palette]::backdrop {
     box-shadow:
         0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
         var(--shadow-low);
+}
+
+[data-desktop-pill="true"][data-glass-surface="webgl"] {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
 }
 
 [data-desktop-pill="true"] .astryx-button,
@@ -588,7 +619,7 @@ dialog[data-command-palette]
                         var(--color-background-surface) 82%,
                         var(--color-background-body)
                     )
-                    74%,
+                    var(--skynet-pill-alpha-light, 74%),
                 transparent
             ),
             color-mix(
@@ -598,7 +629,7 @@ dialog[data-command-palette]
                         var(--color-background-surface) 84%,
                         var(--color-on-dark)
                     )
-                    64%,
+                    var(--skynet-pill-alpha-dark, 64%),
                 transparent
             )
         );
@@ -614,26 +645,42 @@ dialog[data-command-palette]
                     color-mix(in oklab, var(--color-on-dark) 14%, transparent)
                 ),
             var(--shadow-low);
-        -webkit-backdrop-filter: blur(28px) saturate(1.45);
-        backdrop-filter: blur(28px) saturate(1.45);
+        -webkit-backdrop-filter: blur(var(--skynet-pill-blur, 28px))
+            saturate(1.45);
+        backdrop-filter: blur(var(--skynet-pill-blur, 28px)) saturate(1.45);
+    }
+
+    [data-desktop-pill="true"][data-glass-surface="webgl"] {
+        background-color: transparent;
+        background-image: none;
+        box-shadow: none;
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
     }
 
     dialog[data-command-palette] {
         background-color: light-dark(
             color-mix(
                 in oklab,
-                var(--color-background-surface) 88%,
+                var(--color-background-surface)
+                    var(--skynet-palette-alpha-light, 88%),
                 transparent
             ),
             color-mix(
                 in oklab,
-                var(--color-background-surface) 84%,
+                var(--color-background-surface)
+                    var(--skynet-palette-alpha-dark, 84%),
                 transparent
             )
         );
-        -webkit-backdrop-filter: blur(36px) saturate(1.5);
-        backdrop-filter: blur(36px) saturate(1.5);
+        -webkit-backdrop-filter: blur(var(--skynet-menu-blur, 36px))
+            saturate(1.5);
+        backdrop-filter: blur(var(--skynet-menu-blur, 36px)) saturate(1.5);
     }
+}
+
+:root[data-reduce-transparency="true"] [data-shared-liquid-glass] {
+    display: none;
 }
 
 :root[data-reduce-transparency="true"] .skynet-overview-scrim {
@@ -642,8 +689,11 @@ dialog[data-command-palette]
     backdrop-filter: none;
 }
 
-:root[data-reduce-transparency="true"] [data-desktop-pill="true"] {
+:root[data-reduce-transparency="true"] [data-desktop-pill="true"],
+:root[data-reduce-transparency="true"]
+    [data-desktop-pill="true"][data-glass-surface="webgl"] {
     background-color: var(--color-background-surface);
+    background-image: none;
     box-shadow:
         0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
         var(--shadow-low);
@@ -658,8 +708,14 @@ dialog[data-command-palette]
 }
 
 @media (prefers-reduced-transparency: reduce) {
-    [data-desktop-pill="true"] {
+    [data-shared-liquid-glass] {
+        display: none;
+    }
+
+    [data-desktop-pill="true"],
+    [data-desktop-pill="true"][data-glass-surface="webgl"] {
         background-color: var(--color-background-surface);
+        background-image: none;
         box-shadow:
             0 0 0 0.5px
                 color-mix(in oklab, var(--color-border) 90%, transparent),
@@ -676,9 +732,17 @@ dialog[data-command-palette]
 }
 
 @media (prefers-contrast: more) {
+    [data-shared-liquid-glass] {
+        display: none;
+    }
+
     [data-desktop-pill="true"],
-    :root[data-reduce-transparency="true"] [data-desktop-pill="true"] {
+    [data-desktop-pill="true"][data-glass-surface="webgl"],
+    :root[data-reduce-transparency="true"] [data-desktop-pill="true"],
+    :root[data-reduce-transparency="true"]
+        [data-desktop-pill="true"][data-glass-surface="webgl"] {
         background-color: var(--color-background-surface);
+        background-image: none;
         box-shadow:
             inset 0 0 0 1px var(--color-border-emphasized, var(--color-border)),
             var(--shadow-low);

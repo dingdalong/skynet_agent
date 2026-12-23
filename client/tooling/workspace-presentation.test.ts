@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
-import type { AppSummary, HostSnapshot, Workspace } from "@skynet/contracts";
+import {
+    DEFAULT_GLASS_INTENSITY,
+    isValidGlassIntensity,
+    normalizeGlassIntensity,
+    type AppSummary,
+    type HostSnapshot,
+    type Workspace,
+} from "@skynet/contracts";
 import {
     buildDockGlassFragmentShader,
     computeDockGlassGeometry,
@@ -10,6 +17,10 @@ import {
     DOCK_GLASS_PARAM_KEYS,
     shouldDisableDockGlass,
 } from "../packages/workspace/src/dockLiquidGlass";
+import {
+    resolveGlassOpticalUniforms,
+    resolveHostGlassCssVars,
+} from "../packages/workspace/src/liquidGlass";
 import { visiblePanes } from "../packages/workspace/src/Workspace";
 import {
     canAcceptDrop,
@@ -1162,11 +1173,11 @@ describe("workspace presentation", () => {
         ).toBe(0);
     });
 
-    it("keeps S1 frozen shader at 8 runtime uniforms while staying single-source-of-truth with calibration mode", () => {
+    it("keeps shared S1 frozen shader at 10 runtime uniforms while staying single-source-of-truth with calibration mode", () => {
         expect(DOCK_GLASS_CANVAS_PAD).toBe(2);
         expect(DOCK_GLASS_PARAM_KEYS.length).toBe(28);
 
-        // Production frozen shader must expose ONLY the 8 core geometry/texture uniforms (all optical constants baked in).
+        // Production frozen shader exposes ONLY 8 geometry/texture uniforms + 2 intensity vec4 uniforms.
         const coreUniforms = [
             "u_tex",
             "u_viewport",
@@ -1177,12 +1188,14 @@ describe("workspace presentation", () => {
             "u_radius",
             "u_dpr",
         ];
+        const intensityUniforms = ["u_optScale", "u_optTone"];
+        const productionUniforms = [...coreUniforms, ...intensityUniforms];
         const frozenUniforms = [
             ...DOCK_GLASS_FRAGMENT_SHADER.matchAll(
                 /^\s*uniform\s+\w+\s+(\w+);/gm,
             ),
         ].map((m) => m[1]);
-        expect(frozenUniforms).toEqual(coreUniforms);
+        expect(frozenUniforms).toEqual(productionUniforms);
 
         // Non-tautological bidirectional check: every u_* optical symbol referenced in the GLSL body
         // must match DOCK_GLASS_PARAM_KEYS with zero dead or undeclared optical parameters.
@@ -1190,11 +1203,11 @@ describe("workspace presentation", () => {
             /^\s*(?:uniform|const)\s+[^\n;]+;\s*$/gm,
             "",
         );
-        const coreSet = new Set(coreUniforms);
+        const prodSet = new Set(productionUniforms);
         const referencedOptical = new Set(
             [...shaderBody.matchAll(/\bu_[A-Za-z0-9_]+\b/g)]
                 .map((m) => m[0])
-                .filter((name) => !coreSet.has(name)),
+                .filter((name) => !prodSet.has(name)),
         );
         const declaredOptical = new Set(
             DOCK_GLASS_PARAM_KEYS.map((key) => `u_${key}`),
@@ -1203,7 +1216,8 @@ describe("workspace presentation", () => {
             [...declaredOptical].sort(),
         );
 
-        // Calibration uniform mode shares the exact same GLSL body and exposes all 8 core + 28 optical uniforms.
+        // Calibration uniform mode shares the exact same GLSL body and exposes 8 core + 28 optical uniforms
+        // (with u_optScale/u_optTone baked to identity so 1A calibration tools remain directly compatible).
         const calibShader = buildDockGlassFragmentShader(
             DOCK_GLASS_ACTIVE_PARAMS,
             "uniforms",
@@ -1228,6 +1242,73 @@ describe("workspace presentation", () => {
         }
         expect(DOCK_GLASS_ACTIVE_PARAMS.bevelW).toBeGreaterThan(0);
         expect(DOCK_GLASS_ACTIVE_PARAMS.blurCore).toBeGreaterThan(0);
+    });
+
+    it("maps glassIntensity continuously with exact Dock S1 default parity and bounded CSS frosted vars", () => {
+        expect(DEFAULT_GLASS_INTENSITY).toBe(35);
+        expect(isValidGlassIntensity(0)).toBe(true);
+        expect(isValidGlassIntensity(35)).toBe(true);
+        expect(isValidGlassIntensity(100)).toBe(true);
+        expect(isValidGlassIntensity(-1)).toBe(false);
+        expect(isValidGlassIntensity(101)).toBe(false);
+        expect(isValidGlassIntensity(Number.NaN)).toBe(false);
+        expect(isValidGlassIntensity(Number.POSITIVE_INFINITY)).toBe(false);
+        expect(isValidGlassIntensity("35")).toBe(false);
+        expect(isValidGlassIntensity(true)).toBe(false);
+        expect(normalizeGlassIntensity(undefined)).toBe(35);
+        expect(normalizeGlassIntensity(0)).toBe(0);
+        expect(normalizeGlassIntensity(100)).toBe(100);
+        expect(normalizeGlassIntensity(42.6)).toBe(43);
+
+        // At DEFAULT_GLASS_INTENSITY (35), S1 runtime scales must be exact identity for 92px Dock parity.
+        for (const dark of [false, true]) {
+            const def = resolveGlassOpticalUniforms(
+                DEFAULT_GLASS_INTENSITY,
+                dark,
+            );
+            expect(def.optScale).toEqual([1, 1, 1, 1]);
+            expect(def.optTone[0]).toBe(1);
+            expect(def.optTone[1]).toBe(1);
+            expect(def.optTone[3]).toBe(0);
+
+            const clear = resolveGlassOpticalUniforms(0, dark);
+            const dense = resolveGlassOpticalUniforms(100, dark);
+            // Blur increases monotonically from 0 -> 35 -> 100
+            expect(clear.optScale[1]).toBeLessThan(def.optScale[1]);
+            expect(def.optScale[1]).toBeLessThan(dense.optScale[1]);
+            // Refraction gently softens toward frosted 100
+            expect(clear.optScale[0]).toBeGreaterThan(def.optScale[0]);
+            expect(def.optScale[0]).toBeGreaterThan(dense.optScale[0]);
+            // Frost veil stays 0 at clear/default and rises significantly at 100
+            expect(clear.optTone[3]).toBe(0);
+            expect(dense.optTone[3]).toBeGreaterThan(0.45);
+        }
+
+        // CSS host variables match Stage 2 / 3A defaults identically at 35 and stay within readable floors.
+        expect(resolveHostGlassCssVars(DEFAULT_GLASS_INTENSITY)).toEqual({
+            "--skynet-menu-alpha-light": "76%",
+            "--skynet-menu-alpha-dark": "66%",
+            "--skynet-menu-blur": "36px",
+            "--skynet-palette-alpha-light": "88%",
+            "--skynet-palette-alpha-dark": "84%",
+            "--skynet-pill-alpha-light": "74%",
+            "--skynet-pill-alpha-dark": "64%",
+            "--skynet-pill-blur": "28px",
+        });
+        const css0 = resolveHostGlassCssVars(0);
+        const css100 = resolveHostGlassCssVars(100);
+        expect(
+            Number.parseInt(css0["--skynet-menu-alpha-light"], 10),
+        ).toBeGreaterThanOrEqual(60);
+        expect(
+            Number.parseInt(css100["--skynet-menu-alpha-light"], 10),
+        ).toBeGreaterThan(76);
+        expect(Number.parseInt(css0["--skynet-menu-blur"], 10)).toBeLessThan(
+            36,
+        );
+        expect(
+            Number.parseInt(css100["--skynet-menu-blur"], 10),
+        ).toBeGreaterThan(36);
     });
 
     it("maintains the fixed-shell geometry invariant across reorders, chained mutations, settle, and reduceMotion toggles", () => {
@@ -1385,7 +1466,10 @@ describe("workspace presentation", () => {
         expect(frostedRule).toContain("var(--color-on-dark)");
         expect(frostedRule).toContain("var(--color-on-light)");
         expect(frostedRule).toContain("var(--shadow-low)");
-        expect(frostedRule).toContain("blur(36px) saturate(1.5)");
+        expect(frostedRule).toContain("var(--skynet-menu-alpha-light, 76%)");
+        expect(frostedRule).toContain("var(--skynet-menu-alpha-dark, 66%)");
+        expect(frostedRule).toContain("blur(var(--skynet-menu-blur, 36px))");
+        expect(frostedRule).toContain("saturate(1.5)");
         expect(frostedRule).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
         expect(frostedRule).not.toContain("!important");
 
@@ -1434,6 +1518,10 @@ describe("workspace presentation", () => {
             launcherCss.slice(launcherCss.indexOf("*/", stage3aIndex) + 2),
         );
         expect(stage3aCss).toContain('[data-desktop-pill="true"]');
+        expect(stage3aCss).toContain(
+            '[data-desktop-pill="true"][data-glass-surface="webgl"]',
+        );
+        expect(stage3aCss).toContain("[data-shared-liquid-glass]");
         expect(stage3aCss).toContain(".skynet-pane-toolbar");
         expect(stage3aCss).toContain('[data-toolbar-capsule="start"]');
         expect(stage3aCss).toContain("dialog[data-command-palette]");

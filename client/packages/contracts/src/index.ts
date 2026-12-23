@@ -3,10 +3,34 @@ export type Json =
 export type Appearance = "system" | "light" | "dark";
 export type Wallpaper = "coast" | "dusk" | "forest";
 
+/**
+ * Calibrated default Liquid Glass intensity (0 = ultra-clear, 100 = dense frosted).
+ * Anchored at 35 so default Dock S1 matches the accepted Cal-R3 baseline identically
+ * while leaving smooth visual headroom on both translucent (0..35) and frosted (35..100) ends.
+ */
+export const DEFAULT_GLASS_INTENSITY = 35;
+export const GLASS_INTENSITY_MIN = 0;
+export const GLASS_INTENSITY_MAX = 100;
+
+export function isValidGlassIntensity(value: unknown): value is number {
+    return (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= GLASS_INTENSITY_MIN &&
+        value <= GLASS_INTENSITY_MAX
+    );
+}
+
+export function normalizeGlassIntensity(value: unknown): number {
+    if (!isValidGlassIntensity(value)) return DEFAULT_GLASS_INTENSITY;
+    return Math.round(value);
+}
+
 export interface Preferences {
     appearance: Appearance;
     wallpaper: Wallpaper;
     reduceMotion: boolean;
+    glassIntensity?: number;
 }
 
 export interface AppSummary {

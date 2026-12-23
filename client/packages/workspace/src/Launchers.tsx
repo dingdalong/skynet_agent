@@ -31,12 +31,13 @@ import {
     MagnifyingGlassIcon,
     RectangleStackIcon,
 } from "@heroicons/react/24/outline";
-import type {
-    AppSummary,
-    HostSnapshot,
-    Json,
-    LayoutTier,
-    WorkspaceCommandName,
+import {
+    normalizeGlassIntensity,
+    type AppSummary,
+    type HostSnapshot,
+    type Json,
+    type LayoutTier,
+    type WorkspaceCommandName,
 } from "@skynet/contracts";
 import { builtinAppArtworkSrc } from "../../tokens/artwork";
 import {
@@ -67,6 +68,10 @@ import {
     attachDockLiquidGlass,
     type DockLiquidGlassHandle,
 } from "./dockLiquidGlass";
+import {
+    attachSharedGlassSurface,
+    type SharedGlassSurfaceHandle,
+} from "./liquidGlass";
 import { formatServerHost } from "./presentation";
 import { LayoutSnapshotBoundary, useLauncherMotion } from "./useLauncherMotion";
 import { wallpaperArtworkSrc, wallpaperBackgroundStyle } from "./wallpaper";
@@ -314,10 +319,12 @@ export function Launchers({
     }, [activeLiftedApp]);
 
     const dockGlassRef = useRef<DockLiquidGlassHandle | null>(null);
+    const topbarGlassRef = useRef<SharedGlassSurfaceHandle | null>(null);
     const wallpaperSrc = wallpaperArtworkSrc(
         preferences.wallpaper,
         effectiveDark,
     );
+    const glassIntensity = normalizeGlassIntensity(preferences.glassIntensity);
 
     useLayoutEffect(() => {
         if (embedded) return;
@@ -325,24 +332,59 @@ export function Launchers({
         const dockEl = dockRowRef.current?.querySelector<HTMLElement>(
             '[data-drop-area="dock"]',
         );
-        if (!rootEl || !dockEl) return;
-        const handle = attachDockLiquidGlass(
-            rootEl,
-            dockEl,
-            wallpaperSrc,
-            effectiveDark,
+        const toolbarEl = rootEl?.querySelector<HTMLElement>(
+            '[role="toolbar"][aria-label="桌面"]',
         );
-        dockGlassRef.current = handle;
+        if (!rootEl) return;
+        const dockHandle = dockEl
+            ? attachDockLiquidGlass(
+                  rootEl,
+                  dockEl,
+                  wallpaperSrc,
+                  effectiveDark,
+                  glassIntensity,
+              )
+            : null;
+        const topbarHandle = toolbarEl
+            ? attachSharedGlassSurface(
+                  rootEl,
+                  toolbarEl,
+                  '[data-desktop-pill="true"]',
+                  wallpaperSrc,
+                  effectiveDark,
+                  glassIntensity,
+              )
+            : null;
+        dockGlassRef.current = dockHandle;
+        topbarGlassRef.current = topbarHandle;
         return () => {
             dockGlassRef.current = null;
-            handle.destroy();
+            topbarGlassRef.current = null;
+            dockHandle?.destroy();
+            topbarHandle?.destroy();
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps -- initial attachment; subsequent updates flow through update()
     }, [embedded]);
 
     useEffect(() => {
-        dockGlassRef.current?.update(wallpaperSrc, effectiveDark);
-    }, [wallpaperSrc, effectiveDark]);
+        dockGlassRef.current?.update(
+            wallpaperSrc,
+            effectiveDark,
+            glassIntensity,
+        );
+        topbarGlassRef.current?.update(
+            wallpaperSrc,
+            effectiveDark,
+            glassIntensity,
+        );
+    }, [wallpaperSrc, effectiveDark, glassIntensity]);
+
+    const hasOpenPalette = Boolean(onOpenPalette);
+    const userLabel = snapshot.user?.username ?? "";
+    useEffect(() => {
+        if (embedded) return;
+        topbarGlassRef.current?.syncPills();
+    }, [embedded, compact, hasOpenPalette, userLabel]);
 
     useLayoutEffect(() => {
         const switchedTier = prevTierRef.current !== layoutTier;

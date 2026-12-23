@@ -23,6 +23,7 @@ import {
     collectShellOverlays,
     OVERLAY_SELECTOR,
 } from "../../../packages/workspace/src/overlays";
+import { resolveHostGlassCssVars } from "../../../packages/workspace/src/liquidGlass";
 import { Workspace } from "../../../packages/workspace/src/Workspace";
 import { Login, type GatewayInput } from "./Login";
 import type {
@@ -222,6 +223,11 @@ export function WorkspaceShell({
             "data-astryx-reduced-motion",
             preferences.reduceMotion,
         );
+        for (const [prop, val] of Object.entries(
+            resolveHostGlassCssVars(preferences.glassIntensity),
+        )) {
+            document.documentElement.style.setProperty(prop, val);
+        }
         if (snapshot.capabilities?.platform) {
             document.documentElement.dataset.platform =
                 snapshot.capabilities.platform;

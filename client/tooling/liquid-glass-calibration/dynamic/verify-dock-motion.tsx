@@ -91,7 +91,13 @@ WebGLRenderingContext.prototype.getUniformLocation = function (prog, name) {
 
 const origUniform4f = WebGLRenderingContext.prototype.uniform4f;
 WebGLRenderingContext.prototype.uniform4f = function (loc, x, y, z, w) {
-    if (loc && locNames.get(loc) === "u_pillRect") {
+    const cvs = this.canvas as HTMLCanvasElement | null;
+    if (
+        cvs &&
+        cvs.hasAttribute("data-dock-liquid-glass") &&
+        loc &&
+        locNames.get(loc) === "u_pillRect"
+    ) {
         glState.pillX = x;
         glState.pillY = y;
         glState.pillW = z;
