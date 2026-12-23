@@ -90,8 +90,8 @@ export function CommandPaletteModal({
             onOpenChange={onOpenChange}
             searchSource={source}
             label="快捷命令面板"
-            width={560}
-            maxHeight="min(440px, 75dvh)"
+            width={580}
+            maxHeight="min(460px, 75dvh)"
             emptySearchText="未找到匹配的应用或命令"
             emptyBootstrapText="暂无可用命令"
             input={

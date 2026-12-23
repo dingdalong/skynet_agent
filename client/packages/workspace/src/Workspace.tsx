@@ -753,8 +753,10 @@ function PanelToolbar({
     return (
         <Toolbar
             label={`${app.name}工具栏`}
+            className="skynet-pane-toolbar"
             data-pane-toolbar={app.id}
             data-single-row-toolbar=""
+            data-split-pane={isSplit ? "true" : "false"}
             data-active-pane={isSplit && isActive ? "true" : "false"}
             onFocus={(event) => {
                 const target = event.target as HTMLElement;
@@ -777,16 +779,11 @@ function PanelToolbar({
                     !isSplit || index === 1
                         ? "var(--safe-area-right, env(safe-area-inset-right, 0px))"
                         : undefined,
-                boxShadow:
-                    isSplit && isActive
-                        ? "inset 0 2px 0 0 var(--color-accent)"
-                        : undefined,
             }}
-            dividers={["bottom"]}
             startContent={
                 <HStack
                     align="center"
-                    gap={1}
+                    gap={2}
                     style={{
                         minWidth: 0,
                         paddingInlineStart:
@@ -795,16 +792,25 @@ function PanelToolbar({
                                 : undefined,
                     }}
                 >
-                    {control("返回桌面", "chevronLeft", () => execute("home"))}
-                    {startItems.map((item) => (
-                        <Fragment key={item.id}>
-                            {renderItemControl(item)}
-                        </Fragment>
-                    ))}
+                    <HStack
+                        data-toolbar-capsule="start"
+                        align="center"
+                        gap={0.5}
+                        style={{ flexShrink: 0 }}
+                    >
+                        {control("返回桌面", "chevronLeft", () =>
+                            execute("home"),
+                        )}
+                        {startItems.map((item) => (
+                            <Fragment key={item.id}>
+                                {renderItemControl(item)}
+                            </Fragment>
+                        ))}
+                    </HStack>
                     <HStack
                         align="center"
                         gap={1.5}
-                        paddingInlineStart={1}
+                        paddingInlineStart={0.5}
                         style={{ minWidth: 0 }}
                     >
                         {isSplit && isActive && (
@@ -812,7 +818,9 @@ function PanelToolbar({
                         )}
                         <Text
                             maxLines={1}
-                            weight={isSplit && isActive ? "semibold" : "medium"}
+                            weight={
+                                !isSplit || isActive ? "semibold" : "medium"
+                            }
                             color={
                                 isSplit && !isActive ? "secondary" : "primary"
                             }
@@ -824,7 +832,7 @@ function PanelToolbar({
             }
             endContent={
                 <OverflowList
-                    gap={1.5}
+                    gap={0.5}
                     overflowRenderer={(hidden) => (
                         <MoreMenu
                             label="更多"
@@ -1149,7 +1157,6 @@ export function Workspace(props: ShellProps) {
                         <Toolbar
                             label="后台应用"
                             data-single-row-toolbar=""
-                            dividers={["bottom"]}
                             style={{
                                 paddingBlockStart:
                                     "var(--safe-area-top, env(safe-area-inset-top, 0px))",
@@ -1168,9 +1175,18 @@ export function Workspace(props: ShellProps) {
                                             "var(--window-controls-end, 0px)",
                                     }}
                                 >
-                                    {control("返回桌面", "chevronLeft", () =>
-                                        execute("home"),
-                                    )}
+                                    <HStack
+                                        data-desktop-pill="true"
+                                        align="center"
+                                        gap={0.5}
+                                        style={{ flexShrink: 0 }}
+                                    >
+                                        {control(
+                                            "返回桌面",
+                                            "chevronLeft",
+                                            () => execute("home"),
+                                        )}
+                                    </HStack>
                                     <Heading
                                         level={3}
                                         accessibilityLevel={1}
@@ -1194,7 +1210,11 @@ export function Workspace(props: ShellProps) {
                                 </HStack>
                             }
                             endContent={
-                                <HStack align="center" gap={1}>
+                                <HStack
+                                    data-desktop-pill="true"
+                                    align="center"
+                                    gap={0.5}
+                                >
                                     {recentApps.length > 1 && (
                                         <IconButton
                                             icon={
@@ -1950,8 +1970,8 @@ function Panes({
                                 <VStack height="100%" gap={0}>
                                     <Toolbar
                                         label="分屏选择工具栏"
+                                        className="skynet-pane-toolbar"
                                         data-single-row-toolbar=""
-                                        dividers={["bottom"]}
                                         style={{
                                             paddingBlockStart:
                                                 "var(--safe-area-top, env(safe-area-inset-top, 0px))",

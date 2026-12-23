@@ -978,39 +978,59 @@ export function Launchers({
                                         "var(--window-controls-end, 0px)",
                                 }}
                             >
-                                {onOpenPalette &&
-                                    (compact ? (
-                                        <IconButton
-                                            icon={
-                                                <Icon
-                                                    icon={MagnifyingGlassIcon}
-                                                />
-                                            }
-                                            label="搜索"
-                                            tooltip="搜索应用或命令 (⌘K)"
-                                            variant="ghost"
-                                            onClick={onOpenPalette}
-                                        />
-                                    ) : (
-                                        <Button
-                                            label="搜索"
-                                            tooltip="搜索应用或命令 (⌘K)"
-                                            variant="ghost"
-                                            size="sm"
-                                            icon={
-                                                <Icon
-                                                    icon={MagnifyingGlassIcon}
-                                                />
-                                            }
-                                            onClick={onOpenPalette}
-                                        />
-                                    ))}
+                                {onOpenPalette && (
+                                    <HStack
+                                        data-desktop-pill="true"
+                                        align="center"
+                                        gap={0.5}
+                                    >
+                                        {compact ? (
+                                            <IconButton
+                                                icon={
+                                                    <Icon
+                                                        icon={
+                                                            MagnifyingGlassIcon
+                                                        }
+                                                    />
+                                                }
+                                                label="搜索"
+                                                tooltip="搜索应用或命令 (⌘K)"
+                                                variant="ghost"
+                                                onClick={onOpenPalette}
+                                            />
+                                        ) : (
+                                            <Button
+                                                label="搜索"
+                                                tooltip="搜索应用或命令 (⌘K)"
+                                                variant="ghost"
+                                                size="sm"
+                                                icon={
+                                                    <Icon
+                                                        icon={
+                                                            MagnifyingGlassIcon
+                                                        }
+                                                    />
+                                                }
+                                                endContent={
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                    >
+                                                        ⌘K
+                                                    </Text>
+                                                }
+                                                onClick={onOpenPalette}
+                                            />
+                                        )}
+                                    </HStack>
+                                )}
                             </HStack>
                         }
                         endContent={
                             <HStack
+                                data-desktop-pill="true"
                                 align="center"
-                                gap={1.5}
+                                gap={0.5}
                                 style={{ minWidth: 0, maxWidth: "100%" }}
                             >
                                 <IconButton

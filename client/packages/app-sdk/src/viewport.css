@@ -350,3 +350,107 @@ code,
 :root[data-reduce-motion="true"] .skynet-overview-scrim.skynet-pane-enter {
     animation-duration: 0s;
 }
+
+/* ============================================================================
+   macOS 27 Unified Surface, Navigation & Control Refinements
+   Built strictly on Astryx semantic tokens — zero hex colors, zero !important,
+   zero StyleX hashed class dependencies.
+   ============================================================================ */
+
+/* Replace stark black/white default keyboard outline with macOS-restrained Apple blue */
+[data-astryx-theme="neutral"] {
+    --focus-outline-color: color-mix(
+        in oklab,
+        var(--color-info) 82%,
+        transparent
+    );
+}
+
+@media (prefers-contrast: more) {
+    [data-astryx-theme="neutral"] {
+        --focus-outline-color: var(--color-info);
+    }
+}
+
+/* AppShell variant="elevated": subtle wash sidebar separation & crisp tinted selection pill */
+.astryx-app-shell-sidenav[data-variant="elevated"] {
+    border-inline-end: var(--border-width, 1px) solid
+        color-mix(in oklab, var(--color-border) 85%, transparent);
+}
+
+.astryx-side-nav-item[data-selected="selected"] {
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-info) 13%, transparent),
+        color-mix(in oklab, var(--color-info) 24%, transparent)
+    );
+    color: var(--color-on-info-muted);
+    box-shadow: inset 0 0 0 0.5px
+        light-dark(
+            color-mix(in oklab, var(--color-info) 22%, transparent),
+            color-mix(in oklab, var(--color-info) 36%, transparent)
+        );
+}
+
+@media (prefers-contrast: more) {
+    .astryx-side-nav-item[data-selected="selected"] {
+        box-shadow: inset 0 0 0 1px var(--color-info);
+    }
+}
+
+/* macOS 27 pill search fields (SideNav search, App Center search, Overview search) */
+.astryx-text-input:has(> input[type="search"]) {
+    border-radius: var(--radius-full);
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-on-light) 5%, transparent),
+        color-mix(in oklab, var(--color-on-dark) 8%, transparent)
+    );
+    border-color: color-mix(in oklab, var(--color-border) 75%, transparent);
+    padding-inline: var(--spacing-3);
+}
+
+.astryx-text-input:has(> input[type="search"]):focus-within {
+    background-color: var(--color-background-surface);
+    border-color: color-mix(in oklab, var(--color-info) 70%, transparent);
+    box-shadow: 0 0 0 2.5px
+        color-mix(in oklab, var(--color-info) 18%, transparent);
+}
+
+@media (prefers-contrast: more) {
+    .astryx-text-input:has(> input[type="search"]) {
+        border-color: var(--color-border-emphasized, var(--color-border));
+    }
+
+    .astryx-text-input:has(> input[type="search"]):focus-within {
+        border-color: var(--color-info);
+        box-shadow: 0 0 0 2px var(--color-info);
+    }
+}
+
+/* macOS 27 System Settings grouped container (soft tinted surface, no double card borders) */
+[data-macos-group="true"] {
+    border-radius: calc(var(--radius-container) + var(--spacing-1));
+    background-color: light-dark(
+        color-mix(
+            in oklab,
+            var(--color-background-body) 58%,
+            var(--color-background-surface)
+        ),
+        color-mix(
+            in oklab,
+            var(--color-background-body) 46%,
+            var(--color-background-surface)
+        )
+    );
+    border: var(--border-width, 1px) solid
+        color-mix(in oklab, var(--color-border) 78%, transparent);
+}
+
+@media (prefers-contrast: more) {
+    [data-macos-group="true"] {
+        border-color: var(--color-border-emphasized, var(--color-border));
+    }
+}
+
+[data-macos-section-label="true"] {
+    padding-inline-start: var(--spacing-3);
+}

@@ -456,3 +456,264 @@ dialog[data-command-palette]::backdrop {
 [role="tooltip"] {
     pointer-events: none;
 }
+
+/* ============================================================================
+   Stage 3A: macOS 27 Desktop Topbar Capsules, Window Toolbars & Spotlight Palette
+   ============================================================================ */
+
+/* Desktop topbar floating glass capsule groups (fixed 36px height matches toolbar geometry) */
+[data-desktop-pill="true"] {
+    box-sizing: border-box;
+    min-height: var(--size-element-md);
+    padding-inline: var(--spacing-1);
+    border-radius: var(--radius-full);
+    background-color: var(--color-background-surface);
+    box-shadow:
+        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
+        var(--shadow-low);
+}
+
+[data-desktop-pill="true"] .astryx-button,
+[data-desktop-pill="true"] .astryx-icon-button {
+    border-radius: var(--radius-full);
+}
+
+/* App window toolbar: Finder-inspired capsule button groups & active/inactive hierarchy */
+.skynet-pane-toolbar {
+    background-color: var(--color-background-surface);
+    box-shadow: inset 0 -1px 0 0
+        color-mix(in oklab, var(--color-border) 72%, transparent);
+}
+
+.skynet-pane-toolbar:has(
+    [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+) {
+    background-color: var(--color-background-body);
+}
+
+[data-toolbar-capsule="start"],
+[data-pane-toolbar] .astryx-overflow-list {
+    box-sizing: border-box;
+    min-height: var(--size-element-md);
+    padding-inline: var(--spacing-0-5);
+    border-radius: var(--radius-full);
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-on-light) 4.5%, transparent),
+        color-mix(in oklab, var(--color-on-dark) 8%, transparent)
+    );
+    box-shadow: inset 0 0 0 0.5px
+        light-dark(
+            color-mix(in oklab, var(--color-on-light) 8%, transparent),
+            color-mix(in oklab, var(--color-on-dark) 12%, transparent)
+        );
+}
+
+[data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+    [data-toolbar-capsule="start"],
+[data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+    .astryx-overflow-list {
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-on-light) 3%, transparent),
+        color-mix(in oklab, var(--color-on-dark) 4.5%, transparent)
+    );
+    box-shadow: none;
+    opacity: 0.72;
+}
+
+[data-toolbar-capsule="start"] .astryx-icon-button,
+[data-toolbar-capsule="start"] .astryx-button,
+[data-pane-toolbar] .astryx-overflow-list .astryx-icon-button,
+[data-pane-toolbar] .astryx-overflow-list .astryx-button {
+    border-radius: var(--radius-full);
+}
+
+/* Spotlight-style CommandPalette: elevated rounded frosted modal, clean search input & pill highlight */
+dialog[data-command-palette] {
+    --_dialog-radius: calc(var(--radius-container) + var(--spacing-1-5));
+    box-shadow:
+        0 0 0 0.5px
+            light-dark(
+                color-mix(in oklab, var(--color-on-light) 12%, transparent),
+                color-mix(in oklab, var(--color-on-dark) 16%, transparent)
+            ),
+        var(--shadow-high);
+}
+
+dialog[data-command-palette] .astryx-command-palette-input {
+    padding-inline: var(--spacing-4);
+    padding-block: var(--spacing-3);
+}
+
+dialog[data-command-palette] .astryx-command-palette-input input {
+    font-size: var(--font-size-lg);
+}
+
+/* Keep the modal header calm on Cmd+K open without a harsh boxy outline around the bare search text;
+   surface keyboard focus cleanly on the input header strip and preserve full contrast in high-contrast mode. */
+dialog[data-command-palette] .astryx-command-palette-input input:focus-visible {
+    outline-width: 0;
+    outline-style: none;
+}
+
+dialog[data-command-palette]
+    .astryx-command-palette-input:has(input:focus-visible) {
+    box-shadow: inset 0 -2px 0 0
+        color-mix(in oklab, var(--color-info) 72%, transparent);
+}
+
+dialog[data-command-palette] .astryx-command-palette-item {
+    width: calc(100% - var(--spacing-4));
+    margin-inline: var(--spacing-2);
+    border-radius: var(--radius-element);
+}
+
+dialog[data-command-palette]
+    .astryx-command-palette-item[data-highlighted="highlighted"] {
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-info) 13%, transparent),
+        color-mix(in oklab, var(--color-info) 24%, transparent)
+    );
+    color: var(--color-on-info-muted);
+}
+
+@supports (
+    (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
+) {
+    [data-desktop-pill="true"] {
+        background-color: light-dark(
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 82%,
+                        var(--color-background-body)
+                    )
+                    74%,
+                transparent
+            ),
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 84%,
+                        var(--color-on-dark)
+                    )
+                    64%,
+                transparent
+            )
+        );
+        box-shadow:
+            0 0 0 0.5px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-light) 10%, transparent),
+                    color-mix(in oklab, var(--color-on-light) 32%, transparent)
+                ),
+            inset 0 0 0 1px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-dark) 56%, transparent),
+                    color-mix(in oklab, var(--color-on-dark) 14%, transparent)
+                ),
+            var(--shadow-low);
+        -webkit-backdrop-filter: blur(28px) saturate(1.45);
+        backdrop-filter: blur(28px) saturate(1.45);
+    }
+
+    dialog[data-command-palette] {
+        background-color: light-dark(
+            color-mix(
+                in oklab,
+                var(--color-background-surface) 88%,
+                transparent
+            ),
+            color-mix(
+                in oklab,
+                var(--color-background-surface) 84%,
+                transparent
+            )
+        );
+        -webkit-backdrop-filter: blur(36px) saturate(1.5);
+        backdrop-filter: blur(36px) saturate(1.5);
+    }
+}
+
+:root[data-reduce-transparency="true"] .skynet-overview-scrim {
+    background-color: var(--color-background-body);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+:root[data-reduce-transparency="true"] [data-desktop-pill="true"] {
+    background-color: var(--color-background-surface);
+    box-shadow:
+        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
+        var(--shadow-low);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+:root[data-reduce-transparency="true"] dialog[data-command-palette] {
+    background-color: var(--color-background-popover);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    [data-desktop-pill="true"] {
+        background-color: var(--color-background-surface);
+        box-shadow:
+            0 0 0 0.5px
+                color-mix(in oklab, var(--color-border) 90%, transparent),
+            var(--shadow-low);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    dialog[data-command-palette] {
+        background-color: var(--color-background-popover);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+}
+
+@media (prefers-contrast: more) {
+    [data-desktop-pill="true"],
+    :root[data-reduce-transparency="true"] [data-desktop-pill="true"] {
+        background-color: var(--color-background-surface);
+        box-shadow:
+            inset 0 0 0 1px var(--color-border-emphasized, var(--color-border)),
+            var(--shadow-low);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    .skynet-pane-toolbar {
+        box-shadow: inset 0 -1px 0 0
+            var(--color-border-emphasized, var(--color-border));
+    }
+
+    [data-toolbar-capsule="start"],
+    [data-pane-toolbar] .astryx-overflow-list {
+        box-shadow: inset 0 0 0 1px
+            var(--color-border-emphasized, var(--color-border));
+    }
+
+    dialog[data-command-palette],
+    :root[data-reduce-transparency="true"] dialog[data-command-palette] {
+        background-color: var(--color-background-popover);
+        box-shadow:
+            0 0 0 1.5px var(--color-border-emphasized, var(--color-border)),
+            var(--shadow-high);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    dialog[data-command-palette]
+        .astryx-command-palette-input:has(input:focus-visible) {
+        box-shadow: inset 0 -2px 0 0 var(--color-info);
+    }
+
+    dialog[data-command-palette]
+        .astryx-command-palette-item[data-highlighted="highlighted"] {
+        box-shadow: inset 0 0 0 1px var(--color-info);
+    }
+}

@@ -1420,4 +1420,54 @@ describe("workspace presentation", () => {
         expect(contrastMedia).toContain("var(--color-border-emphasized");
         expect(contrastMedia).toContain("backdrop-filter: none");
     });
+
+    it("keeps Stage 3A workspace chrome and shared macOS 27 viewport tokens free of hardcoded hex and StyleX hashes with full a11y fallbacks", () => {
+        const stripComments = (source: string) =>
+            source.replace(/\/\*[\s\S]*?\*\//g, "");
+        const launcherCss = readFileSync(
+            new URL("../packages/workspace/src/launcher.css", import.meta.url),
+            "utf8",
+        );
+        const stage3aIndex = launcherCss.indexOf("Stage 3A:");
+        expect(stage3aIndex).toBeGreaterThan(0);
+        const stage3aCss = stripComments(
+            launcherCss.slice(launcherCss.indexOf("*/", stage3aIndex) + 2),
+        );
+        expect(stage3aCss).toContain('[data-desktop-pill="true"]');
+        expect(stage3aCss).toContain(".skynet-pane-toolbar");
+        expect(stage3aCss).toContain('[data-toolbar-capsule="start"]');
+        expect(stage3aCss).toContain("dialog[data-command-palette]");
+        expect(stage3aCss).toContain(':root[data-reduce-transparency="true"]');
+        expect(stage3aCss).toContain(
+            "@media (prefers-reduced-transparency: reduce)",
+        );
+        expect(stage3aCss).toContain("@media (prefers-contrast: more)");
+        expect(stage3aCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(stage3aCss).not.toContain("!important");
+        expect(stage3aCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+
+        const viewportCss = readFileSync(
+            new URL("../packages/app-sdk/src/viewport.css", import.meta.url),
+            "utf8",
+        );
+        const macosSectionIndex = viewportCss.indexOf(
+            "macOS 27 Unified Surface",
+        );
+        expect(macosSectionIndex).toBeGreaterThan(0);
+        const macosCss = stripComments(
+            viewportCss.slice(viewportCss.indexOf("*/", macosSectionIndex) + 2),
+        );
+        expect(macosCss).toContain("--focus-outline-color");
+        expect(macosCss).toContain(
+            '.astryx-side-nav-item[data-selected="selected"]',
+        );
+        expect(macosCss).toContain(
+            '.astryx-text-input:has(> input[type="search"])',
+        );
+        expect(macosCss).toContain('[data-macos-group="true"]');
+        expect(macosCss).toContain("@media (prefers-contrast: more)");
+        expect(macosCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(macosCss).not.toContain("!important");
+        expect(macosCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+    });
 });
