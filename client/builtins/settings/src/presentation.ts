@@ -1,7 +1,6 @@
 import {
     DEFAULT_GLASS_INTENSITY,
     formatReleaseVersion,
-    GLASS_INTENSITY_MAX,
     normalizeGlassIntensity,
     validateUsername,
     type Appearance,
@@ -363,30 +362,6 @@ export const SETTING_SEARCH_ENTRIES: ReadonlyArray<SettingSearchEntry> = [
         ],
     },
 ];
-
-export function resolveGlassPreviewVars(intensity: number): {
-    alphaLight: string;
-    alphaDark: string;
-    blur: string;
-    rimLight: string;
-    rimDark: string;
-} {
-    const value = normalizeGlassIntensity(intensity);
-    const interp = (low: number, def: number, high: number) =>
-        value <= DEFAULT_GLASS_INTENSITY
-            ? low + (def - low) * (value / DEFAULT_GLASS_INTENSITY)
-            : def +
-              (high - def) *
-                  ((value - DEFAULT_GLASS_INTENSITY) /
-                      (GLASS_INTENSITY_MAX - DEFAULT_GLASS_INTENSITY));
-    return {
-        alphaLight: `${Math.round(interp(24, 48, 84))}%`,
-        alphaDark: `${Math.round(interp(22, 42, 78))}%`,
-        blur: `${Math.round(interp(8, 16, 28))}px`,
-        rimLight: `${Math.round(interp(72, 58, 36))}%`,
-        rimDark: `${Math.round(interp(28, 20, 12))}%`,
-    };
-}
 
 export function formatGlassIntensityLabel(intensity: number): string {
     const value = normalizeGlassIntensity(intensity);

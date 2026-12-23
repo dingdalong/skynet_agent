@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+    useCallback,
+    useEffect,
+    useRef,
+    useState,
+    type CSSProperties,
+} from "react";
 import {
     AspectRatio,
     Button,
@@ -33,12 +39,14 @@ import {
     type Preferences,
     type Wallpaper,
 } from "@skynet/contracts";
+import { LiquidGlass } from "@skynet/ui";
+import { LiquidGlassRegion } from "@skynet/ui/s1";
 import {
     APPEARANCE_OPTIONS,
     formatGlassIntensityLabel,
-    resolveGlassPreviewVars,
     WALLPAPER_OPTIONS,
 } from "./presentation";
+import { wallpaperThumbnailSrc } from "./wallpapers";
 
 const MODE_ICONS: Record<Appearance, typeof SunIcon> = {
     light: SunIcon,
@@ -55,13 +63,13 @@ const GLASS_SLIDER_MARKS = [
 const REDUCED_TRANSPARENCY_REASON =
     "系统已开启降低透明度或增强对比度，当前以实底显示；关闭后将自动恢复已保存的质感设置";
 
-function wallpaperPreviewStyle(
+function wallpaperCardStyle(
     wallpaper: Wallpaper,
     dark: boolean,
 ): CSSProperties {
-    const mode = dark ? "dark" : "light";
+    const src = wallpaperThumbnailSrc(wallpaper, dark);
     return {
-        background: `url("./wallpapers/${wallpaper}-${mode}.webp") center / cover no-repeat, var(--wallpaper-${wallpaper})`,
+        background: `url("${src}") center / cover no-repeat, var(--wallpaper-${wallpaper})`,
     };
 }
 
@@ -111,9 +119,29 @@ export function AppearanceSection({
     const [draftIntensity, setDraftIntensity] = useState(savedIntensity);
     const [savingIntensity, setSavingIntensity] = useState(false);
     const draggingRef = useRef(false);
+    const pointerGuardActiveRef = useRef(false);
+    const cancelledDragRef = useRef(false);
+    const mountedRef = useRef(true);
+    const detachCancelGuardsRef = useRef<(() => void) | null>(null);
     const commitSeqRef = useRef(0);
     const savedIntensityRef = useRef(savedIntensity);
     savedIntensityRef.current = savedIntensity;
+
+    const detachCancelGuards = useCallback(() => {
+        detachCancelGuardsRef.current?.();
+        detachCancelGuardsRef.current = null;
+        pointerGuardActiveRef.current = false;
+    }, []);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            draggingRef.current = false;
+            cancelledDragRef.current = true;
+            detachCancelGuards();
+        };
+    }, [detachCancelGuards]);
 
     useEffect(() => {
         if (!draggingRef.current && !savingIntensity) {
@@ -137,15 +165,59 @@ export function AppearanceSection({
         (preferences.appearance === "system" && systemPrefersDark);
     const effectiveLabel = effectiveDark ? "深色" : "浅色";
 
-    const commitIntensity = (rawValue: number) => {
-        const next = normalizeGlassIntensity(rawValue);
+    const cancelActiveDrag = useCallback(() => {
+        if (!draggingRef.current && !detachCancelGuardsRef.current) return;
+        cancelledDragRef.current = true;
         draggingRef.current = false;
+        detachCancelGuards();
+        setDraftIntensity(savedIntensityRef.current);
+    }, [detachCancelGuards]);
+
+    const beginPointerDragGuard = useCallback(() => {
+        detachCancelGuards();
+        cancelledDragRef.current = false;
+        pointerGuardActiveRef.current = true;
+        const onCancel = () => cancelActiveDrag();
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key === "Escape") {
+                event.preventDefault();
+                cancelActiveDrag();
+            }
+        };
+        const onPointerUp = () => {
+            window.setTimeout(() => {
+                if (!draggingRef.current) detachCancelGuards();
+            }, 0);
+        };
+        window.addEventListener("pointercancel", onCancel, true);
+        window.addEventListener("touchcancel", onCancel, true);
+        window.addEventListener("blur", onCancel);
+        window.addEventListener("keydown", onKeyDown, true);
+        window.addEventListener("pointerup", onPointerUp, true);
+        detachCancelGuardsRef.current = () => {
+            window.removeEventListener("pointercancel", onCancel, true);
+            window.removeEventListener("touchcancel", onCancel, true);
+            window.removeEventListener("blur", onCancel);
+            window.removeEventListener("keydown", onKeyDown, true);
+            window.removeEventListener("pointerup", onPointerUp, true);
+        };
+    }, [cancelActiveDrag, detachCancelGuards]);
+
+    const executeCommit = (rawValue: number) => {
+        detachCancelGuards();
+        draggingRef.current = false;
+        if (!mountedRef.current || cancelledDragRef.current) {
+            cancelledDragRef.current = false;
+            setDraftIntensity(savedIntensityRef.current);
+            return;
+        }
+        const next = normalizeGlassIntensity(rawValue);
         setDraftIntensity(next);
         if (next === savedIntensityRef.current) return;
         const seq = ++commitSeqRef.current;
         setSavingIntensity(true);
         void onChangeGlassIntensity(next).then((ok) => {
-            if (commitSeqRef.current !== seq) return;
+            if (!mountedRef.current || commitSeqRef.current !== seq) return;
             setSavingIntensity(false);
             if (!ok) {
                 setDraftIntensity(savedIntensityRef.current);
@@ -153,15 +225,19 @@ export function AppearanceSection({
         });
     };
 
-    const previewVars = resolveGlassPreviewVars(draftIntensity);
-    const previewStyle = {
-        ...wallpaperPreviewStyle(preferences.wallpaper, effectiveDark),
-        "--skynet-preview-alpha-light": previewVars.alphaLight,
-        "--skynet-preview-alpha-dark": previewVars.alphaDark,
-        "--skynet-preview-blur": previewVars.blur,
-        "--skynet-preview-rim-light": previewVars.rimLight,
-        "--skynet-preview-rim-dark": previewVars.rimDark,
-    } as CSSProperties;
+    const commitIntensity = (rawValue: number) => {
+        if (pointerGuardActiveRef.current) {
+            // Let synchronous pointercancel/touchcancel listeners finish in this event turn before committing.
+            queueMicrotask(() => executeCommit(rawValue));
+            return;
+        }
+        executeCommit(rawValue);
+    };
+
+    const previewSrc = wallpaperThumbnailSrc(
+        preferences.wallpaper,
+        effectiveDark,
+    );
 
     return (
         <VStack gap={5} width="100%">
@@ -235,13 +311,16 @@ export function AppearanceSection({
                                 (draftIntensity === DEFAULT_GLASS_INTENSITY &&
                                     savedIntensity === DEFAULT_GLASS_INTENSITY)
                             }
-                            onClick={() =>
-                                commitIntensity(DEFAULT_GLASS_INTENSITY)
-                            }
+                            onClick={() => {
+                                cancelledDragRef.current = false;
+                                commitIntensity(DEFAULT_GLASS_INTENSITY);
+                            }}
                         />
                     </HStack>
 
-                    <HStack
+                    <LiquidGlassRegion
+                        backgroundSrc={previewSrc}
+                        previewIntensity={draftIntensity}
                         className="skynet-glass-preview-stage"
                         data-glass-preview="true"
                         data-glass-blocked={
@@ -252,11 +331,13 @@ export function AppearanceSection({
                         vAlign="center"
                         gap={2}
                         paddingInline={3}
+                        height={76}
                         width="100%"
-                        style={previewStyle}
+                        style={{
+                            backgroundColor: `var(--wallpaper-${preferences.wallpaper})`,
+                        }}
                     >
-                        <HStack
-                            className="skynet-glass-preview-pill"
+                        <LiquidGlass
                             vAlign="center"
                             gap={1.5}
                             paddingInline={2}
@@ -271,9 +352,8 @@ export function AppearanceSection({
                                     ⌘K
                                 </Text>
                             )}
-                        </HStack>
-                        <HStack
-                            className="skynet-glass-preview-pill"
+                        </LiquidGlass>
+                        <LiquidGlass
                             vAlign="center"
                             gap={1.5}
                             paddingInline={2}
@@ -283,32 +363,49 @@ export function AppearanceSection({
                             <Text type="supporting" weight="medium">
                                 桌面胶囊
                             </Text>
-                        </HStack>
-                    </HStack>
+                        </LiquidGlass>
+                    </LiquidGlassRegion>
 
-                    <Slider
-                        label="液态玻璃质感"
-                        isLabelHidden
+                    <VStack
                         width="100%"
-                        min={GLASS_INTENSITY_MIN}
-                        max={GLASS_INTENSITY_MAX}
-                        step={1}
-                        value={draftIntensity}
-                        valueDisplay="none"
-                        marks={GLASS_SLIDER_MARKS}
-                        isDisabled={transparencyBlocked}
-                        disabledMessage={REDUCED_TRANSPARENCY_REASON}
-                        onChange={(value: number) => {
-                            draggingRef.current = true;
-                            setDraftIntensity(normalizeGlassIntensity(value));
+                        onPointerDownCapture={() => {
+                            if (!transparencyBlocked) beginPointerDragGuard();
                         }}
-                        onChangeEnd={(value: number) => commitIntensity(value)}
-                    />
+                        onKeyDownCapture={(event) => {
+                            if (event.key !== "Escape") {
+                                cancelledDragRef.current = false;
+                            }
+                        }}
+                    >
+                        <Slider
+                            label="液态玻璃质感"
+                            isLabelHidden
+                            width="100%"
+                            min={GLASS_INTENSITY_MIN}
+                            max={GLASS_INTENSITY_MAX}
+                            step={1}
+                            value={draftIntensity}
+                            valueDisplay="none"
+                            marks={GLASS_SLIDER_MARKS}
+                            isDisabled={transparencyBlocked}
+                            disabledMessage={REDUCED_TRANSPARENCY_REASON}
+                            onChange={(value: number) => {
+                                if (cancelledDragRef.current) return;
+                                draggingRef.current = true;
+                                setDraftIntensity(
+                                    normalizeGlassIntensity(value),
+                                );
+                            }}
+                            onChangeEnd={(value: number) =>
+                                commitIntensity(value)
+                            }
+                        />
+                    </VStack>
 
                     <Text type="supporting" color="secondary">
                         {transparencyBlocked
                             ? REDUCED_TRANSPARENCY_REASON
-                            : "松手保存后同步更新桌面顶栏、Dock 与宿主浮层；实时预览为轻量磨砂近似效果"}
+                            : "松手保存后同步更新桌面顶栏、Dock 与宿主浮层；预览区与桌面共用 S1 光学模型，降级时自动回退为磨砂或实底"}
                     </Text>
                 </VStack>
 
@@ -359,7 +456,7 @@ export function AppearanceSection({
                                                     data-wallpaper-preview
                                                     aria-hidden="true"
                                                     style={{
-                                                        ...wallpaperPreviewStyle(
+                                                        ...wallpaperCardStyle(
                                                             option.value,
                                                             effectiveDark,
                                                         ),
@@ -400,7 +497,7 @@ export function AppearanceSection({
                                                 children={null}
                                                 data-wallpaper-preview
                                                 aria-hidden="true"
-                                                style={wallpaperPreviewStyle(
+                                                style={wallpaperCardStyle(
                                                     option.value,
                                                     effectiveDark,
                                                 )}

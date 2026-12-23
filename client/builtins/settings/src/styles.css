@@ -4,89 +4,11 @@
     --_card-ring: inset 0 0 0 2px var(--color-info);
 }
 
-/* Liquid Glass local preview strip (CSS frosted approximation of desktop capsules) */
+/* Liquid Glass local S1 preview frame (capsule & fallback paint come from @skynet/ui) */
 .skynet-glass-preview-stage {
-    height: 76px;
     border-radius: var(--radius-container);
-    overflow: hidden;
     box-shadow: inset 0 0 0 0.5px
         color-mix(in oklab, var(--color-border) 80%, transparent);
-}
-
-.skynet-glass-preview-pill {
-    border-radius: var(--radius-full);
-    background-color: var(--color-background-surface);
-    box-shadow:
-        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
-        var(--shadow-low);
-}
-
-@supports (
-    (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
-) {
-    .skynet-glass-preview-pill {
-        background-color: light-dark(
-            color-mix(
-                in oklab,
-                var(--color-background-surface)
-                    var(--skynet-preview-alpha-light, 48%),
-                transparent
-            ),
-            color-mix(
-                in oklab,
-                var(--color-background-surface)
-                    var(--skynet-preview-alpha-dark, 42%),
-                transparent
-            )
-        );
-        box-shadow:
-            0 0 0 0.5px
-                light-dark(
-                    color-mix(in oklab, var(--color-on-light) 12%, transparent),
-                    color-mix(in oklab, var(--color-on-light) 32%, transparent)
-                ),
-            inset 0 0 0 1px
-                light-dark(
-                    color-mix(
-                        in oklab,
-                        var(--color-on-dark)
-                            var(--skynet-preview-rim-light, 58%),
-                        transparent
-                    ),
-                    color-mix(
-                        in oklab,
-                        var(--color-on-dark) var(--skynet-preview-rim-dark, 20%),
-                        transparent
-                    )
-                ),
-            var(--shadow-low);
-        -webkit-backdrop-filter: blur(var(--skynet-preview-blur, 16px))
-            saturate(1.35);
-        backdrop-filter: blur(var(--skynet-preview-blur, 16px)) saturate(1.35);
-    }
-}
-
-.skynet-glass-preview-stage[data-glass-blocked="true"]
-    .skynet-glass-preview-pill,
-:root[data-reduce-transparency="true"] .skynet-glass-preview-pill {
-    background-color: var(--color-background-surface);
-    box-shadow:
-        0 0 0 0.5px color-mix(in oklab, var(--color-border) 90%, transparent),
-        var(--shadow-low);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-}
-
-@media (prefers-reduced-transparency: reduce) {
-    .skynet-glass-preview-pill {
-        background-color: var(--color-background-surface);
-        box-shadow:
-            0 0 0 0.5px
-                color-mix(in oklab, var(--color-border) 90%, transparent),
-            var(--shadow-low);
-        -webkit-backdrop-filter: none;
-        backdrop-filter: none;
-    }
 }
 
 @media (prefers-contrast: more) {
@@ -94,12 +16,8 @@
         --_card-ring: inset 0 0 0 2.5px var(--color-info);
     }
 
-    .skynet-glass-preview-pill {
-        background-color: var(--color-background-surface);
-        box-shadow:
-            inset 0 0 0 1px var(--color-border-emphasized, var(--color-border)),
-            var(--shadow-low);
-        -webkit-backdrop-filter: none;
-        backdrop-filter: none;
+    .skynet-glass-preview-stage {
+        box-shadow: inset 0 0 0 1px
+            var(--color-border-emphasized, var(--color-border));
     }
 }
