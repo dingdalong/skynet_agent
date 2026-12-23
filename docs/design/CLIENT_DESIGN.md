@@ -15,6 +15,7 @@ Astryx 是宿主和子应用共同的设计依据。从工作区宽度和用户�
   - **Dock 单块液态玻璃与固定外壳分工（`dockLiquidGlass.ts` / `Launchers.tsx`）**：Astryx `Card` 未提供边缘折射、中央柔和扩散与 1px 积分高光材质；此处仅在宿主 Dock 局部接入单块 SDF WebGL 液态玻璃（S1：25 点采样、解析法线、2pt 紧凑画布，同源折射当前桌面壁纸，不改变图标资产、60px 尺寸或命中），由单一稳定 `Card` 负责 `300ms ease-in-out` 宽度过渡、Flexbox 弹性空位吸收增删剩余空间、Astryx `createAnimator` 负责相邻图标让位与落位（静止期零重绘）；WebGL 不可用或上下文丢失时退回磨砂玻璃，系统减少透明度或增强对比度时隐藏整层玻璃并退回实色表面。
   - **宿主菜单磨砂表面（`launcher.css`）**：Astryx `MoreMenu` / `DropdownMenu` 默认采用不透明实底（`--color-background-popover`），在壁纸与深色应用面上与原生菜单存在割裂；此处仅在宿主工作区样式层以 `@supports` 局部为 `[popover]:popover-open > .astryx-popover:has([role="menu"])` 叠加基于 Astryx 语义令牌与 `light-dark()` 的纯 CSS 磨砂底色、细边高光与 `blur(36px) saturate(1.5)`，不改子应用 SDK、不新增 WebGL 或自研开合动效（完全沿用 Astryx 默认开合、翻转与焦点管理），macOS 跨 WebView 溢出菜单因原生镂空接受自然近似磨砂底色；不支持模糊时保持 Astryx 原生实底，系统减少透明度或增强对比度时自动退回实色表面（增强对比度额外叠加 1px 强调描边）。
   - **Agent 输入托盘底部模糊层降级与侧栏嵌套网格约束（`builtins/agent/src/styles.css` + Apple 双端透传）**：Astryx `ChatLayout` 内置底部 12px 模糊层未响应系统减少透明度或增强对比度；此处由 Apple 宿主在工作区及子应用首帧引导（`.atDocumentStart`）、系统辅助功能变更与前后台恢复时同步 `data-reduce-transparency`，并在 Agent 局部样式中严格限定 `.agent-chat.astryx-chat-layout > :last-child > div:empty` 针对 `:where(:root[data-reduce-transparency="true"])`、`@media (prefers-reduced-transparency: reduce)` 与 `@media (prefers-contrast: more)` 切换为基于 `--color-background-surface` 的纯色渐变或实底细边（零 `!important`、不依赖 StyleX 哈希类名）；同时因 Astryx `SideNavItem` 嵌套子组使用未限定 `minmax(0, 1fr)` 的 CSS Grid 展开容器，此处在 `[data-agent-sessions-nav]` 内补充列宽与 `min-width: 0` 约束，确保超长中文或连续英文会话标题按可用宽度省略、行尾「…」按钮始终可达且开关菜单后侧栏不发生横向位移。
+  - **跨端 macOS 27 视觉体系与公共表面收敛（`packages/app-sdk/src/viewport.css`、`packages/workspace/src/launcher.css`、`builtins/settings/src/styles.css`、`builtins/agent/src/styles.css`）**：全部基于 Astryx 语义令牌（零硬编码十六进制颜色、零 StyleX 哈希类名、零额外 WebGL 或自研动画计时器）：① 在 `viewport.css` 统一将默认键盘焦点环 `--focus-outline-color` 调整为克制 Apple 蓝（`var(--color-info)` 混合，增强对比度全不透明），统一 `AppShell variant="elevated"` 柔和洗色侧栏细边、侧栏选中态浅蓝圆角胶囊、胶囊搜索框（`input[type="search"]`）与软底分组容器（`data-macos-group="true"` / `data-macos-section-label="true"`）；② 宿主工作区顶栏与后台顶栏采用悬浮磨砂胶囊分组（`data-desktop-pill="true"`，含减少透明度/增强对比度实底回退），窗口工具栏（`.skynet-pane-toolbar`）去重贯穿底线并改为 Finder 式左右分组胶囊（`data-toolbar-capsule="start"` 与 `.astryx-overflow-list`），分屏非活动窗压低底色与按钮存在感，`CommandPalette` 改为 Spotlight 磨砂大圆角面板与底部蓝色焦点提示（取消输入框黑框）；③ 设置页改用 `elevated` 侧栏、去重页头分隔线、合并外观与壁纸为软底分组容器并将壁纸选中环改为 Apple 蓝（`.skynet-wallpaper-card`），应用中心同步复用同套 `elevated` 侧栏、胶囊搜索与 `data-macos-group` 详情分组；④ Agent 同步切换 `elevated` 侧栏、将项目上下文条收敛为对齐阅读列宽的轻量栏（`data-agent-project-bar="true"`）、放宽输入托盘圆角与柔和蓝色焦点环（`.agent-composer`）、提升中文长文行高（`1.65`）并在桌面细指针静息态轻度降噪消息元信息与侧栏行操作按钮（悬停/聚焦/选中/触屏/增强对比度全不透明）。
   新增覆盖缺口时在此列明用途与官方组件的能力边界，随改动交付说明。
 - 桌面壁纸（海湾 / 暮色 / 森林）均内置浅深两套低饱和自然风景图稿，缺图时回退到令牌渐变底色；设置页「外观与显示」使用同源轻量化缩略图并随当前外观模式切换。内置应用图稿（Agent、设置、应用中心）与壁纸共用克制柔和的光照层次，图标投影使用 Astryx `Button` 的 `elevation`。组件未提供图稿内缘高光、单块液态玻璃材质、自然风景背景上的主屏标签对比度保障和微弹反馈，这几处在工作区局部适配。Dock 表面在支持 WebGL 时以单块液态玻璃呈现（其余环境回退磨砂玻璃），启用系统减少透明度或增强对比度时隐藏玻璃层并退回实色表面。
 - 滚动条随系统浅深色主题自动适配，采用极简细胶囊样式，仅在滚动时显示、静止后淡出；移动端（iOS/Android 与粗指针设备）完全隐藏滚动条，保持界面纯净。
@@ -23,7 +24,7 @@ Astryx 是宿主和子应用共同的设计依据。从工作区宽度和用户�
 
 - 同时提供可见的分屏操作和键盘或辅助功能等效入口。并排时，用户能辨认当前活动面板，调整比例、切换面板或结束分屏。反馈展示松手后实际得到的布局。
 - 根据工作区实际可用宽度排布。桌面和 iPad 宽度充足时提供分屏和比例调节，窄窗口显示当前应用，可通过后台切换。重新变宽时恢复组合和比例。
-- 所有内置应用统一响应规则：宽屏（`>= 720px`）左侧为可折叠、可调宽的 `SideNav`（统一设 `collapsible.hasButton: false` 且不重复显示应用名标题），窄屏（`< 720px`）由同一枚顶部左侧「侧栏/抽屉」图标按钮呼出左侧 `Drawer`（变宽至 `>= 720px` 时自动收起抽屉），不使用顶部双工具栏或横向 `TabList`。
+- 所有内置应用统一响应规则：宽屏（`>= 720px`）左侧为 `AppShell variant="elevated"` 的可折叠、可调宽洗色 `SideNav`（统一设 `collapsible.hasButton: false` 且不重复显示应用名标题，选中项采用浅蓝圆角胶囊），窄屏（`< 720px`）由同一枚顶部左侧「侧栏/抽屉」图标按钮呼出左侧 `Drawer`（变宽至 `>= 720px` 时自动收起抽屉），不使用顶部双工具栏或横向 `TabList`。
 - 每个面板独立处理内容重排和滚动。宿主在移动端将桌面与后台壁纸无缝延伸至顶部状态栏和底部安全区，内容区通过 `--safe-area-*` 避让安全区和软键盘；触控有足够命中面积，键盘焦点始终可见。减少动态效果后仍能辨别活动面板和操作结果。
 
 ## 评审与验收
@@ -44,7 +45,7 @@ Astryx 是宿主和子应用共同的设计依据。从工作区宽度和用户�
 
 Web 的 `Ctrl+K` 和可见的搜索入口打开同一个命令面板。模态在浏览器顶层覆盖 iframe，`::backdrop` 压暗背景，非顶层预览和浮层在对应面板镂空。点击另一侧应用内容会切换活动面板并保留分屏。
 
-分屏选取器始终列出全部应用并提供「取消分屏」入口。并排分屏时，当前活动面板在工具栏顶部以语义色条、状态点和加粗标题区分，点击另一侧应用或工具栏即可切换焦点；拖动分隔线时显示实时比例或收起提示。
+分屏选取器始终列出全部应用并提供「取消分屏」入口。并排分屏时，当前活动面板保持工具栏明晰表面、状态点与加粗标题，非活动面板压低工具栏背景与按钮存在感以形成清晰空间层次，点击另一侧应用或工具栏即可切换焦点；拖动分隔线时显示实时比例或收起提示。
 
 后台应用页参照 iPad（桌面端）与 iOS（移动端）体验重构：
 - 进出后台（桌面 ↔ 后台、应用 ↔ 后台）统一使用与打开应用一致的 `100%` 全屏 220ms 干净过渡（轻微模糊消散与透明度渐变，无缩放），并遵循系统或应用减少动态效果偏好。

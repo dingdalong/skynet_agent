@@ -397,7 +397,8 @@ export function About({
                 <VStack gap={3} width="100%">
                     <VStack
                         data-macos-group="true"
-                        padding={0}
+                        paddingInline={4}
+                        paddingBlock={2}
                         width="100%"
                         style={{ overflow: "hidden" }}
                     >
