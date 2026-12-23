@@ -39,6 +39,7 @@ function ActionsMenu({
             renderTrigger={(props) => (
                 <IconButton
                     {...props}
+                    data-sidebar-row-action="true"
                     label={label}
                     tooltip={label}
                     size="sm"

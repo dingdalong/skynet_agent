@@ -1973,5 +1973,25 @@ describe("agent UI presentation helpers", () => {
 
         // 3. Never targets fragile StyleX hashed utility classes (e.g., .xvn2z4z / .x67t5t6).
         expect(css).not.toMatch(/\.x[a-z0-9]{5,8}\b/);
+
+        // 4. Stage 3C elevated shell, calm project bar, and floating composer refinements stay token-only.
+        const viewSource = readFileSync(
+            new URL("../builtins/agent/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(viewSource).toContain('variant="elevated"');
+        expect(viewSource).toContain('data-agent-project-bar="true"');
+        const stage3cIndex = css.indexOf("Stage 3C:");
+        expect(stage3cIndex).toBeGreaterThan(0);
+        const stage3cCss = css
+            .slice(css.indexOf("*/", stage3cIndex) + 2)
+            .replace(/\/\*[\s\S]*?\*\//g, "");
+        expect(stage3cCss).toContain(".agent-composer");
+        expect(stage3cCss).toContain('[data-agent-project-bar="true"]');
+        expect(stage3cCss).toContain('[data-sidebar-row-action="true"]');
+        expect(stage3cCss).toContain("@media (prefers-contrast: more)");
+        expect(stage3cCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(stage3cCss).not.toContain("!important");
+        expect(stage3cCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
     });
 });

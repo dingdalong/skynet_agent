@@ -17,7 +17,6 @@ import {
     ChatSystemMessage,
     Dialog,
     DialogHeader,
-    Divider,
     EmptyState,
     HStack,
     Icon,
@@ -479,7 +478,7 @@ function Agent() {
     return (
         <Fragment>
             <AppShell
-                variant="section"
+                variant="elevated"
                 height="fill"
                 style={iosPlatform ? { height: "100%" } : undefined}
                 mobileNav={{ breakpoint: "none" }}
@@ -524,61 +523,60 @@ function Agent() {
                                     <LayoutHeader padding={0}>
                                         {showProjectTopBar &&
                                             currentProjectId && (
-                                                <VStack gap={0} width="100%">
+                                                <HStack
+                                                    data-agent-project-bar="true"
+                                                    hAlign="between"
+                                                    vAlign="center"
+                                                    gap={2}
+                                                    width="100%"
+                                                    paddingInline={wide ? 5 : 3}
+                                                    paddingBlock={1.5}
+                                                >
                                                     <HStack
-                                                        hAlign="between"
+                                                        gap={1.5}
                                                         vAlign="center"
-                                                        gap={2}
-                                                        width="100%"
-                                                        paddingInline={
-                                                            wide ? 5 : 3
-                                                        }
-                                                        paddingBlock={2}
+                                                        style={{ minWidth: 0 }}
                                                     >
-                                                        <HStack
-                                                            gap={1.5}
-                                                            vAlign="center"
+                                                        <Icon
+                                                            icon={FolderIcon}
+                                                            size="sm"
+                                                            color="secondary"
+                                                        />
+                                                        <Text
+                                                            size="sm"
+                                                            weight="medium"
+                                                            color="secondary"
+                                                            maxLines={1}
                                                         >
+                                                            {currentProjectName}
+                                                        </Text>
+                                                    </HStack>
+                                                    <Button
+                                                        label="项目文件"
+                                                        size="sm"
+                                                        variant={
+                                                            filesOpen &&
+                                                            activeFilesProjectId ===
+                                                                currentProjectId
+                                                                ? "secondary"
+                                                                : "ghost"
+                                                        }
+                                                        icon={
                                                             <Icon
                                                                 icon={
-                                                                    FolderIcon
+                                                                    FolderOpenIcon
                                                                 }
                                                                 size="sm"
-                                                                color="secondary"
                                                             />
-                                                            <Text
-                                                                size="sm"
-                                                                weight="medium"
-                                                                color="primary"
-                                                                maxLines={1}
-                                                            >
-                                                                {
-                                                                    currentProjectName
-                                                                }
-                                                            </Text>
-                                                        </HStack>
-                                                        <Button
-                                                            label="项目文件"
-                                                            size="sm"
-                                                            variant="secondary"
-                                                            icon={
-                                                                <Icon
-                                                                    icon={
-                                                                        FolderOpenIcon
-                                                                    }
-                                                                    size="sm"
-                                                                />
-                                                            }
-                                                            isDisabled={!online}
-                                                            onClick={() =>
-                                                                toggleProjectFiles(
-                                                                    currentProjectId,
-                                                                )
-                                                            }
-                                                        />
-                                                    </HStack>
-                                                    <Divider />
-                                                </VStack>
+                                                        }
+                                                        isDisabled={!online}
+                                                        onClick={() =>
+                                                            toggleProjectFiles(
+                                                                currentProjectId,
+                                                            )
+                                                        }
+                                                    />
+                                                </HStack>
                                             )}
                                         {showOfflineBanner && (
                                             <Banner

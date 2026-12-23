@@ -162,3 +162,118 @@
         display: none;
     }
 }
+
+/* ============================================================================
+   Stage 3C: macOS 27 Agent Reading Rhythm, Calm Project Context & Composer
+   ============================================================================ */
+
+/* Lightweight reading-column project strip (replaces heavy stacked full-width toolbar divider) */
+[data-agent-project-bar="true"] {
+    max-width: 48rem;
+    margin-inline: auto;
+    border-block-end: var(--border-width, 1px) solid
+        color-mix(in oklab, var(--color-border) 55%, transparent);
+}
+
+/* Generous macOS 27 floating composer silhouette with restrained Apple-blue focus feedback */
+.agent-composer {
+    --_chat-composer-radius: calc(var(--radius-chat) + var(--spacing-1));
+}
+
+.agent-composer[data-density="compact"] {
+    --_chat-composer-radius: var(--radius-chat);
+}
+
+.agent-composer > div:has(#agent-message) {
+    box-shadow:
+        0 0 0 0.5px
+            light-dark(
+                color-mix(in oklab, var(--color-on-light) 11%, transparent),
+                color-mix(in oklab, var(--color-on-dark) 16%, transparent)
+            ),
+        var(--shadow-med);
+}
+
+.agent-composer > div:has(#agent-message):focus-within {
+    box-shadow:
+        0 0 0 1px color-mix(in oklab, var(--color-info) 52%, transparent),
+        0 0 0 3.5px color-mix(in oklab, var(--color-info) 13%, transparent),
+        var(--shadow-med);
+}
+
+@media (prefers-contrast: more) {
+    [data-agent-project-bar="true"] {
+        border-block-end-color: var(
+            --color-border-emphasized,
+            var(--color-border)
+        );
+    }
+
+    .agent-composer > div:has(#agent-message) {
+        box-shadow:
+            0 0 0 1.5px var(--color-border-emphasized, var(--color-border)),
+            var(--shadow-med);
+    }
+
+    .agent-composer > div:has(#agent-message):focus-within {
+        box-shadow:
+            0 0 0 2px var(--color-info),
+            var(--shadow-med);
+    }
+}
+
+/* Comfortable Chinese + technical prose line-height inside conversation bubbles */
+.agent-chat [data-history-message] p,
+.agent-chat [data-history-message] li {
+    line-height: 1.65;
+}
+
+/* Quiet secondary chrome at rest on fine-pointer desktop while staying fully discoverable & clickable */
+@media (hover: hover) and (pointer: fine) {
+    .agent-chat .astryx-chat-message-metadata {
+        opacity: 0.6;
+        transition: opacity 150ms ease;
+    }
+
+    .agent-chat
+        [data-history-message]:is(:hover, :focus-within)
+        .astryx-chat-message-metadata {
+        opacity: 1;
+    }
+
+    [data-agent-sessions-nav] [data-sidebar-row-action="true"] {
+        opacity: 0.55;
+        transition: opacity 150ms ease;
+    }
+
+    [data-agent-sessions-nav]
+        .astryx-side-nav-item:is(
+            :hover,
+            :focus-within,
+            [data-selected="selected"]
+        )
+        [data-sidebar-row-action="true"] {
+        opacity: 1;
+    }
+}
+
+:root[data-reduce-motion="true"] .agent-chat .astryx-chat-message-metadata,
+:root[data-reduce-motion="true"]
+    [data-agent-sessions-nav]
+    [data-sidebar-row-action="true"] {
+    transition-duration: 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .agent-chat .astryx-chat-message-metadata,
+    [data-agent-sessions-nav] [data-sidebar-row-action="true"] {
+        transition-duration: 0s;
+    }
+}
+
+@media (prefers-contrast: more) {
+    .agent-chat .astryx-chat-message-metadata,
+    [data-agent-sessions-nav] [data-sidebar-row-action="true"] {
+        opacity: 1;
+    }
+}

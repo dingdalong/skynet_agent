@@ -858,6 +858,7 @@ export function Composer({
 
     return (
         <ChatComposer
+            className="agent-composer"
             density={wide && !shortViewport ? "balanced" : "compact"}
             drawer={
                 showDrawer ? (
