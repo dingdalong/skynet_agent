@@ -5,7 +5,9 @@ import {
     useState,
     type CSSProperties,
     type PointerEvent,
+    type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import {
     Avatar,
     Button,
@@ -39,41 +41,75 @@ import type {
 import { builtinAppArtworkSrc } from "../../tokens/artwork";
 import {
     canAcceptDrop,
+    clearDockGrowReveal,
     commitLauncherMove,
     computeReleaseVelocity,
-    createPresentDockSlots,
+    createDockShellTrack,
+    deriveNextDockShellState,
+    DOCK_ICON_SIZE,
     DOCK_LIMITS,
+    dockShellWidth,
     insertionBefore,
     launcherDragCenter,
     nextPreviewPlacement,
     previewPlacement,
-    reconcileDockSlots,
-    resolveTierDockSlots,
     settleCommittedPlacement,
+    settleDockShellState,
     TIER_DOCK_HALF_GAP,
     TIER_GRID_COLUMNS,
     type Destination,
-    type DockSlotPhase,
+    type DockShellTrack,
     type LauncherArea,
     type Placement,
     type PointerSample,
-    type TierDockState,
 } from "./launcherLayout";
 import {
     attachDockLiquidGlass,
     type DockLiquidGlassHandle,
 } from "./dockLiquidGlass";
 import { formatServerHost } from "./presentation";
-import { useLauncherMotion } from "./useLauncherMotion";
+import { LayoutSnapshotBoundary, useLauncherMotion } from "./useLauncherMotion";
 import { wallpaperArtworkSrc, wallpaperBackgroundStyle } from "./wallpaper";
 import "./launcher.css";
 
-const launcherIconSize = 60 as const;
 const touchHoldDelayMs = 220;
+
+function isActiveWidthTransition(anim: Animation): boolean {
+    return (
+        typeof CSSTransition === "function" &&
+        anim instanceof CSSTransition &&
+        anim.transitionProperty === "width" &&
+        (anim.playState === "running" || anim.pending)
+    );
+}
+
+function trySetPointerCapture(
+    el: Element | null | undefined,
+    pointerId: number,
+): void {
+    try {
+        el?.setPointerCapture(pointerId);
+    } catch {
+        // Synthetic or already-ended pointers throw NotFoundError per Pointer Events spec.
+    }
+}
+
+function tryReleasePointerCapture(
+    el: Element | null | undefined,
+    pointerId: number,
+): void {
+    try {
+        if (el?.hasPointerCapture(pointerId)) {
+            el.releasePointerCapture(pointerId);
+        }
+    } catch {
+        // Ignore already-released capture.
+    }
+}
 
 export function AppArtwork({
     app,
-    size = launcherIconSize,
+    size = DOCK_ICON_SIZE,
 }: {
     app: AppSummary;
     size?: 24 | 32 | 48 | 60;
@@ -133,6 +169,7 @@ type Gesture = {
     active: boolean;
     armed: boolean;
     holdTimer?: number;
+    captureEl?: Element | null;
     samples: PointerSample[];
 };
 
@@ -174,6 +211,72 @@ export function Launchers({
     const [dockFullHover, setDockFullHover] = useState(false);
     const [notice, setNotice] = useState("");
     const pendingFocusAppIdRef = useRef<string | null>(null);
+    const finishRef = useRef<
+        (commit: boolean, x?: number, y?: number, releaseTime?: number) => void
+    >(() => {});
+
+    const dockLimit = DOCK_LIMITS[layoutTier];
+    const dockSlotHalfGap = TIER_DOCK_HALF_GAP[layoutTier];
+    const dockSlotPitch = DOCK_ICON_SIZE + dockSlotHalfGap * 2;
+    const gridColumns = TIER_GRID_COLUMNS[layoutTier];
+    const tierLayout = workspace.layouts[layoutTier];
+
+    const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
+    const effectiveDark =
+        preferences.appearance === "dark" ||
+        (preferences.appearance === "system" && systemPrefersDark);
+    const systemReduceMotion = useMediaQuery(
+        "(prefers-reduced-motion: reduce)",
+    );
+    const reduceMotion = preferences.reduceMotion || systemReduceMotion;
+
+    const tierSynced = prevTierRef.current === layoutTier;
+    const activePlacement = tierSynced ? placement : null;
+    const activeLiftedApp = tierSynced ? liftedApp : null;
+    const activeDockFullHover = tierSynced ? dockFullHover : false;
+
+    const layout = activePlacement
+        ? previewPlacement(
+              tierLayout,
+              activePlacement.id,
+              activePlacement,
+              dockLimit,
+          )
+        : tierLayout;
+    const desktop = embedded
+        ? [...tierLayout.desktop, ...tierLayout.dock]
+        : layout.desktop;
+
+    const dockTargetWidth = dockShellWidth(layout.dock.length, layoutTier);
+
+    const [shellState, setShellState] = useState<DockShellTrack>(() =>
+        createDockShellTrack(layoutTier, layout.dock),
+    );
+    const nextShellState = deriveNextDockShellState(shellState, {
+        tier: layoutTier,
+        dockIds: layout.dock,
+        reduceMotion,
+        hidden: typeof document !== "undefined" && document.hidden,
+        liftedId: activeLiftedApp?.id ?? null,
+    });
+    if (nextShellState !== shellState) {
+        setShellState(nextShellState);
+    }
+
+    const elasticIdSet = new Set(shellState.elasticIds);
+    const growRevealIdSet = new Set(shellState.growRevealIds);
+
+    const motionLayoutKey = JSON.stringify([
+        desktop,
+        layout.dock,
+        activeLiftedApp?.id ?? null,
+    ]);
+    const { landing, captureDockBeforeCommit } = useLauncherMotion(
+        root,
+        reduceMotion || shellState.noTransition,
+        motionLayoutKey,
+        layoutTier,
+    );
 
     const setPreviewPlacement = (next: Placement | null) => {
         const resolved = nextPreviewPlacement(placementRef.current, next);
@@ -183,8 +286,6 @@ export function Launchers({
     };
 
     const setPendingPlacement = (pending: Placement) => {
-        // Bypass value-equality dedup so `clearPendingPlacement` always matches `pending`
-        // by reference and rolls back preview state if the host rejects or throws.
         placementRef.current = pending;
         setPlacementState(pending);
     };
@@ -205,20 +306,6 @@ export function Launchers({
         }
     };
 
-    const dockLimit = DOCK_LIMITS[layoutTier];
-    const dockSlotHalfGap = TIER_DOCK_HALF_GAP[layoutTier];
-    const gridColumns = TIER_GRID_COLUMNS[layoutTier];
-    const tierLayout = workspace.layouts[layoutTier];
-
-    const [dockState, setDockState] = useState<TierDockState>(() => ({
-        tier: layoutTier,
-        slots: createPresentDockSlots(tierLayout.dock),
-    }));
-    const tierSynced = dockState.tier === layoutTier;
-    const activePlacement = tierSynced ? placement : null;
-    const activeLiftedApp = tierSynced ? liftedApp : null;
-    const activeDockFullHover = tierSynced ? dockFullHover : false;
-
     useLayoutEffect(() => {
         if (activeLiftedApp && previewRef.current) {
             const { x, y } = liftedPosRef.current;
@@ -226,33 +313,6 @@ export function Launchers({
         }
     }, [activeLiftedApp]);
 
-    const layout = activePlacement
-        ? previewPlacement(
-              tierLayout,
-              activePlacement.id,
-              activePlacement,
-              dockLimit,
-          )
-        : tierLayout;
-    const desktop = embedded
-        ? [...tierLayout.desktop, ...tierLayout.dock]
-        : layout.desktop;
-
-    const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
-    const effectiveDark =
-        preferences.appearance === "dark" ||
-        (preferences.appearance === "system" && systemPrefersDark);
-    const systemReduceMotion = useMediaQuery(
-        "(prefers-reduced-motion: reduce)",
-    );
-    const reduceMotion = preferences.reduceMotion || systemReduceMotion;
-
-    const dockSlots = resolveTierDockSlots(
-        dockState,
-        layoutTier,
-        tierLayout.dock,
-    );
-    const dockKey = layout.dock.join("\0");
     const dockGlassRef = useRef<DockLiquidGlassHandle | null>(null);
     const wallpaperSrc = wallpaperArtworkSrc(
         preferences.wallpaper,
@@ -262,10 +322,9 @@ export function Launchers({
     useLayoutEffect(() => {
         if (embedded) return;
         const rootEl = root.current;
-        const dockEl =
-            dockRowRef.current?.querySelector<HTMLElement>(
-                '[data-drop-area="dock"]',
-            ) ?? null;
+        const dockEl = dockRowRef.current?.querySelector<HTMLElement>(
+            '[data-drop-area="dock"]',
+        );
         if (!rootEl || !dockEl) return;
         const handle = attachDockLiquidGlass(
             rootEl,
@@ -283,7 +342,7 @@ export function Launchers({
 
     useEffect(() => {
         dockGlassRef.current?.update(wallpaperSrc, effectiveDark);
-    }, [wallpaperSrc, effectiveDark, layoutTier, dockKey]);
+    }, [wallpaperSrc, effectiveDark]);
 
     useLayoutEffect(() => {
         const switchedTier = prevTierRef.current !== layoutTier;
@@ -292,121 +351,77 @@ export function Launchers({
             if (gesture.current?.holdTimer) {
                 window.clearTimeout(gesture.current.holdTimer);
             }
-            if (
-                gesture.current &&
-                root.current?.hasPointerCapture(gesture.current.pointer)
-            ) {
-                root.current.releasePointerCapture(gesture.current.pointer);
+            if (gesture.current) {
+                tryReleasePointerCapture(
+                    gesture.current.captureEl,
+                    gesture.current.pointer,
+                );
+                tryReleasePointerCapture(root.current, gesture.current.pointer);
             }
             gesture.current = null;
             placementRef.current = null;
             setPlacementState(null);
             setLiftedApp(null);
             setDockFullHover(false);
-            setDockState({
-                tier: layoutTier,
-                slots: createPresentDockSlots(tierLayout.dock),
-            });
-            return;
         }
-        setDockState((previous) => ({
-            tier: layoutTier,
-            slots: reconcileDockSlots(
-                previous.tier === layoutTier
-                    ? previous.slots
-                    : createPresentDockSlots(tierLayout.dock),
-                layout.dock,
-                reduceMotion,
-            ),
-        }));
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- dockKey captures layout.dock order/items
-    }, [dockKey, layoutTier, reduceMotion]);
-
-    const dockPhaseKey = dockSlots
-        .map((slot) => `${slot.id}:${slot.phase}`)
-        .join(",");
-
-    useEffect(() => {
-        const hasPendingFrame = dockSlots.some(
-            (slot) =>
-                slot.phase === "entering" || slot.phase === "leaving-hold",
-        );
-        if (!hasPendingFrame) return;
-        let frame2 = 0;
-        const frame1 = requestAnimationFrame(() => {
-            frame2 = requestAnimationFrame(() => {
-                setDockState((previous) =>
-                    previous.tier !== layoutTier
-                        ? previous
-                        : {
-                              tier: previous.tier,
-                              slots: previous.slots.map((slot) =>
-                                  slot.phase === "entering"
-                                      ? { ...slot, phase: "opening" }
-                                      : slot.phase === "leaving-hold"
-                                        ? { ...slot, phase: "leaving" }
-                                        : slot,
-                              ),
-                          },
+        if (shellState.noTransition) {
+            const frame = requestAnimationFrame(() => {
+                setShellState((prev) =>
+                    prev.noTransition ? { ...prev, noTransition: false } : prev,
                 );
             });
-        });
-        return () => {
-            cancelAnimationFrame(frame1);
-            cancelAnimationFrame(frame2);
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- dockPhaseKey captures every slot phase transition
-    }, [dockPhaseKey, layoutTier]);
+            return () => cancelAnimationFrame(frame);
+        }
+    }, [layoutTier, shellState.noTransition]);
 
+    // Event-driven shell settle on the fixed Card itself (zero fixed-delay timers).
     useEffect(() => {
-        const hasTransitioning = dockSlots.some(
-            (slot) => slot.phase === "opening" || slot.phase === "leaving",
+        if (!shellState.transitioning) return;
+        const dockEl = dockRowRef.current?.querySelector<HTMLElement>(
+            '[data-drop-area="dock"]',
         );
-        if (!hasTransitioning) return;
-        const settle = () => {
-            setDockState((previous) =>
-                previous.tier !== layoutTier
-                    ? previous
-                    : {
-                          tier: previous.tier,
-                          slots: previous.slots
-                              .filter((slot) => slot.phase !== "leaving")
-                              .map((slot) =>
-                                  slot.phase === "opening"
-                                      ? { ...slot, phase: "present" }
-                                      : slot,
-                              ),
-                      },
-            );
-        };
-        if (reduceMotion) {
-            settle();
+        const settleShell = () => setShellState(settleDockShellState);
+        if (reduceMotion || document.hidden || !dockEl) {
+            settleShell();
             return;
         }
-        const dockEl = dockRowRef.current;
-        let settled = false;
-        const finishSettle = () => {
-            if (settled) return;
-            settled = true;
-            settle();
-        };
-        const onTransitionEnd = (event: TransitionEvent) => {
-            if (
-                event.propertyName === "width" &&
-                event.target instanceof Element &&
-                event.target.hasAttribute("data-dock-slot")
-            ) {
-                finishSettle();
+        const hasActiveWidthTransition = () =>
+            typeof dockEl.getAnimations === "function"
+                ? dockEl.getAnimations().some(isActiveWidthTransition)
+                : false;
+        const onWidthTransitionFinish = (event: TransitionEvent) => {
+            if (event.target !== dockEl || event.propertyName !== "width") {
+                return;
+            }
+            if (!hasActiveWidthTransition()) {
+                settleShell();
             }
         };
-        dockEl?.addEventListener("transitionend", onTransitionEnd);
-        const timer = window.setTimeout(finishSettle, 320);
+        dockEl.addEventListener("transitionend", onWidthTransitionFinish);
+        dockEl.addEventListener("transitioncancel", onWidthTransitionFinish);
+        const verifyFrame = requestAnimationFrame(() => {
+            const parent = dockEl.parentElement;
+            const widthClamped =
+                parent !== null &&
+                dockEl.clientWidth > 0 &&
+                dockEl.clientWidth >= parent.clientWidth - 1 &&
+                dockTargetWidth > dockEl.clientWidth + 1;
+            if (!hasActiveWidthTransition() || widthClamped) {
+                settleShell();
+            }
+        });
         return () => {
-            dockEl?.removeEventListener("transitionend", onTransitionEnd);
-            window.clearTimeout(timer);
+            dockEl.removeEventListener(
+                "transitionend",
+                onWidthTransitionFinish,
+            );
+            dockEl.removeEventListener(
+                "transitioncancel",
+                onWidthTransitionFinish,
+            );
+            cancelAnimationFrame(verifyFrame);
         };
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- dockPhaseKey captures every slot phase transition
-    }, [dockPhaseKey, layoutTier, reduceMotion]);
+    }, [shellState.transitioning, dockTargetWidth, reduceMotion]);
 
     useEffect(
         () => () => {
@@ -417,14 +432,6 @@ export function Launchers({
         [],
     );
 
-    const dockAnimatingGap = dockSlots.some((slot) => slot.phase !== "present");
-    const landing = useLauncherMotion(
-        root,
-        reduceMotion,
-        JSON.stringify([desktop, dockPhaseKey, activeLiftedApp?.id]),
-        dockAnimatingGap,
-        layoutTier,
-    );
     const byId = new Map(apps.map((app) => [app.id, app]));
     const move = (id: string, destination: Destination) => {
         void commitLauncherMove({
@@ -461,6 +468,7 @@ export function Launchers({
             }
         });
     };
+
     const destinationAt = (
         id: string,
         x: number,
@@ -473,26 +481,41 @@ export function Launchers({
         const area = element.dataset.dropArea as LauncherArea;
         const slots = Array.from(
             element.querySelectorAll<HTMLElement>("[data-launcher]"),
-            (slot) => ({
+        )
+            .filter((slot) => {
+                // Exclude the dragged icon's own elastic placeholder while expanding so its
+                // narrow live width never pulls nearest-slot selection across a neighbor.
+                if (
+                    area === "dock" &&
+                    slot.dataset.launcher === id &&
+                    slot.dataset.dockElastic === "true"
+                ) {
+                    return false;
+                }
+                return true;
+            })
+            .map((slot) => ({
                 id: slot.dataset.launcher!,
                 rect: slot.getBoundingClientRect(),
-            }),
-        );
+            }));
         return { area, before: insertionBefore(slots, id, x, y) };
     };
+
     const activateGesture = (source: Gesture) => {
         if (source.active) return;
         if (source.holdTimer) {
             window.clearTimeout(source.holdTimer);
             source.holdTimer = undefined;
         }
-        root.current?.setPointerCapture(source.pointer);
+        source.captureEl = null;
+        trySetPointerCapture(root.current, source.pointer);
         suppressClick.current = true;
         source.active = true;
         const center = source.centerAt(source.x, source.y);
         syncPreviewTransform(center.x, center.y);
         setLiftedApp(source.app);
     };
+
     const follow = (event: PointerEvent<HTMLElement>) => {
         const source = gesture.current;
         if (!source || source.pointer !== event.pointerId) return;
@@ -502,7 +525,6 @@ export function Launchers({
                 event.clientY - source.startY,
             );
             if (!source.armed) {
-                // Touch gesture moved before hold armed: cancel drag so vertical scrolling wins.
                 if (moved >= 8) {
                     if (source.holdTimer) {
                         window.clearTimeout(source.holdTimer);
@@ -519,18 +541,16 @@ export function Launchers({
         source.x = event.clientX;
         source.y = event.clientY;
         const center = source.centerAt(source.x, source.y);
-        source.samples.push({
-            x: center.x,
-            y: center.y,
-            t: event.timeStamp || performance.now(),
-        });
+        const nowTs = event.timeStamp || performance.now();
+        source.samples.push({ x: center.x, y: center.y, t: nowTs });
         if (source.samples.length > 6) source.samples.shift();
         syncPreviewTransform(center.x, center.y);
         const target = destinationAt(source.app.id, source.x, source.y);
-        if (
+        const rejectedDockFull = Boolean(
             target &&
-            !canAcceptDrop(tierLayout, source.app.id, target.area, dockLimit)
-        ) {
+            !canAcceptDrop(tierLayout, source.app.id, target.area, dockLimit),
+        );
+        if (rejectedDockFull) {
             setDockFullHover(true);
             setPreviewPlacement(null);
             return;
@@ -538,6 +558,7 @@ export function Launchers({
         setDockFullHover(false);
         setPreviewPlacement(target ? { id: source.app.id, ...target } : null);
     };
+
     useEffect(() => {
         const node = root.current;
         if (!node) return;
@@ -549,6 +570,7 @@ export function Launchers({
         node.addEventListener("touchmove", onTouchMove, { passive: false });
         return () => node.removeEventListener("touchmove", onTouchMove);
     }, []);
+
     const finish = (
         commit: boolean,
         x?: number,
@@ -562,37 +584,94 @@ export function Launchers({
             source.holdTimer = undefined;
         }
         gesture.current = null;
-        if (!source.active) return;
+        if (!source.active) {
+            if (!commit) suppressClick.current = true;
+            tryReleasePointerCapture(source.captureEl, source.pointer);
+            return;
+        }
         const pointerX = x ?? source.x;
         const pointerY = y ?? source.y;
         const id = source.app.id;
-        const { vx, vy } = computeReleaseVelocity(
-            source.samples,
-            releaseTime ?? performance.now(),
-        );
-        landing.current = {
-            id,
-            ...source.centerAt(pointerX, pointerY),
-            vx,
-            vy,
-        };
+        if (!document.hidden) {
+            const { vx, vy } = computeReleaseVelocity(
+                source.samples,
+                releaseTime ?? performance.now(),
+            );
+            const releaseCenter = source.centerAt(pointerX, pointerY);
+            landing.current = {
+                id,
+                ...releaseCenter,
+                vx,
+                vy,
+            };
+        }
         setDockFullHover(false);
-        const target = commit && destinationAt(id, pointerX, pointerY);
+        const target = commit ? destinationAt(id, pointerX, pointerY) : null;
         if (target) move(id, target);
         else setPreviewPlacement(null);
         setLiftedApp(null);
-        if (root.current?.hasPointerCapture(source.pointer))
-            root.current.releasePointerCapture(source.pointer);
+        tryReleasePointerCapture(root.current, source.pointer);
     };
+
+    useLayoutEffect(() => {
+        finishRef.current = finish;
+    });
+
+    useEffect(() => {
+        if (embedded) return;
+        const onWindowKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== "Escape") return;
+            if (!gesture.current) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            finishRef.current(false);
+        };
+        const onWindowBlur = (event: FocusEvent) => {
+            if (event.target !== window) return;
+            finishRef.current(false);
+        };
+        const onVisibilityChange = () => {
+            if (!document.hidden) return;
+            flushSync(() => {
+                finishRef.current(false);
+                setShellState((prev) =>
+                    prev.transitioning ||
+                    prev.elasticIds.length > 0 ||
+                    prev.vacated.length > 0 ||
+                    prev.dragInsertedIds.length > 0 ||
+                    prev.growRevealIds.length > 0
+                        ? createDockShellTrack(prev.tier, prev.dockIds)
+                        : prev,
+                );
+            });
+        };
+        window.addEventListener("keydown", onWindowKeyDown, { capture: true });
+        window.addEventListener("blur", onWindowBlur);
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        return () => {
+            window.removeEventListener("keydown", onWindowKeyDown, {
+                capture: true,
+            });
+            window.removeEventListener("blur", onWindowBlur);
+            document.removeEventListener(
+                "visibilitychange",
+                onVisibilityChange,
+            );
+        };
+    }, [embedded]);
+
     useLayoutEffect(() => {
         const targetId = pendingFocusAppIdRef.current;
         if (!targetId) return;
-        pendingFocusAppIdRef.current = null;
-        root.current
-            ?.querySelector<HTMLButtonElement>(
-                `[data-launcher="${CSS.escape(targetId)}"] [data-launcher-button]`,
-            )
-            ?.focus({ preventScroll: true });
+        const btn = root.current?.querySelector<HTMLButtonElement>(
+            `[data-launcher="${CSS.escape(targetId)}"] [data-launcher-button]`,
+        );
+        if (!btn) return;
+        btn.focus({ preventScroll: true });
+        if (document.activeElement === btn) {
+            pendingFocusAppIdRef.current = null;
+        }
     }, [tierLayout.desktop, tierLayout.dock]);
 
     const moveLauncherByKeyboard = (
@@ -606,7 +685,6 @@ export function Launchers({
         if (idx < 0) return;
 
         let destination: Destination | null = null;
-
         if (key === "ArrowLeft" || key === "ArrowRight") {
             const targetIdx = key === "ArrowLeft" ? idx - 1 : idx + 1;
             if (targetIdx < 0 || targetIdx >= list.length) return;
@@ -619,41 +697,44 @@ export function Launchers({
         } else if (key === "ArrowUp" && docked) {
             destination = { area: "desktop", before: "" };
         }
-
         if (!destination) return;
         pendingFocusAppIdRef.current = app.id;
         move(app.id, destination);
     };
 
-    const launcher = (
-        id: string,
-        docked: boolean,
-        slotPhase: DockSlotPhase = "present",
-    ) => {
+    const launcher = (id: string, docked: boolean) => {
         const app = byId.get(id);
         if (!app) return null;
         const running = docked && workspace.recent.includes(id);
-        const isLeaving =
-            slotPhase === "leaving" || slotPhase === "leaving-hold";
-        const isCollapsed = slotPhase === "entering" || slotPhase === "leaving";
-        const size = launcherIconSize;
+        const isElastic = docked && elasticIdSet.has(id);
+        const shouldGrowReveal = docked && growRevealIdSet.has(id);
+        const size = DOCK_ICON_SIZE;
         return (
             <VStack
                 key={id}
-                data-launcher={isLeaving ? undefined : id}
-                data-dock-slot={docked ? slotPhase : undefined}
+                data-launcher={id}
+                data-dock-slot={
+                    docked ? (isElastic ? "elastic" : "fixed") : undefined
+                }
+                data-dock-elastic={isElastic ? "true" : undefined}
+                data-dock-elastic-reveal={shouldGrowReveal ? "grow" : undefined}
                 align="center"
-                width={docked ? (isCollapsed ? 0 : size) : "100%"}
+                width={docked ? (isElastic ? undefined : size) : "100%"}
                 style={
                     docked
-                        ? {
-                              flexShrink: 0,
-                              minWidth: 0,
-                              marginInline: isCollapsed
-                                  ? 0
-                                  : `${dockSlotHalfGap}px`,
-                              pointerEvents: isLeaving ? "none" : undefined,
-                          }
+                        ? isElastic
+                            ? {
+                                  flex: "1 1 0px",
+                                  minWidth: 0,
+                                  maxWidth: `${dockSlotPitch}px`,
+                                  marginInline: "0px",
+                                  overflow: "visible",
+                              }
+                            : {
+                                  flex: `0 0 ${size}px`,
+                                  minWidth: 0,
+                                  marginInline: `${dockSlotHalfGap}px`,
+                              }
                         : { minWidth: 0 }
                 }
             >
@@ -665,15 +746,22 @@ export function Launchers({
                     style={{
                         minWidth: 0,
                         visibility:
-                            activeLiftedApp?.id === id ||
-                            isLeaving ||
-                            slotPhase === "entering"
-                                ? "hidden"
-                                : undefined,
+                            activeLiftedApp?.id === id ? "hidden" : undefined,
+                    }}
+                    onAnimationEnd={(event) => {
+                        if (
+                            shouldGrowReveal &&
+                            event.animationName ===
+                                "skynet-dock-elastic-reveal-scale"
+                        ) {
+                            setShellState((prev) =>
+                                clearDockGrowReveal(prev, id),
+                            );
+                        }
                     }}
                 >
                     <Button
-                        data-launcher-button={isLeaving ? undefined : ""}
+                        data-launcher-button=""
                         label={app.name}
                         tooltip={docked ? app.name : undefined}
                         aria-description={
@@ -757,14 +845,20 @@ export function Launchers({
                                     touchHoldDelayMs,
                                 );
                             } else {
-                                event.currentTarget.setPointerCapture(
+                                nextGesture.captureEl = event.currentTarget;
+                                trySetPointerCapture(
+                                    event.currentTarget,
                                     event.pointerId,
                                 );
                             }
                         }}
                         onClick={(event) => {
-                            if (event.detail === 0 || !suppressClick.current)
-                                void execute("open", { appId: id });
+                            if (event.detail !== 0 && suppressClick.current) {
+                                suppressClick.current = false;
+                                return;
+                            }
+                            suppressClick.current = false;
+                            void execute("open", { appId: id });
                         }}
                     >
                         <AppArtwork app={app} size={size} />
@@ -775,9 +869,7 @@ export function Launchers({
                             width={4}
                             height={4}
                             data-dock-indicator={running ? "active" : undefined}
-                            style={{
-                                opacity: running ? 1 : 0,
-                            }}
+                            style={{ opacity: running ? 1 : 0 }}
                         />
                     ) : (
                         <Text
@@ -795,364 +887,399 @@ export function Launchers({
             </VStack>
         );
     };
-    return (
-        <VStack
-            ref={root}
-            data-layout-tier={layoutTier}
-            className={
-                !embedded && animateEnter ? "skynet-pane-enter" : undefined
-            }
-            height="100%"
-            gap={embedded ? 3 : 0}
-            padding={embedded ? 3 : 0}
+
+    const dockIdSet = new Set(layout.dock);
+    const renderSpacer = (beforeId: string, index: number) => (
+        <HStack
+            key={`__vacated__${beforeId || "end"}__${index}`}
+            aria-hidden="true"
+            data-dock-vacated-spacer={beforeId || "end"}
+            height={1}
             style={{
-                minHeight: 0,
-                ...wallpaperBackgroundStyle(
-                    preferences.wallpaper,
-                    effectiveDark,
-                ),
+                flex: "1 1 0px",
+                minWidth: 0,
+                pointerEvents: "none",
             }}
-            onPointerMoveCapture={follow}
-            onPointerUpCapture={(event) => {
-                if (gesture.current?.pointer === event.pointerId)
-                    finish(
-                        true,
-                        event.clientX,
-                        event.clientY,
-                        event.timeStamp || performance.now(),
-                    );
-            }}
-            onPointerCancel={(event) => {
-                if (gesture.current?.pointer === event.pointerId) finish(false);
-            }}
-            onLostPointerCapture={(event) => {
-                if (
-                    gesture.current?.pointer === event.pointerId &&
-                    !root.current?.hasPointerCapture(event.pointerId)
-                )
-                    finish(false);
-            }}
-            onKeyDownCapture={(event) => {
-                if (event.key === "Escape") finish(false);
-            }}
+        />
+    );
+    const dockChildren: ReactNode[] = layout.dock.flatMap((id) => [
+        ...shellState.vacated.flatMap((beforeId, index) =>
+            beforeId === id ? [renderSpacer(beforeId, index)] : [],
+        ),
+        launcher(id, true),
+    ]);
+    shellState.vacated.forEach((beforeId, index) => {
+        if (!beforeId || !dockIdSet.has(beforeId)) {
+            dockChildren.push(renderSpacer(beforeId, index));
+        }
+    });
+
+    return (
+        <LayoutSnapshotBoundary
+            layoutKey={motionLayoutKey}
+            onBeforeCommit={captureDockBeforeCommit}
         >
-            {!embedded && (
-                <Toolbar
-                    label="桌面"
-                    data-single-row-toolbar=""
-                    style={{
-                        paddingBlockStart:
-                            "var(--safe-area-top, env(safe-area-inset-top, 0px))",
-                        paddingInlineStart:
-                            "var(--safe-area-left, env(safe-area-inset-left, 0px))",
-                        paddingInlineEnd:
-                            "var(--safe-area-right, env(safe-area-inset-right, 0px))",
-                    }}
-                    onFocus={(event) => {
-                        const target = event.target as HTMLElement;
-                        if (
-                            target.closest('[role="menu"]') ||
-                            target.getAttribute("aria-haspopup") === "menu"
-                        ) {
-                            event.preventDefault();
-                        }
-                    }}
-                    startContent={
-                        <HStack
-                            align="center"
-                            gap={2}
-                            style={{
-                                paddingInlineStart:
-                                    "var(--window-controls-end, 0px)",
-                            }}
-                        >
-                            {onOpenPalette &&
-                                (compact ? (
-                                    <IconButton
-                                        icon={
-                                            <Icon icon={MagnifyingGlassIcon} />
-                                        }
-                                        label="搜索"
-                                        tooltip="搜索应用或命令 (⌘K)"
-                                        variant="ghost"
-                                        onClick={onOpenPalette}
-                                    />
-                                ) : (
-                                    <Button
-                                        label="搜索"
-                                        tooltip="搜索应用或命令 (⌘K)"
-                                        variant="ghost"
-                                        size="sm"
-                                        icon={
-                                            <Icon icon={MagnifyingGlassIcon} />
-                                        }
-                                        onClick={onOpenPalette}
-                                    />
-                                ))}
-                        </HStack>
-                    }
-                    endContent={
-                        <HStack
-                            align="center"
-                            gap={1.5}
-                            style={{ minWidth: 0, maxWidth: "100%" }}
-                        >
-                            <IconButton
-                                icon={<Icon icon={RectangleStackIcon} />}
-                                label="后台应用"
-                                tooltip={
-                                    workspace.recent.length
-                                        ? `后台应用（${workspace.recent.length.toLocaleString("zh-CN")} 个运行中）`
-                                        : "后台应用"
-                                }
-                                variant="ghost"
-                                onClick={() => void execute("overview")}
-                            />
-                            {snapshot.user && (
-                                <DropdownMenu
-                                    alignment="end"
-                                    hasChevron
-                                    button={{
-                                        label: snapshot.user.username,
-                                        variant: "ghost",
-                                        size: "sm",
-                                        style: {
-                                            maxWidth: compact
-                                                ? "min(10rem, 46vw)"
-                                                : "13.75rem",
-                                            minWidth: 0,
-                                        },
-                                        icon: (
-                                            <Avatar
-                                                name={snapshot.user.username}
-                                                size={20}
-                                                tooltip={false}
-                                            />
-                                        ),
-                                    }}
-                                    header={
-                                        <VStack
-                                            gap={0.5}
-                                            paddingInline={3}
-                                            paddingBlock={2}
-                                        >
-                                            <Text
-                                                weight="semibold"
-                                                size="sm"
-                                                maxLines={1}
-                                            >
-                                                {snapshot.user.username}
-                                            </Text>
-                                            {formatServerHost(
-                                                snapshot.user.url,
-                                            ) && (
-                                                <Text
-                                                    type="supporting"
-                                                    color="secondary"
-                                                    maxLines={1}
-                                                >
-                                                    {formatServerHost(
-                                                        snapshot.user.url,
-                                                    )}
-                                                </Text>
-                                            )}
-                                        </VStack>
-                                    }
-                                    items={[
-                                        ...(onOpenPalette
-                                            ? [
-                                                  {
-                                                      id: "palette",
-                                                      label: "快捷命令",
-                                                      icon: (
-                                                          <Icon
-                                                              icon={
-                                                                  MagnifyingGlassIcon
-                                                              }
-                                                          />
-                                                      ),
-                                                      endContent: (
-                                                          <Kbd keys="mod+k" />
-                                                      ),
-                                                      onClick: onOpenPalette,
-                                                  },
-                                              ]
-                                            : []),
-                                        ...(hasSettings
-                                            ? [
-                                                  {
-                                                      id: "settings",
-                                                      label: "打开设置",
-                                                      icon: (
-                                                          <Icon
-                                                              icon={
-                                                                  Cog6ToothIcon
-                                                              }
-                                                          />
-                                                      ),
-                                                      onClick: () =>
-                                                          void execute("open", {
-                                                              appId: "settings",
-                                                          }),
-                                                  },
-                                              ]
-                                            : []),
-                                        { type: "divider" as const },
-                                        {
-                                            id: "logout",
-                                            label: "退出登录",
-                                            icon: (
-                                                <Icon
-                                                    icon={
-                                                        ArrowRightStartOnRectangleIcon
-                                                    }
-                                                />
-                                            ),
-                                            variant: "destructive" as const,
-                                            onClick: () =>
-                                                onRequestLogout
-                                                    ? onRequestLogout()
-                                                    : void execute("logout"),
-                                        },
-                                    ]}
-                                />
-                            )}
-                        </HStack>
-                    }
-                />
-            )}
             <VStack
-                gap={3}
+                ref={root}
+                data-layout-tier={layoutTier}
+                className={
+                    !embedded && animateEnter ? "skynet-pane-enter" : undefined
+                }
+                height="100%"
+                gap={embedded ? 3 : 0}
+                padding={embedded ? 3 : 0}
                 style={{
-                    flex: 1,
                     minHeight: 0,
-                    paddingBlockStart: embedded
-                        ? undefined
-                        : "var(--spacing-3)",
-                    paddingBlockEnd: embedded
-                        ? undefined
-                        : "max(var(--spacing-3), var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
-                    paddingInlineStart: embedded
-                        ? undefined
-                        : "max(var(--spacing-3), var(--safe-area-left, env(safe-area-inset-left, 0px)))",
-                    paddingInlineEnd: embedded
-                        ? undefined
-                        : "max(var(--spacing-3), var(--safe-area-right, env(safe-area-inset-right, 0px)))",
+                    ...wallpaperBackgroundStyle(
+                        preferences.wallpaper,
+                        effectiveDark,
+                    ),
+                }}
+                onPointerMoveCapture={follow}
+                onPointerUpCapture={(event) => {
+                    if (gesture.current?.pointer === event.pointerId)
+                        finish(
+                            true,
+                            event.clientX,
+                            event.clientY,
+                            event.timeStamp || performance.now(),
+                        );
+                }}
+                onPointerCancel={(event) => {
+                    if (gesture.current?.pointer === event.pointerId)
+                        finish(false);
+                }}
+                onLostPointerCapture={(event) => {
+                    if (
+                        gesture.current?.pointer === event.pointerId &&
+                        !root.current?.hasPointerCapture(event.pointerId)
+                    )
+                        finish(false);
                 }}
             >
+                {!embedded && (
+                    <Toolbar
+                        label="桌面"
+                        data-single-row-toolbar=""
+                        style={{
+                            paddingBlockStart:
+                                "var(--safe-area-top, env(safe-area-inset-top, 0px))",
+                            paddingInlineStart:
+                                "var(--safe-area-left, env(safe-area-inset-left, 0px))",
+                            paddingInlineEnd:
+                                "var(--safe-area-right, env(safe-area-inset-right, 0px))",
+                        }}
+                        startContent={
+                            <HStack
+                                align="center"
+                                gap={2}
+                                style={{
+                                    paddingInlineStart:
+                                        "var(--window-controls-end, 0px)",
+                                }}
+                            >
+                                {onOpenPalette &&
+                                    (compact ? (
+                                        <IconButton
+                                            icon={
+                                                <Icon
+                                                    icon={MagnifyingGlassIcon}
+                                                />
+                                            }
+                                            label="搜索"
+                                            tooltip="搜索应用或命令 (⌘K)"
+                                            variant="ghost"
+                                            onClick={onOpenPalette}
+                                        />
+                                    ) : (
+                                        <Button
+                                            label="搜索"
+                                            tooltip="搜索应用或命令 (⌘K)"
+                                            variant="ghost"
+                                            size="sm"
+                                            icon={
+                                                <Icon
+                                                    icon={MagnifyingGlassIcon}
+                                                />
+                                            }
+                                            onClick={onOpenPalette}
+                                        />
+                                    ))}
+                            </HStack>
+                        }
+                        endContent={
+                            <HStack
+                                align="center"
+                                gap={1.5}
+                                style={{ minWidth: 0, maxWidth: "100%" }}
+                            >
+                                <IconButton
+                                    icon={<Icon icon={RectangleStackIcon} />}
+                                    label="后台应用"
+                                    tooltip={
+                                        workspace.recent.length
+                                            ? `后台应用（${workspace.recent.length.toLocaleString("zh-CN")} 个运行中）`
+                                            : "后台应用"
+                                    }
+                                    variant="ghost"
+                                    onClick={() => void execute("overview")}
+                                />
+                                {snapshot.user && (
+                                    <DropdownMenu
+                                        alignment="end"
+                                        hasChevron
+                                        button={{
+                                            label: snapshot.user.username,
+                                            variant: "ghost",
+                                            size: "sm",
+                                            style: {
+                                                maxWidth: compact
+                                                    ? "min(10rem, 46vw)"
+                                                    : "13.75rem",
+                                                minWidth: 0,
+                                            },
+                                            icon: (
+                                                <Avatar
+                                                    name={
+                                                        snapshot.user.username
+                                                    }
+                                                    size={20}
+                                                    tooltip={false}
+                                                />
+                                            ),
+                                        }}
+                                        header={
+                                            <VStack
+                                                gap={0.5}
+                                                paddingInline={3}
+                                                paddingBlock={2}
+                                            >
+                                                <Text
+                                                    weight="semibold"
+                                                    size="sm"
+                                                    maxLines={1}
+                                                >
+                                                    {snapshot.user.username}
+                                                </Text>
+                                                {formatServerHost(
+                                                    snapshot.user.url,
+                                                ) && (
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                        maxLines={1}
+                                                    >
+                                                        {formatServerHost(
+                                                            snapshot.user.url,
+                                                        )}
+                                                    </Text>
+                                                )}
+                                            </VStack>
+                                        }
+                                        items={[
+                                            ...(onOpenPalette
+                                                ? [
+                                                      {
+                                                          id: "palette",
+                                                          label: "快捷命令",
+                                                          icon: (
+                                                              <Icon
+                                                                  icon={
+                                                                      MagnifyingGlassIcon
+                                                                  }
+                                                              />
+                                                          ),
+                                                          endContent: (
+                                                              <Kbd keys="mod+k" />
+                                                          ),
+                                                          onClick:
+                                                              onOpenPalette,
+                                                      },
+                                                  ]
+                                                : []),
+                                            ...(hasSettings
+                                                ? [
+                                                      {
+                                                          id: "settings",
+                                                          label: "打开设置",
+                                                          icon: (
+                                                              <Icon
+                                                                  icon={
+                                                                      Cog6ToothIcon
+                                                                  }
+                                                              />
+                                                          ),
+                                                          onClick: () =>
+                                                              void execute(
+                                                                  "open",
+                                                                  {
+                                                                      appId: "settings",
+                                                                  },
+                                                              ),
+                                                      },
+                                                  ]
+                                                : []),
+                                            { type: "divider" as const },
+                                            {
+                                                id: "logout",
+                                                label: "退出登录",
+                                                icon: (
+                                                    <Icon
+                                                        icon={
+                                                            ArrowRightStartOnRectangleIcon
+                                                        }
+                                                    />
+                                                ),
+                                                variant: "destructive" as const,
+                                                onClick: () =>
+                                                    onRequestLogout
+                                                        ? onRequestLogout()
+                                                        : void execute(
+                                                              "logout",
+                                                          ),
+                                            },
+                                        ]}
+                                    />
+                                )}
+                            </HStack>
+                        }
+                    />
+                )}
                 <VStack
-                    aria-label={embedded ? "选择应用" : "主屏幕"}
-                    role="group"
-                    align="center"
-                    paddingBlock={4}
-                    isScrollable
+                    gap={3}
                     style={{
                         flex: 1,
                         minHeight: 0,
-                        overscrollBehavior: "contain",
+                        paddingBlockStart: embedded
+                            ? undefined
+                            : "var(--spacing-3)",
+                        paddingBlockEnd: embedded
+                            ? undefined
+                            : "max(var(--spacing-3), var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
+                        paddingInlineStart: embedded
+                            ? undefined
+                            : "max(var(--spacing-3), var(--safe-area-left, env(safe-area-inset-left, 0px)))",
+                        paddingInlineEnd: embedded
+                            ? undefined
+                            : "max(var(--spacing-3), var(--safe-area-right, env(safe-area-inset-right, 0px)))",
                     }}
-                    data-drop-area="desktop"
                 >
-                    <Grid
-                        width="100%"
+                    <VStack
+                        aria-label={embedded ? "选择应用" : "主屏幕"}
+                        role="group"
+                        align="center"
+                        paddingBlock={4}
+                        isScrollable
                         style={{
-                            maxWidth: embedded
-                                ? "36rem"
-                                : layoutTier === "wide"
-                                  ? "52rem"
-                                  : "32rem",
+                            flex: 1,
+                            minHeight: 0,
+                            overscrollBehavior: "contain",
                         }}
-                        columns={
-                            embedded
-                                ? { minWidth: 88, max: 4, repeat: "fill" }
-                                : gridColumns
-                        }
-                        gap={layoutTier === "wide" ? 3 : 2}
-                        rowGap={layoutTier === "wide" ? 6 : 5}
-                        justify="center"
+                        data-drop-area="desktop"
                     >
-                        {desktop.map((id) => launcher(id, false))}
-                    </Grid>
-                </VStack>
-                {!embedded && (
-                    <HStack
-                        ref={dockRowRef}
-                        justify="center"
-                        paddingBlockEnd={2}
-                        width="100%"
-                        style={{ overflow: "visible" }}
-                    >
-                        <Card
-                            role="group"
-                            aria-label="Dock"
-                            padding={2}
-                            variant="transparent"
-                            elevation="med"
-                            width="fit-content"
-                            maxWidth="100%"
-                            data-drop-area="dock"
-                            data-layout-tier={layoutTier}
-                            data-dock-limit={dockLimit}
-                            data-dock-full={
-                                activeDockFullHover ? "true" : undefined
+                        <Grid
+                            width="100%"
+                            style={{
+                                maxWidth: embedded
+                                    ? "36rem"
+                                    : layoutTier === "wide"
+                                      ? "52rem"
+                                      : "32rem",
+                            }}
+                            columns={
+                                embedded
+                                    ? { minWidth: 88, max: 4, repeat: "fill" }
+                                    : gridColumns
                             }
-                            style={
-                                {
-                                    overflow: "visible",
-                                    "--dock-slot-half-gap": `${dockSlotHalfGap}px`,
-                                } as CSSProperties
-                            }
+                            gap={layoutTier === "wide" ? 3 : 2}
+                            rowGap={layoutTier === "wide" ? 6 : 5}
+                            justify="center"
                         >
-                            <HStack
-                                justify="center"
-                                align="end"
-                                gap={0}
-                                wrap="nowrap"
-                                width="fit-content"
-                                paddingBlockStart={2}
-                                style={{
-                                    minWidth:
-                                        launcherIconSize + dockSlotHalfGap * 2,
-                                    minHeight: "calc(60px + var(--spacing-4))",
-                                    overflow: "visible",
-                                }}
+                            {desktop.map((id) => launcher(id, false))}
+                        </Grid>
+                    </VStack>
+                    {!embedded && (
+                        <HStack
+                            ref={dockRowRef}
+                            justify="center"
+                            paddingBlockEnd={2}
+                            width="100%"
+                            style={{ overflow: "visible" }}
+                        >
+                            <Card
+                                role="group"
+                                aria-label="Dock"
+                                padding={2}
+                                variant="transparent"
+                                elevation="med"
+                                maxWidth="100%"
+                                data-drop-area="dock"
+                                data-layout-tier={layoutTier}
+                                data-dock-limit={dockLimit}
+                                data-dock-full={
+                                    activeDockFullHover ? "true" : undefined
+                                }
+                                data-dock-no-transition={
+                                    shellState.noTransition || reduceMotion
+                                        ? "true"
+                                        : undefined
+                                }
+                                style={
+                                    {
+                                        width: `${dockTargetWidth}px`,
+                                        overflow: "visible",
+                                        "--dock-slot-half-gap": `${dockSlotHalfGap}px`,
+                                    } as CSSProperties
+                                }
                             >
-                                {dockSlots.map((slot) =>
-                                    launcher(slot.id, true, slot.phase),
-                                )}
-                            </HStack>
-                        </Card>
+                                <HStack
+                                    justify="center"
+                                    align="end"
+                                    gap={0}
+                                    wrap="nowrap"
+                                    width="100%"
+                                    paddingBlockStart={2}
+                                    style={{
+                                        minHeight:
+                                            "calc(60px + var(--spacing-4))",
+                                        overflow: "visible",
+                                    }}
+                                >
+                                    {dockChildren}
+                                </HStack>
+                            </Card>
+                        </HStack>
+                    )}
+                </VStack>
+                {activeLiftedApp && (
+                    <HStack
+                        ref={previewRef}
+                        aria-hidden="true"
+                        data-drag-preview=""
+                        style={{
+                            position: "fixed",
+                            left: 0,
+                            top: 0,
+                            pointerEvents: "none",
+                            zIndex: 3,
+                        }}
+                    >
+                        <AppArtwork app={activeLiftedApp} />
                     </HStack>
                 )}
-            </VStack>
-            {activeLiftedApp && (
                 <HStack
-                    ref={previewRef}
-                    aria-hidden="true"
-                    data-drag-preview=""
+                    role="status"
                     style={{
-                        position: "fixed",
-                        left: 0,
-                        top: 0,
-                        pointerEvents: "none",
-                        zIndex: 1,
+                        position: "absolute",
+                        clipPath: "inset(50%)",
+                        width: 1,
+                        height: 1,
+                        overflow: "hidden",
                     }}
                 >
-                    <AppArtwork app={activeLiftedApp} />
+                    {notice}
                 </HStack>
-            )}
-            <HStack
-                role="status"
-                style={{
-                    position: "absolute",
-                    clipPath: "inset(50%)",
-                    width: 1,
-                    height: 1,
-                    overflow: "hidden",
-                }}
-            >
-                {notice}
-            </HStack>
-        </VStack>
+            </VStack>
+        </LayoutSnapshotBoundary>
     );
 }

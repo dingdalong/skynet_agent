@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end reproducible Stage 1A optical calibration & verification runner (macOS 27).
+# End-to-end reproducible static optical calibration & verification runner (macOS 27).
+# Evaluates v4, Cal-R2, Stage 1A Historical Cal-R3 (28pt pad), and Production S1 (2pt pad).
 # Usage:
 #   ./run-calibration.sh <output_dir> [--reuse-native <existing_srgb_native_dir>]
 #
@@ -111,7 +112,7 @@ else
     trap - EXIT
 fi
 
-echo "[4/7] Running 5-stage live WKWebView GPU auto-calibration (single-source-of-truth dockLiquidGlass.ts)"
+echo "[4/7] Running 5-stage live WKWebView GPU auto-calibration (S1 production vs 1A Historical Cal-R3)"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$OUT_DIR" >/dev/null 2>&1 &
 SRV_PID=$!
 trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
@@ -122,9 +123,9 @@ sleep 0.4
 env -u SDKROOT DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
     swiftc -O -framework AppKit -framework WebKit \
     "$SCRIPT_DIR/wk-calibrator.swift" -o "$OUT_DIR/wk-calibrator"
-"$OUT_DIR/wk-calibrator" "http://127.0.0.1:$PORT/wk-calibrator.html" "$OUT_DIR/calibration-r3-result.json"
+"$OUT_DIR/wk-calibrator" "http://127.0.0.1:$PORT/wk-calibrator.html" "$OUT_DIR/calibration-result.json"
 
-echo "[5/7] Rendering v4 / Cal-R2 / Cal-R3 evaluation PNGs and sub-pixel continuity sweep"
+echo "[5/7] Rendering v4 / Cal-R2 / Cal-R3(1A Historical) / S1 evaluation PNGs and 3-row sub-pixel sweep"
 "$CLIENT_DIR/node_modules/.bin/esbuild" "$SCRIPT_DIR/eval-render.ts" \
     --bundle --format=iife --outfile="$OUT_DIR/eval-render.bundle.js"
 env -u SDKROOT DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \

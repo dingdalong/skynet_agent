@@ -264,3 +264,166 @@ void main() {
   gl_FragColor = vec4(glass * mask, mask);
 }
 `;
+
+// Initial physics-informed calibration seed (kept out of production runtime module).
+export const DOCK_GLASS_CALIBRATION_SEED = {
+    bevelW: 18.0,
+    refractA: 20.0,
+    refractExpA: 2.2,
+    refractB: 20.0,
+    refractExpB: 5.5,
+    cornerRefractScale: 0.95,
+    blurCore: 4.8,
+    blurRimRatio: 0.42,
+    blurGaussK: 7.5,
+    blurTailAmt: 0.22,
+    blurTailK: 1.6,
+    blurTransEnd: 0.55,
+    blurGamma: 1.5,
+    sat: 1.11,
+    toneLift0: 0.138,
+    toneLiftMid: -0.015,
+    toneLiftHi: 0.16,
+    toneGain: 1.06,
+    topSheenAmt: 0.0,
+    rimDirExp: 3.6,
+    rimWidth: 0.58,
+    rimTop: 0.46,
+    rimBot: 0.46,
+    rimDiag: 0.06,
+    rimLumMin: 0.9,
+    rimLumMax: 1.15,
+    sheenWidth: 2.2,
+    sheenAmt: 0.08,
+};
+
+// Preserved Stage 1A Cal-R3 baseline (28pt pad + 4-tap FD normal) for historical regression checks.
+export const CAL_R3_1A_PAD = 28;
+export const CAL_R3_1A_FRAGMENT_SHADER = `
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_viewport;
+uniform vec2 u_texSize;
+uniform vec4 u_pillRect;
+uniform vec2 u_canvasOrigin;
+uniform vec2 u_canvasSize;
+uniform float u_radius;
+uniform float u_dpr;
+
+float safePow(float base, float expVal) { return base > 1e-6 ? pow(base, expVal) : 0.0; }
+vec3 safePow3(vec3 v, float expVal) { return vec3(safePow(v.r, expVal), safePow(v.g, expVal), safePow(v.b, expVal)); }
+float smoothstepDown(float low, float high, float x) { return 1.0 - smoothstep(low, high, x); }
+float sq(float x) { return x * x; }
+
+float sdSquircleBox(vec2 p, vec2 halfSize, float r) {
+  float cr = min(r, min(halfSize.x, halfSize.y));
+  vec2 q = abs(p) - max(halfSize - vec2(cr), vec2(0.0));
+  return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - cr;
+}
+
+vec2 sdGrad(vec2 p, vec2 halfSize, float r) {
+  float e = 0.6;
+  float dx = sdSquircleBox(p + vec2(e, 0.0), halfSize, r) - sdSquircleBox(p - vec2(e, 0.0), halfSize, r);
+  float dy = sdSquircleBox(p + vec2(0.0, e), halfSize, r) - sdSquircleBox(p - vec2(0.0, e), halfSize, r);
+  vec2 g = vec2(dx, dy);
+  float len = length(g);
+  return len > 1e-4 ? g / len : vec2(0.0);
+}
+
+vec2 viewportToBgUV(vec2 vp) {
+  float scale = max(u_viewport.x / u_texSize.x, u_viewport.y / u_texSize.y);
+  vec2 drawSize = u_texSize * scale;
+  vec2 offset = (u_viewport - drawSize) * 0.5;
+  return clamp((vp - offset) / drawSize, vec2(0.0005), vec2(0.9995));
+}
+
+vec3 fetchSample(vec2 vp) {
+  return safePow3(texture2D(u_tex, viewportToBgUV(vp)).rgb, 1.2018);
+}
+
+vec3 sampleBlur(vec2 vp, float radiusPx) {
+  vec3 acc = fetchSample(vp) * 1.2257;
+  float wSum = 1.2257;
+  const float GOLDEN_ANGLE = 2.39996323;
+  for (int i = 1; i <= 24; i++) {
+    float fi = float(i);
+    float rNorm = sqrt((fi + 0.5) / 24.5);
+    float theta = fi * GOLDEN_ANGLE;
+    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * radiusPx);
+    float r2 = rNorm * rNorm;
+    float w = exp(-12.815 * r2) + 0.2257 * exp(-1.6314 * r2);
+    acc += fetchSample(vp + offset) * w;
+    wSum += w;
+  }
+  return safePow3(clamp(acc / wSum, 0.0, 1.0), 1.0 / 1.2018);
+}
+
+vec3 adjustSat(vec3 c, float sat) {
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  return clamp(mix(vec3(l), c, sat), 0.0, 1.0);
+}
+
+void main() {
+  vec2 localCss = vec2(v_uv.x, 1.0 - v_uv.y) * u_canvasSize;
+  vec2 vp = u_canvasOrigin + localCss;
+  vec2 pillCenter = u_pillRect.xy + u_pillRect.zw * 0.5;
+  vec2 halfSize = u_pillRect.zw * 0.5;
+  vec2 p = vp - pillCenter;
+  float d = sdSquircleBox(p, halfSize, u_radius);
+  float halfPx = 0.5 / max(u_dpr, 1.0);
+  float mask = smoothstepDown(-halfPx * 0.35, halfPx * 0.85, d);
+  if (mask < 0.001) { gl_FragColor = vec4(0.0); return; }
+
+  float distIn = max(0.0, -d);
+  vec2 n = sdGrad(p, halfSize, u_radius);
+  float bevelW = min(20.76, min(halfSize.x, halfSize.y) * 0.65);
+  float u = clamp(distIn / bevelW, 0.0, 1.0);
+  float inv = 1.0 - u;
+  float cornerMask = clamp(abs(n.x) * abs(n.y) * 2.0, 0.0, 1.0);
+  float pullPx = (26.48 * safePow(inv, 2.067) + 23.3744 * safePow(inv, 5.5384)) * mix(1.0, 1.031, cornerMask);
+  float blurT = smoothstep(0.0, 0.18, u);
+  float blurRadius = mix(4.656 * 0.9, 4.656, blurT);
+  vec3 refracted = sampleBlur(vp - n * pullPx, blurRadius);
+
+  vec3 satC = adjustSat(refracted, 1.0833);
+  vec3 scaled = clamp(satC * 1.06, 0.0, 1.0);
+  vec3 oneMinus = max(vec3(1.0) - scaled, vec3(0.0));
+  vec3 glass = clamp(scaled + 0.153 * oneMinus - 0.075 * scaled * oneMinus + 0.1776 * scaled * scaled * oneMinus, 0.0, 1.0);
+  float yNorm = clamp((p.y + halfSize.y) / max(u_pillRect.w, 1.0), 0.0, 1.0);
+  glass = clamp(glass + vec3(1.0) * sq(max(0.0, 1.0 - yNorm * 2.2)) * 0.0018, 0.0, 1.0);
+
+  float nyDir = safePow(abs(n.y), 4.8683);
+  float vertGain = mix(0.46, 0.5022, smoothstep(-0.30, 0.30, n.y));
+  float diagCatch = safePow(max(0.0, dot(n, normalize(vec2(-0.707, -0.707)))), 2.4) * 0.55
+                  + safePow(max(0.0, dot(n, normalize(vec2(0.707, 0.707)))), 2.4) * 0.55
+                  + safePow(max(0.0, dot(n, normalize(vec2(0.707, -0.707)))), 2.6) * 0.35
+                  + safePow(max(0.0, dot(n, normalize(vec2(-0.707, 0.707)))), 2.6) * 0.35;
+  float localLum = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
+  float lumAdapt = mix(0.9, 0.9845, smoothstep(0.0, 0.75, localLum));
+  float dirWeight = clamp(nyDir * vertGain + diagCatch * 0.1816, 0.0, 1.6);
+  float rimSharp = exp(-distIn / 0.58);
+  float innerSheen = exp(-distIn / 2.4002);
+  float rimLift = (rimSharp * dirWeight + innerSheen * 0.08 * (0.12 + 0.88 * nyDir)) * lumAdapt;
+  glass = clamp(glass + vec3(1.0) * rimLift, 0.0, 1.0);
+
+  gl_FragColor = vec4(glass * mask, mask);
+}
+`;
+
+// Experimental 13-tap symmetric blur kernel (kept strictly in tooling for reference, NOT shipped in production S1).
+export const S2_13TAP_KERNEL_RETINA_PX = [
+    { dx: 0, dy: 0, w: 1.0 },
+    { dx: 1.45, dy: 0, w: 0.985938 },
+    { dx: -1.45, dy: 0, w: 0.985938 },
+    { dx: 0, dy: 1.45, w: 0.985938 },
+    { dx: 0, dy: -1.45, w: 0.985938 },
+    { dx: 3.59375, dy: 3.59375, w: 0.576563 },
+    { dx: -3.59375, dy: 3.59375, w: 0.576563 },
+    { dx: 3.59375, dy: -3.59375, w: 0.576563 },
+    { dx: -3.59375, dy: -3.59375, w: 0.576563 },
+    { dx: 6.5, dy: 0, w: 0.539375 },
+    { dx: -6.5, dy: 0, w: 0.539375 },
+    { dx: 0, dy: 6.5, w: 0.539375 },
+    { dx: 0, dy: -6.5, w: 0.539375 },
+] as const;

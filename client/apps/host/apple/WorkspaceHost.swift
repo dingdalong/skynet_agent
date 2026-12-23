@@ -173,6 +173,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
     private var overlays: [OverlaySurface] = []
     private var modal = false
     private var darkAppearance = false
+    private var accessibilityObserver: NSObjectProtocol?
     #if os(iOS)
         private var safeAreaInsetsCache: UIEdgeInsets = .zero
     #endif
@@ -290,6 +291,23 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
                 self.send("workspace:snapshot", value)
             }
         }
+        #if os(macOS)
+            accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.sendAccessibility()
+            }
+        #else
+            accessibilityObserver = NotificationCenter.default.addObserver(
+                forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.sendAccessibility()
+            }
+        #endif
         reload()
     }
     required init?(coder: NSCoder) { nil }
@@ -369,6 +387,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             send("workspace:errors", errors)
             send("workspace:previews", previews)
             sendToolbars()
+            sendAccessibility()
             #if os(macOS)
                 updateWindowControls(force: true)
             #else
@@ -592,6 +611,14 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
     private func sendToolbars() {
         send("workspace:toolbars", surfaces.compactMapValues { $0.toolbar.publication })
     }
+    private func sendAccessibility() {
+        #if os(macOS)
+            let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        #else
+            let reduceTransparency = UIAccessibility.isReduceTransparencyEnabled
+        #endif
+        send("workspace:accessibility", ["reduceTransparency": reduceTransparency])
+    }
     private func visibility(_ id: String, _ surface: AppSurface, _ visible: Bool) {
         let wasHidden = surface.isHidden
         if !visible && !wasHidden {
@@ -619,6 +646,13 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
     deinit {
         #if os(macOS)
             if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+            if let accessibilityObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+            }
+        #else
+            if let accessibilityObserver {
+                NotificationCenter.default.removeObserver(accessibilityObserver)
+            }
         #endif
         if let observation { core.unobserve(observation) }
     }

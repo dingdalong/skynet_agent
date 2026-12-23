@@ -182,11 +182,21 @@ export function WorkspaceShell({
                 `${detail.right ?? 0}px`,
             );
         };
+        const accessibility = (event: Event) => {
+            const detail = (
+                event as CustomEvent<{ reduceTransparency?: boolean }>
+            ).detail;
+            if (!detail) return;
+            document.documentElement.dataset.reduceTransparency = String(
+                Boolean(detail.reduceTransparency),
+            );
+        };
         window.addEventListener("workspace:errors", surfaces);
         window.addEventListener("workspace:toolbars", controls);
         window.addEventListener("workspace:previews", previewUpdate);
         window.addEventListener("workspace:windowControls", windowControls);
         window.addEventListener("workspace:safeArea", safeArea);
+        window.addEventListener("workspace:accessibility", accessibility);
         return () => {
             window.removeEventListener("workspace:errors", surfaces);
             window.removeEventListener("workspace:toolbars", controls);
@@ -196,6 +206,10 @@ export function WorkspaceShell({
                 windowControls,
             );
             window.removeEventListener("workspace:safeArea", safeArea);
+            window.removeEventListener(
+                "workspace:accessibility",
+                accessibility,
+            );
         };
     }, []);
     useLayoutEffect(() => {

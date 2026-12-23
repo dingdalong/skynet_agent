@@ -181,14 +181,14 @@ func build3ColSheet(
     print("[VIS] Saved \(outPath)")
 }
 
-func buildHeatmapR2vsR3(dir: String) {
-    let pairs: [(title: String, tag: String, nat: String, r2: String, r3: String, cropPt: CGRect)] = [
-        ("TRAIN · Luminance #FFF / #808080 / #000 (8-slot)", "TRAIN", "srgb-native-luminance-light.png", "eval-r2-luminance-light.png", "eval-r3-luminance-light.png", CGRect(x: 312, y: 126, width: 656, height: 140)),
-        ("TRAIN · Color Vivid Bars & Circles (8-slot)", "TRAIN", "srgb-native-color-text-light.png", "eval-r2-color-text-light.png", "eval-r3-color-text-light.png", CGRect(x: 312, y: 126, width: 656, height: 140)),
-        ("HELD-OUT VAL · Unseen 5-slot Checker + 60°/15° Oblique", "VAL", "srgb-native-validation-light.png", "eval-r2-validation-light.png", "eval-r3-validation-light.png", CGRect(x: 420, y: 126, width: 440, height: 140)),
-        ("HELD-OUT VAL · Unseen 5-slot 10/14/20pt Text + 3-Split", "VAL", "srgb-native-validation-light.png", "eval-r2-validation-light.png", "eval-r3-validation-light.png", CGRect(x: 420, y: 556, width: 440, height: 140)),
-        ("REAL WALLPAPER · Forest Dark Production Wide 8-slot (596×92pt)", "REAL", "srgb-native-prod-wide-forest-dark.png", "eval-r2-prod-wide-forest-dark.png", "eval-r3-prod-wide-forest-dark.png", CGRect(x: 318, y: 394, width: 644, height: 140)),
-        ("REAL WALLPAPER · Coast Light Production Wide 8-slot (596×92pt)", "REAL", "srgb-native-prod-wide-coast-light.png", "eval-r2-prod-wide-coast-light.png", "eval-r3-prod-wide-coast-light.png", CGRect(x: 318, y: 394, width: 644, height: 140)),
+func buildHeatmapR2vsS1(dir: String) {
+    let pairs: [(title: String, tag: String, nat: String, r2: String, s1: String, cropPt: CGRect)] = [
+        ("TRAIN · Luminance #FFF / #808080 / #000 (8-slot)", "TRAIN", "srgb-native-luminance-light.png", "eval-r2-luminance-light.png", "eval-s1-luminance-light.png", CGRect(x: 312, y: 126, width: 656, height: 140)),
+        ("TRAIN · Color Vivid Bars & Circles (8-slot)", "TRAIN", "srgb-native-color-text-light.png", "eval-r2-color-text-light.png", "eval-s1-color-text-light.png", CGRect(x: 312, y: 126, width: 656, height: 140)),
+        ("HELD-OUT VAL · Unseen 5-slot Checker + 60°/15° Oblique", "VAL", "srgb-native-validation-light.png", "eval-r2-validation-light.png", "eval-s1-validation-light.png", CGRect(x: 420, y: 126, width: 440, height: 140)),
+        ("HELD-OUT VAL · Unseen 5-slot 10/14/20pt Text + 3-Split", "VAL", "srgb-native-validation-light.png", "eval-r2-validation-light.png", "eval-s1-validation-light.png", CGRect(x: 420, y: 556, width: 440, height: 140)),
+        ("REAL WALLPAPER · Forest Dark Production Wide 8-slot (596×92pt)", "REAL", "srgb-native-prod-wide-forest-dark.png", "eval-r2-prod-wide-forest-dark.png", "eval-s1-prod-wide-forest-dark.png", CGRect(x: 318, y: 394, width: 644, height: 140)),
+        ("REAL WALLPAPER · Coast Light Production Wide 8-slot (596×92pt)", "REAL", "srgb-native-prod-wide-coast-light.png", "eval-r2-prod-wide-coast-light.png", "eval-s1-prod-wide-coast-light.png", CGRect(x: 318, y: 394, width: 644, height: 140)),
     ]
 
     let margin: CGFloat = 44
@@ -204,8 +204,8 @@ func buildHeatmapR2vsR3(dir: String) {
     ctx.setFillColor(CGColor(srgbRed: 0.07, green: 0.08, blue: 0.10, alpha: 1))
     ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
 
-    drawText(ctx, "Per-Pixel sRGB Error Heatmaps: Cal-R2 (Previous) vs Cal-R3 (1px Rim + 2-Gaussian Blur)", x: margin, yTop: 24, canvasH: totalH, size: 28, bold: true)
-    drawText(ctx, "Notice the bright 1px rim outline on Cal-R2 (left) collapsing into near-zero dark navy on Cal-R3 (right) across charts, held-out val, and production wide wallpapers.", x: margin, yTop: 64, canvasH: totalH, size: 16, color: NSColor(white: 0.74, alpha: 1))
+    drawText(ctx, "Per-Pixel sRGB Error Heatmaps: Cal-R2 (Previous) vs S1 (Production Simplified Cal-R3, 2pt pad)", x: margin, yTop: 24, canvasH: totalH, size: 26, bold: true)
+    drawText(ctx, "Notice the bright 1px rim outline on Cal-R2 (left) collapsing into near-zero dark navy on S1 (right) across charts, held-out val, and production wide wallpapers.", x: margin, yTop: 64, canvasH: totalH, size: 16, color: NSColor(white: 0.74, alpha: 1))
 
     let barX = margin, barYTop: CGFloat = 100, barW: CGFloat = 420, barH: CGFloat = 18
     for i in 0..<Int(barW) {
@@ -217,7 +217,7 @@ func buildHeatmapR2vsR3(dir: String) {
         drawText(ctx, v == 65 ? "65+" : "\(v)", x: barX + CGFloat(v) / 65.0 * barW - 8, yTop: barYTop + 22, canvasH: totalH, size: 14, color: NSColor(white: 0.8, alpha: 1))
     }
     drawText(ctx, "Left: |Cal-R2 (Prev Baseline) − Native .clear|", x: margin, yTop: 144, canvasH: totalH, size: 19, bold: true, color: NSColor(srgbRed: 1.0, green: 0.72, blue: 0.32, alpha: 1))
-    drawText(ctx, "Right: |Cal-R3 (Final Calibration) − Native .clear|", x: margin + colW + colGap, yTop: 144, canvasH: totalH, size: 19, bold: true, color: NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1))
+    drawText(ctx, "Right: |S1 (Prod Simplified Cal-R3, 2pt pad) − Native .clear|", x: margin + colW + colGap, yTop: 144, canvasH: totalH, size: 19, bold: true, color: NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1))
 
     var cache: [String: RGBImage] = [:]
     func getRGB(_ name: String) -> RGBImage {
@@ -230,24 +230,24 @@ func buildHeatmapR2vsR3(dir: String) {
     for (idx, p) in pairs.enumerated() {
         let yTop = headerH + CGFloat(idx) * rowStride
         let cropPx = CGRect(x: p.cropPt.origin.x * 2, y: p.cropPt.origin.y * 2, width: p.cropPt.width * 2, height: p.cropPt.height * 2)
-        let nat = getRGB(p.nat), r2 = getRGB(p.r2), r3 = getRGB(p.r3)
+        let nat = getRGB(p.nat), r2 = getRGB(p.r2), s1 = getRGB(p.s1)
         let (hm2, mae2) = makeHeatmapCG(a: r2, b: nat, cropTopPx: cropPx)
-        let (hm3, mae3) = makeHeatmapCG(a: r3, b: nat, cropTopPx: cropPx)
-        let deltaPct = (mae3 / max(mae2, 1e-6) - 1.0) * 100.0
+        let (hmS1, maeS1) = makeHeatmapCG(a: s1, b: nat, cropTopPx: cropPx)
+        let deltaPct = (maeS1 / max(mae2, 1e-6) - 1.0) * 100.0
         let signStr = deltaPct <= 0 ? String(format: "−%.1f%%", abs(deltaPct)) : String(format: "+%.1f%%", deltaPct)
 
         let badgeColor: NSColor = p.tag == "REAL" ? NSColor(srgbRed: 0.38, green: 0.90, blue: 0.65, alpha: 1) : (p.tag == "VAL" ? NSColor(srgbRed: 0.98, green: 0.78, blue: 0.28, alpha: 1) : NSColor(srgbRed: 0.52, green: 0.80, blue: 1.0, alpha: 1))
         drawText(ctx, p.title, x: margin, yTop: yTop, canvasH: totalH, size: 18, bold: true, color: badgeColor)
-        let statStr = String(format: "Strip MAE: Cal-R2 = %.2f  →  Cal-R3 = %.2f / 255  (%@)", mae2, mae3, signStr)
+        let statStr = String(format: "Strip MAE: Cal-R2 = %.2f  →  S1 = %.2f / 255  (%@)", mae2, maeS1, signStr)
         drawText(ctx, statStr, x: margin + colW + colGap, yTop: yTop, canvasH: totalH, size: 17, bold: true, color: .white)
 
         let drawW = min(colW, rowImgH * (p.cropPt.width / p.cropPt.height))
         let imgY = yTop + 30
         ctx.draw(hm2, in: CGRect(x: margin, y: CGFloat(totalH) - imgY - rowImgH, width: drawW, height: rowImgH))
-        ctx.draw(hm3, in: CGRect(x: margin + colW + colGap, y: CGFloat(totalH) - imgY - rowImgH, width: drawW, height: rowImgH))
+        ctx.draw(hmS1, in: CGRect(x: margin + colW + colGap, y: CGFloat(totalH) - imgY - rowImgH, width: drawW, height: rowImgH))
     }
 
-    let out = "\(dir)/r3-error-heatmaps.png"
+    let out = "\(dir)/s1-error-heatmaps.png"
     savePNG(ctx.makeImage()!, to: out)
     print("[VIS] Saved \(out)")
 }
@@ -348,16 +348,16 @@ func findEdgeX(_ img: RGBImage, yPt: Double, xStartPt: Double, xEndPt: Double) -
     return 0.5 * (xStartPt + xEndPt)
 }
 
-func buildOpticalCurvesR3(dir: String) {
+func buildOpticalCurvesS1(dir: String) {
     let (_, rawLum) = loadImage("\(dir)/chart-luminance.png")
     let (_, natLum) = loadImage("\(dir)/srgb-native-luminance-light.png")
     let (_, r2Lum)  = loadImage("\(dir)/eval-r2-luminance-light.png")
-    let (_, r3Lum)  = loadImage("\(dir)/eval-r3-luminance-light.png")
+    let (_, r3Lum)  = loadImage("\(dir)/eval-s1-luminance-light.png")
     let (_, v4Lum)  = loadImage("\(dir)/eval-v4-luminance-light.png")
 
     let (_, natFD) = loadImage("\(dir)/srgb-native-real-forest-dark.png")
     let (_, r2FD)  = loadImage("\(dir)/eval-r2-real-forest-dark.png")
-    let (_, r3FD)  = loadImage("\(dir)/eval-r3-real-forest-dark.png")
+    let (_, r3FD)  = loadImage("\(dir)/eval-s1-real-forest-dark.png")
 
     let colNative = CGColor(srgbRed: 0.16, green: 0.62, blue: 1.0, alpha: 1)
     let colR2     = CGColor(srgbRed: 1.0, green: 0.70, blue: 0.24, alpha: 1)
@@ -434,11 +434,11 @@ func buildOpticalCurvesR3(dir: String) {
     ctx.setFillColor(CGColor(srgbRed: 0.07, green: 0.08, blue: 0.10, alpha: 1))
     ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
 
-    drawText(ctx, "Quantitative Optical Curves: macOS 27 Native .clear vs Cal-R2 vs Cal-R3 (Final)", x: 44, yTop: 22, canvasH: H, size: 30, bold: true)
+    drawText(ctx, "Quantitative Optical Curves: macOS 27 Native .clear vs Cal-R2 vs S1 (Prod Simplified Cal-R3)", x: 44, yTop: 22, canvasH: H, size: 28, bold: true)
 
     let legItems: [(String, CGColor, Bool)] = [
         ("macOS 27 Native .clear (Ground Truth)", colNative, false),
-        ("Cal-R3 (Final: 1px AA + 2-Gauss 25-tap)", colR3, false),
+        ("S1 (Prod Simplified Cal-R3: 25-tap, 2pt pad)", colR3, false),
         ("Cal-R2 (Previous Auto-Calibrated)", colR2, true),
         ("v4 Baseline (Ref)", colV4, true),
     ]
@@ -464,7 +464,7 @@ func buildOpticalCurvesR3(dir: String) {
 
     drawPlot(ctx, rectTop: CGRect(x: xCols[0], y: yRows[0], width: cw, height: ch), canvasH: H,
              title: "1 · Forest Dark Top Edge (Physical Pixel 1..9)",
-             subtitle: String(format: "px1 lum: Native=%.1f (peak@px%d) | Cal-R2=%.1f (peak@px%d) | Cal-R3=%.1f (peak@px%d)",
+             subtitle: String(format: "px1 lum: Native=%.1f (peak@px%d) | Cal-R2=%.1f (peak@px%d) | S1=%.1f (peak@px%d)",
                               fdPx1N, Int(fdPeakN.0), fdPx12, Int(fdPeak2.0), fdPx13, Int(fdPeak3.0)),
              xLabel: "Physical 2× Pixel From Top Edge (1 = 1st inside)", yLabel: "Lum (0–255)",
              xMin: -1, xMax: 9, yMin: 40, yMax: 230,
@@ -478,7 +478,7 @@ func buildOpticalCurvesR3(dir: String) {
 
     drawPlot(ctx, rectTop: CGRect(x: xCols[1], y: yRows[0], width: cw, height: ch), canvasH: H,
              title: "2 · Core Blur Profile (#FFF / #000 Split)",
-             subtitle: String(format: "10%%–90%% width: Native=%.2fpt | Cal-R2=%.2fpt | Cal-R3=%.2fpt", w1N, w12, w13),
+             subtitle: String(format: "10%%–90%% width: Native=%.2fpt | Cal-R2=%.2fpt | S1=%.2fpt", w1N, w12, w13),
              xLabel: "Distance Across B/W Split (pt)", yLabel: "Lum (0–255)",
              xMin: -8, xMax: 8, yMin: 20, yMax: 260,
              xTicks: [-8, -4, -2, 0, 2, 4, 8], yTicks: [40, 100, 160, 220, 255],
@@ -490,7 +490,7 @@ func buildOpticalCurvesR3(dir: String) {
 
     drawPlot(ctx, rectTop: CGRect(x: xCols[2], y: yRows[0], width: cw, height: ch), canvasH: H,
              title: "3 · Linear-Light Blur (#808080 / #000)",
-             subtitle: String(format: "10%%–90%% width: Native=%.2fpt | Cal-R2=%.2fpt | Cal-R3=%.2fpt", w2N, w22, w23),
+             subtitle: String(format: "10%%–90%% width: Native=%.2fpt | Cal-R2=%.2fpt | S1=%.2fpt", w2N, w22, w23),
              xLabel: "Distance Across Gray/Black Split (pt)", yLabel: "Lum (0–255)",
              xMin: -8, xMax: 8, yMin: 20, yMax: 170,
              xTicks: [-8, -4, -2, 0, 2, 4, 8], yTicks: [35, 70, 105, 140, 160],
@@ -502,7 +502,7 @@ func buildOpticalCurvesR3(dir: String) {
 
     drawPlot(ctx, rectTop: CGRect(x: xCols[0], y: yRows[1], width: cw, height: ch), canvasH: H,
              title: "4 · Tone Transfer Curve (Raw → Glass)",
-             subtitle: String(format: "MAE vs Native: Cal-R2=%.2f | Cal-R3=%.2f / 255", toneErr2, toneErr3),
+             subtitle: String(format: "MAE vs Native: Cal-R2=%.2f | S1=%.2f / 255", toneErr2, toneErr3),
              xLabel: "Raw Input Luminance (0–255)", yLabel: "Output (0–255)",
              xMin: 0, xMax: 255, yMin: 0, yMax: 260,
              xTicks: [0, 50, 100, 150, 200, 255], yTicks: [0, 50, 100, 150, 200, 255],
@@ -520,7 +520,7 @@ func buildOpticalCurvesR3(dir: String) {
 
     drawPlot(ctx, rectTop: CGRect(x: xCols[1], y: yRows[1], width: cw, height: ch), canvasH: H,
              title: "5 · Top-Edge Rim Profile (#000 & #808080)",
-             subtitle: String(format: "px1 (0.25pt): #808 Native=%.0f vs R3=%.0f | #000 Native=%.0f vs R3=%.0f",
+             subtitle: String(format: "px1 (0.25pt): #808 Native=%.0f vs S1=%.0f | #000 Native=%.0f vs S1=%.0f",
                               rimGryPx1N, rimGryPx13, rimBlkPx1N, rimBlkPx13),
              xLabel: "Distance From Top Edge (pt, 0.25 = 1st px)", yLabel: "Lum (0–255)",
              xMin: -3, xMax: 12, yMin: 0, yMax: 260,
@@ -538,7 +538,7 @@ func buildOpticalCurvesR3(dir: String) {
     let cNat = refNat.last?.1 ?? 0, cR2 = refR2.last?.1 ?? 0, cR3 = refR3.last?.1 ?? 0, cV4 = refV4.last?.1 ?? 0
     drawPlot(ctx, rectTop: CGRect(x: xCols[2], y: yRows[1], width: cw, height: ch), canvasH: H,
              title: "6 · Horizontal Distortion vs Depth (x = 384pt)",
-             subtitle: String(format: "Center shift (d=46pt): Native=%+.2fpt | R2=%+.2fpt | R3=%+.2fpt | v4=%+.2fpt",
+             subtitle: String(format: "Center shift (d=46pt): Native=%+.2fpt | R2=%+.2fpt | S1=%+.2fpt | v4=%+.2fpt",
                               cNat, cR2, cR3, cV4),
              xLabel: "Distance From Top Pill Edge (pt)", yLabel: "ΔX Shift (pt)",
              xMin: 0, xMax: 46, yMin: -4.5, yMax: 1.5,
@@ -551,31 +551,34 @@ func buildOpticalCurvesR3(dir: String) {
                 PlotSeries(pts: refR3, color: colR3, dashed: false, width: 3.2),
              ])
 
-    let out = "\(dir)/r3-optical-curves.png"
+    let out = "\(dir)/s1-optical-curves.png"
     savePNG(ctx.makeImage()!, to: out)
     print("[VIS] Saved \(out)")
 }
 
 func buildSubpixelSheet(dir: String) {
     let (rawStrip, _) = loadImage("\(dir)/eval-subpixel-sweep.png")
-    // Read measured sub-pixel metrics directly from calibration-r3-result.json (never hardcode!)
-    var subpxSummary = "Measured from calibration-r3-result.json: unavailable"
-    if let data = try? Data(contentsOf: URL(fileURLWithPath: "\(dir)/calibration-r3-result.json")),
+    // Read measured sub-pixel metrics directly from calibration-result.json (never hardcode!)
+    var subpxSummary = "Measured from calibration-result.json: unavailable"
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: "\(dir)/calibration-result.json")),
        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
        let sub = root["subpixel"] as? [String: Any],
        let r2 = sub["calR2"] as? [String: Any],
-       let r3 = sub["calR3"] as? [String: Any],
+       let r3h = sub["calR3Historical"] as? [String: Any],
+       let s1 = sub["s1"] as? [String: Any],
        let rip2 = r2["energyRipplePct"] as? Double,
-       let rip3 = r3["energyRipplePct"] as? Double,
+       let rip3h = r3h["energyRipplePct"] as? Double,
+       let ripS1 = s1["energyRipplePct"] as? Double,
        let step2 = r2["maxStepEnergyDelta"] as? Double,
-       let step3 = r3["maxStepEnergyDelta"] as? Double {
+       let step3h = r3h["maxStepEnergyDelta"] as? Double,
+       let stepS1 = s1["maxStepEnergyDelta"] as? Double {
         subpxSummary = String(
-            format: "Measured on #808080 (0.1pt steps, fixed 2× Retina grid): energy ripple R2=%.2f%% vs R3=%.2f%% | max step Δ R2=%.2f vs R3=%.2f (to be further validated in 1B live motion).",
-            rip2, rip3, step2, step3
+            format: "Measured on #808080 (0.1pt steps, fixed 2× grid): ripple Cal-R2=%.2f%% | Cal-R3(1A)=%.2f%% | S1(Prod)=%.2f%%  (max step Δ: %.2f / %.2f / %.2f)",
+            rip2, rip3h, ripS1, step2, step3h, stepS1
         )
     }
 
-    let W = 2500, H = 720
+    let W = 2500, H = 960
     let ctx = makeCtx(W, H)
     ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1))
     ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
@@ -584,7 +587,7 @@ func buildSubpixelSheet(dir: String) {
     drawText(ctx, subpxSummary, x: 44, yTop: 62, canvasH: H, size: 16, color: NSColor(white: 0.75, alpha: 1))
 
     let steps = ["Δy = 0.0pt", "Δy = 0.2pt", "Δy = 0.4pt", "Δy = 0.6pt", "Δy = 0.8pt", "Δy = 1.0pt"]
-    let srcTileW = rawStrip.width / 6, srcTileH = rawStrip.height / 2
+    let srcTileW = rawStrip.width / 6, srcTileH = rawStrip.height / 3
     let tileW: CGFloat = 392
     let tileH: CGFloat = round(tileW * CGFloat(srcTileH) / CGFloat(srcTileW)) // exact 1:1 aspect ratio
     let gap: CGFloat = 12, x0: CGFloat = 44
@@ -592,19 +595,20 @@ func buildSubpixelSheet(dir: String) {
         drawText(ctx, lbl, x: x0 + CGFloat(i) * (tileW + gap) + 140, yTop: 102, canvasH: H, size: 16, bold: true, color: NSColor(white: 0.88, alpha: 1))
     }
 
-    drawText(ctx, "Row 1 · Cal-R2 (Previous Auto-Calibrated Baseline)", x: x0, yTop: 132, canvasH: H, size: 18, bold: true, color: NSColor(srgbRed: 1.0, green: 0.72, blue: 0.32, alpha: 1))
-    for i in 0..<6 {
-        let crop = CGRect(x: i * srcTileW, y: 0, width: srcTileW, height: srcTileH)
-        drawCropped(ctx, rawStrip, cropTopPx: crop, dstTopPx: CGRect(x: x0 + CGFloat(i) * (tileW + gap), y: 162, width: tileW, height: tileH), canvasH: H)
+    let rowMeta: [(String, NSColor, CGFloat)] = [
+        ("Row 1 · Cal-R2 (Previous Baseline, 28pt pad)", NSColor(srgbRed: 1.0, green: 0.72, blue: 0.32, alpha: 1), 132),
+        ("Row 2 · Cal-R3 (Stage 1A Historical Baseline, 28pt pad, 4-tap FD normal)", NSColor(srgbRed: 0.52, green: 0.80, blue: 1.0, alpha: 1), 382),
+        ("Row 3 · S1 (Production Simplified Cal-R3, 2pt pad, Analytical Normal + Integrated Rim)", NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1), 632),
+    ]
+    for (rIdx, (lbl, col, yLbl)) in rowMeta.enumerated() {
+        drawText(ctx, lbl, x: x0, yTop: yLbl, canvasH: H, size: 18, bold: true, color: col)
+        for i in 0..<6 {
+            let crop = CGRect(x: i * srcTileW, y: rIdx * srcTileH, width: srcTileW, height: srcTileH)
+            drawCropped(ctx, rawStrip, cropTopPx: crop, dstTopPx: CGRect(x: x0 + CGFloat(i) * (tileW + gap), y: yLbl + 30, width: tileW, height: tileH), canvasH: H)
+        }
     }
 
-    drawText(ctx, "Row 2 · Cal-R3 (Final Calibration)", x: x0, yTop: 378, canvasH: H, size: 18, bold: true, color: NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1))
-    for i in 0..<6 {
-        let crop = CGRect(x: i * srcTileW, y: srcTileH, width: srcTileW, height: srcTileH)
-        drawCropped(ctx, rawStrip, cropTopPx: crop, dstTopPx: CGRect(x: x0 + CGFloat(i) * (tileW + gap), y: 408, width: tileW, height: tileH), canvasH: H)
-    }
-
-    let out = "\(dir)/r3-subpixel-continuity.png"
+    let out = "\(dir)/s1-subpixel-continuity.png"
     savePNG(ctx.makeImage()!, to: out)
     print("[VIS] Saved \(out)")
 }
@@ -612,8 +616,8 @@ func buildSubpixelSheet(dir: String) {
 func buildProdGeometrySheet(dir: String) {
     let colLabels = [
         ("1 · macOS 27 Native .clear (Exact Prod Sizes)", NSColor(srgbRed: 0.35, green: 0.72, blue: 1.0, alpha: 1)),
-        ("2 · Cal-R2 (Previous Auto-Calibrated)", NSColor(srgbRed: 1.0, green: 0.72, blue: 0.32, alpha: 1)),
-        ("3 · Cal-R3 (Final Auto-Calibrated)", NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1)),
+        ("2 · Cal-R2 (Previous Baseline)", NSColor(srgbRed: 1.0, green: 0.72, blue: 0.32, alpha: 1)),
+        ("3 · S1 (Production Simplified Cal-R3, 2pt pad)", NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1)),
     ]
     let wideRows: [(String, CGRect)] = [
         ("Production Wide 8-slot (596×92pt, r=28pt) — Bare Glass", CGRect(x: 318, y: 394, width: 644, height: 140)),
@@ -626,12 +630,12 @@ func buildProdGeometrySheet(dir: String) {
     ] {
         let (nat, _) = loadImage("\(dir)/srgb-native-\(wp).png")
         let (r2, _)  = loadImage("\(dir)/eval-r2-\(wp).png")
-        let (r3, _)  = loadImage("\(dir)/eval-r3-\(wp).png")
+        let (s1, _)  = loadImage("\(dir)/eval-s1-\(wp).png")
         build3ColSheet(
             title: label,
             subtitle: "Exact widths & 16pt icon inset verified from Launchers.tsx getBoundingClientRect() in real WKWebView.",
-            colLabels: colLabels, imgs: [nat, r2, r3], rows: wideRows,
-            outPath: "\(dir)/r3-\(wp).png"
+            colLabels: colLabels, imgs: [nat, r2, s1], rows: wideRows,
+            outPath: "\(dir)/s1-\(wp).png"
         )
     }
 
@@ -646,12 +650,12 @@ func buildProdGeometrySheet(dir: String) {
     ] {
         let (nat, _) = loadImage("\(dir)/srgb-native-\(wp).png")
         let (r2, _)  = loadImage("\(dir)/eval-r2-\(wp).png")
-        let (r3, _)  = loadImage("\(dir)/eval-r3-\(wp).png")
+        let (s1, _)  = loadImage("\(dir)/eval-s1-\(wp).png")
         build3ColSheet(
             title: label,
             subtitle: "Exact narrow-tier widths verified from Launchers.tsx getBoundingClientRect() at 430×800 viewport.",
-            colLabels: colLabels, imgs: [nat, r2, r3], rows: narrowRows,
-            outPath: "\(dir)/r3-\(wp).png"
+            colLabels: colLabels, imgs: [nat, r2, s1], rows: narrowRows,
+            outPath: "\(dir)/s1-\(wp).png"
         )
     }
 }
@@ -736,7 +740,7 @@ func buildProdAppMontage(dir: String) {
         ctx.stroke(CGRect(x: x, y: CGFloat(H) - (y + 26) - dstH, width: dstW, height: dstH))
     }
 
-    let out = "\(dir)/r3-prod-component-6wallpapers.png"
+    let out = "\(dir)/s1-prod-component-6wallpapers.png"
     savePNG(ctx.makeImage()!, to: out)
     print("[VIS] Saved \(out)")
 }
@@ -744,8 +748,13 @@ func buildProdAppMontage(dir: String) {
 let dir = CommandLine.arguments[1]
 let colLabels = [
     ("1 · macOS 27 Native .clear (Ground Truth)", NSColor(srgbRed: 0.35, green: 0.72, blue: 1.0, alpha: 1)),
-    ("2 · Cal-R2 (Previous Auto-Calibrated)", NSColor(srgbRed: 1.0, green: 0.72, blue: 0.32, alpha: 1)),
-    ("3 · Cal-R3 (Final: 1px AA + 2-Gauss Blur)", NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1)),
+    ("2 · Cal-R2 (Previous Baseline)", NSColor(srgbRed: 1.0, green: 0.72, blue: 0.32, alpha: 1)),
+    ("3 · S1 (Prod Simplified Cal-R3, 2pt pad)", NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1)),
+]
+let colLabelsHistorical = [
+    ("1 · macOS 27 Native .clear (Ground Truth)", NSColor(srgbRed: 0.35, green: 0.72, blue: 1.0, alpha: 1)),
+    ("2 · Cal-R3 (Stage 1A Historical, 28pt pad)", NSColor(srgbRed: 0.52, green: 0.80, blue: 1.0, alpha: 1)),
+    ("3 · S1 (Prod Simplified Cal-R3, 2pt pad)", NSColor(srgbRed: 0.32, green: 0.88, blue: 0.58, alpha: 1)),
 ]
 let gridRows: [(String, CGRect)] = [
     ("Band 1 · 8-slot Full Width (608×92pt)", CGRect(x: 312, y: 126, width: 656, height: 140)),
@@ -764,46 +773,59 @@ let realRows: [(String, CGRect)] = [
 ]
 
 for (name, title, rows) in [
-    ("luminance", "Optical Chart · Luminance, Tone, Splits & 1px Rim (Native | Cal-R2 | Cal-R3)", gridRows),
-    ("geometry", "Optical Chart · Checkerboards, Diagonals & Concentric Circles (Native | Cal-R2 | Cal-R3)", gridRows),
-    ("color-text", "Optical Chart · Vivid Colors, Rainbow Gradients & Text (Native | Cal-R2 | Cal-R3)", gridRows),
-    ("validation", "STRICTLY HELD-OUT Validation Chart (Native | Cal-R2 | Cal-R3)", valRows),
+    ("luminance", "Optical Chart · Luminance, Tone, Splits & 1px Rim (Native | Cal-R2 | S1)", gridRows),
+    ("geometry", "Optical Chart · Checkerboards, Diagonals & Concentric Circles (Native | Cal-R2 | S1)", gridRows),
+    ("color-text", "Optical Chart · Vivid Colors, Rainbow Gradients & Text (Native | Cal-R2 | S1)", gridRows),
+    ("validation", "STRICTLY HELD-OUT Validation Chart (Native | Cal-R2 | S1)", valRows),
 ] {
     let (nat, _) = loadImage("\(dir)/srgb-native-\(name)-light.png")
     let (r2, _)  = loadImage("\(dir)/eval-r2-\(name)-light.png")
-    let (r3, _)  = loadImage("\(dir)/eval-r3-\(name)-light.png")
+    let (s1, _)  = loadImage("\(dir)/eval-s1-\(name)-light.png")
     build3ColSheet(
         title: title,
         subtitle: "Identical 1280×800 @2x sRGB background, position, radius=28pt. Full 25-tap blur preserved.",
-        colLabels: colLabels, imgs: [nat, r2, r3], rows: rows,
-        outPath: "\(dir)/r3-compare-\(name).png"
+        colLabels: colLabels, imgs: [nat, r2, s1], rows: rows,
+        outPath: "\(dir)/s1-compare-\(name).png"
+    )
+}
+
+// Explicit 1A Historical Cal-R3 vs Production S1 side-by-side verification on held-out validation & forest-dark
+do {
+    let (natV, _) = loadImage("\(dir)/srgb-native-validation-light.png")
+    let (r3V, _)  = loadImage("\(dir)/eval-calr3-1a-validation-light.png")
+    let (s1V, _)  = loadImage("\(dir)/eval-s1-validation-light.png")
+    build3ColSheet(
+        title: "1A Historical Cal-R3 vs Production S1 · Held-Out Validation",
+        subtitle: "Confirms Stage 1A Cal-R3 (28pt pad, 4-tap FD) remains reproducible alongside simplified S1 (2pt pad, analytical normal).",
+        colLabels: colLabelsHistorical, imgs: [natV, r3V, s1V], rows: valRows,
+        outPath: "\(dir)/s1-vs-calr3-1a-validation.png"
     )
 }
 
 for (wp, label) in [
-    ("forest-light", "Real Wallpaper [Harness Comparison] · Forest Light (Native | Cal-R2 | Cal-R3)"),
-    ("forest-dark",  "Real Wallpaper [Harness Comparison] · Forest Dark (Native | Cal-R2 | Cal-R3)"),
-    ("coast-light",  "Real Wallpaper [Harness Comparison] · Coast Light (Native | Cal-R2 | Cal-R3)"),
-    ("coast-dark",   "Real Wallpaper [Harness Comparison] · Coast Dark (Native | Cal-R2 | Cal-R3)"),
-    ("dusk-light",   "Real Wallpaper [Harness Comparison] · Dusk Light (Native | Cal-R2 | Cal-R3)"),
-    ("dusk-dark",    "Real Wallpaper [Harness Comparison] · Dusk Dark (Native | Cal-R2 | Cal-R3)"),
+    ("forest-light", "Real Wallpaper [Harness Comparison] · Forest Light (Native | Cal-R2 | S1)"),
+    ("forest-dark",  "Real Wallpaper [Harness Comparison] · Forest Dark (Native | Cal-R2 | S1)"),
+    ("coast-light",  "Real Wallpaper [Harness Comparison] · Coast Light (Native | Cal-R2 | S1)"),
+    ("coast-dark",   "Real Wallpaper [Harness Comparison] · Coast Dark (Native | Cal-R2 | S1)"),
+    ("dusk-light",   "Real Wallpaper [Harness Comparison] · Dusk Light (Native | Cal-R2 | S1)"),
+    ("dusk-dark",    "Real Wallpaper [Harness Comparison] · Dusk Dark (Native | Cal-R2 | S1)"),
 ] {
     let (nat, _) = loadImage("\(dir)/srgb-native-real-\(wp).png")
     let (r2, _)  = loadImage("\(dir)/eval-r2-real-\(wp).png")
-    let (r3, _)  = loadImage("\(dir)/eval-r3-real-\(wp).png")
+    let (s1, _)  = loadImage("\(dir)/eval-s1-real-\(wp).png")
     build3ColSheet(
         title: label,
-        subtitle: "Strictly zero per-wallpaper tuning. Compare 1px top/bottom rim crispness and blur softness between Cal-R2 and Cal-R3.",
-        colLabels: colLabels, imgs: [nat, r2, r3], rows: realRows,
-        outPath: "\(dir)/r3-real-\(wp).png"
+        subtitle: "Strictly zero per-wallpaper tuning. Compare 1px top/bottom rim crispness and blur softness between Cal-R2 and S1.",
+        colLabels: colLabels, imgs: [nat, r2, s1], rows: realRows,
+        outPath: "\(dir)/s1-real-\(wp).png"
     )
 }
 
-buildHeatmapR2vsR3(dir: dir)
-buildOpticalCurvesR3(dir: dir)
+buildHeatmapR2vsS1(dir: dir)
+buildOpticalCurvesS1(dir: dir)
 buildSubpixelSheet(dir: dir)
 buildProdGeometrySheet(dir: dir)
 if FileManager.default.fileExists(atPath: "\(dir)/prodapp-wide-forest-light.png") {
     buildProdAppMontage(dir: dir)
 }
-print("[VIS] ALL R3 VISUAL DELIVERABLES GENERATED")
+print("[VIS] ALL S1 & HISTORICAL CAL-R3 VISUAL DELIVERABLES GENERATED")

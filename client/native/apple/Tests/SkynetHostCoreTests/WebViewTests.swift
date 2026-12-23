@@ -2431,6 +2431,326 @@ final class WebViewTests: XCTestCase {
             WKUIDelegate.webView(_:runOpenPanelWith:initiatedByFrame:completionHandler:))
         XCTAssertEqual(web.uiDelegate?.responds(to: openPanelSelector), true)
     }
+
+    func testDockLiquidGlassStage1BDynamicsAndAccessibilityInRealWebKit() async throws {
+        _ = NSApplication.shared
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let workspace = tests.appendingPathComponent("../../../../dist/workspace").standardizedFileURL
+        config.setURLSchemeHandler(AppAssets(bundledWorkspace: workspace), forURLScheme: "skynet-host")
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: """
+                    const apps = [
+                        {id:'agent', name:'Agent', version:'1.1.0', builtin:true, permissions:[], status:'running', pid:1, actions:{}},
+                        {id:'settings', name:'设置', version:'1.0.0', builtin:true, permissions:[], status:'stopped', pid:0, actions:{}},
+                        {id:'app-center', name:'应用中心', version:'1.0.0', builtin:true, permissions:[], status:'stopped', pid:0, actions:{}}
+                    ];
+                    window.__snapshot = {
+                        revision: 1,
+                        user: {userId:'u1', username:'tester', url:'http://127.0.0.1:18787'},
+                        apps,
+                        capabilities: {platform:'macos', splitView:true, installApplications:true, runtimeIsolation:'process'},
+                        preferences: {appearance:'dark', wallpaper:'forest', reduceMotion:false},
+                        workspace: {mode:'desktop', panes:[], recent:['agent'], ratio:0.5, layouts:{
+                            wide:{desktop:['app-center'], dock:['agent', 'settings']},
+                            narrow:{desktop:['app-center'], dock:['agent', 'settings']}
+                        }}
+                    };
+                    window.__commands = [];
+                    window.webkit = {messageHandlers:{workspace:{postMessage:async (message) => {
+                        if (message.kind === 'initial') return window.__snapshot;
+                        if (message.kind === 'command') {
+                            window.__commands.push(message);
+                            if ((message.name === 'dock' || message.name === 'undock') && message.input) {
+                                const tier = message.input.tier || 'wide';
+                                const appId = message.input.appId;
+                                const before = message.input.beforeAppId || '';
+                                const cur = window.__snapshot.workspace.layouts[tier];
+                                const dock = cur.dock.filter(x => x !== appId);
+                                const desktop = cur.desktop.filter(x => x !== appId);
+                                const target = message.name === 'dock' ? dock : desktop;
+                                const idx = before ? target.indexOf(before) : target.length;
+                                target.splice(idx < 0 ? target.length : idx, 0, appId);
+                                window.__snapshot = {
+                                    ...window.__snapshot,
+                                    revision: window.__snapshot.revision + 1,
+                                    workspace: {
+                                        ...window.__snapshot.workspace,
+                                        layouts: {
+                                            ...window.__snapshot.workspace.layouts,
+                                            [tier]: {desktop, dock}
+                                        }
+                                    }
+                                };
+                                window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+                                return {accepted: true};
+                            }
+                        }
+                        return null;
+                    }}}};
+                    """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 760), configuration: config)
+        defer { web.stopLoading() }
+        web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
+
+        func until(_ expr: String, message: String) async throws {
+            for _ in 0..<120 {
+                if (try? await web.evaluateJavaScript(expr)) as? Bool == true { return }
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            let diag = try? await web.evaluateJavaScript(
+                "JSON.stringify({rt:document.documentElement.dataset.reduceTransparency,glass:document.querySelector('[data-drop-area=dock]')?.dataset.dockGlass,canvasW:document.querySelector('[data-dock-liquid-glass]')?.getBoundingClientRect().width})"
+            )
+            XCTFail("Timed out: \(message) diag=\(diag ?? "")")
+        }
+
+        // 1. Active Stage 1B WebGL Dock mounts cleanly on dark forest wallpaper
+        try await until(
+            """
+            (() => {
+                const dock = document.querySelector('[data-drop-area="dock"]');
+                const canvas = document.querySelector('[data-dock-liquid-glass]');
+                return Boolean(dock && dock.dataset.dockGlass === 'webgl' && canvas && getComputedStyle(canvas).display !== 'none');
+            })()
+            """,
+            message: "Stage 1B Dock Liquid Glass mounted in real WebKit"
+        )
+
+        // 2. Native workspace:accessibility reduceTransparency=true hides entire glass surface immediately
+        _ = try await web.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('workspace:accessibility', {detail: {reduceTransparency: true}}))"
+        )
+        try await until(
+            """
+            (() => {
+                const dock = document.querySelector('[data-drop-area="dock"]');
+                const canvas = document.querySelector('[data-dock-liquid-glass]');
+                return document.documentElement.dataset.reduceTransparency === 'true'
+                    && dock?.dataset.dockGlass === undefined
+                    && getComputedStyle(canvas).display === 'none';
+            })()
+            """,
+            message: "workspace:accessibility reduceTransparency=true disables Dock Liquid Glass cleanly"
+        )
+
+        // 3. Toggling reduceTransparency back to false restores WebGL Liquid Glass cleanly at runtime
+        _ = try await web.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('workspace:accessibility', {detail: {reduceTransparency: false}}))"
+        )
+        try await until(
+            """
+            (() => {
+                const dock = document.querySelector('[data-drop-area="dock"]');
+                const canvas = document.querySelector('[data-dock-liquid-glass]');
+                return document.documentElement.dataset.reduceTransparency === 'false'
+                    && dock?.dataset.dockGlass === 'webgl'
+                    && getComputedStyle(canvas).display !== 'none';
+            })()
+            """,
+            message: "workspace:accessibility reduceTransparency=false restores Dock Liquid Glass cleanly"
+        )
+
+        // 4. Adding a Dock slot expands smoothly with ZERO adjacent button overlap & ZERO glass overflow,
+        //    and settles to compact S1 2pt-pad canvas bounds (+4pt total).
+        let dockWBefore =
+            try await web.evaluateJavaScript(
+                "document.querySelector('[data-drop-area=\"dock\"]')?.getBoundingClientRect().width ?? 0"
+            ) as? Double ?? 0
+        let expandMetrics =
+            try await web.callAsyncJavaScript(
+                """
+                return await new Promise((resolve) => {
+                    let maxOverlap = 0;
+                    let maxOverflow = 0;
+                    const t0 = performance.now();
+                    window.__snapshot = {
+                        ...window.__snapshot,
+                        revision: window.__snapshot.revision + 1,
+                        workspace: {
+                            ...window.__snapshot.workspace,
+                            layouts: {
+                                wide: {desktop: [], dock: ['agent', 'settings', 'app-center']},
+                                narrow: {desktop: [], dock: ['agent', 'settings', 'app-center']}
+                            }
+                        }
+                    };
+                    window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+                    const sample = () => {
+                        const dock = document.querySelector('[data-drop-area="dock"]');
+                        if (dock) {
+                            const dr = dock.getBoundingClientRect();
+                            const btns = Array.from(dock.querySelectorAll('[data-launcher-button]'))
+                                .map((el) => ({ r: el.getBoundingClientRect(), op: parseFloat(getComputedStyle(el).opacity) }))
+                                .filter((b) => b.r.width > 0.2 && b.op > 0.01)
+                                .sort((a, b) => a.r.left - b.r.left);
+                            for (let i = 0; i < btns.length; i++) {
+                                maxOverflow = Math.max(maxOverflow, dr.left - btns[i].r.left, btns[i].r.right - dr.right);
+                                if (i > 0) {
+                                    maxOverlap = Math.max(maxOverlap, btns[i - 1].r.right - btns[i].r.left);
+                                }
+                            }
+                        }
+                        if (performance.now() - t0 >= 380) {
+                            clearInterval(timer);
+                            resolve({ maxOverlap, maxOverflow });
+                        }
+                    };
+                    const timer = setInterval(sample, 16);
+                    sample();
+                });
+                """,
+                contentWorld: .page) as? [String: Any]
+        XCTAssertLessThanOrEqual((expandMetrics?["maxOverlap"] as? Double) ?? 99, 0.5)
+        XCTAssertLessThanOrEqual((expandMetrics?["maxOverflow"] as? Double) ?? 99, 0.5)
+        try await until(
+            """
+            (() => {
+                const dock = document.querySelector('[data-drop-area="dock"]');
+                const canvas = document.querySelector('[data-dock-liquid-glass]');
+                if (!dock || !canvas) return false;
+                const dr = dock.getBoundingClientRect();
+                const cr = canvas.getBoundingClientRect();
+                return dock.dataset.dockGlass === 'webgl'
+                    && dr.width > \(dockWBefore) + 50
+                    && Math.abs(cr.width - (dr.width + 4)) < 2
+                    && Math.abs(cr.height - (dr.height + 4)) < 2;
+            })()
+            """,
+            message:
+                "After slot expansion settles, WebGL S1 glass canvas matches exact 2pt-pad compact bounds"
+        )
+
+        // 5. Escape cancels an active desktop->Dock drag even when focus is on BODY,
+        //    clears preview, releases pointer capture, and subsequent pointerup commits zero commands.
+        _ = try await web.evaluateJavaScript(
+            """
+            window.__commands = [];
+            window.__snapshot = {
+                ...window.__snapshot,
+                revision: window.__snapshot.revision + 1,
+                workspace: {
+                    ...window.__snapshot.workspace,
+                    layouts: {
+                        wide: {desktop: ['app-center'], dock: ['agent', 'settings']},
+                        narrow: {desktop: ['app-center'], dock: ['agent', 'settings']}
+                    }
+                }
+            };
+            window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
+            """
+        )
+        try await until(
+            "document.querySelector('[data-drop-area=\"desktop\"] [data-launcher=\"app-center\"] [data-launcher-button]') !== null",
+            message: "app-center returned to desktop before Escape drag test"
+        )
+        let escResult =
+            try await web.callAsyncJavaScript(
+                """
+                return await new Promise((resolve) => {
+                    const btn = document.querySelector('[data-drop-area="desktop"] [data-launcher="app-center"] [data-launcher-button]');
+                    const root = document.querySelector('[data-layout-tier]');
+                    const dock = document.querySelector('[data-drop-area="dock"]');
+                    const br = btn.getBoundingClientRect();
+                    const dr = dock.getBoundingClientRect();
+                    const sx = br.left + br.width / 2, sy = br.top + br.height / 2;
+                    const dx = dr.left + dr.width / 2, dy = dr.top + dr.height / 2;
+                    btn.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerId: 11, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    root.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, cancelable: true, pointerId: 11, isPrimary: true, clientX: sx, clientY: sy + 20}));
+                    root.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, cancelable: true, pointerId: 11, isPrimary: true, clientX: dx, clientY: dy}));
+                    setTimeout(() => {
+                        const previewBeforeEsc = document.querySelector('[data-drag-preview]') !== null;
+                        if (document.activeElement && document.activeElement !== document.body) {
+                            document.activeElement.blur();
+                        }
+                        const activeTag = document.activeElement?.tagName ?? '';
+                        document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+                        setTimeout(() => {
+                            const previewAfterEsc = document.querySelector('[data-drag-preview]') !== null;
+                            const capturedAfterEsc = root.hasPointerCapture(11);
+                            root.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerId: 11, isPrimary: true, button: 0, clientX: dx, clientY: dy}));
+                            setTimeout(() => {
+                                resolve({
+                                    previewBeforeEsc,
+                                    activeTag,
+                                    previewAfterEsc,
+                                    capturedAfterEsc,
+                                    commandCount: window.__commands.length,
+                                    dockIds: Array.from(document.querySelectorAll('[data-drop-area="dock"] [data-launcher]')).map(el => el.getAttribute('data-launcher'))
+                                });
+                            }, 80);
+                        }, 60);
+                    }, 80);
+                });
+                """,
+                contentWorld: .page) as? [String: Any]
+        XCTAssertEqual(escResult?["previewBeforeEsc"] as? Bool, true)
+        XCTAssertEqual(escResult?["activeTag"] as? String, "BODY")
+        XCTAssertEqual(escResult?["previewAfterEsc"] as? Bool, false)
+        XCTAssertEqual(escResult?["capturedAfterEsc"] as? Bool, false)
+        XCTAssertEqual(escResult?["commandCount"] as? Int, 0)
+        XCTAssertEqual(escResult?["dockIds"] as? [String], ["agent", "settings"])
+
+        // 6. Pre-threshold (<8px) press + Escape cancels without firing 'open' on mouseup/click,
+        //    while subsequent normal mouse clicks and keyboard activation remain unaffected.
+        let preThresholdResult =
+            try await web.callAsyncJavaScript(
+                """
+                return await new Promise((resolve) => {
+                    const btn = document.querySelector('[data-drop-area="desktop"] [data-launcher="app-center"] [data-launcher-button]');
+                    const root = document.querySelector('[data-layout-tier]');
+                    const br = btn.getBoundingClientRect();
+                    const sx = br.left + br.width / 2, sy = br.top + br.height / 2;
+
+                    // (a) Press, move 3px (<8px threshold), press Escape, release + click on same button -> must NOT open
+                    window.__commands = [];
+                    btn.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerId: 12, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    root.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, cancelable: true, pointerId: 12, isPrimary: true, clientX: sx + 3, clientY: sy + 2}));
+                    document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+                    btn.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerId: 12, isPrimary: true, button: 0, clientX: sx + 3, clientY: sy + 2}));
+                    btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1, button: 0, clientX: sx + 3, clientY: sy + 2}));
+                    const afterEscCancelCount = window.__commands.length;
+
+                    // (b) Immediate next normal mouse click -> must open normally
+                    window.__commands = [];
+                    btn.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerId: 13, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    btn.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerId: 13, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1, button: 0, clientX: sx, clientY: sy}));
+                    const afterNormalClickCmd = window.__commands[0]?.name ?? null;
+
+                    // (c) Pre-threshold Escape + release outside (no click), then keyboard activation (detail=0) -> must open
+                    window.__commands = [];
+                    btn.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerId: 14, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+                    root.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerId: 14, isPrimary: true, button: 0, clientX: 5, clientY: 5}));
+                    btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 0}));
+                    const afterKeyboardCmd = window.__commands[0]?.name ?? null;
+
+                    // (d) Pre-threshold Escape + release outside (no click), then next normal mouse click -> must open
+                    window.__commands = [];
+                    btn.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerId: 15, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+                    root.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerId: 15, isPrimary: true, button: 0, clientX: 5, clientY: 5}));
+                    btn.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerId: 16, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    btn.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerId: 16, isPrimary: true, button: 0, clientX: sx, clientY: sy}));
+                    btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1, button: 0, clientX: sx, clientY: sy}));
+                    const afterReleaseOutsideThenClickCmd = window.__commands[0]?.name ?? null;
+
+                    resolve({
+                        afterEscCancelCount,
+                        afterNormalClickCmd,
+                        afterKeyboardCmd,
+                        afterReleaseOutsideThenClickCmd,
+                    });
+                });
+                """,
+                contentWorld: .page) as? [String: Any]
+        XCTAssertEqual(preThresholdResult?["afterEscCancelCount"] as? Int, 0)
+        XCTAssertEqual(preThresholdResult?["afterNormalClickCmd"] as? String, "open")
+        XCTAssertEqual(preThresholdResult?["afterKeyboardCmd"] as? String, "open")
+        XCTAssertEqual(preThresholdResult?["afterReleaseOutsideThenClickCmd"] as? String, "open")
+    }
 }
 
 @MainActor

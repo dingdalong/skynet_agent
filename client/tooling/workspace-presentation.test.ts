@@ -1,29 +1,32 @@
 import { describe, it, expect } from "vitest";
 import type { AppSummary, HostSnapshot, Workspace } from "@skynet/contracts";
 import {
+    buildDockGlassFragmentShader,
     computeDockGlassGeometry,
     DOCK_GLASS_ACTIVE_PARAMS,
+    DOCK_GLASS_CANVAS_PAD,
     DOCK_GLASS_FRAGMENT_SHADER,
     DOCK_GLASS_PARAM_KEYS,
-    DOCK_GLASS_SHADOW_PAD,
     shouldDisableDockGlass,
 } from "../packages/workspace/src/dockLiquidGlass";
 import { visiblePanes } from "../packages/workspace/src/Workspace";
 import {
     canAcceptDrop,
+    clearDockGrowReveal,
     commitLauncherMove,
     computeReleaseVelocity,
-    createPresentDockSlots,
+    createDockShellTrack,
+    deriveNextDockShellState,
     DOCK_LIMITS,
+    dockShellWidth,
     insertionBefore,
     LAYOUT_TIER_BREAKPOINT,
     launcherDragCenter,
     layoutTierForWidth,
     nextPreviewPlacement,
     previewPlacement,
-    reconcileDockSlots,
-    resolveTierDockSlots,
     settleCommittedPlacement,
+    settleDockShellState,
     TIER_DOCK_HALF_GAP,
     TIER_GRID_COLUMNS,
     type Placement,
@@ -972,36 +975,46 @@ describe("workspace presentation", () => {
         );
     });
 
-    it("resolves new-tier Dock slots synchronously on Render 1 without stale previous-tier slots", () => {
-        const wideState = {
-            tier: "wide" as const,
-            slots: [
-                { id: "agent", phase: "present" as const },
-                { id: "settings", phase: "leaving-hold" as const },
-            ],
-        };
-        // Same tier keeps in-flight slot phases for smooth same-tier Dock animation.
-        expect(
-            resolveTierDockSlots(wideState, "wide", ["agent", "settings"]),
-        ).toBe(wideState.slots);
+    it("computes exact fixed-shell Dock widths and snaps synchronously across layout tier changes", () => {
+        expect(dockShellWidth(0, "wide")).toBe(92);
+        expect(dockShellWidth(1, "wide")).toBe(92);
+        expect(dockShellWidth(3, "wide")).toBe(236);
+        expect(dockShellWidth(8, "wide")).toBe(596);
+        expect(dockShellWidth(0, "narrow")).toBe(92);
+        expect(dockShellWidth(3, "narrow")).toBe(228);
+        expect(dockShellWidth(4, "narrow")).toBe(296);
 
-        // Crossing 720px immediately returns clean "present" slots for the target tier
-        // so Render 1 never renders stale icons from the previous tier or triggers a second FLIP pass.
-        expect(resolveTierDockSlots(wideState, "narrow", ["agent"])).toEqual(
-            createPresentDockSlots(["agent"]),
+        // Mid-transition wide state snaps cleanly with noTransition on crossing 720px into narrow tier.
+        const wideMid = deriveNextDockShellState(
+            createDockShellTrack("wide", ["agent", "settings"]),
+            {
+                tier: "wide",
+                dockIds: ["agent"],
+                reduceMotion: false,
+                hidden: false,
+                liftedId: null,
+            },
         );
+        expect(wideMid.transitioning).toBe(true);
+        expect(wideMid.vacated).toEqual([""]);
 
-        // Same-tier reconciliation still marks added/removed slots for smooth gap animation.
-        expect(
-            reconcileDockSlots(
-                createPresentDockSlots(["agent", "settings"]),
-                ["agent"],
-                false,
-            ),
-        ).toEqual([
-            { id: "agent", phase: "present" },
-            { id: "settings", phase: "leaving-hold" },
-        ]);
+        const narrowSnap = deriveNextDockShellState(wideMid, {
+            tier: "narrow",
+            dockIds: ["agent"],
+            reduceMotion: false,
+            hidden: false,
+            liftedId: null,
+        });
+        expect(narrowSnap).toEqual({
+            tier: "narrow",
+            dockIds: ["agent"],
+            elasticIds: [],
+            vacated: [],
+            dragInsertedIds: [],
+            growRevealIds: [],
+            transitioning: false,
+            noTransition: true,
+        });
     });
 
     it("computes crisp velocity-aware Overview dismiss durations without waiting for a slow spring tail", () => {
@@ -1034,10 +1047,10 @@ describe("workspace presentation", () => {
             pillW: 248,
             pillH: 92,
             radius: 28,
-            canvasOriginX: 516 - DOCK_GLASS_SHADOW_PAD,
-            canvasOriginY: 688 - DOCK_GLASS_SHADOW_PAD,
-            canvasW: 248 + DOCK_GLASS_SHADOW_PAD * 2,
-            canvasH: 92 + DOCK_GLASS_SHADOW_PAD * 2,
+            canvasOriginX: 516 - DOCK_GLASS_CANVAS_PAD,
+            canvasOriginY: 688 - DOCK_GLASS_CANVAS_PAD,
+            canvasW: 248 + DOCK_GLASS_CANVAS_PAD * 2,
+            canvasH: 92 + DOCK_GLASS_CANVAS_PAD * 2,
         });
 
         // Asymmetric landscape iPhone safe area shifts Dock right of viewport centerline without distortion
@@ -1047,7 +1060,28 @@ describe("workspace presentation", () => {
             28,
         );
         expect(shifted?.pillX).toBe(320);
-        expect(shifted?.canvasOriginX).toBe(320 - DOCK_GLASS_SHADOW_PAD);
+        expect(shifted?.canvasOriginX).toBe(320 - DOCK_GLASS_CANVAS_PAD);
+
+        // Pre-sized centered canvas during transition preserves exact sub-pixel origin without buffer churn
+        const presized = computeDockGlassGeometry(
+            { left: 0, top: 0, width: 1280, height: 800 },
+            { left: 558, top: 688, width: 164, height: 92 },
+            28,
+            { left: 520, top: 686, width: 240, height: 96 },
+        );
+        expect(presized).toEqual({
+            viewportW: 1280,
+            viewportH: 800,
+            pillX: 558,
+            pillY: 688,
+            pillW: 164,
+            pillH: 92,
+            radius: 28,
+            canvasOriginX: 520,
+            canvasOriginY: 686,
+            canvasW: 240,
+            canvasH: 96,
+        });
 
         // Radius clamps safely to half the shorter edge on compact heights
         expect(
@@ -1127,10 +1161,56 @@ describe("workspace presentation", () => {
         ).toBe(0);
     });
 
-    it("keeps Dock Liquid Glass active optical parameters finite and matched to shader uniforms", () => {
-        expect(DOCK_GLASS_PARAM_KEYS.length).toBe(
-            Object.keys(DOCK_GLASS_ACTIVE_PARAMS).length,
+    it("keeps S1 frozen shader at 8 runtime uniforms while staying single-source-of-truth with calibration mode", () => {
+        expect(DOCK_GLASS_CANVAS_PAD).toBe(2);
+        expect(DOCK_GLASS_PARAM_KEYS.length).toBe(28);
+
+        // Production frozen shader must expose ONLY the 8 core geometry/texture uniforms (all optical constants baked in).
+        const coreUniforms = [
+            "u_tex",
+            "u_viewport",
+            "u_texSize",
+            "u_pillRect",
+            "u_canvasOrigin",
+            "u_canvasSize",
+            "u_radius",
+            "u_dpr",
+        ];
+        const frozenUniforms = [
+            ...DOCK_GLASS_FRAGMENT_SHADER.matchAll(
+                /^\s*uniform\s+\w+\s+(\w+);/gm,
+            ),
+        ].map((m) => m[1]);
+        expect(frozenUniforms).toEqual(coreUniforms);
+
+        // Non-tautological bidirectional check: every u_* optical symbol referenced in the GLSL body
+        // must match DOCK_GLASS_PARAM_KEYS with zero dead or undeclared optical parameters.
+        const shaderBody = DOCK_GLASS_FRAGMENT_SHADER.replace(
+            /^\s*(?:uniform|const)\s+[^\n;]+;\s*$/gm,
+            "",
         );
+        const coreSet = new Set(coreUniforms);
+        const referencedOptical = new Set(
+            [...shaderBody.matchAll(/\bu_[A-Za-z0-9_]+\b/g)]
+                .map((m) => m[0])
+                .filter((name) => !coreSet.has(name)),
+        );
+        const declaredOptical = new Set(
+            DOCK_GLASS_PARAM_KEYS.map((key) => `u_${key}`),
+        );
+        expect([...referencedOptical].sort()).toEqual(
+            [...declaredOptical].sort(),
+        );
+
+        // Calibration uniform mode shares the exact same GLSL body and exposes all 8 core + 28 optical uniforms.
+        const calibShader = buildDockGlassFragmentShader(
+            DOCK_GLASS_ACTIVE_PARAMS,
+            "uniforms",
+        );
+        const calibUniforms = [
+            ...calibShader.matchAll(/^\s*uniform\s+\w+\s+(\w+);/gm),
+        ].map((m) => m[1]);
+        expect(calibUniforms.length).toBe(coreUniforms.length + 28);
         for (const key of DOCK_GLASS_PARAM_KEYS) {
             expect(
                 Number.isFinite(DOCK_GLASS_ACTIVE_PARAMS[key]),
@@ -1138,11 +1218,131 @@ describe("workspace presentation", () => {
             ).toBe(true);
             expect(
                 DOCK_GLASS_FRAGMENT_SHADER,
-                `Missing GLSL uniform u_${key}`,
+                `Missing frozen GLSL const u_${key}`,
+            ).toContain(`const float u_${key} =`);
+            expect(
+                calibShader,
+                `Missing calibration GLSL uniform u_${key}`,
             ).toContain(`uniform float u_${key};`);
         }
-        expect(DOCK_GLASS_ACTIVE_PARAMS.cornerExp).toBeGreaterThanOrEqual(2.0);
         expect(DOCK_GLASS_ACTIVE_PARAMS.bevelW).toBeGreaterThan(0);
         expect(DOCK_GLASS_ACTIVE_PARAMS.blurCore).toBeGreaterThan(0);
+    });
+
+    it("maintains the fixed-shell geometry invariant across reorders, chained mutations, settle, and reduceMotion toggles", () => {
+        const step = (
+            prev: ReturnType<typeof createDockShellTrack>,
+            dockIds: string[],
+            opts: { reduceMotion?: boolean; liftedId?: string | null } = {},
+        ) =>
+            deriveNextDockShellState(prev, {
+                tier: prev.tier,
+                dockIds,
+                reduceMotion: opts.reduceMotion ?? false,
+                hidden: false,
+                liftedId: opts.liftedId ?? null,
+            });
+
+        // 1. Horizontal reorder mid-expand preserves the same target width & elastic drag slot (never triggers grow reveal).
+        const base3 = createDockShellTrack("wide", [
+            "agent",
+            "app-center",
+            "settings",
+        ]);
+        const dragIn = step(
+            base3,
+            ["notes", "agent", "app-center", "settings"],
+            { liftedId: "notes" },
+        );
+        expect(dockShellWidth(dragIn.dockIds.length, dragIn.tier)).toBe(308);
+        expect(dragIn.elasticIds).toEqual(["notes"]);
+        expect(dragIn.dragInsertedIds).toEqual(["notes"]);
+        expect(dragIn.growRevealIds).toEqual([]);
+        const reordered = step(
+            dragIn,
+            ["agent", "notes", "app-center", "settings"],
+            { liftedId: "notes" },
+        );
+        expect(dockShellWidth(reordered.dockIds.length, reordered.tier)).toBe(
+            308,
+        );
+        expect(reordered.elasticIds).toEqual(["notes"]);
+        expect(reordered.vacated).toEqual([]);
+        // Early release drops liftedId while shell is still expanding -> notes must NOT flip into growRevealIds.
+        const released = step(
+            reordered,
+            ["agent", "notes", "app-center", "settings"],
+            { liftedId: null },
+        );
+        expect(released.dragInsertedIds).toEqual(["notes"]);
+        expect(released.growRevealIds).toEqual([]);
+
+        // 2. Chained ① 3->2->3: removing tail then prepending D makes D elastic & clears vacated.
+        const c1a = step(base3, ["agent", "app-center"]);
+        expect(c1a.vacated).toEqual([""]);
+        const c1b = step(c1a, ["notes", "agent", "app-center"]);
+        expect(c1b.elasticIds).toEqual(["notes"]);
+        expect(c1b.growRevealIds).toEqual(["notes"]);
+        expect(c1b.vacated).toEqual([]);
+        // Settling a shortened reversed shell transition preserves growRevealIds until animationend clears it.
+        const c1Settled = settleDockShellState(c1b);
+        expect(c1Settled.transitioning).toBe(false);
+        expect(c1Settled.elasticIds).toEqual([]);
+        expect(c1Settled.growRevealIds).toEqual(["notes"]);
+        expect(clearDockGrowReveal(c1Settled, "notes").growRevealIds).toEqual(
+            [],
+        );
+
+        // 3. Chained ② 2->4->3: cancelling elastic D while C is still elastic does NOT emit a vacated spacer.
+        const base2 = createDockShellTrack("wide", ["agent", "app-center"]);
+        const c2a = step(base2, ["agent", "app-center", "settings", "notes"]);
+        expect(c2a.elasticIds).toEqual(["settings", "notes"]);
+        const c2b = step(c2a, ["agent", "app-center", "settings"]);
+        expect(c2b.elasticIds).toEqual(["settings"]);
+        expect(c2b.vacated).toEqual([]);
+
+        // 4. Chained ③ 2->3->3: replacing elastic C with D mid-expand keeps D elastic (never fixed overflow!).
+        const c3a = step(base2, ["agent", "app-center", "settings"]);
+        const c3b = step(c3a, ["agent", "app-center", "notes"]);
+        expect(c3b.elasticIds).toEqual(["notes"]);
+        expect(c3b.growRevealIds).toEqual(["notes"]);
+        expect(c3b.transitioning).toBe(true);
+
+        // 5. Chained ④ 4->3->2 and multi-spacer batch shrink before the same successor.
+        const base4 = createDockShellTrack("wide", [
+            "agent",
+            "app-center",
+            "settings",
+            "notes",
+        ]);
+        const c4a = step(base4, ["agent", "app-center", "settings"]);
+        const c4b = step(c4a, ["agent", "app-center"]);
+        expect(c4b.elasticIds).toEqual([]);
+        expect(c4b.vacated).toEqual([""]);
+        const multiBeforeSame = step(base4, ["settings", "notes"]);
+        expect(multiBeforeSame.vacated).toEqual(["settings", "settings"]);
+
+        // 6. Idle same-width changes (0->1, 1->0, idle reorder) do NOT enter transitioning.
+        const empty = createDockShellTrack("wide", []);
+        const zeroToOne = step(empty, ["agent"]);
+        expect(zeroToOne.transitioning).toBe(false);
+        expect(zeroToOne.elasticIds).toEqual([]);
+        const oneToZero = step(zeroToOne, []);
+        expect(oneToZero.transitioning).toBe(false);
+        expect(oneToZero.vacated).toEqual([]);
+
+        // 7. Toggling reduceMotion true -> false clears growRevealIds so completed reveals never replay.
+        const withGrow = settleDockShellState(
+            step(base2, ["agent", "app-center", "settings"]),
+        );
+        expect(withGrow.growRevealIds).toEqual(["settings"]);
+        const rmOn = step(withGrow, ["agent", "app-center", "settings"], {
+            reduceMotion: true,
+        });
+        expect(rmOn.growRevealIds).toEqual([]);
+        const rmOff = step(rmOn, ["agent", "app-center", "settings"], {
+            reduceMotion: false,
+        });
+        expect(rmOff.growRevealIds).toEqual([]);
     });
 });

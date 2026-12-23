@@ -1,4 +1,10 @@
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import {
+    Component,
+    useLayoutEffect,
+    useRef,
+    type ReactNode,
+    type RefObject,
+} from "react";
 import { createAnimator, type Animator } from "@astryxdesign/core";
 
 type Position = {
@@ -16,21 +22,82 @@ type LandingOrigin = {
     vy?: number;
 };
 
+type LiveDockSnap = {
+    slotX: number;
+    slotY: number;
+    visualX: number;
+    visualY: number;
+};
+
+/**
+ * Standard React commit-phase boundary (renders zero extra DOM nodes).
+ * Invokes `onBeforeCommit` synchronously in `getSnapshotBeforeUpdate` right before
+ * React mutates the DOM whenever `layoutKey` changes, unifying live coordinate
+ * capture for drag preview, keyboard moves, async rollback, and external snapshots.
+ */
+export class LayoutSnapshotBoundary extends Component<{
+    layoutKey: string;
+    onBeforeCommit: () => void;
+    children: ReactNode;
+}> {
+    getSnapshotBeforeUpdate(prevProps: { layoutKey: string }) {
+        if (prevProps.layoutKey !== this.props.layoutKey) {
+            this.props.onBeforeCommit();
+        }
+        return null;
+    }
+
+    componentDidUpdate() {
+        // Required companion to getSnapshotBeforeUpdate.
+    }
+
+    render() {
+        return this.props.children;
+    }
+}
+
+export interface LauncherMotionHandle {
+    landing: RefObject<LandingOrigin | null>;
+    captureDockBeforeCommit: () => void;
+}
+
 export function useLauncherMotion(
     root: RefObject<HTMLElement | null>,
     reduceMotion: boolean,
     layoutKey: string,
-    skipDockFlip = false,
     resetKey = "",
-) {
+): LauncherMotionHandle {
     const positions = useRef(new Map<string, Position>());
+    const liveDockSnapshot = useRef(new Map<string, LiveDockSnap>());
     const landing = useRef<LandingOrigin | null>(null);
-    const wasSkippingDock = useRef(false);
     const previousResetKey = useRef(resetKey);
     const screenSize = useRef<{ width: number; height: number } | null>(null);
     const measureRef = useRef<
         (options: { animateChanges: boolean; forceReset: boolean }) => void
     >(() => {});
+
+    const captureDockBeforeCommit = () => {
+        const screen = root.current;
+        if (!screen) return;
+        const map = new Map<string, LiveDockSnap>();
+        for (const slot of screen.querySelectorAll<HTMLElement>(
+            '[data-drop-area="dock"] [data-launcher]',
+        )) {
+            const id = slot.dataset.launcher!;
+            const element = slot.firstElementChild as HTMLElement | null;
+            if (!element) continue;
+            const slotRect = slot.getBoundingClientRect();
+            const visRect = element.getBoundingClientRect();
+            if (slotRect.width <= 0 || visRect.width <= 0) continue;
+            map.set(id, {
+                slotX: slotRect.left + slotRect.width / 2,
+                slotY: slotRect.top,
+                visualX: visRect.left + visRect.width / 2,
+                visualY: visRect.top,
+            });
+        }
+        liveDockSnapshot.current = map;
+    };
 
     useLayoutEffect(() => {
         const screen = root.current;
@@ -39,9 +106,9 @@ export function useLauncherMotion(
         previousResetKey.current = resetKey;
         if (resetChanged) {
             landing.current = null;
+            liveDockSnapshot.current.clear();
         }
-        let justFinishedDockGap = wasSkippingDock.current && !skipDockFlip;
-        wasSkippingDock.current = skipDockFlip;
+
         const measure = ({
             animateChanges,
             forceReset,
@@ -54,6 +121,8 @@ export function useLauncherMotion(
                 !animateChanges ||
                 reduceMotion ||
                 matchMedia("(prefers-reduced-motion: reduce)").matches;
+            const freshSnap = liveDockSnapshot.current;
+            liveDockSnapshot.current = new Map();
 
             // Phase 1: batch all layout reads before writing any transforms.
             const slots: Array<{
@@ -93,21 +162,15 @@ export function useLauncherMotion(
                 seen.add(id);
             }
 
-            // Phase 2: write transforms/animations without forced synchronous layouts.
+            // Phase 2: apply FLIP / landing animations without interleaved layout reads.
             for (const item of slots) {
                 const { id, element, inDock, x, y, rectTop, buttonHeight } =
                     item;
                 const last = positions.current.get(id);
                 const from =
                     landing.current?.id === id ? landing.current : null;
-                if (
-                    !forceReset &&
-                    last?.element === element &&
-                    last.x === x &&
-                    last.y === y &&
-                    !from
-                )
-                    continue;
+                const fresh = inDock ? freshSnap.get(id) : undefined;
+
                 const offset = last?.animator.get();
                 if (last && last.element !== element) last.animator.destroy();
                 const animator =
@@ -116,25 +179,58 @@ export function useLauncherMotion(
                         : createAnimator(element);
                 positions.current.set(id, { x, y, element, animator });
                 if (from) landing.current = null;
-                // While Dock slots are smoothly expanding/collapsing their gap width—and on
-                // the settle commit right after that transition completes—keep Dock icons synced
-                // to their CSS flex coordinates instead of re-running FLIP from the old position.
-                if (
-                    !forceReset &&
-                    inDock &&
-                    (skipDockFlip || justFinishedDockGap) &&
-                    !from
-                ) {
-                    if (skipDockFlip) animator.set({ x: 0, y: 0 });
+
+                if (forceReset) {
+                    animator.stop();
+                    animator.set({ x: 0, y: 0 });
                     continue;
                 }
-                if (!reduced && (from || last)) {
-                    animator.set({
-                        x: from ? from.x - x : last!.x + (offset?.x ?? 0) - x,
-                        y: from
-                            ? from.y - rectTop - buttonHeight / 2
-                            : last!.y + (offset?.y ?? 0) - y,
-                    });
+
+                if (!animateChanges) {
+                    continue;
+                }
+
+                // Newly inserted Dock icon without pointer release (snapshot / keyboard):
+                // grow cleanly inside its elastic slot rather than flying from desktop coordinates.
+                if (inDock && !from && !fresh) {
+                    animator.stop();
+                    animator.set({ x: 0, y: 0 });
+                    continue;
+                }
+
+                // Existing Dock icon whose own slot coordinate didn't shift across a reorder
+                // stays locked to the shell's CSS width transition (leaving any in-flight spring intact).
+                if (
+                    inDock &&
+                    !from &&
+                    fresh &&
+                    Math.abs(fresh.slotX - x) < 0.75 &&
+                    Math.abs(fresh.slotY - rectTop) < 0.75
+                ) {
+                    continue;
+                }
+
+                const dx = from
+                    ? from.x - x
+                    : fresh
+                      ? fresh.visualX - x
+                      : last
+                        ? last.x + (offset?.x ?? 0) - x
+                        : 0;
+                const dy = from
+                    ? from.y - rectTop - buttonHeight / 2
+                    : fresh
+                      ? fresh.visualY - rectTop
+                      : last
+                        ? last.y + (offset?.y ?? 0) - y
+                        : 0;
+
+                if (!from && Math.abs(dx) < 0.75 && Math.abs(dy) < 0.75) {
+                    continue;
+                }
+
+                if (!reduced && (from || fresh || last)) {
+                    animator.set({ x: dx, y: dy });
                     const hasVelocity =
                         from &&
                         (Math.abs(from.vx ?? 0) > 1 ||
@@ -155,16 +251,17 @@ export function useLauncherMotion(
                     animator.set({ x: 0, y: 0 });
                 }
             }
+
             for (const [id, position] of positions.current) {
                 if (seen.has(id)) continue;
                 position.animator.destroy();
                 positions.current.delete(id);
             }
         };
+
         measureRef.current = measure;
         measure({ animateChanges: !resetChanged, forceReset: resetChanged });
-        justFinishedDockGap = false;
-    }, [root, layoutKey, reduceMotion, skipDockFlip, resetKey]);
+    }, [root, layoutKey, reduceMotion, resetKey]);
 
     useLayoutEffect(() => {
         const screen = root.current;
@@ -173,9 +270,6 @@ export function useLauncherMotion(
             width: screen.clientWidth,
             height: screen.clientHeight,
         };
-        // On window resize, update stored coordinates without springing icons behind the edge.
-        // Ignore the initial observation fired right after observe() when size has not changed,
-        // so active drag/drop FLIP springs are never cancelled.
         const observer = new ResizeObserver(() => {
             const width = screen.clientWidth;
             const height = screen.clientHeight;
@@ -196,11 +290,13 @@ export function useLauncherMotion(
 
     useLayoutEffect(
         () => () => {
-            for (const position of positions.current.values())
+            for (const position of positions.current.values()) {
                 position.animator.destroy();
+            }
             positions.current.clear();
         },
         [],
     );
-    return landing;
+
+    return { landing, captureDockBeforeCommit };
 }

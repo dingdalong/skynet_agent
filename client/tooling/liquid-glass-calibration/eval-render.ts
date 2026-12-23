@@ -1,12 +1,17 @@
 import {
     applyDockGlassOpticalUniforms,
+    buildDockGlassFragmentShader,
     DOCK_GLASS_ACTIVE_PARAMS,
-    DOCK_GLASS_FRAGMENT_SHADER,
-    DOCK_GLASS_SHADOW_PAD,
+    DOCK_GLASS_CANVAS_PAD,
     DOCK_GLASS_VERTEX_SHADER,
     resolveOpticalUniformLocations,
 } from "../../packages/workspace/src/dockLiquidGlass";
-import { CAL_R2_FRAGMENT_SHADER, V4_FRAGMENT_SHADER } from "./baselines";
+import {
+    CAL_R2_FRAGMENT_SHADER,
+    CAL_R3_1A_FRAGMENT_SHADER,
+    CAL_R3_1A_PAD,
+    V4_FRAGMENT_SHADER,
+} from "./baselines";
 
 const post = (name: string, payload: unknown) => {
     (
@@ -88,7 +93,7 @@ const LAYOUTS: Record<string, LayoutSpec> = {
     },
 };
 
-type EvalMode = "r3" | "r2" | "v4-light" | "v4-dark";
+type EvalMode = "s1" | "calr3-1a" | "r2" | "v4-light" | "v4-dark";
 
 interface SceneJob {
     out: string;
@@ -98,7 +103,7 @@ interface SceneJob {
 }
 
 const JOBS: SceneJob[] = [
-    // Optical charts: v4 + R2 + R3 (100% self-contained in a brand-new empty output directory)
+    // Optical charts: v4 + Cal-R2 + Cal-R3 (1A Historical) + S1 (Production Simplified)
     {
         out: "eval-v4-luminance-light.png",
         bg: "chart-luminance.png",
@@ -112,10 +117,16 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-luminance-light.png",
+        out: "eval-calr3-1a-luminance-light.png",
         bg: "chart-luminance.png",
         layout: "grid",
-        mode: "r3",
+        mode: "calr3-1a",
+    },
+    {
+        out: "eval-s1-luminance-light.png",
+        bg: "chart-luminance.png",
+        layout: "grid",
+        mode: "s1",
     },
     {
         out: "eval-r2-geometry-light.png",
@@ -124,10 +135,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-geometry-light.png",
+        out: "eval-s1-geometry-light.png",
         bg: "chart-geometry.png",
         layout: "grid",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-color-text-light.png",
@@ -136,10 +147,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-color-text-light.png",
+        out: "eval-s1-color-text-light.png",
         bg: "chart-color-text.png",
         layout: "grid",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-validation-light.png",
@@ -148,13 +159,19 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-validation-light.png",
+        out: "eval-calr3-1a-validation-light.png",
         bg: "chart-validation.png",
         layout: "val",
-        mode: "r3",
+        mode: "calr3-1a",
+    },
+    {
+        out: "eval-s1-validation-light.png",
+        bg: "chart-validation.png",
+        layout: "val",
+        mode: "s1",
     },
 
-    // All 6 real wallpapers (historical layout for exact R2 vs R3 vs Native comparison)
+    // All 6 real wallpapers (historical layout for exact Cal-R2 vs Cal-R3(1A) vs S1 vs Native comparison)
     {
         out: "eval-r2-real-forest-light.png",
         bg: "forest-light.webp",
@@ -162,10 +179,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-real-forest-light.png",
+        out: "eval-s1-real-forest-light.png",
         bg: "forest-light.webp",
         layout: "real",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-real-forest-dark.png",
@@ -174,10 +191,16 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-real-forest-dark.png",
+        out: "eval-calr3-1a-real-forest-dark.png",
         bg: "forest-dark.webp",
         layout: "real",
-        mode: "r3",
+        mode: "calr3-1a",
+    },
+    {
+        out: "eval-s1-real-forest-dark.png",
+        bg: "forest-dark.webp",
+        layout: "real",
+        mode: "s1",
     },
     {
         out: "eval-r2-real-coast-light.png",
@@ -186,10 +209,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-real-coast-light.png",
+        out: "eval-s1-real-coast-light.png",
         bg: "coast-light.webp",
         layout: "real",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-real-coast-dark.png",
@@ -198,10 +221,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-real-coast-dark.png",
+        out: "eval-s1-real-coast-dark.png",
         bg: "coast-dark.webp",
         layout: "real",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-real-dusk-light.png",
@@ -210,10 +233,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-real-dusk-light.png",
+        out: "eval-s1-real-dusk-light.png",
         bg: "dusk-light.webp",
         layout: "real",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-real-dusk-dark.png",
@@ -222,10 +245,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-real-dusk-dark.png",
+        out: "eval-s1-real-dusk-dark.png",
         bg: "dusk-dark.webp",
         layout: "real",
-        mode: "r3",
+        mode: "s1",
     },
 
     // Production exact wide (92/236/596pt) & narrow (92/228/296pt) geometries!
@@ -236,10 +259,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-prod-wide-forest-dark.png",
+        out: "eval-s1-prod-wide-forest-dark.png",
         bg: "forest-dark.webp",
         layout: "prod-wide",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-prod-wide-coast-light.png",
@@ -248,10 +271,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-prod-wide-coast-light.png",
+        out: "eval-s1-prod-wide-coast-light.png",
         bg: "coast-light.webp",
         layout: "prod-wide",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-prod-narrow-forest-dark.png",
@@ -260,10 +283,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-prod-narrow-forest-dark.png",
+        out: "eval-s1-prod-narrow-forest-dark.png",
         bg: "forest-dark.webp",
         layout: "prod-narrow",
-        mode: "r3",
+        mode: "s1",
     },
     {
         out: "eval-r2-prod-narrow-dusk-light.png",
@@ -272,10 +295,10 @@ const JOBS: SceneJob[] = [
         mode: "r2",
     },
     {
-        out: "eval-r3-prod-narrow-dusk-light.png",
+        out: "eval-s1-prod-narrow-dusk-light.png",
         bg: "dusk-light.webp",
         layout: "prod-narrow",
-        mode: "r3",
+        mode: "s1",
     },
 ];
 
@@ -309,7 +332,7 @@ function drawRoundedIcon(
 
 async function main() {
     const DPR = 2;
-    const PAD = DOCK_GLASS_SHADOW_PAD;
+    const PAD = DOCK_GLASS_CANVAS_PAD;
 
     const outCanvas = document.createElement("canvas");
     const glCanvas = document.createElement("canvas");
@@ -342,10 +365,13 @@ async function main() {
         return p;
     };
 
-    const progR3 = link(DOCK_GLASS_FRAGMENT_SHADER);
+    const progS1 = link(
+        buildDockGlassFragmentShader(DOCK_GLASS_ACTIVE_PARAMS, "uniforms"),
+    );
+    const progCalR3Historical = link(CAL_R3_1A_FRAGMENT_SHADER);
     const progR2 = link(CAL_R2_FRAGMENT_SHADER);
     const progV4 = link(V4_FRAGMENT_SHADER);
-    const optLocs = resolveOpticalUniformLocations(gl, progR3);
+    const optLocs = resolveOpticalUniformLocations(gl, progS1);
 
     const buf = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -354,7 +380,7 @@ async function main() {
         new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
         gl.STATIC_DRAW,
     );
-    for (const p of [progR3, progR2, progV4]) {
+    for (const p of [progS1, progCalR3Historical, progR2, progV4]) {
         gl.useProgram(p);
         const loc = gl.getAttribLocation(p, "a_pos");
         gl.enableVertexAttribArray(loc);
@@ -422,16 +448,24 @@ async function main() {
         const dst = imgData.data;
 
         const prog =
-            job.mode === "r3" ? progR3 : job.mode === "r2" ? progR2 : progV4;
+            job.mode === "s1"
+                ? progS1
+                : job.mode === "calr3-1a"
+                  ? progCalR3Historical
+                  : job.mode === "r2"
+                    ? progR2
+                    : progV4;
+        const jobPad =
+            job.mode === "s1" ? DOCK_GLASS_CANVAS_PAD : CAL_R3_1A_PAD;
         gl.useProgram(prog);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, tex);
 
         for (const pill of spec.pills) {
-            const cOrigX = pill.x - PAD;
-            const cOrigY = pill.y - PAD;
-            const cW = pill.w + PAD * 2;
-            const cH = pill.h + PAD * 2;
+            const cOrigX = pill.x - jobPad;
+            const cOrigY = pill.y - jobPad;
+            const cW = pill.w + jobPad * 2;
+            const cH = pill.h + jobPad * 2;
             const pxW = Math.round(cW * DPR);
             const pxH = Math.round(cH * DPR);
 
@@ -468,13 +502,13 @@ async function main() {
             const dprLoc = gl.getUniformLocation(prog, "u_dpr");
             if (dprLoc) gl.uniform1f(dprLoc, DPR);
 
-            if (job.mode === "r3") {
+            if (job.mode === "s1") {
                 applyDockGlassOpticalUniforms(
                     gl,
                     optLocs,
                     DOCK_GLASS_ACTIVE_PARAMS,
                 );
-            } else if (job.mode !== "r2") {
+            } else if (job.mode === "v4-light" || job.mode === "v4-dark") {
                 gl.uniform1f(
                     gl.getUniformLocation(prog, "u_dark"),
                     job.mode === "v4-dark" ? 1.0 : 0.0,
@@ -551,12 +585,13 @@ async function main() {
         post("log", `[EVAL] Rendered ${job.out}`);
     }
 
-    // Also render visual 6-step sub-pixel sweep strip (0.0, 0.2, 0.4, 0.6, 0.8, 1.0pt vertical shift over forest-dark + checkerboard!)
+    // Also render visual 6-step sub-pixel sweep strip (0.0..1.0pt vertical shift):
+    // Row 0 = Cal-R2, Row 1 = Cal-R3 (1A Historical, 28pt pad), Row 2 = S1 (Production Simplified, 2pt pad)
     const sweepSteps = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
     const stripW = 240; // logical pt per tile
     const stripH = 112;
     const outW = stripW * sweepSteps.length * DPR;
-    const outH = stripH * 2 * DPR; // Row 0 = Cal-R2, Row 1 = Cal-R3
+    const outH = stripH * 3 * DPR;
     outCanvas.width = outW;
     outCanvas.height = outH;
     const sctx = outCanvas.getContext("2d", { willReadFrequently: true })!;
@@ -580,9 +615,17 @@ async function main() {
     );
     const fdFull = fdCtx.getImageData(0, 0, 1280 * DPR, 800 * DPR);
 
-    for (let rowIdx = 0; rowIdx < 2; rowIdx++) {
-        const mode: EvalMode = rowIdx === 0 ? "r2" : "r3";
-        const prog = mode === "r3" ? progR3 : progR2;
+    const sweepRows: Array<{
+        mode: EvalMode;
+        prog: WebGLProgram;
+        pad: number;
+    }> = [
+        { mode: "r2", prog: progR2, pad: CAL_R3_1A_PAD },
+        { mode: "calr3-1a", prog: progCalR3Historical, pad: CAL_R3_1A_PAD },
+        { mode: "s1", prog: progS1, pad: DOCK_GLASS_CANVAS_PAD },
+    ];
+    for (let rowIdx = 0; rowIdx < sweepRows.length; rowIdx++) {
+        const { mode, prog, pad: rowPad } = sweepRows[rowIdx];
         gl.useProgram(prog);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, fdTex);
@@ -594,10 +637,10 @@ async function main() {
             const pillW = 236;
             const pillH = 92;
             // Fixed integer canvas origin -> genuine sub-pixel phase shift relative to physical Retina grid!
-            const cOrigX = pillX - PAD;
-            const cOrigY = baseY - PAD;
-            const cW = pillW + PAD * 2;
-            const cH = pillH + PAD * 2;
+            const cOrigX = pillX - rowPad;
+            const cOrigY = baseY - rowPad;
+            const cW = pillW + rowPad * 2;
+            const cH = pillH + rowPad * 2;
             const pxW = Math.round(cW * DPR);
             const pxH = Math.round(cH * DPR);
 
@@ -629,7 +672,7 @@ async function main() {
             gl.uniform1f(gl.getUniformLocation(prog, "u_radius"), 28);
             const dprLoc = gl.getUniformLocation(prog, "u_dpr");
             if (dprLoc) gl.uniform1f(dprLoc, DPR);
-            if (mode === "r3")
+            if (mode === "s1")
                 applyDockGlassOpticalUniforms(
                     gl,
                     optLocs,

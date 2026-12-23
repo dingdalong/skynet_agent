@@ -351,6 +351,365 @@ export async function verifyWorkspace(page) {
     assert.equal(desktopInteraction.contextBlocked, true);
     assert.equal(desktopInteraction.dragBlocked, true);
 
+    // Real Chromium pointer + keyboard Dock interaction regression suite:
+    // drag-out, Escape cancel while focused on BODY, release outside viewport,
+    // first/middle/last insertion, internal reorder, Alt+Arrow focus restore,
+    // zero button overlap / glass overflow during expansion, and Escape non-conflict.
+    const dockOrder = () =>
+        page.evaluate(() =>
+            Array.from(
+                document.querySelectorAll(
+                    '[data-drop-area="dock"] [data-launcher]',
+                ),
+                (el) => el.getAttribute("data-launcher"),
+            ),
+        );
+    const desktopOrder = () =>
+        page.evaluate(() =>
+            Array.from(
+                document.querySelectorAll(
+                    '[data-drop-area="desktop"] [data-launcher]',
+                ),
+                (el) => el.getAttribute("data-launcher"),
+            ),
+        );
+    const centerOf = async (selector) => {
+        const box = await page.locator(selector).first().boundingBox();
+        assert(box, `expected bounding box for ${selector}`);
+        return {
+            x: box.x + box.width / 2,
+            y: box.y + box.height / 2,
+            box,
+        };
+    };
+
+    await page.locator('[data-launcher="settings"]').first().waitFor();
+    const initialDock = await dockOrder();
+    if (initialDock.includes("settings")) {
+        // Real mouse drag-out: Dock 'settings' -> Desktop so desktop->Dock tests have a desktop icon
+        const settingsInDock = await centerOf(
+            '[data-drop-area="dock"] [data-launcher="settings"] [data-launcher-button]',
+        );
+        const desktopBox = await centerOf('[data-drop-area="desktop"]');
+        await page.mouse.move(settingsInDock.x, settingsInDock.y);
+        await page.mouse.down();
+        await page.mouse.move(settingsInDock.x, settingsInDock.y - 24, {
+            steps: 4,
+        });
+        await page.mouse.move(desktopBox.x, desktopBox.box.y + 120, {
+            steps: 10,
+        });
+        await page.mouse.up();
+        await page.waitForFunction(
+            () =>
+                document.querySelector(
+                    '[data-drop-area="desktop"] [data-launcher="settings"]',
+                ) !== null,
+        );
+        await page.waitForTimeout(380);
+    } else if (initialDock.length < 2) {
+        // Empty Dock (0 -> 1 -> 2): real mouse drag 'agent' and 'app-center' from Desktop into Dock
+        const dockDropBox = await centerOf('[data-drop-area="dock"]');
+        for (const appId of ["agent", "app-center"]) {
+            if ((await dockOrder()).includes(appId)) continue;
+            const src = await centerOf(
+                `[data-drop-area="desktop"] [data-launcher="${appId}"] [data-launcher-button]`,
+            );
+            await page.mouse.move(src.x, src.y);
+            await page.mouse.down();
+            await page.mouse.move(src.x, src.y + 24, { steps: 4 });
+            await page.mouse.move(dockDropBox.x + 20, dockDropBox.y, {
+                steps: 10,
+            });
+            await page.mouse.up();
+            await page.waitForFunction(
+                (id) =>
+                    document.querySelector(
+                        `[data-drop-area="dock"] [data-launcher="${id}"]`,
+                    ) !== null,
+                appId,
+            );
+            await page.waitForTimeout(360);
+        }
+    }
+    assert.deepEqual(await dockOrder(), ["agent", "app-center"]);
+    assert((await desktopOrder()).includes("settings"));
+
+    // 1b. Pre-threshold (<8px) mouse press + Escape cancel must suppress the subsequent click (no 'open'),
+    //     while subsequent keyboard activation and normal single-click still open cleanly.
+    const settingsPreEsc = await centerOf(
+        '[data-drop-area="desktop"] [data-launcher="settings"] [data-launcher-button]',
+    );
+    await page.mouse.move(settingsPreEsc.x, settingsPreEsc.y);
+    await page.mouse.down();
+    await page.mouse.move(settingsPreEsc.x + 3, settingsPreEsc.y + 2);
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    await page.waitForTimeout(240);
+    assert.equal(
+        await page.locator('iframe[title="设置"]').isVisible(),
+        false,
+        "pre-threshold Escape cancel must not open the launcher on mouseup",
+    );
+    assert(
+        await page
+            .locator('[data-drop-area="desktop"] [data-launcher="settings"]')
+            .isVisible(),
+        "desktop should stay visible after pre-threshold Escape cancel",
+    );
+
+    // Pre-threshold Escape + release outside button -> next normal click still opens cleanly
+    await page.mouse.move(settingsPreEsc.x, settingsPreEsc.y);
+    await page.mouse.down();
+    await page.keyboard.press("Escape");
+    await page.mouse.move(settingsPreEsc.x + 120, settingsPreEsc.y + 120);
+    await page.mouse.up();
+    await page.waitForTimeout(120);
+    await page.mouse.click(settingsPreEsc.x, settingsPreEsc.y);
+    await page.locator('iframe[title="设置"]').waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "返回桌面", exact: true }).click();
+    await page
+        .locator('[data-drop-area="desktop"] [data-launcher="settings"]')
+        .waitFor();
+
+    // Keyboard activation (Enter) still opens cleanly
+    await page
+        .locator(
+            '[data-drop-area="desktop"] [data-launcher="settings"] [data-launcher-button]',
+        )
+        .focus();
+    await page.keyboard.press("Enter");
+    await page.locator('iframe[title="设置"]').waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "返回桌面", exact: true }).click();
+    await page
+        .locator('[data-drop-area="desktop"] [data-launcher="settings"]')
+        .waitFor();
+
+    // 1c. Real mouse drag-in aimed near an existing Dock icon's center (and sliding across it)
+    //     must smoothly animate Dock width across multiple intermediate frames (never instant-snap 164->236).
+    const settingsDragSmooth = await centerOf(
+        '[data-drop-area="desktop"] [data-launcher="settings"] [data-launcher-button]',
+    );
+    const agentInDock2 = await centerOf(
+        '[data-drop-area="dock"] [data-launcher="agent"] [data-launcher-button]',
+    );
+    const appCenterInDock2 = await centerOf(
+        '[data-drop-area="dock"] [data-launcher="app-center"] [data-launcher-button]',
+    );
+    const baseDockW = (await centerOf('[data-drop-area="dock"]')).box.width;
+    await page.mouse.move(settingsDragSmooth.x, settingsDragSmooth.y);
+    await page.mouse.down();
+    await page.mouse.move(settingsDragSmooth.x, settingsDragSmooth.y + 24, {
+        steps: 4,
+    });
+    await page.evaluate(() => {
+        const samples = [];
+        let stop = false;
+        window.__dockDragInSamples = samples;
+        window.__stopDockDragInSamples = () => {
+            stop = true;
+        };
+        const tick = () => {
+            const dock = document.querySelector('[data-drop-area="dock"]');
+            if (dock) {
+                samples.push({
+                    t: performance.now(),
+                    w: +dock.getBoundingClientRect().width.toFixed(2),
+                });
+            }
+            if (!stop) requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+    });
+    // Aim 6px left of Agent's center (the former ±15px ping-pong zone), pause 50ms, then slide diagonally past Agent!
+    await page.mouse.move(agentInDock2.x - 6, agentInDock2.y, { steps: 6 });
+    await page.waitForTimeout(55);
+    await page.mouse.move(appCenterInDock2.x + 8, appCenterInDock2.y, {
+        steps: 6,
+    });
+    await page.waitForTimeout(360);
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    await page.waitForTimeout(380);
+    const dragInWidths = await page.evaluate(() => {
+        window.__stopDockDragInSamples?.();
+        return (window.__dockDragInSamples ?? []).map((s) => s.w);
+    });
+    const maxObservedW = Math.max(...dragInWidths);
+    const intermediateDragWidths = dragInWidths.filter(
+        (w) => w > baseDockW + 3 && w < baseDockW + 69,
+    );
+    assert(
+        maxObservedW > baseDockW + 65,
+        `expected Dock to expand during drag-in (base=${baseDockW}, max=${maxObservedW})`,
+    );
+    assert(
+        intermediateDragWidths.length >= 4,
+        `expected smooth multi-frame Dock expansion on drag-in near icon center & diagonal sweep, got ${intermediateDragWidths.length} intermediate frames: ${JSON.stringify(dragInWidths.slice(0, 30))}`,
+    );
+
+    // 2. Real mouse drag Desktop 'settings' into Dock -> press Escape while mouse held down (focus on BODY!) -> release mouse -> ZERO layout commit!
+    const settingsOnDesktop = await centerOf(
+        '[data-drop-area="desktop"] [data-launcher="settings"] [data-launcher-button]',
+    );
+    const dockTarget = await centerOf('[data-drop-area="dock"]');
+    await page.mouse.move(settingsOnDesktop.x, settingsOnDesktop.y);
+    await page.mouse.down();
+    await page.mouse.move(settingsOnDesktop.x, settingsOnDesktop.y + 24, {
+        steps: 4,
+    });
+    await page.mouse.move(dockTarget.x + 40, dockTarget.y, { steps: 10 });
+    await page.locator("[data-drag-preview]").waitFor({ state: "visible" });
+    await page.evaluate(() => {
+        if (
+            document.activeElement &&
+            document.activeElement !== document.body
+        ) {
+            document.activeElement.blur();
+        }
+    });
+    assert.equal(
+        await page.evaluate(() => document.activeElement?.tagName),
+        "BODY",
+    );
+    await page.keyboard.press("Escape");
+    await page.locator("[data-drag-preview]").waitFor({ state: "hidden" });
+    await page.waitForTimeout(160);
+    // Still holding mouse button above Dock, now release -> must NOT dock!
+    await page.mouse.up();
+    await page.waitForTimeout(380);
+    assert.deepEqual(await dockOrder(), ["agent", "app-center"]);
+    assert((await desktopOrder()).includes("settings"));
+
+    // 3. Release outside viewport cancels cleanly without committing
+    const settingsDesktop2 = await centerOf(
+        '[data-drop-area="desktop"] [data-launcher="settings"] [data-launcher-button]',
+    );
+    await page.mouse.move(settingsDesktop2.x, settingsDesktop2.y);
+    await page.mouse.down();
+    await page.mouse.move(settingsDesktop2.x, settingsDesktop2.y + 24, {
+        steps: 4,
+    });
+    await page.mouse.move(dockTarget.x, dockTarget.y, { steps: 8 });
+    await page.locator("[data-drag-preview]").waitFor({ state: "visible" });
+    await page.mouse.move(-20, -20, { steps: 6 });
+    await page.mouse.up();
+    await page.locator("[data-drag-preview]").waitFor({ state: "hidden" });
+    await page.waitForTimeout(380);
+    assert.deepEqual(await dockOrder(), ["agent", "app-center"]);
+
+    // 4. Keyboard Alt+ArrowDown (dock 'settings') with focus preservation + zero overlap & zero glass overflow across ALL visible buttons
+    const settingsBtnDesktop = page
+        .locator(
+            '[data-drop-area="desktop"] [data-launcher="settings"] [data-launcher-button]',
+        )
+        .first();
+    await settingsBtnDesktop.focus();
+    const keyboardExpandBounds = await page.evaluate(async () => {
+        const samples = [];
+        const t0 = performance.now();
+        const active = document.activeElement;
+        active.dispatchEvent(
+            new KeyboardEvent("keydown", {
+                key: "ArrowDown",
+                altKey: true,
+                bubbles: true,
+                cancelable: true,
+            }),
+        );
+        await new Promise((resolve) => {
+            const tick = () => {
+                const dock = document.querySelector('[data-drop-area="dock"]');
+                if (dock) {
+                    const dr = dock.getBoundingClientRect();
+                    const btns = Array.from(
+                        dock.querySelectorAll("[data-launcher-button]"),
+                    )
+                        .map((el) => ({
+                            r: el.getBoundingClientRect(),
+                            op: parseFloat(getComputedStyle(el).opacity),
+                        }))
+                        .filter((b) => b.r.width > 0.2 && b.op > 0.01)
+                        .sort((a, b) => a.r.left - b.r.left);
+                    let overlap = 0;
+                    let overflow = 0;
+                    for (let i = 0; i < btns.length; i++) {
+                        overflow = Math.max(
+                            overflow,
+                            dr.left - btns[i].r.left,
+                            btns[i].r.right - dr.right,
+                        );
+                        if (i > 0) {
+                            overlap = Math.max(
+                                overlap,
+                                btns[i - 1].r.right - btns[i].r.left,
+                            );
+                        }
+                    }
+                    samples.push({ overlap, overflow });
+                }
+                if (performance.now() - t0 < 380) requestAnimationFrame(tick);
+                else resolve();
+            };
+            requestAnimationFrame(tick);
+        });
+        return {
+            maxOverlap: Math.max(0, ...samples.map((s) => s.overlap)),
+            maxOverflow: Math.max(0, ...samples.map((s) => s.overflow)),
+            focusedLauncher:
+                document.activeElement
+                    ?.closest("[data-launcher]")
+                    ?.getAttribute("data-launcher") ?? null,
+        };
+    });
+    assert(
+        keyboardExpandBounds.maxOverlap <= 0.5,
+        `expected <=0.5pt overlap during Dock expand, got ${keyboardExpandBounds.maxOverlap}`,
+    );
+    assert(
+        keyboardExpandBounds.maxOverflow <= 0.5,
+        `expected <=0.5pt glass overflow during Dock expand, got ${keyboardExpandBounds.maxOverflow}`,
+    );
+    assert.equal(keyboardExpandBounds.focusedLauncher, "settings");
+    assert.deepEqual(await dockOrder(), ["agent", "app-center", "settings"]);
+
+    // 5. Real mouse internal Dock reorder (settings -> first slot, then drag-out back -> desktop)
+    const settingsDockRe = await centerOf(
+        '[data-drop-area="dock"] [data-launcher="settings"] [data-launcher-button]',
+    );
+    const agentDockRe = await centerOf(
+        '[data-drop-area="dock"] [data-launcher="agent"] [data-launcher-button]',
+    );
+    await page.mouse.move(settingsDockRe.x, settingsDockRe.y);
+    await page.mouse.down();
+    await page.mouse.move(agentDockRe.x - 16, agentDockRe.y, { steps: 10 });
+    await page.mouse.up();
+    await page.waitForTimeout(380);
+    assert.deepEqual(await dockOrder(), ["settings", "agent", "app-center"]);
+
+    const desktopDropBox = await centerOf('[data-drop-area="desktop"]');
+    const settingsDragOut = await centerOf(
+        '[data-drop-area="dock"] [data-launcher="settings"] [data-launcher-button]',
+    );
+    await page.mouse.move(settingsDragOut.x, settingsDragOut.y);
+    await page.mouse.down();
+    await page.mouse.move(settingsDragOut.x, settingsDragOut.y - 24, {
+        steps: 4,
+    });
+    await page.mouse.move(desktopDropBox.x, desktopDropBox.box.y + 120, {
+        steps: 10,
+    });
+    await page.mouse.up();
+    await page.waitForTimeout(380);
+    assert.deepEqual(await dockOrder(), ["agent", "app-center"]);
+    assert((await desktopOrder()).includes("settings"));
+
+    // 6. Escape non-conflict: when NOT dragging, Command Palette still closes on Escape cleanly
+    await page.keyboard.press("Control+k");
+    await paletteDialog.waitFor();
+    await page.keyboard.press("Escape");
+    await palette.waitFor({ state: "hidden" });
+
     await page.getByRole("button", { name: "应用中心", exact: true }).click();
     const center = page.frameLocator('iframe[title="应用中心"]');
     await waitOrSurfaceError(

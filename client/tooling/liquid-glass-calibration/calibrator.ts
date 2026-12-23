@@ -1,13 +1,19 @@
 import {
     applyDockGlassOpticalUniforms,
-    DOCK_GLASS_FRAGMENT_SHADER,
-    DOCK_GLASS_INITIAL_PARAMS,
-    DOCK_GLASS_SHADOW_PAD,
+    buildDockGlassFragmentShader,
+    DOCK_GLASS_ACTIVE_PARAMS,
+    DOCK_GLASS_CANVAS_PAD,
     DOCK_GLASS_VERTEX_SHADER,
     resolveOpticalUniformLocations,
     type DockGlassOpticalParams,
 } from "../../packages/workspace/src/dockLiquidGlass";
-import { CAL_R2_FRAGMENT_SHADER, V4_FRAGMENT_SHADER } from "./baselines";
+import {
+    CAL_R2_FRAGMENT_SHADER,
+    CAL_R3_1A_FRAGMENT_SHADER,
+    CAL_R3_1A_PAD,
+    DOCK_GLASS_CALIBRATION_SEED,
+    V4_FRAGMENT_SHADER,
+} from "./baselines";
 
 const post = (msg: string) => {
     try {
@@ -232,7 +238,12 @@ const PILLS: PillSpec[] = [
 ];
 
 const EVAL_DPR = 2;
-const PAD = DOCK_GLASS_SHADOW_PAD;
+const EVAL_PAD = CAL_R3_1A_PAD; // 28pt evaluation window covers both 28pt historical baselines and 2pt S1
+const S1_PAD = DOCK_GLASS_CANVAS_PAD;
+
+function padForMode(mode: RenderMode): number {
+    return mode === "s1" ? S1_PAD : CAL_R3_1A_PAD;
+}
 
 function loadImage(url: string): Promise<HTMLImageElement> {
     return new Promise((resolve, reject) => {
@@ -316,10 +327,10 @@ function buildPillTarget(
     rawImg: ImageData,
     nativeImg: ImageData,
 ): PillTarget {
-    const canvasOriginX = spec.x - PAD;
-    const canvasOriginY = spec.y - PAD;
-    const canvasW = spec.w + PAD * 2;
-    const canvasH = spec.h + PAD * 2;
+    const canvasOriginX = spec.x - EVAL_PAD;
+    const canvasOriginY = spec.y - EVAL_PAD;
+    const canvasW = spec.w + EVAL_PAD * 2;
+    const canvasH = spec.h + EVAL_PAD * 2;
     const pxW = Math.round(canvasW * EVAL_DPR);
     const pxH = Math.round(canvasH * EVAL_DPR);
     const rawCrop = cropRGBA(
@@ -338,8 +349,8 @@ function buildPillTarget(
     );
     const regions = new Uint8Array(pxW * pxH);
 
-    const cx = spec.w * 0.5 + PAD;
-    const cy = spec.h * 0.5 + PAD;
+    const cx = spec.w * 0.5 + EVAL_PAD;
+    const cy = spec.h * 0.5 + EVAL_PAD;
     const hx = spec.w * 0.5;
     const hy = spec.h * 0.5;
 
@@ -405,12 +416,13 @@ function buildPillTarget(
     };
 }
 
-type RenderMode = "main" | "r2" | "v4-light" | "v4-dark";
+type RenderMode = "s1" | "calr3-1a" | "r2" | "v4-light" | "v4-dark";
 
 class CalibratorGL {
     canvas: HTMLCanvasElement;
     gl: WebGLRenderingContext;
-    progMain: WebGLProgram;
+    progS1: WebGLProgram;
+    progCalR3Historical: WebGLProgram;
     progR2: WebGLProgram;
     progV4: WebGLProgram;
     optLocs: ReturnType<typeof resolveOpticalUniformLocations>;
@@ -456,10 +468,13 @@ class CalibratorGL {
             }
             return p;
         };
-        this.progMain = link(DOCK_GLASS_FRAGMENT_SHADER);
+        this.progS1 = link(
+            buildDockGlassFragmentShader(DOCK_GLASS_ACTIVE_PARAMS, "uniforms"),
+        );
+        this.progCalR3Historical = link(CAL_R3_1A_FRAGMENT_SHADER);
         this.progR2 = link(CAL_R2_FRAGMENT_SHADER);
         this.progV4 = link(V4_FRAGMENT_SHADER);
-        this.optLocs = resolveOpticalUniformLocations(gl, this.progMain);
+        this.optLocs = resolveOpticalUniformLocations(gl, this.progS1);
 
         const buf = gl.createBuffer()!;
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -468,7 +483,12 @@ class CalibratorGL {
             new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
             gl.STATIC_DRAW,
         );
-        for (const p of [this.progMain, this.progR2, this.progV4]) {
+        for (const p of [
+            this.progS1,
+            this.progCalR3Historical,
+            this.progR2,
+            this.progV4,
+        ]) {
             gl.useProgram(p);
             const loc = gl.getAttribLocation(p, "a_pos");
             gl.enableVertexAttribArray(loc);
@@ -522,21 +542,24 @@ class CalibratorGL {
         params?: DockGlassOpticalParams,
         dpr = 2,
         fixedCanvasOrigin?: [number, number],
-    ): { buf: Uint8Array; pxW: number; pxH: number } {
+    ): { buf: Uint8Array; pxW: number; pxH: number; pad: number } {
         const gl = this.gl;
-        const cOrigX = fixedCanvasOrigin ? fixedCanvasOrigin[0] : pillX - PAD;
-        const cOrigY = fixedCanvasOrigin ? fixedCanvasOrigin[1] : pillY - PAD;
-        const cW = pillW + PAD * 2;
-        const cH = pillH + PAD * 2;
+        const pad = padForMode(mode);
+        const cOrigX = fixedCanvasOrigin ? fixedCanvasOrigin[0] : pillX - pad;
+        const cOrigY = fixedCanvasOrigin ? fixedCanvasOrigin[1] : pillY - pad;
+        const cW = pillW + pad * 2;
+        const cH = pillH + pad * 2;
         const pxW = Math.round(cW * dpr);
         const pxH = Math.round(cH * dpr);
 
         const prog =
-            mode === "main"
-                ? this.progMain
-                : mode === "r2"
-                  ? this.progR2
-                  : this.progV4;
+            mode === "s1"
+                ? this.progS1
+                : mode === "calr3-1a"
+                  ? this.progCalR3Historical
+                  : mode === "r2"
+                    ? this.progR2
+                    : this.progV4;
         const locs = this.baseLocs.get(prog)!;
         gl.useProgram(prog);
         const texEntry = this.textures[chart];
@@ -557,7 +580,7 @@ class CalibratorGL {
         gl.uniform1f(locs.u_radius, radius);
         if (locs.u_dpr) gl.uniform1f(locs.u_dpr, dpr);
 
-        if (mode === "main" && params) {
+        if (mode === "s1" && params) {
             applyDockGlassOpticalUniforms(gl, this.optLocs, params);
         } else if (locs.u_dark) {
             gl.uniform1f(locs.u_dark, mode === "v4-dark" ? 1.0 : 0.0);
@@ -568,7 +591,7 @@ class CalibratorGL {
         if (this.readBuf.length < needed) this.readBuf = new Uint8Array(needed);
         const view = this.readBuf.subarray(0, needed);
         gl.readPixels(0, 0, pxW, pxH, gl.RGBA, gl.UNSIGNED_BYTE, view);
-        return { buf: view, pxW, pxH };
+        return { buf: view, pxW, pxH, pad };
     }
 
     evaluatePill(
@@ -581,8 +604,9 @@ class CalibratorGL {
         const dpr = halfRes ? 1 : 2;
         const {
             buf: glBuf,
-            pxW,
-            pxH,
+            pxW: glPxW,
+            pxH: glPxH,
+            pad,
         } = this.renderRect(
             target.spec.chart,
             target.spec.x,
@@ -594,26 +618,37 @@ class CalibratorGL {
             params,
             dpr,
         );
+        const tPxW = halfRes ? target.pxW1x : target.pxW;
+        const tPxH = halfRes ? target.pxH1x : target.pxH;
         const rawCrop = halfRes ? target.rawCrop1x : target.rawCrop;
         const nativeCrop = halfRes ? target.nativeCrop1x : target.nativeCrop;
         const regions = halfRes ? target.regions1x : target.regions;
+        const padDeltaPx = Math.round((EVAL_PAD - pad) * dpr);
         const sums = new Float64Array(7);
         const cnts = new Int32Array(7);
 
-        for (let y = 0; y < pxH; y++) {
-            const glRow = (pxH - 1 - y) * pxW * 4;
-            const topRow = y * pxW * 4;
-            const regRow = y * pxW;
-            for (let x = 0; x < pxW; x += xStride) {
+        for (let y = 0; y < tPxH; y++) {
+            const topRow = y * tPxW * 4;
+            const regRow = y * tPxW;
+            const gy = y - padDeltaPx;
+            const inGlY = gy >= 0 && gy < glPxH;
+            const glRow = inGlY ? (glPxH - 1 - gy) * glPxW * 4 : -1;
+            for (let x = 0; x < tPxW; x += xStride) {
                 const reg = regions[regRow + x];
                 if (reg === REG_OUT) continue;
-                const gi = glRow + x * 4;
                 const ti = topRow + x * 4;
-                const a = glBuf[gi + 3] * (1 / 255);
-                const invA = 1 - a;
-                const r = glBuf[gi] + rawCrop[ti] * invA;
-                const g = glBuf[gi + 1] + rawCrop[ti + 1] * invA;
-                const b = glBuf[gi + 2] + rawCrop[ti + 2] * invA;
+                const gx = x - padDeltaPx;
+                let r = rawCrop[ti];
+                let g = rawCrop[ti + 1];
+                let b = rawCrop[ti + 2];
+                if (inGlY && gx >= 0 && gx < glPxW) {
+                    const gi = glRow + gx * 4;
+                    const a = glBuf[gi + 3] * (1 / 255);
+                    const invA = 1 - a;
+                    r = glBuf[gi] + r * invA;
+                    g = glBuf[gi + 1] + g * invA;
+                    b = glBuf[gi + 2] + b * invA;
+                }
                 const err =
                     (Math.abs(r - nativeCrop[ti]) +
                         Math.abs(g - nativeCrop[ti + 1]) +
@@ -692,15 +727,12 @@ function avgMAE(list: DecomposedMAE[]): DecomposedMAE {
 }
 
 const BOUNDS: Record<keyof DockGlassOpticalParams, [number, number, number]> = {
-    cornerExp: [2.0, 2.8, 0.12],
     bevelW: [13.0, 24.0, 2.0],
     refractA: [0.0, 34.0, 4.0],
     refractExpA: [1.2, 4.5, 0.35],
     refractB: [0.0, 48.0, 5.0],
     refractExpB: [2.8, 10.5, 0.7],
     cornerRefractScale: [0.35, 1.25, 0.12],
-    dispStrength: [0.0, 0.8, 0.12],
-    dispExp: [1.5, 6.0, 0.5],
     blurCore: [2.0, 7.5, 0.6],
     blurRimRatio: [0.15, 0.9, 0.12],
     blurGaussK: [1.5, 14.0, 1.4],
@@ -718,19 +750,11 @@ const BOUNDS: Record<keyof DockGlassOpticalParams, [number, number, number]> = {
     rimWidth: [0.22, 2.2, 0.18],
     rimTop: [0.1, 1.1, 0.1],
     rimBot: [0.1, 1.1, 0.1],
-    rimFlank: [0.0, 0.4, 0.05],
     rimDiag: [0.0, 0.6, 0.08],
     rimLumMin: [0.4, 1.5, 0.14],
     rimLumMax: [0.5, 1.8, 0.14],
-    rimColorMix: [0.0, 0.8, 0.15],
     sheenWidth: [0.8, 6.0, 0.6],
     sheenAmt: [0.0, 0.32, 0.04],
-    outerDark: [0.0, 0.25, 0.03],
-    wallDark: [0.0, 0.15, 0.025],
-    shadowSoft: [0.0, 0.2, 0.025],
-    shadowTight: [0.0, 0.15, 0.025],
-    shadowDecay: [0.05, 0.35, 0.04],
-    shadowYOffset: [0.0, 8.0, 1.5],
 };
 
 function optimizeGroup(
@@ -782,7 +806,7 @@ function optimizeGroup(
 function measureSubpixelStability(
     glCal: CalibratorGL,
     rawLum: ImageData,
-    mode: "r2" | "main",
+    mode: "r2" | "calr3-1a" | "s1",
     params?: DockGlassOpticalParams,
 ) {
     // 236x92 (production wide 3-slot) over uniform #808080 mid-gray band (x=522..758, y=150..242)
@@ -791,7 +815,8 @@ function measureSubpixelStability(
     const baseY = 150;
     const pillW = 236;
     const pillH = 92;
-    const fixedOrigin: [number, number] = [pillX - PAD, baseY - PAD];
+    const pad = padForMode(mode);
+    const fixedOrigin: [number, number] = [pillX - pad, baseY - pad];
     const rimEnergies: number[] = [];
     const peakBrights: number[] = [];
     for (let step = 0; step <= 10; step++) {
@@ -809,8 +834,8 @@ function measureSubpixelStability(
             fixedOrigin,
         );
         const cxPx = Math.floor(pxW * 0.5);
-        const topStartPx = Math.floor((PAD - 2) * 2);
-        const topEndPx = Math.floor((PAD + 7) * 2);
+        const topStartPx = Math.max(0, Math.floor((pad - 2) * 2));
+        const topEndPx = Math.min(pxH - 1, Math.floor((pad + 7) * 2));
         let energy = 0;
         let peak = 0;
         for (let py = topStartPx; py <= topEndPx; py++) {
@@ -852,7 +877,7 @@ function measureSubpixelStability(
 
 async function main() {
     post(
-        "[CAL-R3] Loading sRGB charts & normalized macOS 27 native captures...",
+        "[CAL-S1] Loading sRGB charts & normalized macOS 27 native captures (evaluating v4, Cal-R2, 1A Historical Cal-R3, and Production S1)...",
     );
     const chartNames: (
         "luminance" | "geometry" | "color-text" | "validation"
@@ -907,11 +932,27 @@ async function main() {
     const calR2Val = avgMAE(
         valTargets.map((t) => glCal.evaluatePill(t, "r2", undefined, false, 1)),
     );
-    post(`[BASE] Cal-R2 TRAIN: ${JSON.stringify(calR2Train)}`);
-    post(`[BASE] Cal-R2 VAL:   ${JSON.stringify(calR2Val)}`);
+    const calR3HistoricalTrain = avgMAE(
+        trainTargets.map((t) =>
+            glCal.evaluatePill(t, "calr3-1a", undefined, false, 1),
+        ),
+    );
+    const calR3HistoricalVal = avgMAE(
+        valTargets.map((t) =>
+            glCal.evaluatePill(t, "calr3-1a", undefined, false, 1),
+        ),
+    );
+    post(`[BASE] Cal-R2 TRAIN:           ${JSON.stringify(calR2Train)}`);
+    post(`[BASE] Cal-R2 VAL:             ${JSON.stringify(calR2Val)}`);
+    post(
+        `[BASE] Cal-R3 (1A Hist) TRAIN: ${JSON.stringify(calR3HistoricalTrain)}`,
+    );
+    post(
+        `[BASE] Cal-R3 (1A Hist) VAL:   ${JSON.stringify(calR3HistoricalVal)}`,
+    );
 
-    // 2. 5-Stage R3 Optimization (Stages 1-3 at 1x, Stages 4-5 at FULL 2x Retina!)
-    const params: DockGlassOpticalParams = { ...DOCK_GLASS_INITIAL_PARAMS };
+    // 2. 5-Stage S1 Optimization (Stages 1-3 at 1x, Stages 4-5 at FULL 2x Retina!)
+    const params: DockGlassOpticalParams = { ...DOCK_GLASS_CALIBRATION_SEED };
     const tStart = performance.now();
 
     // Stage 1: Tone & Color (core)
@@ -933,7 +974,7 @@ async function main() {
         ],
         (p) => {
             const r = tonePills.map((t) =>
-                glCal.evaluatePill(t, "main", p, true, 1),
+                glCal.evaluatePill(t, "s1", p, true, 1),
             );
             return (r[0].core + r[1].core + r[2].core) / 3;
         },
@@ -961,7 +1002,7 @@ async function main() {
         ],
         (p) => {
             const r = blurPills.map((t) =>
-                glCal.evaluatePill(t, "main", p, true, 1),
+                glCal.evaluatePill(t, "s1", p, true, 1),
             );
             return (
                 (r[0].core * 1.4 + r[1].core * 1.4 + r[2].core + r[3].core) /
@@ -988,13 +1029,12 @@ async function main() {
             "refractB",
             "refractExpB",
             "cornerRefractScale",
-            "cornerExp",
             "blurRimRatio",
             "blurTransEnd",
         ],
         (p) => {
             const r = refrPills.map((t) =>
-                glCal.evaluatePill(t, "main", p, true, 1),
+                glCal.evaluatePill(t, "s1", p, true, 1),
             );
             return (
                 (r[0].bevel + r[1].bevel + r[2].bevel) / 3 +
@@ -1019,21 +1059,15 @@ async function main() {
             "rimWidth",
             "rimTop",
             "rimBot",
-            "rimFlank",
             "rimDiag",
             "rimLumMin",
             "rimLumMax",
-            "rimColorMix",
             "sheenWidth",
             "sheenAmt",
-            "outerDark",
-            "wallDark",
-            "shadowSoft",
-            "shadowTight",
         ],
         (p) => {
             const avg = avgMAE(
-                rimPills.map((t) => glCal.evaluatePill(t, "main", p, false, 2)),
+                rimPills.map((t) => glCal.evaluatePill(t, "s1", p, false, 2)),
             );
             return (
                 3.0 * avg.outer1px +
@@ -1069,68 +1103,77 @@ async function main() {
             "refractB",
             "refractExpB",
             "cornerRefractScale",
-            "cornerExp",
             "rimDirExp",
             "rimWidth",
             "rimTop",
             "rimBot",
-            "rimFlank",
             "rimDiag",
             "rimLumMin",
             "rimLumMax",
             "sheenWidth",
             "sheenAmt",
-            "outerDark",
         ],
         (p) =>
             avgMAE(
                 trainTargets.map((t) =>
-                    glCal.evaluatePill(t, "main", p, false, 2),
+                    glCal.evaluatePill(t, "s1", p, false, 2),
                 ),
             ).weighted,
         2,
     );
 
     const optMs = Math.round(performance.now() - tStart);
-    post(`[OPT] Finished R3 5-stage calibration in ${optMs}ms`);
+    post(`[OPT] Finished S1 5-stage calibration in ${optMs}ms`);
 
     // 3. Full 2x Retina (xStride=1, yStride=1) Final Evaluation on Train & Held-Out Validation
-    const calR3TrainPerPill = Object.fromEntries(
+    const s1TrainPerPill = Object.fromEntries(
         trainTargets.map((t) => [
             t.spec.id,
-            glCal.evaluatePill(t, "main", params, false, 1),
+            glCal.evaluatePill(t, "s1", params, false, 1),
         ]),
     );
-    const calR3ValPerPill = Object.fromEntries(
+    const s1ValPerPill = Object.fromEntries(
         valTargets.map((t) => [
             t.spec.id,
-            glCal.evaluatePill(t, "main", params, false, 1),
+            glCal.evaluatePill(t, "s1", params, false, 1),
         ]),
     );
-    const calR3Train = avgMAE(Object.values(calR3TrainPerPill));
-    const calR3Val = avgMAE(Object.values(calR3ValPerPill));
-    post(`[FINAL] Cal-R3 TRAIN: ${JSON.stringify(calR3Train)}`);
-    post(`[FINAL] Cal-R3 VAL:   ${JSON.stringify(calR3Val)}`);
+    const s1Train = avgMAE(Object.values(s1TrainPerPill));
+    const s1Val = avgMAE(Object.values(s1ValPerPill));
+    const s1FrozenVal = avgMAE(
+        valTargets.map((t) =>
+            glCal.evaluatePill(t, "s1", DOCK_GLASS_ACTIVE_PARAMS, false, 1),
+        ),
+    );
+    post(`[FINAL] S1 (Re-fit) TRAIN:     ${JSON.stringify(s1Train)}`);
+    post(`[FINAL] S1 (Re-fit) VAL:       ${JSON.stringify(s1Val)}`);
+    post(`[FINAL] S1 (Prod Frozen) VAL:  ${JSON.stringify(s1FrozenVal)}`);
 
     // 4. Slow Sub-Pixel Motion Continuity Check (0.0..1.0pt in 0.1pt steps)
     const subpixel = {
         calR2: measureSubpixelStability(glCal, rawData["luminance"], "r2"),
-        calR3: measureSubpixelStability(
+        calR3Historical: measureSubpixelStability(
             glCal,
             rawData["luminance"],
-            "main",
-            params,
+            "calr3-1a",
+        ),
+        s1: measureSubpixelStability(
+            glCal,
+            rawData["luminance"],
+            "s1",
+            DOCK_GLASS_ACTIVE_PARAMS,
         ),
     };
     post(
-        `[SUBPX] R2 ripple=${subpixel.calR2.energyRipplePct}% | R3 ripple=${subpixel.calR3.energyRipplePct}%`,
+        `[SUBPX] R2=${subpixel.calR2.energyRipplePct}% | Cal-R3(1A)=${subpixel.calR3Historical.energyRipplePct}% | S1(Prod)=${subpixel.s1.energyRipplePct}%`,
     );
 
     // 5. Real 2x Retina GPU Perf Benchmark at exact PRODUCTION wide Dock sizes (92 / 236 / 596 pt)
     const perf: Record<string, Record<string, number>> = {
         v4: {},
         calR2: {},
-        calR3: {},
+        calR3Historical: {},
+        s1: {},
     };
     const prodSizes = [
         ["slot1_92pt", 92],
@@ -1141,9 +1184,10 @@ async function main() {
         for (const [tag, mode] of [
             ["v4", "v4-light"],
             ["calR2", "r2"],
-            ["calR3", "main"],
+            ["calR3Historical", "calr3-1a"],
+            ["s1", "s1"],
         ] as const) {
-            const pArg = mode === "main" ? params : undefined;
+            const pArg = mode === "s1" ? DOCK_GLASS_ACTIVE_PARAMS : undefined;
             for (let i = 0; i < 3; i++) {
                 glCal.renderRect(
                     "geometry",
@@ -1173,24 +1217,31 @@ async function main() {
             perf[tag][label] = Number(trials[1].toFixed(3));
         }
         post(
-            `[PERF] ${label}: v4=${perf.v4[label]}ms r2=${perf.calR2[label]}ms r3=${perf.calR3[label]}ms`,
+            `[PERF] ${label}: v4=${perf.v4[label]}ms r2=${perf.calR2[label]}ms calR3(1A)=${perf.calR3Historical[label]}ms s1=${perf.s1[label]}ms`,
         );
     }
 
     const report = {
+        model: "S1 (Simplified Cal-R3, 25-tap, analytical normal, 2pt pad)",
+        historicalBaseline:
+            "Cal-R3 (Stage 1A, 25-tap, 4-tap FD normal, 28pt pad)",
         optMs,
         params,
+        activeProductionParams: DOCK_GLASS_ACTIVE_PARAMS,
         metrics: {
             v4LightTrain,
             v4DarkTrain,
             calR2Train,
-            calR3Train,
+            calR3HistoricalTrain,
+            s1Train,
             v4LightVal,
             v4DarkVal,
             calR2Val,
-            calR3Val,
-            calR3TrainPerPill,
-            calR3ValPerPill,
+            calR3HistoricalVal,
+            s1Val,
+            s1FrozenVal,
+            s1TrainPerPill,
+            s1ValPerPill,
         },
         subpixel,
         perfMs: perf,

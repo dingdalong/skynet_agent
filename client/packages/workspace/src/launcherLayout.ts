@@ -10,65 +10,8 @@ export type LauncherArea = "desktop" | "dock";
 export type Destination = { area: LauncherArea; before: string };
 export type Placement = Destination & { id: string };
 export type PointerSample = { x: number; y: number; t: number };
-export type DockSlotPhase =
-    "entering" | "opening" | "present" | "leaving-hold" | "leaving";
-export type DockSlot = { id: string; phase: DockSlotPhase };
-export type TierDockState = { tier: LayoutTier; slots: DockSlot[] };
 
-export function createPresentDockSlots(dock: readonly string[]): DockSlot[] {
-    return dock.map((id) => ({ id, phase: "present" }));
-}
-
-export function resolveTierDockSlots(
-    state: TierDockState,
-    layoutTier: LayoutTier,
-    tierDock: readonly string[],
-): DockSlot[] {
-    return state.tier === layoutTier
-        ? state.slots
-        : createPresentDockSlots(tierDock);
-}
-
-export function reconcileDockSlots(
-    previous: DockSlot[],
-    target: string[],
-    reduceMotion: boolean,
-): DockSlot[] {
-    if (reduceMotion) {
-        return createPresentDockSlots(target);
-    }
-    const targetSet = new Set(target);
-    const prevById = new Map(previous.map((slot) => [slot.id, slot]));
-    const nextPresent: DockSlot[] = target.map((id) => {
-        const existing = prevById.get(id);
-        if (!existing) return { id, phase: "entering" };
-        if (existing.phase === "leaving" || existing.phase === "leaving-hold") {
-            return { id, phase: "opening" };
-        }
-        return existing;
-    });
-
-    // Keep vacated Dock slots in place briefly as blank space, then smoothly collapse them
-    // so remaining icons and the glass pill move together in lockstep like macOS Dock.
-    const result = [...nextPresent];
-    previous.forEach((slot, index) => {
-        if (targetSet.has(slot.id)) return;
-        const nextPhase: DockSlotPhase =
-            slot.phase === "leaving" ? "leaving" : "leaving-hold";
-        let insertAt = result.length;
-        for (let i = index + 1; i < previous.length; i += 1) {
-            const anchorIndex = result.findIndex(
-                (item) => item.id === previous[i].id,
-            );
-            if (anchorIndex >= 0) {
-                insertAt = anchorIndex;
-                break;
-            }
-        }
-        result.splice(insertAt, 0, { id: slot.id, phase: nextPhase });
-    });
-    return result;
-}
+export const DOCK_ICON_SIZE = 60 as const;
 
 export const LAYOUT_TIER_BREAKPOINT = 720;
 
@@ -81,6 +24,197 @@ export const TIER_DOCK_HALF_GAP: Record<LayoutTier, number> = {
     wide: 6,
     narrow: 4,
 };
+
+/**
+ * Fixed-shell Dock layout track. Target shell width is always derived from
+ * `dockShellWidth(dockIds.length, tier)` rather than persisted separately.
+ * Each entry in `vacated` is the successor app ID a shrinking spacer precedes
+ * (or `""` for a trailing spacer).
+ */
+export type DockShellTrack = {
+    tier: LayoutTier;
+    dockIds: string[];
+    elasticIds: string[];
+    vacated: string[];
+    dragInsertedIds: string[];
+    growRevealIds: string[];
+    transitioning: boolean;
+    noTransition: boolean;
+};
+
+export function dockShellWidth(count: number, tier: LayoutTier): number {
+    const halfGap = TIER_DOCK_HALF_GAP[tier];
+    const pitch = DOCK_ICON_SIZE + halfGap * 2;
+    const outerPad = 32 - halfGap * 2;
+    return Math.max(1, count) * pitch + outerPad;
+}
+
+export function createDockShellTrack(
+    tier: LayoutTier,
+    dockIds: readonly string[],
+    overrides?: Partial<Pick<DockShellTrack, "growRevealIds" | "noTransition">>,
+): DockShellTrack {
+    return {
+        tier,
+        dockIds: [...dockIds],
+        elasticIds: [],
+        vacated: [],
+        dragInsertedIds: [],
+        growRevealIds: overrides?.growRevealIds ?? [],
+        transitioning: false,
+        noTransition: overrides?.noTransition ?? false,
+    };
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+function computeVacatedBeforeIds(
+    prevIds: readonly string[],
+    nextIds: readonly string[],
+): string[] {
+    const nextSet = new Set(nextIds);
+    const out: string[] = [];
+    for (let i = 0; i < prevIds.length; i += 1) {
+        if (nextSet.has(prevIds[i])) continue;
+        let beforeId = "";
+        for (let j = i + 1; j < prevIds.length; j += 1) {
+            if (nextSet.has(prevIds[j])) {
+                beforeId = prevIds[j];
+                break;
+            }
+        }
+        out.push(beforeId);
+    }
+    return out;
+}
+
+/**
+ * Pure derivation of Fixed-Shell elastic slots and vacated spacers.
+ *
+ * Core geometry invariant:
+ * - While the Card shell's width transition is starting or in flight, only items
+ *   that already held fixed slots in `prev` stay fixed (`N_fixed * pitch <= W_inner(t)`).
+ * - Every other member in `dockIds` becomes elastic (`flex: 1 1 0px; max-width: pitch`).
+ * - Unbounded vacated spacers (`flex: 1 1 0px`) are emitted only when shrinking
+ *   with zero elastic slots left to absorb the remaining shell space.
+ */
+export function deriveNextDockShellState(
+    prev: DockShellTrack,
+    input: {
+        tier: LayoutTier;
+        dockIds: readonly string[];
+        reduceMotion: boolean;
+        hidden: boolean;
+        liftedId: string | null;
+    },
+): DockShellTrack {
+    const { tier, dockIds, reduceMotion, hidden, liftedId } = input;
+    const switchedTier = prev.tier !== tier;
+    const prevWidth = dockShellWidth(prev.dockIds.length, prev.tier);
+    const nextWidth = dockShellWidth(dockIds.length, tier);
+    const changed = switchedTier || !sameIds(prev.dockIds, dockIds);
+
+    if (!changed) {
+        if (
+            reduceMotion &&
+            (prev.transitioning || prev.growRevealIds.length > 0)
+        ) {
+            return createDockShellTrack(prev.tier, prev.dockIds);
+        }
+        if (
+            liftedId &&
+            prev.elasticIds.includes(liftedId) &&
+            !prev.dragInsertedIds.includes(liftedId)
+        ) {
+            return {
+                ...prev,
+                dragInsertedIds: [...prev.dragInsertedIds, liftedId],
+                growRevealIds: prev.growRevealIds.filter(
+                    (id) => id !== liftedId,
+                ),
+            };
+        }
+        return prev;
+    }
+
+    if (switchedTier || reduceMotion || hidden) {
+        return createDockShellTrack(tier, dockIds, {
+            noTransition: switchedTier || hidden,
+        });
+    }
+
+    if (nextWidth === prevWidth && !prev.transitioning) {
+        return createDockShellTrack(tier, dockIds, {
+            growRevealIds: prev.growRevealIds.filter((id) =>
+                dockIds.includes(id),
+            ),
+        });
+    }
+
+    const prevElasticSet = new Set(prev.elasticIds);
+    const prevFixedSet = new Set(
+        prev.dockIds.filter((id) => !prevElasticSet.has(id)),
+    );
+    const elasticIds = dockIds.filter((id) => !prevFixedSet.has(id));
+    const dragInsertedIds = elasticIds.filter(
+        (id) => id === liftedId || prev.dragInsertedIds.includes(id),
+    );
+    const dragInsertedSet = new Set(dragInsertedIds);
+    const growRevealIds = dockIds.filter(
+        (id) =>
+            !dragInsertedSet.has(id) &&
+            (elasticIds.includes(id) || prev.growRevealIds.includes(id)),
+    );
+    const vacated =
+        elasticIds.length === 0 && nextWidth < prevWidth
+            ? computeVacatedBeforeIds(prev.dockIds, dockIds)
+            : elasticIds.length === 0 && prev.transitioning
+              ? prev.vacated
+              : [];
+
+    return {
+        tier,
+        dockIds: [...dockIds],
+        elasticIds,
+        vacated,
+        dragInsertedIds,
+        growRevealIds,
+        transitioning: true,
+        noTransition: false,
+    };
+}
+
+export function settleDockShellState(prev: DockShellTrack): DockShellTrack {
+    if (
+        !prev.transitioning &&
+        prev.elasticIds.length === 0 &&
+        prev.vacated.length === 0 &&
+        prev.dragInsertedIds.length === 0
+    ) {
+        return prev;
+    }
+    return createDockShellTrack(prev.tier, prev.dockIds, {
+        growRevealIds: prev.growRevealIds,
+        noTransition: prev.noTransition,
+    });
+}
+
+export function clearDockGrowReveal(
+    prev: DockShellTrack,
+    appId: string,
+): DockShellTrack {
+    if (!prev.growRevealIds.includes(appId)) return prev;
+    return {
+        ...prev,
+        growRevealIds: prev.growRevealIds.filter((id) => id !== appId),
+    };
+}
 
 export function layoutTierForWidth(width: number): LayoutTier {
     return width > 0 && width < LAYOUT_TIER_BREAKPOINT ? "narrow" : "wide";
