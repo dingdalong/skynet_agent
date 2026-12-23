@@ -101,6 +101,50 @@
         background-image: none;
     }
 }
+/* Astryx ChatLayout blurLayer does not query reduced-transparency or increased-contrast;
+   replace its 12px backdrop blur with a clean solid surface fade under those preferences. */
+:root[data-reduce-transparency="true"]
+    .astryx-chat-layout
+    > :last-child
+    > div:empty {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    -webkit-mask-image: none;
+    mask-image: none;
+    background: linear-gradient(
+        to bottom,
+        transparent,
+        var(--color-background-surface) 48px
+    );
+}
+@media (prefers-reduced-transparency: reduce) {
+    .astryx-chat-layout > :last-child > div:empty {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+        -webkit-mask-image: none;
+        mask-image: none;
+        background: linear-gradient(
+            to bottom,
+            transparent,
+            var(--color-background-surface) 48px
+        );
+    }
+}
+@media (prefers-contrast: more) {
+    .astryx-chat-layout > :last-child > div:empty,
+    :root[data-reduce-transparency="true"]
+        .astryx-chat-layout
+        > :last-child
+        > div:empty {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+        -webkit-mask-image: none;
+        mask-image: none;
+        background: var(--color-background-surface);
+        border-block-start: var(--border-width, 1px) solid
+            var(--color-border-emphasized, var(--color-border));
+    }
+}
 @media (max-height: 320px) {
     .agent-welcome-examples {
         display: none;

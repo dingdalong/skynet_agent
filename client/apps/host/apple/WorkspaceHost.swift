@@ -487,6 +487,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             surface.frame = CGRect(x: left, y: top, width: width, height: height).intersection(bounds)
             surface.backgroundHex = body["background"] as? String ?? "#fafafa"
             surface.reducedMotion = preferences?["reduceMotion"] as? Bool == true
+            surface.reduceTransparency = currentReduceTransparency
             if surfaces[id] == nil {
                 surfaces[id] = surface
                 surface.isHidden = true
@@ -611,13 +612,19 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
     private func sendToolbars() {
         send("workspace:toolbars", surfaces.compactMapValues { $0.toolbar.publication })
     }
-    private func sendAccessibility() {
+    private var currentReduceTransparency: Bool {
         #if os(macOS)
-            let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         #else
-            let reduceTransparency = UIAccessibility.isReduceTransparencyEnabled
+            UIAccessibility.isReduceTransparencyEnabled
         #endif
+    }
+    private func sendAccessibility() {
+        let reduceTransparency = currentReduceTransparency
         send("workspace:accessibility", ["reduceTransparency": reduceTransparency])
+        for surface in surfaces.values {
+            surface.reduceTransparency = reduceTransparency
+        }
     }
     private func visibility(_ id: String, _ surface: AppSurface, _ visible: Bool) {
         let wasHidden = surface.isHidden

@@ -30,6 +30,17 @@ final class AppSurface: UIView, WKNavigationDelegate {
             }
         }
     }
+    @objc var reduceTransparency = false {
+        didSet {
+            guard oldValue != reduceTransparency else { return }
+            syncReduceTransparency()
+        }
+    }
+    private func syncReduceTransparency() {
+        web?.callAsyncJavaScript(
+            "document.documentElement.dataset.reduceTransparency = String(value);",
+            arguments: ["value": reduceTransparency], in: nil, in: .page, completionHandler: nil)
+    }
     @objc var revealDurationMs: Double = 220
     let toolbar = SurfaceToolbar()
     private(set) var web: WKWebView?
@@ -147,7 +158,9 @@ final class AppSurface: UIView, WKNavigationDelegate {
         let controller = web.configuration.userContentController
         controller.removeAllUserScripts()
         controller.addUserScript(
-            try AppPresentation.bootstrap(snapshot: lastSnapshot, presentationId: presentationId))
+            try AppPresentation.bootstrap(
+                snapshot: lastSnapshot, presentationId: presentationId,
+                reduceTransparency: reduceTransparency))
         cover?.removeFromSuperview()
         let cover = UIView(frame: bounds)
         cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -236,6 +249,7 @@ final class AppSurface: UIView, WKNavigationDelegate {
             timeout?.cancel()
             if !failed, cover != nil {
                 trace("visible")
+                syncReduceTransparency()
                 cover?.removeFromSuperview()
                 cover = nil
                 UIAccessibility.post(notification: .layoutChanged, argument: web)

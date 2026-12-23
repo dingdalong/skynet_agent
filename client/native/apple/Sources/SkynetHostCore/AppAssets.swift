@@ -3,9 +3,12 @@ import WebKit
 
 public enum AppPresentation {
     /// Seed the UI before its module executes, so the first render uses committed state and theme.
-    public static func bootstrap(snapshot: [String: Any], presentationId: String) throws -> WKUserScript {
+    public static func bootstrap(
+        snapshot: [String: Any], presentationId: String, reduceTransparency: Bool = false
+    ) throws -> WKUserScript {
         let json = String(data: try jsonData(snapshot), encoding: .utf8)!
         let identity = String(data: try jsonData(presentationId), encoding: .utf8)!
+        let reduceTransparencyLiteral = reduceTransparency ? "true" : "false"
         return WKUserScript(
             source: """
                 (() => {
@@ -25,6 +28,7 @@ public enum AppPresentation {
                     if (preferences.appearance !== "system") root.dataset.theme = preferences.appearance;
                     root.dataset.reduceMotion = String(preferences.reduceMotion);
                     root.toggleAttribute("data-astryx-reduced-motion", Boolean(preferences.reduceMotion));
+                    root.dataset.reduceTransparency = "\(reduceTransparencyLiteral)";
                 })();
                 """,
             injectionTime: .atDocumentStart, forMainFrameOnly: true)

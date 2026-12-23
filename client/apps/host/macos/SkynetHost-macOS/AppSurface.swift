@@ -57,6 +57,17 @@ final class AppSurface: NSView, WKNavigationDelegate {
             }
         }
     }
+    @objc var reduceTransparency: Bool = false {
+        didSet {
+            guard oldValue != reduceTransparency else { return }
+            syncReduceTransparency()
+        }
+    }
+    private func syncReduceTransparency() {
+        web?.callAsyncJavaScript(
+            "document.documentElement.dataset.reduceTransparency = String(value);",
+            arguments: ["value": reduceTransparency], in: nil, in: .page, completionHandler: nil)
+    }
     @objc var revealDurationMs: Double = 220
     let toolbar = SurfaceToolbar()
     private(set) var web: WKWebView?
@@ -173,7 +184,9 @@ final class AppSurface: NSView, WKNavigationDelegate {
         let controller = web.configuration.userContentController
         controller.removeAllUserScripts()
         controller.addUserScript(
-            try AppPresentation.bootstrap(snapshot: lastSnapshot, presentationId: presentationId))
+            try AppPresentation.bootstrap(
+                snapshot: lastSnapshot, presentationId: presentationId,
+                reduceTransparency: reduceTransparency))
         if cover == nil {
             let cover = NSView(frame: bounds)
             cover.autoresizingMask = [.width, .height]
@@ -236,6 +249,7 @@ final class AppSurface: NSView, WKNavigationDelegate {
             readinessTimeout?.cancel()
             if cover != nil, !failed {
                 trace("visible")
+                syncReduceTransparency()
                 cover?.removeFromSuperview()
                 cover = nil
                 // Web content becomes accessible asynchronously after the native layout has settled.

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
@@ -1907,5 +1908,59 @@ describe("agent UI presentation helpers", () => {
         expect(headingIdx).toBeGreaterThan(0);
         expect(composerIdx).toBeGreaterThan(headingIdx);
         expect(examplesIdx).toBeGreaterThan(composerIdx);
+    });
+
+    it("replaces ChatLayout blurLayer with a solid surface fallback under reduced transparency and increased contrast", () => {
+        const css = readFileSync(
+            new URL("../builtins/agent/src/styles.css", import.meta.url),
+            "utf8",
+        );
+        const selector = ".astryx-chat-layout > :last-child > div:empty";
+
+        // 1. Covers Apple data-reduce-transparency attribute, browser prefers-reduced-transparency, and prefers-contrast: more.
+        const reduceAttr = css.match(
+            /:root\[data-reduce-transparency="true"\]\s+\.astryx-chat-layout\s+>\s+:last-child\s+>\s+div:empty\s*\{[^}]+\}/,
+        );
+        expect(reduceAttr).not.toBeNull();
+        expect(reduceAttr![0]).toContain("backdrop-filter: none");
+        expect(reduceAttr![0]).toContain("var(--color-background-surface)");
+        expect(reduceAttr![0]).not.toContain("!important");
+        expect(reduceAttr![0]).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+
+        const extractBlock = (header: string): string => {
+            const start = css.indexOf(header);
+            expect(start, `Missing block ${header}`).toBeGreaterThanOrEqual(0);
+            const open = css.indexOf("{", start);
+            let depth = 0;
+            for (let i = open; i < css.length; i++) {
+                if (css[i] === "{") depth++;
+                else if (css[i] === "}") {
+                    depth--;
+                    if (depth === 0) return css.slice(open + 1, i);
+                }
+            }
+            throw new Error(`Unclosed block ${header}`);
+        };
+
+        const reducedMedia = extractBlock(
+            "@media (prefers-reduced-transparency: reduce)",
+        );
+        expect(reducedMedia).toContain(selector);
+        expect(reducedMedia).toContain("backdrop-filter: none");
+        expect(reducedMedia).toContain("var(--color-background-surface)");
+        expect(reducedMedia).not.toContain("!important");
+
+        const contrastMedia = extractBlock("@media (prefers-contrast: more)");
+        expect(contrastMedia).toContain(selector);
+        expect(contrastMedia).toContain(
+            ':root[data-reduce-transparency="true"]',
+        );
+        expect(contrastMedia).toContain("backdrop-filter: none");
+        expect(contrastMedia).toContain("var(--color-background-surface)");
+        expect(contrastMedia).toContain("var(--color-border-emphasized");
+        expect(contrastMedia).not.toContain("!important");
+
+        // 2. Never targets fragile StyleX hashed utility classes (e.g., .xvn2z4z / .x67t5t6).
+        expect(css).not.toMatch(/\.x[a-z0-9]{5,8}\b/);
     });
 });

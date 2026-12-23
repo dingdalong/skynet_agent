@@ -1401,6 +1401,35 @@ final class WebViewTests: XCTestCase {
         )
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
         try await harness.until("document.querySelector('button[aria-label=\"复制消息\"]') !== null")
+        // Verify Apple child-app bootstrap seeds data-reduce-transparency and disables ChatLayout blurLayer cleanly.
+        let bootstrapScript = try AppPresentation.bootstrap(
+            snapshot: ["preferences": ["appearance": "system", "reduceMotion": false]],
+            presentationId: "reduce-transparency-check",
+            reduceTransparency: true
+        )
+        XCTAssertTrue(
+            bootstrapScript.source.contains("root.dataset.reduceTransparency = \"true\";"),
+            "Child-app bootstrap must seed data-reduce-transparency before first paint")
+        let blurToggleOk =
+            try await harness.web.evaluateJavaScript(
+                """
+                (() => {
+                    const layer = document.querySelector('.astryx-chat-layout > :last-child > div:empty');
+                    if (!layer) return 'missing-layer';
+                    const before = getComputedStyle(layer).backdropFilter || getComputedStyle(layer).webkitBackdropFilter || 'none';
+                    document.documentElement.dataset.reduceTransparency = 'true';
+                    const csAfter = getComputedStyle(layer);
+                    const after = csAfter.backdropFilter || csAfter.webkitBackdropFilter || 'none';
+                    const bgAfter = csAfter.backgroundImage || '';
+                    document.documentElement.dataset.reduceTransparency = 'false';
+                    return before.includes('blur') && after === 'none' && bgAfter.includes('linear-gradient')
+                        ? 'ok'
+                        : JSON.stringify({before, after, bgAfter});
+                })()
+                """
+            ) as? String
+        XCTAssertEqual(
+            blurToggleOk, "ok", "Agent ChatLayout blurLayer must disable blur under reduceTransparency")
         try await harness.activateToolbar("sidebar")
         try await harness.until(
             "(document.querySelector('nav[aria-label=\"会话列表\"]')?.getBoundingClientRect().width ?? 999) < 100"
