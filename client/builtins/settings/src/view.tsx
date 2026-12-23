@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
     AlertDialog,
@@ -82,6 +82,19 @@ function Settings() {
               ? activeSection
               : "appearance";
     const preferences = snapshot?.preferences;
+    const currentUserId = snapshot?.user?.userId ?? "";
+    const currentUserIdRef = useRef(currentUserId);
+    currentUserIdRef.current = currentUserId;
+    const appearanceMountSeqRef = useRef(0);
+    const prevAppearanceMountKeyRef = useRef("");
+    const appearanceMountKey =
+        section === "appearance" ? `${currentUserId}:appearance` : "";
+    if (appearanceMountKey !== prevAppearanceMountKeyRef.current) {
+        prevAppearanceMountKeyRef.current = appearanceMountKey;
+        if (appearanceMountKey) appearanceMountSeqRef.current += 1;
+    }
+    const appearanceMountSeq = appearanceMountSeqRef.current;
+    const latestGlassCommitSeqRef = useRef(0);
     const currentSection = sectionMeta(section);
     const failedAppCount =
         snapshot?.apps.filter((item) => item.status === "failed").length ?? 0;
@@ -272,6 +285,7 @@ function Settings() {
                                         <>
                                             {section === "appearance" && (
                                                 <AppearanceSection
+                                                    key={currentUserId}
                                                     preferences={preferences}
                                                     compact={compact}
                                                     onChangeAppearance={(
@@ -285,13 +299,25 @@ function Settings() {
                                                     }
                                                     onChangeGlassIntensity={(
                                                         glassIntensity,
-                                                    ) =>
-                                                        run(() =>
+                                                    ) => {
+                                                        if (
+                                                            currentUserIdRef.current !==
+                                                                currentUserId ||
+                                                            appearanceMountSeq <
+                                                                latestGlassCommitSeqRef.current
+                                                        ) {
+                                                            return Promise.resolve(
+                                                                false,
+                                                            );
+                                                        }
+                                                        latestGlassCommitSeqRef.current =
+                                                            appearanceMountSeq;
+                                                        return run(() =>
                                                             app.setPreferences({
                                                                 glassIntensity,
                                                             }),
-                                                        )
-                                                    }
+                                                        );
+                                                    }}
                                                     onChangeWallpaper={(
                                                         wallpaper,
                                                     ) =>

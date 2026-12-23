@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * Negative-mutation self-test for assert-dynamic-metrics.mjs.
- * Injects 15 deliberate faults (8 core + 4 blind-spot + blur-leak / jank-60hz / narrow-360-hit)
- * into a passing verification JSON and asserts EVERY mutation is rejected with exit !== 0.
+ * 1) Verifies the unmutated baseline PASSES assert-dynamic-metrics.mjs first (exit 0).
+ * 2) Injects 18 deliberate faults into cloned copies of the passing baseline and verifies
+ *    EVERY mutation is rejected (exit !== 0) specifically for its targeted metric.
  *
  * Usage: node test-negative-assertions.mjs <passing_verify_json>
  */
@@ -22,24 +23,42 @@ if (!passingJsonPath) {
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const assertScript = path.join(scriptDir, "assert-dynamic-metrics.mjs");
+
+// Step 0: Unmutated baseline MUST pass before testing any mutation!
+const baseRes = spawnSync(process.execPath, [assertScript, passingJsonPath], {
+    encoding: "utf8",
+});
+if (baseRes.status !== 0) {
+    console.error(
+        `[NEG_TEST_BROKEN] Unmutated baseline failed before mutation testing (exit=${baseRes.status}):\n${baseRes.stderr || baseRes.stdout}`,
+    );
+    process.exit(1);
+}
+console.log(
+    `[NEG_TEST_BASELINE_OK] Unmutated baseline passed: ${(baseRes.stdout || "").trim()}`,
+);
+
 const base = JSON.parse(fs.readFileSync(passingJsonPath, "utf8"));
 
 const mutations = [
     // 8 core regression checks
     [
         "missing-field",
+        /\[MISSING\] directBaseline\.t98MeanMs/,
         (d) => {
             delete d.scenarios.directBaseline.t98MeanMs;
         },
     ],
     [
         "duration-1500ms",
+        /rapidOscillation60ms\.t98FromOnsetMs=1500/,
         (d) => {
             d.scenarios.rapidOscillation60ms.t98FromOnsetMs = 1500;
         },
     ],
     [
         "wrong-kb-order",
+        /keyboard\.kbOrderLeft=/,
         (d) => {
             d.scenarios.concurrentAndKeyboard.keyboard.kbOrderLeft = [
                 "agent",
@@ -50,68 +69,79 @@ const mutations = [
     ],
     [
         "wrong-a11y-width",
+        /bounds\.restoredW=308/,
         (d) => {
             d.scenarios.boundsTierA11yRecovery.restoredW = 308;
         },
     ],
     [
         "same-frame-gl-lag",
+        /rapidOscillation60ms\.maxSameFrameGlDiffPt=6\.5/,
         (d) => {
             d.scenarios.rapidOscillation60ms.maxSameFrameGlDiffPt = 6.5;
         },
     ],
     [
         "chain-icon-jump",
+        /chain3to2to3\.maxIconStepPt=48/,
         (d) => {
             d.scenarios.concurrentAndKeyboard.chain3to2to3.maxIconStepPt = 48.0;
         },
     ],
     [
         "chain-overlap",
+        /chain2to4to3\.maxOverlapPt=8\.5/,
         (d) => {
             d.scenarios.concurrentAndKeyboard.chain2to4to3.maxOverlapPt = 8.5;
         },
     ],
     [
         "chain-overflow",
+        /chain2to3to3\.maxOverflowPt=5\.5/,
         (d) => {
             d.scenarios.concurrentAndKeyboard.chain2to3to3.maxOverflowPt = 5.5;
         },
     ],
-    // 4 newly closed blind-spot checks
+    // 4 closed blind-spot checks
     [
         "zero-same-frame-draws",
+        /rapidOscillation60ms\.sameFrameDrawCount=0/,
         (d) => {
             d.scenarios.rapidOscillation60ms.sameFrameDrawCount = 0;
         },
     ],
     [
         "zero-screen-snap-glW",
+        /screenSyncSnaps\.direct-150ms\.glW=0/,
         (d) => {
             d.scenarios.screenSyncSnaps["direct-150ms"].glW = 0;
         },
     ],
     [
         "chain-width-jump-144pt",
+        /chain2to4to3\.maxSingleFrameWidthJumpPt=144/,
         (d) => {
             d.scenarios.concurrentAndKeyboard.chain2to4to3.maxSingleFrameWidthJumpPt = 144;
         },
     ],
     [
         "clamped-width-zero",
+        /settleEdgeCases\.clampedWidthPt=0/,
         (d) => {
             d.scenarios.settleEdgeCases.clampedWidthPt = 0;
         },
     ],
-    // 3 additional guards: window-blur leak, 60Hz jank masquerading as 30Hz, supported 360px hit-test fail
+    // 3 interaction/cadence guards
     [
         "blur-gesture-leak",
+        /windowBlurActiveCancelOk !== true/,
         (d) => {
             d.scenarios.earlyReleaseRegrabEscapeRollback.windowBlurActiveCancelOk = false;
         },
     ],
     [
         "janky-60hz-frame-drop",
+        /rapidOscillation60ms\.frameP95Ms=45 > 28ms jank ceiling/,
         (d) => {
             d.scenarios.rapidOscillation60ms.frameMedianMs = 16.7;
             d.scenarios.rapidOscillation60ms.frameP95Ms = 45.0;
@@ -120,16 +150,47 @@ const mutations = [
     ],
     [
         "narrow-360-hit-fail",
+        /settleEdgeCases\.supportedNarrow\.360\.allHitTested !== true/,
         (d) => {
             d.scenarios.settleEdgeCases.supportedNarrow["360"].allHitTested =
                 false;
+        },
+    ],
+    // 3 timing-breakdown guards (first-input, last-effective-input, pre-input setup wait)
+    [
+        "edge-wiggle-t98-from-input",
+        /edgeWiggle\.t98FromInputMs=420 outside \[260, 405\]/,
+        (d) => {
+            const w = d.scenarios.edgeWiggle;
+            w.t98AtMs = +(w.firstInputAtMs + 420).toFixed(1);
+            w.t98FromInputMs = 420;
+            w.t98FromLastInputMs = +(
+                w.t98AtMs - w.lastEffectiveInputAtMs
+            ).toFixed(1);
+            w.t98FromOnsetMs = +(w.t98AtMs - w.onsetAtMs).toFixed(1);
+        },
+    ],
+    [
+        "edge-wiggle-t98-from-last-input",
+        /edgeWiggle\.t98FromLastInputMs=375 outside \[220, 360\]/,
+        (d) => {
+            const w = d.scenarios.edgeWiggle;
+            w.lastEffectiveInputAtMs = +(w.t98AtMs - 375).toFixed(1);
+            w.t98FromLastInputMs = 375;
+        },
+    ],
+    [
+        "missing-pre-input-wait",
+        /\[MISSING\] edgeWiggle\.preInputWaitMs/,
+        (d) => {
+            delete d.scenarios.edgeWiggle.preInputWaitMs;
         },
     ],
 ];
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-dyn-neg-"));
 try {
-    for (const [name, mutate] of mutations) {
+    for (const [name, expectedPattern, mutate] of mutations) {
         const clone = structuredClone(base);
         mutate(clone);
         const f = path.join(tmpDir, `${name}.json`);
@@ -143,14 +204,25 @@ try {
             );
             process.exit(1);
         }
-        const reason =
-            (res.stderr || "").trim().split("\n")[1]?.trim() || "(rejected)";
+        const stderr = res.stderr || "";
+        if (!expectedPattern.test(stderr)) {
+            console.error(
+                `[NEG_TEST_BROKEN] Mutation "${name}" failed for UNEXPECTED reason!\nExpected: ${expectedPattern}\nActual stderr:\n${stderr}`,
+            );
+            process.exit(1);
+        }
+        const matchedLine =
+            stderr
+                .trim()
+                .split("\n")
+                .find((line) => expectedPattern.test(line))
+                ?.trim() || "(matched)";
         console.log(
-            `[NEG_TEST_OK] "${name}" rejected (exit=${res.status}): ${reason}`,
+            `[NEG_TEST_OK] "${name}" rejected for targeted metric (exit=${res.status}): ${matchedLine}`,
         );
     }
     console.log(
-        `[NEG_TEST_ALL_PASS] All ${mutations.length} negative mutations rejected cleanly.`,
+        `[NEG_TEST_ALL_PASS] Baseline passed + all ${mutations.length} targeted negative mutations rejected cleanly.`,
     );
 } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

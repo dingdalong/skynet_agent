@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Fail-closed assertions + 12-fault negative-mutation self-test for shared S1 Liquid Glass verification.
+ * Fail-closed assertions + targeted negative-mutation self-test for shared S1 Liquid Glass verification.
  *
  * Usage:
  *   node assert-shared-glass.mjs <wk.json> [--chromium <chr.json>] [--sandbox <sandbox.json>]
@@ -287,6 +287,38 @@ export function validateSharedResult(data, label) {
         `${label}: ok-then-queued-fail rollback failed ${JSON.stringify(s?.okThenQueuedFail)}`,
         errs,
     );
+    assert(
+        JSON.stringify(s?.revert35_36_35_unmount?.writes) === "[36,35]" &&
+            s?.revert35_36_35_unmount?.pendingAfterFirstOnUnmount === 1 &&
+            s?.revert35_36_35_unmount?.persistedVal === 35 &&
+            s?.revert35_36_35_unmount?.labelAfterReturn === "35（默认）",
+        `${label}: 35->36->35 unmount flush failed ${JSON.stringify(s?.revert35_36_35_unmount)}`,
+        errs,
+    );
+    assert(
+        Array.isArray(s?.pointerCommitThenUnmount?.writes) &&
+            s.pointerCommitThenUnmount.writes.length === 2 &&
+            s.pointerCommitThenUnmount.writes[0] === 36 &&
+            s.pointerCommitThenUnmount.writes[1] >= 70 &&
+            s.pointerCommitThenUnmount.pendingAfterFirstPointerUnmount === 1 &&
+            s.pointerCommitThenUnmount.persistedVal ===
+                s.pointerCommitThenUnmount.writes[1] &&
+            String(s.pointerCommitThenUnmount.labelAfterReturn).startsWith(
+                String(s.pointerCommitThenUnmount.persistedVal),
+            ),
+        `${label}: pointer commit + same-tick unmount flush failed ${JSON.stringify(s?.pointerCommitThenUnmount)}`,
+        errs,
+    );
+    assert(
+        JSON.stringify(s?.unfinishedDragDuringPendingUnmount?.writes) ===
+            "[36]" &&
+            s?.unfinishedDragDuringPendingUnmount?.remainingPending === 0 &&
+            s?.unfinishedDragDuringPendingUnmount?.persistedVal === 36 &&
+            s?.unfinishedDragDuringPendingUnmount
+                ?.retainedImagesAfterSettingsUnmount === 0,
+        `${label}: unfinished drag during pending unmount leaked write ${JSON.stringify(s?.unfinishedDragDuringPendingUnmount)}`,
+        errs,
+    );
 
     return errs;
 }
@@ -413,59 +445,110 @@ if (allErrs.length) {
 
 if (runNeg) {
     const mutations = [
-        ["CSS/no-refraction", (d) => (d.refractionProof.topEdgeShiftCssPx = 0)],
+        [
+            "CSS/no-refraction",
+            /real refraction proof failed/,
+            (d) => (d.refractionProof.topEdgeShiftCssPx = 0),
+        ],
         [
             "Eager solid init",
+            /solid a11y lazy init \/ recovery failed/,
             (d) => (d.fixes.fix1_initialSolidA11y.getContextCallsTopbar = 1),
         ],
         [
             "Hidden draw",
+            /hidden document gating failed/,
             (d) => (d.fixes.fix2_hiddenUpdateDraws.topbarDrawsWhileHidden = 1),
         ],
         [
             "Topbar position lag",
+            /topbar position-only shift lag/,
             (d) => (d.fixes.fix3_positionOnlyShift.lagPx = 12),
         ],
         [
             "Region hAlign position lag",
+            /hAlign start->end misaligned/,
             (d) => (d.regionPositionChanges.hEnd.lagX = 444.75),
         ],
         [
             "Region unrelated redraw",
+            /unrelated rerender caused/,
             (d) => (d.regionPositionChanges.drawsOnUnrelatedRerender = 1),
         ],
         [
             "Image cache unbounded",
+            /image cache retention\/release failed/,
             (d) => (d.imageCacheRelease.maxRetainedDuringSwitches = 20),
         ],
         [
             "Image cache leak on unmount",
+            /image cache retention\/release failed/,
             (d) => (d.imageCacheRelease.retainedAfterUnmount = 1),
         ],
         [
             "Slider cancel write",
+            /slider cancel \/ unmount leaked write/,
             (d) =>
                 (d.fixes.fix5_sliderCancelAndCommit.trackCancel.writes = [80]),
         ],
         [
             "Slider 35->36->35 stuck at 36",
+            /35->36->35 fast revert failed/,
             (d) => {
                 d.fixes.fix5_sliderCancelAndCommit.revert35_36_35.writes = [36];
                 d.fixes.fix5_sliderCancelAndCommit.revert35_36_35.persistedVal = 36;
             },
         ],
-        ["3rd pill extra ctx", (d) => (d.dynamicPills1232.newContexts = 1)],
+        [
+            "Slider 35->36->35 unmount drops 35",
+            /35->36->35 unmount flush failed/,
+            (d) => {
+                d.fixes.fix5_sliderCancelAndCommit.revert35_36_35_unmount.writes =
+                    [36];
+                d.fixes.fix5_sliderCancelAndCommit.revert35_36_35_unmount.persistedVal = 36;
+            },
+        ],
+        [
+            "Pointer commit same-tick unmount dropped",
+            /pointer commit \+ same-tick unmount flush failed/,
+            (d) => {
+                d.fixes.fix5_sliderCancelAndCommit.pointerCommitThenUnmount.writes =
+                    [36];
+                d.fixes.fix5_sliderCancelAndCommit.pointerCommitThenUnmount.persistedVal = 36;
+            },
+        ],
+        [
+            "Unfinished drag during pending unmount leaked write",
+            /unfinished drag during pending unmount leaked write/,
+            (d) => {
+                d.fixes.fix5_sliderCancelAndCommit.unfinishedDragDuringPendingUnmount.writes =
+                    [36, 85];
+            },
+        ],
+        [
+            "3rd pill extra ctx",
+            /dynamic 1->2->3->2 failed/,
+            (d) => (d.dynamicPills1232.newContexts = 1),
+        ],
         [
             "3rd pill ghost alpha",
+            /dynamic 1->2->3->2 failed/,
             (d) => (d.dynamicPills1232.thirdAlphaAfterUnmount = 128),
         ],
     ];
-    for (const [name, mutate] of mutations) {
+    for (const [name, expectedPattern, mutate] of mutations) {
         const clone = structuredClone(wk);
         mutate(clone);
-        if (validateSharedResult(clone, "mut").length === 0) {
+        const errs = validateSharedResult(clone, "mut");
+        if (errs.length === 0) {
             console.error(
                 `NEGATIVE SELF-TEST FAILED: mutation "${name}" was NOT rejected!`,
+            );
+            process.exit(1);
+        }
+        if (!errs.some((e) => expectedPattern.test(e))) {
+            console.error(
+                `NEGATIVE SELF-TEST FAILED: mutation "${name}" failed for UNEXPECTED reason: ${JSON.stringify(errs)} (expected ${expectedPattern})`,
             );
             process.exit(1);
         }
@@ -475,15 +558,19 @@ if (runNeg) {
         const sbClone = structuredClone(sb);
         sbClone.snapshotSyncTrace[1].computedBackdropFilter =
             "blur(28px) saturate(1.45)";
-        if (validateSandboxResult(sbClone).length === 0) {
+        const sbErrs = validateSandboxResult(sbClone);
+        if (
+            sbErrs.length === 0 ||
+            !sbErrs.some((e) => /snapshot step 1 \(100\) failed/.test(e))
+        ) {
             console.error(
-                "NEGATIVE SELF-TEST FAILED: stale sandbox blur(28px) was NOT rejected!",
+                `NEGATIVE SELF-TEST FAILED: stale sandbox blur(28px) unexpected result: ${JSON.stringify(sbErrs)}`,
             );
             process.exit(1);
         }
     }
     console.log(
-        `PASS: shared S1 verification passed + ${mutations.length + (sbPath ? 1 : 0)} negative mutations rejected!`,
+        `PASS: shared S1 verification passed + ${mutations.length + (sbPath ? 1 : 0)} targeted negative mutations rejected!`,
     );
 } else {
     console.log("PASS: shared S1 verification passed!");

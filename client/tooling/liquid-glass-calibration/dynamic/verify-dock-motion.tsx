@@ -303,6 +303,7 @@ const nextFrame = () =>
 
 type FrameSample = {
     tMs: number;
+    tFromStartMs: number;
     absTs: number;
     rafWorkMs: number;
     dockW: number;
@@ -319,7 +320,19 @@ type FrameSample = {
     >;
 };
 
+type MotionTimingMeta = {
+    preInputWaitMs: number;
+    firstInputAtMs: number;
+    lastEffectiveInputAtMs: number;
+};
+
+type TickMark = {
+    firstInput: (effective?: boolean) => void;
+    effectiveInput: () => void;
+};
+
 type MotionSampleResult = FrameSample[] & {
+    timing: MotionTimingMeta;
     drawEvents?: Array<{
         drawTs: number;
         domW: number;
@@ -333,7 +346,13 @@ function inspectDock(
     excludeIds: Set<string>,
 ): Omit<
     FrameSample,
-    "tMs" | "absTs" | "rafWorkMs" | "preCallbackGlW" | "sameFrameGlW" | "glW"
+    | "tMs"
+    | "tFromStartMs"
+    | "absTs"
+    | "rafWorkMs"
+    | "preCallbackGlW"
+    | "sameFrameGlW"
+    | "glW"
 > {
     const dr = dockEl.getBoundingClientRect();
     const icons: Record<
@@ -444,21 +463,43 @@ function attachTransitionCounter(dockEl: HTMLElement) {
 async function sampleMotion(
     dockEl: HTMLElement,
     durationMs: number,
-    onTick: (tMs: number) => void,
+    onTick: (tMs: number, mark: TickMark) => void,
     excludeIds = new Set<string>(),
+    options: { inputAtStart?: boolean } = {},
 ): Promise<MotionSampleResult> {
-    const samples: MotionSampleResult = [];
+    const samples = [] as unknown as MotionSampleResult;
     glState.drawEvents = [];
-    const t0 = performance.now();
+    const testStartTs = performance.now();
+    let firstInputTs: number | null = options.inputAtStart ? testStartTs : null;
+    let lastEffectiveInputTs: number | null = options.inputAtStart
+        ? testStartTs
+        : null;
+    let currentFrameTs = testStartTs;
+    const mark: TickMark = {
+        firstInput(effective = true) {
+            if (firstInputTs === null) firstInputTs = currentFrameTs;
+            if (effective) lastEffectiveInputTs = currentFrameTs;
+        },
+        effectiveInput() {
+            if (firstInputTs === null) firstInputTs = currentFrameTs;
+            lastEffectiveInputTs = currentFrameTs;
+        },
+    };
     await new Promise<void>((resolve) => {
         const step = () => {
             const absTs = performance.now();
-            const t = absTs - t0;
-            onTick(t);
+            currentFrameTs = absTs;
+            const tBeforeTick =
+                firstInputTs !== null ? absTs - firstInputTs : 0;
+            onTick(tBeforeTick, mark);
+            const originTs = firstInputTs ?? testStartTs;
+            const tFromInput = Math.max(0, absTs - originTs);
+            const tFromStart = Math.max(0, absTs - testStartTs);
             const info = inspectDock(dockEl, excludeIds);
             const rafWorkMs = performance.now() - absTs;
             samples.push({
-                tMs: +t.toFixed(2),
+                tMs: +tFromInput.toFixed(2),
+                tFromStartMs: +tFromStart.toFixed(2),
                 absTs,
                 rafWorkMs: +rafWorkMs.toFixed(3),
                 ...info,
@@ -466,11 +507,21 @@ async function sampleMotion(
                 sameFrameGlW: null,
                 glW: +glState.pillW.toFixed(2),
             });
-            if (t < durationMs) requestAnimationFrame(step);
+            if (tFromInput < durationMs) requestAnimationFrame(step);
             else resolve();
         };
         requestAnimationFrame(step);
     });
+    const resolvedFirst = firstInputTs ?? testStartTs;
+    const resolvedLast = lastEffectiveInputTs ?? resolvedFirst;
+    samples.timing = {
+        preInputWaitMs: +Math.max(0, resolvedFirst - testStartTs).toFixed(1),
+        firstInputAtMs: +Math.max(0, resolvedFirst - testStartTs).toFixed(1),
+        lastEffectiveInputAtMs: +Math.max(
+            0,
+            resolvedLast - testStartTs,
+        ).toFixed(1),
+    };
     const draws = [...glState.drawEvents];
     samples.drawEvents = draws;
     for (const d of draws) {
@@ -612,30 +663,32 @@ function analyzeExpandCurve(
     const delta = targetW - startW;
     const dir = Math.sign(delta);
     const thresh98 = Math.abs(delta) * 0.98;
+    const timing = samples.timing ?? {
+        preInputWaitMs: 0,
+        firstInputAtMs: 0,
+        lastEffectiveInputAtMs: 0,
+    };
 
-    let onsetMs: number | null = null;
-    let t98AbsoluteMs: number | null = null;
-    let settleAbsoluteMs: number | null = null;
+    let onsetAtMs: number | null = null;
+    let t98AtMs: number | null = null;
+    let settleAtMs: number | null = null;
     let wrongWayFramesAfterOnset = 0;
 
     for (let i = 0; i < samples.length; i += 1) {
         const progressed = (samples[i].dockW - startW) * dir;
-        if (onsetMs === null && progressed >= 0.5) onsetMs = samples[i].tMs;
-        if (t98AbsoluteMs === null && progressed >= thresh98)
-            t98AbsoluteMs = samples[i].tMs;
+        if (onsetAtMs === null && progressed >= 0.5)
+            onsetAtMs = samples[i].tFromStartMs;
+        if (t98AtMs === null && progressed >= thresh98)
+            t98AtMs = samples[i].tFromStartMs;
         if (
-            settleAbsoluteMs === null &&
+            settleAtMs === null &&
             Math.abs(samples[i].dockW - targetW) <= 0.35
         ) {
-            settleAbsoluteMs = samples[i].tMs;
+            settleAtMs = samples[i].tFromStartMs;
         }
         if (i > 0) {
             const step = samples[i].dockW - samples[i - 1].dockW;
-            if (
-                onsetMs !== null &&
-                t98AbsoluteMs === null &&
-                step * dir < -0.5
-            ) {
+            if (onsetAtMs !== null && t98AtMs === null && step * dir < -0.5) {
                 wrongWayFramesAfterOnset += 1;
             }
         }
@@ -643,15 +696,36 @@ function analyzeExpandCurve(
 
     const win = summarizeWindow(samples, fixedIconIds);
     return {
-        onsetMs: onsetMs !== null ? +onsetMs.toFixed(1) : null,
+        preInputWaitMs: timing.preInputWaitMs,
+        firstInputAtMs: timing.firstInputAtMs,
+        lastEffectiveInputAtMs: timing.lastEffectiveInputAtMs,
+        onsetAtMs: onsetAtMs !== null ? +onsetAtMs.toFixed(1) : null,
+        t98AtMs: t98AtMs !== null ? +t98AtMs.toFixed(1) : null,
+        settleAtMs: settleAtMs !== null ? +settleAtMs.toFixed(1) : null,
+        onsetMs:
+            onsetAtMs !== null
+                ? +(onsetAtMs - timing.firstInputAtMs).toFixed(1)
+                : null,
+        onsetFromLastInputMs:
+            onsetAtMs !== null
+                ? +(onsetAtMs - timing.lastEffectiveInputAtMs).toFixed(1)
+                : null,
         t98FromInputMs:
-            t98AbsoluteMs !== null ? +t98AbsoluteMs.toFixed(1) : null,
+            t98AtMs !== null
+                ? +(t98AtMs - timing.firstInputAtMs).toFixed(1)
+                : null,
+        t98FromLastInputMs:
+            t98AtMs !== null
+                ? +(t98AtMs - timing.lastEffectiveInputAtMs).toFixed(1)
+                : null,
         t98FromOnsetMs:
-            onsetMs !== null && t98AbsoluteMs !== null
-                ? +(t98AbsoluteMs - onsetMs).toFixed(1)
+            onsetAtMs !== null && t98AtMs !== null
+                ? +(t98AtMs - onsetAtMs).toFixed(1)
                 : null,
         settleMs:
-            settleAbsoluteMs !== null ? +settleAbsoluteMs.toFixed(1) : null,
+            settleAtMs !== null
+                ? +(settleAtMs - timing.firstInputAtMs).toFixed(1)
+                : null,
         intermediateFrames: samples.filter(
             (s) =>
                 (s.dockW - startW) * dir > 3 && (targetW - s.dockW) * dir > 3,
@@ -777,9 +851,10 @@ async function runSuite() {
         glState.capturing = true;
         const rBefore = glState.reallocCount;
         let entered = false;
-        const samples = await sampleMotion(dockEl, 520, () => {
+        const samples = await sampleMotion(dockEl, 520, (_t, mark) => {
             if (!entered) {
                 entered = true;
+                mark.firstInput(true);
                 movePointer(
                     rootEl,
                     pid,
@@ -836,9 +911,10 @@ async function runSuite() {
     glState.capturing = true;
     const rAim = glState.reallocCount;
     let aimStep = 0;
-    const aimSamples = await sampleMotion(dockEl, 520, (t) => {
+    const aimSamples = await sampleMotion(dockEl, 520, (t, mark) => {
         if (aimStep === 0) {
             aimStep = 1;
+            mark.firstInput(true);
             movePointer(
                 rootEl,
                 pidAim,
@@ -887,10 +963,11 @@ async function runSuite() {
     glState.capturing = true;
     const rDiag = glState.reallocCount;
     let diagPhase = 0;
-    const diagSamples = await sampleMotion(dockEl, 640, (t) => {
+    const diagSamples = await sampleMotion(dockEl, 640, (t, mark) => {
         const y = drDiag.top + drDiag.height * 0.5;
         if (diagPhase === 0) {
             diagPhase = 1;
+            mark.firstInput(true);
             movePointer(rootEl, pidDiag, iconsDiag.agent.x - 18, y);
         } else if (diagPhase === 1 && t >= 55) {
             diagPhase = 2;
@@ -935,10 +1012,11 @@ async function runSuite() {
     glState.capturing = true;
     const rOsc = glState.reallocCount;
     let oscIdx = 0;
-    const oscSamples = await sampleMotion(dockEl, 680, (t) => {
+    const oscSamples = await sampleMotion(dockEl, 680, (t, mark) => {
         const y = drOsc.top + drOsc.height * 0.5;
         const wanted = Math.min(oscTargets.length - 1, Math.floor(t / 60));
         if (oscIdx === 0 || wanted >= oscIdx) {
+            if (oscIdx === 0) mark.firstInput(true);
             movePointer(rootEl, pidOsc, oscTargets[wanted], y);
             oscIdx = wanted + 1;
         }
@@ -963,21 +1041,30 @@ async function runSuite() {
     glState.maxWidthLagPt = 0;
     glState.capturing = true;
     let wigStep = 0;
-    const wigSamples = await sampleMotion(dockEl, 560, (t) => {
+    let wigOutOffsetMs: number | null = null;
+    const wigSamples = await sampleMotion(dockEl, 560, (t, mark) => {
         if (wigStep === 0) {
             wigStep = 1;
+            mark.firstInput(true);
             movePointer(rootEl, pidWig, drWig.right - 14, drWig.top + 8);
         } else if (wigStep === 1 && t >= 20) {
             wigStep = 2;
+            wigOutOffsetMs = +t.toFixed(1);
             movePointer(rootEl, pidWig, drWig.right - 14, drWig.top - 12);
         } else if (wigStep === 2 && t >= 45) {
             wigStep = 3;
+            mark.effectiveInput();
             movePointer(rootEl, pidWig, drWig.right - 14, drWig.top + 24);
         }
     });
     glState.capturing = false;
+    const wigCurve = analyzeExpandCurve(wigSamples, 236, 308, fixed3);
     const edgeWiggle = {
-        ...analyzeExpandCurve(wigSamples, 236, 308, fixed3),
+        ...wigCurve,
+        dragOutAtMs:
+            wigOutOffsetMs !== null
+                ? +(wigCurve.firstInputAtMs + wigOutOffsetMs).toFixed(1)
+                : null,
         maxGlWidthLagPt: +glState.maxWidthLagPt.toFixed(3),
     };
     await cancelDragEscape(rootEl, pidWig);
@@ -1001,7 +1088,9 @@ async function runSuite() {
         glState.capturing = true;
         const rBefore = glState.reallocCount;
         setSnapExternal!(makeSnapshot(toDock, toDesk));
-        const samples = await sampleMotion(dockEl, 460, () => {});
+        const samples = await sampleMotion(dockEl, 460, () => {}, new Set(), {
+            inputAtStart: true,
+        });
         glState.capturing = false;
         return {
             ...analyzeExpandCurve(samples, startW, targetW, persistentIds),
@@ -1065,15 +1154,17 @@ async function runSuite() {
     glState.maxWidthLagPt = 0;
     glState.capturing = true;
     let midStep = 0;
-    const midSamples = await sampleMotion(dockEl, 700, (t) => {
+    const midSamples = await sampleMotion(dockEl, 700, (t, mark) => {
         if (midStep === 0) {
             midStep = 1;
+            mark.firstInput(true);
             movePointer(rootEl, pidMid, drMid.right - 14, drMid.top + 40);
         } else if (midStep === 1 && t >= 130) {
             midStep = 2;
             movePointer(rootEl, pidMid, drMid.right - 14, drMid.top - 80);
         } else if (midStep === 2 && t >= 240) {
             midStep = 3;
+            mark.effectiveInput();
             movePointer(rootEl, pidMid, drMid.right - 14, drMid.top + 40);
         }
     });
@@ -1108,12 +1199,14 @@ async function runSuite() {
     const relSamples = await sampleMotion(
         dockEl,
         480,
-        (t) => {
+        (t, mark) => {
             if (relStep === 0) {
                 relStep = 1;
+                mark.firstInput(true);
                 movePointer(rootEl, pidRel, drRel.right - 14, drRel.top + 40);
             } else if (relStep === 1 && t >= 100) {
                 relStep = 2;
+                mark.effectiveInput();
                 rootEl.dispatchEvent(
                     new PointerEvent("pointerup", {
                         bubbles: true,
@@ -1731,6 +1824,7 @@ async function runSuite() {
         520,
         () => {},
         new Set(["notes"]),
+        { inputAtStart: true },
     );
     glState.capturing = false;
     executeHook = null;
@@ -1785,12 +1879,19 @@ async function runSuite() {
         glState.capturing = true;
         setSnapExternal!(makeSnapshot(step1Dock, step1Desktop));
         let firedStep2 = false;
-        const samples = await sampleMotion(dockEl, 640, (t) => {
-            if (!firedStep2 && t >= delayMs) {
-                firedStep2 = true;
-                setSnapExternal!(makeSnapshot(step2Dock, step2Desktop));
-            }
-        });
+        const samples = await sampleMotion(
+            dockEl,
+            640,
+            (t, mark) => {
+                if (!firedStep2 && t >= delayMs) {
+                    firedStep2 = true;
+                    mark.effectiveInput();
+                    setSnapExternal!(makeSnapshot(step2Dock, step2Desktop));
+                }
+            },
+            new Set(),
+            { inputAtStart: true },
+        );
         glState.capturing = false;
         return {
             delayMs,
@@ -1922,7 +2023,9 @@ async function runSuite() {
             cancelable: true,
         }),
     );
-    const kbDownSamples = await sampleMotion(dockEl, 460, () => {});
+    const kbDownSamples = await sampleMotion(dockEl, 460, () => {}, new Set(), {
+        inputAtStart: true,
+    });
     glState.capturing = false;
     const kbFocusDown =
         document.activeElement

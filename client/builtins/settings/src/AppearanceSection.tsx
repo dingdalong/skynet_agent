@@ -121,12 +121,15 @@ export function AppearanceSection({
     const draggingRef = useRef(false);
     const pointerGuardActiveRef = useRef(false);
     const cancelledDragRef = useRef(false);
+    const pendingCommitRef = useRef(false);
     const mountedRef = useRef(true);
     const detachCancelGuardsRef = useRef<(() => void) | null>(null);
     const inFlightTargetRef = useRef<number | null>(null);
     const queuedTargetRef = useRef<number | null>(null);
     const savedIntensityRef = useRef(savedIntensity);
     savedIntensityRef.current = savedIntensity;
+    const onChangeGlassIntensityRef = useRef(onChangeGlassIntensity);
+    onChangeGlassIntensityRef.current = onChangeGlassIntensity;
 
     const detachCancelGuards = useCallback(() => {
         detachCancelGuardsRef.current?.();
@@ -138,9 +141,16 @@ export function AppearanceSection({
         mountedRef.current = true;
         return () => {
             mountedRef.current = false;
+            // Cancel only an unfinished drag gesture; already-committed operations
+            // (a pending pointer-release microtask or queuedTargetRef waiting behind
+            // an in-flight save) still flush reliably across section switches.
+            if (
+                (draggingRef.current || pointerGuardActiveRef.current) &&
+                !pendingCommitRef.current
+            ) {
+                cancelledDragRef.current = true;
+            }
             draggingRef.current = false;
-            cancelledDragRef.current = true;
-            queuedTargetRef.current = null;
             detachCancelGuards();
         };
     }, [detachCancelGuards]);
@@ -176,11 +186,13 @@ export function AppearanceSection({
         cancelledDragRef.current = true;
         draggingRef.current = false;
         detachCancelGuards();
-        setDraftIntensity(
-            queuedTargetRef.current ??
-                inFlightTargetRef.current ??
-                savedIntensityRef.current,
-        );
+        if (mountedRef.current) {
+            setDraftIntensity(
+                queuedTargetRef.current ??
+                    inFlightTargetRef.current ??
+                    savedIntensityRef.current,
+            );
+        }
     }, [detachCancelGuards]);
 
     const beginPointerDragGuard = useCallback(() => {
@@ -215,16 +227,13 @@ export function AppearanceSection({
 
     const runSave = (target: number) => {
         inFlightTargetRef.current = target;
-        setSavingIntensity(true);
-        void onChangeGlassIntensity(target)
+        if (mountedRef.current) setSavingIntensity(true);
+        void onChangeGlassIntensityRef
+            .current(target)
             .catch(() => false)
             .then((ok) => {
-                if (!mountedRef.current) {
-                    inFlightTargetRef.current = null;
-                    queuedTargetRef.current = null;
-                    return;
-                }
                 const persisted = ok ? target : savedIntensityRef.current;
+                if (ok) savedIntensityRef.current = target;
                 const queued = queuedTargetRef.current;
                 queuedTargetRef.current = null;
                 if (queued !== null && queued !== persisted) {
@@ -232,6 +241,7 @@ export function AppearanceSection({
                     return;
                 }
                 inFlightTargetRef.current = null;
+                if (!mountedRef.current) return;
                 setSavingIntensity(false);
                 if (!draggingRef.current) {
                     setDraftIntensity(queued !== null ? queued : persisted);
@@ -242,17 +252,19 @@ export function AppearanceSection({
     const executeCommit = (rawValue: number) => {
         detachCancelGuards();
         draggingRef.current = false;
-        if (!mountedRef.current || cancelledDragRef.current) {
+        if (cancelledDragRef.current) {
             cancelledDragRef.current = false;
-            setDraftIntensity(
-                queuedTargetRef.current ??
-                    inFlightTargetRef.current ??
-                    savedIntensityRef.current,
-            );
+            if (mountedRef.current) {
+                setDraftIntensity(
+                    queuedTargetRef.current ??
+                        inFlightTargetRef.current ??
+                        savedIntensityRef.current,
+                );
+            }
             return;
         }
         const next = normalizeGlassIntensity(rawValue);
-        setDraftIntensity(next);
+        if (mountedRef.current) setDraftIntensity(next);
         if (inFlightTargetRef.current !== null) {
             // Serialize at most one latest target behind the active save so fast reverts (e.g. 35 -> 36 -> 35)
             // never early-return against stale savedIntensity and never race out of order.
@@ -264,9 +276,17 @@ export function AppearanceSection({
     };
 
     const commitIntensity = (rawValue: number) => {
+        if (cancelledDragRef.current) {
+            executeCommit(rawValue);
+            return;
+        }
         if (pointerGuardActiveRef.current) {
+            pendingCommitRef.current = true;
             // Let synchronous pointercancel/touchcancel listeners finish in this event turn before committing.
-            queueMicrotask(() => executeCommit(rawValue));
+            queueMicrotask(() => {
+                pendingCommitRef.current = false;
+                executeCommit(rawValue);
+            });
             return;
         }
         executeCommit(rawValue);

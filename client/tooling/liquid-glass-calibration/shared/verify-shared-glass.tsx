@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { Button, LayerProvider, Theme } from "@astryxdesign/core";
 import { InternationalizationProvider } from "@astryxdesign/core/i18n";
@@ -1946,6 +1947,123 @@ async function runSuite() {
         retainedImagesAfterSettingsUnmount: getRetainedGlassImageCount(),
     };
 
+    // H11: Committed 35 -> 36 (pending) -> 35 (committed) -> IMMEDIATE page switch (unmount)
+    //      -> wait for saves -> return (remount) -> MUST emit [36, 35], persist 35, show "35（默认）"!
+    settingsCtrl!.setMounted(true);
+    await waitFrames(4);
+    await resetSettingsTo(35);
+    deferWrites = true;
+    getSlider().focus();
+    getSlider().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+    await waitFrames(2);
+    getSlider().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+    );
+    // Switch section immediately before save(36) settles!
+    settingsCtrl!.setMounted(false);
+    await waitFrames(2);
+    pendingSaves.shift()?.resolve(true);
+    await waitFrames(3);
+    const pendingAfterFirstOnUnmount = pendingSaves.length;
+    pendingSaves.shift()?.resolve(true);
+    await waitFrames(3);
+    // Return to Appearance section
+    settingsCtrl!.setMounted(true);
+    await waitFrames(4);
+    const revert35_36_35_unmount = {
+        writes: [...writes],
+        pendingAfterFirstOnUnmount,
+        persistedVal,
+        labelAfterReturn: getValLabel(),
+    };
+
+    // H12: Pointer release commit (35 -> 36 [pending] -> pointer drag + pointerup to ~80)
+    //      followed IMMEDIATELY (same tick!) by page switch (unmount) -> MUST flush both!
+    await resetSettingsTo(35);
+    deferWrites = true;
+    getSlider().focus();
+    getSlider().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+    await waitFrames(2);
+    const ctrlEl12 = getControl();
+    const rect12 = ctrlEl12.getBoundingClientRect();
+    ctrlEl12.dispatchEvent(
+        new PointerEvent("pointerdown", {
+            bubbles: true,
+            pointerId: 30,
+            pointerType: "mouse",
+            button: 0,
+            buttons: 1,
+            clientX: rect12.left + rect12.width * 0.8,
+            clientY: rect12.top + rect12.height / 2,
+        }),
+    );
+    await waitFrames(2);
+    ctrlEl12.dispatchEvent(
+        new PointerEvent("pointerup", {
+            bubbles: true,
+            pointerId: 30,
+            pointerType: "mouse",
+            button: 0,
+            clientX: rect12.left + rect12.width * 0.8,
+            clientY: rect12.top + rect12.height / 2,
+        }),
+    );
+    // Unmount in the very same synchronous tick after pointerup (before microtask runs)!
+    flushSync(() => {
+        settingsCtrl!.setMounted(false);
+    });
+    await waitFrames(2);
+    pendingSaves.shift()?.resolve(true);
+    await waitFrames(3);
+    const pendingAfterFirstPointerUnmount = pendingSaves.length;
+    pendingSaves.shift()?.resolve(true);
+    await waitFrames(3);
+    settingsCtrl!.setMounted(true);
+    await waitFrames(4);
+    const pointerCommitThenUnmount = {
+        writes: [...writes],
+        pendingAfterFirstPointerUnmount,
+        persistedVal,
+        labelAfterReturn: getValLabel(),
+    };
+
+    // H13: Unfinished drag WHILE save(36) is pending -> immediate unmount -> MUST NOT write drag value!
+    await resetSettingsTo(35);
+    deferWrites = true;
+    getSlider().focus();
+    getSlider().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+    await waitFrames(2);
+    const ctrlEl13 = getControl();
+    const rect13 = ctrlEl13.getBoundingClientRect();
+    ctrlEl13.dispatchEvent(
+        new PointerEvent("pointerdown", {
+            bubbles: true,
+            pointerId: 31,
+            pointerType: "mouse",
+            button: 0,
+            buttons: 1,
+            clientX: rect13.left + rect13.width * 0.85,
+            clientY: rect13.top + rect13.height / 2,
+        }),
+    );
+    await waitFrames(2);
+    settingsCtrl!.setMounted(false);
+    await waitFrames(2);
+    pendingSaves.shift()?.resolve(true);
+    await waitFrames(3);
+    const unfinishedDragDuringPendingUnmount = {
+        writes: [...writes],
+        remainingPending: pendingSaves.length,
+        persistedVal,
+        retainedImagesAfterSettingsUnmount: getRetainedGlassImageCount(),
+    };
+
     fixes.fix5_sliderCancelAndCommit = {
         trackCancel,
         thumbCancel,
@@ -1960,6 +2078,9 @@ async function runSuite() {
         failThenQueuedOk,
         okThenQueuedFail,
         unmountCancel,
+        revert35_36_35_unmount,
+        pointerCommitThenUnmount,
+        unfinishedDragDuringPendingUnmount,
     };
 
     results.settingsPreview = {

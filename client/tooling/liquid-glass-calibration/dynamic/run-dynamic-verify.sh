@@ -112,9 +112,13 @@ if [ "$RUN_CHROMIUM" -eq 1 ]; then
 fi
 
 if [ "$RUN_NEG_TEST" -eq 1 ]; then
-    echo "[5b/5] Running 15-fault negative-mutation assertion self-test"
+    echo "[5b/5] Running 18-fault targeted negative-mutation assertion self-test"
     node "$SCRIPT_DIR/test-negative-assertions.mjs" \
         "$OUT_DIR/verify-dock-motion-result.json"
+    if [ "$RUN_CHROMIUM" -eq 1 ]; then
+        node "$SCRIPT_DIR/test-negative-assertions.mjs" \
+            "$OUT_DIR/verify-dock-motion-chromium.json"
+    fi
 fi
 
 echo "DONE: Clean-room Stage 1B dynamic verification written to $OUT_DIR"

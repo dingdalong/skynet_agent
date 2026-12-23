@@ -87,6 +87,77 @@ function cadenceScale(obj, label) {
     return Math.min(Math.max(median / 16.67, 1.0), 2.15);
 }
 
+function checkTimingBreakdown(
+    obj,
+    label,
+    { requireLaterEffectiveInput = false } = {},
+) {
+    const preWait = reqNum(obj?.preInputWaitMs, `${label}.preInputWaitMs`);
+    const firstIn = reqNum(obj?.firstInputAtMs, `${label}.firstInputAtMs`);
+    const lastIn = reqNum(
+        obj?.lastEffectiveInputAtMs,
+        `${label}.lastEffectiveInputAtMs`,
+    );
+    const onsetAt = reqNum(obj?.onsetAtMs, `${label}.onsetAtMs`);
+    const t98At = reqNum(obj?.t98AtMs, `${label}.t98AtMs`);
+    const onsetFromFirst = reqNum(obj?.onsetMs, `${label}.onsetMs`);
+    const t98FromFirst = reqNum(obj?.t98FromInputMs, `${label}.t98FromInputMs`);
+    const t98FromLast = reqNum(
+        obj?.t98FromLastInputMs,
+        `${label}.t98FromLastInputMs`,
+    );
+    const t98FromOnset = reqNum(obj?.t98FromOnsetMs, `${label}.t98FromOnsetMs`);
+    if (
+        preWait === null ||
+        firstIn === null ||
+        lastIn === null ||
+        onsetAt === null ||
+        t98At === null ||
+        onsetFromFirst === null ||
+        t98FromFirst === null ||
+        t98FromLast === null ||
+        t98FromOnset === null
+    ) {
+        return;
+    }
+    check(preWait >= 0, `[FAIL] ${label}.preInputWaitMs=${preWait} < 0`);
+    check(
+        Math.abs(preWait - firstIn) <= 0.25,
+        `[FAIL] ${label}.preInputWaitMs(${preWait}) !== firstInputAtMs(${firstIn})`,
+    );
+    if (requireLaterEffectiveInput) {
+        check(
+            lastIn > firstIn,
+            `[FAIL] ${label}.lastEffectiveInputAtMs(${lastIn}) <= firstInputAtMs(${firstIn})`,
+        );
+    } else {
+        check(
+            lastIn >= firstIn,
+            `[FAIL] ${label}.lastEffectiveInputAtMs(${lastIn}) < firstInputAtMs(${firstIn})`,
+        );
+    }
+    check(
+        onsetAt >= firstIn && t98At >= onsetAt,
+        `[FAIL] ${label} non-monotonic timestamps: first=${firstIn}, onset=${onsetAt}, t98=${t98At}`,
+    );
+    check(
+        Math.abs(onsetAt - firstIn - onsetFromFirst) <= 0.25,
+        `[FAIL] ${label}.onsetMs(${onsetFromFirst}) !== onsetAtMs(${onsetAt}) - firstInputAtMs(${firstIn})`,
+    );
+    check(
+        Math.abs(t98At - firstIn - t98FromFirst) <= 0.25,
+        `[FAIL] ${label}.t98FromInputMs(${t98FromFirst}) !== t98AtMs(${t98At}) - firstInputAtMs(${firstIn})`,
+    );
+    check(
+        Math.abs(t98At - lastIn - t98FromLast) <= 0.25,
+        `[FAIL] ${label}.t98FromLastInputMs(${t98FromLast}) !== t98AtMs(${t98At}) - lastEffectiveInputAtMs(${lastIn})`,
+    );
+    check(
+        Math.abs(t98At - onsetAt - t98FromOnset) <= 0.25,
+        `[FAIL] ${label}.t98FromOnsetMs(${t98FromOnset}) !== t98AtMs(${t98At}) - onsetAtMs(${onsetAt})`,
+    );
+}
+
 if (!s) {
     console.error(`[FAIL] Missing scenarios object in ${verifyPath}`);
     process.exit(1);
@@ -104,6 +175,7 @@ if (Array.isArray(db?.repeats)) {
     for (let i = 0; i < db.repeats.length; i += 1) {
         const rep = db.repeats[i];
         const repScale = cadenceScale(rep, `directBaseline[${i}]`);
+        checkTimingBreakdown(rep, `directBaseline[${i}]`);
         checkRange(
             rep.onsetMs,
             1,
@@ -214,6 +286,7 @@ for (const [name, maxIconStep] of [
     check(Boolean(obj), `[MISSING] scenarios.${name}`);
     if (!obj) continue;
     const objScale = cadenceScale(obj, name);
+    checkTimingBreakdown(obj, name);
     checkRange(
         obj.onsetMs,
         1,
@@ -261,6 +334,7 @@ for (const [name, maxIconStep] of [
 // 5. Edge wiggle + First/Middle/Last 2->3 + Shrink 3->2 (wide & narrow)
 const wig = s.edgeWiggle;
 const wigScale = cadenceScale(wig, "edgeWiggle");
+checkTimingBreakdown(wig, "edgeWiggle", { requireLaterEffectiveInput: true });
 checkRange(wig?.finalWidthPt, 307.5, 308.5, "edgeWiggle.finalWidthPt");
 checkRange(
     wig?.t98FromOnsetMs,
@@ -269,6 +343,7 @@ checkRange(
     "edgeWiggle.t98FromOnsetMs",
 );
 checkRange(wig?.t98FromInputMs, 260, 405, "edgeWiggle.t98FromInputMs");
+checkRange(wig?.t98FromLastInputMs, 220, 360, "edgeWiggle.t98FromLastInputMs");
 checkRange(
     wig?.maxSingleFrameWidthJumpPt,
     0.5,

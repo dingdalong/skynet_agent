@@ -67,7 +67,7 @@ bash client/tooling/liquid-glass-calibration/run-calibration.sh \
 
 ## 共享 S1 与公共 UI 复现验证（3D.5）
 
-从全新空目录一键执行 WKWebView、Chromium、真实 `app-bootstrap.ts` 沙盒 iframe、Docker `app-toolchain` 双模板 6 组合及 13 项负向变异自检：
+从全新空目录一键执行 WKWebView、Chromium、真实 `app-bootstrap.ts` 沙盒 iframe、Docker `app-toolchain` 双模板 6 组合及 16 项定向负向变异自检：
 
 ```bash
 bash client/tooling/liquid-glass-calibration/shared/run-shared-verify.sh \
