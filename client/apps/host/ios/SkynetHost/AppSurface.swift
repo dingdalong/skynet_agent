@@ -30,7 +30,7 @@ final class AppSurface: UIView, WKNavigationDelegate {
             }
         }
     }
-    @objc var reduceTransparency = false {
+    @objc var reduceTransparency = UIAccessibility.isReduceTransparencyEnabled {
         didSet {
             guard oldValue != reduceTransparency else { return }
             syncReduceTransparency()

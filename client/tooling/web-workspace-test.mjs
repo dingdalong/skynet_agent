@@ -25,6 +25,31 @@ export async function verifyWorkspace(page) {
     assert.equal(composerInteraction.userSelect, "text");
     assert.equal(composerInteraction.contextBlocked, false);
 
+    // Agent SessionSidebar constrains nested SideNavItem CSS grid tracks so long titles never overflow horizontally.
+    const sidebarConstraint = await agentFrame.evaluate(() => {
+        const nav = document.querySelector("[data-agent-sessions-nav]");
+        if (!nav) return null;
+        const scroller =
+            Array.from(nav.querySelectorAll("div")).find((el) => {
+                const cs = getComputedStyle(el);
+                return cs.overflowY === "auto" || cs.overflowX === "hidden";
+            }) ?? nav;
+        const group = nav.querySelector('[role="group"]');
+        return {
+            hasNav: true,
+            scrollWidth: scroller.scrollWidth,
+            clientWidth: scroller.clientWidth,
+            groupGridCols: group
+                ? getComputedStyle(group).gridTemplateColumns
+                : "none",
+        };
+    });
+    assert(sidebarConstraint?.hasNav, "Agent sidebar nav missing");
+    assert(
+        sidebarConstraint.scrollWidth <= sidebarConstraint.clientWidth + 1,
+        `Agent sidebar overflowed horizontally: ${sidebarConstraint.scrollWidth} > ${sidebarConstraint.clientWidth}`,
+    );
+
     // Pasting over-limit text mid-draft must reject the paste cleanly without truncating existing text.
     const box = editor(page);
     await box.fill("hello world");

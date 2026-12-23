@@ -653,6 +653,7 @@ export function SessionSideNav({
     return (
         <SideNav
             aria-label="会话列表"
+            data-agent-sessions-nav=""
             topContent={
                 !isCollapsed ? (
                     <SidebarFilterBar
@@ -789,7 +790,12 @@ export function SessionDrawer({
                                 onSearchChange={setSearchQuery}
                                 onRunningOnlyChange={setRunningOnly}
                             />
-                            <VStack as="nav" aria-label="会话列表" gap={2}>
+                            <VStack
+                                as="nav"
+                                aria-label="会话列表"
+                                data-agent-sessions-nav=""
+                                gap={2}
+                            >
                                 <SessionGroups
                                     sessions={sessions}
                                     state={state}

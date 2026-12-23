@@ -57,7 +57,7 @@ final class AppSurface: NSView, WKNavigationDelegate {
             }
         }
     }
-    @objc var reduceTransparency: Bool = false {
+    @objc var reduceTransparency: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
         didSet {
             guard oldValue != reduceTransparency else { return }
             syncReduceTransparency()

@@ -1401,7 +1401,8 @@ final class WebViewTests: XCTestCase {
         )
         _ = try await harness.web.evaluateJavaScript("\(callRow).click()")
         try await harness.until("document.querySelector('button[aria-label=\"复制消息\"]') !== null")
-        // Verify Apple child-app bootstrap seeds data-reduce-transparency and disables ChatLayout blurLayer cleanly.
+        // Verify Apple child-app bootstrap seeds data-reduce-transparency, selector hits ONLY ChatLayout's blurLayer,
+        // and nested SessionSidebar keeps long titles ellipsized with actions inside bounds.
         let bootstrapScript = try AppPresentation.bootstrap(
             snapshot: ["preferences": ["appearance": "system", "reduceMotion": false]],
             presentationId: "reduce-transparency-check",
@@ -1414,22 +1415,31 @@ final class WebViewTests: XCTestCase {
             try await harness.web.evaluateJavaScript(
                 """
                 (() => {
-                    const layer = document.querySelector('.astryx-chat-layout > :last-child > div:empty');
-                    if (!layer) return 'missing-layer';
+                    const matched = document.querySelectorAll('.agent-chat.astryx-chat-layout > :last-child > div:empty');
+                    if (matched.length !== 1) return 'match-count:' + matched.length;
+                    const layer = matched[0];
                     const before = getComputedStyle(layer).backdropFilter || getComputedStyle(layer).webkitBackdropFilter || 'none';
                     document.documentElement.dataset.reduceTransparency = 'true';
                     const csAfter = getComputedStyle(layer);
                     const after = csAfter.backdropFilter || csAfter.webkitBackdropFilter || 'none';
                     const bgAfter = csAfter.backgroundImage || '';
                     document.documentElement.dataset.reduceTransparency = 'false';
-                    return before.includes('blur') && after === 'none' && bgAfter.includes('linear-gradient')
+                    const restored = getComputedStyle(layer).backdropFilter || getComputedStyle(layer).webkitBackdropFilter || 'none';
+                    const nav = document.querySelector('[data-agent-sessions-nav]');
+                    const navRect = nav?.getBoundingClientRect();
+                    const nestedGroup = nav?.querySelector('[role="group"] [role="group"]');
+                    const nestedGridCols = nestedGroup ? getComputedStyle(nestedGroup).gridTemplateColumns : '';
+                    const actionBtns = Array.from(nav?.querySelectorAll('button[aria-label*="的操作"]') ?? []);
+                    const actionsInside = Boolean(navRect && actionBtns.length > 0 && actionBtns.every(b => b.getBoundingClientRect().right <= navRect.right + 1));
+                    return before.includes('blur') && after === 'none' && bgAfter.includes('linear-gradient') && restored.includes('blur') && actionsInside && nestedGridCols.length > 0
                         ? 'ok'
-                        : JSON.stringify({before, after, bgAfter});
+                        : JSON.stringify({before, after, bgAfter, restored, actionsInside, nestedGridCols, actionCount: actionBtns.length});
                 })()
                 """
             ) as? String
         XCTAssertEqual(
-            blurToggleOk, "ok", "Agent ChatLayout blurLayer must disable blur under reduceTransparency")
+            blurToggleOk, "ok",
+            "Agent blurLayer fallback (1 exact match) and SessionSidebar action bounds must hold in WebKit")
         try await harness.activateToolbar("sidebar")
         try await harness.until(
             "(document.querySelector('nav[aria-label=\"会话列表\"]')?.getBoundingClientRect().width ?? 999) < 100"

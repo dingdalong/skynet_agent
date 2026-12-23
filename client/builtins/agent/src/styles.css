@@ -101,10 +101,19 @@
         background-image: none;
     }
 }
+/* Astryx SideNavItem nested children use a CSS grid without minmax(0, 1fr),
+   allowing long nowrap session titles to widen past the sidebar and push row actions off-screen. */
+[data-agent-sessions-nav] [role="group"] {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+}
+[data-agent-sessions-nav] [role="group"] > div {
+    min-width: 0;
+}
 /* Astryx ChatLayout blurLayer does not query reduced-transparency or increased-contrast;
-   replace its 12px backdrop blur with a clean solid surface fade under those preferences. */
-:root[data-reduce-transparency="true"]
-    .astryx-chat-layout
+   replace its 12px backdrop blur with a solid surface fade scoped strictly to Agent's ChatLayout. */
+:where(:root[data-reduce-transparency="true"])
+    .agent-chat.astryx-chat-layout
     > :last-child
     > div:empty {
     -webkit-backdrop-filter: none;
@@ -118,7 +127,7 @@
     );
 }
 @media (prefers-reduced-transparency: reduce) {
-    .astryx-chat-layout > :last-child > div:empty {
+    .agent-chat.astryx-chat-layout > :last-child > div:empty {
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
         -webkit-mask-image: none;
@@ -131,11 +140,7 @@
     }
 }
 @media (prefers-contrast: more) {
-    .astryx-chat-layout > :last-child > div:empty,
-    :root[data-reduce-transparency="true"]
-        .astryx-chat-layout
-        > :last-child
-        > div:empty {
+    .agent-chat.astryx-chat-layout > :last-child > div:empty {
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
         -webkit-mask-image: none;

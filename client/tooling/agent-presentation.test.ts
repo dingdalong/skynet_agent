@@ -1910,16 +1910,24 @@ describe("agent UI presentation helpers", () => {
         expect(examplesIdx).toBeGreaterThan(composerIdx);
     });
 
-    it("replaces ChatLayout blurLayer with a solid surface fallback under reduced transparency and increased contrast", () => {
+    it("replaces Agent ChatLayout blurLayer cleanly and constrains nested SessionSidebar grid tracks", () => {
         const css = readFileSync(
             new URL("../builtins/agent/src/styles.css", import.meta.url),
             "utf8",
         );
-        const selector = ".astryx-chat-layout > :last-child > div:empty";
+        const sidebarSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/SessionSidebar.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        const selector =
+            ".agent-chat.astryx-chat-layout > :last-child > div:empty";
 
-        // 1. Covers Apple data-reduce-transparency attribute, browser prefers-reduced-transparency, and prefers-contrast: more.
+        // 1. Agent blurLayer fallback is strictly scoped to .agent-chat and covers Apple attr, reduced-transparency, and increased-contrast.
         const reduceAttr = css.match(
-            /:root\[data-reduce-transparency="true"\]\s+\.astryx-chat-layout\s+>\s+:last-child\s+>\s+div:empty\s*\{[^}]+\}/,
+            /:where\(:root\[data-reduce-transparency="true"\]\)\s+\.agent-chat\.astryx-chat-layout\s+>\s+:last-child\s+>\s+div:empty\s*\{[^}]+\}/,
         );
         expect(reduceAttr).not.toBeNull();
         expect(reduceAttr![0]).toContain("backdrop-filter: none");
@@ -1952,15 +1960,18 @@ describe("agent UI presentation helpers", () => {
 
         const contrastMedia = extractBlock("@media (prefers-contrast: more)");
         expect(contrastMedia).toContain(selector);
-        expect(contrastMedia).toContain(
-            ':root[data-reduce-transparency="true"]',
-        );
         expect(contrastMedia).toContain("backdrop-filter: none");
         expect(contrastMedia).toContain("var(--color-background-surface)");
         expect(contrastMedia).toContain("var(--color-border-emphasized");
         expect(contrastMedia).not.toContain("!important");
 
-        // 2. Never targets fragile StyleX hashed utility classes (e.g., .xvn2z4z / .x67t5t6).
+        // 2. Nested SideNavItem grid constraint keeps long session titles ellipsized and row actions inside bounds.
+        expect(sidebarSource).toContain('data-agent-sessions-nav=""');
+        expect(css).toContain('[data-agent-sessions-nav] [role="group"]');
+        expect(css).toContain("grid-template-columns: minmax(0, 1fr)");
+        expect(css).toContain('[data-agent-sessions-nav] [role="group"] > div');
+
+        // 3. Never targets fragile StyleX hashed utility classes (e.g., .xvn2z4z / .x67t5t6).
         expect(css).not.toMatch(/\.x[a-z0-9]{5,8}\b/);
     });
 });

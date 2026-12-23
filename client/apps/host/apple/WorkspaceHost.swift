@@ -174,6 +174,7 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
     private var modal = false
     private var darkAppearance = false
     private var accessibilityObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
     #if os(iOS)
         private var safeAreaInsetsCache: UIEdgeInsets = .zero
     #endif
@@ -299,9 +300,23 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             ) { [weak self] _ in
                 self?.sendAccessibility()
             }
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.sendAccessibility()
+            }
         #else
             accessibilityObserver = NotificationCenter.default.addObserver(
                 forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.sendAccessibility()
+            }
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
@@ -313,6 +328,14 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
     required init?(coder: NSCoder) { nil }
     func reload() {
         for (id, surface) in surfaces { visibility(id, surface, false) }
+        let controller = web.configuration.userContentController
+        controller.removeAllUserScripts()
+        let reduceLiteral = currentReduceTransparency ? "true" : "false"
+        controller.addUserScript(
+            WKUserScript(
+                source: "document.documentElement.dataset.reduceTransparency = \"\(reduceLiteral)\";",
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true))
         web.load(URLRequest(url: page))
     }
     func toggleCommandPalette() {
@@ -656,9 +679,15 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
             if let accessibilityObserver {
                 NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
             }
+            if let foregroundObserver {
+                NotificationCenter.default.removeObserver(foregroundObserver)
+            }
         #else
             if let accessibilityObserver {
                 NotificationCenter.default.removeObserver(accessibilityObserver)
+            }
+            if let foregroundObserver {
+                NotificationCenter.default.removeObserver(foregroundObserver)
             }
         #endif
         if let observation { core.unobserve(observation) }
