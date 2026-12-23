@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import type { AppSummary, HostSnapshot, Workspace } from "@skynet/contracts";
 import {
@@ -1344,5 +1345,79 @@ describe("workspace presentation", () => {
             reduceMotion: false,
         });
         expect(rmOff.growRevealIds).toEqual([]);
+    });
+
+    it("scopes host menu frosted CSS strictly to host menus using Astryx tokens with full solid fallbacks", () => {
+        const css = readFileSync(
+            new URL("../packages/workspace/src/launcher.css", import.meta.url),
+            "utf8",
+        );
+        const menuSelector =
+            '[popover]:popover-open > .astryx-popover:has([role="menu"])';
+
+        // Helper to extract the balanced block body for an at-rule header.
+        const extractBlock = (header: string): string => {
+            const start = css.indexOf(header);
+            expect(start, `Missing block ${header}`).toBeGreaterThanOrEqual(0);
+            const open = css.indexOf("{", start);
+            let depth = 0;
+            for (let i = open; i < css.length; i++) {
+                if (css[i] === "{") depth++;
+                else if (css[i] === "}") {
+                    depth--;
+                    if (depth === 0) return css.slice(open + 1, i);
+                }
+            }
+            throw new Error(`Unclosed block ${header}`);
+        };
+
+        // 1. Frosted menu rule lives exclusively inside @supports backdrop-filter, using Astryx tokens (no hex, no !important).
+        const supportsBlock = extractBlock("@supports (");
+        const frostedStart = supportsBlock.indexOf(menuSelector);
+        expect(frostedStart).toBeGreaterThanOrEqual(0);
+        const frostedRule = supportsBlock.slice(
+            frostedStart,
+            supportsBlock.indexOf("}", frostedStart) + 1,
+        );
+        expect(frostedRule).toContain("light-dark(");
+        expect(frostedRule).toContain("var(--color-background-surface)");
+        expect(frostedRule).toContain("var(--color-background-body)");
+        expect(frostedRule).toContain("var(--color-on-dark)");
+        expect(frostedRule).toContain("var(--color-on-light)");
+        expect(frostedRule).toContain("var(--shadow-low)");
+        expect(frostedRule).toContain("blur(36px) saturate(1.5)");
+        expect(frostedRule).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(frostedRule).not.toContain("!important");
+
+        // 2. Host-menu rule never leaks into bare global .astryx-popover or [role="menu"] selectors.
+        expect(css).not.toMatch(/^\s*\.astryx-popover\s*\{/m);
+        expect(css).not.toMatch(/^\s*\[role="menu"\]\s*\{/m);
+
+        // 3. All three accessibility solid fallbacks exist after @supports, with zero !important and zero hardcoded hex.
+        const reduceAttrMatch = css.match(
+            /:root\[data-reduce-transparency="true"\]\s+\[popover\]:popover-open\s+>\s+\.astryx-popover:has\(\[role="menu"\]\)\s*\{[^}]+\}/,
+        );
+        expect(reduceAttrMatch).not.toBeNull();
+        expect(reduceAttrMatch![0]).toContain(
+            "var(--color-background-popover)",
+        );
+        expect(reduceAttrMatch![0]).toContain("backdrop-filter: none");
+        expect(reduceAttrMatch![0]).not.toContain("!important");
+
+        const reducedMedia = extractBlock(
+            "@media (prefers-reduced-transparency: reduce)",
+        );
+        expect(reducedMedia).toContain(menuSelector);
+        expect(reducedMedia).toContain("var(--color-background-popover)");
+        expect(reducedMedia).toContain("backdrop-filter: none");
+
+        const contrastMedia = extractBlock("@media (prefers-contrast: more)");
+        expect(contrastMedia).toContain(menuSelector);
+        expect(contrastMedia).toContain(
+            ':root[data-reduce-transparency="true"]',
+        );
+        expect(contrastMedia).toContain("var(--color-background-popover)");
+        expect(contrastMedia).toContain("var(--color-border-emphasized");
+        expect(contrastMedia).toContain("backdrop-filter: none");
     });
 });

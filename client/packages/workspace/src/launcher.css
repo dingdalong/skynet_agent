@@ -150,6 +150,46 @@
         -webkit-backdrop-filter: blur(18px) saturate(1.15);
         backdrop-filter: blur(18px) saturate(1.15);
     }
+
+    /* Host menus: calibrated pure-CSS frosted surface matching macOS regular glass */
+    [popover]:popover-open > .astryx-popover:has([role="menu"]) {
+        background-color: light-dark(
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 80%,
+                        var(--color-background-body)
+                    )
+                    76%,
+                transparent
+            ),
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 84%,
+                        var(--color-on-dark)
+                    )
+                    66%,
+                transparent
+            )
+        );
+        box-shadow:
+            0 0 0 0.5px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-light) 10%, transparent),
+                    color-mix(in oklab, var(--color-on-light) 36%, transparent)
+                ),
+            inset 0 0 0 1px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-dark) 58%, transparent),
+                    color-mix(in oklab, var(--color-on-dark) 14%, transparent)
+                ),
+            var(--shadow-low);
+        -webkit-backdrop-filter: blur(36px) saturate(1.5);
+        backdrop-filter: blur(36px) saturate(1.5);
+    }
 }
 
 /* Keep home-screen icon labels legible over both sunlit sky/water and dark foliage */
@@ -188,6 +228,15 @@
     backdrop-filter: none;
 }
 
+:root[data-reduce-transparency="true"]
+    [popover]:popover-open
+    > .astryx-popover:has([role="menu"]) {
+    background-color: var(--color-background-popover);
+    box-shadow: var(--shadow-low);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
 @media (prefers-reduced-transparency: reduce) {
     [data-dock-liquid-glass] {
         display: none !important;
@@ -204,6 +253,13 @@
 
     .skynet-overview-scrim {
         background-color: var(--color-background-body);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    [popover]:popover-open > .astryx-popover:has([role="menu"]) {
+        background-color: var(--color-background-popover);
+        box-shadow: var(--shadow-low);
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
     }
@@ -226,6 +282,18 @@
 
     .skynet-overview-scrim {
         background-color: var(--color-background-body);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    [popover]:popover-open > .astryx-popover:has([role="menu"]),
+    :root[data-reduce-transparency="true"]
+        [popover]:popover-open
+        > .astryx-popover:has([role="menu"]) {
+        background-color: var(--color-background-popover);
+        box-shadow:
+            inset 0 0 0 1px var(--color-border-emphasized, var(--color-border)),
+            var(--shadow-low);
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
     }
