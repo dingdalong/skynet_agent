@@ -47,6 +47,35 @@ final class WebViewTests: XCTestCase {
             }
         }
     }
+    private static var appKitLaunched = false
+
+    private func hostInVisibleWindow(_ web: WKWebView) -> NSWindow {
+        let app = NSApplication.shared
+        if !Self.appKitLaunched {
+            Self.appKitLaunched = true
+            app.setActivationPolicy(.accessory)
+            app.finishLaunching()
+        }
+        let rect = NSRect(x: 40, y: 40, width: web.frame.width, height: web.frame.height)
+        let window = NSWindow(
+            contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.level = .floating
+        window.contentView = web
+        window.orderFrontRegardless()
+        let deadline = Date().addingTimeInterval(0.15)
+        while Date() < deadline {
+            if let event = app.nextEvent(
+                matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default,
+                dequeue: true)
+            {
+                app.sendEvent(event)
+            }
+        }
+        return window
+    }
+
     func testWorkspaceAppIconGeometry() async throws {
         _ = NSApplication.shared
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -73,7 +102,11 @@ final class WebViewTests: XCTestCase {
                             kind === 'initial' ? snapshot : null}}};
                         """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             let web = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: 780), configuration: config)
-            defer { web.stopLoading() }
+            let window = hostInVisibleWindow(web)
+            defer {
+                window.orderOut(nil)
+                web.stopLoading()
+            }
             web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
             for (area, size) in [("desktop", 60.0), ("dock", 60.0), ("overview", 24.0)] {
                 let selector: String
@@ -730,7 +763,11 @@ final class WebViewTests: XCTestCase {
                     }}}};
                     """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 760), configuration: config)
-        defer { web.stopLoading() }
+        let window = hostInVisibleWindow(web)
+        defer {
+            window.orderOut(nil)
+            web.stopLoading()
+        }
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
 
         func until(
@@ -2036,7 +2073,7 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(harness.presentations[1]["section"] as? String, "外观与显示")
         XCTAssertEqual(harness.presentations[1]["dark"] as? Bool, true)
         try await harness.until(
-            "window.__skynetInitialSnapshot.state.section==='appearance' && document.querySelector('[data-wallpaper-preview]').style.background.includes('wallpapers/') && document.querySelector('[data-wallpaper-preview]').style.background.includes('--wallpaper-')"
+            "window.__skynetInitialSnapshot.state.section==='appearance' && document.querySelector('[data-wallpaper-preview]').style.background.includes('data:image/webp;base64,') && document.querySelector('[data-wallpaper-preview]').style.background.includes('--wallpaper-') && document.querySelector('[data-glass-preview=\"true\"]')?.getAttribute('data-liquid-glass-region') === 'true'"
         )
         try await harness.until(
             "document.querySelector('input[role=switch]').parentElement.getBoundingClientRect().width>=28")
@@ -2601,7 +2638,11 @@ final class WebViewTests: XCTestCase {
                     }}}};
                     """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 760), configuration: config)
-        defer { web.stopLoading() }
+        let window = hostInVisibleWindow(web)
+        defer {
+            window.orderOut(nil)
+            web.stopLoading()
+        }
         web.load(URLRequest(url: URL(string: "skynet-host://workspace/index.html")!))
 
         func until(_ expr: String, message: String) async throws {
@@ -2610,7 +2651,7 @@ final class WebViewTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(80))
             }
             let diag = try? await web.evaluateJavaScript(
-                "JSON.stringify({rt:document.documentElement.dataset.reduceTransparency,glass:document.querySelector('[data-drop-area=dock]')?.dataset.dockGlass,canvasW:document.querySelector('[data-dock-liquid-glass]')?.getBoundingClientRect().width})"
+                "JSON.stringify({hidden:document.hidden,vis:document.visibilityState,rt:document.documentElement.dataset.reduceTransparency,glass:document.querySelector('[data-drop-area=dock]')?.dataset.dockGlass,topGlass:document.querySelector('[data-liquid-glass-region]')?.dataset.glassRegionActive,canvasDisplay:document.querySelector('[data-dock-liquid-glass]')?.style.display,canvasW:document.querySelector('[data-dock-liquid-glass]')?.getBoundingClientRect().width})"
             )
             XCTFail("Timed out: \(message) diag=\(diag ?? "")")
         }
