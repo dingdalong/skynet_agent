@@ -63,8 +63,8 @@ export function resolveHostGlassCssVars(
 }
 
 /**
- * Applies the active document's glassIntensity preference once at the document root.
- * Skips redundant style writes when the normalized intensity and scope are unchanged.
+ * Applies the active document's glassIntensity preference at the document root as the single source of truth.
+ * Updates CSS custom properties first, then `data-glass-intensity`, skipping only values already applied.
  */
 export function applyDocumentGlassIntensity(
     intensity: number | undefined,
@@ -73,21 +73,17 @@ export function applyDocumentGlassIntensity(
     const normalized = normalizeGlassIntensity(intensity);
     if (typeof document === "undefined") return normalized;
     const root = document.documentElement;
-    const scope = includeHostSurfaces ? "host" : "surface";
     const expected = String(normalized);
-    if (
-        root.dataset.glassIntensity === expected &&
-        root.dataset.glassScope === scope
-    ) {
-        return normalized;
-    }
-    root.dataset.glassIntensity = expected;
-    root.dataset.glassScope = scope;
     const vars = includeHostSurfaces
         ? resolveHostGlassCssVars(normalized)
         : resolveGlassSurfaceCssVars(normalized);
     for (const [prop, val] of Object.entries(vars)) {
-        root.style.setProperty(prop, val);
+        if (root.style.getPropertyValue(prop) !== val) {
+            root.style.setProperty(prop, val);
+        }
+    }
+    if (root.dataset.glassIntensity !== expected) {
+        root.dataset.glassIntensity = expected;
     }
     return normalized;
 }

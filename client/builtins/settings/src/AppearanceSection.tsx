@@ -123,7 +123,8 @@ export function AppearanceSection({
     const cancelledDragRef = useRef(false);
     const mountedRef = useRef(true);
     const detachCancelGuardsRef = useRef<(() => void) | null>(null);
-    const commitSeqRef = useRef(0);
+    const inFlightTargetRef = useRef<number | null>(null);
+    const queuedTargetRef = useRef<number | null>(null);
     const savedIntensityRef = useRef(savedIntensity);
     savedIntensityRef.current = savedIntensity;
 
@@ -139,15 +140,20 @@ export function AppearanceSection({
             mountedRef.current = false;
             draggingRef.current = false;
             cancelledDragRef.current = true;
+            queuedTargetRef.current = null;
             detachCancelGuards();
         };
     }, [detachCancelGuards]);
 
     useEffect(() => {
-        if (!draggingRef.current && !savingIntensity) {
+        if (
+            !draggingRef.current &&
+            inFlightTargetRef.current === null &&
+            queuedTargetRef.current === null
+        ) {
             setDraftIntensity(savedIntensity);
         }
-    }, [savedIntensity, savingIntensity]);
+    }, [savedIntensity]);
 
     const systemPrefersDark = useMediaQuery("(prefers-color-scheme: dark)");
     const systemReduced = useMediaQuery("(prefers-reduced-motion: reduce)");
@@ -170,7 +176,11 @@ export function AppearanceSection({
         cancelledDragRef.current = true;
         draggingRef.current = false;
         detachCancelGuards();
-        setDraftIntensity(savedIntensityRef.current);
+        setDraftIntensity(
+            queuedTargetRef.current ??
+                inFlightTargetRef.current ??
+                savedIntensityRef.current,
+        );
     }, [detachCancelGuards]);
 
     const beginPointerDragGuard = useCallback(() => {
@@ -203,26 +213,54 @@ export function AppearanceSection({
         };
     }, [cancelActiveDrag, detachCancelGuards]);
 
+    const runSave = (target: number) => {
+        inFlightTargetRef.current = target;
+        setSavingIntensity(true);
+        void onChangeGlassIntensity(target)
+            .catch(() => false)
+            .then((ok) => {
+                if (!mountedRef.current) {
+                    inFlightTargetRef.current = null;
+                    queuedTargetRef.current = null;
+                    return;
+                }
+                const persisted = ok ? target : savedIntensityRef.current;
+                const queued = queuedTargetRef.current;
+                queuedTargetRef.current = null;
+                if (queued !== null && queued !== persisted) {
+                    runSave(queued);
+                    return;
+                }
+                inFlightTargetRef.current = null;
+                setSavingIntensity(false);
+                if (!draggingRef.current) {
+                    setDraftIntensity(queued !== null ? queued : persisted);
+                }
+            });
+    };
+
     const executeCommit = (rawValue: number) => {
         detachCancelGuards();
         draggingRef.current = false;
         if (!mountedRef.current || cancelledDragRef.current) {
             cancelledDragRef.current = false;
-            setDraftIntensity(savedIntensityRef.current);
+            setDraftIntensity(
+                queuedTargetRef.current ??
+                    inFlightTargetRef.current ??
+                    savedIntensityRef.current,
+            );
             return;
         }
         const next = normalizeGlassIntensity(rawValue);
         setDraftIntensity(next);
+        if (inFlightTargetRef.current !== null) {
+            // Serialize at most one latest target behind the active save so fast reverts (e.g. 35 -> 36 -> 35)
+            // never early-return against stale savedIntensity and never race out of order.
+            queuedTargetRef.current = next;
+            return;
+        }
         if (next === savedIntensityRef.current) return;
-        const seq = ++commitSeqRef.current;
-        setSavingIntensity(true);
-        void onChangeGlassIntensity(next).then((ok) => {
-            if (!mountedRef.current || commitSeqRef.current !== seq) return;
-            setSavingIntensity(false);
-            if (!ok) {
-                setDraftIntensity(savedIntensityRef.current);
-            }
-        });
+        runSave(next);
     };
 
     const commitIntensity = (rawValue: number) => {
@@ -307,8 +345,9 @@ export function AppearanceSection({
                             size="sm"
                             isDisabled={
                                 transparencyBlocked ||
-                                savingIntensity ||
-                                (draftIntensity === DEFAULT_GLASS_INTENSITY &&
+                                (!savingIntensity &&
+                                    draftIntensity ===
+                                        DEFAULT_GLASS_INTENSITY &&
                                     savedIntensity === DEFAULT_GLASS_INTENSITY)
                             }
                             onClick={() => {
@@ -405,7 +444,7 @@ export function AppearanceSection({
                     <Text type="supporting" color="secondary">
                         {transparencyBlocked
                             ? REDUCED_TRANSPARENCY_REASON
-                            : "松手保存后同步更新桌面顶栏、Dock 与宿主浮层；预览区与桌面共用 S1 光学模型，降级时自动回退为磨砂或实底"}
+                            : "松手保存后同步更新桌面顶栏、Dock 与浮层；预览效果与桌面保持一致，降低透明度时自动退回实底"}
                     </Text>
                 </VStack>
 

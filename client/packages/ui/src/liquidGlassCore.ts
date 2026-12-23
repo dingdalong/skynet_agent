@@ -107,6 +107,8 @@ export interface LiquidGlassRegionHandle {
         dark?: boolean;
         intensity?: number;
     }): void;
+    /** Re-check geometry after React layout commits (position/alignment/gap/same-size swaps); skips GPU draw when unchanged. */
+    syncLayout(): void;
     destroy(): void;
 }
 
@@ -580,29 +582,70 @@ export function applyLiquidGlassOpticalUniforms(
     }
 }
 
-const imagePromiseCache = new Map<string, Promise<HTMLImageElement | null>>();
-const imageReadyCache = new Map<string, HTMLImageElement>();
+interface RetainedGlassImage {
+    refs: number;
+    ready: HTMLImageElement | null;
+    promise: Promise<HTMLImageElement | null> | null;
+}
 
-export function loadGlassImage(src: string): Promise<HTMLImageElement | null> {
+const retainedGlassImages = new Map<string, RetainedGlassImage>();
+
+function retainGlassImageSrc(src: string): RetainedGlassImage | null {
+    if (!src) return null;
+    let entry = retainedGlassImages.get(src);
+    if (!entry) {
+        entry = { refs: 0, ready: null, promise: null };
+        retainedGlassImages.set(src, entry);
+    }
+    entry.refs += 1;
+    return entry;
+}
+
+function releaseGlassImageSrc(src: string): void {
+    if (!src) return;
+    const entry = retainedGlassImages.get(src);
+    if (!entry) return;
+    entry.refs -= 1;
+    if (entry.refs <= 0) {
+        entry.ready = null;
+        entry.promise = null;
+        retainedGlassImages.delete(src);
+    }
+}
+
+function loadRetainedGlassImage(src: string): Promise<HTMLImageElement | null> {
     if (!src) return Promise.resolve(null);
-    const cached = imagePromiseCache.get(src);
-    if (cached) return cached;
+    const entry = retainedGlassImages.get(src);
+    if (!entry) return Promise.resolve(null);
+    if (entry.ready) return Promise.resolve(entry.ready);
+    if (entry.promise) return entry.promise;
     const promise = new Promise<HTMLImageElement | null>((resolve) => {
         const img = new Image();
         img.decoding = "async";
         img.onload = () => {
-            imageReadyCache.set(src, img);
+            if (retainedGlassImages.get(src) !== entry || entry.refs <= 0) {
+                resolve(null);
+                return;
+            }
+            entry.ready = img;
             resolve(img);
         };
         img.onerror = () => {
-            imagePromiseCache.delete(src);
-            imageReadyCache.delete(src);
+            if (retainedGlassImages.get(src) === entry) {
+                entry.ready = null;
+                entry.promise = null;
+            }
             resolve(null);
         };
         img.src = src;
     });
-    imagePromiseCache.set(src, promise);
+    entry.promise = promise;
     return promise;
+}
+
+/** Diagnostic counter for active reference-counted background image entries (drops to 0 once all regions unmount). */
+export function getRetainedGlassImageCount(): number {
+    return retainedGlassImages.size;
 }
 
 function compileShader(
@@ -814,6 +857,7 @@ export function createLiquidGlassSurface(
     let uniforms: CoreUniformLocations | null = null;
 
     let currentSrc = "";
+    let retainedSrc = "";
     let activeImage: HTMLImageElement | null = null;
     let uploadedImage: HTMLImageElement | null = null;
     let failedUploadSrc: string | null = null;
@@ -854,7 +898,7 @@ export function createLiquidGlassSurface(
         ) {
             return;
         }
-        const ready = imageReadyCache.get(currentSrc);
+        const ready = retainedGlassImages.get(currentSrc)?.ready ?? null;
         if (ready) {
             activeImage = ready;
             imageRequestedForSrc = currentSrc;
@@ -864,7 +908,7 @@ export function createLiquidGlassSurface(
         imageRequestedForSrc = currentSrc;
         const seq = ++loadSeq;
         const requestedSrc = currentSrc;
-        void loadGlassImage(requestedSrc).then((img) => {
+        void loadRetainedGlassImage(requestedSrc).then((img) => {
             if (disposed || seq !== loadSeq || currentSrc !== requestedSrc) {
                 return;
             }
@@ -936,13 +980,20 @@ export function createLiquidGlassSurface(
             if (!activeImage) ensureImageRequested();
             return;
         }
+        const prevRetained = retainedSrc;
+        if (src) retainGlassImageSrc(src);
+        retainedSrc = src;
+        if (prevRetained) releaseGlassImageSrc(prevRetained);
+
         currentSrc = src;
         imageRequestedForSrc = "";
         if (failedUploadSrc !== src) {
             failedUploadSrc = null;
         }
         lastFrame = null;
-        const ready = src ? imageReadyCache.get(src) : undefined;
+        const ready = src
+            ? (retainedGlassImages.get(src)?.ready ?? null)
+            : null;
         if (ready) {
             activeImage = ready;
             imageRequestedForSrc = src;
@@ -1308,6 +1359,10 @@ export function createLiquidGlassSurface(
                 if (vertexBuffer) gl.deleteBuffer(vertexBuffer);
                 if (program) gl.deleteProgram(program);
             }
+            if (retainedSrc) {
+                releaseGlassImageSrc(retainedSrc);
+                retainedSrc = "";
+            }
             gl = null;
             program = null;
             texture = null;
@@ -1485,23 +1540,33 @@ export function attachLiquidGlassRegion(
         observedEls = next;
     };
 
-    const isOwnCanvasOnlyMutation = (record: MutationRecord): boolean => {
-        const added = Array.from(record.addedNodes);
-        const removed = Array.from(record.removedNodes);
-        const all = [...added, ...removed];
-        return all.length > 0 && all.every((n) => n === surface.canvas);
+    const isOwnCanvasMutation = (record: MutationRecord): boolean => {
+        if (record.target === surface.canvas) return true;
+        if (record.type === "childList") {
+            const added = Array.from(record.addedNodes);
+            const removed = Array.from(record.removedNodes);
+            const all = [...added, ...removed];
+            return all.length > 0 && all.every((n) => n === surface.canvas);
+        }
+        return false;
     };
 
     const childObserver =
         typeof MutationObserver === "function"
             ? new MutationObserver((records) => {
-                  if (records.every(isOwnCanvasOnlyMutation)) return;
-                  syncObservedElements();
-                  surface.invalidateFrame();
+                  if (records.every(isOwnCanvasMutation)) return;
+                  if (records.some((r) => r.type === "childList")) {
+                      syncObservedElements();
+                  }
                   scheduleDraw();
               })
             : null;
-    childObserver?.observe(hostEl, { childList: true, subtree: true });
+    childObserver?.observe(hostEl, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style"],
+    });
 
     syncObservedElements();
     surface.setSource(options.backgroundSrc);
@@ -1526,6 +1591,11 @@ export function attachLiquidGlassRegion(
             if (changed) {
                 scheduleDraw();
             }
+        },
+        syncLayout() {
+            if (disposed) return;
+            syncObservedElements();
+            scheduleDraw();
         },
         destroy() {
             disposed = true;

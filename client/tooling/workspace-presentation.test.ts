@@ -10,11 +10,14 @@ import {
 } from "@skynet/contracts";
 import { computeDockGlassGeometry } from "../packages/workspace/src/dockLiquidGlass";
 import {
+    applyDocumentGlassIntensity,
     resolveGlassSurfaceCssVars,
     resolveHostGlassCssVars,
 } from "../packages/ui/src/glassMaterial";
 import {
     buildLiquidGlassFragmentShader,
+    createLiquidGlassSurface,
+    getRetainedGlassImageCount,
     LIQUID_GLASS_ACTIVE_PARAMS,
     LIQUID_GLASS_CANVAS_PAD,
     LIQUID_GLASS_FRAGMENT_SHADER,
@@ -1369,6 +1372,127 @@ describe("workspace presentation", () => {
         expect(
             Number.parseInt(css100["--skynet-menu-blur"], 10),
         ).toBeGreaterThan(36);
+    });
+
+    it("applies document glass CSS vars reliably even when data-glass-intensity was pre-set externally", () => {
+        const g = globalThis as unknown as { document?: unknown };
+        const prevDoc = g.document;
+        const styles = new Map<string, string>();
+        let styleWrites = 0;
+        const dataset: Record<string, string | undefined> = {};
+        try {
+            g.document = {
+                documentElement: {
+                    dataset,
+                    style: {
+                        getPropertyValue: (prop: string) =>
+                            styles.get(prop) ?? "",
+                        setProperty: (prop: string, val: string) => {
+                            styleWrites += 1;
+                            styles.set(prop, val);
+                        },
+                    },
+                },
+            };
+
+            // Initial default 35
+            applyDocumentGlassIntensity(35, false);
+            expect(dataset.glassIntensity).toBe("35");
+            expect(styles.get("--skynet-pill-blur")).toBe("28px");
+            const writesAfterInit = styleWrites;
+
+            // Repeating identical value writes 0 style properties
+            applyDocumentGlassIntensity(35, false);
+            expect(styleWrites).toBe(writesAfterInit);
+
+            // Simulate external pre-mutation of data-glass-intensity before applyDocumentGlassIntensity
+            dataset.glassIntensity = "100";
+            applyDocumentGlassIntensity(100, false);
+            expect(dataset.glassIntensity).toBe("100");
+            expect(styles.get("--skynet-pill-blur")).toBe("40px");
+
+            dataset.glassIntensity = "0";
+            applyDocumentGlassIntensity(0, false);
+            expect(dataset.glassIntensity).toBe("0");
+            expect(styles.get("--skynet-pill-blur")).toBe("18px");
+
+            applyDocumentGlassIntensity(35, false);
+            expect(dataset.glassIntensity).toBe("35");
+            expect(styles.get("--skynet-pill-blur")).toBe("28px");
+        } finally {
+            g.document = prevDoc;
+        }
+    });
+
+    it("releases retained background image references when switching sources and unmounting surfaces", () => {
+        const g = globalThis as unknown as {
+            document?: unknown;
+            window?: unknown;
+            Image?: unknown;
+        };
+        const prevDoc = g.document;
+        const prevWin = g.window;
+        const prevImg = g.Image;
+        const makeCanvas = () => ({
+            style: { display: "" },
+            setAttribute: () => {},
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            remove: () => {},
+        });
+        const makeHost = () => ({
+            append: () => {},
+            prepend: () => {},
+        });
+        try {
+            g.document = {
+                hidden: true,
+                documentElement: { dataset: {} },
+                createElement: () => makeCanvas(),
+                addEventListener: () => {},
+                removeEventListener: () => {},
+            };
+            g.window = {
+                addEventListener: () => {},
+                removeEventListener: () => {},
+            };
+            g.Image = class FakeImage {
+                src = "";
+                decoding = "";
+            };
+
+            const s1 = createLiquidGlassSurface({
+                hostEl: makeHost() as unknown as HTMLElement,
+                canvasAttr: "data-test-canvas",
+                callbacks: { onNeedsDraw: () => {}, onDeactivate: () => {} },
+            });
+            const s2 = createLiquidGlassSurface({
+                hostEl: makeHost() as unknown as HTMLElement,
+                canvasAttr: "data-test-canvas",
+                callbacks: { onNeedsDraw: () => {}, onDeactivate: () => {} },
+            });
+
+            // Shared source across two surfaces keeps exactly 1 entry.
+            s1.setSource("data:image/webp;base64,SHARED");
+            s2.setSource("data:image/webp;base64,SHARED");
+            expect(getRetainedGlassImageCount()).toBe(1);
+
+            // Cycling 20 distinct images on s1 never leaks prior entries.
+            for (let i = 0; i < 20; i++) {
+                s1.setSource(`data:image/webp;base64,IMG_${i}`);
+                expect(getRetainedGlassImageCount()).toBe(2);
+            }
+
+            // Destroying both surfaces releases all references cleanly to 0.
+            s1.destroy();
+            expect(getRetainedGlassImageCount()).toBe(1);
+            s2.destroy();
+            expect(getRetainedGlassImageCount()).toBe(0);
+        } finally {
+            g.document = prevDoc;
+            g.window = prevWin;
+            g.Image = prevImg;
+        }
     });
 
     it("maintains the fixed-shell geometry invariant across reorders, chained mutations, settle, and reduceMotion toggles", () => {

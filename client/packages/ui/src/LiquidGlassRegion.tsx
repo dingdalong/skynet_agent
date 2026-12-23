@@ -84,6 +84,10 @@ export function LiquidGlassRegion({
         });
     }, [backgroundSrc, dark, previewIntensity]);
 
+    useLayoutEffect(() => {
+        handleRef.current?.syncLayout();
+    });
+
     const mergedStyle = useMemo<CSSProperties>(() => {
         const previewVars =
             previewIntensity !== undefined

@@ -339,26 +339,66 @@ export async function verifyWorkspace(page) {
     );
     assert.notEqual(restoredMedium, "0s");
 
-    // Verify Liquid Glass slider saves on commit, syncs host CSS vars, survives reload, and resets cleanly to default 35.
+    // Verify Liquid Glass slider saves on commit, syncs BOTH host AND sub-app iframe CSS vars
+    // across 35 -> 100 -> 0 -> reload -> 35, and resets cleanly to default 35.
     const glassSlider = settings.getByRole("slider", {
         name: "液态玻璃质感",
         exact: true,
     });
     await glassSlider.waitFor();
     assert.equal(await glassSlider.getAttribute("aria-valuenow"), "35");
+    await settingsFrame.waitForFunction(
+        () =>
+            document.documentElement.dataset.glassIntensity === "35" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-pill-blur")
+                .trim() === "28px",
+    );
     await glassSlider.focus();
     await page.keyboard.press("End");
     await settingsFrame.waitForFunction(
         () =>
             document
                 .querySelector('[data-glass-intensity-section] [role="slider"]')
-                ?.getAttribute("aria-valuenow") === "100",
+                ?.getAttribute("aria-valuenow") === "100" &&
+            document.documentElement.dataset.glassIntensity === "100" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-pill-blur")
+                .trim() === "40px",
     );
     await page.waitForFunction(
         () =>
             getComputedStyle(document.documentElement)
                 .getPropertyValue("--skynet-menu-blur")
                 .trim() === "46px",
+    );
+    await page.keyboard.press("Home");
+    await settingsFrame.waitForFunction(
+        () =>
+            document
+                .querySelector('[data-glass-intensity-section] [role="slider"]')
+                ?.getAttribute("aria-valuenow") === "0" &&
+            document.documentElement.dataset.glassIntensity === "0" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-pill-blur")
+                .trim() === "18px",
+    );
+    await page.waitForFunction(
+        () =>
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-menu-blur")
+                .trim() === "22px",
+    );
+    await page.keyboard.press("End");
+    await settingsFrame.waitForFunction(
+        () =>
+            document
+                .querySelector('[data-glass-intensity-section] [role="slider"]')
+                ?.getAttribute("aria-valuenow") === "100" &&
+            document.documentElement.dataset.glassIntensity === "100" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-pill-blur")
+                .trim() === "40px",
     );
 
     await page.reload();
@@ -376,7 +416,11 @@ export async function verifyWorkspace(page) {
         () =>
             document
                 .querySelector('[data-glass-intensity-section] [role="slider"]')
-                ?.getAttribute("aria-valuenow") === "100",
+                ?.getAttribute("aria-valuenow") === "100" &&
+            document.documentElement.dataset.glassIntensity === "100" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-pill-blur")
+                .trim() === "40px",
     );
     await settings
         .getByRole("button", { name: "恢复默认", exact: true })
@@ -385,7 +429,11 @@ export async function verifyWorkspace(page) {
         () =>
             document
                 .querySelector('[data-glass-intensity-section] [role="slider"]')
-                ?.getAttribute("aria-valuenow") === "35",
+                ?.getAttribute("aria-valuenow") === "35" &&
+            document.documentElement.dataset.glassIntensity === "35" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-pill-blur")
+                .trim() === "28px",
     );
     await page.waitForFunction(
         () =>

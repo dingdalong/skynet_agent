@@ -2037,7 +2037,9 @@ final class WebViewTests: XCTestCase {
             }
             await fulfillment(of: [rejected], timeout: TestTimeouts.short)
         }
-        for validVal in [0, 72, 100, AccountPreferences.defaultGlassIntensity] {
+        for (validVal, expectedBlur) in [
+            (0, "18px"), (72, "35px"), (100, "40px"), (AccountPreferences.defaultGlassIntensity, "28px"),
+        ] {
             let saved = expectation(description: "valid glassIntensity \(validVal) accepted")
             core.request(lease: settingsLease, kind: "preferences.set", input: ["glassIntensity": validVal]) {
                 result in
@@ -2048,7 +2050,7 @@ final class WebViewTests: XCTestCase {
             }
             await fulfillment(of: [saved], timeout: TestTimeouts.short)
             try await harness.until(
-                "document.querySelector('[data-glass-intensity-section] [role=\"slider\"]')?.getAttribute('aria-valuenow') === '\(validVal)'"
+                "document.querySelector('[data-glass-intensity-section] [role=\"slider\"]')?.getAttribute('aria-valuenow') === '\(validVal)' && document.documentElement.dataset.glassIntensity === '\(validVal)' && getComputedStyle(document.documentElement).getPropertyValue('--skynet-pill-blur').trim() === '\(expectedBlur)'"
             )
         }
         try await harness.capture(client.appendingPathComponent("test-artifacts/settings-webkit.png"))
