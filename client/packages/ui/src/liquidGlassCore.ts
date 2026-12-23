@@ -278,7 +278,26 @@ export function readReduceMotion(): boolean {
     );
 }
 
-export function readEffectiveDark(): boolean {
+export function readEffectiveDark(hostEl?: HTMLElement): boolean {
+    if (hostEl) {
+        if (
+            typeof window !== "undefined" &&
+            typeof window.getComputedStyle === "function"
+        ) {
+            const scheme = window
+                .getComputedStyle(hostEl)
+                .colorScheme?.trim()
+                .toLowerCase();
+            if (scheme === "dark") return true;
+            if (scheme === "light") return false;
+        }
+        const scopedTheme =
+            typeof hostEl.closest === "function"
+                ? hostEl.closest<HTMLElement>("[data-theme]")?.dataset.theme
+                : undefined;
+        if (scopedTheme === "dark") return true;
+        if (scopedTheme === "light") return false;
+    }
     if (typeof document !== "undefined") {
         const theme = document.documentElement.dataset.theme;
         if (theme === "dark") return true;
@@ -1386,7 +1405,7 @@ export function attachLiquidGlassRegion(
             drawnPills.push(pill);
         }
 
-        const effectiveDark = darkOverride ?? readEffectiveDark();
+        const effectiveDark = darkOverride ?? readEffectiveDark(hostEl);
         const effectiveIntensity =
             intensityOverride !== undefined
                 ? normalizeGlassIntensity(intensityOverride)

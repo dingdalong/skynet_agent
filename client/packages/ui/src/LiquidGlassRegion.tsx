@@ -8,7 +8,7 @@ import {
     type CSSProperties,
     type Ref,
 } from "react";
-import { HStack } from "@astryxdesign/core";
+import { HStack, useTheme } from "@astryxdesign/core";
 import { resolveGlassSurfaceCssVars } from "./glassMaterial";
 import {
     attachLiquidGlassRegion,
@@ -46,6 +46,8 @@ export function LiquidGlassRegion({
 }: LiquidGlassRegionProps) {
     const regionRef = useRef<HTMLElement | null>(null);
     const handleRef = useRef<LiquidGlassRegionHandle | null>(null);
+    const { mode } = useTheme();
+    const dark = mode === "dark";
 
     const mergedRef = useCallback(
         (node: HTMLElement | null) => {
@@ -62,6 +64,7 @@ export function LiquidGlassRegion({
             rootEl: el,
             hostEl: el,
             backgroundSrc,
+            dark,
             intensity: previewIntensity,
             watchViewportIntersection: true,
         });
@@ -76,9 +79,10 @@ export function LiquidGlassRegion({
     useEffect(() => {
         handleRef.current?.update({
             backgroundSrc,
+            dark,
             intensity: previewIntensity,
         });
-    }, [backgroundSrc, previewIntensity]);
+    }, [backgroundSrc, dark, previewIntensity]);
 
     const mergedStyle = useMemo<CSSProperties>(() => {
         const previewVars =

@@ -19,6 +19,7 @@ import {
     LIQUID_GLASS_CANVAS_PAD,
     LIQUID_GLASS_FRAGMENT_SHADER,
     LIQUID_GLASS_PARAM_KEYS,
+    readEffectiveDark,
     resolveGlassOpticalUniforms,
     shouldDisableLiquidGlass,
 } from "../packages/ui/src/liquidGlassCore";
@@ -1143,6 +1144,59 @@ describe("workspace presentation", () => {
                 dataReduceTransparency: true,
             }),
         ).toBe(true);
+    });
+
+    it("resolves scoped dark/light themes before falling back to document root and prefers-color-scheme", () => {
+        const g = globalThis as unknown as {
+            window?: unknown;
+            document?: unknown;
+        };
+        const prevWindow = g.window;
+        const prevDoc = g.document;
+        let computedScheme = "light dark";
+        let rootTheme: string | undefined = "light";
+        let prefersDark = false;
+        try {
+            g.document = {
+                documentElement: {
+                    get dataset() {
+                        return rootTheme ? { theme: rootTheme } : {};
+                    },
+                },
+            };
+            g.window = {
+                getComputedStyle: () => ({ colorScheme: computedScheme }),
+                matchMedia: () => ({ matches: prefersDark }),
+            };
+            const fakeEl = (scopedTheme?: string) =>
+                ({
+                    closest: () =>
+                        scopedTheme
+                            ? { dataset: { theme: scopedTheme } }
+                            : null,
+                }) as unknown as HTMLElement;
+
+            // Scoped CSS color-scheme (e.g. nested Astryx <Theme mode="dark">) overrides root light.
+            computedScheme = "dark";
+            expect(readEffectiveDark(fakeEl())).toBe(true);
+            computedScheme = "light";
+            rootTheme = "dark";
+            expect(readEffectiveDark(fakeEl())).toBe(false);
+
+            // Multi-value "light dark" falls through to scoped [data-theme], then root <html data-theme>, then matchMedia.
+            computedScheme = "light dark";
+            rootTheme = "light";
+            expect(readEffectiveDark(fakeEl("dark"))).toBe(true);
+            expect(readEffectiveDark(fakeEl())).toBe(false);
+            rootTheme = undefined;
+            prefersDark = true;
+            expect(readEffectiveDark(fakeEl())).toBe(true);
+            prefersDark = false;
+            expect(readEffectiveDark()).toBe(false);
+        } finally {
+            g.window = prevWindow;
+            g.document = prevDoc;
+        }
     });
 
     it("guards Dock Liquid Glass GLSL against reverse smoothstep and unguarded pow undefined behavior", () => {
