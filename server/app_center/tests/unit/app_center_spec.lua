@@ -36,17 +36,95 @@ describe("应用中心公开目录", function()
     end)
     after_each(function() scope:restore() end)
 
-    it("离线获批应用仍可发现，待审应用只出现在管理员列表", function()
-        center.documents.echo = { approved = { name = "Echo" } }
+    it("离线获批应用仍可发现，目录返回可信 developer，待审应用只出现在管理员列表", function()
+        center.documents.echo = {
+            creator_username = "alice",
+            approved = { name = "Echo" },
+        }
         center.documents.pending = { pending = { name = "待审" } }
         local page = center:handle_request({}, "AppCenterListReq", {})
         assert.are.equal(2, #page.catalog)
+        assert.are.equal("平台内置", page.catalog[1].developer)
         assert.are.equal("echo", page.catalog[2].app_id)
+        assert.are.equal("alice", page.catalog[2].developer)
         assert.is_false(page.catalog[2].online)
         assert.same({}, page.services)
         page = center:handle_request({ administrator = true }, "AppCenterListReq", {})
         assert.are.equal(3, #page.services)
         assert.are.equal("pending", page.services[3].app_id)
+    end)
+
+    it("待审与测试槽仅允许中心管理员或应用管理员读取已声明的商店图片素材，拒绝普通用户与非素材文件", function()
+        local root = os.tmpname()
+        os.remove(root)
+        local pending_digest = string.rep("1", 64)
+        local test_digest = string.rep("2", 64)
+        for _, digest in ipairs({ pending_digest, test_digest }) do
+            local folder = root .. "/notes/" .. digest
+            Packages.ensure_directory(folder .. "/store/screenshots")
+            local m <close> = assert(io.open(folder .. "/manifest.json", "wb"))
+            assert(m:write(
+                '{"files":{"runtime.js":"a","store/icon.png":"b","store/screenshots/01.png":"c","store/draft.png":"d"}}'
+            ))
+            local r <close> = assert(io.open(folder .. "/runtime.js", "wb"))
+            assert(r:write("secret-runtime"))
+            local ic <close> = assert(io.open(folder .. "/store/icon.png", "wb"))
+            assert(ic:write("icon-bytes-" .. digest:sub(1, 1)))
+            local sc <close> = assert(io.open(folder .. "/store/screenshots/01.png", "wb"))
+            assert(sc:write("shot-bytes-" .. digest:sub(1, 1)))
+            local dr <close> = assert(io.open(folder .. "/store/draft.png", "wb"))
+            assert(dr:write("undeclared-draft"))
+        end
+        config.app_center.client_package_root = root
+        finally(function()
+            config.app_center.client_package_root = "/unused"
+            Packages.remove_tree(root)
+        end)
+        center.documents.notes = {
+            _id = "notes",
+            created = true,
+            pending = {
+                name = "Notes",
+                client = {
+                    digest = pending_digest,
+                    icon = "store/icon.png",
+                    screenshots = { "store/screenshots/01.png" },
+                },
+            },
+            test_slot = {
+                name = "Notes",
+                client = {
+                    digest = test_digest,
+                    icon = "store/icon.png",
+                    screenshots = { "store/screenshots/01.png" },
+                },
+            },
+        }
+        local function fetch(identity, digest, path)
+            return center:handle_request(identity, "AppCenterClientPackageFileReq", {
+                app_id = "notes",
+                digest = digest,
+                path = path,
+                offset = 0,
+                max_bytes = 1024,
+            })
+        end
+
+        -- 普通用户不能读取待审或测试槽的任何文件
+        assert.are_not.equal(1, fetch({ user_id = "u-normal" }, pending_digest, "store/icon.png").ret)
+        assert.are_not.equal(1, fetch({ user_id = "u-normal" }, test_digest, "store/screenshots/01.png").ret)
+
+        -- 中心管理员可读取 pending 与 test_slot 已声明图标与展示图，但不能读取 runtime.js 或未声明文件
+        local admin = { user_id = "u-admin", administrator = true }
+        assert.are.equal("icon-bytes-1", fetch(admin, pending_digest, "store/icon.png").data)
+        assert.are.equal("shot-bytes-2", fetch(admin, test_digest, "store/screenshots/01.png").data)
+        assert.are_not.equal(1, fetch(admin, pending_digest, "runtime.js").ret)
+        assert.are_not.equal(1, fetch(admin, pending_digest, "store/draft.png").ret)
+
+        -- 本应用管理员同样可读取待审与测试槽声明素材，且不可越权读取 runtime.js
+        local app_admin = { user_id = "u-dev", app_admin_ids = { "notes" } }
+        assert.are.equal("icon-bytes-2", fetch(app_admin, test_digest, "store/icon.png").data)
+        assert.are_not.equal(1, fetch(app_admin, test_digest, "runtime.js").ret)
     end)
 
     it("客户端包按批准摘要分块读取，清单解析一次后复用", function()
@@ -1079,7 +1157,17 @@ describe("应用中心审批与写入边界", function()
                     assert.is_false(opts.allow_sandboxes)
                     return {
                         image_id = pinned,
-                        client = { name = "Notes", version = "0.1.0", digest = test_digest },
+                        client = {
+                            name = "Notes",
+                            version = "0.1.0",
+                            description = "随手记下想法与清单",
+                            category = "productivity",
+                            introduction = "一款轻量云端笔记应用，支持多端同步与快速检索。",
+                            release_notes = "首个版本，支持笔记创建与搜索。",
+                            icon = "store/icon.png",
+                            screenshots = { "store/screenshots/01.png" },
+                            digest = test_digest,
+                        },
                         deploy = table.deep_copy(packaged_deploy),
                     }
                 end,
@@ -2033,6 +2121,38 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(1, #warn_logs)
         assert.are.equal("override_risk", warn_logs[1].method)
         assert.matches("ai_verdict=block", warn_logs[1].msg, 1, true)
+
+        -- 3.1 含客户端包但缺少正式上架展示资料时，submit_release 与 review 批准均须强门禁拦截，且驳回仍允许
+        c.documents.gate.test_slot.client = {
+            version = "0.1.0",
+            description = "短",
+            digest = string.rep("f", 64),
+        }
+        local incomplete_sub = c:platform_submit_release({}, "agent", agent_key, {
+            app_id = "gate",
+            user_id = "u-dev",
+        })
+        assert.is_false(incomplete_sub.ok)
+        assert.matches("正式上架资料不完整", incomplete_sub.error)
+        assert.matches("应用图标", incomplete_sub.error)
+        assert.matches("应用展示图", incomplete_sub.error)
+
+        c.documents.gate.pending = {
+            request_id = "incomplete-pending",
+            name = "门禁测试",
+            image = "registry.local/gate:t1",
+            image_id = img_1,
+            client = { version = "0.1.0", description = "仅有一句话简介", digest = string.rep("f", 64) },
+            deploy = { schema = "gate/schema.proto", memory_mib = 256 },
+            ai_review = { status = "completed", verdict = "pass", image_id = img_1 },
+        }
+        assert.error_matches(function()
+            AppCatalog.review(c, "gate", { request_id = "incomplete-pending", approve = true }, "admin")
+        end, "正式上架资料不完整")
+        -- 驳回不完整的待审单允许通过
+        AppCatalog.review(c, "gate", { request_id = "incomplete-pending", approve = false }, "admin")
+        assert.is_nil(c.documents.gate.pending)
+        c.documents.gate.test_slot.client = nil
 
         -- 4. 换新镜像后未审直接提交被拒；failed 报告允许提交，批准同样要求 force_approve=true
         AppCatalog.apply_test_build(c, "gate",

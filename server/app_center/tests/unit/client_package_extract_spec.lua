@@ -37,6 +37,11 @@ local function temp_leftovers(root)
     return found
 end
 
+local function make_png(width, height)
+    return "\137PNG\r\n\26\n" .. string.pack(">I4", 13) .. "IHDR" .. string.pack(">I4I4", width, height)
+        .. "\8\6\0\0\0"
+end
+
 describe("客户端包提取与校验", function()
     local root, scope, extract, AppCatalog, export_fn
     local pinned_image = "registry.local:15000/echo@sha256:" .. string.rep("a", 64)
@@ -312,6 +317,57 @@ describe("客户端包提取与校验", function()
                 end,
             })
         end, "应用文件或应用包过大")
+        assert.same({}, temp_leftovers(root))
+    end)
+
+    it("提取合法 store 上架资料与素材路径，拒绝伪装图片、非正方形图标与未入清单素材", function()
+        local files = default_files()
+        files["store/icon.png"] = make_png(512, 512)
+        files["store/screenshots/01.png"] = make_png(1280, 800)
+        local manifest = default_manifest(files)
+        manifest.store = {
+            category = "utilities",
+            introduction = "这是一个面向测试验证的回声工具，支持基础连通检查。",
+            releaseNotes = "首个测试版本，补齐展示资料。",
+            icon = "store/icon.png",
+            screenshots = { "store/screenshots/01.png" },
+        }
+        local result = run_package({ files = files, manifest = manifest, extract_id = "2222333344445555" })
+        assert.are.equal("utilities", result.client.category)
+        assert.are.equal("store/icon.png", result.client.icon)
+        assert.same({ "store/screenshots/01.png" }, result.client.screenshots)
+        assert.are.equal(manifest.store.introduction, result.client.introduction)
+        assert.are.equal(manifest.store.releaseNotes, result.client.release_notes)
+        extract.cleanup("skynet-test", "echo", root, "2222333344445555")
+        assert.same({}, temp_leftovers(root))
+
+        -- 伪装成 PNG 的 SVG 图标必须被拒且无残留
+        local fake_files = default_files()
+        fake_files["store/icon.png"] = "<svg xmlns='http://www.w3.org/2000/svg'/>"
+        local fake_manifest = default_manifest(fake_files)
+        fake_manifest.store = { icon = "store/icon.png" }
+        assert.error_matches(function()
+            run_package({ files = fake_files, manifest = fake_manifest })
+        end, "不支持的图片格式")
+        assert.same({}, temp_leftovers(root))
+
+        -- 展示图宽高比超限必须被拒且无残留
+        local bad_ratio_files = default_files()
+        bad_ratio_files["store/screenshots/wide.png"] = make_png(3000, 500)
+        local bad_ratio_manifest = default_manifest(bad_ratio_files)
+        bad_ratio_manifest.store = { screenshots = { "store/screenshots/wide.png" } }
+        assert.error_matches(function()
+            run_package({ files = bad_ratio_files, manifest = bad_ratio_manifest })
+        end, "宽高比超出")
+        assert.same({}, temp_leftovers(root))
+
+        -- manifest.store 引用了不在 manifest.files 里的素材必须被拒
+        local missing_files = default_files()
+        local missing_manifest = default_manifest(missing_files)
+        missing_manifest.store = { icon = "store/missing.png" }
+        assert.error_matches(function()
+            run_package({ files = missing_files, manifest = missing_manifest })
+        end, "缺少清单声明的应用图标文件")
         assert.same({}, temp_leftovers(root))
     end)
 end)

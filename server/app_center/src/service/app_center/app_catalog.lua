@@ -9,6 +9,7 @@ local Deployment = require("app_center.deployment")
 local Packages = require("app_center.client_package_store")
 local AppEnvironment = require("app_environment")
 local K8sCompiler = require("k8s_compiler")
+local StoreMeta = require("platform.store_meta")
 local config = require("etc.cfg")
 local log = require("log")
 local AppCatalog = {}
@@ -828,6 +829,9 @@ function AppCatalog.submit_release(center, id, args)
         or reviewed_name
     assert(valid_app_name(name), "应用名称无效")
     assert(name == reviewed_name, "正式发布应用名称必须与已审测试槽一致")
+    if slot.client ~= nil then
+        StoreMeta.assert_release_ready(slot.client)
+    end
     assert(type(slot.ai_review) == "table" and slot.ai_review.image_id == slot.image_id,
         "提交正式发布前必须先对当前测试槽镜像完成上架前 AI 辅助审查（ai_review_release）")
     local exception_note = normalize_exception_note(type(args) == "table" and args.exception_note or nil)
@@ -868,6 +872,9 @@ function AppCatalog.review(center, id, args, reviewer)
     local pending = doc.pending
     local audit_entry
     if accepted then
+        if pending.client ~= nil then
+            StoreMeta.assert_release_ready(pending.client)
+        end
         local ai_review = pending.ai_review
         assert(type(ai_review) == "table" and ai_review.image_id == pending.image_id,
             "该待审申请缺少与当前镜像匹配的 AI 辅助审查报告，请驳回后让开发者重新审查提交")

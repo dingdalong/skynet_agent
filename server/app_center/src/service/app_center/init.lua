@@ -16,6 +16,7 @@ local AppCatalog = require("app_center.app_catalog")
 local AppEnvironment = require("app_environment")
 local Packages = require("app_center.client_package_store")
 local K8sCompiler = require("k8s_compiler")
+local StoreMeta = require("platform.store_meta")
 
 local HEARTBEAT_TIMEOUT_TICKS = 500
 local BUILD_TICKET_TTL_SECONDS = 900
@@ -1094,6 +1095,9 @@ function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
                 app_id = app_id,
                 name = reviewed_name,
                 description = (slot.client and slot.client.description) or doc.description or "",
+                category = (slot.client and slot.client.category) or "",
+                introduction = (slot.client and slot.client.introduction) or "",
+                release_notes = (slot.client and slot.client.release_notes) or "",
             },
         }
     end)
@@ -1179,6 +1183,24 @@ local function build_test_slot_view(slot_doc, test_app)
     }
 end
 
+local function catalog_developer(id, doc)
+    if id == "app-center" or AppCatalog.is_platform_app(id) then
+        return "平台内置"
+    end
+    local creator = type(doc) == "table" and doc.creator_username or nil
+    if type(creator) == "string" and creator ~= "" then
+        return creator
+    end
+    return nil
+end
+
+local function can_read_preview_asset(client, digest, path)
+    return type(client) == "table"
+        and client.digest == digest
+        and type(path) == "string"
+        and StoreMeta.declared_asset_paths(client)[path] == true
+end
+
 function Center:_test_catalog_page(scope_app_id, after)
     if after ~= "" and not Frame.valid_app(after) then return failure("无效的目录游标") end
     local page = { ret = error_code.succ, catalog = {}, services = {}, administrator = false }
@@ -1195,6 +1217,7 @@ function Center:_test_catalog_page(scope_app_id, after)
                 version = (online and test_app.version) or slot.version or nil,
                 client = slot.client,
                 is_test = true,
+                developer = catalog_developer(scope_app_id, doc),
             }
         end
     end
@@ -1219,7 +1242,13 @@ function Center:_catalog_page(identity, after)
             local catalog, service
             local online = app and app.enabled or false
             if id == "app-center" then
-                catalog = { app_id = id, name = "应用中心", online = true, version = app.version }
+                catalog = {
+                    app_id = id,
+                    name = "应用中心",
+                    online = true,
+                    version = app.version,
+                    developer = "平台内置",
+                }
                 if administrator then
                     service = {
                         app_id = id,
@@ -1237,7 +1266,8 @@ function Center:_catalog_page(identity, after)
                         name = approved.name,
                         online = online,
                         version = online and app.version or nil,
-                        client = approved.client
+                        client = approved.client,
+                        developer = catalog_developer(id, doc),
                     }
                 end
                 local app_admin = is_identity_app_admin(identity, id)
@@ -1355,7 +1385,13 @@ function Center:handle_request(identity, name, args)
     if name == "AppCenterClientPackageFileReq" then
         local doc = self.documents[args.app_id]
         local approved = doc and not doc.removed and doc.approved
-        if not (approved and approved.client and approved.client.digest == args.digest) then
+        local allowed = approved and approved.client and approved.client.digest == args.digest
+        if not allowed and doc and not doc.removed
+            and (administrator or is_identity_app_admin(identity, args.app_id)) then
+            allowed = can_read_preview_asset(doc.pending and doc.pending.client, args.digest, args.path)
+                or can_read_preview_asset(doc.test_slot and doc.test_slot.client, args.digest, args.path)
+        end
+        if not allowed then
             return failure("客户端包已更新或不可用，请刷新后重新获取")
         end
         if type(args.max_bytes) ~= "number" or args.max_bytes < 1024 then

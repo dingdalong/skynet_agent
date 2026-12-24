@@ -1,6 +1,7 @@
 local crane = require("k8s.crane")
 local crypto = require("helper.crypto")
 local deploy_manifest = require("deploy.deploy_manifest")
+local StoreMeta = require("platform.store_meta")
 local store = require("app_center.client_package_store")
 local mkdtemp = require("posix.stdlib").mkdtemp
 local lfs = require("lfs")
@@ -224,6 +225,16 @@ local function validate(stage, id, files, total)
     for path, digest in pairs(manifest.files) do
         assert(digests[path] == digest, "应用文件摘要不匹配")
     end
+    local store_meta = StoreMeta.validate_manifest_store(manifest, function(rel)
+        if not manifest.files[rel] then return nil end
+        local file <close> = io.open(stage .. "/" .. rel, "rb")
+        if not file then return nil end
+        return file:read("a")
+    end, {
+        strict = false,
+        is_object = is_object,
+        is_array = is_array,
+    })
     local digest = assert(digests["manifest.json"], "应用清单摘要缺失")
     return {
         name = manifest.name,
@@ -234,6 +245,11 @@ local function validate(stage, id, files, total)
         size = total,
         permissions = manifest.permissions,
         network_origins = manifest.networkOrigins,
+        category = store_meta.category,
+        introduction = store_meta.introduction,
+        release_notes = store_meta.release_notes,
+        icon = store_meta.icon,
+        screenshots = store_meta.screenshots,
     }
 end
 

@@ -22,7 +22,14 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
             app_id = "calc",
             image_id = pinned,
             reviewed_name = "计算器",
-            app_meta = { app_id = "calc", name = "计算器", description = "云端服务端计算器" },
+            app_meta = {
+                app_id = "calc",
+                name = "计算器",
+                description = "云端服务端计算器",
+                category = "utilities",
+                introduction = "面向日常计算的轻量服务端计算器。",
+                release_notes = "首个版本发布。",
+            },
             files = {
                 { path = "deploy.json",               line_count = 1, content = 'L1: {"schemaVersion":1}' },
                 { path = "src/service/calc/init.lua", line_count = 3, content = "L1: local S = {}\nL2: function S:run()\nL3: end" },
@@ -85,7 +92,7 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
         if scope then scope:restore() end
     end)
 
-    it("复用 request_timeout_ticks、使用随机边界包裹虚拟文件 app_meta 与源码，且允许引用 app_meta:1..3", function()
+    it("复用 request_timeout_ticks、使用随机边界包裹 6 行虚拟文件 app_meta 与源码，且允许引用 app_meta:1..6", function()
         local captured_cfg, captured_messages, captured_opts
         local templates = Prompts.load_templates()
         local report = AiReview.run(default_prepared(), {
@@ -99,16 +106,16 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
                         captured_opts = opts
                         return cjson.encode({
                             verdict = "block",
-                            summary = "应用名称与实际行为不符",
+                            summary = "应用介绍与实际行为不符",
                             findings = {
                                 {
                                     rule_id = "R5",
                                     severity = "block",
                                     file = "app_meta",
-                                    line = 2,
-                                    title = "应用名称存在误导",
+                                    line = 5,
+                                    title = "应用介绍存在误导",
                                     detail = "声称计算器但代码另有用途",
-                                    suggestion = "如实命名应用",
+                                    suggestion = "如实描述应用功能",
                                 },
                             },
                         })
@@ -123,18 +130,21 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
         assert.are.equal("user", captured_messages[2].role)
         assert.matches("<untrusted_app_evidence_0123456789abcdef>", captured_messages[2].content, 1, true)
         assert.matches("</untrusted_app_evidence_0123456789abcdef>", captured_messages[2].content, 1, true)
-        assert.matches("===== FILE: app_meta %(lines: 3%) =====", captured_messages[2].content)
+        assert.matches("===== FILE: app_meta %(lines: 6%) =====", captured_messages[2].content)
         assert.matches("L2: name: 计算器", captured_messages[2].content, 1, true)
+        assert.matches("L4: category: utilities", captured_messages[2].content, 1, true)
+        assert.matches("L5: introduction: 面向日常计算的轻量服务端计算器。", captured_messages[2].content, 1, true)
+        assert.matches("L6: release_notes: 首个版本发布。", captured_messages[2].content, 1, true)
         assert.are.equal("json_schema", captured_opts.text.format.type)
         assert.is_true(captured_opts.text.format.strict)
 
         assert.are.equal(enum.ai_review_status.completed, report.status)
         assert.are.equal(enum.ai_review_verdict.block, report.verdict)
         assert.are.equal("app_meta", report.findings[1].file)
-        assert.are.equal(2, report.findings[1].line)
+        assert.are.equal(5, report.findings[1].line)
     end)
 
-    it("模型引用非法文件名或越界行号（含 app_meta:4）时整份判 failed，绝不降级为 pass", function()
+    it("模型引用非法文件名或越界行号（含 app_meta:7）时整份判 failed，绝不降级为 pass", function()
         local templates = Prompts.load_templates()
         local cases = {
             -- 非法文件
@@ -169,7 +179,7 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
                     },
                 },
             }),
-            -- app_meta 行号越界（仅有 3 行）
+            -- app_meta 行号越界（仅有 6 行）
             cjson.encode({
                 verdict = "block",
                 summary = "元数据问题",
@@ -178,7 +188,7 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
                         rule_id = "R5",
                         severity = "block",
                         file = "app_meta",
-                        line = 4,
+                        line = 7,
                         title = "元数据错误",
                         detail = "越界行号",
                         suggestion = "修正",
@@ -287,7 +297,7 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
     end)
 
     it("严格拒绝 JSON 对象冒充 findings 数组，并预留 reviewed_at 字节确保落盘不超 6 KiB", function()
-        local valid_files = { ["app_meta"] = 3, ["src/service/calc/init.lua"] = 3 }
+        local valid_files = { ["app_meta"] = 6, ["src/service/calc/init.lua"] = 3 }
 
         -- JSON 对象冒充 findings（即便含 block 键）与空对象 {} 都必须判输出格式无效，绝不判 pass
         local obj_findings = '{"verdict":"pass","summary":"ok","findings":{"risk":{"severity":"block"}}}'
