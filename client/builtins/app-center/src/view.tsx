@@ -47,8 +47,10 @@ import { ServiceDetailPage, type ActionOutcome } from "./ServiceDetailPage";
 import { ServicesPage } from "./ServicesPage";
 import {
     addedGrants,
+    availableCategories,
     buildStoreApps,
     defaultServiceScope,
+    featuredStoreApps,
     filterStoreApps,
     installedStoreApps,
     LIST_PAGE_SIZE,
@@ -63,6 +65,7 @@ import {
     type ServiceFilter,
     type SettingInput,
     type StoreApp,
+    type StoreCategoryFilter,
 } from "./presentation";
 import "../../../packages/tokens/theme.css";
 import "./styles.css";
@@ -102,6 +105,7 @@ function AppCenter() {
     const [collapsed, setCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [filter, setFilter] = useState<ServiceFilter>("all");
+    const [category, setCategory] = useState<StoreCategoryFilter>("all");
     const [queries, setQueries] = useState<Record<StorePage, string>>({
         explore: "",
         installed: "",
@@ -148,6 +152,10 @@ function AppCenter() {
         setFilter(next);
         setVisibleLimits((prev) => ({ ...prev, services: LIST_PAGE_SIZE }));
     };
+    const updateCategory = (next: StoreCategoryFilter) => {
+        setCategory(next);
+        setVisibleLimits((prev) => ({ ...prev, explore: LIST_PAGE_SIZE }));
+    };
     const showMoreOn = (target: StorePage) => {
         setVisibleLimits((prev) => ({
             ...prev,
@@ -161,6 +169,8 @@ function AppCenter() {
     )?.distributor;
     const sameDistributor = !distributor || distributor === user?.url;
     const catalog = buildStoreApps(directory, snapshot?.apps, user?.url);
+    const categories = availableCategories(catalog);
+    const featured = featuredStoreApps(catalog);
     const installed = installedStoreApps(
         catalog,
         snapshot?.apps ?? [],
@@ -270,6 +280,7 @@ function AppCenter() {
         }
         if (next !== currentPage || search !== undefined) {
             setFilter("all");
+            setCategory("all");
         }
     }
 
@@ -941,7 +952,16 @@ function AppCenter() {
                                     />
                                 ) : currentPage === "explore" ? (
                                     <DiscoverPage
-                                        items={filterStoreApps(catalog, query)}
+                                        items={filterStoreApps(
+                                            catalog,
+                                            query,
+                                            category,
+                                        )}
+                                        featured={featured}
+                                        categories={categories}
+                                        category={category}
+                                        onCategoryChange={updateCategory}
+                                        wide={wide}
                                         loading={!directory && !loadError}
                                         query={query}
                                         updates={updates.length}
@@ -950,7 +970,10 @@ function AppCenter() {
                                         onShowMore={() => showMoreOn("explore")}
                                         actionFor={actionFor}
                                         onUpdates={() => navigate("installed")}
-                                        onClear={() => setQuery("")}
+                                        onClear={() => {
+                                            setQuery("");
+                                            updateCategory("all");
+                                        }}
                                         onSelect={openDetail}
                                         onAction={handleAction}
                                     />
@@ -984,6 +1007,7 @@ function AppCenter() {
                                         onScopeChange={setServiceScope}
                                         administrator={administrator}
                                         iosPlatform={iosPlatform}
+                                        wide={wide}
                                         busy={!!busyId}
                                         onToggleEnabled={toggle}
                                         onReview={review}

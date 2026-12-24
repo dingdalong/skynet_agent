@@ -1,4 +1,11 @@
-import { formatReleaseVersion, type AppSummary } from "@skynet/contracts";
+import {
+    formatReleaseVersion,
+    isStoreCategory,
+    STORE_CATEGORIES,
+    storeCategoryLabel,
+    type AppSummary,
+    type StoreCategory,
+} from "@skynet/contracts";
 
 export interface ClientPackage {
     version: string;
@@ -6,6 +13,11 @@ export interface ClientPackage {
     digest: string;
     size: number;
     description?: string;
+    category?: StoreCategory;
+    introduction?: string;
+    release_notes?: string;
+    icon?: string;
+    screenshots?: string[];
     permissions: string[];
     network_origins: string[];
 }
@@ -17,6 +29,7 @@ export interface CatalogEntry {
     online: boolean;
     client?: ClientPackage;
     is_test?: boolean;
+    developer?: string;
 }
 
 export interface SettingDef {
@@ -164,7 +177,14 @@ export interface StoreApp {
     name: string;
     appId: string;
     version?: string;
-    cover?: string;
+    developer?: string;
+    category?: StoreCategory;
+    description?: string;
+    introduction?: string;
+    releaseNotes?: string;
+    icon?: string;
+    screenshots?: string[];
+    assetDigest?: string;
     /** Installed copy that belongs to this listing (built-in or from the current gateway). */
     localApp?: AppSummary;
     /** Same ID installed from another gateway; this listing cannot replace it. */
@@ -174,6 +194,21 @@ export interface StoreApp {
     client?: ClientPackage;
     online?: boolean;
     listed: boolean;
+}
+
+export type StoreCategoryFilter = "all" | StoreCategory;
+
+export interface ReleaseReadinessItem {
+    key:
+        | "description"
+        | "category"
+        | "introduction"
+        | "releaseNotes"
+        | "icon"
+        | "screenshots";
+    label: string;
+    ready: boolean;
+    hint: string;
 }
 
 export type ServiceFilter =
@@ -379,13 +414,71 @@ export interface ServiceSummary {
     attention: number;
 }
 
-const COVERS_BY_ID = new Map<string, string>([
-    ["agent", "./covers/agent.webp"],
-    ["app-center", "./covers/app-center.webp"],
-]);
-
-export function coverForApp(appId: string): string | undefined {
-    return COVERS_BY_ID.get(appId);
+export function releaseReadinessItems(
+    pkg?: ClientPackage,
+): ReleaseReadinessItem[] {
+    const desc = (pkg?.description ?? "").trim();
+    const descLen = [...desc].length;
+    const intro = (pkg?.introduction ?? "").trim();
+    const introLen = [...intro].length;
+    const notes = (pkg?.release_notes ?? "").trim();
+    const notesLen = [...notes].length;
+    const shots = pkg?.screenshots ?? [];
+    return [
+        {
+            key: "description",
+            label: "一句话简介",
+            ready: descLen >= 4 && descLen <= 120,
+            hint:
+                descLen >= 4 && descLen <= 120
+                    ? `${descLen} 字`
+                    : "需 4–120 字（description）",
+        },
+        {
+            key: "category",
+            label: "应用分类",
+            ready: isStoreCategory(pkg?.category),
+            hint: isStoreCategory(pkg?.category)
+                ? storeCategoryLabel(pkg.category)
+                : "需填写 7 个平台分类之一（store.category）",
+        },
+        {
+            key: "introduction",
+            label: "详细介绍",
+            ready: introLen >= 10 && introLen <= 2000,
+            hint:
+                introLen >= 10 && introLen <= 2000
+                    ? `${introLen} 字`
+                    : "需 10–2000 字（store.introduction）",
+        },
+        {
+            key: "releaseNotes",
+            label: "版本更新说明",
+            ready: notesLen >= 4 && notesLen <= 500,
+            hint:
+                notesLen >= 4 && notesLen <= 500
+                    ? `${notesLen} 字`
+                    : "需 4–500 字（store.releaseNotes）",
+        },
+        {
+            key: "icon",
+            label: "应用图标",
+            ready: Boolean(pkg?.icon && pkg.icon.startsWith("store/")),
+            hint:
+                pkg?.icon && pkg.icon.startsWith("store/")
+                    ? pkg.icon
+                    : "需 256–1024px 正方形 PNG/WebP（store.icon）",
+        },
+        {
+            key: "screenshots",
+            label: "应用展示图",
+            ready: shots.length >= 1 && shots.length <= 5,
+            hint:
+                shots.length >= 1 && shots.length <= 5
+                    ? `已提供 ${shots.length} 张`
+                    : "需 1–5 张 PNG/WebP/JPEG（store.screenshots）",
+        },
+    ];
 }
 
 export function formatVersionBadge(version?: string): string {
@@ -586,18 +679,52 @@ export function buildStoreApps(
     if (!directory) return [];
     const localById = new Map(localApps.map((item) => [item.id, item]));
     return (directory.catalog ?? []).map(
-        ({ app_id: appId, name, version, client, online }) => {
+        ({ app_id: appId, name, version, client, online, developer }) => {
             const local = localById.get(appId);
             const owned = local && fromGateway(local, gateway);
+            const ownedLocal = owned ? local : undefined;
+            const rawCategory = client?.category ?? ownedLocal?.category;
+            const category = isStoreCategory(rawCategory)
+                ? rawCategory
+                : undefined;
+            const description =
+                client?.description || ownedLocal?.description || undefined;
+            const introduction =
+                client?.introduction || ownedLocal?.introduction || undefined;
+            const releaseNotes =
+                client?.release_notes || ownedLocal?.releaseNotes || undefined;
+            const clientHasAssets = Boolean(
+                client?.icon || (client?.screenshots?.length ?? 0) > 0,
+            );
+            const icon = client?.icon || ownedLocal?.icon || undefined;
+            const screenshots =
+                client?.screenshots && client.screenshots.length > 0
+                    ? client.screenshots
+                    : ownedLocal?.screenshots &&
+                        ownedLocal.screenshots.length > 0
+                      ? ownedLocal.screenshots
+                      : [];
+            const assetDigest = clientHasAssets
+                ? client?.digest
+                : ownedLocal?.digest;
             return {
                 key: appId,
                 name,
                 appId,
                 version,
+                developer:
+                    developer ||
+                    (ownedLocal?.source === "builtin" ? "平台内置" : undefined),
+                category,
+                description,
+                introduction,
+                releaseNotes,
+                icon,
+                screenshots,
+                assetDigest,
                 client,
                 online,
-                cover: coverForApp(appId),
-                localApp: owned ? local : undefined,
+                localApp: ownedLocal,
                 conflict: owned ? undefined : local,
                 listed: true,
             };
@@ -605,17 +732,45 @@ export function buildStoreApps(
     );
 }
 
-export function filterStoreApps(items: StoreApp[], query: string): StoreApp[] {
+export function availableCategories(items: StoreApp[]): StoreCategory[] {
+    const present = new Set<StoreCategory>();
+    for (const item of items) {
+        if (item.category && isStoreCategory(item.category)) {
+            present.add(item.category);
+        }
+    }
+    return STORE_CATEGORIES.filter((cat) => present.has(cat));
+}
+
+export function featuredStoreApps(items: StoreApp[], maxCount = 2): StoreApp[] {
+    return items
+        .filter(
+            (item) =>
+                Boolean(item.assetDigest) &&
+                (item.screenshots?.length ?? 0) > 0,
+        )
+        .slice(0, maxCount);
+}
+
+export function filterStoreApps(
+    items: StoreApp[],
+    query: string,
+    category: StoreCategoryFilter = "all",
+): StoreApp[] {
     const tokens = tokenizeQuery(query);
-    return items.filter((item) =>
-        matchesTokens(tokens, [
+    return items.filter((item) => {
+        if (category !== "all" && item.category !== category) return false;
+        return matchesTokens(tokens, [
             item.name,
             item.appId,
             item.version,
-            item.client?.description,
+            item.developer,
+            item.category ? storeCategoryLabel(item.category) : undefined,
+            item.description ?? item.client?.description,
+            item.introduction ?? item.client?.introduction,
             item.client?.version,
-        ]),
-    );
+        ]);
+    });
 }
 
 export function installedStoreApps(
@@ -631,8 +786,15 @@ export function installedStoreApps(
             key: app.id,
             appId: app.id,
             name: app.name,
+            developer: app.source === "builtin" ? "平台内置" : undefined,
+            category: isStoreCategory(app.category) ? app.category : undefined,
+            description: app.description,
+            introduction: app.introduction,
+            releaseNotes: app.releaseNotes,
+            icon: app.icon,
+            screenshots: app.screenshots ?? [],
+            assetDigest: app.digest,
             localApp: app,
-            cover: coverForApp(app.id),
             foreign: app.source === "catalog" && app.distributor !== gateway,
             listed: false,
         };
@@ -968,12 +1130,25 @@ export interface EmptyStateCopy {
     actionLabel?: string;
 }
 
-export function discoverEmptyState(query: string): EmptyStateCopy {
+export function discoverEmptyState(
+    query: string,
+    category: StoreCategoryFilter = "all",
+): EmptyStateCopy {
     if (query.trim()) {
         return {
             title: "没有找到匹配的应用",
-            description: "试试更换关键词。",
-            actionLabel: "清除搜索",
+            description:
+                category !== "all"
+                    ? `「${storeCategoryLabel(category)}」分类下暂无匹配结果，试试更换关键词或切换全部分类。`
+                    : "试试更换关键词。",
+            actionLabel: category !== "all" ? "重置筛选" : "清除搜索",
+        };
+    }
+    if (category !== "all") {
+        return {
+            title: `「${storeCategoryLabel(category)}」暂无应用`,
+            description: "该分类下目前没有可获取的应用。",
+            actionLabel: "查看全部应用",
         };
     }
     return {

@@ -13,10 +13,13 @@ import {
     Layout,
     LayoutContent,
     LayoutFooter,
+    List,
+    ListItem,
     MetadataList,
     MetadataListItem,
     SegmentedControl,
     SegmentedControlItem,
+    StackItem,
     StatusDot,
     Text,
     ToggleButton,
@@ -30,8 +33,10 @@ import {
     formatPackageSize,
     formatReleaseVersion,
     permissionLabel,
+    storeCategoryLabel,
 } from "@skynet/contracts";
 import { AppCenterGroup } from "./AppCenterGroup";
+import { StoreAppIcon, StoreScreenshotGallery } from "./AppCenterViews";
 import { ServiceSettingsForm } from "./ServiceSettingsForm";
 import {
     availableServiceScopes,
@@ -41,6 +46,7 @@ import {
     formatPackageMeta,
     missingRequiredSettings,
     productionSaveActionMeta,
+    releaseReadinessItems,
     serviceDisplayName,
     serviceScopeLabel,
     serviceStatusMeta,
@@ -183,12 +189,182 @@ function DeployInfo({ deploy }: { deploy?: DeploySummary }) {
     );
 }
 
+function StoreListingPreview({
+    section,
+    title,
+    appId,
+    appName,
+    client,
+    showReadiness = false,
+    wide = true,
+}: {
+    section: string;
+    title: string;
+    appId: string;
+    appName: string;
+    client: ClientPackage;
+    showReadiness?: boolean;
+    wide?: boolean;
+}) {
+    const checklist = showReadiness ? releaseReadinessItems(client) : [];
+    const readyCount = checklist.filter((item) => item.ready).length;
+    const allReady = checklist.length > 0 && readyCount === checklist.length;
+    const screenshots = client.screenshots ?? [];
+
+    return (
+        <AppCenterGroup
+            section={section}
+            title={title}
+            badge={
+                showReadiness
+                    ? {
+                          variant: allReady ? "success" : "warning",
+                          label: allReady
+                              ? "资料齐全"
+                              : `已就绪 ${readyCount}/${checklist.length}`,
+                      }
+                    : undefined
+            }
+            gap={3}
+        >
+            <HStack gap={3} vAlign="center" width="100%">
+                <StoreAppIcon
+                    item={{
+                        appId,
+                        name: appName,
+                        icon: client.icon,
+                        assetDigest: client.digest,
+                    }}
+                    size={60}
+                />
+                <StackItem size="fill" style={{ minWidth: 0 }}>
+                    <VStack gap={1} width="100%">
+                        <HStack gap={2} vAlign="center" wrap="wrap">
+                            <Text weight="semibold">{appName}</Text>
+                            <Badge
+                                variant="neutral"
+                                label={storeCategoryLabel(client.category)}
+                            />
+                        </HStack>
+                        <Text
+                            type="supporting"
+                            color="secondary"
+                            data-selectable="true"
+                            style={{ overflowWrap: "anywhere" }}
+                        >
+                            {client.description || "尚未填写一句话简介"}
+                        </Text>
+                    </VStack>
+                </StackItem>
+            </HStack>
+
+            {showReadiness && (
+                <>
+                    <Divider />
+                    <VStack
+                        gap={1.5}
+                        width="100%"
+                        data-release-readiness="true"
+                    >
+                        <Text type="label" weight="semibold">
+                            正式上架资料就绪清单
+                        </Text>
+                        <List
+                            aria-label="正式上架资料就绪清单"
+                            density="compact"
+                            edge="flush"
+                            hasDividers
+                        >
+                            {checklist.map((item) => (
+                                <ListItem
+                                    key={item.key}
+                                    label={item.label}
+                                    description={item.hint}
+                                    endContent={
+                                        <Badge
+                                            variant={
+                                                item.ready
+                                                    ? "success"
+                                                    : "warning"
+                                            }
+                                            label={
+                                                item.ready ? "已就绪" : "待补齐"
+                                            }
+                                            style={{ flexShrink: 0 }}
+                                        />
+                                    }
+                                />
+                            ))}
+                        </List>
+                    </VStack>
+                </>
+            )}
+
+            {(client.introduction || client.release_notes) && (
+                <>
+                    <Divider />
+                    <MetadataList
+                        data-selectable="true"
+                        label={{ position: "start", width: "6.5rem" }}
+                    >
+                        {client.introduction && (
+                            <MetadataListItem label="详细介绍">
+                                <Text
+                                    type="supporting"
+                                    style={{
+                                        whiteSpace: "pre-line",
+                                        overflowWrap: "anywhere",
+                                    }}
+                                >
+                                    {client.introduction}
+                                </Text>
+                            </MetadataListItem>
+                        )}
+                        {client.release_notes && (
+                            <MetadataListItem label="版本更新说明">
+                                <Text
+                                    type="supporting"
+                                    style={{
+                                        whiteSpace: "pre-line",
+                                        overflowWrap: "anywhere",
+                                    }}
+                                >
+                                    {client.release_notes}
+                                </Text>
+                            </MetadataListItem>
+                        )}
+                    </MetadataList>
+                </>
+            )}
+
+            {screenshots.length > 0 && client.digest && (
+                <>
+                    <Divider />
+                    <VStack gap={2} width="100%">
+                        <Text type="label" weight="semibold">
+                            应用展示图（{screenshots.length} 张）
+                        </Text>
+                        <StoreScreenshotGallery
+                            appId={appId}
+                            appName={appName}
+                            digest={client.digest}
+                            screenshots={screenshots}
+                            wide={wide}
+                        />
+                    </VStack>
+                </>
+            )}
+        </AppCenterGroup>
+    );
+}
+
 export function ServiceDetailPage({
     service,
     scope,
     onScopeChange,
     administrator,
     iosPlatform,
+    wide = true,
     busy,
     onToggleEnabled,
     onReview,
@@ -206,6 +382,7 @@ export function ServiceDetailPage({
     onScopeChange: (scope: ServiceDetailScope) => void;
     administrator: boolean;
     iosPlatform: boolean;
+    wide?: boolean;
     busy: boolean;
     onToggleEnabled: (service: Service, enable: boolean) => void;
     onReview: (
@@ -800,6 +977,18 @@ export function ServiceDetailPage({
                         )}
                     </AppCenterGroup>
 
+                    {service.test_slot.client && (
+                        <StoreListingPreview
+                            section="test-store-listing"
+                            title="上架展示资料与就绪检查"
+                            appId={service.app_id}
+                            appName={displayName}
+                            client={service.test_slot.client}
+                            showReadiness
+                            wide={wide}
+                        />
+                    )}
+
                     {(administrator || service.is_app_admin) &&
                         testDefs.length > 0 &&
                         testAction && (
@@ -1063,6 +1252,19 @@ export function ServiceDetailPage({
                                     />
                                 </MetadataList>
                             </AppCenterGroup>
+
+                            {service.pending.client && (
+                                <StoreListingPreview
+                                    section="pending-store-listing"
+                                    title="上架展示资料预览"
+                                    appId={service.app_id}
+                                    appName={
+                                        service.pending.name || displayName
+                                    }
+                                    client={service.pending.client}
+                                    wide={wide}
+                                />
+                            )}
 
                             {pendingAiSummary && (
                                 <AppCenterGroup

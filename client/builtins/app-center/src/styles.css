@@ -1,7 +1,38 @@
-.app-center-cover-thumb > div {
-    aspect-ratio: auto;
+.app-center-screenshot-thumb {
+    width: 100%;
     height: 100%;
+    display: block;
+}
+
+.app-center-screenshot-thumb > div {
+    width: 100%;
+    height: 100%;
+    aspect-ratio: auto;
     border-radius: 0;
+}
+
+.app-center-screenshot-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+/* App Store featured card surface */
+[data-featured-app] {
+    overflow: hidden;
+}
+
+[data-featured-cover] {
+    width: 100%;
+    overflow: hidden;
+    border-bottom: 1px solid
+        color-mix(in oklab, var(--color-border) 60%, transparent);
+}
+
+/* Discover grid row hover polish using theme radius token */
+[data-discover-tile] {
+    border-radius: var(--radius-element);
 }
 
 /* App icon tile: consistent 23% single-layer squircle matching workspace & settings icons */

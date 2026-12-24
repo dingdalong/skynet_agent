@@ -11,12 +11,13 @@ import { ServiceDetailPage } from "../builtins/app-center/src/ServiceDetailPage"
 import { ServicesPage } from "../builtins/app-center/src/ServicesPage";
 import {
     addedGrants,
+    availableCategories,
     availableServiceScopes,
     buildSettingInputs,
     buildStoreApps,
-    coverForApp,
     defaultServiceScope,
     discoverEmptyState,
+    featuredStoreApps,
     filterServices,
     filterStoreApps,
     formatMemoryMiB,
@@ -32,6 +33,7 @@ import {
     nextListVisibleLimit,
     pendingNeedsInspect,
     productionSaveActionMeta,
+    releaseReadinessItems,
     serviceDisplayName,
     serviceHeaderStatusMeta,
     servicePendingBadges,
@@ -54,6 +56,14 @@ const localApps: AppSummary[] = [
         id: "agent",
         name: "Agent",
         version: "1.1.0",
+        digest: "a".repeat(64),
+        category: "productivity",
+        description: "连接 Gateway，与 Agent 对话并协作处理任务。",
+        introduction:
+            "Skynet Agent 是面向个人与团队的智能协作助手，支持多轮流式对话与沙盒子应用开发。",
+        releaseNotes: "支持多轮流式对话与上架前 AI 辅助审查。",
+        icon: "store/icon.webp",
+        screenshots: ["store/screenshots/01.webp"],
         source: "builtin",
         size: 0,
         networkOrigins: [],
@@ -66,6 +76,13 @@ const localApps: AppSummary[] = [
         id: "app-center",
         name: "应用中心",
         version: "1.1.0",
+        digest: "b".repeat(64),
+        category: "utilities",
+        description: "发现、获取和管理应用。",
+        introduction: "应用中心用于发现、获取、更新与管理平台内的业务子应用。",
+        releaseNotes: "升级 App Store 风格展示与审批预览。",
+        icon: "store/icon.webp",
+        screenshots: ["store/screenshots/01.webp"],
         source: "builtin",
         size: 0,
         networkOrigins: [],
@@ -89,10 +106,87 @@ function makeService(partial: Partial<Service> & { app_id: string }): Service {
 }
 
 describe("app-center presentation helpers", () => {
-    it("resolves covers by stable app ID", () => {
-        expect(coverForApp("agent")).toBe("./covers/agent.webp");
-        expect(coverForApp("app-center")).toBe("./covers/app-center.webp");
-        expect(coverForApp("calendar")).toBeUndefined();
+    it("computes categories, featured picks, and 6-item release readiness checklist", () => {
+        const directory: Directory = {
+            catalog: [
+                {
+                    app_id: "agent",
+                    name: "Agent",
+                    online: true,
+                    version: "1.1.0",
+                    developer: "平台内置",
+                },
+                {
+                    app_id: "app-center",
+                    name: "应用中心",
+                    online: true,
+                    version: "2.6.7",
+                    developer: "平台内置",
+                },
+                {
+                    app_id: "notes",
+                    name: "云笔记",
+                    online: true,
+                    version: "1.0.0",
+                    developer: "alice",
+                    client: {
+                        version: "1.0.0",
+                        build: "1".repeat(12),
+                        digest: "1".repeat(64),
+                        size: 2048,
+                        description: "随手记下灵感与清单",
+                        category: "productivity",
+                        introduction:
+                            "一款轻量多端云笔记应用，支持快速检索与分组管理。",
+                        release_notes: "首个版本发布，支持基础笔记管理。",
+                        icon: "store/icon.png",
+                        screenshots: ["store/screenshots/01.png"],
+                        permissions: ["storage"],
+                        network_origins: [],
+                    },
+                },
+                {
+                    app_id: "plain",
+                    name: "仅服务端",
+                    online: true,
+                    version: "1.0.0",
+                },
+            ],
+            services: [],
+            administrator: false,
+        };
+        const items = buildStoreApps(directory, localApps);
+        expect(availableCategories(items)).toEqual([
+            "productivity",
+            "utilities",
+        ]);
+        expect(featuredStoreApps(items, 2).map((x) => x.appId)).toEqual([
+            "agent",
+            "app-center",
+        ]);
+        expect(
+            filterStoreApps(items, "", "productivity").map((x) => x.appId),
+        ).toEqual(["agent", "notes"]);
+        expect(
+            filterStoreApps(items, "alice", "all").map((x) => x.appId),
+        ).toEqual(["notes"]);
+
+        const completeChecklist = releaseReadinessItems(
+            directory.catalog[2].client,
+        );
+        expect(completeChecklist).toHaveLength(6);
+        expect(completeChecklist.every((entry) => entry.ready)).toBe(true);
+
+        const incompleteChecklist = releaseReadinessItems({
+            version: "0.1.0",
+            build: "2".repeat(12),
+            digest: "2".repeat(64),
+            size: 512,
+            description: "短",
+            permissions: [],
+            network_origins: [],
+        });
+        expect(incompleteChecklist.filter((entry) => entry.ready)).toEqual([]);
     });
 
     it("formats version badges and shortens long docker digests", () => {
@@ -145,7 +239,9 @@ describe("app-center presentation helpers", () => {
             name: "Agent",
             appId: "agent",
             version: "1.1.0",
-            cover: "./covers/agent.webp",
+            category: "productivity",
+            screenshots: ["store/screenshots/01.webp"],
+            assetDigest: "a".repeat(64),
             listed: true,
         });
         expect(items[0].localApp?.status).toBe("running");
@@ -158,7 +254,7 @@ describe("app-center presentation helpers", () => {
             name: "日历",
             appId: "calendar",
             version: "0.1.0",
-            cover: undefined,
+            screenshots: [],
             localApp: undefined,
         });
     });
@@ -179,9 +275,9 @@ describe("app-center presentation helpers", () => {
         };
         const items = buildStoreApps(directory, localApps);
         expect(items[0].appId).toBe("agent");
-        expect(items[0].cover).toBe("./covers/agent.webp");
+        expect(items[0].screenshots).toEqual(["store/screenshots/01.webp"]);
         expect(items[1].appId).toBe("calendar");
-        expect(items[1].cover).toBeUndefined();
+        expect(items[1].screenshots).toEqual([]);
     });
 
     it("filters with multi-token search and preserves catalog order", () => {
@@ -1024,22 +1120,36 @@ describe("app-center presentation helpers", () => {
         });
     });
 
-    it("renders AppPage without duplicate description and places permissions before cover preview", () => {
+    it("renders AppPage in App Store section order (Hero -> Preview -> Introduction -> Release Notes -> Permissions -> Info) without duplicate description", () => {
         const desc = "连接 Gateway，与 Agent 对话并协作处理任务。";
         const item: StoreApp = {
             key: "agent",
             appId: "agent",
             name: "Agent",
             version: "1.19.1",
+            developer: "平台内置",
+            category: "productivity",
+            description: desc,
+            introduction:
+                "Skynet Agent 是面向个人与团队的智能协作助手，支持多轮流式对话与独立子应用沙盒开发。",
+            releaseNotes: "支持多轮对话、工具审批与上架前 AI 辅助审查。",
+            icon: "store/icon.webp",
+            screenshots: ["store/screenshots/01.webp"],
+            assetDigest: "a".repeat(64),
             online: true,
             listed: true,
             foreign: false,
-            cover: "./covers/agent.webp",
             client: {
                 version: "1.13.8",
                 build: "abc1234",
                 description: desc,
-                digest: "abc",
+                category: "productivity",
+                introduction:
+                    "Skynet Agent 是面向个人与团队的智能协作助手，支持多轮流式对话与独立子应用沙盒开发。",
+                release_notes: "支持多轮对话、工具审批与上架前 AI 辅助审查。",
+                icon: "store/icon.webp",
+                screenshots: ["store/screenshots/01.webp"],
+                digest: "a".repeat(64),
                 size: 2400000,
                 permissions: ["gateway", "user.identity"],
                 network_origins: [],
@@ -1050,18 +1160,159 @@ describe("app-center presentation helpers", () => {
                 item,
                 action: "open",
                 busy: false,
+                wide: true,
                 onAction: () => {},
                 onOpen: () => {},
             }),
         );
         expect(html.split(desc).length - 1).toBe(1);
         expect(html).not.toContain(">简介<");
+        const heroIndex = html.indexOf('data-app-detail-hero="true"');
+        const previewIndex = html.indexOf("预览");
+        const introIndex = html.indexOf("应用介绍");
+        const notesIndex = html.indexOf("新功能");
         const permissionsIndex = html.indexOf("权限与隐私");
         const metadataIndex = html.indexOf("应用标识");
-        const previewIndex = html.indexOf("预览图");
-        expect(permissionsIndex).toBeGreaterThan(0);
+        expect(heroIndex).toBeGreaterThan(0);
+        expect(previewIndex).toBeGreaterThan(heroIndex);
+        expect(introIndex).toBeGreaterThan(previewIndex);
+        expect(notesIndex).toBeGreaterThan(introIndex);
+        expect(permissionsIndex).toBeGreaterThan(notesIndex);
         expect(metadataIndex).toBeGreaterThan(permissionsIndex);
-        expect(previewIndex).toBeGreaterThan(metadataIndex);
+        expect(html).toContain("效率工具");
+        expect(html).toContain("平台内置");
+    });
+
+    it("renders DiscoverPage category bar & featured showcase and ServiceDetailPage listing preview & readiness checklist", () => {
+        const featuredApp: StoreApp = {
+            key: "notes",
+            appId: "notes",
+            name: "云笔记",
+            developer: "alice",
+            category: "productivity",
+            description: "随手记下灵感与待办清单",
+            icon: "store/icon.png",
+            screenshots: ["store/screenshots/01.png"],
+            assetDigest: "1".repeat(64),
+            online: true,
+            listed: true,
+        };
+        const discoverHtml = renderToStaticMarkup(
+            createElement(DiscoverPage, {
+                items: [featuredApp],
+                featured: [featuredApp],
+                categories: ["productivity", "utilities"],
+                category: "all",
+                onCategoryChange: () => {},
+                wide: true,
+                loading: false,
+                query: "",
+                updates: 0,
+                actionFor: () => "get" as const,
+                onUpdates: () => {},
+                onClear: () => {},
+                onSelect: () => {},
+                onAction: () => {},
+            }),
+        );
+        expect(discoverHtml).toContain('data-discover-categories="true"');
+        expect(discoverHtml).toContain('data-discover-featured="true"');
+        expect(discoverHtml).toContain('data-featured-app="notes"');
+        expect(discoverHtml).toContain("精选推荐");
+        expect(discoverHtml).toContain("效率工具");
+        expect(discoverHtml).toContain("实用工具");
+
+        const svc = makeService({
+            app_id: "notes",
+            name: "云笔记",
+            created: true,
+            test_slot: {
+                image: "notes:test",
+                image_id: "notes@sha256:1",
+                enabled: true,
+                instances: 1,
+                client: {
+                    version: "0.1.0",
+                    build: "1".repeat(12),
+                    digest: "1".repeat(64),
+                    size: 1024,
+                    description: "短",
+                    permissions: ["storage"],
+                    network_origins: [],
+                },
+            },
+            pending: {
+                request_id: "req-1",
+                name: "云笔记",
+                image: "notes:v1",
+                image_id: "notes@sha256:2",
+                accepted: false,
+                reviewer: "",
+                client: {
+                    version: "1.0.0",
+                    build: "2".repeat(12),
+                    digest: "2".repeat(64),
+                    size: 2048,
+                    description: "随手记下灵感与待办清单",
+                    category: "productivity",
+                    introduction: "轻量多端同步笔记，支持快速搜索和分组整理。",
+                    release_notes: "首个正式版本发布。",
+                    icon: "store/icon.png",
+                    screenshots: ["store/screenshots/01.png"],
+                    permissions: ["storage"],
+                    network_origins: [],
+                },
+            },
+        });
+        const testScopeHtml = renderToStaticMarkup(
+            createElement(ServiceDetailPage, {
+                service: svc,
+                scope: "test",
+                onScopeChange: () => {},
+                administrator: true,
+                iosPlatform: false,
+                wide: true,
+                busy: false,
+                onToggleEnabled: () => {},
+                onReview: async () => ({ ok: true }),
+                onReviewCreate: () => {},
+                onReviewTestQuota: () => {},
+                onOpenTest: () => {},
+                onRemoveTest: () => {},
+                onSaveSettings: async () => ({ ok: true }),
+                onSaveTestSettings: async () => ({ ok: true }),
+                onRequestRemove: () => {},
+            }),
+        );
+        expect(testScopeHtml).toContain('data-release-readiness="true"');
+        expect(testScopeHtml).toContain("正式上架资料就绪清单");
+        expect(testScopeHtml).toContain("已就绪 0/6");
+
+        const pendingScopeHtml = renderToStaticMarkup(
+            createElement(ServiceDetailPage, {
+                service: svc,
+                scope: "pending",
+                onScopeChange: () => {},
+                administrator: true,
+                iosPlatform: false,
+                wide: true,
+                busy: false,
+                onToggleEnabled: () => {},
+                onReview: async () => ({ ok: true }),
+                onReviewCreate: () => {},
+                onReviewTestQuota: () => {},
+                onOpenTest: () => {},
+                onRemoveTest: () => {},
+                onSaveSettings: async () => ({ ok: true }),
+                onSaveTestSettings: async () => ({ ok: true }),
+                onRequestRemove: () => {},
+            }),
+        );
+        expect(pendingScopeHtml).toContain("上架展示资料预览");
+        expect(pendingScopeHtml).toContain(
+            "轻量多端同步笔记，支持快速搜索和分组整理。",
+        );
+        expect(pendingScopeHtml).toContain("应用展示图（1 张）");
     });
 
     it("avoids duplicate scope/status headers in ServiceDetailPage and matches header status to scope", () => {
@@ -1348,7 +1599,8 @@ describe("app-center presentation helpers", () => {
                     online: true,
                     listed: true,
                     localApp: localApps[0],
-                    cover: "./covers/agent.webp",
+                    screenshots: ["store/screenshots/01.webp"],
+                    assetDigest: "a".repeat(64),
                 },
                 action: "open",
                 busy: false,

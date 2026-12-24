@@ -89,7 +89,7 @@ describe("store-assets image and manifest validation", () => {
         const cover = await readFile(
             path.join(
                 clientDirRoot,
-                "builtins/app-center/public/covers/agent.webp",
+                "builtins/agent/store/screenshots/01.webp",
             ),
         );
         expect(

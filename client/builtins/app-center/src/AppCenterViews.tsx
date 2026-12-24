@@ -1,15 +1,21 @@
+import { useMemo, useState } from "react";
 import {
     AspectRatio,
     Avatar,
     Badge,
     Banner,
     Button,
+    Card,
+    Carousel,
     Center,
+    ClickableCard,
     Divider,
+    Grid,
     Heading,
     HStack,
     Icon,
     IconButton,
+    Lightbox,
     List,
     ListItem,
     Section,
@@ -21,7 +27,11 @@ import {
     VStack,
 } from "@astryxdesign/core";
 import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
-import { formatReleaseVersion, type AppSummary } from "@skynet/contracts";
+import {
+    formatReleaseVersion,
+    storeCategoryLabel,
+    type AppSummary,
+} from "@skynet/contracts";
 import { builtinAppArtworkSrc } from "../../../packages/tokens/artwork";
 import {
     formatMemoryMiB,
@@ -37,8 +47,9 @@ import {
     type Service,
     type ServiceDetailScope,
 } from "./presentation";
+import { useCatalogAsset, useCatalogAssets } from "./useCatalogAsset";
 
-const DISCOVER_ACTION_LABELS: Record<StoreAction, string> = {
+export const STORE_ACTION_LABELS: Record<StoreAction, string> = {
     get: "获取",
     update: "更新",
     open: "打开",
@@ -51,13 +62,32 @@ export function StoreAppIcon({
     item,
     size = 48,
 }: {
-    item: Pick<StoreApp, "appId" | "name" | "localApp">;
-    size?: 24 | 32 | 48 | 60;
+    item: Pick<
+        StoreApp,
+        "appId" | "name" | "localApp" | "icon" | "assetDigest"
+    >;
+    size?: 24 | 32 | 48 | 60 | 72;
 }) {
-    const artworkSrc = builtinAppArtworkSrc({
+    const builtinSrc = builtinAppArtworkSrc({
         id: item.appId,
         source: item.localApp?.source,
     });
+    const iconPath = !builtinSrc
+        ? (item.icon ?? item.localApp?.icon)
+        : undefined;
+    const iconDigest = !builtinSrc
+        ? (item.assetDigest ?? item.localApp?.digest)
+        : undefined;
+    const fetched = useCatalogAsset(
+        iconPath ? item.appId : undefined,
+        iconPath ? iconDigest : undefined,
+        iconPath,
+    );
+    const resolvedSrc = builtinSrc ?? fetched.url;
+    const [failedSrc, setFailedSrc] = useState<string | null>(null);
+    const artworkSrc =
+        resolvedSrc && failedSrc !== resolvedSrc ? resolvedSrc : undefined;
+
     if (artworkSrc) {
         return (
             <HStack
@@ -69,6 +99,7 @@ export function StoreAppIcon({
                 aria-hidden="true"
                 data-app-icon-tile="artwork"
                 data-app-icon-id={item.appId}
+                onErrorCapture={() => setFailedSrc(artworkSrc)}
             >
                 <Avatar
                     src={artworkSrc}
@@ -103,83 +134,413 @@ export function StoreAppIcon({
     );
 }
 
-export function DiscoverSkeletonList() {
+export function StoreScreenshotGallery({
+    appId,
+    appName,
+    digest,
+    screenshots,
+    wide = true,
+}: {
+    appId: string;
+    appName: string;
+    digest?: string;
+    screenshots: readonly string[];
+    wide?: boolean;
+}) {
+    const { items, retry } = useCatalogAssets(appId, digest, screenshots);
+    const [lightboxPath, setLightboxPath] = useState<string | null>(null);
+
+    const loadedMedia = useMemo(
+        () =>
+            items
+                .map((entry, idx) =>
+                    entry.url
+                        ? {
+                              path: entry.path,
+                              src: entry.url,
+                              alt: `${appName} 展示图 ${idx + 1}`,
+                              caption: `${appName} · 展示图 ${idx + 1} / ${items.length}`,
+                          }
+                        : null,
+                )
+                .filter((x): x is NonNullable<typeof x> => x !== null),
+        [appName, items],
+    );
+
+    const activeIndex = useMemo(() => {
+        if (!lightboxPath) return 0;
+        const idx = loadedMedia.findIndex((m) => m.path === lightboxPath);
+        return idx >= 0 ? idx : 0;
+    }, [lightboxPath, loadedMedia]);
+
+    if (!screenshots.length || !digest) return null;
+
+    const cardWidth =
+        items.length === 1
+            ? wide
+                ? "min(30rem, 100%)"
+                : "100%"
+            : wide
+              ? "min(23rem, 80vw)"
+              : "min(18.5rem, 82vw)";
+
+    return (
+        <VStack gap={2} width="100%" data-screenshot-gallery={appId}>
+            <Carousel
+                gap={3}
+                padding={0}
+                hasSnap
+                hasButtons={wide && items.length > 1}
+                hasEdgeFade={false}
+                aria-label={`${appName} 展示图画廊`}
+            >
+                {items.map((entry, idx) => (
+                    <VStack
+                        key={entry.path}
+                        width={cardWidth}
+                        style={{ flexShrink: 0 }}
+                        data-screenshot-item={entry.path}
+                    >
+                        <Card
+                            padding={0}
+                            elevation="none"
+                            style={{ overflow: "hidden", width: "100%" }}
+                        >
+                            <AspectRatio ratio={16 / 10}>
+                                {entry.url ? (
+                                    <Thumbnail
+                                        src={entry.url}
+                                        alt={`${appName} 展示图 ${idx + 1}`}
+                                        label={`放大查看 ${appName} 展示图 ${idx + 1}`}
+                                        onClick={() =>
+                                            setLightboxPath(entry.path)
+                                        }
+                                        className="app-center-screenshot-thumb"
+                                    />
+                                ) : entry.error ? (
+                                    <Section
+                                        variant="muted"
+                                        width="100%"
+                                        height="100%"
+                                        padding={3}
+                                    >
+                                        <Center axis="both" height="100%">
+                                            <VStack align="center" gap={2}>
+                                                <Text
+                                                    type="supporting"
+                                                    color="secondary"
+                                                >
+                                                    截图加载失败
+                                                </Text>
+                                                <Button
+                                                    label="重试"
+                                                    size="sm"
+                                                    variant="secondary"
+                                                    onClick={() =>
+                                                        retry(entry.path)
+                                                    }
+                                                />
+                                            </VStack>
+                                        </Center>
+                                    </Section>
+                                ) : (
+                                    <Skeleton
+                                        width="100%"
+                                        height="100%"
+                                        radius={0}
+                                        index={idx}
+                                    />
+                                )}
+                            </AspectRatio>
+                        </Card>
+                    </VStack>
+                ))}
+            </Carousel>
+            {loadedMedia.length > 0 && (
+                <>
+                    <Text type="supporting" color="secondary">
+                        点击任意截图放大浏览，支持双指缩放与切换查看
+                    </Text>
+                    <Lightbox
+                        isOpen={lightboxPath !== null}
+                        onOpenChange={(open) => {
+                            if (!open) setLightboxPath(null);
+                        }}
+                        hasZoom
+                        media={loadedMedia.map(({ src, alt, caption }) => ({
+                            src,
+                            alt,
+                            caption,
+                        }))}
+                        index={activeIndex}
+                        onIndexChange={(nextIdx) => {
+                            const nextItem = loadedMedia[nextIdx];
+                            if (nextItem) setLightboxPath(nextItem.path);
+                        }}
+                    />
+                </>
+            )}
+        </VStack>
+    );
+}
+
+export function FeaturedAppCard({
+    item,
+    action,
+    busy,
+    onSelect,
+    onAction,
+}: {
+    item: StoreApp;
+    action: StoreAction;
+    busy: boolean;
+    onSelect: (item: StoreApp) => void;
+    onAction: (item: StoreApp) => void;
+}) {
+    const coverPath = item.screenshots?.[0];
+    const cover = useCatalogAsset(item.appId, item.assetDigest, coverPath);
+    const actionable =
+        action === "get" || action === "update" || action === "open";
+    const tagline =
+        item.description ||
+        item.client?.description ||
+        item.localApp?.description ||
+        "暂无简介";
+
     return (
         <VStack
+            as="article"
             data-macos-group="true"
-            padding={4}
+            data-featured-app={item.appId}
+            width="100%"
+            gap={0}
+        >
+            <VStack data-featured-cover="true" width="100%">
+                <ClickableCard
+                    label={`查看 ${item.name} 详情`}
+                    padding={0}
+                    elevation="none"
+                    variant="transparent"
+                    width="100%"
+                    onClick={() => onSelect(item)}
+                >
+                    <AspectRatio ratio={16 / 10} aria-hidden="true">
+                        {cover.url ? (
+                            <Thumbnail
+                                src={cover.url}
+                                alt=""
+                                className="app-center-screenshot-thumb"
+                            />
+                        ) : cover.error ? (
+                            <Section
+                                variant="muted"
+                                width="100%"
+                                height="100%"
+                                padding={0}
+                            >
+                                <Center axis="both" height="100%">
+                                    <Icon
+                                        icon={CubeIcon}
+                                        size="lg"
+                                        color="secondary"
+                                    />
+                                </Center>
+                            </Section>
+                        ) : (
+                            <Skeleton width="100%" height="100%" radius={0} />
+                        )}
+                    </AspectRatio>
+                </ClickableCard>
+            </VStack>
+            <HStack
+                padding={3}
+                gap={3}
+                vAlign="center"
+                hAlign="between"
+                width="100%"
+            >
+                <StackItem size="fill" style={{ minWidth: 0 }}>
+                    <ClickableCard
+                        label={`打开 ${item.name} 详情`}
+                        padding={0}
+                        elevation="none"
+                        variant="transparent"
+                        width="100%"
+                        onClick={() => onSelect(item)}
+                    >
+                        <HStack gap={3} vAlign="center" width="100%">
+                            <StoreAppIcon item={item} size={48} />
+                            <StackItem size="fill" style={{ minWidth: 0 }}>
+                                <VStack gap={0.5} width="100%">
+                                    {item.category && (
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                            maxLines={1}
+                                        >
+                                            {storeCategoryLabel(item.category)}
+                                        </Text>
+                                    )}
+                                    <Heading
+                                        level={3}
+                                        weight="semibold"
+                                        maxLines={1}
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
+                                        {item.name}
+                                    </Heading>
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        maxLines={1}
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
+                                        {tagline}
+                                    </Text>
+                                </VStack>
+                            </StackItem>
+                        </HStack>
+                    </ClickableCard>
+                </StackItem>
+                {actionable ? (
+                    <Button
+                        size="sm"
+                        variant={
+                            action === "get" || action === "update"
+                                ? "primary"
+                                : "secondary"
+                        }
+                        label={STORE_ACTION_LABELS[action]}
+                        isLoading={busy}
+                        isDisabled={busy}
+                        style={{ flexShrink: 0 }}
+                        onClick={() => onAction(item)}
+                    />
+                ) : (
+                    <Badge
+                        variant={
+                            action === "other-source" ? "warning" : "neutral"
+                        }
+                        label={STORE_ACTION_LABELS[action]}
+                        style={{ flexShrink: 0 }}
+                    />
+                )}
+            </HStack>
+        </VStack>
+    );
+}
+
+export function DiscoverSkeletonList({ wide = true }: { wide?: boolean }) {
+    return (
+        <VStack
             gap={4}
             width="100%"
             role="status"
             aria-label="正在加载应用目录"
         >
-            {[0, 1, 2, 3].map((index) => (
-                <HStack key={index} gap={3} vAlign="center" width="100%">
-                    <Skeleton width={48} height={48} radius={3} index={index} />
-                    <StackItem size="fill" style={{ minWidth: 0 }}>
-                        <VStack gap={1.5}>
+            <Grid columns={wide ? 2 : 1} gap={4} width="100%">
+                {[0, 1].map((index) => (
+                    <VStack
+                        key={index}
+                        data-macos-group="true"
+                        gap={0}
+                        width="100%"
+                        style={{ overflow: "hidden" }}
+                    >
+                        <AspectRatio ratio={16 / 10}>
                             <Skeleton
-                                width="28%"
-                                height={18}
-                                radius={1}
+                                width="100%"
+                                height="100%"
+                                radius={0}
                                 index={index}
                             />
+                        </AspectRatio>
+                        <HStack
+                            gap={3}
+                            vAlign="center"
+                            padding={3}
+                            width="100%"
+                        >
                             <Skeleton
-                                width="64%"
-                                height={16}
-                                radius={1}
+                                width={48}
+                                height={48}
+                                radius={3}
                                 index={index}
                             />
-                        </VStack>
-                    </StackItem>
-                    <Skeleton width={56} height={32} radius={2} index={index} />
-                </HStack>
-            ))}
+                            <StackItem size="fill" style={{ minWidth: 0 }}>
+                                <VStack gap={1.5}>
+                                    <Skeleton
+                                        width="42%"
+                                        height={16}
+                                        radius={1}
+                                        index={index}
+                                    />
+                                    <Skeleton
+                                        width="74%"
+                                        height={14}
+                                        radius={1}
+                                        index={index}
+                                    />
+                                </VStack>
+                            </StackItem>
+                            <Skeleton
+                                width={56}
+                                height={32}
+                                radius={2}
+                                index={index}
+                            />
+                        </HStack>
+                    </VStack>
+                ))}
+            </Grid>
+            <VStack data-macos-group="true" padding={4} gap={4} width="100%">
+                {[0, 1, 2, 3].map((index) => (
+                    <HStack key={index} gap={3} vAlign="center" width="100%">
+                        <Skeleton
+                            width={48}
+                            height={48}
+                            radius={3}
+                            index={index}
+                        />
+                        <StackItem size="fill" style={{ minWidth: 0 }}>
+                            <VStack gap={1.5}>
+                                <Skeleton
+                                    width="28%"
+                                    height={18}
+                                    radius={1}
+                                    index={index}
+                                />
+                                <Skeleton
+                                    width="64%"
+                                    height={16}
+                                    radius={1}
+                                    index={index}
+                                />
+                            </VStack>
+                        </StackItem>
+                        <Skeleton
+                            width={56}
+                            height={32}
+                            radius={2}
+                            index={index}
+                        />
+                    </HStack>
+                ))}
+            </VStack>
         </VStack>
-    );
-}
-
-export function AppArtwork({
-    cover,
-    alt = "",
-    label,
-    onPreview,
-}: {
-    cover?: string;
-    alt?: string;
-    label?: string;
-    onPreview?: () => void;
-}) {
-    return (
-        <AspectRatio ratio={3 / 2} aria-hidden={!onPreview ? true : undefined}>
-            {cover ? (
-                <Thumbnail
-                    src={cover}
-                    alt={alt}
-                    label={label}
-                    onClick={onPreview}
-                    className="app-center-cover-thumb"
-                    style={{ width: "100%", height: "100%", borderRadius: 0 }}
-                />
-            ) : (
-                <Section variant="muted" width="100%" height="100%" padding={0}>
-                    <Center axis="both" height="100%">
-                        <Icon icon={CubeIcon} size="lg" color="secondary" />
-                    </Center>
-                </Section>
-            )}
-        </AspectRatio>
     );
 }
 
 export function DiscoverAppList({
     items,
+    wide = true,
     busyId,
     actionFor,
     onSelect,
     onAction,
 }: {
     items: StoreApp[];
+    wide?: boolean;
     busyId?: string;
     actionFor: (item: StoreApp) => StoreAction;
     onSelect: (item: StoreApp) => void;
@@ -189,6 +550,151 @@ export function DiscoverAppList({
     for (const item of items) {
         const key = item.name.trim();
         nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
+
+    if (wide) {
+        return (
+            <VStack data-macos-group="true" padding={4} width="100%">
+                <Grid
+                    columns={items.length === 1 ? 1 : 2}
+                    gap={4}
+                    width="100%"
+                    data-discover-list="true"
+                >
+                    {items.map((item) => {
+                        const action = actionFor(item);
+                        const actionable =
+                            action === "get" ||
+                            action === "update" ||
+                            action === "open";
+                        const rawDescription =
+                            item.description ||
+                            item.client?.description ||
+                            item.localApp?.description ||
+                            "暂无简介";
+                        const duplicateName =
+                            (nameCounts.get(item.name.trim()) ?? 0) > 1;
+                        const description = duplicateName
+                            ? `${item.appId} · ${rawDescription}`
+                            : rawDescription;
+                        const version = formatReleaseVersion(
+                            item.client?.version ||
+                                item.localApp?.version ||
+                                item.version,
+                        );
+                        const metaParts = [
+                            item.category
+                                ? storeCategoryLabel(item.category)
+                                : "",
+                            version ? `v${version}` : "",
+                        ].filter(Boolean);
+
+                        return (
+                            <HStack
+                                key={item.key}
+                                as="article"
+                                data-discover-app={item.appId}
+                                data-discover-tile="true"
+                                gap={3}
+                                vAlign="center"
+                                hAlign="between"
+                                width="100%"
+                                style={{ minWidth: 0 }}
+                            >
+                                <StackItem size="fill" style={{ minWidth: 0 }}>
+                                    <ClickableCard
+                                        label={`查看 ${item.name} 详情`}
+                                        padding={1.5}
+                                        elevation="none"
+                                        variant="transparent"
+                                        width="100%"
+                                        onClick={() => onSelect(item)}
+                                    >
+                                        <HStack
+                                            gap={3}
+                                            vAlign="center"
+                                            width="100%"
+                                        >
+                                            <StoreAppIcon
+                                                item={item}
+                                                size={60}
+                                            />
+                                            <StackItem
+                                                size="fill"
+                                                style={{ minWidth: 0 }}
+                                            >
+                                                <VStack gap={0.5} width="100%">
+                                                    <Heading
+                                                        level={3}
+                                                        accessibilityLevel={2}
+                                                        weight="semibold"
+                                                        maxLines={1}
+                                                        style={{
+                                                            overflowWrap:
+                                                                "anywhere",
+                                                        }}
+                                                    >
+                                                        {item.name}
+                                                    </Heading>
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                        maxLines={1}
+                                                        style={{
+                                                            overflowWrap:
+                                                                "anywhere",
+                                                        }}
+                                                    >
+                                                        {description}
+                                                    </Text>
+                                                    {metaParts.length > 0 && (
+                                                        <Text
+                                                            type="supporting"
+                                                            color="secondary"
+                                                            maxLines={1}
+                                                            hasTabularNumbers
+                                                        >
+                                                            {metaParts.join(
+                                                                " · ",
+                                                            )}
+                                                        </Text>
+                                                    )}
+                                                </VStack>
+                                            </StackItem>
+                                        </HStack>
+                                    </ClickableCard>
+                                </StackItem>
+                                {actionable ? (
+                                    <Button
+                                        data-discover-action=""
+                                        size="sm"
+                                        variant={
+                                            action === "get" ||
+                                            action === "update"
+                                                ? "primary"
+                                                : "secondary"
+                                        }
+                                        label={STORE_ACTION_LABELS[action]}
+                                        isLoading={busyId === item.appId}
+                                        isDisabled={busyId === item.appId}
+                                        style={{ flexShrink: 0 }}
+                                        onClick={() => onAction(item)}
+                                    />
+                                ) : (
+                                    <Text
+                                        size="sm"
+                                        color="secondary"
+                                        style={{ flexShrink: 0 }}
+                                    >
+                                        {STORE_ACTION_LABELS[action]}
+                                    </Text>
+                                )}
+                            </HStack>
+                        );
+                    })}
+                </Grid>
+            </VStack>
+        );
     }
 
     return (
@@ -212,6 +718,7 @@ export function DiscoverAppList({
                         action === "update" ||
                         action === "open";
                     const rawDescription =
+                        item.description ||
                         item.client?.description ||
                         item.localApp?.description ||
                         "暂无简介";
@@ -220,6 +727,9 @@ export function DiscoverAppList({
                     const description = duplicateName
                         ? `${item.appId} · ${rawDescription}`
                         : rawDescription;
+                    const categoryLabel = item.category
+                        ? storeCategoryLabel(item.category)
+                        : "";
                     return (
                         <ListItem
                             key={item.key}
@@ -238,20 +748,37 @@ export function DiscoverAppList({
                                 </Heading>
                             }
                             description={
-                                <Text
-                                    color="secondary"
-                                    style={{ overflowWrap: "anywhere" }}
-                                >
-                                    {description}
-                                </Text>
+                                <VStack gap={0.5}>
+                                    <Text
+                                        color="secondary"
+                                        maxLines={1}
+                                        style={{ overflowWrap: "anywhere" }}
+                                    >
+                                        {description}
+                                    </Text>
+                                    {categoryLabel && (
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                            maxLines={1}
+                                        >
+                                            {categoryLabel}
+                                        </Text>
+                                    )}
+                                </VStack>
                             }
                             endContent={
                                 actionable ? (
                                     <Button
                                         data-discover-action=""
                                         size="sm"
-                                        variant="secondary"
-                                        label={DISCOVER_ACTION_LABELS[action]}
+                                        variant={
+                                            action === "get" ||
+                                            action === "update"
+                                                ? "primary"
+                                                : "secondary"
+                                        }
+                                        label={STORE_ACTION_LABELS[action]}
                                         isLoading={busyId === item.appId}
                                         isDisabled={busyId === item.appId}
                                         style={{ flexShrink: 0 }}
@@ -266,7 +793,7 @@ export function DiscoverAppList({
                                         color="secondary"
                                         style={{ flexShrink: 0 }}
                                     >
-                                        {DISCOVER_ACTION_LABELS[action]}
+                                        {STORE_ACTION_LABELS[action]}
                                     </Text>
                                 )
                             }
@@ -398,6 +925,8 @@ export function ServiceCard({
                                 appId: service.app_id,
                                 name: displayName,
                                 localApp,
+                                icon: clientPkg?.icon,
+                                assetDigest: clientPkg?.digest,
                             }}
                             size={48}
                         />
