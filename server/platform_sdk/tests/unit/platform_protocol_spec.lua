@@ -67,6 +67,7 @@ describe("平台 protobuf 与公共帧协议", function()
             project_id = "",
             cloud_project = "",
             attachment_paths = {},
+            reasoning_effort = "high",
         }, {
             session_id = "session-1",
             text = "你好",
@@ -74,6 +75,7 @@ describe("平台 protobuf 与公共帧协议", function()
             project_id = "",
             cloud_project = "",
             attachment_paths = {},
+            reasoning_effort = "high",
         })
 
         local self_hash = hash.fnv1a32("skynet.agent.v1.UserManagementSelfReq")
@@ -117,6 +119,7 @@ describe("平台 protobuf 与公共帧协议", function()
             project_id = "",
             cloud_project = "",
             attachment_paths = {},
+            reasoning_effort = "",
         }, args)
     end)
 
@@ -174,7 +177,9 @@ describe("平台 protobuf 与公共帧协议", function()
         local vectors = load_protocol_vectors().frames
         local requests = {
             UserManagementSelfReq = {},
-            AgentPreferenceSetReq = { model_id = "model-1" },
+            AgentPreferenceSetReq = { model_id = "model-1", reasoning_effort = "high" },
+            AgentSessionModelSetReq = { session_id = "session-1", model_id = "model-1", reasoning_effort = "xhigh" },
+            AgentToolUpdatedNtf = { session_id = "session-1", message_id = "msg-1", revision = 2, context_tokens = 42000 },
             AgentCloudProjectCreateReq = { name = "demo" },
             AgentCloudProjectCreatedNtf = { name = "demo" },
         }

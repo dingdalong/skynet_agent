@@ -1,4 +1,5 @@
 local Agent = require("agent.agent")
+local Compaction = require("agent.compaction")
 local class = require("class")
 local error_code = require("error_code")
 local enum = require("enum")
@@ -30,7 +31,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field attachments table[]?
 
 ---@class agent.session.AgentSession
----@field new fun(self: agent.session.AgentSession, owner: agent.App, model_id: string, existing_id: string?, cloud_project: string?): agent.session.AgentSession
+---@field new fun(self: agent.session.AgentSession, owner: agent.App, model_id: string, existing_id: string?, cloud_project: string?, reasoning_effort: string?): agent.session.AgentSession
 ---@field owner agent.App
 ---@field id string
 ---@field sequence integer
@@ -40,6 +41,8 @@ local MESSAGE_OVERHEAD = 6
 ---@field messages agent.session.Message[]
 ---@field agent agent?
 ---@field model_id string
+---@field reasoning_effort string
+---@field context_tokens integer
 ---@field provider_revision string?
 ---@field run agent.Run?
 ---@field pending_runs table<agent.Run, boolean>
@@ -230,7 +233,8 @@ end
 ---@param model_id string
 ---@param existing_id string?
 ---@param cloud_project string?
-function AgentSession:ctor(owner, model_id, existing_id, cloud_project)
+---@param reasoning_effort string?
+function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasoning_effort)
     self.owner = owner
     self.id = existing_id or make_id("session")
     self.sequence = 0
@@ -250,11 +254,56 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project)
     self.revision = 0
     self.messages = {}
     self.model_id = model_id
+    self.reasoning_effort = reasoning_effort or ""
+    self.context_tokens = 0
     self.provider_revision = nil
     self.run = nil
     self.pending_runs = owner.pending_runs
     self.agent = nil
     if not existing_id then self:open_agent() end
+end
+
+---@return string
+function AgentSession:effective_reasoning_effort()
+    local provider = self.owner.model_provider
+    if provider and Provider.contains(provider, self.model_id) then
+        return Provider.resolve_reasoning_effort(provider, self.model_id, self.reasoning_effort)
+    end
+    return self.reasoning_effort or ""
+end
+
+---@return integer
+function AgentSession:current_context_tokens()
+    if self.run and type(self.run.context_tokens) == "number" then
+        return math.max(0, math.floor(self.run.context_tokens))
+    end
+    if self.agent then
+        local estimated = self.agent:estimate_context_tokens()
+        self.context_tokens = estimated
+        return estimated
+    end
+    if type(self.context_tokens) == "number" and self.context_tokens > 0 then
+        return math.max(0, math.floor(self.context_tokens))
+    end
+    if type(self.saved_context) == "table" and #self.saved_context > 0 then
+        local tools_specs = self.owner.tool_registry and self.owner.tool_registry.specs or nil
+        local estimated = Compaction.estimate_context(self.saved_context, tools_specs)
+        self.context_tokens = estimated
+        return estimated
+    end
+    return 0
+end
+
+---@return integer, integer, integer
+function AgentSession:context_metrics()
+    local provider = self.owner.model_provider
+    local window = config.llm.default_context_window
+    if self.agent and self.agent.llm and self.agent.llm.config and self.agent.llm.config.context_window then
+        window = self.agent.llm.config.context_window
+    elseif provider and Provider.contains(provider, self.model_id) then
+        window = Provider.resolve(provider, self.model_id, false).context_window
+    end
+    return self:current_context_tokens(), Compaction.trigger_tokens(window), window
 end
 
 function AgentSession:permission_model_id(model_id)
@@ -269,7 +318,9 @@ function AgentSession:open_agent()
     local project_root, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
     self.project_id = item.id
     local project = require("agent.workspace").binding(config.tools.workspace_root, owner.identity.user_id, item)
-    self.agent = Agent:new(Provider.resolve(owner.model_provider, model_id), owner.prompt_templates, {
+    local effort = self:effective_reasoning_effort()
+    self.reasoning_effort = effort
+    self.agent = Agent:new(Provider.resolve(owner.model_provider, model_id, effort), owner.prompt_templates, {
         workspace = "/workspace",
         project = project,
         project_root = project_root,
@@ -278,7 +329,7 @@ function AgentSession:open_agent()
         tool_registry = owner.tool_registry,
         skill_registry = owner.skill_registry,
         project_instructions_max_bytes = config.project_instructions_max_bytes,
-        permission_llm = Provider.resolve(owner.model_provider, self:permission_model_id(model_id)),
+        permission_llm = Provider.resolve(owner.model_provider, self:permission_model_id(model_id), false),
         permission = config.permission,
         owner = self,
         session_id = self.id,
@@ -375,6 +426,7 @@ function AgentSession:_build_snapshot(start, messages)
         notice = "原模型不可用，请重新选择"
     end
     if not notice and self.needs_workspace then notice = "原项目目录不可用，请恢复原目录或新建会话" end
+    local context_tokens, context_compaction_tokens, context_window = self:context_metrics()
     return {
         needs_workspace = self.needs_workspace,
         session = {
@@ -396,6 +448,10 @@ function AgentSession:_build_snapshot(start, messages)
         cloud_project = self.cloud_project,
         model_id = self.model_id,
         permission_model_id = self:permission_model_id(self.model_id),
+        reasoning_effort = self:effective_reasoning_effort(),
+        context_tokens = context_tokens,
+        context_compaction_tokens = context_compaction_tokens,
+        context_window = context_window,
     }
 end
 
@@ -453,19 +509,43 @@ function AgentSession:_publish()
     self.owner:publish("AgentSessionUpdatedNtf", { chat_session = self:snapshot() })
 end
 
----@param model_id string
+---@param model_id string?
+---@param reasoning_effort string?
 ---@return table
-function AgentSession:set_model(model_id)
+function AgentSession:set_model(model_id, reasoning_effort)
     local provider = self.owner.model_provider
-    if not Provider.contains(provider, model_id) then return failure(error_code.invalid_param, "模型不在可选清单中") end
+    local target_model_id = (type(model_id) == "string" and model_id ~= "") and model_id or self.model_id
+    if not Provider.contains(provider, target_model_id) then
+        return failure(error_code.invalid_param, "模型不在可选清单中")
+    end
     if self.read_only or self.storage_failed then return failure(error_code.fail, "会话仅可阅读") end
-    self:record("model", { model_id = model_id })
+    local requested_effort = type(reasoning_effort) == "string" and reasoning_effort or ""
+    if requested_effort ~= "" and not Provider.is_valid_reasoning_effort(requested_effort) then
+        return failure(error_code.invalid_param, "无效的思考深度")
+    end
+    if requested_effort ~= "" and target_model_id == self.model_id
+        and not Provider.supports_reasoning_effort(provider, target_model_id, requested_effort) then
+        return failure(error_code.invalid_param, "当前模型不支持该思考深度")
+    end
+    local target_effort = Provider.resolve_reasoning_effort(
+        provider,
+        target_model_id,
+        requested_effort ~= "" and requested_effort or self.reasoning_effort
+    )
+    local model_changed = target_model_id ~= self.model_id
+    self:record("model", { model_id = target_model_id, reasoning_effort = target_effort })
     if self.agent and (not self.run or self.provider_revision == provider.revision) then
-        self.agent:set_llm(Provider.resolve(provider, model_id),
-            Provider.resolve(provider, self:permission_model_id(model_id)))
+        self.agent:set_llm(
+            Provider.resolve(provider, target_model_id, target_effort),
+            Provider.resolve(provider, self:permission_model_id(target_model_id), false)
+        )
         self.provider_revision = provider.revision
     end
-    self.model_id = model_id
+    self.model_id = target_model_id
+    self.reasoning_effort = target_effort
+    if model_changed then
+        self.context_tokens = 0
+    end
     self:_publish()
     return { ret = error_code.succ, chat_session = self:snapshot() }
 end
@@ -507,6 +587,10 @@ function AgentSession:finish_compaction(run, block, status, after_tokens, saved_
     })
     block.status = status
     block.after_tokens = normalized_after
+    if status == "completed" then
+        run.context_tokens = normalized_after
+        self.context_tokens = normalized_after
+    end
     self:_publish()
 end
 
@@ -570,8 +654,12 @@ function AgentSession:send_message(args)
         return failure(error_code.invalid_param, "原模型不可用，请重新选择")
     end
     if self.agent and self.provider_revision ~= provider.revision then
-        self.agent:set_llm(Provider.resolve(provider, self.model_id),
-            Provider.resolve(provider, self:permission_model_id(self.model_id)))
+        local effort = self:effective_reasoning_effort()
+        self.reasoning_effort = effort
+        self.agent:set_llm(
+            Provider.resolve(provider, self.model_id, effort),
+            Provider.resolve(provider, self:permission_model_id(self.model_id), false)
+        )
         self.provider_revision = provider.revision
     end
     if self.sequence > 0 and self.cloud_project then
@@ -648,6 +736,7 @@ function AgentSession:send_message(args)
         user_message = self.messages[#self.messages - 1].id,
         time = self.updated_at,
         model_id = self.model_id,
+        reasoning_effort = self:effective_reasoning_effort(),
         cloud_project = self.cloud_project,
         project_id = self.project_id,
         title = self.title,
@@ -658,6 +747,9 @@ function AgentSession:send_message(args)
         self.run = nil
         self.pending_runs[run] = nil
         return failure(error_code.call_fail, "提问未确认，请重新同步会话", true)
+    end
+    if self.agent then
+        run.context_tokens = self.agent:estimate_context_tokens(nil, text)
     end
     self:_publish()
     local response = { ret = error_code.succ, chat_session = self:snapshot() }
@@ -685,6 +777,7 @@ function AgentSession:_on_tool_update(message_id, record)
         message_id = message_id,
         tool = display,
         revision = self.revision,
+        context_tokens = self:current_context_tokens(),
     })
 end
 
@@ -783,6 +876,8 @@ function AgentSession:_run_request(run, text, attachments)
     run.pending_question = nil
     run.pending_steers = {}
     self.updated_at = now_ms()
+    local final_context_tokens = self:current_context_tokens()
+    self.context_tokens = final_context_tokens
     local saved, save_error = pcall(self.record, self, "finish", {
         status = assistant.status,
         run = run.id,
@@ -791,6 +886,7 @@ function AgentSession:_run_request(run, text, attachments)
         error = assistant.error,
         reasoning = assistant.reasoning,
         replies = assistant.replies,
+        context_tokens = final_context_tokens,
     })
     self.run = nil
     self.pending_runs[run] = nil

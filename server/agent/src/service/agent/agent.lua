@@ -82,11 +82,30 @@ end
 ---@param permission_config llm.Config?
 function Agent:set_llm(llm_config, permission_config)
     assert_llm_config(llm_config)
+    local prev = self.llm.config
+    local same_model_surface = prev
+        and prev.model == llm_config.model
+        and prev.base_url == llm_config.base_url
+        and prev.api_key == llm_config.api_key
+        and prev.context_window == llm_config.context_window
+        and (prev.image_input == true) == (llm_config.image_input == true)
     self.permission_llm_config = table.deep_copy(permission_config or llm_config)
     self.llm:set_config(llm_config)
-    self.last_input_tokens = nil
-    self.last_usage_count = nil
+    if not same_model_surface then
+        self.last_input_tokens = nil
+        self.last_usage_count = nil
+    end
     if self.tools then self.tools:set_llm(self.permission_llm_config) end
+end
+
+---估算当前会话上下文占用的 token 数（优先基于最近一次真实 input_tokens 加上后续增量消息）。
+---@param messages llm.Message[]?
+---@param extra_user_input string|llm.Message|nil
+---@return integer
+function Agent:estimate_context_tokens(messages, extra_user_input)
+    local list = messages or self.messages
+    local tools_specs = self.options and self.options.tool_registry and self.options.tool_registry.specs or nil
+    return Compaction.estimate_context(list, tools_specs, self.last_input_tokens, self.last_usage_count, extra_user_input)
 end
 
 ---按工具 supports_parallel 声明把本轮调用切分为共享并发批次与独占串行批次，保持原始顺序。
@@ -274,7 +293,16 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         project_loaded = true
     end
     local tools_specs = self.tools and self.options.tool_registry.specs or nil
-    local request_options = tools_specs and { tools = tools_specs, parallel_tool_calls = true } or nil
+    local base_request_options = tools_specs and { tools = tools_specs, parallel_tool_calls = true } or nil
+    local function current_model_request_options()
+        local effort = self.llm.config.reasoning_effort
+        if type(effort) ~= "string" or effort == "" then
+            return base_request_options
+        end
+        local opts = base_request_options and table.copy(base_request_options) or {}
+        opts.reasoning = { effort = effort }
+        return opts
+    end
     local turn_has_response = false
     local auto_compact_disabled = false
     local consecutive_compactions = 0
@@ -307,6 +335,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             run.context_count = #messages
         end
         self.messages, self.project_loaded = messages, project_loaded
+        run.context_tokens = self:estimate_context_tokens(messages)
         return true
     end
 
@@ -331,7 +360,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             at_turn_start = at_turn_start,
             mode = mode,
             tools_specs = tools_specs,
-            request_options = request_options,
+            request_options = base_request_options,
             extra_user_input = extra_user_input,
             current_run_id = run.id,
         })
@@ -344,6 +373,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             run.context_count = #messages
             self.last_input_tokens = nil
             self.last_usage_count = nil
+            run.context_tokens = self:estimate_context_tokens(messages)
             consecutive_compactions = consecutive_compactions + 1
             if outcome.after_tokens >= current_trigger_tokens()
                 or Compaction.estimate_context_image_bytes(outcome.messages, detached_user)
@@ -388,6 +418,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     if cancel_err then return nil, cancel_err end
 
     messages[#messages + 1] = current_user_msg
+    run.context_tokens = self:estimate_context_tokens(messages)
     local callbacks = {
         on_text = on_text_delta,
         on_reasoning = on_reasoning_delta,
@@ -404,7 +435,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             run.stage = "request_model"
             local input_count = #messages
             local req_config = self.llm.config
-            local value, err, resp = self.llm:stream(table.copy(messages), callbacks, run, request_options)
+            local value, err, resp = self.llm:stream(
+                table.copy(messages), callbacks, run, current_model_request_options()
+            )
             if value == nil then
                 local call_err = err or Run.error("llm_request_failed", "LLM 请求失败")
                 if not run.cancelled and Compaction.is_context_overflow(call_err) then
@@ -427,8 +460,11 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                 return nil, call_err
             end
 
-            -- 若流式等待期间用户切换了模型，避免旧模型的 usage 覆盖新模型的清空基线。
-            if self.llm.config == req_config and not run.cancelled
+            -- 若流式等待期间用户切换了模型，避免旧模型的 usage 覆盖新模型的清空基线；仅改思考深度时继续沿用。
+            local same_model_surface = self.llm.config.model == req_config.model
+                and self.llm.config.base_url == req_config.base_url
+                and self.llm.config.context_window == req_config.context_window
+            if same_model_surface and not run.cancelled
                 and resp and type(resp.usage) == "table" and type(resp.usage.input_tokens) == "number" then
                 self.last_input_tokens = resp.usage.input_tokens
                 self.last_usage_count = input_count
@@ -453,6 +489,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             item.source = "model"
             messages[#messages + 1] = item
         end
+        run.context_tokens = self:estimate_context_tokens(messages)
         if run.owner then
             -- 每次完整模型响应只追加本轮新增的上下文；用户附件消息落库前剥离 Base64 仅存元数据。
             local items = {}
@@ -523,6 +560,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             if run.cancelled then
                 return nil, Run.error("llm_cancelled", "用户已取消生成")
             end
+            run.context_tokens = self:estimate_context_tokens(messages)
             inject_pending_steers()
         end
     end

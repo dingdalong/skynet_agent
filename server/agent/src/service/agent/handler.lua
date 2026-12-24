@@ -42,12 +42,29 @@ end
 
 function REQUEST:AgentPreferenceSetReq(args)
     local store = require("agent.persistence")
-    if not Provider.contains(self.model_provider, args.model_id) then
+    local current_model_id = self:default_model_id()
+    local target_model_id = (type(args.model_id) == "string" and args.model_id ~= "")
+        and args.model_id or current_model_id
+    if not Provider.contains(self.model_provider, target_model_id) then
         return { ret = error_code.invalid_param, error = { message = "模型不可用" } }
     end
-    store.settings(self, "model", { model_id = args.model_id })
-    self.default_model = args.model_id
-    return { ret = error_code.succ, model_id = args.model_id }
+    local requested_effort = type(args.reasoning_effort) == "string" and args.reasoning_effort or ""
+    if requested_effort ~= "" and not Provider.is_valid_reasoning_effort(requested_effort) then
+        return { ret = error_code.invalid_param, error = { message = "无效的思考深度" } }
+    end
+    if requested_effort ~= "" and target_model_id == current_model_id
+        and not Provider.supports_reasoning_effort(self.model_provider, target_model_id, requested_effort) then
+        return { ret = error_code.invalid_param, error = { message = "当前模型不支持该思考深度" } }
+    end
+    local target_effort = Provider.resolve_reasoning_effort(
+        self.model_provider,
+        target_model_id,
+        requested_effort ~= "" and requested_effort or self.default_reasoning_effort
+    )
+    store.settings(self, "model", { model_id = target_model_id, reasoning_effort = target_effort })
+    self.default_model = target_model_id
+    self.default_reasoning_effort = target_effort
+    return { ret = error_code.succ, model_id = target_model_id, reasoning_effort = target_effort }
 end
 
 function REQUEST:AgentModelProviderGetReq(_, administrator)

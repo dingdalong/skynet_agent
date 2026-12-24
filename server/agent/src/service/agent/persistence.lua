@@ -58,6 +58,8 @@ local function session_meta_fields(session, overrides)
         cloud_project = session.cloud_project,
         project_id = session.project_id,
         model_id = session.model_id,
+        reasoning_effort = session.reasoning_effort or "",
+        context_tokens = session.context_tokens or 0,
     }
     if overrides then
         for key, value in pairs(overrides) do
@@ -110,11 +112,22 @@ function Store.append(session, kind, data)
             cloud_project = data.cloud_project,
             project_id = data.project_id,
             model_id = data.model_id,
+            reasoning_effort = data.reasoning_effort or "",
         }))
     elseif kind == "model" then
-        save_session_meta(session, session_meta_fields(session, { model_id = data.model_id }))
+        save_session_meta(session, session_meta_fields(session, {
+            model_id = data.model_id,
+            reasoning_effort = data.reasoning_effort or "",
+        }))
+    elseif kind == "compaction" and data.status == "completed" then
+        save_session_meta(session, session_meta_fields(session, {
+            context_tokens = data.after_tokens or 0,
+        }))
     elseif kind == "finish" then
-        save_session_meta(session, session_meta_fields(session, { updated_at = data.time }))
+        save_session_meta(session, session_meta_fields(session, {
+            updated_at = data.time,
+            context_tokens = data.context_tokens or session.context_tokens or 0,
+        }))
     end
 end
 
@@ -220,6 +233,9 @@ local function apply(s, state, kind, d)
         close_question(s, state)
         settle(s, state)
         s.model_id = d.model_id
+        if type(d.reasoning_effort) == "string" then
+            s.reasoning_effort = d.reasoning_effort
+        end
         assert(d.cloud_project ~= nil, "缺少会话项目")
         assert(require("agent.workspace").valid_name(d.cloud_project))
         s.cloud_project = d.cloud_project
@@ -256,6 +272,9 @@ local function apply(s, state, kind, d)
     elseif kind == "model" then
         assert(type(d.model_id) == "string")
         s.model_id = d.model_id
+        if type(d.reasoning_effort) == "string" then
+            s.reasoning_effort = d.reasoning_effort
+        end
     else
         local msg = assert(state.message)
         assert(d.run == msg.run_id)
@@ -352,6 +371,7 @@ local function apply(s, state, kind, d)
                         "压缩上下文条目无效")
                 end
                 s.saved_context = d.context
+                s.context_tokens = after_tokens
                 state.had_compaction = true
             end
             msg.compactions = msg.compactions or {}
@@ -419,6 +439,9 @@ local function apply(s, state, kind, d)
             state.finished = true
             msg.content, msg.status = d.content or msg.content, d.status
             msg.error = d.error and { message = tostring(d.error.message or "请求失败"), retryable = false } or nil
+            if type(d.context_tokens) == "number" then
+                s.context_tokens = math.max(0, math.floor(d.context_tokens))
+            end
             s.updated_at = math.tointeger(d.time) or s.updated_at
         else
             error("不支持的历史事件")
@@ -506,6 +529,9 @@ function Store.restore(app)
                 app.project_catalog = json.decode(doc.catalog)
             elseif key == "model" and type(doc.model_id) == "string" then
                 app.default_model = doc.model_id
+                if type(doc.reasoning_effort) == "string" then
+                    app.default_reasoning_effort = doc.reasoning_effort
+                end
             end
         end
     end
@@ -516,10 +542,12 @@ function Store.restore(app)
             and type(id) == "string" and #id <= 128 and id:match("^[%w_-]+$")
             and workspace.valid_name(row.cloud_project) then
             local model_id = type(row.model_id) == "string" and row.model_id or ""
-            local session = Session:new(app, model_id, id, row.cloud_project)
+            local reasoning_effort = type(row.reasoning_effort) == "string" and row.reasoning_effort or ""
+            local session = Session:new(app, model_id, id, row.cloud_project, reasoning_effort)
             session.project_id = type(row.project_id) == "string" and row.project_id or nil
             session.title = type(row.title) == "string" and row.title or "会话"
             session.updated_at = tonumber(row.updated_at) or 0
+            session.context_tokens = math.max(0, math.floor(tonumber(row.context_tokens) or 0))
             session.unloaded = true
             app.sessions[id] = session
             table.insert(app.session_order, id)

@@ -726,4 +726,37 @@ describe("Agent 上下文自动压缩", function()
         assert.is_false(recorded_compact)
         assert.are.same(before_cancel, agent_cancel.messages)
     end)
+
+    it("压缩摘要请求不附带主对话的 reasoning.effort 且压缩后实时上下文 token 同步回落", function()
+        local agent = require("agent.agent"):new({
+            api_key = "k",
+            base_url = "https://llm.example",
+            model = "m",
+            context_window = 1000,
+            reasoning_effort = "max",
+        }, templates)
+        local step = 0
+        fake_llm.response_handler = function()
+            step = step + 1
+            if step == 1 then
+                return "首轮回复", nil, { usage = { input_tokens = 800 } }
+            elseif step == 2 then
+                return VALID_SUMMARY
+            end
+            return "压缩后回复", nil, { usage = { input_tokens = 200 } }
+        end
+
+        local run1 = require("agent.run"):new()
+        assert.are.equal("首轮回复", agent:chat("第一问", function() end, run1))
+        assert.are.same({ effort = "max" }, fake_llm.requests[1].options.reasoning)
+        assert.is_true(agent:estimate_context_tokens() >= 800)
+
+        local run2 = require("agent.run"):new()
+        assert.are.equal("压缩后回复", agent:chat("第二问", function() end, run2))
+        -- 第 2 次请求是压缩摘要：必须不含 reasoning 字段；第 3 次是主对话：仍携带 max。
+        assert.is_nil(fake_llm.requests[2].options.reasoning)
+        assert.are.same({ effort = "max" }, fake_llm.requests[3].options.reasoning)
+        assert.is_true(agent:estimate_context_tokens() < 500)
+        assert.is_true(run2.context_tokens < 500)
+    end)
 end)

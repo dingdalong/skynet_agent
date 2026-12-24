@@ -20,6 +20,7 @@ end
 ---@field model_provider agent.ModelProvider?
 ---@field model_provider_loaded boolean
 ---@field default_model string? 用户偏好
+---@field default_reasoning_effort string? 用户默认思考深度偏好
 ---@field tool_registry agent.ToolRegistry
 ---@field skill_registry agent.SkillRegistry?
 ---@field identity table
@@ -45,6 +46,7 @@ function App:ctor(identity, router, templates, tool_registry, skill_registry)
     self.router = router
     self.project_catalog = { records = {} }
     self.default_model = nil
+    self.default_reasoning_effort = nil
     self.model_provider = nil
     self.model_provider_loaded = false
     self.pending_runs = {}
@@ -58,6 +60,14 @@ end
 function App:default_model_id()
     if Provider.contains(self.model_provider, self.default_model) then return self.default_model end
     return self.model_provider and self.model_provider.default_model_id or ""
+end
+
+---@param model_id string?
+---@return string
+function App:default_reasoning_effort_for(model_id)
+    local target = model_id and model_id ~= "" and model_id or self:default_model_id()
+    if not Provider.contains(self.model_provider, target) then return "" end
+    return Provider.resolve_reasoning_effort(self.model_provider, target, self.default_reasoning_effort)
 end
 
 function App:snapshot(cursor)
@@ -86,17 +96,20 @@ function App:snapshot(cursor)
     table.sort(session_ids)
 
     local is_first_page = cursor == ""
+    local default_model_id = is_first_page and self:default_model_id() or ""
     local result = {
         user_id = self.identity.user_id,
         username = self.identity.username,
         projects = {},
         chat_sessions = {},
         models = is_first_page and Provider.public(self.model_provider) or {},
-        default_model_id = is_first_page and self:default_model_id() or "",
+        default_model_id = default_model_id,
         permission_model_id = is_first_page
             and (self.model_provider and self.model_provider.permission_model_id or "") or "",
         next_cursor = "",
         max_message_length = is_first_page and config.max_message_length or 0,
+        default_reasoning_effort = is_first_page and self:default_reasoning_effort_for(default_model_id) or "",
+        default_context_window = is_first_page and config.llm.default_context_window or 0,
     }
     local used = encoded_size("skynet.agent.v1.AgentSnapshot", result)
     local count = 0
@@ -164,13 +177,25 @@ function App:chat(args)
     if not Provider.contains(self.model_provider, model_id) then
         return failure(error_code.invalid_param, "模型不在可选清单中")
     end
+    local requested_effort = type(args.reasoning_effort) == "string" and args.reasoning_effort or ""
+    if requested_effort ~= "" then
+        if not Provider.is_valid_reasoning_effort(requested_effort) then
+            return failure(error_code.invalid_param, "无效的思考深度")
+        end
+        if not Provider.supports_reasoning_effort(self.model_provider, model_id, requested_effort) then
+            return failure(error_code.invalid_param, "当前模型不支持该思考深度")
+        end
+    end
+    local resolved_effort = requested_effort ~= ""
+        and requested_effort
+        or Provider.resolve_reasoning_effort(self.model_provider, model_id, self.default_reasoning_effort)
     local project = args.cloud_project ~= "" and args.cloud_project or nil
     if not project then
         return failure(error_code.invalid_param, "请选择一个工作项目")
     end
     local found = pcall(require("agent.projects").cloud, self, project, args.project_id)
     if not found then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
-    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, nil, project)
+    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, nil, project, resolved_effort)
     if not ok then
         log.failure("agent.app", "chat 创建 Agent 失败", session)
         return failure(error_code.call_fail, "创建 Agent 失败", true)
@@ -209,7 +234,7 @@ end
 function App:set_session_model(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
-    return session:set_model(args.model_id)
+    return session:set_model(args.model_id, args.reasoning_effort)
 end
 
 function App:close()

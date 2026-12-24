@@ -26,10 +26,11 @@ describe("Agent 应用服务、会话与持久化", function()
             models = { { id = "test", name = "测试" }, { id = "pro", name = "Pro" } },
         }
         local Agent = require("class")()
-        function Agent:ctor(_, prompt_templates, options)
+        function Agent:ctor(llm_config, prompt_templates, options)
             self.messages = {}
-            self.llm_config = nil
-            self.permission_config = nil
+            self.llm_config = llm_config
+            self.llm = { config = llm_config }
+            self.permission_config = options and options.permission_llm or nil
             self.templates = prompt_templates
             self.options = options
             self.closed = false
@@ -39,6 +40,15 @@ describe("Agent 应用服务、会话与持久化", function()
 
         function Agent:set_llm(main, permission)
             self.llm_config, self.permission_config = main, permission
+            self.llm = { config = main }
+        end
+
+        function Agent:estimate_context_tokens(_, extra)
+            local base = model.context_tokens or 1200
+            if type(extra) == "string" and #extra > 0 then
+                return base + math.ceil(#extra / 3)
+            end
+            return base
         end
 
         function Agent:close() self.closed = true end
@@ -1207,5 +1217,118 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.is_false(restored.read_only)
         assert.is_true(restored.project_loaded)
         assert.are.equal("project", restored.saved_context[1].source)
+    end)
+
+    it("支持默认及会话级思考深度设置、跨模型对齐、上下文占比下发与持久化恢复", function()
+        provider.models = {
+            {
+                id = "test",
+                name = "测试",
+                context_window = 100000,
+                reasoning_efforts = { "low", "medium", "high", "xhigh", "max" },
+            },
+            {
+                id = "pro",
+                name = "Pro",
+                context_window = 200000,
+                reasoning_efforts = { "low", "high" },
+            },
+            {
+                id = "plain",
+                name = "普通",
+                context_window = 64000,
+                reasoning_efforts = {},
+            },
+        }
+        open("a", "alice")
+        local snap = request("AgentSnapshotReq", {}).snapshot
+        assert.are.equal("medium", snap.default_reasoning_effort)
+        assert.are.equal(128000, snap.default_context_window)
+
+        -- 更新个人默认思考深度为 max，再切到仅支持 low/high 的 pro 自动对齐到 high。
+        local pref_max = request("AgentPreferenceSetReq", { reasoning_effort = "max" })
+        assert.are.equal(error_code.succ, pref_max.ret)
+        assert.are.equal("test", pref_max.model_id)
+        assert.are.equal("max", pref_max.reasoning_effort)
+
+        local pref_bad = request("AgentPreferenceSetReq", { model_id = "pro", reasoning_effort = "invalid" })
+        assert.are.equal(error_code.invalid_param, pref_bad.ret)
+
+        local pref_pro = request("AgentPreferenceSetReq", { model_id = "pro" })
+        assert.are.equal(error_code.succ, pref_pro.ret)
+        assert.are.equal("pro", pref_pro.model_id)
+        assert.are.equal("high", pref_pro.reasoning_effort)
+
+        -- 不支持该档位时（仅改思考深度）明确拒绝。
+        local pref_unsupported = request("AgentPreferenceSetReq", { model_id = "pro", reasoning_effort = "max" })
+        assert.are.equal(error_code.invalid_param, pref_unsupported.ret)
+
+        -- 首发新会话指定模型 test 与思考深度 xhigh，检验上下文占用指标与工具通知透传。
+        model.context_tokens = 32000
+        model.yield = true
+        local created = first("深度思考任务", { model_id = "test", reasoning_effort = "xhigh" })
+        local user = apps.alice
+        local session = user.sessions[created.id]
+        assert.are.equal("xhigh", session.reasoning_effort)
+        assert.are.equal("xhigh", session.agent.llm_config.reasoning_effort)
+        assert.are.equal("", session.agent.options.permission_llm.reasoning_effort)
+        local init_snap = session:snapshot()
+        assert.are.equal("xhigh", init_snap.reasoning_effort)
+        assert.are.equal(100000, init_snap.context_window)
+        assert.are.equal(76000, init_snap.context_compaction_tokens)
+        assert.is_true(init_snap.context_tokens >= 32000)
+
+        -- 工具状态推送携带最新 context_tokens。
+        session:_on_tool_update(session.run.message_id, {
+            id = "call-1",
+            name = "read_file",
+            arguments = "{}",
+            status = "running",
+            run_id = session.run.id,
+            position = 1,
+        })
+        local last_evt = events[#events]
+        assert.are.equal("AgentToolUpdatedNtf", last_evt.name)
+        assert.is_true(last_evt.args.context_tokens >= 32000)
+
+        -- 运行中仅调思考深度为 max，实时生效且不改模型。
+        assert.is_true(coroutine.resume(tasks[1]))
+        local set_effort = request("AgentSessionModelSetReq", {
+            session_id = session.id,
+            reasoning_effort = "max",
+        })
+        assert.are.equal(error_code.succ, set_effort.ret)
+        assert.are.equal("test", set_effort.chat_session.model_id)
+        assert.are.equal("max", set_effort.chat_session.reasoning_effort)
+        assert.are.equal("max", session.agent.llm_config.reasoning_effort)
+
+        -- 切换到不支持思考的 plain 模型：自动清空思考深度且按 64k 窗口重算自动压缩阈值。
+        local set_plain = request("AgentSessionModelSetReq", {
+            session_id = session.id,
+            model_id = "plain",
+        })
+        assert.are.equal(error_code.succ, set_plain.ret)
+        assert.are.equal("plain", set_plain.chat_session.model_id)
+        assert.are.equal("", set_plain.chat_session.reasoning_effort)
+        assert.are.equal(64000, set_plain.chat_session.context_window)
+        assert.are.equal(44800, set_plain.chat_session.context_compaction_tokens)
+
+        -- 在不支持思考的 plain 模型上显式指定思考深度被拒绝。
+        local deny_plain = request("AgentSessionModelSetReq", {
+            session_id = session.id,
+            reasoning_effort = "low",
+        })
+        assert.are.equal(error_code.invalid_param, deny_plain.ret)
+
+        assert.is_true(coroutine.resume(tasks[1]))
+        local final_snap = session:snapshot()
+        assert.are.equal(32000, final_snap.context_tokens)
+
+        -- 核对 protobuf 编码解码完整保留新字段。
+        local encoded = protobuf.encode("skynet.agent.v1.ChatSession", final_snap)
+        local decoded = protobuf.decode("skynet.agent.v1.ChatSession", encoded)
+        assert.are.equal(32000, decoded.context_tokens)
+        assert.are.equal(44800, decoded.context_compaction_tokens)
+        assert.are.equal(64000, decoded.context_window)
     end)
 end)

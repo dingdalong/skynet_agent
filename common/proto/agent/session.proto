@@ -31,6 +31,7 @@ message AgentSessionHistoryRes {
 message AgentSessionModelSetReq {
   string session_id = 1;
   string model_id = 2;
+  string reasoning_effort = 3;
 }
 
 message AgentSessionModelSetRes {
@@ -57,6 +58,7 @@ message AgentChatReq {
   string text = 3;
   string model_id = 5;
   repeated string attachment_paths = 9;
+  string reasoning_effort = 10;
 }
 
 message AgentChatRes {
@@ -112,16 +114,19 @@ message AgentToolUpdatedNtf {
   string message_id = 2;
   ToolCall tool = 3;
   uint32 revision = 4;
+  uint32 context_tokens = 5;
 }
 
 message AgentPreferenceSetReq {
   string model_id = 1;
+  string reasoning_effort = 2;
 }
 
 message AgentPreferenceSetRes {
   int32 ret = 1;
   ErrorInfo error = 2;
   string model_id = 3;
+  string reasoning_effort = 4;
 }
 
 message AgentCloudProjectCreateReq {

@@ -31,6 +31,7 @@ local log = require("log")
 ---@field model string
 ---@field image_input boolean?
 ---@field context_window integer?
+---@field reasoning_effort string?
 ---@field request_timeout_ticks integer?
 ---@field id string?
 

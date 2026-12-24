@@ -202,12 +202,14 @@ describe("Agent client lifecycle and projects", () => {
                 name: "快速",
                 image_input: false,
                 context_window: 0,
+                reasoning_efforts: [],
             },
             {
                 id: "vision",
                 name: "视觉",
                 image_input: true,
                 context_window: 200000,
+                reasoning_efforts: [],
             },
         ]);
         load();
@@ -1098,6 +1100,7 @@ describe("Agent actor", () => {
                 name: "模型一",
                 image_input: false,
                 context_window: 0,
+                reasoning_efforts: [],
             },
         ]);
     });
@@ -1219,6 +1222,7 @@ describe("Agent actor", () => {
                 name: "模型一",
                 image_input: false,
                 context_window: 0,
+                reasoning_efforts: [],
             },
         ]);
         expect(client.state.selectedId).toBe("s1");

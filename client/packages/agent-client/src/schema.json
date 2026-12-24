@@ -16,6 +16,7 @@
                     "cloud_project": { "id": 7, "type": "string" },
                     "model_id": { "id": 5, "type": "string" },
                     "project_id": { "id": 8, "type": "string" },
+                    "reasoning_effort": { "id": 10, "type": "string" },
                     "session_id": { "id": 2, "type": "string" },
                     "text": { "id": 3, "type": "string" }
                   }
@@ -109,12 +110,16 @@
                   }
                 },
                 "AgentPreferenceSetReq": {
-                  "fields": { "model_id": { "id": 1, "type": "string" } }
+                  "fields": {
+                    "model_id": { "id": 1, "type": "string" },
+                    "reasoning_effort": { "id": 2, "type": "string" }
+                  }
                 },
                 "AgentPreferenceSetRes": {
                   "fields": {
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "model_id": { "id": 3, "type": "string" },
+                    "reasoning_effort": { "id": 4, "type": "string" },
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
@@ -216,6 +221,7 @@
                 "AgentSessionModelSetReq": {
                   "fields": {
                     "model_id": { "id": 2, "type": "string" },
+                    "reasoning_effort": { "id": 3, "type": "string" },
                     "session_id": { "id": 1, "type": "string" }
                   }
                 },
@@ -238,7 +244,9 @@
                       "rule": "repeated",
                       "type": "ChatSession"
                     },
+                    "default_context_window": { "id": 13, "type": "uint32" },
                     "default_model_id": { "id": 5, "type": "string" },
+                    "default_reasoning_effort": { "id": 12, "type": "string" },
                     "max_message_length": { "id": 11, "type": "uint32" },
                     "models": {
                       "id": 4,
@@ -312,6 +320,7 @@
                 },
                 "AgentToolUpdatedNtf": {
                   "fields": {
+                    "context_tokens": { "id": 5, "type": "uint32" },
                     "message_id": { "id": 2, "type": "string" },
                     "revision": { "id": 4, "type": "uint32" },
                     "session_id": { "id": 1, "type": "string" },
@@ -372,10 +381,14 @@
                 "ChatSession": {
                   "fields": {
                     "cloud_project": { "id": 8, "type": "string" },
+                    "context_compaction_tokens": { "id": 11, "type": "uint32" },
+                    "context_tokens": { "id": 10, "type": "uint32" },
+                    "context_window": { "id": 12, "type": "uint32" },
                     "model_id": { "id": 2, "type": "string" },
                     "needs_workspace": { "id": 7, "type": "bool" },
                     "permission_model_id": { "id": 3, "type": "string" },
                     "read_only": { "id": 6, "type": "bool" },
+                    "reasoning_effort": { "id": 9, "type": "string" },
                     "recovery_notice": { "id": 5, "type": "string" },
                     "session": { "id": 1, "type": "SessionState" }
                   }
@@ -416,7 +429,12 @@
                     "context_window": { "id": 5, "type": "uint32" },
                     "id": { "id": 1, "type": "string" },
                     "image_input": { "id": 4, "type": "bool" },
-                    "name": { "id": 2, "type": "string" }
+                    "name": { "id": 2, "type": "string" },
+                    "reasoning_efforts": {
+                      "id": 6,
+                      "rule": "repeated",
+                      "type": "string"
+                    }
                   },
                   "reserved": [[3, 3]]
                 },

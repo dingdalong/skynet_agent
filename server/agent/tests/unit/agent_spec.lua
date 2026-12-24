@@ -296,4 +296,47 @@ describe("agent", function()
         luassert.is_false(ok)
         luassert.matches("文本回调必须是函数", tostring(err))
     end)
+
+    it("主对话按配置传递 reasoning.effort，空值不传，仅调思考深度保留输入 token 基线", function()
+        fake_llm.response_handler = function()
+            return "回复", nil, { usage = { input_tokens = 1234 } }
+        end
+        local agent = Agent:new({
+            api_key = "secret",
+            base_url = "https://api.example.com",
+            model = "reasoning-model",
+            context_window = 128000,
+            reasoning_effort = "high",
+        }, templates)
+
+        local run1 = require("agent.run"):new()
+        luassert.are.equal("回复", agent:chat("第一问", no_text_delta, run1))
+        luassert.are.same({ effort = "high" }, fake_llm.requests[1].options.reasoning)
+        luassert.are.equal(1234, agent.last_input_tokens)
+        luassert.is_true(run1.context_tokens >= 1234)
+
+        -- 仅切换同模型的思考深度：保留 last_input_tokens 并在下一次请求生效。
+        agent:set_llm({
+            api_key = "secret",
+            base_url = "https://api.example.com",
+            model = "reasoning-model",
+            context_window = 128000,
+            reasoning_effort = "max",
+        })
+        luassert.are.equal(1234, agent.last_input_tokens)
+        luassert.are.equal("回复", agent:chat("第二问", no_text_delta))
+        luassert.are.same({ effort = "max" }, fake_llm.requests[2].options.reasoning)
+
+        -- 切换到不支持思考深度的模型：清空 last_input_tokens 且请求不附带 reasoning 字段。
+        agent:set_llm({
+            api_key = "secret",
+            base_url = "https://api.example.com",
+            model = "plain-model",
+            context_window = 64000,
+            reasoning_effort = "",
+        })
+        luassert.is_nil(agent.last_input_tokens)
+        luassert.are.equal("回复", agent:chat("第三问", no_text_delta))
+        luassert.is_nil(fake_llm.requests[3].options.reasoning)
+    end)
 end)

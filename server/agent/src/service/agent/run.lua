@@ -49,6 +49,7 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field stage string 当前执行阶段，只用于服务端诊断
 ---@field message_position integer
 ---@field context_count integer?
+---@field context_tokens integer?
 ---@field pending_question agent.PendingQuestion?
 ---@field question_waiter thread?
 ---@field question_answers agent.QuestionAnswer[]?
@@ -144,6 +145,7 @@ function Run:ctor()
     self.owner = nil
     self.message_position = 0
     self.context_count = nil
+    self.context_tokens = nil
     self.pending_question = nil
     self.question_waiter = nil
     self.question_answers = nil

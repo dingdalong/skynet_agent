@@ -31,8 +31,8 @@ describe("Agent 模型服务", function()
         assert.is_nil(Provider.validate(args, first))
         first.models[1].internal = "private metadata"
         assert.same({
-            { id = "fast", name = "快速", image_input = false, context_window = 0 },
-            { id = "review", name = "复核", image_input = false, context_window = 0 },
+            { id = "fast", name = "快速", image_input = false, context_window = 0, reasoning_efforts = {} },
+            { id = "review", name = "复核", image_input = false, context_window = 0, reasoning_efforts = {} },
         }, Provider.public(first))
         assert.same({}, Provider.public(nil))
         local view = Provider.admin_view(first)
@@ -60,8 +60,8 @@ describe("Agent 模型服务", function()
         }
         local validated = assert(Provider.validate(args))
         assert.same({
-            { id = "fast", name = "快速", image_input = false, context_window = 0 },
-            { id = "review", name = "复核", image_input = true, context_window = 0 },
+            { id = "fast", name = "快速", image_input = false, context_window = 0, reasoning_efforts = {} },
+            { id = "review", name = "复核", image_input = true, context_window = 0, reasoning_efforts = {} },
         }, validated.models)
         assert.same(validated.models, Provider.public(validated))
         assert.same(validated.models, Provider.admin_view(validated).models)
@@ -88,16 +88,16 @@ describe("Agent 模型服务", function()
         }
         local validated = assert(Provider.validate(args))
         assert.same({
-            { id = "fast", name = "快速", image_input = false, context_window = 0 },
-            { id = "zero", name = "默认", image_input = false, context_window = 0 },
-            { id = "large", name = "大窗口", image_input = false, context_window = 400000 },
+            { id = "fast", name = "快速", image_input = false, context_window = 0, reasoning_efforts = {} },
+            { id = "zero", name = "默认", image_input = false, context_window = 0, reasoning_efforts = {} },
+            { id = "large", name = "大窗口", image_input = false, context_window = 400000, reasoning_efforts = {} },
         }, validated.models)
         assert.same(validated.models, Provider.public(validated))
         assert.equal(200000, Provider.resolve(validated, "fast").context_window)
         assert.equal(200000, Provider.resolve(validated, "zero").context_window)
         assert.equal(400000, Provider.resolve(validated, "large").context_window)
 
-        -- 兼容存量 MongoDB 中无 context_window 字段的记录。
+        -- 兼容存量 MongoDB 中无 context_window 与 reasoning_efforts 字段的记录（默认 5 档思考深度）。
         local legacy = {
             base_url = "https://model.example/v1",
             api_key = "fixture-key",
@@ -107,13 +107,59 @@ describe("Agent 模型服务", function()
             revision = "rev-legacy",
         }
         assert.same({
-            { id = "fast", name = "快速", image_input = false, context_window = 0 },
+            {
+                id = "fast",
+                name = "快速",
+                image_input = false,
+                context_window = 0,
+                reasoning_efforts = { "low", "medium", "high", "xhigh", "max" },
+            },
         }, Provider.public(legacy))
         assert.equal(200000, Provider.resolve(legacy, "fast").context_window)
+        assert.equal("medium", Provider.resolve(legacy, "fast").reasoning_effort)
+        assert.equal("", Provider.resolve(legacy, "fast", false).reasoning_effort)
 
         for _, bad in ipairs({ -1, 1.5, 4000001, "128000", true, {} }) do
             local invalid = form()
             invalid.models[1].context_window = bad
+            assert.is_nil(Provider.validate(invalid))
+        end
+    end)
+
+    it("支持按模型配置与校验 5 档思考深度，并按固定阶梯自动对齐", function()
+        scope = Scope.new({
+            ["etc.cfg"] = { agent = { llm = { request_timeout_ticks = 12000, default_context_window = 128000 } } }
+        })
+        local args = form()
+        args.permission_model_id = ""
+        args.models = {
+            { id = "full", name = "全档", reasoning_efforts = { "max", "low", "high", "low", "medium", "xhigh" } },
+            { id = "pair", name = "两档", reasoning_efforts = { "high", "low" } },
+            { id = "high_only", name = "高档", reasoning_efforts = { "xhigh", "high" } },
+            { id = "plain", name = "普通", reasoning_efforts = {} },
+        }
+        args.default_model_id = "full"
+        local validated = assert(Provider.validate(args))
+        assert.same({ "low", "medium", "high", "xhigh", "max" }, validated.models[1].reasoning_efforts)
+        assert.same({ "low", "high" }, validated.models[2].reasoning_efforts)
+        assert.same({ "high", "xhigh" }, validated.models[3].reasoning_efforts)
+        assert.same({}, validated.models[4].reasoning_efforts)
+
+        -- 精确匹配、默认取 medium、等距取较低档、不支持返回空串。
+        assert.equal("medium", Provider.resolve_reasoning_effort(validated, "full", ""))
+        assert.equal("max", Provider.resolve_reasoning_effort(validated, "full", "max"))
+        assert.equal("low", Provider.resolve_reasoning_effort(validated, "pair", "medium"))
+        assert.equal("high", Provider.resolve_reasoning_effort(validated, "pair", "max"))
+        assert.equal("high", Provider.resolve_reasoning_effort(validated, "high_only", ""))
+        assert.equal("xhigh", Provider.resolve_reasoning_effort(validated, "high_only", "max"))
+        assert.equal("", Provider.resolve_reasoning_effort(validated, "plain", "high"))
+        assert.equal("max", Provider.resolve(validated, "full", "max").reasoning_effort)
+        assert.equal("", Provider.resolve(validated, "plain", "high").reasoning_effort)
+        assert.equal("", Provider.resolve(validated, "full", false).reasoning_effort)
+
+        for _, bad in ipairs({ "high", 123, true, { "unknown" }, { "none" }, { 1 }, { a = "low" } }) do
+            local invalid = form()
+            invalid.models[1].reasoning_efforts = bad
             assert.is_nil(Provider.validate(invalid))
         end
     end)
