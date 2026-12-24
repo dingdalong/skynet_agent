@@ -2096,7 +2096,8 @@ describe("agent UI presentation helpers", () => {
         );
         expect(composerSource).toContain("useImeCompositionGuard");
         expect(composerSource).toContain("data-waiting-question=");
-        expect(composerSource).toContain("data-draft-empty=");
+        expect(composerSource).toContain('data-agent-waiting-summary="true"');
+        expect(composerSource).not.toContain("请先在上方问题卡片提交回答");
 
         const questionSource = readFileSync(
             new URL("../builtins/agent/src/QuestionCard.tsx", import.meta.url),

@@ -8,11 +8,23 @@
 .user-message {
     white-space: pre-wrap;
 }
+.agent-question-dock {
+    max-block-size: calc(100cqh - var(--spacing-6));
+    min-block-size: 0;
+}
+.agent-question-dock > .agent-composer {
+    flex: 0 0 auto;
+}
+.agent-composer[data-waiting-question="true"] #agent-message {
+    display: none;
+}
 .agent-question-card {
+    flex: 0 1 auto;
+    min-block-size: 0;
     min-inline-size: 0;
     display: flex;
     flex-direction: column;
-    max-block-size: min(calc(100cqh - 8.25rem), 26rem);
+    max-block-size: min(100%, 26rem);
 }
 .agent-question-card > form {
     min-block-size: 0;
@@ -33,6 +45,9 @@
         color-mix(in oklab, var(--color-error) 35%, transparent);
 }
 @container agent-chat (max-height: 360px) {
+    .agent-question-dock {
+        gap: var(--spacing-1-5);
+    }
     .agent-question-card {
         padding: var(--spacing-2);
     }
@@ -40,17 +55,6 @@
         gap: var(--spacing-1-5);
     }
     .agent-question-card [data-question-footer-hint="true"] {
-        display: none;
-    }
-}
-@container agent-chat (max-height: 310px) {
-    .agent-question-card {
-        max-block-size: max(10.5rem, calc(100cqh - 4.75rem));
-    }
-    .agent-composer[data-waiting-question="true"][data-draft-empty="true"]:not(
-            :focus-within
-        )
-        #agent-message {
         display: none;
     }
 }

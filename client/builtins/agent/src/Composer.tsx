@@ -240,6 +240,7 @@ export function Composer({
     }, [missingProject]);
     const active = !!session?.session.run_id;
     const currentQuestion = pendingQuestion(session);
+    const waitingQuestion = active && Boolean(currentQuestion);
     const queuedSteers = pendingSteers(session);
     const steerLimitReached = queuedSteers.length >= MAX_PENDING_STEERS;
     const pending = Object.values(state.connection.pending).filter(
@@ -342,91 +343,86 @@ export function Composer({
             ? canSteer
             : modelAvailable && (!!session || (!!project && !creating)));
 
-    const composerStatus =
-        online && !state.models.length && !active
+    const composerStatus = waitingQuestion
+        ? undefined
+        : online && !state.models.length && !active
+          ? {
+                type: "warning" as const,
+                message: "Agent 管理员尚未配置模型服务",
+            }
+          : session?.read_only
             ? {
                   type: "warning" as const,
-                  message: "Agent 管理员尚未配置模型服务",
+                  message: "当前会话为只读模式，可浏览历史或新建会话继续。",
               }
-            : session?.read_only
+            : session?.needs_workspace
               ? {
                     type: "warning" as const,
-                    message: "当前会话为只读模式，可浏览历史或新建会话继续。",
+                    message:
+                        "原项目目录不可用，可在上方重建项目目录或新建会话。",
                 }
-              : session?.needs_workspace
+              : active && steerLimitReached
                 ? {
                       type: "warning" as const,
-                      message:
-                          "原项目目录不可用，可在上方重建项目目录或新建会话。",
+                      message: `排队插话已达上限（${MAX_PENDING_STEERS} 条），请等待当前步骤完成后继续发送。`,
                   }
-                : active && currentQuestion && !!draft.trim()
+                : active && hasAttachments
                   ? {
                         type: "warning" as const,
-                        message: "请先在上方问题卡片提交回答，或停止当前任务。",
+                        message:
+                            "任务运行中插话暂不支持携带附件，请先移除草稿附件后再发送。",
                     }
-                  : active && steerLimitReached
+                  : imageUnsupportedByModel
                     ? {
                           type: "warning" as const,
-                          message: `排队插话已达上限（${MAX_PENDING_STEERS} 条），请等待当前步骤完成后继续发送。`,
+                          message:
+                              "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件。",
                       }
-                    : active && hasAttachments
+                    : imageBytesExceeded
                       ? {
-                            type: "warning" as const,
-                            message:
-                                "任务运行中插话暂不支持携带附件，请先移除草稿附件后再发送。",
+                            type: "error" as const,
+                            message: "单条消息图片总大小不能超过 4 MiB。",
                         }
-                      : imageUnsupportedByModel
+                      : hasErrorAttachment
                         ? {
-                              type: "warning" as const,
-                              message:
-                                  "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件。",
+                              type: "error" as const,
+                              message: "存在上传失败的附件，请移除后再发送。",
                           }
-                        : imageBytesExceeded
+                        : hasUploadingAttachment
                           ? {
-                                type: "error" as const,
-                                message: "单条消息图片总大小不能超过 4 MiB。",
+                                type: "warning" as const,
+                                message: "正在上传附件，请稍候…",
                             }
-                          : hasErrorAttachment
-                            ? {
-                                  type: "error" as const,
-                                  message:
-                                      "存在上传失败的附件，请移除后再发送。",
-                              }
-                            : hasUploadingAttachment
+                          : attachmentNotice
+                            ? attachmentNotice
+                            : missingProject && projectHint
                               ? {
                                     type: "warning" as const,
-                                    message: "正在上传附件，请稍候…",
+                                    message: creating
+                                        ? "正在创建云端项目，请稍候…"
+                                        : "请先在上方选择或新建云端项目，再发送消息。",
                                 }
-                              : attachmentNotice
-                                ? attachmentNotice
-                                : missingProject && projectHint
+                              : draftBytes > maxMessageBytes
+                                ? {
+                                      type: "error" as const,
+                                      message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                  }
+                                : overflowNotice === "paste"
                                   ? {
                                         type: "warning" as const,
-                                        message: creating
-                                            ? "正在创建云端项目，请稍候…"
-                                            : "请先在上方选择或新建云端项目，再发送消息。",
+                                        message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
                                     }
-                                  : draftBytes > maxMessageBytes
+                                  : overflowNotice === "clipped"
                                     ? {
-                                          type: "error" as const,
-                                          message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                          type: "warning" as const,
+                                          message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
                                       }
-                                    : overflowNotice === "paste"
+                                    : draftBytes >= warningBytesThreshold
                                       ? {
                                             type: "warning" as const,
-                                            message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
+                                            message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                                         }
-                                      : overflowNotice === "clipped"
-                                        ? {
-                                              type: "warning" as const,
-                                              message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
-                                          }
-                                        : draftBytes >= warningBytesThreshold
-                                          ? {
-                                                type: "warning" as const,
-                                                message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
-                                            }
-                                          : undefined;
+                                      : undefined;
 
     const modelDisabledMessage = session?.read_only
         ? "只读会话不可切换模型"
@@ -856,13 +852,25 @@ export function Composer({
         ) : null;
 
     const showDrawer =
-        !session || queuedSteers.length > 0 || Boolean(attachmentTray);
+        !waitingQuestion &&
+        (!session || queuedSteers.length > 0 || Boolean(attachmentTray));
+    const waitingPreservedParts = [
+        draft.trim() ? "已保留草稿" : "",
+        draftAttachments.length > 0
+            ? `已保留 ${draftAttachments.length} 个附件`
+            : "",
+        queuedSteers.length > 0 ? `待注入插话 ${queuedSteers.length} 条` : "",
+    ].filter(Boolean);
+    const waitingSummary = `${cancelling ? "正在停止当前任务…" : "等待回答上方问题"}${
+        waitingPreservedParts.length > 0
+            ? ` · ${waitingPreservedParts.join("、")}`
+            : ""
+    }`;
 
     return (
         <ChatComposer
             className="agent-composer"
-            data-waiting-question={currentQuestion ? "true" : undefined}
-            data-draft-empty={draft.trim() ? "false" : "true"}
+            data-waiting-question={waitingQuestion ? "true" : undefined}
             density={wide && !shortViewport ? "balanced" : "compact"}
             drawer={
                 showDrawer ? (
@@ -1015,161 +1023,178 @@ export function Composer({
                 />
             }
             footerActions={
-                <HStack
-                    className="composer-options"
-                    gap={1}
-                    wrap="wrap"
-                    vAlign="center"
-                    style={{ minWidth: 0, maxWidth: "100%" }}
-                >
-                    <Popover
-                        presentation="adaptive"
-                        placement="above"
-                        alignment="start"
-                        label="添加聊天附件"
-                        width={320}
-                        isEnabled={!attachDisabled}
-                        isOpen={attachPopoverOpen && !attachDisabled}
-                        onOpenChange={setAttachPopoverOpen}
-                        content={
-                            <VStack gap={2} width="100%">
-                                <FileInput
-                                    label="添加聊天图片或文件"
-                                    description={`支持图片与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张，上传前自动缩放大图）`}
-                                    mode="dropzone"
-                                    isMultiple
-                                    maxFiles={MAX_CHAT_ATTACHMENTS}
-                                    maxSize={MAX_UPLOAD_FILE_BYTES}
-                                    placeholder="点击选择或拖入图片、文件"
-                                    value={null}
-                                    onChange={handleFileInputChange}
-                                    width="100%"
-                                />
-                            </VStack>
-                        }
+                waitingQuestion ? (
+                    <Text
+                        data-agent-waiting-summary="true"
+                        type="supporting"
+                        color="secondary"
+                        role="status"
+                        maxLines={1}
+                        style={{ minWidth: 0 }}
                     >
-                        <IconButton
-                            label="添加附件"
-                            tooltip={
-                                attachDisabledReason ??
-                                "添加图片或文件（也可直接粘贴或拖入输入框）"
+                        {waitingSummary}
+                    </Text>
+                ) : (
+                    <HStack
+                        className="composer-options"
+                        gap={1}
+                        wrap="wrap"
+                        vAlign="center"
+                        style={{ minWidth: 0, maxWidth: "100%" }}
+                    >
+                        <Popover
+                            presentation="adaptive"
+                            placement="above"
+                            alignment="start"
+                            label="添加聊天附件"
+                            width={320}
+                            isEnabled={!attachDisabled}
+                            isOpen={attachPopoverOpen && !attachDisabled}
+                            onOpenChange={setAttachPopoverOpen}
+                            content={
+                                <VStack gap={2} width="100%">
+                                    <FileInput
+                                        label="添加聊天图片或文件"
+                                        description={`支持图片与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张，上传前自动缩放大图）`}
+                                        mode="dropzone"
+                                        isMultiple
+                                        maxFiles={MAX_CHAT_ATTACHMENTS}
+                                        maxSize={MAX_UPLOAD_FILE_BYTES}
+                                        placeholder="点击选择或拖入图片、文件"
+                                        value={null}
+                                        onChange={handleFileInputChange}
+                                        width="100%"
+                                    />
+                                </VStack>
                             }
-                            icon={
-                                <Icon
-                                    icon={PaperClipIcon}
-                                    size="sm"
-                                    color="secondary"
-                                />
+                        >
+                            <IconButton
+                                label="添加附件"
+                                tooltip={
+                                    attachDisabledReason ??
+                                    "添加图片或文件（也可直接粘贴或拖入输入框）"
+                                }
+                                icon={
+                                    <Icon
+                                        icon={PaperClipIcon}
+                                        size="sm"
+                                        color="secondary"
+                                    />
+                                }
+                                size="sm"
+                                variant="ghost"
+                                isDisabled={attachDisabled}
+                            />
+                        </Popover>
+                        <DropdownMenu
+                            presentation="adaptive"
+                            placement="above"
+                            button={{
+                                // 手机底部面板以此为标题；当前模型由按钮文字和菜单勾选标出。
+                                label: "选择模型",
+                                children:
+                                    currentModel?.name ??
+                                    (state.models.length
+                                        ? "请选择模型"
+                                        : "等待模型"),
+                                icon: (
+                                    <Icon
+                                        icon={CpuChipIcon}
+                                        size="sm"
+                                        color="secondary"
+                                    />
+                                ),
+                                endContent: (
+                                    <Icon
+                                        icon="chevronDown"
+                                        size="sm"
+                                        color="secondary"
+                                    />
+                                ),
+                                size: "sm",
+                                variant: "ghost",
+                                tooltip:
+                                    modelDisabledMessage ?? currentModel?.name,
+                                isLoading: !!changingModel,
+                                isDisabled:
+                                    !!session?.read_only ||
+                                    !!changingModel ||
+                                    !online,
+                            }}
+                            header={
+                                <HStack
+                                    gap={2}
+                                    hAlign="between"
+                                    vAlign="center"
+                                    paddingInline={3}
+                                    paddingBlock={1}
+                                >
+                                    <Text type="supporting" color="secondary">
+                                        模型
+                                    </Text>
+                                    <IconButton
+                                        label="刷新模型"
+                                        tooltip="刷新模型"
+                                        icon={
+                                            <Icon
+                                                icon={ArrowPathIcon}
+                                                size="sm"
+                                                className={
+                                                    state.syncing
+                                                        ? "skynet-spin"
+                                                        : undefined
+                                                }
+                                            />
+                                        }
+                                        size="sm"
+                                        variant="ghost"
+                                        isDisabled={state.syncing}
+                                        onClick={() =>
+                                            void send("models.refresh")
+                                        }
+                                    />
+                                </HStack>
                             }
-                            size="sm"
-                            variant="ghost"
-                            isDisabled={attachDisabled}
+                            items={
+                                state.models.length
+                                    ? state.models.map((model) => ({
+                                          id: model.id,
+                                          label: model.name,
+                                          description:
+                                              model.id !== model.name
+                                                  ? model.id
+                                                  : undefined,
+                                          endContent:
+                                              model.id === currentModelId ? (
+                                                  <Icon
+                                                      icon="check"
+                                                      size="sm"
+                                                      color="accent"
+                                                      label="当前模型"
+                                                  />
+                                              ) : undefined,
+                                          onClick: () => {
+                                              if (model.id !== currentModelId)
+                                                  void send("model.select", {
+                                                      id: model.id,
+                                                  });
+                                          },
+                                      }))
+                                    : [
+                                          {
+                                              label: "暂无可用模型",
+                                              isDisabled: true,
+                                          },
+                                      ]
+                            }
                         />
-                    </Popover>
-                    <DropdownMenu
-                        presentation="adaptive"
-                        placement="above"
-                        button={{
-                            // 手机底部面板以此为标题；当前模型由按钮文字和菜单勾选标出。
-                            label: "选择模型",
-                            children:
-                                currentModel?.name ??
-                                (state.models.length
-                                    ? "请选择模型"
-                                    : "等待模型"),
-                            icon: (
-                                <Icon
-                                    icon={CpuChipIcon}
-                                    size="sm"
-                                    color="secondary"
-                                />
-                            ),
-                            endContent: (
-                                <Icon
-                                    icon="chevronDown"
-                                    size="sm"
-                                    color="secondary"
-                                />
-                            ),
-                            size: "sm",
-                            variant: "ghost",
-                            tooltip: modelDisabledMessage ?? currentModel?.name,
-                            isLoading: !!changingModel,
-                            isDisabled:
-                                !!session?.read_only ||
-                                !!changingModel ||
-                                !online,
-                        }}
-                        header={
-                            <HStack
-                                gap={2}
-                                hAlign="between"
-                                vAlign="center"
-                                paddingInline={3}
-                                paddingBlock={1}
-                            >
-                                <Text type="supporting" color="secondary">
-                                    模型
-                                </Text>
-                                <IconButton
-                                    label="刷新模型"
-                                    tooltip="刷新模型"
-                                    icon={
-                                        <Icon
-                                            icon={ArrowPathIcon}
-                                            size="sm"
-                                            className={
-                                                state.syncing
-                                                    ? "skynet-spin"
-                                                    : undefined
-                                            }
-                                        />
-                                    }
-                                    size="sm"
-                                    variant="ghost"
-                                    isDisabled={state.syncing}
-                                    onClick={() => void send("models.refresh")}
-                                />
-                            </HStack>
-                        }
-                        items={
-                            state.models.length
-                                ? state.models.map((model) => ({
-                                      id: model.id,
-                                      label: model.name,
-                                      description:
-                                          model.id !== model.name
-                                              ? model.id
-                                              : undefined,
-                                      endContent:
-                                          model.id === currentModelId ? (
-                                              <Icon
-                                                  icon="check"
-                                                  size="sm"
-                                                  color="accent"
-                                                  label="当前模型"
-                                              />
-                                          ) : undefined,
-                                      onClick: () => {
-                                          if (model.id !== currentModelId)
-                                              void send("model.select", {
-                                                  id: model.id,
-                                              });
-                                      },
-                                  }))
-                                : [{ label: "暂无可用模型", isDisabled: true }]
-                        }
-                    />
-                </HStack>
+                    </HStack>
+                )
             }
             sendActions={
-                active && cancelling ? (
+                waitingQuestion ? undefined : active && cancelling ? (
                     <Text type="supporting" color="secondary" role="status">
                         正在停止…
-                    </Text>
-                ) : active && currentQuestion ? (
-                    <Text type="supporting" color="secondary" role="status">
-                        等待回答问题
                     </Text>
                 ) : active ? (
                     <Button

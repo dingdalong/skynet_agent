@@ -3762,12 +3762,44 @@ final class WebViewTests: XCTestCase {
             var sentTexts: [String] = []
             var liveReplyText = "正在跑并发回归用例，前半段已通过。"
             var running = true
+            var selectedId = "sess-4d"
+            var mutateHistA2 = false
+            var attachToHistU3 = false
+            var prependOlderHistory = false
 
             func makeSnapshot() -> [String: Any] {
                 let baseMs: Int64 = 1_766_560_000_000
                 var messages: [[String: Any]] = []
-                for idx in 1...6 {
+                if prependOlderHistory {
                     messages.append([
+                        "id": "older-u1",
+                        "role": 1,
+                        "content": "前插历史提问：检查最早的连接池配置。",
+                        "created_at": baseMs - 900_000,
+                        "status": 2,
+                        "run_id": "",
+                        "error": NSNull(),
+                        "ret": 1,
+                        "tool_calls": [],
+                        "reasoning": [],
+                        "replies": [],
+                    ])
+                    messages.append([
+                        "id": "older-a1",
+                        "role": 2,
+                        "content": "",
+                        "created_at": baseMs - 880_000,
+                        "status": 2,
+                        "run_id": "run-older",
+                        "error": NSNull(),
+                        "ret": 1,
+                        "tool_calls": [],
+                        "reasoning": [],
+                        "replies": [["position": 1, "text": "前插历史回复：默认上限 256。"]],
+                    ])
+                }
+                for idx in 1...6 {
+                    var userMsg: [String: Any] = [
                         "id": "hist-u-\(idx)",
                         "role": 1,
                         "content": "第 \(idx) 轮排查问题：核对路由分发超时上限与连接池释放路径。",
@@ -3779,7 +3811,19 @@ final class WebViewTests: XCTestCase {
                         "tool_calls": [],
                         "reasoning": [],
                         "replies": [],
-                    ])
+                    ]
+                    if idx == 3 && attachToHistU3 {
+                        userMsg["attachments"] = [
+                            [
+                                "name": "trace-4d.log",
+                                "mime_type": "text/plain",
+                                "size_bytes": 2048,
+                                "kind": "file",
+                                "path": ".skynet-attachments/trace-4d.log",
+                            ]
+                        ]
+                    }
+                    messages.append(userMsg)
                     var toolCalls: [[String: Any]] = []
                     if idx == 2 {
                         toolCalls = [
@@ -3788,10 +3832,10 @@ final class WebViewTests: XCTestCase {
                                 "id": "tc-deny-4d",
                                 "name": "exec_command",
                                 "arguments": "{\"cmd\":\"cat /etc/skynet-prod/secret.env\"}",
-                                "status": "denied",
-                                "permission_reason": "路径超出工作区",
-                                "permission_allowed": false,
-                                "output": "",
+                                "status": mutateHistA2 ? "completed" : "denied",
+                                "permission_reason": mutateHistA2 ? "已复核白名单路径" : "路径超出工作区",
+                                "permission_allowed": mutateHistA2,
+                                "output": mutateHistA2 ? "ok" : "",
                                 "truncated": false,
                                 "changed_files": [],
                                 "error": "",
@@ -3800,6 +3844,16 @@ final class WebViewTests: XCTestCase {
                                 "working_directory": "/workspace",
                             ]
                         ]
+                    }
+                    let histReply: String
+                    if idx == 2 && mutateHistA2 {
+                        histReply =
+                            "第 2 轮已更新补充说明：工具状态已复核通过。\n\n```lua\nctx.deadline_ms = math.min(ctx.deadline_ms or 15000, 15000) -- keep_long_identifier_intact_on_narrow_viewport\n```"
+                    } else if idx == 2 {
+                        histReply =
+                            "第 2 轮分析完成：\n\n```lua\nctx.deadline_ms = math.min(ctx.deadline_ms or 15000, 15000) -- keep_long_identifier_intact_on_narrow_viewport\n```"
+                    } else {
+                        histReply = "第 \(idx) 轮分析完成：路由与连接池检查通过，继续核对下一模块边界。"
                     }
                     messages.append([
                         "id": "hist-a-\(idx)",
@@ -3812,14 +3866,7 @@ final class WebViewTests: XCTestCase {
                         "ret": 1,
                         "tool_calls": toolCalls,
                         "reasoning": [],
-                        "replies": [
-                            [
-                                "position": 2,
-                                "text": idx == 2
-                                    ? "第 \(idx) 轮分析完成：\n\n```lua\nctx.deadline_ms = math.min(ctx.deadline_ms or 15000, 15000) -- keep_long_identifier_intact_on_narrow_viewport\n```"
-                                    : "第 \(idx) 轮分析完成：路由与连接池检查通过，继续核对下一模块边界。",
-                            ]
-                        ],
+                        "replies": [["position": 2, "text": histReply]],
                     ])
                 }
                 messages.append([
@@ -3882,11 +3929,40 @@ final class WebViewTests: XCTestCase {
                                     "title": "Stage 4D 长对话流式验收",
                                     "updated_at": baseMs,
                                     "revision": revision,
+                                    "message_start": prependOlderHistory ? 0 : 2,
                                     "run_id": running ? "run-live" : "",
                                     "cancelling": false,
                                     "messages": messages,
                                 ],
-                            ]
+                            ],
+                            "sess-other": [
+                                "cloud_project": "core-gateway",
+                                "model_id": "gemini-3-pro",
+                                "permission_model_id": "",
+                                "session": [
+                                    "id": "sess-other",
+                                    "title": "独立会话碰撞校验",
+                                    "updated_at": baseMs - 10_000,
+                                    "revision": revision,
+                                    "run_id": "",
+                                    "cancelling": false,
+                                    "messages": [
+                                        [
+                                            "id": "hist-u-1",
+                                            "role": 1,
+                                            "content": "另一会话的独立消息内容",
+                                            "created_at": baseMs - 20_000,
+                                            "status": 2,
+                                            "run_id": "",
+                                            "error": NSNull(),
+                                            "ret": 1,
+                                            "tool_calls": [],
+                                            "reasoning": [],
+                                            "replies": [],
+                                        ]
+                                    ],
+                                ],
+                            ],
                         ],
                         "models": [
                             ["id": "gemini-3-pro", "name": "Gemini 3 Pro", "image_input": true],
@@ -3894,7 +3970,7 @@ final class WebViewTests: XCTestCase {
                         ],
                         "defaultModelId": "gemini-3-pro",
                         "maxMessageLength": 65536,
-                        "selectedId": "sess-4d",
+                        "selectedId": selectedId,
                         "drafts": [:],
                         "draftVersion": 1,
                         "buffered": [],
@@ -3950,7 +4026,16 @@ final class WebViewTests: XCTestCase {
                     let json = String(data: data, encoding: .utf8)
                 else { return }
                 web?.evaluateJavaScript(
-                    "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
+                    """
+                    (() => {
+                        const detail = \(json);
+                        if (window.__instrumentSnapshot && detail?.value?.state) {
+                            window.__instrumentSnapshot(detail.value);
+                        }
+                        window.dispatchEvent(new CustomEvent('skynet:message', { detail }));
+                    })()
+                    """
+                )
             }
 
             func pushSnapshot() {
@@ -4024,23 +4109,31 @@ final class WebViewTests: XCTestCase {
             WKUserScript(
                 source: """
                     window.__skynetPresentationId = 'p-agent-4d';
-                    const initSnap = \(snapJSON);
                     window.__countingHistExecs = false;
-                    window.__histMessageRowExecs = 0;
-                    for (const m of initSnap.state.sessions['sess-4d'].session.messages) {
-                        if (m.id !== 'live-a') {
-                            const orig = m.attachments;
-                            Object.defineProperty(m, 'attachments', {
-                                configurable: true,
-                                enumerable: true,
-                                get() {
-                                    if (window.__countingHistExecs) window.__histMessageRowExecs += 1;
-                                    return orig;
+                    window.__histExecLog = [];
+                    window.__instrumentSnapshot = function(snap) {
+                        const sessions = snap?.state?.sessions || {};
+                        for (const entry of Object.values(sessions)) {
+                            const list = entry?.session?.messages || [];
+                            for (const m of list) {
+                                if (m.status === 1 || Object.prototype.hasOwnProperty.call(m, 'attachments')) {
+                                    continue;
                                 }
-                            });
+                                // Non-enumerable probe: JSON.stringify ignores it completely,
+                                // while React MessageRow execution reads message.attachments on every render.
+                                Object.defineProperty(m, 'attachments', {
+                                    configurable: true,
+                                    enumerable: false,
+                                    get() {
+                                        if (window.__countingHistExecs) window.__histExecLog.push(m.id);
+                                        return undefined;
+                                    }
+                                });
+                            }
                         }
-                    }
-                    window.__skynetInitialSnapshot = initSnap;
+                        return snap;
+                    };
+                    window.__skynetInitialSnapshot = window.__instrumentSnapshot(\(snapJSON));
                     window.__skynetTransport = {
                         postMessage(payload) { window.webkit.messageHandlers.skynet.postMessage(payload); }
                     };
@@ -4129,7 +4222,7 @@ final class WebViewTests: XCTestCase {
                     scroller.dispatchEvent(new Event('scroll'));
                     window.__histRefs = Array.from(document.querySelectorAll('[data-history-message]'))
                         .filter(el => el.dataset.historyMessage !== 'live-a');
-                    window.__histMessageRowExecs = 0;
+                    window.__histExecLog = [];
                     window.__countingHistExecs = true;
                     return scroller.scrollTop;
                 })()
@@ -4154,7 +4247,7 @@ final class WebViewTests: XCTestCase {
                     const sameRefs = current.length === window.__histRefs.length && current.every((el, idx) => el === window.__histRefs[idx]);
                     return {
                         sameRefs,
-                        histExecs: window.__histMessageRowExecs,
+                        histExecLog: [...window.__histExecLog],
                         scrollTop: document.querySelector('.agent-chat').scrollTop
                     };
                 })()
@@ -4162,12 +4255,90 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(
             streamStability?["sameRefs"] as? Bool, true, "Streaming must never remount historical messages")
         XCTAssertEqual(
-            streamStability?["histExecs"] as? Int, 0,
-            "Reference stabilization + React.memo must skip historical MessageRow re-execution during streaming"
+            streamStability?["histExecLog"] as? [String], [],
+            "Fresh-snapshot non-enumerable probe must observe 0 historical MessageRow executions during streaming"
         )
         XCTAssertEqual(
             streamStability?["scrollTop"] as? Double ?? -1, pinnedTop, accuracy: 2.0,
             "Streaming must never hijack user scroll-up reading position")
+
+        // 2b. Mutating ONE completed message must re-execute ONLY that row & refresh its DOM, then return to 0 on the next delta!
+        _ = try await web.evaluateJavaScript("window.__histExecLog = []; window.__countingHistExecs = true;")
+        bridge.mutateHistA2 = true
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"hist-a-2\"]')?.textContent?.includes('工具状态已复核通过') === true && !document.querySelector('[data-history-message=\"hist-a-2\"]')?.textContent?.includes('权限拒绝')",
+            description: "Mutated historical message hist-a-2 refreshed in DOM"
+        )
+        let mutatedExecs =
+            try await web.evaluateJavaScript(
+                "(() => { window.__countingHistExecs = false; return [...window.__histExecLog]; })()")
+            as? [String]
+        XCTAssertEqual(
+            mutatedExecs, ["hist-a-2"],
+            "Mutating hist-a-2 must re-execute strictly hist-a-2 (not 0 and not all 12 rows)")
+
+        // Next delta with no further historical change must immediately return to 0!
+        _ = try await web.evaluateJavaScript("window.__histExecLog = []; window.__countingHistExecs = true;")
+        bridge.liveReplyText += "\n- 历史变更后恢复零重执行确认。"
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"live-a\"]')?.textContent?.includes('恢复零重执行确认') === true",
+            description: "Post-mutation streaming delta rendered"
+        )
+        let afterMutateExecs =
+            try await web.evaluateJavaScript(
+                "(() => { window.__countingHistExecs = false; return [...window.__histExecLog]; })()")
+            as? [String]
+        XCTAssertEqual(
+            afterMutateExecs, [],
+            "Next unchanged delta must immediately return to 0 historical executions")
+
+        // 2c. Adding an attachment to hist-u-3 updates hist-u-3 without re-executing the other 11 unchanged rows.
+        _ = try await web.evaluateJavaScript("window.__histExecLog = []; window.__countingHistExecs = true;")
+        bridge.attachToHistU3 = true
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"hist-u-3\"]')?.textContent?.includes('trace-4d.log') === true",
+            description: "Attachment added to hist-u-3 rendered"
+        )
+        let afterAttachExecs =
+            try await web.evaluateJavaScript(
+                "(() => { window.__countingHistExecs = false; return [...window.__histExecLog]; })()")
+            as? [String]
+        XCTAssertEqual(
+            afterAttachExecs, [],
+            "Adding attachment to hist-u-3 must not re-execute any other unchanged historical row")
+
+        // 2d. Prepending older history mounts only the newly prepended rows without re-executing existing completed rows.
+        _ = try await web.evaluateJavaScript("window.__histExecLog = []; window.__countingHistExecs = true;")
+        bridge.prependOlderHistory = true
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"older-u1\"]') !== null && document.querySelector('[data-history-message=\"older-a1\"]') !== null",
+            description: "Prepended older messages rendered"
+        )
+        let afterPrependExecs =
+            try await web.evaluateJavaScript(
+                "(() => { window.__countingHistExecs = false; return [...window.__histExecLog]; })()")
+            as? [String]
+        XCTAssertEqual(
+            afterPrependExecs, ["older-u1", "older-a1"],
+            "Prepending older history must execute only the newly prepended messages")
+
+        // 2e. Switching to another session with colliding ID hist-u-1 must not bleed cached references across sessions.
+        bridge.selectedId = "sess-other"
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"hist-u-1\"]')?.textContent?.includes('另一会话的独立消息内容') === true",
+            description: "Session switch isolated colliding message ID"
+        )
+        bridge.selectedId = "sess-4d"
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"hist-u-1\"]')?.textContent?.includes('第 1 轮排查问题') === true",
+            description: "Returning to sess-4d restored original message"
+        )
 
         // 3. Finish run -> test Chinese IME (composing Enter + WebKit same-tick compositionend Enter), Shift+Enter, and normal Enter!
         bridge.running = false
@@ -4385,6 +4556,8 @@ final class WebViewTests: XCTestCase {
             var historyLoaded = false
             var longRunActive = true
             var longFailed = false
+            var questionRunActive = true
+            var questionActive = true
             var commands: [(String, [String: Any])] = []
 
             func makeSnapshot() -> [String: Any] {
@@ -4485,47 +4658,51 @@ final class WebViewTests: XCTestCase {
                         "messages": longMessages,
                     ],
                 ]
+                var qSessionBody: [String: Any] = [
+                    "id": "sess-question",
+                    "title": "灰度发布策略确认",
+                    "updated_at": nowMs - 10_000,
+                    "revision": revision,
+                    "message_start": 0,
+                    "run_id": questionRunActive ? "run-q" : "",
+                    "cancelling": false,
+                    "pending_steers": [],
+                    "messages": [
+                        [
+                            "id": "mq-1", "role": 2, "content": "请确认发布策略。",
+                            "created_at": nowMs - 15_000, "status": questionRunActive ? 1 : 2,
+                            "run_id": questionRunActive ? "run-q" : "",
+                            "error": NSNull(), "ret": 0, "tool_calls": [], "reasoning": [],
+                            "replies": [["position": 1, "text": "请确认发布策略。"]], "attachments": [],
+                        ]
+                    ],
+                ]
+                if questionActive && questionRunActive {
+                    qSessionBody["pending_question"] = [
+                        "run_id": "run-q", "call_id": "call-q1",
+                        "questions": [
+                            [
+                                "id": "q1", "question": "确认这一组参数设置和部署方式吗？", "multi_select": false,
+                                "options": [
+                                    ["label": "是", "description": "保留当前设置并按灰度推进"],
+                                    ["label": "否", "description": "我有其它考虑"],
+                                ],
+                            ],
+                            [
+                                "id": "q2", "question": "发布后需要自动执行哪些回归检查？", "multi_select": true,
+                                "options": [
+                                    ["label": "WebKit 回归", "description": "验证桌面布局与焦点"],
+                                    ["label": "移动端检查", "description": "验证 iPhone 与 iPad"],
+                                ],
+                            ],
+                        ],
+                    ]
+                }
                 let qSession: [String: Any] = [
                     "cloud_project": "proj-core",
                     "model_id": selectedModel,
                     "permission_model_id": "gemini-3-flash",
-                    "session": [
-                        "id": "sess-question",
-                        "title": "灰度发布策略确认",
-                        "updated_at": nowMs - 10_000,
-                        "revision": revision,
-                        "message_start": 0,
-                        "run_id": "run-q",
-                        "cancelling": false,
-                        "pending_steers": [],
-                        "pending_question": [
-                            "run_id": "run-q", "call_id": "call-q1",
-                            "questions": [
-                                [
-                                    "id": "q1", "question": "确认这一组参数设置和部署方式吗？", "multi_select": false,
-                                    "options": [
-                                        ["label": "是", "description": "保留当前设置并按灰度推进"],
-                                        ["label": "否", "description": "我有其它考虑"],
-                                    ],
-                                ],
-                                [
-                                    "id": "q2", "question": "发布后需要自动执行哪些回归检查？", "multi_select": true,
-                                    "options": [
-                                        ["label": "WebKit 回归", "description": "验证桌面布局与焦点"],
-                                        ["label": "移动端检查", "description": "验证 iPhone 与 iPad"],
-                                    ],
-                                ],
-                            ],
-                        ],
-                        "messages": [
-                            [
-                                "id": "mq-1", "role": 2, "content": "请确认发布策略。",
-                                "created_at": nowMs - 15_000, "status": 1, "run_id": "run-q",
-                                "error": NSNull(), "ret": 0, "tool_calls": [], "reasoning": [],
-                                "replies": [["position": 1, "text": "请确认发布策略。"]], "attachments": [],
-                            ]
-                        ],
-                    ],
+                    "session": qSessionBody,
                 ]
                 var projPrefs: [String: String] = [:]
                 if !selectedProject.isEmpty {
@@ -4585,7 +4762,16 @@ final class WebViewTests: XCTestCase {
                     let json = String(data: data, encoding: .utf8)
                 else { return }
                 web?.evaluateJavaScript(
-                    "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
+                    """
+                    (() => {
+                        const detail = \(json);
+                        if (window.__instrumentSnapshot && detail?.value?.state) {
+                            window.__instrumentSnapshot(detail.value);
+                        }
+                        window.dispatchEvent(new CustomEvent('skynet:message', { detail }));
+                    })()
+                    """
+                )
             }
 
             func pushSnapshot() {
@@ -4634,7 +4820,18 @@ final class WebViewTests: XCTestCase {
                         emit(["kind": "reply", "requestId": reqId, "value": [:]])
                         pushSnapshot()
                     case "chat.cancel":
-                        longRunActive = false
+                        let target = payload["target"] as? String ?? ""
+                        if target == "sess-question" {
+                            questionActive = false
+                            questionRunActive = false
+                        } else {
+                            longRunActive = false
+                        }
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                        pushSnapshot()
+                    case "question.answer":
+                        questionActive = false
+                        questionRunActive = false
                         emit(["kind": "reply", "requestId": reqId, "value": [:]])
                         pushSnapshot()
                     default:
@@ -4958,27 +5155,14 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('[data-project-files-drawer=\"true\"]') === null",
             description: "Closed ProjectFiles side panel")
 
-        // C. Multi-question QuestionCard at 375x380 & 390x320: empty submit error clear of top bar, IME in 其他补充, resize preserves answers, valid submit!
-        bridge.selectedId = "sess-question"
-        bridge.pushSnapshot()
-        try await waitJS(
-            "document.querySelector('[data-agent-question-card=\"true\"]') !== null",
-            description: "QuestionCard rendered")
-        window.setContentSize(NSSize(width: 375, height: 380))
-        web.setFrameSize(NSSize(width: 375, height: 380))
-        try await waitJS("innerWidth === 375 && innerHeight === 380", description: "Resized to 375x380")
-        _ = try await web.evaluateJavaScript(
-            "document.querySelector('[data-agent-question-card=\"true\"] button[type=\"submit\"]')?.click()")
-        try await waitJS(
-            "document.querySelector('[data-agent-question-error=\"true\"]') !== null",
-            description: "Validation error shown")
-
-        for (w, h) in [(375, 380), (390, 320)] {
+        // C. Multi-question QuestionCard with empty / 1-line live draft / 4-line saved draft across 390x320, 375x380, 420x415:
+        // heading, error alert, first invalid item, submit, and stop button MUST stay unobstructed; answer & cancel restore draft!
+        func assertQuestionBounds(w: Int, h: Int, expectPreservedDraft: Bool, label: String) async throws {
             window.setContentSize(NSSize(width: w, height: h))
             web.setFrameSize(NSSize(width: w, height: h))
             try await waitJS(
                 "innerWidth === \(w) && innerHeight === \(h)",
-                description: "Resized QuestionCard to \(w)x\(h)")
+                description: "Resized QuestionCard to \(w)x\(h) (\(label))")
             let qBounds =
                 try await web.evaluateJavaScript(
                     """
@@ -4987,28 +5171,103 @@ final class WebViewTests: XCTestCase {
                         const card = document.querySelector('[data-agent-question-card="true"]')?.getBoundingClientRect();
                         const h4 = document.querySelector('[data-agent-question-card="true"] h4')?.getBoundingClientRect();
                         const err = document.querySelector('[data-agent-question-error="true"]')?.getBoundingClientRect();
+                        const scroll = document.querySelector('.agent-question-scroll')?.getBoundingClientRect();
+                        const firstInv = document.querySelector('[data-question-error="true"]')?.getBoundingClientRect();
                         const submit = document.querySelector('[data-agent-question-card="true"] button[type="submit"]');
                         const subR = submit?.getBoundingClientRect();
-                        const hit = subR ? document.elementFromPoint((subR.left + subR.right)/2, (subR.top + subR.bottom)/2) : null;
+                        const subHit = subR ? document.elementFromPoint((subR.left + subR.right)/2, (subR.top + subR.bottom)/2) : null;
+                        const stop = document.querySelector('button[aria-label*="停止"]');
+                        const stopR = stop?.getBoundingClientRect();
+                        const stopHit = stopR ? document.elementFromPoint((stopR.left + stopR.right)/2, (stopR.top + stopR.bottom)/2) : null;
+                        const summary = document.querySelector('[data-agent-waiting-summary="true"]')?.textContent ?? '';
                         const minTop = bar ? bar.bottom : 0;
                         return {
                             cardClear: Boolean(card && card.top >= minTop - 1),
                             headingClear: Boolean(h4 && h4.top >= minTop - 1 && h4.bottom <= innerHeight),
-                            errClear: Boolean(err && err.top >= minTop - 1 && err.bottom <= innerHeight),
-                            submitHit: Boolean(hit && submit && (hit === submit || submit.contains(hit))),
+                            errClear: Boolean(err && err.height >= 18 && err.top >= minTop - 1 && err.bottom <= innerHeight),
+                            firstInvalidVisible: Boolean(scroll && firstInv && firstInv.bottom > scroll.top + 8 && firstInv.top < scroll.bottom - 8),
+                            submitHit: Boolean(subHit && submit && (subHit === submit || submit.contains(subHit))),
+                            stopHit: Boolean(stopHit && stop && (stopHit === stop || stop.contains(stopHit))),
+                            hasDraftHint: summary.includes('已保留草稿'),
+                            noDupBanner: !document.body.innerText.includes('请先在上方问题卡片'),
                         };
                     })()
                     """) as? [String: Any]
             XCTAssertEqual(
-                qBounds?["cardClear"] as? Bool, true, "QuestionCard overlapped top bar at \(w)x\(h)")
+                qBounds?["cardClear"] as? Bool, true,
+                "QuestionCard overlapped top bar at \(w)x\(h) (\(label))")
             XCTAssertEqual(
-                qBounds?["headingClear"] as? Bool, true, "QuestionCard heading overlapped at \(w)x\(h)")
-            XCTAssertEqual(qBounds?["errClear"] as? Bool, true, "QuestionCard error overlapped at \(w)x\(h)")
+                qBounds?["headingClear"] as? Bool, true, "Heading clipped at \(w)x\(h) (\(label))")
+            XCTAssertEqual(qBounds?["errClear"] as? Bool, true, "Error bar clipped at \(w)x\(h) (\(label))")
             XCTAssertEqual(
-                qBounds?["submitHit"] as? Bool, true, "QuestionCard submit unreachable at \(w)x\(h)")
+                qBounds?["firstInvalidVisible"] as? Bool, true,
+                "First invalid item unreadable at \(w)x\(h) (\(label))")
+            XCTAssertEqual(
+                qBounds?["submitHit"] as? Bool, true, "Submit unreachable at \(w)x\(h) (\(label))")
+            XCTAssertEqual(qBounds?["stopHit"] as? Bool, true, "Stop unreachable at \(w)x\(h) (\(label))")
+            XCTAssertEqual(
+                qBounds?["hasDraftHint"] as? Bool, expectPreservedDraft,
+                "Waiting summary draft hint mismatch at \(w)x\(h) (\(label))")
+            XCTAssertEqual(
+                qBounds?["noDupBanner"] as? Bool, true,
+                "Duplicate yellow warning banner must not appear at \(w)x\(h) (\(label))")
         }
 
-        // Fill Q1 radio, Q2 checkboxes, and test Chinese IME inside 其他补充 -> resize -> verify zero data loss -> submit!
+        // C1. Type 1-line draft in running session BEFORE question arrives at 390x320 -> receive question -> empty submit!
+        bridge.questionRunActive = true
+        bridge.questionActive = false
+        bridge.selectedId = "sess-question"
+        bridge.pushSnapshot()
+        window.setContentSize(NSSize(width: 390, height: 320))
+        web.setFrameSize(NSSize(width: 390, height: 320))
+        try await waitJS(
+            "innerWidth === 390 && innerHeight === 320 && document.querySelector('#agent-message [contenteditable]') !== null",
+            description: "Running sess-question ready at 390x320 before question arrives")
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const input = document.querySelector('#agent-message [contenteditable]');
+                input.focus();
+                input.textContent = '顺便再检查一下。';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            })()
+            """)
+        bridge.questionActive = true
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-agent-question-card=\"true\"]') !== null",
+            description: "QuestionCard arrived with 1-line draft")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-agent-question-card=\"true\"] button[type=\"submit\"]')?.click()")
+        try await waitJS(
+            "document.querySelector('[data-agent-question-error=\"true\"]') !== null",
+            description: "Validation error shown for 1-line draft")
+        try await assertQuestionBounds(w: 390, h: 320, expectPreservedDraft: true, label: "1-line-live")
+
+        // C2. Enter waiting session with 4-line saved draft -> verify 375x380, 420x415, 390x320!
+        let fourLineDraft = "还有待补充的要点，先不要提交。\n还有待补充的要点，先不要提交。\n还有待补充的要点，先不要提交。\n还有待补充的要点，先不要提交。"
+        bridge.drafts["sess-question"] = fourLineDraft
+        bridge.selectedId = "sess-long"
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-agent-question-card=\"true\"]') === null",
+            description: "Left sess-question")
+        bridge.selectedId = "sess-question"
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-agent-question-card=\"true\"]') !== null",
+            description: "Re-entered sess-question with 4-line saved draft")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-agent-question-card=\"true\"] button[type=\"submit\"]')?.click()")
+        try await waitJS(
+            "document.querySelector('[data-agent-question-error=\"true\"]') !== null",
+            description: "Validation error shown for 4-line saved draft")
+        for (w, h) in [(375, 380), (420, 415), (390, 320)] {
+            try await assertQuestionBounds(w: w, h: h, expectPreservedDraft: true, label: "4-line-saved")
+        }
+
+        // C3. Fill Q1/Q2 + IME in 其他补充 -> resize 390x320 -> 390x844 -> submit -> verify 4-line draft restored & no accidental chat.send!
+        let sendCountBeforeAnswer = bridge.commands.filter { $0.0 == "chat.send" }.count
         _ = try await web.evaluateJavaScript(
             """
             (() => {
@@ -5025,7 +5284,6 @@ final class WebViewTests: XCTestCase {
                     other.dispatchEvent(new Event('input', { bubbles: true }));
                     other.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
                     other.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '灰度期间关注错误率' }));
-                    // WebKit same-tick Enter immediately after compositionend must NOT submit the form!
                     other.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, bubbles: true, cancelable: true }));
                 }
             })()
@@ -5035,7 +5293,6 @@ final class WebViewTests: XCTestCase {
             bridge.commands.contains(where: { $0.0 == "question.answer" }),
             "IME confirmation Enter in QuestionCard 其他补充 must not submit form")
 
-        // Resize to 390x844 and confirm all answers & supplemental text stayed intact!
         window.setContentSize(NSSize(width: 390, height: 844))
         web.setFrameSize(NSSize(width: 390, height: 844))
         try await waitJS(
@@ -5058,9 +5315,50 @@ final class WebViewTests: XCTestCase {
 
         _ = try await web.evaluateJavaScript(
             "document.querySelector('[data-agent-question-card=\"true\"] button[type=\"submit\"]')?.click()")
-        try await waitUntil(timeout: TestTimeouts.short, description: "question.answer dispatched") {
-            bridge.commands.contains(where: { $0.0 == "question.answer" })
-        }
+        try await waitJS(
+            "document.querySelector('[data-agent-question-card=\"true\"]') === null",
+            description: "QuestionCard cleared after valid submit")
+        XCTAssertEqual(bridge.commands.filter { $0.0 == "question.answer" }.count, 1)
+        XCTAssertEqual(
+            bridge.commands.filter { $0.0 == "chat.send" }.count, sendCountBeforeAnswer,
+            "Answering QuestionCard must not accidentally send preserved draft")
+        let restoredAfterAnswer =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const el = document.querySelector('#agent-message [contenteditable]');
+                    const r = el?.getBoundingClientRect();
+                    return { visible: Boolean(r && r.height > 20), text: el?.textContent ?? '' };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(restoredAfterAnswer?["visible"] as? Bool, true)
+        XCTAssertEqual(restoredAfterAnswer?["text"] as? String, fourLineDraft)
+
+        // C4. Re-enter waiting question and click Stop (chat.cancel) -> 4-line draft still restored cleanly!
+        bridge.questionRunActive = true
+        bridge.questionActive = true
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-agent-question-card=\"true\"]') !== null",
+            description: "QuestionCard re-shown for cancel recovery test")
+        _ = try await web.evaluateJavaScript("document.querySelector('button[aria-label*=\"停止\"]')?.click()")
+        try await waitJS(
+            "document.querySelector('[data-agent-question-card=\"true\"]') === null",
+            description: "QuestionCard cleared after Stop cancel")
+        let restoredAfterCancel =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const el = document.querySelector('#agent-message [contenteditable]');
+                    const r = el?.getBoundingClientRect();
+                    return { visible: Boolean(r && r.height > 20), text: el?.textContent ?? '' };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(restoredAfterCancel?["visible"] as? Bool, true)
+        XCTAssertEqual(restoredAfterCancel?["text"] as? String, fourLineDraft)
+        XCTAssertEqual(
+            bridge.commands.filter { $0.0 == "chat.send" }.count, sendCountBeforeAnswer,
+            "Cancelling waiting question must not accidentally send preserved draft")
     }
 }
 

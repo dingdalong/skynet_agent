@@ -75,6 +75,41 @@ import {
 } from "./format";
 import "./styles.css";
 
+function sameJsonValue(a: unknown, b: unknown): boolean {
+    if (Object.is(a, b)) return true;
+    if (
+        typeof a !== "object" ||
+        typeof b !== "object" ||
+        a === null ||
+        b === null
+    ) {
+        return false;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+            return false;
+        for (let i = 0; i < a.length; i += 1) {
+            if (!sameJsonValue(a[i], b[i])) return false;
+        }
+        return true;
+    }
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const key of keysA) {
+        if (
+            !Object.prototype.hasOwnProperty.call(b, key) ||
+            !sameJsonValue(
+                (a as Record<string, unknown>)[key],
+                (b as Record<string, unknown>)[key],
+            )
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function Agent() {
     const snapshot = useAppSnapshot<AgentState>();
     const iosPlatform = snapshot?.capabilities?.platform === "ios";
@@ -117,11 +152,11 @@ function Agent() {
     const sessions = Object.values(state?.sessions ?? {});
     const session = state?.sessions?.[state.selectedId];
     // Bridge snapshots deserialize fresh JSON objects on every streaming delta.
-    // Reuse unchanged completed message references per active session so React.memo(MessageRow)
-    // skips re-executing historical Markdown/CodeBlock/ToolCalls subtrees during streaming.
+    // Reuse unchanged completed message references per active session (with zero-allocation
+    // structural comparison) so React.memo(MessageRow) skips historical re-executions during streaming.
     const stableMessagesRef = useRef<{
         sessionId: string;
-        byId: Map<string, { signature: string; message: ChatMessage }>;
+        byId: Map<string, ChatMessage>;
     }>({ sessionId: "", byId: new Map() });
     const rawMessages = session?.session.messages;
     const selectedSessionId = state?.selectedId ?? "";
@@ -136,23 +171,14 @@ function Agent() {
         const prev =
             stableMessagesRef.current.sessionId === selectedSessionId
                 ? stableMessagesRef.current.byId
-                : new Map<
-                      string,
-                      { signature: string; message: ChatMessage }
-                  >();
-        const nextById = new Map<
-            string,
-            { signature: string; message: ChatMessage }
-        >();
+                : new Map<string, ChatMessage>();
+        const nextById = new Map<string, ChatMessage>();
         const stabilized = rawMessages.map((item) => {
             if (item.status === 1) return item;
-            const signature = JSON.stringify(item);
             const cached = prev.get(item.id);
             const resolved =
-                cached && cached.signature === signature
-                    ? cached.message
-                    : item;
-            nextById.set(item.id, { signature, message: resolved });
+                cached && sameJsonValue(cached, item) ? cached : item;
+            nextById.set(item.id, resolved);
             return resolved;
         });
         stableMessagesRef.current = {
@@ -918,7 +944,11 @@ function Agent() {
                                     }
                                     composer={
                                         currentQuestion ? (
-                                            <VStack gap={2} width="100%">
+                                            <VStack
+                                                className="agent-question-dock"
+                                                gap={2}
+                                                width="100%"
+                                            >
                                                 <QuestionCard
                                                     key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
                                                     question={currentQuestion}

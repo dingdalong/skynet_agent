@@ -111,7 +111,7 @@ export function QuestionCard({
             requestAnimationFrame(() => {
                 cardRef.current
                     ?.querySelector<HTMLElement>('[data-question-error="true"]')
-                    ?.scrollIntoView({ block: "nearest" });
+                    ?.scrollIntoView({ block: "start" });
             });
             return;
         }
