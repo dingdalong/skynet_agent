@@ -1834,4 +1834,199 @@ describe("Agent actor", () => {
         });
         expect(client.state.error).toContain("不支持图片输入");
     });
+
+    it("manages reasoning effort preferences, cross-model alignment, and live context usage updates", () => {
+        const client = new Client();
+        client.connect();
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    ...client.snapshot([]),
+                    models: [
+                        {
+                            id: "full",
+                            name: "全档",
+                            context_window: 100000,
+                            reasoning_efforts: [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max",
+                            ],
+                        },
+                        {
+                            id: "pair",
+                            name: "两档",
+                            context_window: 200000,
+                            reasoning_efforts: ["low", "high"],
+                        },
+                        {
+                            id: "plain",
+                            name: "普通",
+                            context_window: 64000,
+                            reasoning_efforts: [],
+                        },
+                    ],
+                    default_model_id: "full",
+                    default_reasoning_effort: "medium",
+                    default_context_window: 128000,
+                },
+            },
+            client.pending("AgentSnapshotReq")!,
+        );
+        expect(client.state.defaultReasoningEffort).toBe("medium");
+        expect(client.state.defaultContextWindow).toBe(128000);
+
+        // 1. 新会话调节思考深度为 max，幂等重发不新建请求
+        const toMax = client.command("model.select", {
+            id: "full",
+            reasoningEffort: "max",
+        });
+        expect(toMax.effects?.length).toBe(1);
+        expect(
+            client.command("model.select", {
+                id: "full",
+                reasoningEffort: "max",
+            }).effects,
+        ).toEqual([]);
+        client.resource(
+            "AgentPreferenceSetRes",
+            { ret: 1, model_id: "full", reasoning_effort: "max" },
+            client.pending("AgentPreferenceSetReq")!,
+        );
+        expect(client.state.defaultReasoningEffort).toBe("max");
+
+        // 2. 切到仅支持 low/high 的模型自动对齐到 high；无变化重选幂等跳过
+        client.command("model.select", { id: "pair" });
+        const prefReq = client.pending("AgentPreferenceSetReq")!;
+        expect(prefReq).toBeTruthy();
+        client.resource(
+            "AgentPreferenceSetRes",
+            { ret: 1, model_id: "pair", reasoning_effort: "high" },
+            prefReq,
+        );
+        expect(client.state.defaultModelId).toBe("pair");
+        expect(client.state.defaultReasoningEffort).toBe("high");
+        expect(
+            client.command("model.select", {
+                id: "pair",
+                reasoningEffort: "high",
+            }).effects,
+        ).toEqual([]);
+
+        // 3. 在仅支持 low/high 的模型上请求不支持的 max 被拒绝
+        client.command("model.select", {
+            id: "pair",
+            reasoningEffort: "max",
+        });
+        expect(client.state.error).toContain("不支持该思考深度");
+
+        // 4. 首发新会话自动携带当前默认思考深度
+        client.command("project.select", { id: "演示" });
+        const sent = client.command("chat.send", { target: "", text: "开始" });
+        const sendEffect = sent.effects?.find(
+            (e) => e.kind === "gateway.request",
+        );
+        expect((sendEffect!.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "",
+                    text: "开始",
+                    model_id: "pair",
+                    reasoning_effort: "high",
+                    cloud_project: "演示",
+                    project_id: "project/demo",
+                },
+                "agent",
+            ),
+        );
+        const liveSession: ChatSession = {
+            ...session(1, 1),
+            model_id: "pair",
+            reasoning_effort: "high",
+            context_tokens: 40000,
+            context_compaction_tokens: 170000,
+            context_window: 200000,
+        };
+        liveSession.session.id = "s-live";
+        liveSession.session.run_id = "run-1";
+        liveSession.session.messages = [
+            {
+                id: "m-assistant",
+                role: 2,
+                content: "",
+                created_at: 1,
+                status: 1,
+                run_id: "run-1",
+                error: null,
+                ret: 1,
+                tool_calls: [],
+                reasoning: [],
+                replies: [],
+            },
+        ];
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: liveSession },
+            client.pending("AgentChatReq")!,
+        );
+        // 清理首发后的历史请求再推送工具更新
+        client.resource(
+            "AgentSessionHistoryRes",
+            { ret: 1, chat_session: liveSession },
+            client.pending("AgentSessionHistoryReq")!,
+        );
+
+        // 5. AgentToolUpdatedNtf 顺路实时更新会话 context_tokens
+        client.resource("AgentToolUpdatedNtf", {
+            session_id: "s-live",
+            message_id: "m-assistant",
+            revision: 2,
+            context_tokens: 140000,
+            tool: {
+                id: "call-1",
+                name: "read_file",
+                arguments: "{}",
+                status: "running",
+                permission_reason: "",
+                output: "",
+                truncated: false,
+                changed_files: [],
+                error: "",
+                process_id: "",
+                run_id: "run-1",
+                working_directory: "",
+                position: 1,
+            },
+        });
+        expect(client.state.sessions["s-live"].context_tokens).toBe(140000);
+
+        // 6. 已有会话切换为不支持思考的模型，请求自动携带空思考深度
+        client.command("model.select", { id: "plain" });
+        const sessReq = client.pending("AgentSessionModelSetReq")!;
+        client.resource(
+            "AgentSessionModelSetRes",
+            {
+                ret: 1,
+                chat_session: {
+                    ...liveSession,
+                    model_id: "plain",
+                    reasoning_effort: "",
+                    context_window: 64000,
+                    context_compaction_tokens: 44800,
+                    session: { ...liveSession.session, revision: 3 },
+                },
+            },
+            sessReq,
+        );
+        expect(client.state.sessions["s-live"].model_id).toBe("plain");
+        expect(client.state.sessions["s-live"].reasoning_effort).toBe("");
+        expect(client.state.sessions["s-live"].context_compaction_tokens).toBe(
+            44800,
+        );
+    });
 });

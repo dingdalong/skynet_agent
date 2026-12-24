@@ -2,11 +2,23 @@ import type {
     AgentState,
     ChatMessage,
     ChatSession,
+    ModelOption,
     PendingQuestion,
+    ReasoningEffort,
     SteerMessage,
 } from "./types";
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 20_000;
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const CONTEXT_WARNING_RATIO = 0.8;
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+];
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium";
 export const MAX_PENDING_STEERS = 5;
 export const MAX_QUESTION_OTHER_TEXT_BYTES = 4096;
 export const MAX_CHAT_ATTACHMENTS = 6;
@@ -194,4 +206,134 @@ export function isCancellingRun(state: AgentState, target: string): boolean {
             request.name === "AgentMessageCancelReq" &&
             request.target === target,
     );
+}
+
+const REASONING_EFFORT_RANK: Record<ReasoningEffort, number> = {
+    low: 0,
+    medium: 1,
+    high: 2,
+    xhigh: 3,
+    max: 4,
+};
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+    return (
+        typeof value === "string" &&
+        Object.prototype.hasOwnProperty.call(REASONING_EFFORT_RANK, value)
+    );
+}
+
+export function normalizeReasoningEfforts(
+    efforts?: readonly string[],
+): ReasoningEffort[] {
+    if (!Array.isArray(efforts) || efforts.length === 0) return [];
+    const seen = new Set<ReasoningEffort>();
+    for (const item of efforts) {
+        if (isReasoningEffort(item)) seen.add(item);
+    }
+    return REASONING_EFFORTS.filter((effort) => seen.has(effort));
+}
+
+export function modelReasoningEfforts(
+    model?: Pick<ModelOption, "reasoning_efforts">,
+): ReasoningEffort[] {
+    return normalizeReasoningEfforts(model?.reasoning_efforts);
+}
+
+export function resolveReasoningEffort(
+    model?: Pick<ModelOption, "reasoning_efforts">,
+    preferred?: string,
+): ReasoningEffort | "" {
+    const supported = modelReasoningEfforts(model);
+    if (!supported.length) return "";
+    let targetRank = REASONING_EFFORT_RANK[DEFAULT_REASONING_EFFORT];
+    if (isReasoningEffort(preferred)) {
+        if (supported.includes(preferred)) return preferred;
+        targetRank = REASONING_EFFORT_RANK[preferred];
+    }
+    let best = supported[0];
+    let bestDistance = Math.abs(REASONING_EFFORT_RANK[best] - targetRank);
+    for (let index = 1; index < supported.length; index += 1) {
+        const candidate = supported[index];
+        const distance = Math.abs(
+            REASONING_EFFORT_RANK[candidate] - targetRank,
+        );
+        if (distance < bestDistance) {
+            best = candidate;
+            bestDistance = distance;
+        }
+    }
+    return best;
+}
+
+export function compactionTriggerTokens(contextWindow: number): number {
+    const safeWindow =
+        Number.isFinite(contextWindow) && contextWindow > 0
+            ? Math.floor(contextWindow)
+            : DEFAULT_CONTEXT_WINDOW;
+    const reserve = Math.min(24_000, Math.floor(safeWindow * 0.3));
+    return Math.max(
+        1,
+        Math.min(Math.floor(safeWindow * 0.85), safeWindow - reserve),
+    );
+}
+
+export interface ContextUsageSummary {
+    usedTokens: number;
+    compactionTokens: number;
+    contextWindow: number;
+    ratio: number;
+    percent: number;
+    ringPercent: number;
+    isWarning: boolean;
+}
+
+export function computeContextUsage(
+    state: Pick<AgentState, "defaultContextWindow">,
+    session?: Pick<
+        ChatSession,
+        "context_tokens" | "context_compaction_tokens" | "context_window"
+    >,
+    model?: Pick<ModelOption, "context_window">,
+): ContextUsageSummary {
+    const fallbackWindow =
+        typeof state.defaultContextWindow === "number" &&
+        Number.isFinite(state.defaultContextWindow) &&
+        state.defaultContextWindow > 0
+            ? Math.floor(state.defaultContextWindow)
+            : DEFAULT_CONTEXT_WINDOW;
+    const modelWindow =
+        typeof model?.context_window === "number" &&
+        Number.isFinite(model.context_window) &&
+        model.context_window > 0
+            ? Math.floor(model.context_window)
+            : fallbackWindow;
+    const contextWindow =
+        typeof session?.context_window === "number" &&
+        Number.isFinite(session.context_window) &&
+        session.context_window > 0
+            ? Math.floor(session.context_window)
+            : modelWindow;
+    const compactionTokens =
+        typeof session?.context_compaction_tokens === "number" &&
+        Number.isFinite(session.context_compaction_tokens) &&
+        session.context_compaction_tokens > 0
+            ? Math.floor(session.context_compaction_tokens)
+            : compactionTriggerTokens(contextWindow);
+    const usedTokens =
+        typeof session?.context_tokens === "number" &&
+        Number.isFinite(session.context_tokens) &&
+        session.context_tokens > 0
+            ? Math.floor(session.context_tokens)
+            : 0;
+    const ratio = compactionTokens > 0 ? usedTokens / compactionTokens : 0;
+    return {
+        usedTokens,
+        compactionTokens,
+        contextWindow,
+        ratio,
+        percent: Math.max(0, Math.round(ratio * 100)),
+        ringPercent: Math.min(100, Math.max(0, ratio * 100)),
+        isWarning: ratio >= CONTEXT_WARNING_RATIO,
+    };
 }

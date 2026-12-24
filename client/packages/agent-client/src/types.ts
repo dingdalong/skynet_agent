@@ -1,3 +1,5 @@
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
 export interface ErrorInfo {
     message: string;
     retryable: boolean;
@@ -113,12 +115,17 @@ export interface ChatSession {
     };
     model_id: string;
     permission_model_id: string;
+    reasoning_effort?: string;
+    context_tokens?: number;
+    context_compaction_tokens?: number;
+    context_window?: number;
 }
 export interface ModelOption {
     id: string;
     name: string;
     image_input?: boolean;
     context_window?: number;
+    reasoning_efforts?: ReasoningEffort[];
 }
 export interface AgentModelProvider {
     revision: string;
@@ -145,6 +152,8 @@ export interface AgentSnapshot {
     permission_model_id: string;
     next_cursor?: string;
     max_message_length?: number;
+    default_reasoning_effort?: string;
+    default_context_window?: number;
 }
 export interface SnapshotBuffer {
     chain: number;
@@ -156,6 +165,8 @@ export interface SnapshotBuffer {
     default_model_id: string;
     permission_model_id: string;
     max_message_length?: number;
+    default_reasoning_effort?: string;
+    default_context_window?: number;
     login: boolean;
 }
 export interface PendingRequest {
@@ -163,6 +174,7 @@ export interface PendingRequest {
     target: string;
     draftVersion: number;
     text: string;
+    reasoningEffort?: string;
     before?: number;
     cursor?: string;
     page?: number;
@@ -210,6 +222,8 @@ export interface AgentState {
     sessions: Record<string, ChatSession>;
     models: ModelOption[];
     defaultModelId: string;
+    defaultReasoningEffort: string;
+    defaultContextWindow: number;
     maxMessageLength: number;
     selectedId: string;
     drafts: Record<string, string>;

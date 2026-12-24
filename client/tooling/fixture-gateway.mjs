@@ -34,6 +34,7 @@ const names = [
     "AgentChatReq",
     "AgentMessageCancelReq",
     "AgentSessionModelSetReq",
+    "AgentPreferenceSetReq",
 ];
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 function clientPackage(
@@ -167,13 +168,47 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         default_limit_mib: 1024,
         overridden: false,
     };
+    const FIXTURE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+    const fixtureTriggerTokens = (windowSize) => {
+        const safe = windowSize > 0 ? windowSize : 128000;
+        const reserve = Math.min(24000, Math.floor(safe * 0.3));
+        return Math.max(1, Math.min(Math.floor(safe * 0.85), safe - reserve));
+    };
+    const resolveFixtureEffort = (modelId, preferred) => {
+        const target = provider.models.find((item) => item.id === modelId);
+        const supported = target?.reasoning_efforts ?? [];
+        if (!supported.length) return "";
+        if (preferred && supported.includes(preferred)) return preferred;
+        const rank = (e) => FIXTURE_EFFORTS.indexOf(e);
+        const targetRank =
+            preferred && rank(preferred) >= 0 ? rank(preferred) : 1;
+        return supported.reduce((best, item) =>
+            Math.abs(rank(item) - targetRank) <
+            Math.abs(rank(best) - targetRank)
+                ? item
+                : best,
+        );
+    };
+    let defaultReasoningEffort = "medium";
     let provider = {
         revision: "fixture",
         base_url: "http://localhost",
         api_key_configured: true,
         models: [
-            { id: "fixture", name: "Fixture", image_input: true },
-            { id: "fixture2", name: "Fixture 2", image_input: false },
+            {
+                id: "fixture",
+                name: "Fixture",
+                image_input: true,
+                context_window: 128000,
+                reasoning_efforts: [...FIXTURE_EFFORTS],
+            },
+            {
+                id: "fixture2",
+                name: "Fixture 2",
+                image_input: false,
+                context_window: 128000,
+                reasoning_efforts: [...FIXTURE_EFFORTS],
+            },
         ],
         default_model_id: "fixture",
         permission_model_id: "",
@@ -1537,18 +1572,53 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "AgentSnapshotReq") {
-                const summaries = snapshot.chat_sessions.map((chat) => ({
-                    ...chat,
-                    session: { ...chat.session, messages: [] },
-                }));
+                const summaries = snapshot.chat_sessions.map((chat) => {
+                    const model = provider.models.find(
+                        (item) => item.id === chat.model_id,
+                    );
+                    const win = model?.context_window || 128000;
+                    return {
+                        ...chat,
+                        reasoning_effort: resolveFixtureEffort(
+                            chat.model_id,
+                            chat.reasoning_effort,
+                        ),
+                        context_window: chat.context_window || win,
+                        context_compaction_tokens:
+                            chat.context_compaction_tokens ||
+                            fixtureTriggerTokens(win),
+                        session: { ...chat.session, messages: [] },
+                    };
+                });
                 send(socket, "AgentSnapshotRes", requestId, {
                     ret: 1,
                     snapshot: {
                         ...snapshot,
                         models: provider.models,
                         default_model_id: provider.default_model_id,
+                        default_reasoning_effort: resolveFixtureEffort(
+                            provider.default_model_id,
+                            defaultReasoningEffort,
+                        ),
+                        default_context_window: 128000,
                         chat_sessions: summaries,
                     },
+                });
+                return;
+            }
+            if (name === "AgentPreferenceSetReq") {
+                const targetModel =
+                    request.model_id || provider.default_model_id;
+                const resolved = resolveFixtureEffort(
+                    targetModel,
+                    request.reasoning_effort || defaultReasoningEffort,
+                );
+                provider.default_model_id = targetModel;
+                defaultReasoningEffort = resolved;
+                send(socket, "AgentPreferenceSetRes", requestId, {
+                    ret: 1,
+                    model_id: targetModel,
+                    reasoning_effort: resolved,
                 });
                 return;
             }
@@ -1600,8 +1670,22 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "AgentSessionModelSetReq") {
-                const session = snapshot.chat_sessions[0];
-                session.model_id = request.model_id;
+                const session =
+                    snapshot.chat_sessions.find(
+                        (item) => item.session.id === request.session_id,
+                    ) ?? snapshot.chat_sessions[0];
+                const targetModel = request.model_id || session.model_id;
+                session.model_id = targetModel;
+                session.reasoning_effort = resolveFixtureEffort(
+                    targetModel,
+                    request.reasoning_effort || session.reasoning_effort,
+                );
+                const model = provider.models.find(
+                    (item) => item.id === targetModel,
+                );
+                const win = model?.context_window || 128000;
+                session.context_window = win;
+                session.context_compaction_tokens = fixtureTriggerTokens(win);
                 session.session.revision++;
                 send(socket, "AgentSessionUpdatedNtf", 0, {
                     chat_session: session,

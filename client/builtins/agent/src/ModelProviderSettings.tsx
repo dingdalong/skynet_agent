@@ -14,12 +14,18 @@ import {
     VStack,
 } from "@astryxdesign/core";
 import { TrashIcon } from "@heroicons/react/24/outline";
+import {
+    REASONING_EFFORTS,
+    normalizeReasoningEfforts,
+} from "@skynet/agent-client/selectors";
 import type {
     AgentModelProvider,
     ModelOption,
+    ReasoningEffort,
 } from "@skynet/agent-client/types";
 import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
+import { REASONING_EFFORT_LABELS } from "./format";
 
 const MAX_CONTEXT_WINDOW = 4000000;
 
@@ -28,6 +34,7 @@ export interface ModelRow {
     name: string;
     image_input: boolean;
     context_window: string;
+    reasoning_efforts: ReasoningEffort[];
     row: number;
 }
 
@@ -47,10 +54,19 @@ export function parseContextWindow(value: string): number | null {
 }
 
 export function initialModelRows(models: ModelOption[]): ModelRow[] {
-    const source = models.length
-        ? models
-        : [{ id: "", name: "", image_input: false, context_window: 0 }];
-    return source.map((item, index) => ({
+    if (!models.length) {
+        return [
+            {
+                id: "",
+                name: "",
+                image_input: false,
+                context_window: "",
+                reasoning_efforts: [...REASONING_EFFORTS],
+                row: 0,
+            },
+        ];
+    }
+    return models.map((item, index) => ({
         id: item.id,
         name: item.name,
         image_input: Boolean(item.image_input),
@@ -60,17 +76,21 @@ export function initialModelRows(models: ModelOption[]): ModelRow[] {
             item.context_window > 0
                 ? String(item.context_window)
                 : "",
+        reasoning_efforts: normalizeReasoningEfforts(item.reasoning_efforts),
         row: index,
     }));
 }
 
 export function serializeModelOptions(rows: ModelRow[]) {
-    return rows.map(({ id, name, image_input, context_window }) => ({
-        id,
-        name,
-        image_input: Boolean(image_input),
-        context_window: parseContextWindow(context_window) ?? 0,
-    }));
+    return rows.map(
+        ({ id, name, image_input, context_window, reasoning_efforts }) => ({
+            id,
+            name,
+            image_input: Boolean(image_input),
+            context_window: parseContextWindow(context_window) ?? 0,
+            reasoning_efforts: normalizeReasoningEfforts(reasoning_efforts),
+        }),
+    );
 }
 
 function normalizedAddress(value: string) {
@@ -164,6 +184,25 @@ export function ModelProviderSettings({
             models.map((item) =>
                 item.row === row ? { ...item, image_input: checked } : item,
             ),
+        );
+    }
+
+    function toggleReasoningEffort(
+        row: number,
+        effort: ReasoningEffort,
+        checked: boolean,
+    ) {
+        setModels(
+            models.map((item) => {
+                if (item.row !== row) return item;
+                const next = checked
+                    ? normalizeReasoningEfforts([
+                          ...item.reasoning_efforts,
+                          effort,
+                      ])
+                    : item.reasoning_efforts.filter((val) => val !== effort);
+                return { ...item, reasoning_efforts: next };
+            }),
         );
     }
 
@@ -301,6 +340,7 @@ export function ModelProviderSettings({
                                     name: "",
                                     image_input: false,
                                     context_window: "",
+                                    reasoning_efforts: [...REASONING_EFFORTS],
                                     row: sequence.current++,
                                 },
                             ])
@@ -366,6 +406,36 @@ export function ModelProviderSettings({
                                     size="sm"
                                 />
                             </HStack>
+                            <VStack gap={1.5} width="100%">
+                                <Text type="supporting" color="secondary">
+                                    思考深度档位（全不选表示不支持思考）
+                                </Text>
+                                <HStack
+                                    gap={3}
+                                    vAlign="center"
+                                    wrap="wrap"
+                                    width="100%"
+                                >
+                                    {REASONING_EFFORTS.map((effort) => (
+                                        <CheckboxInput
+                                            key={effort}
+                                            label={
+                                                REASONING_EFFORT_LABELS[effort]
+                                            }
+                                            value={item.reasoning_efforts.includes(
+                                                effort,
+                                            )}
+                                            onChange={(checked) =>
+                                                toggleReasoningEffort(
+                                                    item.row,
+                                                    effort,
+                                                    checked,
+                                                )
+                                            }
+                                        />
+                                    ))}
+                                </HStack>
+                            </VStack>
                         </VStack>
                     </Fragment>
                 ))}

@@ -22,6 +22,7 @@ import type {
 } from "./types";
 export type * from "./types";
 import {
+    DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_MESSAGE_BYTES,
     MAX_CHAT_ATTACHMENTS,
     MAX_PENDING_STEERS,
@@ -31,11 +32,14 @@ import {
     draftProject,
     isAnsweringQuestion,
     isCancellingRun,
+    isReasoningEffort,
     isSending,
+    modelReasoningEfforts,
     pendingQuestion,
     pendingSteers,
     projectPreferenceKey,
     resolveMaxMessageBytes,
+    resolveReasoningEffort,
     utf8ByteLength,
 } from "./selectors";
 
@@ -72,6 +76,8 @@ export function initialAgentState(): AgentState {
         sessions: {},
         models: [],
         defaultModelId: "",
+        defaultReasoningEffort: "",
+        defaultContextWindow: DEFAULT_CONTEXT_WINDOW,
         maxMessageLength: DEFAULT_MAX_MESSAGE_BYTES,
         selectedId: "",
         drafts: { "": "" },
@@ -161,6 +167,7 @@ class Turn {
         cursor?: string,
         page?: number,
         chain?: number,
+        reasoningEffort?: string,
     ) {
         const { connection } = this.state;
         if (!connection.gatewayOnline) throw Error("请先连接服务器");
@@ -174,6 +181,7 @@ class Turn {
             name,
             target,
             text,
+            reasoningEffort,
             before,
             cursor,
             page,
@@ -330,6 +338,17 @@ class Turn {
         }
         this.state.models = snapshot.models;
         this.state.defaultModelId = snapshot.default_model_id;
+        this.state.defaultReasoningEffort =
+            snapshot.default_reasoning_effort ?? "";
+        if (
+            typeof snapshot.default_context_window === "number" &&
+            Number.isFinite(snapshot.default_context_window) &&
+            snapshot.default_context_window > 0
+        ) {
+            this.state.defaultContextWindow = Math.floor(
+                snapshot.default_context_window,
+            );
+        }
         if (
             typeof snapshot.max_message_length === "number" &&
             Number.isFinite(snapshot.max_message_length) &&
@@ -516,6 +535,13 @@ class Turn {
                 }
                 if (index < 0) message.tool_calls.push(tool);
                 else message.tool_calls[index] = tool;
+                if (
+                    typeof body.context_tokens === "number" &&
+                    Number.isFinite(body.context_tokens) &&
+                    body.context_tokens > 0
+                ) {
+                    session.context_tokens = Math.floor(body.context_tokens);
+                }
                 break;
             }
             case "AgentReasoningDeltaNtf": {
@@ -693,6 +719,9 @@ class Turn {
                           default_model_id: page.default_model_id ?? "",
                           permission_model_id: page.permission_model_id ?? "",
                           max_message_length: page.max_message_length,
+                          default_reasoning_effort:
+                              page.default_reasoning_effort ?? "",
+                          default_context_window: page.default_context_window,
                           login: isLogin,
                       };
                 buffer.projects.push(...(page.projects ?? []));
@@ -726,6 +755,9 @@ class Turn {
                         default_model_id: buffer.default_model_id,
                         permission_model_id: buffer.permission_model_id,
                         max_message_length: buffer.max_message_length,
+                        default_reasoning_effort:
+                            buffer.default_reasoning_effort,
+                        default_context_window: buffer.default_context_window,
                     },
                     buffer.login,
                 );
@@ -795,7 +827,12 @@ class Turn {
                 this.updateSession(packet.body.chat_session as ChatSession);
                 break;
             case "AgentPreferenceSetReq": {
-                this.state.defaultModelId = String(packet.body.model_id);
+                this.state.defaultModelId = String(
+                    packet.body.model_id || this.state.defaultModelId,
+                );
+                this.state.defaultReasoningEffort = String(
+                    packet.body.reasoning_effort ?? "",
+                );
                 break;
             }
             case "AgentCloudProjectCreateReq": {
@@ -975,6 +1012,8 @@ export function reduceAgent(
                     state.sessions = {};
                     state.models = [];
                     state.defaultModelId = "";
+                    state.defaultReasoningEffort = "";
+                    state.defaultContextWindow = DEFAULT_CONTEXT_WINDOW;
                     state.selectedId = "";
                     state.drafts = { "": "" };
                     state.projects = [];
@@ -1161,19 +1200,86 @@ export function reduceAgent(
                 break;
             }
             case "model.select": {
-                const modelId = String(body.id);
-                if (!state.models.some((model) => model.id === modelId))
-                    throw Error("模型不存在");
+                const session = state.selectedId
+                    ? state.sessions[state.selectedId]
+                    : undefined;
+                const currentModelId =
+                    session?.model_id || state.defaultModelId;
+                const modelId =
+                    typeof body.id === "string" && body.id
+                        ? body.id
+                        : currentModelId;
+                const model = state.models.find((item) => item.id === modelId);
+                if (!model) throw Error("模型不存在");
+                const rawEffort =
+                    typeof body.reasoningEffort === "string"
+                        ? body.reasoningEffort
+                        : "";
+                if (rawEffort && !isReasoningEffort(rawEffort))
+                    throw Error("无效的思考深度");
+                const requestedEffort =
+                    rawEffort && isReasoningEffort(rawEffort) ? rawEffort : "";
+                const currentModel = state.models.find(
+                    (item) => item.id === currentModelId,
+                );
+                const currentEffort = session
+                    ? resolveReasoningEffort(
+                          currentModel,
+                          session.reasoning_effort,
+                      )
+                    : resolveReasoningEffort(
+                          currentModel,
+                          state.defaultReasoningEffort,
+                      );
+                if (
+                    modelId === currentModelId &&
+                    requestedEffort &&
+                    !modelReasoningEfforts(model).includes(requestedEffort)
+                )
+                    throw Error("当前模型不支持该思考深度");
+                const targetEffort = resolveReasoningEffort(
+                    model,
+                    requestedEffort || currentEffort,
+                );
                 state.error = "";
+                if (state.connection.status !== "online")
+                    throw Error("请先连接服务器");
                 if (!state.selectedId) {
-                    if (state.connection.status !== "online")
-                        throw Error("请先连接服务器");
-                    turn.request("AgentPreferenceSetReq", {
-                        model_id: modelId,
-                    });
+                    const changing = Object.values(
+                        state.connection.pending,
+                    ).find(
+                        (request) => request.name === "AgentPreferenceSetReq",
+                    );
+                    if (
+                        changing &&
+                        changing.text === modelId &&
+                        (changing.reasoningEffort ?? "") === targetEffort
+                    )
+                        break;
+                    if (changing) throw Error("模型切换正在进行");
+                    if (
+                        state.defaultModelId === modelId &&
+                        resolveReasoningEffort(
+                            model,
+                            state.defaultReasoningEffort,
+                        ) === targetEffort
+                    )
+                        break;
+                    turn.request(
+                        "AgentPreferenceSetReq",
+                        {
+                            model_id: modelId,
+                            reasoning_effort: targetEffort,
+                        },
+                        "",
+                        modelId,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        targetEffort,
+                    );
                 } else {
-                    if (state.connection.status !== "online")
-                        throw Error("请先连接服务器");
                     const changing = Object.values(
                         state.connection.pending,
                     ).find(
@@ -1181,15 +1287,35 @@ export function reduceAgent(
                             request.name === "AgentSessionModelSetReq" &&
                             request.target === state.selectedId,
                     );
-                    if (changing?.text === modelId) break;
+                    if (
+                        changing &&
+                        changing.text === modelId &&
+                        (changing.reasoningEffort ?? "") === targetEffort
+                    )
+                        break;
                     if (changing) throw Error("模型切换正在进行");
-                    if (state.sessions[state.selectedId]?.model_id === modelId)
+                    if (
+                        session?.model_id === modelId &&
+                        resolveReasoningEffort(
+                            model,
+                            session.reasoning_effort,
+                        ) === targetEffort
+                    )
                         break;
                     turn.request(
                         "AgentSessionModelSetReq",
-                        { session_id: state.selectedId, model_id: modelId },
+                        {
+                            session_id: state.selectedId,
+                            model_id: modelId,
+                            reasoning_effort: targetEffort,
+                        },
                         state.selectedId,
                         modelId,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        targetEffort,
                     );
                 }
                 break;
@@ -1349,12 +1475,21 @@ export function reduceAgent(
                     throw Error("请输入消息");
                 if (!retry) state.drafts[state.selectedId] = text;
                 state.error = "";
+                const initialReasoningEffort = !session
+                    ? resolveReasoningEffort(
+                          selectedModel,
+                          state.defaultReasoningEffort,
+                      )
+                    : "";
                 turn.request(
                     "AgentChatReq",
                     {
                         session_id: state.selectedId,
                         text: retry ? retryText : text,
                         model_id: modelId,
+                        ...(initialReasoningEffort
+                            ? { reasoning_effort: initialReasoningEffort }
+                            : {}),
                         ...(effectiveAttachmentPaths.length > 0
                             ? { attachment_paths: effectiveAttachmentPaths }
                             : {}),

@@ -1,10 +1,18 @@
-import { splitGraphemes, utf8ByteLength } from "@skynet/agent-client/selectors";
+import {
+    isReasoningEffort,
+    modelReasoningEfforts,
+    splitGraphemes,
+    utf8ByteLength,
+    type ContextUsageSummary,
+} from "@skynet/agent-client/selectors";
 import type {
     AgentProject,
     AgentState,
     ChatMessage,
     ChatSession,
     CompactionBlock,
+    ModelOption,
+    ReasoningEffort,
     SteerMessage,
     ToolCall,
 } from "@skynet/agent-client/types";
@@ -759,6 +767,38 @@ export function formatCompactTokens(tokens: number): string {
     if (safe >= 10000) return `${Math.round(safe / 1000)}k`;
     if (safe >= 1000) return `${Number((safe / 1000).toFixed(1))}k`;
     return String(safe);
+}
+
+export const REASONING_EFFORT_LABELS: Record<ReasoningEffort, string> = {
+    low: "低",
+    medium: "中",
+    high: "高",
+    xhigh: "超高",
+    max: "极限",
+};
+
+export function formatReasoningEffort(effort?: string): string {
+    return isReasoningEffort(effort) ? REASONING_EFFORT_LABELS[effort] : "";
+}
+
+export function formatModelCapabilities(
+    model: Pick<
+        ModelOption,
+        "id" | "name" | "image_input" | "reasoning_efforts"
+    >,
+): string {
+    const parts: string[] = [];
+    if (model.id && model.id !== model.name) parts.push(model.id);
+    const efforts = modelReasoningEfforts(model);
+    parts.push(
+        efforts.length > 0 ? `支持思考（${efforts.length} 档）` : "不支持思考",
+    );
+    if (model.image_input) parts.push("支持图片");
+    return parts.join(" · ");
+}
+
+export function formatContextUsageTooltip(usage: ContextUsageSummary): string {
+    return `上下文占用 ${usage.percent}% · 约 ${formatCompactTokens(usage.usedTokens)} / ${formatCompactTokens(usage.compactionTokens)} tokens（满额自动压缩，窗口 ${formatCompactTokens(usage.contextWindow)}）`;
 }
 
 export function formatCompactionLabel(block: CompactionBlock): string {

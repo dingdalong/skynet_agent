@@ -33,7 +33,10 @@ import {
     directoryBasename,
     formatAttachmentMeta,
     formatCompactionLabel,
+    formatContextUsageTooltip,
     formatFileMtime,
+    formatModelCapabilities,
+    formatReasoningEffort,
     formatStorageBytes,
     groupSessionsByProject,
     inferCodeLanguage,
@@ -55,6 +58,12 @@ import {
     validateCloudProjectName,
     validateProjectDisplayName,
 } from "../builtins/agent/src/format";
+import {
+    REASONING_EFFORTS,
+    compactionTriggerTokens,
+    computeContextUsage,
+    resolveReasoningEffort,
+} from "@skynet/agent-client/selectors";
 import {
     CHAT_IMAGE_MAX_SIDE,
     computeScaledDimensions,
@@ -1190,6 +1199,7 @@ describe("agent UI presentation helpers", () => {
                 name: "视觉模型",
                 image_input: true,
                 context_window: 200000,
+                reasoning_efforts: ["low", "high"],
             },
         ]);
         expect(rows).toEqual([
@@ -1198,6 +1208,7 @@ describe("agent UI presentation helpers", () => {
                 name: "纯文本",
                 image_input: false,
                 context_window: "",
+                reasoning_efforts: [],
                 row: 0,
             },
             {
@@ -1205,6 +1216,7 @@ describe("agent UI presentation helpers", () => {
                 name: "视觉模型",
                 image_input: true,
                 context_window: "200000",
+                reasoning_efforts: ["low", "high"],
                 row: 1,
             },
         ]);
@@ -1214,13 +1226,23 @@ describe("agent UI presentation helpers", () => {
                 name: "",
                 image_input: false,
                 context_window: "",
+                reasoning_efforts: [...REASONING_EFFORTS],
                 row: 0,
             },
         ]);
 
         const toggled = rows.map((row) =>
             row.row === 0
-                ? { ...row, image_input: true, context_window: "400000" }
+                ? {
+                      ...row,
+                      image_input: true,
+                      context_window: "400000",
+                      reasoning_efforts: [
+                          "max" as const,
+                          "low" as const,
+                          "high" as const,
+                      ],
+                  }
                 : row,
         );
         expect(serializeModelOptions(toggled)).toEqual([
@@ -1229,12 +1251,14 @@ describe("agent UI presentation helpers", () => {
                 name: "纯文本",
                 image_input: true,
                 context_window: 400000,
+                reasoning_efforts: ["low", "high", "max"],
             },
             {
                 id: "vision",
                 name: "视觉模型",
                 image_input: true,
                 context_window: 200000,
+                reasoning_efforts: ["low", "high"],
             },
         ]);
 
@@ -1260,12 +1284,14 @@ describe("agent UI presentation helpers", () => {
                             name: "纯文本",
                             image_input: false,
                             context_window: 0,
+                            reasoning_efforts: [],
                         },
                         {
                             id: "vision",
                             name: "视觉模型",
                             image_input: true,
                             context_window: 200000,
+                            reasoning_efforts: ["low", "high"],
                         },
                     ],
                     default_model_id: "text-only",
@@ -1276,10 +1302,113 @@ describe("agent UI presentation helpers", () => {
             }),
         );
         expect(html).toContain("支持图片输入");
+        expect(html).toContain("思考深度档位（全不选表示不支持思考）");
         expect(html).toContain("上下文窗口（tokens）");
         expect(html).toContain('value="200000"');
         const checkedMatches = html.match(/type="checkbox"[^>]*checked/g) ?? [];
-        expect(checkedMatches).toHaveLength(1);
+        expect(checkedMatches).toHaveLength(3);
+    });
+
+    it("resolves reasoning efforts and computes context usage ratio with 80% warning boundary", () => {
+        expect(
+            resolveReasoningEffort(
+                {
+                    reasoning_efforts: [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                    ],
+                },
+                "",
+            ),
+        ).toBe("medium");
+        expect(
+            resolveReasoningEffort(
+                { reasoning_efforts: ["low", "high"] },
+                "medium",
+            ),
+        ).toBe("low");
+        expect(
+            resolveReasoningEffort(
+                { reasoning_efforts: ["low", "high"] },
+                "max",
+            ),
+        ).toBe("high");
+        expect(resolveReasoningEffort({ reasoning_efforts: [] }, "high")).toBe(
+            "",
+        );
+        expect(formatReasoningEffort("xhigh")).toBe("超高");
+        expect(formatReasoningEffort("max")).toBe("极限");
+        expect(formatReasoningEffort("invalid")).toBe("");
+        expect(
+            formatModelCapabilities({
+                id: "gpt-6.3",
+                name: "GPT-6.3 Astra",
+                image_input: true,
+                reasoning_efforts: ["low", "medium", "high", "xhigh", "max"],
+            }),
+        ).toBe("gpt-6.3 · 支持思考（5 档） · 支持图片");
+        expect(
+            formatModelCapabilities({
+                id: "legacy",
+                name: "legacy",
+                image_input: false,
+                reasoning_efforts: [],
+            }),
+        ).toBe("不支持思考");
+
+        expect(compactionTriggerTokens(128000)).toBe(104000);
+        expect(compactionTriggerTokens(200000)).toBe(170000);
+        expect(compactionTriggerTokens(64000)).toBe(44800);
+
+        const fresh = computeContextUsage(
+            { defaultContextWindow: 128000 },
+            undefined,
+            { context_window: 0 },
+        );
+        expect(fresh.usedTokens).toBe(0);
+        expect(fresh.compactionTokens).toBe(104000);
+        expect(fresh.percent).toBe(0);
+        expect(fresh.isWarning).toBe(false);
+
+        const belowWarn = computeContextUsage(
+            { defaultContextWindow: 128000 },
+            {
+                context_tokens: 79999,
+                context_compaction_tokens: 100000,
+                context_window: 128000,
+            },
+        );
+        expect(belowWarn.isWarning).toBe(false);
+        expect(belowWarn.percent).toBe(80);
+
+        const atWarn = computeContextUsage(
+            { defaultContextWindow: 128000 },
+            {
+                context_tokens: 80000,
+                context_compaction_tokens: 100000,
+                context_window: 128000,
+            },
+        );
+        expect(atWarn.isWarning).toBe(true);
+        expect(atWarn.ringPercent).toBe(80);
+        expect(formatContextUsageTooltip(atWarn)).toBe(
+            "上下文占用 80% · 约 80k / 100k tokens（满额自动压缩，窗口 128k）",
+        );
+
+        const overflow = computeContextUsage(
+            { defaultContextWindow: 128000 },
+            {
+                context_tokens: 115000,
+                context_compaction_tokens: 100000,
+                context_window: 128000,
+            },
+        );
+        expect(overflow.isWarning).toBe(true);
+        expect(overflow.percent).toBe(115);
+        expect(overflow.ringPercent).toBe(100);
     });
 
     it("truncates emoji lines safely, middle-truncates deep paths keeping filename, and validates rename byte limits", () => {
