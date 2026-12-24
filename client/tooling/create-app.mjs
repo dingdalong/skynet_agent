@@ -51,6 +51,9 @@ export async function createAppScaffold({
     const displayName = name.trim();
     const prefix = appProtoPrefix(id);
     await mkdir(path.join(destination, "src"), { recursive: true });
+    await mkdir(path.join(destination, "store", "screenshots"), {
+        recursive: true,
+    });
     const manifest = {
         schemaVersion: 1,
         minimumHostVersion: 1,
@@ -59,6 +62,13 @@ export async function createAppScaffold({
         name: displayName,
         version,
         description,
+        store: {
+            category: "utilities",
+            introduction: "",
+            releaseNotes: "",
+            icon: "",
+            screenshots: [],
+        },
         permissions,
         networkOrigins: [],
         actions: {},

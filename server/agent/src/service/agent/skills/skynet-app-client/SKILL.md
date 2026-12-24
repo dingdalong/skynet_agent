@@ -10,6 +10,10 @@ description: Skynet 独立应用前端 .skapp 清单、同步 Actor runtime.ts�
 ```text
 client/
 ├── manifest.json       # .skapp 应用清单（打包后生成文件 SHA-256 哈希）
+├── store/              # 商店上架视觉素材目录（不进 Vite 打包，直接进入 .skapp/store/）
+│   ├── icon.png        # 正方形应用图标（PNG/WebP，256–1024px，≤ 512 KiB，正式上架必填）
+│   └── screenshots/    # 1–5 张真实界面展示图（PNG/WebP/JPEG，每张 ≤ 2 MiB，正式上架必填）
+│       └── 01.png
 ├── index.html          # 页面入口（UTF-8 + viewport-fit=cover + color-scheme）
 ├── tsconfig.json       # 由 skynet-app init 自动生成，含 @skynet/* 路径别名
 └── src/
@@ -19,7 +23,7 @@ client/
     └── styles.css      # 可选，仅补充布局/排版微调，不覆写 Astryx 令牌
 ```
 
-## 2. 清单 `client/manifest.json` 规范
+## 2. 清单 `client/manifest.json` 与上架展示资料规范
 
 ```json
 {
@@ -29,15 +33,31 @@ client/
   "id": "demo-notes",
   "name": "便签",
   "version": "0.1.0",
-  "description": "轻量云端便签应用。",
+  "description": "轻量云端便签，支持多端同步与标签整理。",
+  "store": {
+    "category": "productivity",
+    "introduction": "随时记录灵感与待办事项，支持标签分类与多端实时同步。",
+    "releaseNotes": "首次发布：支持创建、编辑、标签检索与云端同步。",
+    "icon": "store/icon.png",
+    "screenshots": [
+      "store/screenshots/01-home.png"
+    ]
+  },
   "permissions": ["gateway", "user.identity"],
   "networkOrigins": [],
   "actions": {}
 }
 ```
 
-- `id` 必须与服务端 `app_id` 完全一致；`version` 必须为 `X.Y.Z` 语义化版本；`description` ≤ 120 字符。
-- 名称与简介（`name`、`description`）须如实反映应用实际功能，避免触碰上架审查 **R5** 欺骗红线；`permissions` 与 `networkOrigins` 严格按最小权限声明，避免触碰 **R3** 权限冗余或滥用红线。
+- `id` 必须与服务端 `app_id` 完全一致；`version` 必须为 `X.Y.Z` 语义化版本；`description` 为一句话简介（正式上架必填 `4–120` 字符）。
+- **正式上架 6 项必填资料**（测试槽开发阶段可先跑通后再补齐真实截图，但 `skynet-app check --release` 与 `submit_release` 会强制校验）：
+  - `description`：一句话简介（`4–120` 字符，不含换行）。
+  - `store.category`：固定分类白名单之一：`productivity`（效率工具）、`developer`（开发调试）、`utilities`（实用工具）、`media`（创作与媒体）、`collaboration`（沟通协作）、`information`（信息与阅读）、`lifestyle`（生活与娱乐）。
+  - `store.introduction`：详细介绍（`10–2000` 字符，支持 `\n` 分段）。
+  - `store.releaseNotes`：版本更新说明（`4–500` 字符，支持 `\n` 分段）。
+  - `store.icon`：`store/` 下的正方形 **PNG / WebP** 图标（`256×256`–`1024×1024` px，≤ `512 KiB`，满幅铺满不带透明圆角外框，由平台统一按 23% 圆角裁切，严禁 SVG/JPEG）。
+  - `store.screenshots`：`store/` 下 `1–5` 张真实界面展示图（**PNG / WebP / JPEG**，短边 ≥ `480px`、长边 `640–3840px`、宽高比 `0.45–2.2`、单张 ≤ `2 MiB`，严禁 SVG/GIF/动态 WebP）。
+- 名称、一句话简介、分类、详细介绍与更新说明须如实反映应用实际功能，避免触碰上架审查 **R5** 欺骗红线；`permissions` 与 `networkOrigins` 严格按最小权限声明，避免触碰 **R3** 权限冗余或滥用红线。
 - 仅按需声明最小权限：
   - `gateway`：通过宿主唯一 WebSocket 连接向本应用服务端发送 Protobuf 请求并接收实时推送，同时复用宿主代理的 `/apps/<app_id>/...` 流式 HTTP 文件与媒体通道（推荐，无需额外鉴权）。
   - `user.identity`：读取当前登录用户的 `userId`、`username` 和 `url`。

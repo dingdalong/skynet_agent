@@ -13,6 +13,7 @@ import {
 import { createAppScaffold, validateAppId } from "./create-app.mjs";
 import { loadProtocol } from "./load-protocol.mjs";
 import { staticAppProtocol } from "./static-web-protocol.mjs";
+import { validateStoreManifest } from "./store-assets.mjs";
 
 const ALLOWED_PERMISSIONS = new Set([
     "storage",
@@ -64,7 +65,7 @@ function validOrigin(origin) {
     }
 }
 
-async function validateManifest(clientDir) {
+async function validateManifest(clientDir, { strict = false } = {}) {
     const raw = await readFile(path.join(clientDir, "manifest.json"), "utf8");
     const manifest = JSON.parse(raw);
     if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
@@ -98,10 +99,11 @@ async function validateManifest(clientDir) {
     if (
         manifest.description !== undefined &&
         (typeof manifest.description !== "string" ||
-            [...manifest.description].length > 120)
+            [...manifest.description].length > 120 ||
+            /[\x00-\x1f\x7f]/.test(manifest.description))
     ) {
         throw new Error(
-            "client/manifest.json 的 description 不能超过 120 字符",
+            "client/manifest.json 的 description 不能超过 120 字符且不含控制字符",
         );
     }
     if (
@@ -127,7 +129,10 @@ async function validateManifest(clientDir) {
     ) {
         throw new Error("client/manifest.json 的 actions 必须是对象");
     }
-    return manifest;
+    const storeResult = await validateStoreManifest(manifest, clientDir, {
+        strict,
+    });
+    return { manifest, storeResult };
 }
 
 async function auditClientSources(clientDir) {
@@ -235,6 +240,7 @@ function parseProtoArgs(args) {
     const positional = [];
     let protoDir = null;
     let mainSchema = null;
+    let release = false;
     for (let i = 0; i < args.length; i += 1) {
         if (args[i] === "--proto") {
             protoDir = args[i + 1] ?? null;
@@ -245,11 +251,13 @@ function parseProtoArgs(args) {
                 );
             }
             i += 2;
+        } else if (args[i] === "--release") {
+            release = true;
         } else {
             positional.push(args[i]);
         }
     }
-    return { positional, protoDir, mainSchema };
+    return { positional, protoDir, mainSchema, release };
 }
 
 function canonicalJson(value) {
@@ -310,15 +318,22 @@ async function cmdInit(args) {
 }
 
 async function cmdCheck(args) {
-    const { positional, protoDir, mainSchema } = parseProtoArgs(args);
+    const { positional, protoDir, mainSchema, release } = parseProtoArgs(args);
     const [rawDir] = positional;
     if (!rawDir) {
         throw new Error(
-            "用法: skynet-client-toolchain check <client-dir> [--proto <proto-dir> <main-schema>]",
+            "用法: skynet-client-toolchain check [--release] <client-dir> [--proto <proto-dir> <main-schema>]",
         );
     }
     const clientDir = path.resolve(rawDir);
-    await validateManifest(clientDir);
+    const { storeResult } = await validateManifest(clientDir, {
+        strict: release,
+    });
+    if (!release && !storeResult.readiness.ready) {
+        console.log(
+            `提示：当前尚未补齐正式上架必填资料（测试槽可先部署跑通后再补齐）：${storeResult.readiness.missing.join("、")}`,
+        );
+    }
     if (protoDir && mainSchema) {
         await syncProtocol(clientDir, protoDir, mainSchema);
     }

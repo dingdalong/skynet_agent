@@ -38,13 +38,13 @@ skynet-app init <app-id> <应用中文名>
    ```
    `skynet-app check` 依次校验：
    - `server/deploy.json` 格式与安全白名单（必填 `main.schema`、禁止 `sandboxes`、禁止覆盖平台保留键）
-   - `server/VERSION` 与 `client/manifest.json` 一致性及规范性
+   - `server/VERSION` 与 `client/manifest.json` 一致性及规范性（含已声明 `store` 图片魔数、像素尺寸与体积）
    - 协议合法性（底座 `check_protocol.lua`）
    - Lua 跨层模块名冲突检查（底座 `check_modules.lua`）与语法检查
    - 服务端 Busted 单元测试
    - 客户端 TypeScript 类型检查（`tsc --noEmit`）与 Astryx 组件规范检查（`astryx doctor`）
 
-任何一项失败必须修复并重新运行 `skynet-app check` 直至全部通过。
+   常规 `skynet-app check` 在测试槽开发期允许暂缺展示图或文字说明并给出提醒；准备提交正式上架前，请运行 **`skynet-app check --release`** 确认 6 项正式上架资料全部齐备。任何一项失败必须修复并重跑直至通过。
 
 ## 4. 离线打包与产物核对
 
@@ -74,10 +74,11 @@ skynet-app pack
    - 通过 `snapshot` / `click` / `fill` / `reload` / `wait` / `console` / `screenshot` 验证完整交互、刷新后的数据持久化、异常输入与视觉布局：
      - 验证刷新持久化请直接调用免审的 **`browser(action="reload")`**（依靠已兑换的测试会话 Cookie 恢复登录），**不要重复 `navigate` 一次性 `#test-ticket` 链接**；
      - 连续点击多个按钮（如按键面板、步骤按钮）优先用免审批量 **`click(refs=[...])`**（支持重复引用），减少反复快照与 `evaluate` 拼脚本；
-   - 若服务端启动或运行异常，调用 `get_test_logs(app_id)` 查看测试槽 Pod 尾部日志定位修复，再重新 `skynet-app check` → `deploy_test_app`；验收完毕后调用 `browser` 的 `close` 关闭会话。
+   - 若服务端启动或运行异常，调用 `get_test_logs(app_id)` 查看测试槽 Pod 尾部日志定位修复，再重新 `skynet-app check` → `deploy_test_app`；
+   - **补齐正式上架视觉素材与资料**：测试槽功能验收通过后，在浏览器打开真实核心界面截图（或导出清晰 PNG/WebP 界面展示图 `1–5` 张）保存至 `client/store/screenshots/`，并在 `client/store/icon.png`（或 `.webp`）准备好 `256–1024px` 正方形应用图标，同时在 `client/manifest.json` 补齐 `description`、`store.category`、`store.introduction`、`store.releaseNotes`、`store.icon`、`store.screenshots`，运行 `skynet-app check --release` 通过后再调用一次 `deploy_test_app` 将完整展示资料打入测试槽不可变镜像；验收完毕后调用 `browser` 的 `close` 关闭会话。
 3. **上架前 AI 辅助审查**：
-   - 功能、持久化与界面全部验收通过后，调用免审工具 `ai_review_release(app_id)` 对当前测试槽不可变 `@sha256` 镜像执行安全与质量红线审查（`R1`–`R7`）；
-   - 同一镜像产出 `completed` 报告后不可重复刷覆盖。若报告指出真实漏洞或规范问题（如 `R1` 多用户越权、`R2` 缺少管理鉴权、`R4` 缺少查询上限或临时文件清理、`R7` 动态加载代码），先修复代码、重新跑 `skynet-app check` → `deploy_test_app`（生成新 `@sha256`），再重新调用 `ai_review_release` 复核。
+   - 完整测试槽镜像（含正式上架资料与展示图）验收通过后，调用免审工具 `ai_review_release(app_id)` 对当前测试槽不可变 `@sha256` 镜像执行安全与质量红线审查（`R1`–`R7`，含 `app_meta` 名称/简介/分类/介绍/更新说明欺骗检查）；
+   - 同一镜像产出 `completed` 报告后不可重复刷覆盖。若报告指出真实漏洞或规范问题（如 `R1` 多用户越权、`R2` 缺少管理鉴权、`R4` 缺少查询上限或临时文件清理、`R7` 动态加载代码），先修复代码、重新跑 `skynet-app check --release` → `deploy_test_app`（生成新 `@sha256`），再重新调用 `ai_review_release` 复核。
 4. **提交正式发布**：
-   - 确认审查通过，或虽有警示/高风险/未完成但确属合理例外时，调用 `submit_release(app_id, name?, exception_note?)` 将测试槽已审的同一个 `@sha256` 镜像提交为应用中心正式发布待审申请（合理例外时在 `exception_note` 中用简洁中文写明原因供审批管理员核实，勿与 `reason` 混淆；提交名称须与已审测试槽一致）；
-   - 告知用户可在应用中心测试槽详情点击「打开测试版」人工复核（不顶掉主会话），确认 AI 报告与权限清单后在应用中心批准正式发布。
+   - 确认审查通过，或虽有警示/高风险/未完成但确属合理例外时，调用 `submit_release(app_id, name?, exception_note?)` 将测试槽已审的同一个 `@sha256` 镜像提交为应用中心正式发布待审申请（服务端会强制校验 6 项上架展示资料齐备；合理例外时在 `exception_note` 中用简洁中文写明原因供审批管理员核实，勿与 `reason` 混淆；提交名称须与已审测试槽一致）；
+   - 告知用户可在应用中心测试槽详情点击「打开测试版」人工复核（不顶掉主会话），确认 AI 报告、上架图标与展示图预览及权限清单后在应用中心批准正式发布。

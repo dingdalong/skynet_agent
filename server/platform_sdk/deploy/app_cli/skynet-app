@@ -13,7 +13,7 @@ usage() {
     cat >&2 <<'EOF'
 用法:
   skynet-app init <app-id> <应用名称> [目录]
-  skynet-app check [目录]
+  skynet-app check [--release] [目录]
   skynet-app pack [目录] [--out <输出归档路径>]
 EOF
     exit 2
@@ -416,10 +416,27 @@ run_server_checks() {
 }
 
 cmd_check() {
-    if [ "$#" -gt 1 ]; then
-        usage
-    fi
-    app_dir=$(CDPATH= cd -P "${1:-.}" && pwd)
+    release_flag=""
+    raw_dir="."
+    seen_dir=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --release)
+                release_flag="--release"
+                shift
+                ;;
+            -*)
+                usage
+                ;;
+            *)
+                [ "$seen_dir" -eq 0 ] || usage
+                raw_dir=$1
+                seen_dir=1
+                shift
+                ;;
+        esac
+    done
+    app_dir=$(CDPATH= cd -P "$raw_dir" && pwd)
     meta=$(validate_server_layout "$app_dir")
     app_id=$(printf '%s\n' "$meta" | sed -n '1p')
     main_schema=$(printf '%s\n' "$meta" | sed -n '2p')
@@ -431,8 +448,12 @@ cmd_check() {
     echo "[1/3] 校验协议、Lua 模块与服务端单元测试..."
     run_server_checks "$tmp_root" "$app_id" "$main_schema" 1
 
-    echo "[2/3] 校验客户端 TypeScript、打包与 Astryx 规范..."
-    "$CLIENT_TOOLCHAIN_BIN" check "$app_dir/client" --proto "$app_dir/server/proto" "$main_schema"
+    echo "[2/3] 校验客户端 TypeScript、打包、上架资料与 Astryx 规范..."
+    if [ -n "$release_flag" ]; then
+        "$CLIENT_TOOLCHAIN_BIN" check --release "$app_dir/client" --proto "$app_dir/server/proto" "$main_schema"
+    else
+        "$CLIENT_TOOLCHAIN_BIN" check "$app_dir/client" --proto "$app_dir/server/proto" "$main_schema"
+    fi
 
     echo "[3/3] 全部离线自检通过: app_id=${app_id} schema=${main_schema}"
 }

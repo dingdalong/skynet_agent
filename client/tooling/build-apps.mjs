@@ -2,12 +2,13 @@ import { build as buildWeb } from "vite";
 import react from "@vitejs/plugin-react";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
-import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { copyFile, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { fileHashes } from "./file-hashes.mjs";
 import { appAliases, clientRoot } from "./app-aliases.mjs";
+import { validateStoreManifest } from "./store-assets.mjs";
 
 const root = clientRoot;
 const aliases = appAliases(root);
@@ -76,6 +77,9 @@ export async function packageApp(source, output, { runtimePlugins = [] } = {}) {
     const manifest = JSON.parse(
         await readFile(path.join(source, "manifest.json"), "utf8"),
     );
+    const { assetPaths } = await validateStoreManifest(manifest, source, {
+        strict: false,
+    });
     await rm(output, { force: true, recursive: true });
     await mkdir(output, { recursive: true });
     await buildPresentation(source, path.join(output, "ui"));
@@ -93,6 +97,11 @@ export async function packageApp(source, output, { runtimePlugins = [] } = {}) {
         nodePaths: [`${root}node_modules`],
         footer: { js: "globalThis.SkynetApp = SkynetRuntime.default;" },
     });
+    for (const relPath of assetPaths) {
+        const dest = path.join(output, relPath);
+        await mkdir(path.dirname(dest), { recursive: true });
+        await copyFile(path.join(source, relPath), dest);
+    }
     const files = await fileHashes(output);
     await writeFile(
         path.join(output, "manifest.json"),

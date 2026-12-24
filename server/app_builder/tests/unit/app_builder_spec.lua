@@ -68,7 +68,8 @@ local function sample_entries(overrides)
         id = overrides.app_id or "notes",
         name = overrides.name or "便签",
         version = overrides.version or "0.1.0",
-        description = "测试便签",
+        description = overrides.description or "测试便签",
+        store = overrides.store,
         permissions = overrides.permissions or { "storage", "gateway" },
         networkOrigins = json.empty_array,
         actions = {},
@@ -77,6 +78,11 @@ local function sample_entries(overrides)
             ["runtime.js"] = crypto.sha256_hex(runtime),
         },
     }
+    if overrides.client_files then
+        for rel, body in pairs(overrides.client_files) do
+            manifest.files[rel] = crypto.sha256_hex(body)
+        end
+    end
     local deploy = overrides.deploy or {
         schemaVersion = 1,
         main = {
@@ -113,6 +119,11 @@ return Service
         { path = "client/ui/index.html",       content = html },
         { path = "client/runtime.js",          content = runtime },
     }
+    if overrides.client_files then
+        for rel, body in pairs(overrides.client_files) do
+            entries[#entries + 1] = { path = "client/" .. rel, content = body }
+        end
+    end
     if overrides.extra then
         for _, item in ipairs(overrides.extra) do
             entries[#entries + 1] = item
@@ -226,6 +237,60 @@ describe("App Builder 独立构建器", function()
                 "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
             assert.is_false(ok, "未拒绝非法归档: " .. case.name)
         end
+    end)
+
+    it("测试槽放行合法商店素材，并拦截伪装图标或尺寸不合规范的展示图", function()
+        local tmp = assert(mkdtemp("/tmp/skynet-store-val-XXXXXX"))
+        local guard <close> = setmetatable({}, {
+            __close = function() ArchiveValidator.remove_tree(tmp) end,
+        })
+        local function make_png(w, h)
+            return "\137PNG\r\n\26\n"
+                .. string.pack(">I4", 13)
+                .. "IHDR"
+                .. string.pack(">I4I4", w, h)
+                .. string.rep("\0", 5)
+        end
+
+        -- 合法带完整 store 素材归档通过
+        local good_tar = tmp .. "/good-store.tar"
+        build_tar_from_entries(good_tar, sample_entries({
+            description = "轻量云端便签，支持多端同步。",
+            store = {
+                category = "productivity",
+                introduction = "随时记录灵感与待办事项，支持标签管理与多端实时同步。",
+                releaseNotes = "首次发布：支持创建、编辑和检索便签。",
+                icon = "store/icon.png",
+                screenshots = { "store/screenshots/01.png" },
+            },
+            client_files = {
+                ["store/icon.png"] = make_png(512, 512),
+                ["store/screenshots/01.png"] = make_png(1280, 800),
+            },
+        }))
+        local validated = ArchiveValidator.validate_archive(good_tar, tmp .. "/out-good",
+            "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
+        assert.are.equal("便签", validated.name)
+
+        -- 伪装 SVG 图标被拦截
+        local bad_icon_tar = tmp .. "/bad-icon.tar"
+        build_tar_from_entries(bad_icon_tar, sample_entries({
+            store = { icon = "store/icon.png" },
+            client_files = { ["store/icon.png"] = "<svg></svg>" },
+        }))
+        local ok_bad_icon = pcall(ArchiveValidator.validate_archive, bad_icon_tar, tmp .. "/out-bad-icon",
+            "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
+        assert.is_false(ok_bad_icon)
+
+        -- 非正方形图标被拦截
+        local rect_icon_tar = tmp .. "/rect-icon.tar"
+        build_tar_from_entries(rect_icon_tar, sample_entries({
+            store = { icon = "store/icon.png" },
+            client_files = { ["store/icon.png"] = make_png(512, 256) },
+        }))
+        local ok_rect = pcall(ArchiveValidator.validate_archive, rect_icon_tar, tmp .. "/out-rect",
+            "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
+        assert.is_false(ok_rect)
     end)
 
     it("先回查 App Center 校验票据，拒绝无效/重放票据；有效票据用同一底座树校验、crane append 并直报摘要", function()

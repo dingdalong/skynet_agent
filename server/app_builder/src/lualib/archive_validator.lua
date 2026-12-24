@@ -1,6 +1,7 @@
 local agent_archive = require("agent_archive")
 local crypto = require("helper.crypto")
 local Frame = require("network.frame")
+local StoreMeta = require("platform.store_meta")
 local lfs = require("lfs")
 local process_runner = require("helper.process_runner")
 local unistd = require("posix.unistd")
@@ -338,6 +339,8 @@ local function validate_client_dir(client_dir, app_id)
     assert(nlen and nlen >= 1 and nlen <= 64 and not manifest.name:find("%c"), "client/manifest.json.name 无效")
     assert(type(manifest.version) == "string" and manifest.version:match("^%d+%.%d+%.%d+$"),
         "client/manifest.json.version 无效")
+    assert(manifest.description == nil or StoreMeta.valid_single_line(manifest.description, 0,
+        StoreMeta.MAX_DESCRIPTION_CHARS), "client/manifest.json.description 无效")
     assert(is_array(manifest.permissions) and #manifest.permissions <= 64, "client/manifest.json.permissions 无效")
     for _, perm in ipairs(manifest.permissions) do
         assert(valid_client_permission(perm), "client/manifest.json 包含不允许的权限: " .. tostring(perm))
@@ -367,6 +370,7 @@ local function validate_client_dir(client_dir, app_id)
     scan(client_dir, "")
     disk_files["manifest.json"] = nil
 
+    local verified_files = {}
     for rel, expected_digest in pairs(manifest.files) do
         assert(type(expected_digest) == "string" and #expected_digest == 64 and expected_digest:match("^[0-9a-f]+$"),
             "客户端包文件摘要格式无效: " .. tostring(rel))
@@ -374,9 +378,17 @@ local function validate_client_dir(client_dir, app_id)
         local f <close> = assert(io.open(full, "rb"))
         local content = assert(f:read("a"))
         assert(crypto.sha256_hex(content) == expected_digest, "客户端包文件摘要不匹配: " .. tostring(rel))
+        verified_files[rel] = content
         disk_files[rel] = nil
     end
     assert(not next(disk_files), "客户端包包含未登记在 manifest.files 中的多余文件")
+    StoreMeta.validate_manifest_store(manifest, function(rel)
+        return verified_files[rel]
+    end, {
+        strict = false,
+        is_object = is_object,
+        is_array = is_array,
+    })
     return manifest.name
 end
 
