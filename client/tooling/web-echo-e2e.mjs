@@ -41,7 +41,7 @@ await browserTest(async ({ url, context, page }) => {
         await dialogBtn.click();
     };
 
-    // 1. 应用中心获取 Echo 1.0.2（真实 K8s App Center 分块下载 + 权限确认）
+    // 1. 应用中心获取 Echo 1.0.2（真实 K8s App Center 分块下载 + 权限确认 + 商店真实图标校验）
     const ac = await openAppCenter();
     await waitOrSurfaceError(
         page,
@@ -49,6 +49,11 @@ await browserTest(async ({ url, context, page }) => {
         ac.getByRole("heading", { name: "探索", exact: true }).waitFor(),
         "应用中心探索页就绪",
     );
+    await ac
+        .locator(
+            '[data-discover-app="echo"] [data-app-icon-tile="artwork"] img',
+        )
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("button", { name: "获取", exact: true })
@@ -82,8 +87,12 @@ await browserTest(async ({ url, context, page }) => {
     });
     await echo.getByText("计数 1", { exact: true }).waitFor();
 
-    // 3. 刷新整个浏览器页面，验证从 IndexedDB 恢复 Echo 包和状态
+    // 3. 刷新整个浏览器页面，验证从 IndexedDB 恢复 Echo 包、真实桌面图标和持久化状态
     await page.reload();
+    await page
+        .locator('[data-app-artwork="tile"][data-app-artwork-id="echo"] img')
+        .first()
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await page
         .getByRole("button", { name: "Echo", exact: true })
         .first()
@@ -176,13 +185,22 @@ await browserTest(async ({ url, context, page }) => {
     });
     await echo.getByText("计数 2", { exact: true }).waitFor();
 
-    // 5. 卸载后验证移除，同来源重装后状态恢复为计数 2
+    // 5. 详情页校验预览画廊与灯箱，卸载后验证移除，同来源重装后状态恢复为计数 2
     await page.getByRole("button", { name: "返回桌面", exact: true }).click();
     await openAppCenter();
     await ac
         .locator('[data-discover-app="echo"]')
         .getByRole("heading", { name: "Echo", exact: true })
         .click();
+    await ac
+        .locator('[data-screenshot-gallery="echo"] img')
+        .first()
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
+    await ac
+        .locator(
+            '[data-app-detail-hero="true"] [data-app-icon-tile="artwork"] img',
+        )
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await ac
         .getByRole("button", { name: "Echo 更多操作", exact: true })
         .click();

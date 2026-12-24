@@ -2905,9 +2905,18 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     {
         const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
         const webEchoDir = await mkdtemp(join(tmpdir(), "skynet-web-echo-"));
+        const sampleIconBytes = await readFile(
+            join(root, "client/builtins/agent/store/icon.webp"),
+        );
+        const sampleScreenshotBytes = await readFile(
+            join(root, "client/builtins/agent/store/screenshots/01.webp"),
+        );
         const buildEchoClientBundle = async (version, tagSuffix) => {
             const clientDir = join(webEchoDir, tagSuffix, "client");
             await mkdir(join(clientDir, "ui"), { recursive: true });
+            await mkdir(join(clientDir, "store/screenshots"), {
+                recursive: true,
+            });
             const runtimeJs = `(() => {
     const fnv1a = (name) => {
         let h = 0x811c9dc5;
@@ -3025,6 +3034,8 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 "ui/style.css": Buffer.from(styleCss),
                 "ui/app.js": Buffer.from(appJs),
                 "runtime.js": Buffer.from(runtimeJs),
+                "store/icon.webp": sampleIconBytes,
+                "store/screenshots/01.webp": sampleScreenshotBytes,
             };
             const manifest = {
                 schemaVersion: 1,
@@ -3034,6 +3045,13 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 name: "Echo",
                 version,
                 description: `K8s Web 端动态验收 ${version}`,
+                store: {
+                    category: "developer",
+                    introduction: `用于真实 K8s 与 Chromium Web 端验收的 Echo 子应用（版本 ${version}），覆盖安装、通信、更新与真实商店素材展示。`,
+                    releaseNotes: `版本 ${version}：同步更新测试客户端与标准商店展示素材。`,
+                    icon: "store/icon.webp",
+                    screenshots: ["store/screenshots/01.webp"],
+                },
                 permissions: ["storage", "gateway"],
                 networkOrigins: [],
                 actions: {},

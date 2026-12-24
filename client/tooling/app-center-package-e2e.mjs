@@ -4,6 +4,7 @@ import {
     appendFile,
     mkdir,
     mkdtemp,
+    readFile,
     rm,
     symlink,
     writeFile,
@@ -12,6 +13,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const sampleIconPath = new URL(
+    "../builtins/agent/store/icon.webp",
+    import.meta.url,
+);
+const sampleScreenshotPath = new URL(
+    "../builtins/agent/store/screenshots/01.webp",
+    import.meta.url,
+);
 
 export async function verifyClientPackages({
     coreNs,
@@ -72,13 +81,68 @@ export async function verifyClientPackages({
             .filter((name) => /^\.(stage|export|archive)-/.test(name));
     };
     try {
-        const files = {
+        const iconBytes = await readFile(sampleIconPath);
+        const screenshotBytes = await readFile(sampleScreenshotPath);
+        const baseFiles = {
             "ui/index.html": Buffer.from("<!doctype html><title>Echo</title>"),
             "runtime.js": Buffer.from("globalThis.SkynetApp = {};"),
             "sample.bin": Buffer.alloc(3 * chunkBytes + 11, 0xa7),
         };
         for (let index = 0; index < 8; index++)
-            files["ui/file-" + index] = Buffer.alloc(1024 * 1024, 0x5a);
+            baseFiles["ui/file-" + index] = Buffer.alloc(1024 * 1024, 0x5a);
+
+        // 先验证测试槽允许暂缺上架资料，但正式提审（submit_release）必被服务端 fail-closed 拦截。
+        const incompleteManifest = {
+            id: "echo",
+            name: "Echo",
+            version: "1.0.0",
+            description: "缺少完整上架资料的测试包",
+            schemaVersion: 1,
+            stateVersion: 1,
+            minimumHostVersion: 1,
+            permissions: ["storage", "network"],
+            networkOrigins: ["wss://echo.example.test"],
+            actions: {},
+            files: Object.fromEntries(
+                Object.entries(baseFiles).map(([path, bytes]) => [
+                    path,
+                    sha(bytes),
+                ]),
+            ),
+        };
+        const incompleteDir = join(dir, "incomplete-client");
+        await mkdir(join(incompleteDir, "ui"), { recursive: true });
+        await Promise.all(
+            Object.entries({
+                "manifest.json": Buffer.from(
+                    JSON.stringify(incompleteManifest),
+                ),
+                ...baseFiles,
+            }).map(([path, bytes]) =>
+                writeFile(join(incompleteDir, path), bytes),
+            ),
+        );
+        const incompleteBundle = await packEchoBundle({
+            version: "1.0.0",
+            clientDir: incompleteDir,
+        });
+        const incompleteDeployed = await deployTestBundle(
+            "echo",
+            "Echo",
+            incompleteBundle,
+        );
+        assert.equal(incompleteDeployed.status, "running");
+        await assert.rejects(
+            () => submitRelease("echo", "Echo"),
+            /正式上架|分类|图标|展示图|详细介绍|更新说明/,
+            "缺少正式上架资料的客户端包必须被 submit_release 拦截",
+        );
+
+        const files = {
+            ...baseFiles,
+            "store/icon.webp": iconBytes,
+            "store/screenshots/01.webp": screenshotBytes,
+        };
         const manifest = {
             id: "echo",
             name: "Echo",
@@ -87,6 +151,14 @@ export async function verifyClientPackages({
             schemaVersion: 1,
             stateVersion: 1,
             minimumHostVersion: 1,
+            store: {
+                category: "developer",
+                introduction:
+                    "用于 K8s 跨应用验收的 Echo 示例应用，支持客户端分块下载、完整性校验与商店展示图预览。",
+                releaseNotes: "1.0.1：补齐标准上架资料、应用图标与展示图。",
+                icon: "store/icon.webp",
+                screenshots: ["store/screenshots/01.webp"],
+            },
             permissions: ["storage", "network"],
             networkOrigins: ["wss://echo.example.test"],
             actions: {},
@@ -101,6 +173,7 @@ export async function verifyClientPackages({
         const digest = sha(manifestBytes);
         const clientDir = join(dir, "client");
         await mkdir(join(clientDir, "ui"), { recursive: true });
+        await mkdir(join(clientDir, "store/screenshots"), { recursive: true });
         await Promise.all(
             Object.entries({ "manifest.json": manifestBytes, ...files }).map(
                 ([path, bytes]) => writeFile(join(clientDir, path), bytes),
@@ -150,14 +223,38 @@ export async function verifyClientPackages({
 
         const pending = await submitRelease("echo", "Echo");
         assert.deepEqual(await leftovers(), []);
+        const pendingClient = (await directory()).services.find(
+            (item) => item.app_id === "echo",
+        ).pending.client;
+        assert.equal(pendingClient.digest, digest);
+        assert.equal(pendingClient.category, "developer");
+        assert.equal(pendingClient.icon, "store/icon.webp");
+        assert.deepEqual(pendingClient.screenshots, [
+            "store/screenshots/01.webp",
+        ]);
+        // 管理员可预览待审申请的 store 图标与展示图，但不得经此路径读取待审 runtime.js；普通用户一律被拒。
         assert.equal(
-            (await directory()).services.find((item) => item.app_id === "echo")
-                .pending.client.digest,
-            digest,
+            (await read(ask, digest, "store/icon.webp")).ret,
+            1,
+            "管理员应能预览待审应用图标",
+        );
+        assert.equal(
+            (await read(ask, digest, "store/screenshots/01.webp")).ret,
+            1,
+            "管理员应能预览待审展示图",
+        );
+        assert.notEqual(
+            (await read(ask, digest, "runtime.js")).ret,
+            1,
+            "待审预览通道不得放行非声明素材文件",
         );
         await withAccount(readerUsername, async (reader) => {
             assert.notEqual(
                 (await read(reader, digest, "manifest.json")).ret,
+                1,
+            );
+            assert.notEqual(
+                (await read(reader, digest, "store/icon.webp")).ret,
                 1,
             );
         });
@@ -199,12 +296,21 @@ export async function verifyClientPackages({
         await withAccount(readerUsername, async (reader) => {
             const approved = await directory(reader);
             assert.deepEqual(approved.services, []);
-            const client = approved.catalog.find(
+            const echoEntry = approved.catalog.find(
                 ({ app_id }) => app_id === "echo",
-            ).client;
+            );
+            const client = echoEntry.client;
+            assert.ok(
+                typeof echoEntry.developer === "string" &&
+                    echoEntry.developer.length > 0,
+                "已上架业务应用必须带服务端可信开发者名",
+            );
             assert.equal(client.digest, digest);
             assert.equal(client.version, manifest.version);
             assert.equal(client.build, digest.slice(0, 12));
+            assert.equal(client.category, "developer");
+            assert.equal(client.icon, "store/icon.webp");
+            assert.deepEqual(client.screenshots, ["store/screenshots/01.webp"]);
             assert.deepEqual(client.network_origins, manifest.networkOrigins);
             for (const [path, expected] of [
                 ["manifest.json", manifestBytes],

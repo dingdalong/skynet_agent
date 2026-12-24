@@ -75,6 +75,7 @@ public final class HostCore {
     private var catalogAssetInflight: [String: [(Result<(Data, String), Error>) -> Void]] = [:]
     private var catalogAssetActive = 0
     private var catalogAssetWaiters: [() -> Void] = []
+    private var catalogAssetEpoch: UInt64 = 0
     private var stagedUploads: [String: StagedUpload] = [:]
     private var suspended = false
     private var suspendedApps: [String] = []
@@ -332,6 +333,7 @@ public final class HostCore {
                 waiter.cancel()
             }
         }
+        catalogAssetEpoch &+= 1
         catalogAssetCache.removeAll()
         catalogAssetOrder.removeAll()
         let droppedAssets = catalogAssetInflight
@@ -592,14 +594,16 @@ public final class HostCore {
             }
             self.catalogAssetInflight[cacheKey] = [completion]
             let startGeneration = self.gateway.generation
+            let downloadEpoch = self.catalogAssetEpoch
             let startDownload = { [weak self] in
-                guard let self else { return }
+                guard let self, self.catalogAssetEpoch == downloadEpoch else { return }
                 var buffer = Data()
                 var expectedSize: Int?
                 let chunkSize = ClientPackageDownload.chunkSize
                 let maxBase64Len = ((chunkSize + 2) / 3) * 4
 
                 func finishDownload(_ result: Result<(Data, String), Error>) {
+                    guard self.catalogAssetEpoch == downloadEpoch else { return }
                     if self.catalogAssetActive > 0 {
                         self.catalogAssetActive -= 1
                     }
@@ -625,6 +629,7 @@ public final class HostCore {
                 }
 
                 func readChunk(offset: Int) {
+                    guard self.catalogAssetEpoch == downloadEpoch else { return }
                     guard self.account === currentAccount, self.gateway.generation == startGeneration else {
                         finishDownload(.failure(failure("lease", "账号会话已结束")))
                         return
@@ -639,6 +644,7 @@ public final class HostCore {
                             "max_bytes": chunkSize,
                         ]
                     ) { result in
+                        guard self.catalogAssetEpoch == downloadEpoch else { return }
                         guard self.account === currentAccount,
                             self.gateway.generation == startGeneration
                         else {

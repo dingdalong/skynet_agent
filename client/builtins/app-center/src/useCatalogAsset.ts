@@ -18,11 +18,11 @@ function cacheKeyOf(appId: string, digest: string, path: string): string {
     return `${appId}:${digest}:${path}`;
 }
 
-function evictCacheIfNeeded() {
+function evictCacheIfNeeded(protectedKey?: string) {
     if (assetCache.size <= MAX_CACHE_ENTRIES) return;
     for (const [key, entry] of assetCache.entries()) {
         if (assetCache.size <= MAX_CACHE_ENTRIES) break;
-        if (entry.refs > 0) continue;
+        if (key === protectedKey || entry.refs > 0) continue;
         assetCache.delete(key);
         if (entry.isBlob) {
             URL.revokeObjectURL(entry.url);
@@ -87,7 +87,7 @@ async function fetchCatalogAsset(
                     isBlob: resolved.isBlob,
                     refs: 0,
                 });
-                evictCacheIfNeeded();
+                evictCacheIfNeeded(key);
                 return resolved;
             })
             .finally(() => {

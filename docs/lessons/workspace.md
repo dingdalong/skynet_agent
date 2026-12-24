@@ -97,3 +97,11 @@ Verified · Seen: 1× (2026-12-07)
 `usePanGesture` 会将 `pan-x` 与容器内联的 `pan-y` 求交为 `none`，导致触屏设备无法纵向滚动列表。在列表滚动模式下应条件卸载该手势附着，并在触屏视图验证纵向滚动。 [Workspace.tsx](../../client/packages/workspace/src/Workspace.tsx)
 
 Verified · Seen: 1× (2026-12-07)
+
+<a id="l-168"></a>
+
+### L-168 Astryx `AspectRatio` 内避免带 `onClick` 的 `Thumbnail` 及 `Carousel` 百分比宽度
+
+带 `onClick` 的 `<Thumbnail>` 会在外层包一层无高度约束的按压包裹节点，且 `<Carousel>` 的弹性子项内若使用含 `%` 的宽度（如 `min(30rem, 100%)`），在 WebKit 与 Chromium 下都会导致内部 `<AspectRatio>` 塌缩为 `0×0`（SSR 与静态单测不可见）。交互式展示图卡片应以 `<ClickableCard width="100%">` 包裹 `<AspectRatio>` 与纯展示 `<Thumbnail>`；单图直出、多图放进 `<Carousel>` 时只使用确定单位（`rem`/`vw`），并在真实渲染界面核对可见尺寸。 [AppCenterViews.tsx](../../client/builtins/app-center/src/AppCenterViews.tsx)
+
+Verified · Seen: 1× (2026-12-25)

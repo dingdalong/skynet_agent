@@ -175,87 +175,116 @@ export function StoreScreenshotGallery({
 
     if (!screenshots.length || !digest) return null;
 
-    const cardWidth =
-        items.length === 1
-            ? wide
-                ? "min(30rem, 100%)"
-                : "100%"
-            : wide
-              ? "min(23rem, 80vw)"
-              : "min(18.5rem, 82vw)";
+    const slideWidth = wide ? "min(23rem, 72vw)" : "min(18.5rem, 82vw)";
+
+    const renderScreenshotCard = (
+        entry: (typeof items)[number],
+        idx: number,
+    ) => {
+        if (entry.url) {
+            return (
+                <VStack
+                    data-macos-group="true"
+                    width="100%"
+                    style={{ overflow: "hidden" }}
+                >
+                    <ClickableCard
+                        label={`放大查看 ${appName} 展示图 ${idx + 1}`}
+                        padding={0}
+                        elevation="none"
+                        variant="transparent"
+                        width="100%"
+                        onClick={() => setLightboxPath(entry.path)}
+                    >
+                        <AspectRatio ratio={16 / 10}>
+                            <Thumbnail
+                                src={entry.url}
+                                alt={`${appName} 展示图 ${idx + 1}`}
+                                className="app-center-screenshot-thumb"
+                            />
+                        </AspectRatio>
+                    </ClickableCard>
+                </VStack>
+            );
+        }
+        return (
+            <Card
+                padding={0}
+                elevation="none"
+                width="100%"
+                style={{ overflow: "hidden" }}
+            >
+                <VStack width="100%">
+                    <AspectRatio ratio={16 / 10}>
+                        {entry.error ? (
+                            <Section
+                                variant="muted"
+                                width="100%"
+                                height="100%"
+                                padding={3}
+                            >
+                                <Center axis="both" height="100%">
+                                    <VStack align="center" gap={2}>
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            截图加载失败
+                                        </Text>
+                                        <Button
+                                            label="重试"
+                                            size="sm"
+                                            variant="secondary"
+                                            onClick={() => retry(entry.path)}
+                                        />
+                                    </VStack>
+                                </Center>
+                            </Section>
+                        ) : (
+                            <Skeleton
+                                width="100%"
+                                height="100%"
+                                radius={0}
+                                index={idx}
+                            />
+                        )}
+                    </AspectRatio>
+                </VStack>
+            </Card>
+        );
+    };
 
     return (
         <VStack gap={2} width="100%" data-screenshot-gallery={appId}>
-            <Carousel
-                gap={3}
-                padding={0}
-                hasSnap
-                hasButtons={wide && items.length > 1}
-                hasEdgeFade={false}
-                aria-label={`${appName} 展示图画廊`}
-            >
-                {items.map((entry, idx) => (
-                    <VStack
-                        key={entry.path}
-                        width={cardWidth}
-                        style={{ flexShrink: 0 }}
-                        data-screenshot-item={entry.path}
-                    >
-                        <Card
-                            padding={0}
-                            elevation="none"
-                            style={{ overflow: "hidden", width: "100%" }}
+            {items.length === 1 ? (
+                <VStack
+                    width="100%"
+                    maxWidth={wide ? "30rem" : "100%"}
+                    data-screenshot-item={items[0].path}
+                >
+                    {renderScreenshotCard(items[0], 0)}
+                </VStack>
+            ) : (
+                <Carousel
+                    gap={3}
+                    padding={0}
+                    hasSnap
+                    hasButtons={wide}
+                    hasEdgeFade={false}
+                    aria-label={`${appName} 展示图画廊`}
+                >
+                    {items.map((entry, idx) => (
+                        <VStack
+                            key={entry.path}
+                            width={slideWidth}
+                            style={{ flexShrink: 0 }}
+                            data-screenshot-item={entry.path}
                         >
-                            <AspectRatio ratio={16 / 10}>
-                                {entry.url ? (
-                                    <Thumbnail
-                                        src={entry.url}
-                                        alt={`${appName} 展示图 ${idx + 1}`}
-                                        label={`放大查看 ${appName} 展示图 ${idx + 1}`}
-                                        onClick={() =>
-                                            setLightboxPath(entry.path)
-                                        }
-                                        className="app-center-screenshot-thumb"
-                                    />
-                                ) : entry.error ? (
-                                    <Section
-                                        variant="muted"
-                                        width="100%"
-                                        height="100%"
-                                        padding={3}
-                                    >
-                                        <Center axis="both" height="100%">
-                                            <VStack align="center" gap={2}>
-                                                <Text
-                                                    type="supporting"
-                                                    color="secondary"
-                                                >
-                                                    截图加载失败
-                                                </Text>
-                                                <Button
-                                                    label="重试"
-                                                    size="sm"
-                                                    variant="secondary"
-                                                    onClick={() =>
-                                                        retry(entry.path)
-                                                    }
-                                                />
-                                            </VStack>
-                                        </Center>
-                                    </Section>
-                                ) : (
-                                    <Skeleton
-                                        width="100%"
-                                        height="100%"
-                                        radius={0}
-                                        index={idx}
-                                    />
-                                )}
-                            </AspectRatio>
-                        </Card>
-                    </VStack>
-                ))}
-            </Carousel>
+                            {renderScreenshotCard(entry, idx)}
+                        </VStack>
+                    ))}
+                </Carousel>
+            )}
             {loadedMedia.length > 0 && (
                 <>
                     <Text type="supporting" color="secondary">

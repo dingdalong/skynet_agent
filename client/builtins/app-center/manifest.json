@@ -4,7 +4,7 @@
   "stateVersion": 1,
   "id": "app-center",
   "name": "应用中心",
-  "version": "2.6.7",
+  "version": "2.7.0",
   "description": "发现、获取和管理应用。",
   "store": {
     "category": "utilities",
