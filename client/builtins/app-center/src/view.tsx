@@ -334,7 +334,10 @@ function AppCenter() {
                 const row = Array.from(
                     scope.querySelectorAll<HTMLElement>("[data-installed-app]"),
                 ).find((el) => el.dataset.installedApp === returnId);
-                const trigger = row?.querySelector<HTMLElement>("button");
+                const trigger =
+                    row?.querySelector<HTMLElement>(
+                        "button[data-app-more-trigger]",
+                    ) ?? row?.querySelector<HTMLElement>("button");
                 trigger?.focus({ preventScroll: true });
                 return;
             }

@@ -1334,7 +1334,9 @@ describe("app-center presentation helpers", () => {
         expect(installedHtml).toContain('data-macos-group="true"');
         expect(installedHtml).toContain('data-macos-section-label="true"');
         expect(installedHtml).toContain('data-app-icon-tile="artwork"');
+        expect(installedHtml).toContain('data-app-more-trigger=""');
         expect(installedHtml).toContain("运行异常");
+        expect(viewSource).toContain("button[data-app-more-trigger]");
 
         const appDetailHtml = renderToStaticMarkup(
             createElement(AppPage, {

@@ -111,6 +111,7 @@ export function AppMoreMenu({
             renderTrigger={(props) => (
                 <IconButton
                     {...props}
+                    data-app-more-trigger=""
                     label={label}
                     size="sm"
                     variant="ghost"

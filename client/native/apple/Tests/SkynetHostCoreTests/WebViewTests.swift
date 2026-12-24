@@ -3384,6 +3384,356 @@ final class WebViewTests: XCTestCase {
             )
         }
     }
+
+    func testAppCenterInstalledLongListMoreTriggerFocusAndReturn() async throws {
+        _ = NSApplication.shared
+        let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let client = native.deletingLastPathComponent()
+        let dataRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "skynet-appcenter-installed-focus-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dataRoot) }
+        let catalog = try AppCatalog(
+            root: dataRoot, builtins: client.appendingPathComponent("dist/builtins"))
+        let appCenterEntry = try XCTUnwrap(catalog.entries["app-center"])
+
+        final class InstalledLongListBridge: NSObject, WKScriptMessageHandler {
+            weak var web: WKWebView?
+            var openedApps: [String] = []
+            func makeSnapshot() -> [String: Any] {
+                var apps: [[String: Any]] = [
+                    [
+                        "id": "agent", "name": "Agent", "version": "1.13.10", "source": "builtin",
+                        "size": 2_516_582, "permissions": ["gateway", "user.identity"],
+                        "networkOrigins": [], "status": "running", "pid": 1001, "actions": [:],
+                    ],
+                    [
+                        "id": "app-center", "name": "应用中心", "version": "2.6.7", "source": "builtin",
+                        "size": 1_684_275, "permissions": ["user.identity", "host.apps"],
+                        "networkOrigins": [], "status": "running", "pid": 1002, "actions": [:],
+                    ],
+                    [
+                        "id": "settings", "name": "设置", "version": "1.5.5", "source": "builtin",
+                        "size": 1_245_184, "permissions": ["host.preferences", "user.identity"],
+                        "networkOrigins": [], "status": "running", "pid": 1003, "actions": [:],
+                    ],
+                ]
+                for idx in 1...27 {
+                    let padded = String(format: "%02d", idx)
+                    apps.append([
+                        "id": "inst-\(padded)",
+                        "name": "扩展应用 \(padded)",
+                        "version": "1.0.\(idx)",
+                        "description": "用于验证已安装长列表分页、搜索词、滚动与更多操作按钮焦点恢复 \(padded)。",
+                        "source": "catalog",
+                        "distributor": "http://127.0.0.1:18787",
+                        "digest": "digest-inst-\(padded)",
+                        "size": 524_288 + idx * 1024,
+                        "permissions": ["gateway"],
+                        "networkOrigins": [],
+                        "status": "stopped",
+                        "pid": 0,
+                        "actions": [:],
+                    ])
+                }
+                return [
+                    "appId": "app-center",
+                    "generation": 1,
+                    "revision": 2,
+                    "systemRole": "user",
+                    "user": [
+                        "userId": "u-inst", "username": "inst-user", "url": "http://127.0.0.1:18787",
+                    ],
+                    "preferences": [
+                        "appearance": "light",
+                        "wallpaper": "forest",
+                        "reduceMotion": false,
+                        "glassIntensity": 35,
+                    ],
+                    "capabilities": [
+                        "platform": "macos",
+                        "splitView": true,
+                        "installApplications": true,
+                        "runtimeIsolation": "process",
+                    ],
+                    "state": ["revision": 1],
+                    "apps": apps,
+                ]
+            }
+            func emit(_ payload: [String: Any]) {
+                guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                    let json = String(data: data, encoding: .utf8)
+                else { return }
+                web?.evaluateJavaScript(
+                    "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
+            }
+            func userContentController(
+                _ controller: WKUserContentController, didReceive message: WKScriptMessage
+            ) {
+                guard let body = message.body as? [String: Any],
+                    let kind = body["kind"] as? String,
+                    let reqId = body["requestId"] as? String
+                else { return }
+                switch kind {
+                case "snapshot":
+                    emit(["kind": "reply", "requestId": reqId, "value": makeSnapshot()])
+                case "app-center.list":
+                    emit([
+                        "kind": "reply",
+                        "requestId": reqId,
+                        "value": ["administrator": false, "catalog": [], "services": []],
+                    ])
+                case "app.open":
+                    if let payload = body["payload"] as? [String: Any],
+                        let appId = payload["appId"] as? String
+                    {
+                        openedApps.append(appId)
+                    }
+                    emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                default:
+                    emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                }
+            }
+        }
+
+        let bridge = InstalledLongListBridge()
+        let snapData = try JSONSerialization.data(withJSONObject: bridge.makeSnapshot())
+        let snapJSON = try XCTUnwrap(String(data: snapData, encoding: .utf8))
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.setURLSchemeHandler(AppAssets(entry: appCenterEntry), forURLScheme: "skynet-app")
+        config.userContentController.add(bridge, name: "skynet")
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: """
+                    window.__skynetPresentationId = 'p-installed-focus';
+                    window.__skynetInitialSnapshot = \(snapJSON);
+                    window.__skynetTransport = {
+                        postMessage(payload) { window.webkit.messageHandlers.skynet.postMessage(payload); }
+                    };
+                    (() => {
+                        const root = document.documentElement;
+                        root.dataset.astryxTheme = 'neutral';
+                        root.dataset.theme = 'light';
+                        root.dataset.reduceMotion = 'false';
+                        root.dataset.reduceTransparency = 'false';
+                    })();
+                    """,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 756), configuration: config)
+        bridge.web = web
+        defer {
+            config.userContentController.removeScriptMessageHandler(forName: "skynet")
+            web.stopLoading()
+        }
+        web.load(URLRequest(url: URL(string: "skynet-app://app-center/ui/index.html")!))
+
+        func waitJS(_ expr: String, description: String) async throws {
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                description: description,
+                diagnostics: {
+                    (try? await web.evaluateJavaScript(
+                        """
+                        JSON.stringify({
+                            h1: document.querySelector('h1')?.textContent ?? null,
+                            detail: document.querySelector('[data-app-detail]')?.getAttribute('data-app-detail-id') ?? null,
+                            dialogOpen: document.querySelector('dialog[open]') !== null,
+                            installedCount: document.querySelectorAll('[data-installed-app]').length,
+                            search: document.querySelector('input[type="search"]')?.value ?? null,
+                            activeTag: document.activeElement?.tagName ?? null,
+                            activeLabel: document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent?.trim()?.slice(0, 30) ?? null,
+                            activeIsMore: document.activeElement?.hasAttribute('data-app-more-trigger') ?? false,
+                            activeApp: document.activeElement?.closest('[data-installed-app]')?.dataset.installedApp ?? null,
+                            scrollTop: document.querySelector('[data-app-center-content]')?.parentElement?.scrollTop ?? -1
+                        })
+                        """
+                    )) as? String ?? ""
+                },
+                condition: {
+                    (try? await web.evaluateJavaScript(expr)) as? Bool == true
+                }
+            )
+        }
+
+        let targetId = "inst-26"
+        try await waitJS(
+            "document.querySelector('nav[aria-label=\"应用中心导航\"]') !== null",
+            description: "App Center loaded"
+        )
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.trim().startsWith('已安装'))?.click()"
+        )
+        try await waitJS(
+            "document.querySelectorAll('[data-installed-app]').length === 24",
+            description: "Installed page initially shows 24 paginated items"
+        )
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('显示更多'))?.click()"
+        )
+        try await waitJS(
+            "document.querySelectorAll('[data-installed-app]').length === 30",
+            description: "Installed page expanded to all 30 items"
+        )
+
+        func openTargetViaMoreMenu() async throws -> Double {
+            let scrollBefore =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const row = document.querySelector('[data-installed-app="\(targetId)"]');
+                        row?.scrollIntoView({ block: 'center', behavior: 'instant' });
+                        const scroller = document.querySelector('[data-app-center-content]')?.parentElement;
+                        const top = scroller ? scroller.scrollTop : 0;
+                        row?.querySelector('button[data-app-more-trigger]')?.click();
+                        return top;
+                    })()
+                    """) as? Double ?? 0
+            try await waitJS(
+                "Array.from(document.querySelectorAll('[role=menuitem]')).some(item => item.textContent.trim() === '查看详情' && item.getClientRects().length > 0)",
+                description: "More menu opened with visible 查看详情"
+            )
+            _ = try await web.evaluateJavaScript(
+                "Array.from(document.querySelectorAll('[role=menuitem]')).find(item => item.textContent.trim() === '查看详情' && item.getClientRects().length > 0)?.click()"
+            )
+            try await waitJS(
+                "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"\(targetId)\"]') !== null && document.activeElement?.textContent?.trim() === '返回已安装'",
+                description: "Opened installed detail with initial focus on 返回已安装"
+            )
+            return scrollBefore
+        }
+
+        // Path 1: Return via "返回已安装" button -> pagination (30), scrollTop (> 200), and focus on exact more-trigger button (NOT 打开).
+        let scrollPath1 = try await openTargetViaMoreMenu()
+        XCTAssertGreaterThan(scrollPath1, 200)
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '返回已安装')?.click()"
+        )
+        try await waitJS(
+            """
+            document.querySelector('[data-app-detail]') === null
+                && document.querySelectorAll('[data-installed-app]').length === 30
+                && document.activeElement?.hasAttribute('data-app-more-trigger') === true
+                && document.activeElement?.closest('[data-installed-app]')?.dataset.installedApp === '\(targetId)'
+            """,
+            description: "Path 1 (back button) restored 30 items and focus on more-trigger button"
+        )
+        let restoredScroll1 =
+            try await web.evaluateJavaScript(
+                "document.querySelector('[data-app-center-content]')?.parentElement?.scrollTop ?? -1")
+            as? Double ?? -1
+        XCTAssertEqual(restoredScroll1, scrollPath1, accuracy: 2.0)
+
+        // Activating the focused element via keyboard opens the more menu instead of launching the app.
+        _ = try await web.evaluateJavaScript(
+            "document.activeElement.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }))"
+        )
+        try await waitJS(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).some(item => item.textContent.trim() === '查看详情' && item.getClientRects().length > 0)",
+            description: "Activating restored focus opens more menu instead of launching app"
+        )
+        XCTAssertTrue(bridge.openedApps.isEmpty, "Activating restored focus must not trigger app.open")
+        // Close the reopened menu by selecting 查看详情 to enter Path 2 cleanly.
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).find(item => item.textContent.trim() === '查看详情' && item.getClientRects().length > 0)?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"\(targetId)\"]') !== null && document.activeElement?.textContent?.trim() === '返回已安装'",
+            description: "Path 2 entered detail from restored more-trigger menu"
+        )
+
+        // Path 2: Return via wide SideNav "已安装" -> pagination (30), scrollTop, and focus on more-trigger button.
+        let scrollPath2 = restoredScroll1
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('nav[aria-label=\"应用中心导航\"] button')).find(b => b.textContent.trim().startsWith('已安装'))?.click()"
+        )
+        try await waitJS(
+            """
+            document.querySelector('[data-app-detail]') === null
+                && document.querySelectorAll('[data-installed-app]').length === 30
+                && document.activeElement?.hasAttribute('data-app-more-trigger') === true
+                && document.activeElement?.closest('[data-installed-app]')?.dataset.installedApp === '\(targetId)'
+            """,
+            description: "Path 2 (wide sidebar) restored 30 items and focus on more-trigger button"
+        )
+        let restoredScroll2 =
+            try await web.evaluateJavaScript(
+                "document.querySelector('[data-app-center-content]')?.parentElement?.scrollTop ?? -1")
+            as? Double ?? -1
+        XCTAssertEqual(restoredScroll2, scrollPath2, accuracy: 2.0)
+
+        // Path 3: Narrow 375px Drawer return -> waits for modal close, restores 30 items, scrollTop, and more-trigger focus.
+        web.setFrameSize(NSSize(width: 375, height: 640))
+        try await waitJS(
+            "innerWidth <= 400 && document.querySelector('nav[aria-label=\"应用中心导航\"]:not(dialog *)') === null",
+            description: "Switched to 375px narrow Drawer layout"
+        )
+        let scrollPath3 = try await openTargetViaMoreMenu()
+        XCTAssertGreaterThan(scrollPath3, 200)
+        _ = try await web.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('skynet:toolbar', { detail: { id: 'sidebar', presentationId: 'p-installed-focus' } }))"
+        )
+        try await waitJS(
+            "document.querySelector('dialog[open]') !== null", description: "Narrow Drawer opened")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('dialog[open] nav[aria-label=\"应用中心导航\"] button')).find(b => b.textContent.trim().startsWith('已安装'))?.click()"
+        )
+        try await waitJS(
+            """
+            document.querySelector('dialog[open]') === null
+                && document.querySelector('[data-app-detail]') === null
+                && document.querySelectorAll('[data-installed-app]').length === 30
+                && document.activeElement?.hasAttribute('data-app-more-trigger') === true
+                && document.activeElement?.closest('[data-installed-app]')?.dataset.installedApp === '\(targetId)'
+            """,
+            description:
+                "Path 3 (narrow Drawer) restored 30 items, scrollTop, and focus on more-trigger button"
+        )
+        let restoredScroll3 =
+            try await web.evaluateJavaScript(
+                "document.querySelector('[data-app-center-content]')?.parentElement?.scrollTop ?? -1")
+            as? Double ?? -1
+        XCTAssertEqual(restoredScroll3, scrollPath3, accuracy: 2.0)
+
+        // Path 4: Search query preserved alongside more-trigger focus restoration across narrow Drawer return.
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const input = document.querySelector('input[type="search"]');
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '扩展应用 2');
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            })()
+            """
+        )
+        try await waitJS(
+            "document.querySelectorAll('[data-installed-app]').length === 10",
+            description: "Search filtered Installed list to 10 items (02, 12, 20..27)"
+        )
+        _ = try await openTargetViaMoreMenu()
+        _ = try await web.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('skynet:toolbar', { detail: { id: 'sidebar', presentationId: 'p-installed-focus' } }))"
+        )
+        try await waitJS(
+            "document.querySelector('dialog[open]') !== null",
+            description: "Drawer reopened with active search")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('dialog[open] nav[aria-label=\"应用中心导航\"] button')).find(b => b.textContent.trim().startsWith('已安装'))?.click()"
+        )
+        try await waitJS(
+            """
+            document.querySelector('dialog[open]') === null
+                && document.querySelector('input[type="search"]')?.value === '扩展应用 2'
+                && document.querySelectorAll('[data-installed-app]').length === 10
+                && document.activeElement?.hasAttribute('data-app-more-trigger') === true
+                && document.activeElement?.closest('[data-installed-app]')?.dataset.installedApp === '\(targetId)'
+            """,
+            description: "Narrow Drawer return preserved search query, filtered list, and more-trigger focus"
+        )
+    }
 }
 
 @MainActor
