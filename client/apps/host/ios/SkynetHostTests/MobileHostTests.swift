@@ -2127,12 +2127,12 @@ final class MobileHostTests: XCTestCase {
             "Composer placeholder must stay single-line and never collide with footerActions on narrow iOS screens"
         )
 
-        // Open touch model menu (adaptive sheet/popover) -> verify clean open/close without overflow
+        // Open touch model popover (adaptive sheet/popover) -> verify clean open/close without overflow
         _ = try await web.evaluateJavaScript(
             "document.querySelector('button[aria-label=\"选择模型\"]')?.click()")
         try await waitForWeb(
             web,
-            "document.querySelector('dialog[open]') !== null || Array.from(document.querySelectorAll('[role=menuitem]')).some(i => i.getClientRects().length > 0)"
+            "document.querySelector('dialog[open]') !== null || document.querySelector('[data-agent-model-popover]') !== null"
         )
         let menuOverflow =
             try await web.evaluateJavaScript(

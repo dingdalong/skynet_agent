@@ -103,7 +103,8 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         .getByRole("button", { name: "选择模型", exact: true })
         .click();
     await userAgent
-        .getByRole("menuitem", { name: "暂无可用模型", exact: true })
+        .locator('[data-agent-model-list="true"]')
+        .getByText("暂无可用模型", { exact: true })
         .waitFor();
     const refresh = userAgent.getByRole("button", {
         name: "刷新模型",
@@ -152,7 +153,7 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         (model) => model.id === provider.default_model_id,
     );
     await userAgent
-        .getByRole("menuitem", { name: chosen.name, exact: false })
+        .locator(`[data-agent-model-option="${chosen.id}"]`)
         .first()
         .waitFor();
     await userPage.screenshot({ path: artifacts + "/first-run-refresh.png" });

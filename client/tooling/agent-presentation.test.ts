@@ -2,6 +2,10 @@ import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
+import {
+    ContextUsageRing,
+    ModelControl,
+} from "../builtins/agent/src/ModelControl";
 import { QuestionCard } from "../builtins/agent/src/QuestionCard";
 import { WelcomeView } from "../builtins/agent/src/WelcomeView";
 import {
@@ -1409,6 +1413,168 @@ describe("agent UI presentation helpers", () => {
         expect(overflow.isWarning).toBe(true);
         expect(overflow.percent).toBe(115);
         expect(overflow.ringPercent).toBe(100);
+
+        const grayRingHtml = renderToStaticMarkup(
+            createElement(ContextUsageRing, {
+                state: { defaultContextWindow: 128000 },
+                session: {
+                    context_tokens: 30000,
+                    context_compaction_tokens: 100000,
+                    context_window: 128000,
+                },
+            }),
+        );
+        expect(grayRingHtml).toContain('role="meter"');
+        expect(grayRingHtml).toContain('aria-valuenow="30"');
+        expect(grayRingHtml).toContain('data-agent-context-ring="true"');
+        expect(grayRingHtml).not.toContain('data-warning="true"');
+
+        const warnRingHtml = renderToStaticMarkup(
+            createElement(ContextUsageRing, {
+                state: { defaultContextWindow: 128000 },
+                session: {
+                    context_tokens: 85000,
+                    context_compaction_tokens: 100000,
+                    context_window: 128000,
+                },
+            }),
+        );
+        expect(warnRingHtml).toContain('aria-valuenow="85"');
+        expect(warnRingHtml).toContain('data-warning="true"');
+
+        const modelControlHtml = renderToStaticMarkup(
+            createElement(ModelControl, {
+                state: {
+                    version: 1,
+                    sequence: 1,
+                    configuration: {
+                        url: "http://127.0.0.1:18787",
+                        username: "alice",
+                        userId: "u1",
+                        enabled: true,
+                    },
+                    connection: {
+                        status: "online",
+                        epoch: 1,
+                        gatewayOnline: true,
+                        pending: {},
+                    },
+                    sessions: {},
+                    models: [
+                        {
+                            id: "gpt-6.3",
+                            name: "GPT-6.3 Astra",
+                            image_input: true,
+                            context_window: 200000,
+                            reasoning_efforts: [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max",
+                            ],
+                        },
+                        {
+                            id: "plain",
+                            name: "Legacy Chat",
+                            image_input: false,
+                            context_window: 64000,
+                            reasoning_efforts: [],
+                        },
+                    ],
+                    defaultModelId: "gpt-6.3",
+                    defaultReasoningEffort: "high",
+                    defaultContextWindow: 128000,
+                    maxMessageLength: 20000,
+                    selectedId: "",
+                    drafts: { "": "" },
+                    draftVersion: 1,
+                    buffered: [],
+                    syncing: false,
+                    error: "",
+                    notice: "",
+                    projects: [],
+                    projectPreferences: {},
+                    cloudStorage: {
+                        usage: null,
+                        policy: null,
+                        usageError: "",
+                        adminError: "",
+                        notice: "",
+                    },
+                    modelProvider: {
+                        settings: null,
+                        error: "",
+                        notice: "",
+                    },
+                },
+                send: () => Promise.resolve(),
+            }),
+        );
+        expect(modelControlHtml).toContain('data-agent-model-trigger="true"');
+        expect(modelControlHtml).toContain("GPT-6.3 Astra");
+        expect(modelControlHtml).toContain('data-agent-model-effort="true"');
+        expect(modelControlHtml).toContain(">高<");
+        expect(modelControlHtml).toContain('data-agent-context-ring="true"');
+
+        const plainModelHtml = renderToStaticMarkup(
+            createElement(ModelControl, {
+                state: {
+                    version: 1,
+                    sequence: 1,
+                    configuration: {
+                        url: "http://127.0.0.1:18787",
+                        username: "alice",
+                        userId: "u1",
+                        enabled: true,
+                    },
+                    connection: {
+                        status: "online",
+                        epoch: 1,
+                        gatewayOnline: true,
+                        pending: {},
+                    },
+                    sessions: {},
+                    models: [
+                        {
+                            id: "plain",
+                            name: "Legacy Chat",
+                            image_input: false,
+                            context_window: 64000,
+                            reasoning_efforts: [],
+                        },
+                    ],
+                    defaultModelId: "plain",
+                    defaultReasoningEffort: "",
+                    defaultContextWindow: 128000,
+                    maxMessageLength: 20000,
+                    selectedId: "",
+                    drafts: { "": "" },
+                    draftVersion: 1,
+                    buffered: [],
+                    syncing: false,
+                    error: "",
+                    notice: "",
+                    projects: [],
+                    projectPreferences: {},
+                    cloudStorage: {
+                        usage: null,
+                        policy: null,
+                        usageError: "",
+                        adminError: "",
+                        notice: "",
+                    },
+                    modelProvider: {
+                        settings: null,
+                        error: "",
+                        notice: "",
+                    },
+                },
+                send: () => Promise.resolve(),
+            }),
+        );
+        expect(plainModelHtml).toContain("Legacy Chat");
+        expect(plainModelHtml).not.toContain('data-agent-model-effort="true"');
     });
 
     it("truncates emoji lines safely, middle-truncates deep paths keeping filename, and validates rename byte limits", () => {
@@ -2266,6 +2432,10 @@ describe("agent UI presentation helpers", () => {
         expect(fullCss).toContain('[data-agent-question-error="true"]');
         expect(fullCss).toContain('[data-agent-steer-item="true"]');
         expect(fullCss).toContain('[data-agent-running-filter="true"]');
+        expect(fullCss).toContain('[data-agent-context-ring="true"]');
+        expect(fullCss).toContain('[data-agent-model-trigger="true"]');
+        expect(fullCss).toContain('[data-agent-model-switch="true"]');
+        expect(fullCss).toContain(".agent-effort-slider .astryx-slider-track");
         expect(fullCss).toContain('#agent-message > [aria-hidden="true"]');
         expect(fullCss).toContain(
             '[data-agent-files-group="true"] .astryx-table-scroll-wrapper',

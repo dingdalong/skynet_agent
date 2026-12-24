@@ -15,7 +15,6 @@ import {
     ChatComposerInput,
     ChatComposerDrawer,
     ChatSendButton,
-    DropdownMenu,
     FileInput,
     HStack,
     Icon,
@@ -29,8 +28,6 @@ import {
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
-    ArrowPathIcon,
-    CpuChipIcon,
     DocumentTextIcon,
     ExclamationTriangleIcon,
     FolderOpenIcon,
@@ -39,6 +36,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { http } from "@skynet/app-sdk";
 import { useImeCompositionGuard } from "./AgentSurface";
+import { ModelControl } from "./ModelControl";
 import { ProjectPicker } from "./ProjectPicker";
 import {
     MAX_ATTACHMENT_IMAGE_BYTES,
@@ -243,14 +241,15 @@ export function Composer({
     const waitingQuestion = active && Boolean(currentQuestion);
     const queuedSteers = pendingSteers(session);
     const steerLimitReached = queuedSteers.length >= MAX_PENDING_STEERS;
-    const pending = Object.values(state.connection.pending).filter(
-        (item) => item.target === state.selectedId,
-    );
     const cancelling =
         (active && stoppingRun === session.session.run_id) ||
         isCancellingRun(state, state.selectedId);
-    const changingModel = pending.find(
-        (item) => item.name === "AgentSessionModelSetReq",
+    const changingModel = Object.values(state.connection.pending).find(
+        (item) =>
+            session
+                ? item.name === "AgentSessionModelSetReq" &&
+                  item.target === state.selectedId
+                : item.name === "AgentPreferenceSetReq",
     );
     const online = state.connection.status === "online";
     const coarsePointer = useMediaQuery("(pointer: coarse)");
@@ -423,14 +422,6 @@ export function Composer({
                                             message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                                         }
                                       : undefined;
-
-    const modelDisabledMessage = session?.read_only
-        ? "只读会话不可切换模型"
-        : !online
-          ? "未连接时无法切换模型"
-          : changingModel
-            ? "正在切换模型…"
-            : undefined;
 
     async function removeDraftAttachment(localId: string) {
         removedIdsRef.current.add(localId);
@@ -1086,139 +1077,36 @@ export function Composer({
                                 isDisabled={attachDisabled}
                             />
                         </Popover>
-                        <DropdownMenu
-                            presentation="adaptive"
-                            placement="above"
-                            button={{
-                                // 手机底部面板以此为标题；当前模型由按钮文字和菜单勾选标出。
-                                label: "选择模型",
-                                children:
-                                    currentModel?.name ??
-                                    (state.models.length
-                                        ? "请选择模型"
-                                        : "等待模型"),
-                                icon: (
-                                    <Icon
-                                        icon={CpuChipIcon}
-                                        size="sm"
-                                        color="secondary"
-                                    />
-                                ),
-                                endContent: (
-                                    <Icon
-                                        icon="chevronDown"
-                                        size="sm"
-                                        color="secondary"
-                                    />
-                                ),
-                                size: "sm",
-                                variant: "ghost",
-                                tooltip:
-                                    modelDisabledMessage ?? currentModel?.name,
-                                isLoading: !!changingModel,
-                                isDisabled:
-                                    !!session?.read_only ||
-                                    !!changingModel ||
-                                    !online,
-                            }}
-                            header={
-                                <HStack
-                                    gap={2}
-                                    hAlign="between"
-                                    vAlign="center"
-                                    paddingInline={3}
-                                    paddingBlock={1}
-                                >
-                                    <Text type="supporting" color="secondary">
-                                        模型
-                                    </Text>
-                                    <IconButton
-                                        label="刷新模型"
-                                        tooltip="刷新模型"
-                                        icon={
-                                            <Icon
-                                                icon={ArrowPathIcon}
-                                                size="sm"
-                                                className={
-                                                    state.syncing
-                                                        ? "skynet-spin"
-                                                        : undefined
-                                                }
-                                            />
-                                        }
-                                        size="sm"
-                                        variant="ghost"
-                                        isDisabled={state.syncing}
-                                        onClick={() =>
-                                            void send("models.refresh")
-                                        }
-                                    />
-                                </HStack>
-                            }
-                            items={
-                                state.models.length
-                                    ? state.models.map((model) => ({
-                                          id: model.id,
-                                          label: model.name,
-                                          description:
-                                              model.id !== model.name
-                                                  ? model.id
-                                                  : undefined,
-                                          endContent:
-                                              model.id === currentModelId ? (
-                                                  <Icon
-                                                      icon="check"
-                                                      size="sm"
-                                                      color="accent"
-                                                      label="当前模型"
-                                                  />
-                                              ) : undefined,
-                                          onClick: () => {
-                                              if (model.id !== currentModelId)
-                                                  void send("model.select", {
-                                                      id: model.id,
-                                                  });
-                                          },
-                                      }))
-                                    : [
-                                          {
-                                              label: "暂无可用模型",
-                                              isDisabled: true,
-                                          },
-                                      ]
-                            }
-                        />
+                        {active && cancelling ? (
+                            <Text
+                                type="supporting"
+                                color="secondary"
+                                role="status"
+                            >
+                                正在停止…
+                            </Text>
+                        ) : active ? (
+                            <Button
+                                label="发送插话"
+                                tooltip={
+                                    steerLimitReached
+                                        ? "排队插话已达上限"
+                                        : "当前步骤完成后注入任务（Enter 发送）"
+                                }
+                                size="sm"
+                                variant={canSend ? "primary" : "secondary"}
+                                isLoading={sending}
+                                isDisabled={!canSend}
+                                onClick={submit}
+                            />
+                        ) : null}
                     </HStack>
                 )
             }
             sendActions={
-                waitingQuestion ? undefined : active && cancelling ? (
-                    <Text type="supporting" color="secondary" role="status">
-                        正在停止…
-                    </Text>
-                ) : active ? (
-                    <Button
-                        label="发送插话"
-                        tooltip={
-                            steerLimitReached
-                                ? "排队插话已达上限"
-                                : "当前步骤完成后注入任务（Enter 发送）"
-                        }
-                        size="sm"
-                        variant={canSend ? "primary" : "secondary"}
-                        isLoading={sending}
-                        isDisabled={!canSend}
-                        onClick={submit}
-                    />
-                ) : wide &&
-                  !coarsePointer &&
-                  !missingProject &&
-                  !session?.read_only &&
-                  !session?.needs_workspace ? (
-                    <Text type="supporting" color="secondary">
-                        Enter 发送
-                    </Text>
-                ) : undefined
+                waitingQuestion ? undefined : (
+                    <ModelControl state={state} session={session} send={send} />
+                )
             }
             sendButton={
                 <ChatSendButton

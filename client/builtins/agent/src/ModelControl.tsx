@@ -1,0 +1,497 @@
+import {
+    useCallback,
+    useEffect,
+    useLayoutEffect,
+    useRef,
+    useState,
+    type CSSProperties,
+} from "react";
+import {
+    Button,
+    Center,
+    Divider,
+    HStack,
+    Icon,
+    IconButton,
+    List,
+    ListItem,
+    Popover,
+    ScrollableArea,
+    Slider,
+    Text,
+    Tooltip,
+    VStack,
+} from "@astryxdesign/core";
+import {
+    ArrowPathIcon,
+    ChevronLeftIcon,
+    ChevronRightIcon,
+} from "@heroicons/react/24/outline";
+import {
+    computeContextUsage,
+    modelReasoningEfforts,
+    resolveReasoningEffort,
+} from "@skynet/agent-client/selectors";
+import type {
+    AgentState,
+    ChatSession,
+    ModelOption,
+    ReasoningEffort,
+} from "@skynet/agent-client/types";
+import type { Send } from "./Composer";
+import {
+    formatContextUsageTooltip,
+    formatModelCapabilities,
+    formatReasoningEffort,
+} from "./format";
+
+interface ModelControlProps {
+    state: AgentState;
+    session?: ChatSession;
+    send: Send;
+}
+
+export function ContextUsageRing({
+    state,
+    session,
+    model,
+}: {
+    state: Pick<AgentState, "defaultContextWindow">;
+    session?: Pick<
+        ChatSession,
+        "context_tokens" | "context_compaction_tokens" | "context_window"
+    >;
+    model?: Pick<ModelOption, "context_window">;
+}) {
+    const usage = computeContextUsage(state, session, model);
+    const tooltipText = formatContextUsageTooltip(usage);
+    const ringDeg = Number(((usage.ringPercent / 100) * 360).toFixed(2));
+    return (
+        <Tooltip content={tooltipText} placement="above">
+            <Center
+                isInline
+                width={28}
+                height={28}
+                tabIndex={0}
+                role="meter"
+                aria-label="上下文占用比例"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={usage.percent}
+                aria-valuetext={tooltipText}
+                data-agent-context-ring="true"
+                data-warning={usage.isWarning ? "true" : undefined}
+                style={
+                    {
+                        "--context-usage-deg": `${ringDeg}deg`,
+                    } as CSSProperties
+                }
+            >
+                <Center
+                    data-agent-context-ring-graphic="true"
+                    width={18}
+                    height={18}
+                    aria-hidden="true"
+                >
+                    {null}
+                </Center>
+            </Center>
+        </Tooltip>
+    );
+}
+
+export function ModelControl({ state, session, send }: ModelControlProps) {
+    const online = state.connection.status === "online";
+    const pendingModelChange = Object.values(state.connection.pending).find(
+        (item) =>
+            session
+                ? item.name === "AgentSessionModelSetReq" &&
+                  item.target === state.selectedId
+                : item.name === "AgentPreferenceSetReq",
+    );
+    const currentModelId =
+        pendingModelChange?.text || session?.model_id || state.defaultModelId;
+    const currentModel = state.models.find(
+        (model) => model.id === currentModelId,
+    );
+    const supportedEfforts = modelReasoningEfforts(currentModel);
+    const committedEffort = resolveReasoningEffort(
+        currentModel,
+        pendingModelChange?.reasoningEffort ||
+            (session ? session.reasoning_effort : state.defaultReasoningEffort),
+    );
+    const isDisabled =
+        Boolean(session?.read_only) || Boolean(pendingModelChange) || !online;
+    const disabledMessage = session?.read_only
+        ? "只读会话不可切换模型"
+        : !online
+          ? "未连接时无法切换模型"
+          : pendingModelChange
+            ? "正在切换模型…"
+            : undefined;
+
+    const [open, setOpen] = useState(false);
+    const [view, setView] = useState<"effort" | "models">("effort");
+    const [draftEffort, setDraftEffort] = useState<ReasoningEffort | "">(
+        committedEffort,
+    );
+    const cancelledRef = useRef(false);
+
+    useLayoutEffect(() => {
+        setDraftEffort(committedEffort);
+    }, [committedEffort, currentModelId]);
+
+    useLayoutEffect(() => {
+        if (isDisabled && open) {
+            cancelledRef.current = true;
+            setOpen(false);
+            setDraftEffort(committedEffort);
+        }
+    }, [committedEffort, isDisabled, open]);
+
+    useEffect(() => {
+        return () => {
+            cancelledRef.current = true;
+        };
+    }, []);
+
+    const handleOpenChange = useCallback(
+        (nextOpen: boolean) => {
+            if (nextOpen) {
+                cancelledRef.current = false;
+                setDraftEffort(committedEffort);
+                setView(supportedEfforts.length > 0 ? "effort" : "models");
+                setOpen(true);
+            } else {
+                cancelledRef.current = true;
+                setOpen(false);
+                setDraftEffort(committedEffort);
+            }
+        },
+        [committedEffort, supportedEfforts.length],
+    );
+
+    const activeEffort =
+        draftEffort && supportedEfforts.includes(draftEffort)
+            ? draftEffort
+            : committedEffort;
+    const activeIndex = Math.max(
+        0,
+        activeEffort ? supportedEfforts.indexOf(activeEffort) : 0,
+    );
+    const displayEffortLabel = formatReasoningEffort(activeEffort);
+    const triggerEffortLabel = formatReasoningEffort(committedEffort);
+    const modelLabel =
+        currentModel?.name ?? (state.models.length ? "请选择模型" : "等待模型");
+
+    const handleSliderChange = useCallback(
+        (value: number | [number, number]) => {
+            const index = Array.isArray(value) ? value[0] : value;
+            const next = supportedEfforts[Math.round(index)];
+            if (next) {
+                cancelledRef.current = false;
+                setDraftEffort(next);
+            }
+        },
+        [supportedEfforts],
+    );
+
+    const handleSliderCommit = useCallback(
+        (value: number | [number, number]) => {
+            if (cancelledRef.current || isDisabled || !currentModel) return;
+            const index = Array.isArray(value) ? value[0] : value;
+            const next = supportedEfforts[Math.round(index)];
+            if (!next) return;
+            setDraftEffort(next);
+            if (next === committedEffort) return;
+            void send("model.select", {
+                id: currentModel.id,
+                reasoningEffort: next,
+            });
+        },
+        [committedEffort, currentModel, isDisabled, send, supportedEfforts],
+    );
+
+    const handlePickModel = useCallback(
+        (model: ModelOption) => {
+            const nextSupported = modelReasoningEfforts(model);
+            if (model.id !== currentModelId) {
+                void send("model.select", { id: model.id });
+            }
+            if (nextSupported.length > 0) {
+                setView("effort");
+            } else {
+                setOpen(false);
+            }
+        },
+        [currentModelId, send],
+    );
+
+    const showEffortView = view === "effort" && supportedEfforts.length > 0;
+    const showContextRing = Boolean(currentModel || session);
+
+    return (
+        <HStack
+            gap={1.5}
+            vAlign="center"
+            data-agent-model-controls="true"
+            style={{ minWidth: 0, flexShrink: 1 }}
+        >
+            {showContextRing && (
+                <ContextUsageRing
+                    state={state}
+                    session={session}
+                    model={currentModel}
+                />
+            )}
+            <Popover
+                presentation="adaptive"
+                placement="above"
+                alignment="end"
+                label="模型与思考深度"
+                width={276}
+                padding={3}
+                isEnabled={!isDisabled}
+                isOpen={open && !isDisabled}
+                onOpenChange={handleOpenChange}
+                content={
+                    showEffortView ? (
+                        <VStack
+                            gap={3}
+                            width="100%"
+                            hAlign="center"
+                            data-agent-model-popover="effort"
+                        >
+                            <Button
+                                data-agent-model-switch="true"
+                                label={`切换模型，当前为 ${currentModel?.name ?? ""}`}
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => setView("models")}
+                            >
+                                <VStack
+                                    gap={0.5}
+                                    hAlign="center"
+                                    style={{ minWidth: 0 }}
+                                >
+                                    <Text
+                                        size="lg"
+                                        weight="semibold"
+                                        data-agent-effort-heading="true"
+                                    >
+                                        {displayEffortLabel}
+                                    </Text>
+                                    <HStack
+                                        gap={0.5}
+                                        vAlign="center"
+                                        style={{ minWidth: 0 }}
+                                    >
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                            maxLines={1}
+                                            style={{ minWidth: 0 }}
+                                        >
+                                            {currentModel?.name ?? ""}
+                                        </Text>
+                                        <Icon
+                                            icon={ChevronRightIcon}
+                                            size="sm"
+                                            color="secondary"
+                                            style={{ flexShrink: 0 }}
+                                        />
+                                    </HStack>
+                                </VStack>
+                            </Button>
+                            {supportedEfforts.length >= 2 && (
+                                <VStack
+                                    width="100%"
+                                    data-agent-effort-slider-wrap="true"
+                                    data-effort-index={String(activeIndex)}
+                                >
+                                    <Slider
+                                        containerClassName="agent-effort-slider"
+                                        label="思考深度"
+                                        isLabelHidden
+                                        width="100%"
+                                        min={0}
+                                        max={supportedEfforts.length - 1}
+                                        step={1}
+                                        value={activeIndex}
+                                        valueDisplay="none"
+                                        marks={supportedEfforts.map(
+                                            (_, index) => ({
+                                                value: index,
+                                            }),
+                                        )}
+                                        formatValue={(index) =>
+                                            formatReasoningEffort(
+                                                supportedEfforts[
+                                                    Math.round(index)
+                                                ],
+                                            )
+                                        }
+                                        isDisabled={isDisabled}
+                                        onChange={handleSliderChange}
+                                        onChangeEnd={handleSliderCommit}
+                                    />
+                                </VStack>
+                            )}
+                        </VStack>
+                    ) : (
+                        <VStack
+                            gap={2}
+                            width="100%"
+                            data-agent-model-popover="models"
+                        >
+                            <HStack
+                                gap={2}
+                                hAlign="between"
+                                vAlign="center"
+                                width="100%"
+                            >
+                                <HStack gap={1} vAlign="center">
+                                    {supportedEfforts.length > 0 && (
+                                        <IconButton
+                                            label="返回思考深度"
+                                            tooltip="返回思考深度"
+                                            size="sm"
+                                            variant="ghost"
+                                            icon={
+                                                <Icon
+                                                    icon={ChevronLeftIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={() => setView("effort")}
+                                        />
+                                    )}
+                                    <Text
+                                        size="sm"
+                                        weight="semibold"
+                                        color="primary"
+                                    >
+                                        选择模型
+                                    </Text>
+                                </HStack>
+                                <IconButton
+                                    label="刷新模型"
+                                    tooltip="刷新模型"
+                                    icon={
+                                        <Icon
+                                            icon={ArrowPathIcon}
+                                            size="sm"
+                                            className={
+                                                state.syncing
+                                                    ? "skynet-spin"
+                                                    : undefined
+                                            }
+                                        />
+                                    }
+                                    size="sm"
+                                    variant="ghost"
+                                    isDisabled={state.syncing}
+                                    onClick={() => void send("models.refresh")}
+                                />
+                            </HStack>
+                            <Divider variant="subtle" />
+                            <ScrollableArea
+                                axis="block"
+                                overscroll="contain"
+                                label="可用模型列表"
+                                width="100%"
+                                style={{ maxHeight: 240 }}
+                            >
+                                <List
+                                    density="compact"
+                                    edge="flush"
+                                    data-agent-model-list="true"
+                                >
+                                    {state.models.length ? (
+                                        state.models.map((model) => (
+                                            <ListItem
+                                                key={model.id}
+                                                data-agent-model-option={
+                                                    model.id
+                                                }
+                                                label={model.name}
+                                                description={formatModelCapabilities(
+                                                    model,
+                                                )}
+                                                isSelected={
+                                                    model.id === currentModelId
+                                                }
+                                                endContent={
+                                                    model.id ===
+                                                    currentModelId ? (
+                                                        <Icon
+                                                            icon="check"
+                                                            size="sm"
+                                                            color="accent"
+                                                            label="当前模型"
+                                                        />
+                                                    ) : undefined
+                                                }
+                                                onClick={() =>
+                                                    handlePickModel(model)
+                                                }
+                                            />
+                                        ))
+                                    ) : (
+                                        <ListItem
+                                            label="暂无可用模型"
+                                            isDisabled
+                                        />
+                                    )}
+                                </List>
+                            </ScrollableArea>
+                        </VStack>
+                    )
+                }
+            >
+                <Button
+                    data-agent-model-trigger="true"
+                    label="选择模型"
+                    variant="secondary"
+                    size="sm"
+                    tooltip={
+                        disabledMessage ??
+                        (currentModel
+                            ? triggerEffortLabel
+                                ? `${currentModel.name} · 思考深度：${triggerEffortLabel}`
+                                : currentModel.name
+                            : undefined)
+                    }
+                    isLoading={Boolean(pendingModelChange)}
+                    isDisabled={isDisabled}
+                >
+                    <HStack
+                        gap={1.5}
+                        vAlign="center"
+                        style={{ minWidth: 0, maxWidth: "100%" }}
+                    >
+                        <Text
+                            size="sm"
+                            weight="medium"
+                            color="primary"
+                            maxLines={1}
+                            style={{ minWidth: 0 }}
+                        >
+                            {modelLabel}
+                        </Text>
+                        {triggerEffortLabel && (
+                            <Text
+                                size="sm"
+                                color="secondary"
+                                data-agent-model-effort="true"
+                                style={{ flexShrink: 0 }}
+                            >
+                                {triggerEffortLabel}
+                            </Text>
+                        )}
+                    </HStack>
+                </Button>
+            </Popover>
+        </HStack>
+    );
+}

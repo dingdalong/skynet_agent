@@ -1565,13 +1565,22 @@ final class WebViewTests: XCTestCase {
         XCTAssertGreaterThan(before, 0)
         try await harness.click("选择模型")
         try await harness.until(
-            "Array.from(document.querySelectorAll('[role=menuitem]')).some(e=>e.textContent.includes('Fixture 2'))"
+            "document.querySelector('[data-agent-model-switch=\"true\"]') !== null"
         )
         _ = try await harness.web.evaluateJavaScript(
-            "Array.from(document.querySelectorAll('[role=menuitem]')).find(e=>e.textContent.includes('Fixture 2')).click()"
+            "document.querySelector('[data-agent-model-switch=\"true\"]')?.click()"
+        )
+        try await harness.until(
+            "document.querySelector('[data-agent-model-option=\"fixture2\"]') !== null"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "document.querySelector('[data-agent-model-option=\"fixture2\"]')?.click()"
         )
         try await harness.until(
             "document.querySelector('button[aria-label=\"选择模型\"]')?.textContent.includes('Fixture 2') === true"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))"
         )
         // 负向观测窗口：停留 250ms 确认仅切换模型不会引起对话滚动位置迟到跳动。
         try await Task.sleep(for: .milliseconds(250))
@@ -4552,6 +4561,7 @@ final class WebViewTests: XCTestCase {
             var selectedId = ""
             var selectedProject = ""
             var selectedModel = "gemini-3-pro"
+            var selectedEffort = "medium"
             var drafts: [String: String] = [:]
             var historyLoaded = false
             var longRunActive = true
@@ -4646,6 +4656,10 @@ final class WebViewTests: XCTestCase {
                     "cloud_project": "proj-core",
                     "model_id": selectedModel,
                     "permission_model_id": "gemini-3-flash",
+                    "reasoning_effort": selectedEffort,
+                    "context_tokens": 85000,
+                    "context_compaction_tokens": 100000,
+                    "context_window": 128000,
                     "session": [
                         "id": "sess-long",
                         "title": "排查高并发连接池长尾延迟",
@@ -4727,13 +4741,17 @@ final class WebViewTests: XCTestCase {
                             [
                                 "id": "gemini-3-pro", "name": "Gemini 3 Pro", "image_input": true,
                                 "context_window": 1_000_000,
+                                "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
                             ],
                             [
                                 "id": "gemini-3-flash", "name": "Gemini 3 Flash", "image_input": true,
                                 "context_window": 1_000_000,
+                                "reasoning_efforts": ["low", "medium", "high"],
                             ],
                         ],
                         "defaultModelId": selectedModel,
+                        "defaultReasoningEffort": selectedEffort,
+                        "defaultContextWindow": 128000,
                         "maxMessageLength": 20000,
                         "selectedId": selectedId,
                         "drafts": drafts,
@@ -4804,6 +4822,9 @@ final class WebViewTests: XCTestCase {
                         pushSnapshot()
                     case "model.select":
                         selectedModel = payload["id"] as? String ?? selectedModel
+                        if let effort = payload["reasoningEffort"] as? String, !effort.isEmpty {
+                            selectedEffort = effort
+                        }
                         emit(["kind": "reply", "requestId": reqId, "value": [:]])
                         pushSnapshot()
                     case "session.select":
@@ -4989,17 +5010,35 @@ final class WebViewTests: XCTestCase {
                 "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
         XCTAssertEqual(draftAfterTemplate, "保留我的原始草稿")
 
-        // Switch model -> draft stays intact!
+        // Open two-step effort/model popover -> adjust reasoning effort via slider -> switch model -> draft stays intact!
         _ = try await web.evaluateJavaScript("document.querySelector('button[aria-label=\"选择模型\"]')?.click()")
         try await waitJS(
-            "Array.from(document.querySelectorAll('[role=menuitem]')).some(i => i.textContent.includes('Gemini 3 Flash') && i.getClientRects().length > 0)",
-            description: "Model menu opened")
+            "document.querySelector('[data-agent-model-popover=\"effort\"]') !== null && document.querySelector('.agent-effort-slider [role=\"slider\"]') !== null",
+            description: "Effort slider popover opened")
         _ = try await web.evaluateJavaScript(
-            "Array.from(document.querySelectorAll('[role=menuitem]')).find(i => i.textContent.includes('Gemini 3 Flash') && i.getClientRects().length > 0)?.click()"
+            "document.querySelector('.agent-effort-slider [role=\"slider\"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))"
+        )
+        try await waitJS(
+            "document.querySelector('button[aria-label=\"选择模型\"]')?.textContent?.includes('高') === true",
+            description: "Reasoning effort updated to high")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-agent-model-switch=\"true\"]')?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('[data-agent-model-option=\"gemini-3-flash\"]') !== null",
+            description: "Model list opened from effort popover")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-agent-model-option=\"gemini-3-flash\"]')?.click()"
         )
         try await waitJS(
             "document.querySelector('button[aria-label=\"选择模型\"]')?.textContent?.includes('Gemini 3 Flash') === true",
             description: "Model switched")
+        _ = try await web.evaluateJavaScript(
+            "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))"
+        )
+        try await waitJS(
+            "document.querySelector('[data-agent-context-ring=\"true\"][role=\"meter\"]') !== null",
+            description: "Context usage ring rendered")
         let draftAfterModel =
             try await web.evaluateJavaScript(
                 "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
