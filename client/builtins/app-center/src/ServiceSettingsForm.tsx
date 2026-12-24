@@ -1,6 +1,7 @@
 import {
     Banner,
     Button,
+    Divider,
     FormLayout,
     HStack,
     Text,
@@ -217,13 +218,19 @@ export function ServiceSettingsForm({
                     description={`缺少必填项：${missing.map((item) => item.title.trim()).join("、")}`}
                 />
             )}
+            {(impactText || (submitLabel && onSubmit)) && <Divider />}
             {impactText && (
                 <Text type="supporting" color="secondary">
                     {impactText}
                 </Text>
             )}
             {submitLabel && onSubmit && (
-                <HStack hAlign="end" gap={2} width="100%">
+                <HStack
+                    hAlign="end"
+                    gap={2}
+                    width="100%"
+                    data-service-settings-actions="true"
+                >
                     {onCancel && hasChanges && (
                         <Button
                             label="取消"

@@ -76,6 +76,18 @@ type Confirmation = {
     run: () => Promise<unknown>;
 };
 
+function focusAfterModalClose(focusTarget: () => void): (() => void) | void {
+    const modalDialog =
+        document.querySelector<HTMLDialogElement>("dialog[open]");
+    if (modalDialog) {
+        modalDialog.addEventListener("close", focusTarget, { once: true });
+        return () => {
+            modalDialog.removeEventListener("close", focusTarget);
+        };
+    }
+    focusTarget();
+}
+
 function AppCenter() {
     const snapshot = useAppSnapshot<{ revision: number }>();
     const iosPlatform = snapshot?.capabilities?.platform === "ios";
@@ -120,6 +132,7 @@ function AppCenter() {
     const operation = useRef(false);
     const loadingList = useRef(false);
     const contentRef = useRef<HTMLDivElement>(null);
+    const detailBackButtonRef = useRef<HTMLButtonElement>(null);
     const savedScrollRef = useRef(0);
     const lastOpenedAppIdRef = useRef<string | null>(null);
     const pendingReturnFocusRef = useRef<string | null>(null);
@@ -238,6 +251,15 @@ function AppCenter() {
     });
 
     function executeNavigate(next: StorePage, search?: string) {
+        if (next === currentPage && search === undefined) {
+            if (selected) {
+                pendingReturnFocusRef.current = lastOpenedAppIdRef.current;
+            }
+            if (serviceId) {
+                pendingReturnServiceRef.current =
+                    lastOpenedServiceIdRef.current;
+            }
+        }
         setPage(next);
         setSelected(undefined);
         setServiceId(undefined);
@@ -246,7 +268,9 @@ function AppCenter() {
             setQueries((prev) => ({ ...prev, [next]: search }));
             setVisibleLimits((prev) => ({ ...prev, [next]: LIST_PAGE_SIZE }));
         }
-        setFilter("all");
+        if (next !== currentPage || search !== undefined) {
+            setFilter("all");
+        }
     }
 
     function requestLeaveServiceDetail(action: () => void) {
@@ -291,6 +315,13 @@ function AppCenter() {
     }
 
     useLayoutEffect(() => {
+        if (!visibleApp && !detailService) return;
+        return focusAfterModalClose(() => {
+            detailBackButtonRef.current?.focus({ preventScroll: true });
+        });
+    }, [visibleApp?.appId, detailService?.app_id]);
+
+    useLayoutEffect(() => {
         if (visibleApp || !pendingReturnFocusRef.current) return;
         const returnId = pendingReturnFocusRef.current;
         pendingReturnFocusRef.current = null;
@@ -298,21 +329,24 @@ function AppCenter() {
             contentRef.current.scrollTop = savedScrollRef.current;
         }
         const scope = contentRef.current ?? document;
-        if (currentPage === "installed") {
+        const focusReturnRow = () => {
+            if (currentPage === "installed") {
+                const row = Array.from(
+                    scope.querySelectorAll<HTMLElement>("[data-installed-app]"),
+                ).find((el) => el.dataset.installedApp === returnId);
+                const trigger = row?.querySelector<HTMLElement>("button");
+                trigger?.focus({ preventScroll: true });
+                return;
+            }
             const row = Array.from(
-                scope.querySelectorAll<HTMLElement>("[data-installed-app]"),
-            ).find((el) => el.dataset.installedApp === returnId);
-            const trigger = row?.querySelector<HTMLElement>("button");
+                scope.querySelectorAll<HTMLElement>("[data-discover-app]"),
+            ).find((el) => el.dataset.discoverApp === returnId);
+            const trigger = row?.querySelector<HTMLElement>(
+                "button:not([data-discover-action])",
+            );
             trigger?.focus({ preventScroll: true });
-            return;
-        }
-        const row = Array.from(
-            scope.querySelectorAll<HTMLElement>("[data-discover-app]"),
-        ).find((el) => el.dataset.discoverApp === returnId);
-        const trigger = row?.querySelector<HTMLElement>(
-            "button:not([data-discover-action])",
-        );
-        trigger?.focus({ preventScroll: true });
+        };
+        return focusAfterModalClose(focusReturnRow);
     }, [visibleApp, currentPage]);
 
     useLayoutEffect(() => {
@@ -323,13 +357,17 @@ function AppCenter() {
             contentRef.current.scrollTop = savedServiceScrollRef.current;
         }
         const scope = contentRef.current ?? document;
-        const row = Array.from(
-            scope.querySelectorAll<HTMLElement>("[data-service-id]"),
-        ).find((el) => el.dataset.serviceId === returnId);
-        const trigger =
-            row?.querySelector<HTMLElement>("button[data-service-inspect]") ??
-            row?.querySelector<HTMLElement>("button");
-        trigger?.focus({ preventScroll: true });
+        const focusReturnService = () => {
+            const row = Array.from(
+                scope.querySelectorAll<HTMLElement>("[data-service-id]"),
+            ).find((el) => el.dataset.serviceId === returnId);
+            const trigger =
+                row?.querySelector<HTMLElement>(
+                    "button[data-service-inspect]",
+                ) ?? row?.querySelector<HTMLElement>("button");
+            trigger?.focus({ preventScroll: true });
+        };
+        return focusAfterModalClose(focusReturnService);
     }, [detailService]);
 
     async function perform(
@@ -664,17 +702,30 @@ function AppCenter() {
             >
                 <Layout
                     height="fill"
-                    contentWidth={inServiceDetail ? "48rem" : "60rem"}
+                    contentWidth={
+                        visibleApp || inServiceDetail ? "48rem" : "60rem"
+                    }
                     header={
                         visibleApp ? (
-                            <LayoutHeader padding={wide ? 5 : 4}>
+                            <LayoutHeader
+                                padding={wide ? 5 : 4}
+                                style={{
+                                    paddingBlockStart: "var(--spacing-3)",
+                                    paddingBlockEnd: "var(--spacing-1)",
+                                }}
+                            >
                                 <HStack hAlign="start" vAlign="center">
                                     <Button
+                                        ref={detailBackButtonRef}
                                         label={
                                             "返回" + storePageLabel(currentPage)
                                         }
                                         variant="ghost"
                                         size="sm"
+                                        style={{
+                                            marginInlineStart:
+                                                "calc(var(--spacing-2) * -1)",
+                                        }}
                                         icon={
                                             <Icon
                                                 icon={ChevronLeftIcon}
@@ -691,26 +742,21 @@ function AppCenter() {
                             <LayoutHeader
                                 padding={wide ? 5 : 4}
                                 style={{
+                                    paddingBlockStart: "var(--spacing-3)",
                                     paddingBlockEnd: "var(--spacing-1)",
                                 }}
                             >
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={3}
-                                    wrap="wrap"
-                                    width="100%"
-                                >
-                                    <HStack
-                                        gap={2}
-                                        vAlign="center"
-                                        wrap="wrap"
-                                        style={{ minWidth: 0 }}
-                                    >
+                                <VStack gap={2} width="100%">
+                                    <HStack hAlign="start" vAlign="center">
                                         <Button
+                                            ref={detailBackButtonRef}
                                             label="返回服务管理"
                                             variant="ghost"
                                             size="sm"
+                                            style={{
+                                                marginInlineStart:
+                                                    "calc(var(--spacing-2) * -1)",
+                                            }}
                                             icon={
                                                 <Icon
                                                     icon={ChevronLeftIcon}
@@ -719,23 +765,51 @@ function AppCenter() {
                                             }
                                             onClick={closeServiceDetail}
                                         />
+                                    </HStack>
+                                    <HStack
+                                        hAlign="between"
+                                        vAlign="center"
+                                        gap={3}
+                                        wrap="wrap"
+                                        width="100%"
+                                    >
                                         <Heading
                                             level={1}
                                             style={{
+                                                minWidth: 0,
                                                 overflowWrap: "anywhere",
+                                                fontSize: wide
+                                                    ? undefined
+                                                    : "var(--font-size-xl)",
                                             }}
                                         >
                                             {`${serviceDisplayName(detailService)} · ${serviceScopeLabel(activeServiceScope)}`}
                                         </Heading>
+                                        <HStack
+                                            gap={2}
+                                            vAlign="center"
+                                            wrap="wrap"
+                                        >
+                                            {serviceDirty && (
+                                                <Badge
+                                                    variant="info"
+                                                    label="未保存修改"
+                                                    data-service-dirty-badge="true"
+                                                    style={{ flexShrink: 0 }}
+                                                />
+                                            )}
+                                            <Badge
+                                                variant={
+                                                    activeServiceStatus.badgeVariant
+                                                }
+                                                label={
+                                                    activeServiceStatus.label
+                                                }
+                                                style={{ flexShrink: 0 }}
+                                            />
+                                        </HStack>
                                     </HStack>
-                                    <Badge
-                                        variant={
-                                            activeServiceStatus.badgeVariant
-                                        }
-                                        label={activeServiceStatus.label}
-                                        style={{ flexShrink: 0 }}
-                                    />
-                                </HStack>
+                                </VStack>
                             </LayoutHeader>
                         ) : (
                             <LayoutHeader
@@ -785,12 +859,17 @@ function AppCenter() {
                             style={{
                                 paddingBlockStart:
                                     visibleApp || inServiceDetail
-                                        ? undefined
+                                        ? "var(--spacing-2)"
                                         : 0,
                                 overscrollBehavior: "contain",
                             }}
                         >
-                            <VStack gap={4} width="100%">
+                            <VStack
+                                as="section"
+                                data-app-center-content="true"
+                                gap={4}
+                                width="100%"
+                            >
                                 {loadError && (
                                     <Banner
                                         data-selectable="true"
@@ -835,6 +914,7 @@ function AppCenter() {
                                         item={visibleApp}
                                         action={actionFor(visibleApp)}
                                         busy={busyId === visibleApp.appId}
+                                        wide={wide}
                                         onAction={() =>
                                             handleAction(visibleApp)
                                         }
@@ -916,6 +996,7 @@ function AppCenter() {
                                 ) : (
                                     <ServicesPage
                                         services={services}
+                                        localApps={snapshot?.apps}
                                         administrator={administrator}
                                         query={query}
                                         filter={filter}

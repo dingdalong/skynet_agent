@@ -1,13 +1,12 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import {
     Badge,
     Banner,
     Button,
-    Card,
     CheckboxInput,
     Dialog,
     DialogHeader,
-    Heading,
+    Divider,
     HStack,
     Icon,
     IconButton,
@@ -32,6 +31,7 @@ import {
     formatReleaseVersion,
     permissionLabel,
 } from "@skynet/contracts";
+import { AppCenterGroup } from "./AppCenterGroup";
 import { ServiceSettingsForm } from "./ServiceSettingsForm";
 import {
     availableServiceScopes,
@@ -430,157 +430,149 @@ export function ServiceDetailPage({
 
             {activeScope === "production" && (
                 <VStack gap={4} width="100%" data-service-scope="production">
-                    <Card padding={4} width="100%">
-                        <VStack gap={3} width="100%">
-                            <HStack
-                                hAlign="between"
-                                vAlign="center"
-                                gap={2}
-                                wrap="wrap"
-                            >
-                                <Heading level={2}>运行状态</Heading>
-                                {administrator && (
-                                    <HStack gap={2} vAlign="center" wrap="wrap">
-                                        {service.can_set_enabled && (
-                                            <Button
-                                                label={status.toggleLabel}
-                                                size="sm"
-                                                variant="secondary"
-                                                isLoading={busy}
-                                                isDisabled={
-                                                    busy || status.changing
-                                                }
-                                                onClick={() =>
-                                                    onToggleEnabled(
-                                                        service,
-                                                        status.nextEnabled,
-                                                    )
-                                                }
-                                            />
-                                        )}
-                                        {(service.approved ||
-                                            service.created ||
-                                            service.test_slot) && (
-                                            <Button
-                                                label="下架"
-                                                size="sm"
-                                                variant="destructive"
-                                                isDisabled={
-                                                    busy || status.changing
-                                                }
-                                                onClick={() =>
-                                                    onRequestRemove(service)
-                                                }
-                                            />
-                                        )}
+                    <AppCenterGroup
+                        section="runtime"
+                        title="运行状态"
+                        headerEnd={
+                            administrator && (
+                                <HStack gap={2} vAlign="center" wrap="wrap">
+                                    {service.can_set_enabled && (
+                                        <Button
+                                            label={status.toggleLabel}
+                                            size="sm"
+                                            variant="secondary"
+                                            isLoading={busy}
+                                            isDisabled={busy || status.changing}
+                                            onClick={() =>
+                                                onToggleEnabled(
+                                                    service,
+                                                    status.nextEnabled,
+                                                )
+                                            }
+                                        />
+                                    )}
+                                    {(service.approved ||
+                                        service.created ||
+                                        service.test_slot) && (
+                                        <Button
+                                            label="下架"
+                                            size="sm"
+                                            variant="destructive"
+                                            isDisabled={busy || status.changing}
+                                            onClick={() =>
+                                                onRequestRemove(service)
+                                            }
+                                        />
+                                    )}
+                                </HStack>
+                            )
+                        }
+                    >
+                        <MetadataList
+                            data-selectable="true"
+                            label={{ position: "start", width: "7.5rem" }}
+                        >
+                            {status.description && (
+                                <MetadataListItem label="状态说明">
+                                    <HStack gap={1.5} vAlign="center">
+                                        <StatusDot
+                                            variant={status.dotVariant}
+                                            isPulsing={status.pulsing}
+                                            label={status.label}
+                                        />
+                                        <Text type="supporting">
+                                            {status.description}
+                                        </Text>
                                     </HStack>
-                                )}
-                            </HStack>
-                            <MetadataList data-selectable="true">
-                                {status.description && (
-                                    <MetadataListItem label="状态说明">
-                                        <HStack gap={1.5} vAlign="center">
-                                            <StatusDot
-                                                variant={status.dotVariant}
-                                                isPulsing={status.pulsing}
-                                                label={status.label}
-                                            />
-                                            <Text type="supporting">
-                                                {status.description}
-                                            </Text>
-                                        </HStack>
-                                    </MetadataListItem>
-                                )}
-                                <MetadataListItem label="应用标识">
-                                    <CopyableValue
-                                        value={service.app_id}
-                                        copyLabel="应用标识"
-                                        toastLabel="应用标识"
-                                    />
                                 </MetadataListItem>
-                                <MetadataListItem label="运行实例">
-                                    <Text hasTabularNumbers>
-                                        {service.instances.toLocaleString(
-                                            "zh-CN",
-                                        )}{" "}
-                                        个
-                                    </Text>
-                                </MetadataListItem>
-                                <MetadataListItem label="期望状态">
-                                    {service.desired ? "已启用" : "已停用"}
-                                </MetadataListItem>
-                                <MetadataListItem label="启停控制">
-                                    {service.can_set_enabled
-                                        ? "允许管理员启停"
-                                        : service.app_id === "app-center"
-                                          ? "平台核心受控"
-                                          : "当前状态不可切换"}
-                                </MetadataListItem>
-                            </MetadataList>
-                        </VStack>
-                    </Card>
+                            )}
+                            <MetadataListItem label="应用标识">
+                                <CopyableValue
+                                    value={service.app_id}
+                                    copyLabel="应用标识"
+                                    toastLabel="应用标识"
+                                />
+                            </MetadataListItem>
+                            <MetadataListItem label="运行实例">
+                                <Text hasTabularNumbers>
+                                    {service.instances.toLocaleString("zh-CN")}{" "}
+                                    个
+                                </Text>
+                            </MetadataListItem>
+                            <MetadataListItem label="期望状态">
+                                {service.desired ? "已启用" : "已停用"}
+                            </MetadataListItem>
+                            <MetadataListItem label="启停控制">
+                                {service.can_set_enabled
+                                    ? "允许管理员启停"
+                                    : service.app_id === "app-center"
+                                      ? "平台核心受控"
+                                      : "当前状态不可切换"}
+                            </MetadataListItem>
+                        </MetadataList>
+                    </AppCenterGroup>
 
                     {administrator &&
                         service.approved &&
                         approvedDefs.length > 0 && (
-                            <Card padding={4} width="100%">
-                                <VStack gap={3} width="100%">
-                                    <Heading level={2}>运行参数</Heading>
-                                    <ServiceSettingsForm
-                                        defs={approvedDefs}
-                                        saved={service.settings ?? []}
-                                        drafts={prodDrafts}
-                                        clears={prodClears}
-                                        disabled={busy || status.changing}
-                                        submitError={prodError}
-                                        impactText={prodAction.impactText}
-                                        submitLabel={prodAction.buttonLabel}
-                                        submitBusy={busy}
-                                        submitDisabled={
-                                            !prodValidation.valid ||
-                                            prodInputs.length === 0 ||
-                                            prodMissing.length > 0
-                                        }
-                                        hasChanges={prodInputs.length > 0}
-                                        onChangeField={(key, value) => {
-                                            setProdError("");
-                                            setProdClears((prev) => ({
-                                                ...prev,
-                                                [key]: false,
-                                            }));
-                                            setProdDrafts((prev) => ({
-                                                ...prev,
-                                                [key]: value,
-                                            }));
-                                        }}
-                                        onToggleClear={(key) => {
-                                            setProdError("");
-                                            setProdClears((prev) => ({
-                                                ...prev,
-                                                [key]: !prev[key],
-                                            }));
-                                            setProdDrafts((prev) => {
-                                                const next = { ...prev };
-                                                delete next[key];
-                                                return next;
-                                            });
-                                        }}
-                                        onCancel={() => {
-                                            setProdDrafts({});
-                                            setProdClears({});
-                                            setProdError("");
-                                        }}
-                                        onSubmit={() => void handleSaveProd()}
-                                    />
-                                </VStack>
-                            </Card>
+                            <AppCenterGroup
+                                section="prod-settings"
+                                title="运行参数"
+                            >
+                                <ServiceSettingsForm
+                                    defs={approvedDefs}
+                                    saved={service.settings ?? []}
+                                    drafts={prodDrafts}
+                                    clears={prodClears}
+                                    disabled={busy || status.changing}
+                                    submitError={prodError}
+                                    impactText={prodAction.impactText}
+                                    submitLabel={prodAction.buttonLabel}
+                                    submitBusy={busy}
+                                    submitDisabled={
+                                        !prodValidation.valid ||
+                                        prodInputs.length === 0 ||
+                                        prodMissing.length > 0
+                                    }
+                                    hasChanges={prodInputs.length > 0}
+                                    onChangeField={(key, value) => {
+                                        setProdError("");
+                                        setProdClears((prev) => ({
+                                            ...prev,
+                                            [key]: false,
+                                        }));
+                                        setProdDrafts((prev) => ({
+                                            ...prev,
+                                            [key]: value,
+                                        }));
+                                    }}
+                                    onToggleClear={(key) => {
+                                        setProdError("");
+                                        setProdClears((prev) => ({
+                                            ...prev,
+                                            [key]: !prev[key],
+                                        }));
+                                        setProdDrafts((prev) => {
+                                            const next = { ...prev };
+                                            delete next[key];
+                                            return next;
+                                        });
+                                    }}
+                                    onCancel={() => {
+                                        setProdDrafts({});
+                                        setProdClears({});
+                                        setProdError("");
+                                    }}
+                                    onSubmit={() => void handleSaveProd()}
+                                />
+                            </AppCenterGroup>
                         )}
 
                     {service.approved && (
-                        <Card padding={4} width="100%">
+                        <AppCenterGroup section="approved" title="已批准版本">
                             <MetadataList
-                                title="已批准版本"
                                 data-selectable="true"
+                                label={{ position: "start", width: "7.5rem" }}
                             >
                                 <MetadataListItem label="批准名称">
                                     {service.approved.name || displayName}
@@ -602,14 +594,17 @@ export function ServiceDetailPage({
                                 <DeployInfo deploy={service.approved.deploy} />
                                 <PackageInfo client={service.approved.client} />
                             </MetadataList>
-                        </Card>
+                        </AppCenterGroup>
                     )}
 
                     {service.last && (
-                        <Card padding={4} width="100%">
+                        <AppCenterGroup
+                            section="last-review"
+                            title="最近审批记录"
+                        >
                             <MetadataList
-                                title="最近审批记录"
                                 data-selectable="true"
+                                label={{ position: "start", width: "7.5rem" }}
                             >
                                 <MetadataListItem label="审批结果">
                                     <HStack
@@ -658,78 +653,77 @@ export function ServiceDetailPage({
                                 )}
                                 <PackageInfo client={service.last.client} />
                             </MetadataList>
-                        </Card>
+                        </AppCenterGroup>
                     )}
                 </VStack>
             )}
 
             {activeScope === "test" && service.test_slot && (
                 <VStack gap={4} width="100%" data-service-scope="test">
-                    <Card padding={4} width="100%">
-                        <VStack gap={3} width="100%">
-                            <HStack
-                                hAlign="between"
-                                vAlign="center"
-                                gap={2}
-                                wrap="wrap"
-                            >
-                                <Heading level={2}>运行概览</Heading>
-                                {(administrator || service.is_app_admin) && (
-                                    <Button
-                                        label="清理测试槽"
-                                        variant="destructive"
-                                        size="sm"
-                                        isDisabled={busy}
-                                        onClick={() => onRemoveTest(service)}
-                                    />
-                                )}
-                            </HStack>
-                            <MetadataList data-selectable="true">
-                                {service.test_slot.version && (
-                                    <MetadataListItem label="测试版本">
-                                        {formatReleaseVersion(
-                                            service.test_slot.version,
-                                        ) || service.test_slot.version}
-                                    </MetadataListItem>
-                                )}
-                                <MetadataListItem label="测试实例">
-                                    <Text hasTabularNumbers>
-                                        {service.test_slot.instances.toLocaleString(
-                                            "zh-CN",
-                                        )}{" "}
-                                        个
-                                    </Text>
-                                </MetadataListItem>
-                                <MetadataListItem label="测试镜像">
-                                    <CopyableValue
-                                        value={service.test_slot.image}
-                                        copyLabel="测试镜像"
-                                        toastLabel="镜像地址"
-                                    />
-                                </MetadataListItem>
-                                <MetadataListItem label="镜像摘要">
-                                    <CopyableValue
-                                        value={service.test_slot.image_id}
-                                        copyLabel="镜像摘要"
-                                        toastLabel="镜像摘要"
-                                    />
-                                </MetadataListItem>
-                                {service.test_slot.updated_by && (
-                                    <MetadataListItem label="最近部署人">
-                                        {service.test_slot.updated_by}
-                                    </MetadataListItem>
-                                )}
-                                {service.test_quota && (
-                                    <MetadataListItem label="已批测试资源额度">
-                                        {`${formatMemoryMiB(service.test_quota.max_memory_mib)} · ${service.test_quota.allow_egress ? "允许出网" : "禁止出网"} · ${service.test_quota.allow_volume ? "允许数据卷" : "无数据卷"}`}
-                                    </MetadataListItem>
-                                )}
-                                <DeployInfo deploy={service.test_slot.deploy} />
-                                <PackageInfo
-                                    client={service.test_slot.client}
+                    <AppCenterGroup
+                        section="test-overview"
+                        title="运行概览"
+                        headerEnd={
+                            (administrator || service.is_app_admin) && (
+                                <Button
+                                    label="清理测试槽"
+                                    variant="destructive"
+                                    size="sm"
+                                    isDisabled={busy}
+                                    onClick={() => onRemoveTest(service)}
                                 />
-                            </MetadataList>
-                            {(administrator || service.is_app_admin) && (
+                            )
+                        }
+                    >
+                        <MetadataList
+                            data-selectable="true"
+                            label={{ position: "start", width: "7.5rem" }}
+                        >
+                            {service.test_slot.version && (
+                                <MetadataListItem label="测试版本">
+                                    {formatReleaseVersion(
+                                        service.test_slot.version,
+                                    ) || service.test_slot.version}
+                                </MetadataListItem>
+                            )}
+                            <MetadataListItem label="测试实例">
+                                <Text hasTabularNumbers>
+                                    {service.test_slot.instances.toLocaleString(
+                                        "zh-CN",
+                                    )}{" "}
+                                    个
+                                </Text>
+                            </MetadataListItem>
+                            <MetadataListItem label="测试镜像">
+                                <CopyableValue
+                                    value={service.test_slot.image}
+                                    copyLabel="测试镜像"
+                                    toastLabel="镜像地址"
+                                />
+                            </MetadataListItem>
+                            <MetadataListItem label="镜像摘要">
+                                <CopyableValue
+                                    value={service.test_slot.image_id}
+                                    copyLabel="镜像摘要"
+                                    toastLabel="镜像摘要"
+                                />
+                            </MetadataListItem>
+                            {service.test_slot.updated_by && (
+                                <MetadataListItem label="最近部署人">
+                                    {service.test_slot.updated_by}
+                                </MetadataListItem>
+                            )}
+                            {service.test_quota && (
+                                <MetadataListItem label="已批测试资源额度">
+                                    {`${formatMemoryMiB(service.test_quota.max_memory_mib)} · ${service.test_quota.allow_egress ? "允许出网" : "禁止出网"} · ${service.test_quota.allow_volume ? "允许数据卷" : "无数据卷"}`}
+                                </MetadataListItem>
+                            )}
+                            <DeployInfo deploy={service.test_slot.deploy} />
+                            <PackageInfo client={service.test_slot.client} />
+                        </MetadataList>
+                        {(administrator || service.is_app_admin) && (
+                            <>
+                                <Divider />
                                 <VStack gap={2} width="100%">
                                     {iosPlatform ? (
                                         <Text
@@ -802,65 +796,65 @@ export function ServiceDetailPage({
                                         </>
                                     )}
                                 </VStack>
-                            )}
-                        </VStack>
-                    </Card>
+                            </>
+                        )}
+                    </AppCenterGroup>
 
                     {(administrator || service.is_app_admin) &&
                         testDefs.length > 0 &&
                         testAction && (
-                            <Card padding={4} width="100%">
-                                <VStack gap={3} width="100%">
-                                    <Heading level={2}>测试槽运行参数</Heading>
-                                    <ServiceSettingsForm
-                                        defs={testDefs}
-                                        saved={service.test_settings ?? []}
-                                        drafts={testDrafts}
-                                        clears={testClears}
-                                        disabled={busy}
-                                        submitError={testError}
-                                        impactText={testAction.impactText}
-                                        submitLabel={testAction.buttonLabel}
-                                        submitBusy={busy}
-                                        submitDisabled={
-                                            !testValidation.valid ||
-                                            testMissing.length > 0 ||
-                                            (testInputs.length === 0 &&
-                                                service.test_slot.enabled)
-                                        }
-                                        hasChanges={testInputs.length > 0}
-                                        onChangeField={(key, value) => {
-                                            setTestError("");
-                                            setTestClears((prev) => ({
-                                                ...prev,
-                                                [key]: false,
-                                            }));
-                                            setTestDrafts((prev) => ({
-                                                ...prev,
-                                                [key]: value,
-                                            }));
-                                        }}
-                                        onToggleClear={(key) => {
-                                            setTestError("");
-                                            setTestClears((prev) => ({
-                                                ...prev,
-                                                [key]: !prev[key],
-                                            }));
-                                            setTestDrafts((prev) => {
-                                                const next = { ...prev };
-                                                delete next[key];
-                                                return next;
-                                            });
-                                        }}
-                                        onCancel={() => {
-                                            setTestDrafts({});
-                                            setTestClears({});
-                                            setTestError("");
-                                        }}
-                                        onSubmit={() => void handleSaveTest()}
-                                    />
-                                </VStack>
-                            </Card>
+                            <AppCenterGroup
+                                section="test-settings"
+                                title="测试槽运行参数"
+                            >
+                                <ServiceSettingsForm
+                                    defs={testDefs}
+                                    saved={service.test_settings ?? []}
+                                    drafts={testDrafts}
+                                    clears={testClears}
+                                    disabled={busy}
+                                    submitError={testError}
+                                    impactText={testAction.impactText}
+                                    submitLabel={testAction.buttonLabel}
+                                    submitBusy={busy}
+                                    submitDisabled={
+                                        !testValidation.valid ||
+                                        testMissing.length > 0 ||
+                                        (testInputs.length === 0 &&
+                                            service.test_slot.enabled)
+                                    }
+                                    hasChanges={testInputs.length > 0}
+                                    onChangeField={(key, value) => {
+                                        setTestError("");
+                                        setTestClears((prev) => ({
+                                            ...prev,
+                                            [key]: false,
+                                        }));
+                                        setTestDrafts((prev) => ({
+                                            ...prev,
+                                            [key]: value,
+                                        }));
+                                    }}
+                                    onToggleClear={(key) => {
+                                        setTestError("");
+                                        setTestClears((prev) => ({
+                                            ...prev,
+                                            [key]: !prev[key],
+                                        }));
+                                        setTestDrafts((prev) => {
+                                            const next = { ...prev };
+                                            delete next[key];
+                                            return next;
+                                        });
+                                    }}
+                                    onCancel={() => {
+                                        setTestDrafts({});
+                                        setTestClears({});
+                                        setTestError("");
+                                    }}
+                                    onSubmit={() => void handleSaveTest()}
+                                />
+                            </AppCenterGroup>
                         )}
                 </VStack>
             )}
@@ -868,51 +862,46 @@ export function ServiceDetailPage({
             {activeScope === "pending" && (
                 <VStack gap={4} width="100%" data-service-scope="pending">
                     {service.pending_create && (
-                        <Card padding={4} width="100%">
-                            <VStack gap={3} width="100%">
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                    wrap="wrap"
-                                >
-                                    <Heading level={2}>
-                                        新建应用立项申请
-                                    </Heading>
-                                    <Badge variant="warning" label="待审批" />
-                                </HStack>
-                                <Text type="supporting" color="secondary">
-                                    批准后将登记该应用并授予申请人该应用的管理权限，不会直接发布正式服务。
-                                </Text>
-                                <MetadataList data-selectable="true">
-                                    <MetadataListItem label="应用名称">
-                                        {service.pending_create.name}
+                        <AppCenterGroup
+                            section="pending-create"
+                            title="新建应用立项申请"
+                            badge={{ variant: "warning", label: "待审批" }}
+                            description="批准后将登记该应用并授予申请人该应用的管理权限，不会直接发布正式服务。"
+                        >
+                            <MetadataList
+                                data-selectable="true"
+                                label={{ position: "start", width: "7.5rem" }}
+                            >
+                                <MetadataListItem label="应用名称">
+                                    {service.pending_create.name}
+                                </MetadataListItem>
+                                <MetadataListItem label="申请人">
+                                    {service.pending_create
+                                        .applicant_username || "—"}
+                                </MetadataListItem>
+                                {service.pending_create.description && (
+                                    <MetadataListItem label="应用简介">
+                                        {service.pending_create.description}
                                     </MetadataListItem>
-                                    <MetadataListItem label="申请人">
-                                        {service.pending_create
-                                            .applicant_username || "—"}
-                                    </MetadataListItem>
-                                    {service.pending_create.description && (
-                                        <MetadataListItem label="应用简介">
-                                            {service.pending_create.description}
-                                        </MetadataListItem>
-                                    )}
-                                    <MetadataListItem label="申请编号">
-                                        <CopyableValue
-                                            value={
-                                                service.pending_create
-                                                    .request_id
-                                            }
-                                            copyLabel="申请编号"
-                                            toastLabel="申请编号"
-                                        />
-                                    </MetadataListItem>
-                                </MetadataList>
-                                {administrator && (
-                                    <HStack gap={2} hAlign="end">
+                                )}
+                                <MetadataListItem label="申请编号">
+                                    <CopyableValue
+                                        value={
+                                            service.pending_create.request_id
+                                        }
+                                        copyLabel="申请编号"
+                                        toastLabel="申请编号"
+                                    />
+                                </MetadataListItem>
+                            </MetadataList>
+                            {administrator && (
+                                <>
+                                    <Divider />
+                                    <HStack gap={2} hAlign="end" width="100%">
                                         <Button
                                             label="拒绝立项"
                                             variant="secondary"
+                                            size="sm"
                                             isDisabled={busy}
                                             onClick={() =>
                                                 onReviewCreate(service, false)
@@ -921,6 +910,7 @@ export function ServiceDetailPage({
                                         <Button
                                             label="批准立项"
                                             variant="primary"
+                                            size="sm"
                                             isLoading={busy}
                                             isDisabled={busy}
                                             onClick={() =>
@@ -928,72 +918,68 @@ export function ServiceDetailPage({
                                             }
                                         />
                                     </HStack>
-                                )}
-                            </VStack>
-                        </Card>
+                                </>
+                            )}
+                        </AppCenterGroup>
                     )}
 
                     {service.pending_test_quota && (
-                        <Card padding={4} width="100%">
-                            <VStack gap={3} width="100%">
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                    wrap="wrap"
-                                >
-                                    <Heading level={2}>
-                                        测试槽资源额度申请
-                                    </Heading>
-                                    <Badge variant="warning" label="待审批" />
-                                </HStack>
-                                <Text type="supporting" color="secondary">
-                                    批准后仅放宽该应用隔离测试槽的资源上限，不影响正式环境配置。
-                                </Text>
-                                <MetadataList data-selectable="true">
-                                    <MetadataListItem label="申请人">
-                                        {service.pending_test_quota
-                                            .applicant_username || "—"}
+                        <AppCenterGroup
+                            section="pending-quota"
+                            title="测试槽资源额度申请"
+                            badge={{ variant: "warning", label: "待审批" }}
+                            description="批准后仅放宽该应用隔离测试槽的资源上限，不影响正式环境配置。"
+                        >
+                            <MetadataList
+                                data-selectable="true"
+                                label={{ position: "start", width: "7.5rem" }}
+                            >
+                                <MetadataListItem label="申请人">
+                                    {service.pending_test_quota
+                                        .applicant_username || "—"}
+                                </MetadataListItem>
+                                <MetadataListItem label="申请内存上限">
+                                    <Text hasTabularNumbers>
+                                        {formatMemoryMiB(
+                                            service.pending_test_quota
+                                                .max_memory_mib,
+                                        )}
+                                    </Text>
+                                </MetadataListItem>
+                                <MetadataListItem label="申请外部网络">
+                                    {service.pending_test_quota.allow_egress
+                                        ? "允许出网"
+                                        : "禁止出网"}
+                                </MetadataListItem>
+                                <MetadataListItem label="申请数据卷">
+                                    {service.pending_test_quota.allow_volume
+                                        ? "允许持久化数据卷"
+                                        : "无"}
+                                </MetadataListItem>
+                                {service.test_quota && (
+                                    <MetadataListItem label="当前已批准额度">
+                                        {`${formatMemoryMiB(service.test_quota.max_memory_mib)} · ${service.test_quota.allow_egress ? "允许出网" : "禁止出网"} · ${service.test_quota.allow_volume ? "允许数据卷" : "无数据卷"}`}
                                     </MetadataListItem>
-                                    <MetadataListItem label="申请内存上限">
-                                        <Text hasTabularNumbers>
-                                            {formatMemoryMiB(
-                                                service.pending_test_quota
-                                                    .max_memory_mib,
-                                            )}
-                                        </Text>
-                                    </MetadataListItem>
-                                    <MetadataListItem label="申请外部网络">
-                                        {service.pending_test_quota.allow_egress
-                                            ? "允许出网"
-                                            : "禁止出网"}
-                                    </MetadataListItem>
-                                    <MetadataListItem label="申请数据卷">
-                                        {service.pending_test_quota.allow_volume
-                                            ? "允许持久化数据卷"
-                                            : "无"}
-                                    </MetadataListItem>
-                                    {service.test_quota && (
-                                        <MetadataListItem label="当前已批准额度">
-                                            {`${formatMemoryMiB(service.test_quota.max_memory_mib)} · ${service.test_quota.allow_egress ? "允许出网" : "禁止出网"} · ${service.test_quota.allow_volume ? "允许数据卷" : "无数据卷"}`}
-                                        </MetadataListItem>
-                                    )}
-                                    <MetadataListItem label="申请编号">
-                                        <CopyableValue
-                                            value={
-                                                service.pending_test_quota
-                                                    .request_id
-                                            }
-                                            copyLabel="申请编号"
-                                            toastLabel="申请编号"
-                                        />
-                                    </MetadataListItem>
-                                </MetadataList>
-                                {administrator && (
-                                    <HStack gap={2} hAlign="end">
+                                )}
+                                <MetadataListItem label="申请编号">
+                                    <CopyableValue
+                                        value={
+                                            service.pending_test_quota
+                                                .request_id
+                                        }
+                                        copyLabel="申请编号"
+                                        toastLabel="申请编号"
+                                    />
+                                </MetadataListItem>
+                            </MetadataList>
+                            {administrator && (
+                                <>
+                                    <Divider />
+                                    <HStack gap={2} hAlign="end" width="100%">
                                         <Button
                                             label="拒绝资源"
                                             variant="secondary"
+                                            size="sm"
                                             isDisabled={busy}
                                             onClick={() =>
                                                 onReviewTestQuota(
@@ -1005,6 +991,7 @@ export function ServiceDetailPage({
                                         <Button
                                             label="批准资源申请"
                                             variant="primary"
+                                            size="sm"
                                             isLoading={busy}
                                             isDisabled={busy}
                                             onClick={() =>
@@ -1012,33 +999,34 @@ export function ServiceDetailPage({
                                             }
                                         />
                                     </HStack>
-                                )}
-                            </VStack>
-                        </Card>
+                                </>
+                            )}
+                        </AppCenterGroup>
                     )}
 
                     {service.pending && (
-                        <Card padding={4} width="100%">
-                            <VStack gap={3} width="100%">
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                    wrap="wrap"
-                                >
-                                    <Heading level={2}>
-                                        {service.approved
-                                            ? "版本更新待审批"
-                                            : "首次上架待审批"}
-                                    </Heading>
-                                    <Badge variant="warning" label="待处理" />
-                                </HStack>
-                                <Text type="supporting" color="secondary">
-                                    {service.approved
+                        <>
+                            <AppCenterGroup
+                                section="pending-release"
+                                title={
+                                    service.approved
+                                        ? "版本更新待审批"
+                                        : "首次上架待审批"
+                                }
+                                badge={{ variant: "warning", label: "待处理" }}
+                                description={
+                                    service.approved
                                         ? "批准后将滚动更新正式服务镜像并保留现有正式数据库、数据卷与参数。"
-                                        : "批准后将分配正式专属数据库与账号并默认启动正式服务。"}
-                                </Text>
-                                <MetadataList data-selectable="true">
+                                        : "批准后将分配正式专属数据库与账号并默认启动正式服务。"
+                                }
+                            >
+                                <MetadataList
+                                    data-selectable="true"
+                                    label={{
+                                        position: "start",
+                                        width: "7.5rem",
+                                    }}
+                                >
                                     <MetadataListItem label="申请名称">
                                         {service.pending.name || "—"}
                                     </MetadataListItem>
@@ -1074,330 +1062,283 @@ export function ServiceDetailPage({
                                         client={service.pending.client}
                                     />
                                 </MetadataList>
+                            </AppCenterGroup>
 
-                                {pendingAiSummary && (
-                                    <Card
-                                        variant="muted"
-                                        padding={3}
-                                        elevation="none"
-                                    >
-                                        <VStack gap={2} width="100%">
-                                            <HStack
-                                                hAlign="between"
-                                                vAlign="center"
-                                                gap={2}
-                                                wrap="wrap"
-                                            >
-                                                <Heading level={3}>
-                                                    AI 辅助审查报告
-                                                </Heading>
-                                                <Badge
-                                                    variant={
-                                                        pendingAiSummary.badgeVariant
-                                                    }
-                                                    label={
-                                                        pendingAiSummary.label
-                                                    }
-                                                />
-                                            </HStack>
-                                            {pendingBlockCount > 0 && (
-                                                <Banner
-                                                    status="warning"
-                                                    container="card"
-                                                    title={`自上次批准以来累计已有 ${pendingBlockCount} 次镜像被 AI 判为高风险（含当前版本）`}
-                                                />
+                            {pendingAiSummary && (
+                                <AppCenterGroup
+                                    section="pending-ai-review"
+                                    title="AI 辅助审查报告"
+                                    badge={{
+                                        variant: pendingAiSummary.badgeVariant,
+                                        label: pendingAiSummary.label,
+                                    }}
+                                >
+                                    {pendingBlockCount > 0 && (
+                                        <Banner
+                                            status="warning"
+                                            container="card"
+                                            title={`自上次批准以来累计已有 ${pendingBlockCount} 次镜像被 AI 判为高风险（含当前版本）`}
+                                        />
+                                    )}
+                                    {pendingAiSummary.missing ? (
+                                        <Banner
+                                            status="error"
+                                            container="card"
+                                            title="缺少 AI 辅助审查报告"
+                                            description="服务端要求必须完成上架前 AI 辅助审查方可批准；请先驳回并让开发者重新审查提交。"
+                                        />
+                                    ) : pendingAiReview?.status === "failed" ? (
+                                        <Banner
+                                            status="error"
+                                            container="card"
+                                            title="AI 审查未完成"
+                                            description={
+                                                pendingAiReview.error ||
+                                                "审查未能正常完成，建议先驳回让开发者重跑审查。"
+                                            }
+                                        />
+                                    ) : (
+                                        <>
+                                            {(pendingAiReview?.reviewer_model ||
+                                                reviewedAtLabel) && (
+                                                <Text
+                                                    type="supporting"
+                                                    color="secondary"
+                                                >
+                                                    {[
+                                                        pendingAiReview?.reviewer_model
+                                                            ? `模型：${pendingAiReview.reviewer_model}`
+                                                            : "",
+                                                        reviewedAtLabel
+                                                            ? `时间：${reviewedAtLabel}`
+                                                            : "",
+                                                    ]
+                                                        .filter(Boolean)
+                                                        .join(" · ")}
+                                                </Text>
                                             )}
-                                            {pendingAiSummary.missing ? (
-                                                <Banner
-                                                    status="error"
-                                                    container="card"
-                                                    title="缺少 AI 辅助审查报告"
-                                                    description="服务端要求必须完成上架前 AI 辅助审查方可批准；请先驳回并让开发者重新审查提交。"
-                                                />
-                                            ) : pendingAiReview?.status ===
-                                              "failed" ? (
-                                                <Banner
-                                                    status="error"
-                                                    container="card"
-                                                    title="AI 审查未完成"
-                                                    description={
-                                                        pendingAiReview.error ||
-                                                        "审查未能正常完成，建议先驳回让开发者重跑审查。"
-                                                    }
-                                                />
-                                            ) : (
-                                                <>
-                                                    {(pendingAiReview?.reviewer_model ||
-                                                        reviewedAtLabel) && (
-                                                        <Text
-                                                            type="supporting"
-                                                            color="secondary"
-                                                        >
-                                                            {[
-                                                                pendingAiReview?.reviewer_model
-                                                                    ? `模型：${pendingAiReview.reviewer_model}`
-                                                                    : "",
-                                                                reviewedAtLabel
-                                                                    ? `时间：${reviewedAtLabel}`
-                                                                    : "",
-                                                            ]
-                                                                .filter(Boolean)
-                                                                .join(" · ")}
-                                                        </Text>
-                                                    )}
-                                                    {pendingAiReview?.summary && (
-                                                        <Text
-                                                            type="supporting"
-                                                            data-selectable="true"
-                                                        >
-                                                            {
-                                                                pendingAiReview.summary
-                                                            }
-                                                        </Text>
-                                                    )}
-                                                    {pendingAiSummary.findings
-                                                        .length > 0 && (
-                                                        <VStack
-                                                            gap={2}
-                                                            width="100%"
-                                                        >
-                                                            {pendingAiSummary.findings.map(
-                                                                (
-                                                                    finding,
-                                                                    idx,
-                                                                ) => (
-                                                                    <Card
-                                                                        key={`${finding.rule_id}-${finding.file}-${finding.line}-${idx}`}
-                                                                        padding={
-                                                                            2
+                                            {pendingAiReview?.summary && (
+                                                <Text
+                                                    type="supporting"
+                                                    data-selectable="true"
+                                                >
+                                                    {pendingAiReview.summary}
+                                                </Text>
+                                            )}
+                                            {pendingAiSummary.findings.length >
+                                                0 && (
+                                                <VStack gap={3} width="100%">
+                                                    {pendingAiSummary.findings.map(
+                                                        (finding, idx) => (
+                                                            <Fragment
+                                                                key={`${finding.rule_id}-${finding.file}-${finding.line}-${idx}`}
+                                                            >
+                                                                <Divider />
+                                                                <VStack
+                                                                    gap={1}
+                                                                    width="100%"
+                                                                >
+                                                                    <HStack
+                                                                        gap={
+                                                                            1.5
                                                                         }
-                                                                        elevation="none"
+                                                                        vAlign="center"
+                                                                        wrap="wrap"
                                                                     >
-                                                                        <VStack
-                                                                            gap={
-                                                                                1
+                                                                        <Badge
+                                                                            variant={
+                                                                                finding.severity ===
+                                                                                "block"
+                                                                                    ? "error"
+                                                                                    : "warning"
                                                                             }
-                                                                            width="100%"
+                                                                            label={
+                                                                                finding.severity ===
+                                                                                "block"
+                                                                                    ? `${finding.rule_id} 高风险`
+                                                                                    : `${finding.rule_id} 警示`
+                                                                            }
+                                                                        />
+                                                                        <Text
+                                                                            type="supporting"
+                                                                            color="secondary"
+                                                                            wordBreak="break-all"
+                                                                            data-selectable="true"
                                                                         >
-                                                                            <HStack
-                                                                                gap={
-                                                                                    1.5
-                                                                                }
-                                                                                vAlign="center"
-                                                                                wrap="wrap"
-                                                                            >
-                                                                                <Badge
-                                                                                    variant={
-                                                                                        finding.severity ===
-                                                                                        "block"
-                                                                                            ? "error"
-                                                                                            : "warning"
-                                                                                    }
-                                                                                    label={
-                                                                                        finding.severity ===
-                                                                                        "block"
-                                                                                            ? `${finding.rule_id} 高风险`
-                                                                                            : `${finding.rule_id} 警示`
-                                                                                    }
-                                                                                />
-                                                                                <Text
-                                                                                    type="supporting"
-                                                                                    color="secondary"
-                                                                                    wordBreak="break-all"
-                                                                                    data-selectable="true"
-                                                                                >
-                                                                                    {`${finding.file}:${finding.line}`}
-                                                                                </Text>
-                                                                            </HStack>
-                                                                            <Text
-                                                                                type="supporting"
-                                                                                weight="semibold"
-                                                                                data-selectable="true"
-                                                                            >
-                                                                                {
-                                                                                    finding.title
-                                                                                }
-                                                                            </Text>
-                                                                            <Text
-                                                                                type="supporting"
-                                                                                color="secondary"
-                                                                                data-selectable="true"
-                                                                            >
-                                                                                {
-                                                                                    finding.detail
-                                                                                }
-                                                                            </Text>
-                                                                            {finding.suggestion && (
-                                                                                <Text
-                                                                                    type="supporting"
-                                                                                    color="secondary"
-                                                                                    data-selectable="true"
-                                                                                >
-                                                                                    {`建议：${finding.suggestion}`}
-                                                                                </Text>
-                                                                            )}
-                                                                        </VStack>
-                                                                    </Card>
-                                                                ),
-                                                            )}
-                                                        </VStack>
+                                                                            {`${finding.file}:${finding.line}`}
+                                                                        </Text>
+                                                                    </HStack>
+                                                                    <Text
+                                                                        type="supporting"
+                                                                        weight="semibold"
+                                                                        data-selectable="true"
+                                                                    >
+                                                                        {
+                                                                            finding.title
+                                                                        }
+                                                                    </Text>
+                                                                    <Text
+                                                                        type="supporting"
+                                                                        color="secondary"
+                                                                        data-selectable="true"
+                                                                    >
+                                                                        {
+                                                                            finding.detail
+                                                                        }
+                                                                    </Text>
+                                                                    {finding.suggestion && (
+                                                                        <Text
+                                                                            type="supporting"
+                                                                            color="secondary"
+                                                                            data-selectable="true"
+                                                                        >
+                                                                            {`建议：${finding.suggestion}`}
+                                                                        </Text>
+                                                                    )}
+                                                                </VStack>
+                                                            </Fragment>
+                                                        ),
                                                     )}
-                                                </>
-                                            )}
-                                            {(pendingAiReview?.skipped_file_count ??
-                                                0) > 0 && (
-                                                <VStack gap={1} width="100%">
-                                                    <Text
-                                                        type="supporting"
-                                                        color="secondary"
-                                                    >
-                                                        {`未审查文件（共 ${pendingAiReview?.skipped_file_count} 个${
-                                                            (pendingAiReview
-                                                                ?.skipped_files
-                                                                ?.length ?? 0) >
-                                                            0
-                                                                ? "，以下为样例"
-                                                                : ""
-                                                        }）：`}
-                                                    </Text>
-                                                    {(
-                                                        pendingAiReview?.skipped_files ??
-                                                        []
-                                                    ).map((path) => (
-                                                        <Text
-                                                            key={path}
-                                                            type="supporting"
-                                                            color="secondary"
-                                                            wordBreak="break-all"
-                                                            data-selectable="true"
-                                                        >
-                                                            {`· ${path}`}
-                                                        </Text>
-                                                    ))}
                                                 </VStack>
                                             )}
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                审查盲区说明：客户端打包产物（client/ui/
-                                                与 client/runtime.js）不纳入本期
-                                                AI
-                                                审查，依赖各端已有的运行时隔离、CSP、宿主权限校验和管理员权限清单复核；不同端的隔离强度存在差异，客户端业务行为仍属于审查盲区。
-                                            </Text>
-                                        </VStack>
-                                    </Card>
-                                )}
+                                        </>
+                                    )}
+                                    {(pendingAiReview?.skipped_file_count ??
+                                        0) > 0 && (
+                                        <>
+                                            <Divider />
+                                            <VStack gap={1} width="100%">
+                                                <Text
+                                                    type="supporting"
+                                                    color="secondary"
+                                                >
+                                                    {`未审查文件（共 ${pendingAiReview?.skipped_file_count} 个${
+                                                        (pendingAiReview
+                                                            ?.skipped_files
+                                                            ?.length ?? 0) > 0
+                                                            ? "，以下为样例"
+                                                            : ""
+                                                    }）：`}
+                                                </Text>
+                                                {(
+                                                    pendingAiReview?.skipped_files ??
+                                                    []
+                                                ).map((path) => (
+                                                    <Text
+                                                        key={path}
+                                                        type="supporting"
+                                                        color="secondary"
+                                                        wordBreak="break-all"
+                                                        data-selectable="true"
+                                                    >
+                                                        {`· ${path}`}
+                                                    </Text>
+                                                ))}
+                                            </VStack>
+                                        </>
+                                    )}
+                                    <Divider />
+                                    <Text type="supporting" color="secondary">
+                                        审查盲区说明：客户端打包产物（client/ui/
+                                        与 client/runtime.js）不纳入本期 AI
+                                        审查，依赖各端已有的运行时隔离、CSP、宿主权限校验和管理员权限清单复核；不同端的隔离强度存在差异，客户端业务行为仍属于审查盲区。
+                                    </Text>
+                                </AppCenterGroup>
+                            )}
 
-                                {service.pending.exception_note && (
-                                    <Card
-                                        variant="muted"
-                                        padding={3}
-                                        elevation="none"
+                            {service.pending.exception_note && (
+                                <AppCenterGroup
+                                    section="pending-exception-note"
+                                    title="开发者自述例外说明（非平台验证）"
+                                    badge={{
+                                        variant: "neutral",
+                                        label: "开发者自述",
+                                    }}
+                                >
+                                    <Text
+                                        type="supporting"
+                                        data-selectable="true"
                                     >
-                                        <VStack gap={1.5} width="100%">
-                                            <HStack
-                                                hAlign="between"
-                                                vAlign="center"
-                                                gap={2}
-                                                wrap="wrap"
-                                            >
-                                                <Heading level={3}>
-                                                    开发者自述例外说明（非平台验证）
-                                                </Heading>
-                                                <Badge
-                                                    variant="neutral"
-                                                    label="开发者自述"
-                                                />
-                                            </HStack>
-                                            <Text
-                                                type="supporting"
-                                                data-selectable="true"
-                                            >
-                                                {service.pending.exception_note}
-                                            </Text>
-                                        </VStack>
-                                    </Card>
-                                )}
+                                        {service.pending.exception_note}
+                                    </Text>
+                                </AppCenterGroup>
+                            )}
 
-                                {pendingDefs.length > 0 && (
-                                    <VStack gap={3} width="100%">
-                                        <Heading level={3}>
-                                            上架运行参数
-                                        </Heading>
-                                        <ServiceSettingsForm
-                                            defs={pendingDefs}
-                                            saved={service.settings ?? []}
-                                            drafts={pendingDrafts}
-                                            clears={{}}
-                                            disabled={busy}
-                                            allowClear={false}
-                                            submitError={pendingError}
-                                            onChangeField={(key, value) => {
-                                                setPendingError("");
-                                                setPendingDrafts((prev) => ({
-                                                    ...prev,
-                                                    [key]: value,
-                                                }));
-                                            }}
-                                        />
-                                    </VStack>
-                                )}
+                            {pendingDefs.length > 0 && (
+                                <AppCenterGroup
+                                    section="pending-settings"
+                                    title="上架运行参数"
+                                >
+                                    <ServiceSettingsForm
+                                        defs={pendingDefs}
+                                        saved={service.settings ?? []}
+                                        drafts={pendingDrafts}
+                                        clears={{}}
+                                        disabled={busy}
+                                        allowClear={false}
+                                        submitError={pendingError}
+                                        onChangeField={(key, value) => {
+                                            setPendingError("");
+                                            setPendingDrafts((prev) => ({
+                                                ...prev,
+                                                [key]: value,
+                                            }));
+                                        }}
+                                    />
+                                </AppCenterGroup>
+                            )}
 
-                                {administrator && (
-                                    <HStack gap={2} hAlign="end">
-                                        <Button
-                                            label="拒绝"
-                                            variant="secondary"
-                                            isDisabled={busy}
-                                            onClick={() =>
-                                                void onReview(service, false)
-                                            }
-                                        />
-                                        <Button
-                                            label="批准"
-                                            variant="primary"
-                                            isLoading={busy}
-                                            isDisabled={
-                                                busy ||
-                                                !pendingValidation.valid ||
-                                                pendingMissing.length > 0 ||
-                                                Boolean(
-                                                    pendingAiSummary?.missing,
-                                                )
-                                            }
-                                            onClick={() => {
-                                                const inputs =
-                                                    buildSettingInputs(
-                                                        pendingDefs,
-                                                        service.settings ?? [],
-                                                        pendingDrafts,
-                                                        {},
-                                                    );
-                                                if (
-                                                    pendingAiSummary?.strongConfirmKind
-                                                ) {
-                                                    setForceChecked(false);
-                                                    setForceConfirm({
-                                                        kind: pendingAiSummary.strongConfirmKind,
-                                                        inputs,
-                                                        requestId:
-                                                            service.pending
-                                                                ?.request_id ??
-                                                            "",
-                                                    });
-                                                    return;
-                                                }
-                                                void handleApprovePending(
+                            {administrator && (
+                                <HStack gap={2} hAlign="end" width="100%">
+                                    <Button
+                                        label="拒绝"
+                                        variant="secondary"
+                                        size="sm"
+                                        isDisabled={busy}
+                                        onClick={() =>
+                                            void onReview(service, false)
+                                        }
+                                    />
+                                    <Button
+                                        label="批准"
+                                        variant="primary"
+                                        size="sm"
+                                        isLoading={busy}
+                                        isDisabled={
+                                            busy ||
+                                            !pendingValidation.valid ||
+                                            pendingMissing.length > 0 ||
+                                            Boolean(pendingAiSummary?.missing)
+                                        }
+                                        onClick={() => {
+                                            const inputs = buildSettingInputs(
+                                                pendingDefs,
+                                                service.settings ?? [],
+                                                pendingDrafts,
+                                                {},
+                                            );
+                                            if (
+                                                pendingAiSummary?.strongConfirmKind
+                                            ) {
+                                                setForceChecked(false);
+                                                setForceConfirm({
+                                                    kind: pendingAiSummary.strongConfirmKind,
                                                     inputs,
-                                                    false,
-                                                );
-                                            }}
-                                        />
-                                    </HStack>
-                                )}
-                            </VStack>
-                        </Card>
+                                                    requestId:
+                                                        service.pending
+                                                            ?.request_id ?? "",
+                                                });
+                                                return;
+                                            }
+                                            void handleApprovePending(
+                                                inputs,
+                                                false,
+                                            );
+                                        }}
+                                    />
+                                </HStack>
+                            )}
+                        </>
                     )}
                 </VStack>
             )}

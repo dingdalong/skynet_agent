@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -1255,5 +1257,106 @@ describe("app-center presentation helpers", () => {
             );
             expect(servicesHtml.includes("显示更多")).toBe(hasMore);
         }
+    });
+
+    it("enforces Stage 4C macOS surface tokens, zero !important CSS, grouped pages, and modal-close focus restoration", () => {
+        const css = readFileSync(
+            resolve(
+                import.meta.dirname,
+                "../builtins/app-center/src/styles.css",
+            ),
+            "utf8",
+        );
+        expect(css).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+        expect(css).not.toContain("!important");
+        expect(css).not.toMatch(/\bx[0-9a-z]{5,}\b/);
+
+        const viewSource = readFileSync(
+            resolve(import.meta.dirname, "../builtins/app-center/src/view.tsx"),
+            "utf8",
+        );
+        expect(viewSource).toContain("focusAfterModalClose");
+        expect(viewSource).toContain('addEventListener("close"');
+        expect(viewSource).toContain('data-service-dirty-badge="true"');
+
+        const failedLocal: AppSummary = {
+            ...localApps[0],
+            id: "broken-app",
+            name: "故障测试应用",
+            source: "catalog",
+            status: "failed",
+            error: "连接超时",
+        };
+        const installedHtml = renderToStaticMarkup(
+            createElement(InstalledPage, {
+                items: [
+                    {
+                        key: "agent",
+                        appId: "agent",
+                        name: "Agent",
+                        localApp: localApps[0],
+                        listed: true,
+                    },
+                    {
+                        key: "broken-app",
+                        appId: "broken-app",
+                        name: "故障测试应用",
+                        localApp: failedLocal,
+                        listed: true,
+                    },
+                ],
+                updates: [
+                    {
+                        key: "broken-app",
+                        appId: "broken-app",
+                        name: "故障测试应用",
+                        localApp: failedLocal,
+                        client: {
+                            version: "1.2.0",
+                            build: "b2",
+                            digest: "d2",
+                            size: 1024,
+                            permissions: [],
+                            network_origins: [],
+                        },
+                        listed: true,
+                    },
+                ],
+                totalCount: 2,
+                query: "",
+                onClear: () => {},
+                onUpdate: () => {},
+                onOpen: () => {},
+                onDetails: () => {},
+                onRemove: () => {},
+            }),
+        );
+        expect(installedHtml).toContain('data-macos-group="true"');
+        expect(installedHtml).toContain('data-macos-section-label="true"');
+        expect(installedHtml).toContain('data-app-icon-tile="artwork"');
+        expect(installedHtml).toContain("运行异常");
+
+        const appDetailHtml = renderToStaticMarkup(
+            createElement(AppPage, {
+                item: {
+                    key: "agent",
+                    appId: "agent",
+                    name: "Agent",
+                    version: "1.19.3",
+                    online: true,
+                    listed: true,
+                    localApp: localApps[0],
+                    cover: "./covers/agent.webp",
+                },
+                action: "open",
+                busy: false,
+                onAction: () => {},
+                onOpen: () => {},
+            }),
+        );
+        expect(appDetailHtml.match(/<h1\b/g)?.length).toBe(1);
+        expect(appDetailHtml).toContain('data-app-overview-strip="true"');
+        expect(appDetailHtml).toContain('data-macos-group="true"');
+        expect(appDetailHtml).toContain('data-macos-section-label="true"');
     });
 });

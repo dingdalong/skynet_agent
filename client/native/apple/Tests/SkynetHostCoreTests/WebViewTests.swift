@@ -1898,10 +1898,22 @@ final class WebViewTests: XCTestCase {
         let harness = WebHarness(core: core, entry: try XCTUnwrap(core.appCatalog.entries["app-center"]))
         defer { harness.close() }
 
-        // Explore starts with 24 items, expands to 26, opens #25, checks single description & ordering, and keeps 26 + focus on return.
+        // Explore starts with 24 items, expands to 26, opens #25 at non-zero scroll, checks single H1,
+        // overview strip, aligned macOS groups, initial focus, and restores scroll + focus via both back button and narrow Drawer.
         try await harness.until("document.querySelectorAll('[data-discover-app]').length === 24")
         try await harness.click("显示更多（剩余 2 项）")
         try await harness.until("document.querySelectorAll('[data-discover-app]').length === 26")
+        let scrolledBeforeOpen =
+            try await harness.web.evaluateJavaScript(
+                """
+                (() => {
+                    const row = document.querySelector('[data-discover-app="app-25"]');
+                    row?.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    const scroller = row?.closest('.astryx-layout-content') ?? document.scrollingElement;
+                    return scroller ? scroller.scrollTop : 0;
+                })()
+                """) as? Double ?? 0
+        XCTAssertGreaterThan(scrolledBeforeOpen, 200)
         _ = try await harness.web.evaluateJavaScript(
             "document.querySelector('[data-discover-app=\"app-25\"] button:not([data-discover-action])')?.click()"
         )
@@ -1913,21 +1925,98 @@ final class WebViewTests: XCTestCase {
                 const occurrences = text.split(desc).length - 1;
                 const permIdx = text.indexOf('权限与隐私');
                 const idIdx = text.indexOf('应用标识');
-                return occurrences === 1 && permIdx > 0 && idIdx > permIdx;
+                const h1Count = document.querySelectorAll('h1').length;
+                const groups = Array.from(document.querySelectorAll('[data-app-detail="true"] [data-macos-group="true"]'));
+                const lefts = groups.map(el => el.getBoundingClientRect().left);
+                const rights = groups.map(el => el.getBoundingClientRect().right);
+                const aligned = groups.length >= 3
+                    && (Math.max(...lefts) - Math.min(...lefts)) <= 1.5
+                    && (Math.max(...rights) - Math.min(...rights)) <= 1.5;
+                const hasOverview = document.querySelector('[data-app-overview-strip="true"]') !== null;
+                const initialFocused = document.activeElement?.textContent?.trim() === '返回探索';
+                return occurrences === 1 && permIdx > 0 && idIdx > permIdx
+                    && h1Count === 1 && aligned && hasOverview && initialFocused;
             })()
             """
         )
         try await harness.click("返回探索")
         try await harness.until(
             """
-            document.querySelectorAll('[data-discover-app]').length === 26
-                && document.activeElement?.closest('[data-discover-app]')?.dataset.discoverApp === 'app-25'
+            (() => {
+                const row = document.querySelector('[data-discover-app="app-25"]');
+                const scroller = row?.closest('.astryx-layout-content') ?? document.scrollingElement;
+                return document.querySelectorAll('[data-discover-app]').length === 26
+                    && (scroller?.scrollTop ?? 0) > 200
+                    && document.activeElement?.closest('[data-discover-app]')?.dataset.discoverApp === 'app-25';
+            })()
             """
         )
 
-        // Services expands to 26, opens #25, guards unsaved parameter edits on leave, and keeps 26 + focus on return.
+        // Narrow Drawer return (375px) must wait for modal dialog close and restore both scrollTop and app-25 focus.
+        harness.web.setFrameSize(NSSize(width: 375, height: 640))
+        try await harness.until(
+            "innerWidth <= 400 && document.querySelector('nav[aria-label=\"应用中心导航\"]:not(dialog *)') === null"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            (() => {
+                const row = document.querySelector('[data-discover-app="app-25"]');
+                row?.scrollIntoView({ block: 'center', behavior: 'instant' });
+                row?.querySelector('button:not([data-discover-action])')?.click();
+            })()
+            """
+        )
+        try await harness.until(
+            "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"app-25\"]') !== null && document.activeElement?.textContent?.trim() === '返回探索'"
+        )
+        try await harness.activateToolbar("sidebar")
+        try await harness.until("document.querySelector('dialog[open]') !== null")
+        _ = try await harness.web.evaluateJavaScript(
+            """
+            Array.from(document.querySelectorAll('dialog[open] nav[aria-label="应用中心导航"] button'))
+                .find(b => b.textContent.trim().startsWith('探索'))?.click()
+            """
+        )
+        try await harness.until(
+            """
+            (() => {
+                const row = document.querySelector('[data-discover-app="app-25"]');
+                const scroller = row?.closest('.astryx-layout-content') ?? document.scrollingElement;
+                return document.querySelector('dialog[open]') === null
+                    && document.querySelector('[data-app-detail]') === null
+                    && (scroller?.scrollTop ?? 0) > 200
+                    && document.activeElement?.closest('[data-discover-app]')?.dataset.discoverApp === 'app-25';
+            })()
+            """
+        )
+
+        // Restore wide desktop width and verify Installed grouped icons & inline Services filter pills.
+        harness.web.setFrameSize(NSSize(width: 1280, height: 800))
+        try await harness.until("innerWidth >= 1000")
+        try await harness.click("已安装")
+        try await harness.until(
+            """
+            document.querySelector('[data-app-center-section="installed"] [data-macos-group="true"]') !== null
+                && document.querySelector('[data-installed-app="agent"] [data-app-icon-tile="artwork"]') !== null
+            """
+        )
+
+        // Services expands to 26, displays all 5 status filters inline at wide width, opens #25, shows dirty badge,
+        // guards unsaved parameter edits on leave, and keeps 26 + focus on return.
         try await harness.click("服务管理")
         try await harness.until("document.querySelectorAll('article[data-service-id]').length === 24")
+        try await harness.until(
+            """
+            (() => {
+                const group = document.querySelector('[aria-label="按状态筛选服务"]');
+                if (!group) return false;
+                const visible = Array.from(group.querySelectorAll('button'))
+                    .filter(b => !b.closest('[inert]') && !b.closest('[aria-hidden="true"]'))
+                    .map(b => b.innerText.trim());
+                return ['全部', '待审', '运行中', '已停止', '需关注'].every(label => visible.includes(label));
+            })()
+            """
+        )
         try await harness.click("显示更多（剩余 2 项）")
         try await harness.until("document.querySelectorAll('article[data-service-id]').length === 26")
         try await harness.click("查看 服务 25 详情")
@@ -1937,7 +2026,11 @@ final class WebViewTests: XCTestCase {
                 const detail = document.querySelector('[data-service-detail="svc-25"]');
                 if (!detail) return false;
                 const hasDuplicateScopeHeading = Array.from(detail.querySelectorAll('h2')).some(h => h.textContent.trim() === '正式服务');
-                return !hasDuplicateScopeHeading && detail.innerText.includes('实例数');
+                const groups = Array.from(detail.querySelectorAll('[data-macos-group="true"]'));
+                const lefts = groups.map(el => el.getBoundingClientRect().left);
+                const aligned = groups.length >= 2 && (Math.max(...lefts) - Math.min(...lefts)) <= 1.5;
+                const initialFocused = document.activeElement?.textContent?.trim() === '返回服务管理';
+                return !hasDuplicateScopeHeading && aligned && initialFocused && detail.innerText.includes('实例数');
             })()
             """
         )
@@ -1958,7 +2051,8 @@ final class WebViewTests: XCTestCase {
             (() => {
                 const label = Array.from(document.querySelectorAll('label')).find(l => l.textContent.includes('实例数'));
                 const input = label?.htmlFor ? document.getElementById(label.htmlFor) : document.querySelector('[data-service-detail="svc-25"] input');
-                return input?.value === '7';
+                const dirtyBadge = document.querySelector('[data-service-dirty-badge="true"]')?.textContent?.trim();
+                return input?.value === '7' && dirtyBadge === '未保存修改';
             })()
             """
         )
