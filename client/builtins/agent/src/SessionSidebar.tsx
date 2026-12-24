@@ -545,6 +545,7 @@ function SidebarFilterBar({
             </StackItem>
             {(runningCount > 0 || runningOnly) && (
                 <ToggleButton
+                    data-agent-running-filter="true"
                     label={`运行中 ${runningCount.toLocaleString("zh-CN")}`}
                     size="sm"
                     isPressed={runningOnly}

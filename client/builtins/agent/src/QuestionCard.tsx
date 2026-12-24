@@ -1,4 +1,4 @@
-import { useId, useState, type SubmitEvent } from "react";
+import { Fragment, useId, useRef, useState, type SubmitEvent } from "react";
 import {
     Badge,
     Banner,
@@ -6,11 +6,13 @@ import {
     Card,
     CheckboxList,
     CheckboxListItem,
+    Divider,
     HStack,
     Heading,
     RadioList,
     RadioListItem,
     ScrollableArea,
+    StatusDot,
     Text,
     TextInput,
     VStack,
@@ -40,6 +42,7 @@ export function QuestionCard({
     const [otherTexts, setOtherTexts] = useState<Record<string, string>>({});
     const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
     const [formError, setFormError] = useState("");
+    const compositionEndAtRef = useRef(0);
     const busy = disabled || submitting;
 
     function clearError(questionId: string) {
@@ -110,18 +113,36 @@ export function QuestionCard({
     }
 
     return (
-        <Card padding={4} width="100%" className="agent-question-card">
+        <Card
+            padding={3}
+            width="100%"
+            className="agent-question-card"
+            data-agent-question-card="true"
+        >
             <VStack
                 as="form"
                 aria-labelledby={headingId}
-                gap={3}
+                gap={2}
                 width="100%"
                 onSubmit={handleSubmit}
+                onCompositionStartCapture={() => {
+                    compositionEndAtRef.current = 0;
+                }}
+                onCompositionEndCapture={() => {
+                    compositionEndAtRef.current = performance.now();
+                }}
             >
                 <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
-                    <Heading id={headingId} level={4}>
-                        Agent 需要你确认
-                    </Heading>
+                    <HStack gap={2} vAlign="center">
+                        <StatusDot
+                            variant="accent"
+                            isPulsing={!busy}
+                            label="等待确认"
+                        />
+                        <Heading id={headingId} level={4}>
+                            Agent 需要你确认
+                        </Heading>
+                    </HStack>
                     <Badge
                         variant="info"
                         label={
@@ -132,12 +153,13 @@ export function QuestionCard({
                     />
                 </HStack>
                 {formError && <Banner status="error" title={formError} />}
+                <Divider variant="subtle" />
                 <ScrollableArea
                     label="待确认问题"
                     overscroll="contain"
                     className="agent-question-scroll"
                 >
-                    <VStack gap={4} width="100%">
+                    <VStack gap={3} width="100%">
                         {question.questions.map((item, index) => {
                             const selected = selections[item.id] ?? [];
                             const otherText = otherTexts[item.id] ?? "";
@@ -147,119 +169,130 @@ export function QuestionCard({
                                     ? `${index + 1}. ${item.question}`
                                     : item.question;
                             return (
-                                <VStack key={item.id} gap={2} width="100%">
-                                    {item.multi_select ? (
-                                        <CheckboxList
-                                            label={questionLabel}
-                                            description="可多选"
-                                            value={selected}
-                                            onChange={(values) =>
-                                                setMultiSelection(
-                                                    item.id,
-                                                    values,
-                                                )
-                                            }
-                                            isDisabled={busy}
-                                            status={
-                                                error
-                                                    ? {
-                                                          type: "error",
-                                                          message: error,
-                                                      }
-                                                    : undefined
-                                            }
+                                <Fragment key={item.id}>
+                                    {index > 0 && <Divider variant="subtle" />}
+                                    <VStack gap={2} width="100%">
+                                        {item.multi_select ? (
+                                            <CheckboxList
+                                                label={questionLabel}
+                                                description="可多选"
+                                                value={selected}
+                                                onChange={(values) =>
+                                                    setMultiSelection(
+                                                        item.id,
+                                                        values,
+                                                    )
+                                                }
+                                                isDisabled={busy}
+                                                status={
+                                                    error
+                                                        ? {
+                                                              type: "error",
+                                                              message: error,
+                                                          }
+                                                        : undefined
+                                                }
+                                                width="100%"
+                                            >
+                                                {item.options.map((option) => (
+                                                    <CheckboxListItem
+                                                        key={option.label}
+                                                        label={option.label}
+                                                        value={option.label}
+                                                        description={
+                                                            option.description ? (
+                                                                <Text
+                                                                    type="supporting"
+                                                                    color="secondary"
+                                                                >
+                                                                    {
+                                                                        option.description
+                                                                    }
+                                                                </Text>
+                                                            ) : undefined
+                                                        }
+                                                    />
+                                                ))}
+                                            </CheckboxList>
+                                        ) : (
+                                            <RadioList
+                                                label={questionLabel}
+                                                value={selected[0] ?? ""}
+                                                onChange={(value) =>
+                                                    setSingleSelection(
+                                                        item.id,
+                                                        value,
+                                                    )
+                                                }
+                                                htmlName={`ask-user-${question.call_id}-${item.id}`}
+                                                isDisabled={busy}
+                                                status={
+                                                    error
+                                                        ? {
+                                                              type: "error",
+                                                              message: error,
+                                                          }
+                                                        : undefined
+                                                }
+                                                width="100%"
+                                            >
+                                                {item.options.map((option) => (
+                                                    <RadioListItem
+                                                        key={option.label}
+                                                        label={option.label}
+                                                        value={option.label}
+                                                        description={
+                                                            option.description ? (
+                                                                <Text
+                                                                    type="supporting"
+                                                                    color="secondary"
+                                                                >
+                                                                    {
+                                                                        option.description
+                                                                    }
+                                                                </Text>
+                                                            ) : undefined
+                                                        }
+                                                    />
+                                                ))}
+                                            </RadioList>
+                                        )}
+                                        <TextInput
+                                            label="其他补充"
+                                            isOptional
+                                            size="sm"
                                             width="100%"
-                                        >
-                                            {item.options.map((option) => (
-                                                <CheckboxListItem
-                                                    key={option.label}
-                                                    label={option.label}
-                                                    value={option.label}
-                                                    description={
-                                                        option.description ? (
-                                                            <Text
-                                                                type="supporting"
-                                                                color="secondary"
-                                                            >
-                                                                {
-                                                                    option.description
-                                                                }
-                                                            </Text>
-                                                        ) : undefined
-                                                    }
-                                                />
-                                            ))}
-                                        </CheckboxList>
-                                    ) : (
-                                        <RadioList
-                                            label={questionLabel}
-                                            value={selected[0] ?? ""}
+                                            placeholder="可补充细节，或不选预设项直接填写你的想法…"
+                                            value={otherText}
                                             onChange={(value) =>
-                                                setSingleSelection(
-                                                    item.id,
-                                                    value,
-                                                )
+                                                setOtherText(item.id, value)
                                             }
-                                            htmlName={`ask-user-${question.call_id}-${item.id}`}
                                             isDisabled={busy}
-                                            status={
-                                                error
-                                                    ? {
-                                                          type: "error",
-                                                          message: error,
-                                                      }
-                                                    : undefined
-                                            }
-                                            width="100%"
-                                        >
-                                            {item.options.map((option) => (
-                                                <RadioListItem
-                                                    key={option.label}
-                                                    label={option.label}
-                                                    value={option.label}
-                                                    description={
-                                                        option.description ? (
-                                                            <Text
-                                                                type="supporting"
-                                                                color="secondary"
-                                                            >
-                                                                {
-                                                                    option.description
-                                                                }
-                                                            </Text>
-                                                        ) : undefined
-                                                    }
-                                                />
-                                            ))}
-                                        </RadioList>
-                                    )}
-                                    <TextInput
-                                        label="其他补充"
-                                        isOptional
-                                        size="sm"
-                                        width="100%"
-                                        placeholder="可补充细节，或不选预设项直接填写你的想法…"
-                                        value={otherText}
-                                        onChange={(value) =>
-                                            setOtherText(item.id, value)
-                                        }
-                                        isDisabled={busy}
-                                        onKeyDown={(event) => {
-                                            if (
-                                                event.key === "Enter" &&
-                                                (event.nativeEvent
-                                                    .isComposing ||
-                                                    event.keyCode === 229)
-                                            ) {
-                                                event.preventDefault();
-                                            }
-                                        }}
-                                    />
-                                </VStack>
+                                            onKeyDown={(event) => {
+                                                const justEndedComposition =
+                                                    compositionEndAtRef.current >
+                                                        0 &&
+                                                    performance.now() -
+                                                        compositionEndAtRef.current <
+                                                        40;
+                                                if (
+                                                    event.key === "Enter" &&
+                                                    (event.nativeEvent
+                                                        .isComposing ||
+                                                        event.keyCode === 229 ||
+                                                        justEndedComposition)
+                                                ) {
+                                                    event.preventDefault();
+                                                }
+                                            }}
+                                        />
+                                    </VStack>
+                                </Fragment>
                             );
                         })}
                     </VStack>
                 </ScrollableArea>
+                <Divider variant="subtle" />
                 <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
                     <Text type="supporting" color="secondary">
                         提交后 Agent 将按你的选择继续执行

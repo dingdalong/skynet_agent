@@ -26,11 +26,13 @@ import {
     LayoutFooter,
     LayoutHeader,
     Spinner,
+    StatusDot,
     Text,
     VStack,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
+    DocumentDuplicateIcon,
     ExclamationTriangleIcon,
     FolderIcon,
     FolderOpenIcon,
@@ -54,6 +56,7 @@ import {
 import type { AgentState } from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
 import { AgentSettings } from "./AgentSettings";
+import { focusAfterModalClose } from "./AgentSurface";
 import { Connection } from "./Connection";
 import { MessageRow } from "./Messages";
 import { ProjectFiles } from "./ProjectFiles";
@@ -217,6 +220,15 @@ function Agent() {
     const connection = state
         ? connectionStatusMeta(state.connection.status, state.syncing)
         : null;
+    const selectedIdForRetry = state?.selectedId ?? "";
+    const lastRunIdForRetry = latestAssistant(session)?.run_id ?? "";
+    const retryLast = useCallback(() => {
+        if (!lastRunIdForRetry) return;
+        void send("chat.retry", {
+            target: selectedIdForRetry,
+            runId: lastRunIdForRetry,
+        });
+    }, [lastRunIdForRetry, selectedIdForRetry, send]);
     const toggleSidebar = () => {
         if (wide) setSidebarCollapsed((collapsed) => !collapsed);
         else setDrawerOpen((open) => !open);
@@ -238,7 +250,11 @@ function Agent() {
             setFilesProjectId(null);
         }
         void send("session.new", { id: project });
-        requestAnimationFrame(() => composerHandle.current?.focus());
+        focusAfterModalClose(() =>
+            document.querySelector<HTMLElement>(
+                "#agent-message [contenteditable]",
+            ),
+        );
     };
     const selectSession = (sessionId: string) => {
         setSettingsOpen(false);
@@ -252,10 +268,17 @@ function Agent() {
         captureChatScroll();
         setSettingsOpen(true);
     }, [captureChatScroll]);
+    const closeSettings = useCallback(() => {
+        setSettingsOpen(false);
+        requestAnimationFrame(() => composerHandle.current?.focus());
+    }, []);
     const closeProjectFiles = useCallback(() => {
         setFilesDrawerOpen(false);
         setFilesProjectId(null);
-    }, []);
+        if (!wideFilesPanel) {
+            requestAnimationFrame(() => composerHandle.current?.focus());
+        }
+    }, [wideFilesPanel]);
     const openProjectFiles = useCallback(
         (projectId: string) => {
             setSettingsOpen(false);
@@ -443,13 +466,6 @@ function Agent() {
         !state.syncing &&
         online &&
         !isSending(state, state.selectedId);
-    const retryLast = () => {
-        if (!last) return;
-        void send("chat.retry", {
-            target: state.selectedId,
-            runId: last.run_id,
-        });
-    };
     const reduceMotion = snapshot?.preferences.reduceMotion ?? false;
     const showOfflineBanner =
         !!session && !online && !error && !state.notice && !!connection;
@@ -533,23 +549,69 @@ function Agent() {
                                                     paddingBlock={1.5}
                                                 >
                                                     <HStack
-                                                        gap={1.5}
+                                                        gap={2}
                                                         vAlign="center"
                                                         style={{ minWidth: 0 }}
                                                     >
-                                                        <Icon
-                                                            icon={FolderIcon}
-                                                            size="sm"
-                                                            color="secondary"
-                                                        />
-                                                        <Text
-                                                            size="sm"
-                                                            weight="medium"
-                                                            color="secondary"
-                                                            maxLines={1}
+                                                        <HStack
+                                                            gap={1.5}
+                                                            vAlign="center"
+                                                            style={{
+                                                                minWidth: 0,
+                                                            }}
                                                         >
-                                                            {currentProjectName}
-                                                        </Text>
+                                                            <Icon
+                                                                icon={
+                                                                    FolderIcon
+                                                                }
+                                                                size="sm"
+                                                                color="secondary"
+                                                            />
+                                                            <Text
+                                                                size="sm"
+                                                                weight="medium"
+                                                                color="secondary"
+                                                                maxLines={1}
+                                                            >
+                                                                {
+                                                                    currentProjectName
+                                                                }
+                                                            </Text>
+                                                        </HStack>
+                                                        {(currentQuestion ||
+                                                            session?.session
+                                                                .run_id) && (
+                                                            <HStack
+                                                                gap={1}
+                                                                vAlign="center"
+                                                                style={{
+                                                                    flexShrink: 0,
+                                                                }}
+                                                                data-agent-session-live-status="true"
+                                                            >
+                                                                <StatusDot
+                                                                    variant="accent"
+                                                                    isPulsing
+                                                                    label={
+                                                                        currentQuestion
+                                                                            ? "等待确认"
+                                                                            : "执行中"
+                                                                    }
+                                                                />
+                                                                <Text
+                                                                    type="supporting"
+                                                                    color="secondary"
+                                                                    style={{
+                                                                        whiteSpace:
+                                                                            "nowrap",
+                                                                    }}
+                                                                >
+                                                                    {currentQuestion
+                                                                        ? "等待确认"
+                                                                        : "执行中"}
+                                                                </Text>
+                                                            </HStack>
+                                                        )}
                                                     </HStack>
                                                     <Button
                                                         label="项目文件"
@@ -564,7 +626,11 @@ function Agent() {
                                                         icon={
                                                             <Icon
                                                                 icon={
-                                                                    FolderOpenIcon
+                                                                    filesOpen &&
+                                                                    activeFilesProjectId ===
+                                                                        currentProjectId
+                                                                        ? FolderOpenIcon
+                                                                        : DocumentDuplicateIcon
                                                                 }
                                                                 size="sm"
                                                             />
@@ -881,7 +947,7 @@ function Agent() {
                                 state={state}
                                 send={send}
                                 wide={wide}
-                                close={() => setSettingsOpen(false)}
+                                close={closeSettings}
                             />
                         </VStack>
                     )}

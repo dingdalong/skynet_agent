@@ -1,11 +1,10 @@
-import { useRef, useState, type SubmitEvent } from "react";
+import { Fragment, useRef, useState, type SubmitEvent } from "react";
 import {
     Badge,
     Banner,
     Button,
-    Card,
     CheckboxInput,
-    Heading,
+    Divider,
     HStack,
     Icon,
     IconButton,
@@ -19,6 +18,7 @@ import type {
     AgentModelProvider,
     ModelOption,
 } from "@skynet/agent-client/types";
+import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
 
 const MAX_CONTEXT_WINDOW = 4000000;
@@ -220,15 +220,21 @@ export function ModelProviderSettings({
     }
 
     return (
-        <Card padding={4} width="100%">
-            <VStack
-                as="form"
-                aria-label="模型服务"
-                gap={3}
-                onSubmit={submit}
-                onChange={() => setError("")}
+        <VStack
+            as="form"
+            aria-label="模型服务"
+            gap={5}
+            width="100%"
+            onSubmit={submit}
+            onChange={() => setError("")}
+        >
+            <AgentSectionGroup
+                title="连接与密钥"
+                badge={<Badge variant="info" label="管理员配置" />}
             >
-                <Heading level={2}>模型服务</Heading>
+                <Text type="supporting" color="secondary">
+                    仅修改模型与密钥配置，不影响当前运行中的任务与工具权限。
+                </Text>
                 <TextInput
                     label="服务地址"
                     value={address}
@@ -240,6 +246,7 @@ export function ModelProviderSettings({
                     hasSpellCheck={false}
                     description="支持 Responses API 的基础地址，请求时追加 /responses。"
                 />
+                <Divider variant="subtle" />
                 <VStack gap={1.5} width="100%">
                     <HStack gap={1.5} vAlign="center" wrap="wrap">
                         <Badge variant="neutral" label="机密字段" />
@@ -268,71 +275,103 @@ export function ModelProviderSettings({
                         }
                     />
                 </VStack>
+            </AgentSectionGroup>
+
+            <AgentSectionGroup
+                title="模型清单"
+                badge={
+                    <Badge
+                        variant="neutral"
+                        label={models.length.toLocaleString("zh-CN")}
+                        style={{ fontVariantNumeric: "tabular-nums" }}
+                    />
+                }
+                endContent={
+                    <Button
+                        type="button"
+                        label="添加模型"
+                        size="sm"
+                        isDisabled={models.length >= 32}
+                        variant="secondary"
+                        onClick={() =>
+                            setModels([
+                                ...models,
+                                {
+                                    id: "",
+                                    name: "",
+                                    image_input: false,
+                                    context_window: "",
+                                    row: sequence.current++,
+                                },
+                            ])
+                        }
+                    />
+                }
+            >
                 {models.map((item, i) => (
-                    <HStack key={item.row} gap={2} vAlign="end" wrap="wrap">
-                        <TextInput
-                            label={`模型 ID ${i + 1}`}
-                            isRequired
-                            value={item.id}
-                            onChange={(v) => edit(item.row, "id", v)}
-                            autoCapitalize="none"
-                            hasAutoCorrect={false}
-                            hasSpellCheck={false}
-                        />
-                        <TextInput
-                            label={`显示名称 ${i + 1}`}
-                            isRequired
-                            value={item.name}
-                            onChange={(v) => edit(item.row, "name", v)}
-                        />
-                        <TextInput
-                            label={`上下文窗口（tokens） ${i + 1}`}
-                            isOptional
-                            placeholder="留空使用默认值"
-                            inputMode="numeric"
-                            autoCapitalize="none"
-                            hasAutoCorrect={false}
-                            hasSpellCheck={false}
-                            value={item.context_window}
-                            onChange={(v) =>
-                                edit(item.row, "context_window", v)
-                            }
-                        />
-                        <CheckboxInput
-                            label="支持图片输入"
-                            value={item.image_input}
-                            onChange={(checked) =>
-                                toggleImageInput(item.row, checked)
-                            }
-                        />
-                        <IconButton
-                            label={`移除模型 ${i + 1}`}
-                            icon={<Icon icon={TrashIcon} size="sm" />}
-                            tooltip="移除模型"
-                            isDisabled={models.length <= 1}
-                            onClick={() => remove(item.row)}
-                            variant="ghost"
-                        />
-                    </HStack>
+                    <Fragment key={item.row}>
+                        {i > 0 && <Divider variant="subtle" />}
+                        <VStack gap={2} width="100%">
+                            <HStack gap={2} vAlign="end" wrap="wrap">
+                                <TextInput
+                                    label={`模型 ID ${i + 1}`}
+                                    isRequired
+                                    value={item.id}
+                                    onChange={(v) => edit(item.row, "id", v)}
+                                    autoCapitalize="none"
+                                    hasAutoCorrect={false}
+                                    hasSpellCheck={false}
+                                />
+                                <TextInput
+                                    label={`显示名称 ${i + 1}`}
+                                    isRequired
+                                    value={item.name}
+                                    onChange={(v) => edit(item.row, "name", v)}
+                                />
+                                <TextInput
+                                    label={`上下文窗口（tokens） ${i + 1}`}
+                                    isOptional
+                                    placeholder="留空使用默认值"
+                                    inputMode="numeric"
+                                    autoCapitalize="none"
+                                    hasAutoCorrect={false}
+                                    hasSpellCheck={false}
+                                    value={item.context_window}
+                                    onChange={(v) =>
+                                        edit(item.row, "context_window", v)
+                                    }
+                                />
+                            </HStack>
+                            <HStack
+                                gap={2}
+                                hAlign="between"
+                                vAlign="center"
+                                wrap="wrap"
+                                width="100%"
+                            >
+                                <CheckboxInput
+                                    label="支持图片输入"
+                                    value={item.image_input}
+                                    onChange={(checked) =>
+                                        toggleImageInput(item.row, checked)
+                                    }
+                                />
+                                <IconButton
+                                    label={`移除模型 ${i + 1}`}
+                                    icon={<Icon icon={TrashIcon} size="sm" />}
+                                    tooltip="移除模型"
+                                    isDisabled={models.length <= 1}
+                                    onClick={() => remove(item.row)}
+                                    variant="ghost"
+                                    size="sm"
+                                />
+                            </HStack>
+                        </VStack>
+                    </Fragment>
                 ))}
-                <Button
-                    type="button"
-                    label="添加模型"
-                    isDisabled={models.length >= 32}
-                    variant="secondary"
-                    onClick={() =>
-                        setModels([
-                            ...models,
-                            {
-                                id: "",
-                                name: "",
-                                image_input: false,
-                                context_window: "",
-                                row: sequence.current++,
-                            },
-                        ])
-                    }
-                />
+            </AgentSectionGroup>
+
+            <AgentSectionGroup title="默认策略">
                 <Selector
                     label="默认模型"
                     options={options}
@@ -353,6 +392,7 @@ export function ModelProviderSettings({
                         data-selectable="true"
                     />
                 )}
+                <Divider variant="subtle" />
                 <HStack gap={2} wrap="wrap">
                     <Button
                         type="submit"
@@ -368,7 +408,7 @@ export function ModelProviderSettings({
                         onClick={() => void send("model_provider.load")}
                     />
                 </HStack>
-            </VStack>
-        </Card>
+            </AgentSectionGroup>
+        </VStack>
     );
 }

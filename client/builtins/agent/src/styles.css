@@ -11,15 +11,29 @@
     min-inline-size: 0;
 }
 .agent-question-scroll {
-    max-block-size: min(40dvh, 22rem);
+    max-block-size: min(34dvh, 18.5rem);
 }
 .agent-applied-diff {
     min-inline-size: 0;
     overflow: clip;
+    border-radius: calc(var(--radius-container) + var(--spacing-0-5, 2px));
+    border-color: color-mix(in oklab, var(--color-border) 82%, transparent);
 }
 .agent-applied-diff .agent-diff-header {
-    background: var(--color-background-muted);
-    border-block-end: var(--border-width, 1px) solid var(--color-border);
+    background: light-dark(
+        color-mix(
+            in oklab,
+            var(--color-background-body) 64%,
+            var(--color-background-surface)
+        ),
+        color-mix(
+            in oklab,
+            var(--color-background-body) 50%,
+            var(--color-background-surface)
+        )
+    );
+    border-block-end: var(--border-width, 1px) solid
+        color-mix(in oklab, var(--color-border) 78%, transparent);
 }
 .agent-applied-diff .agent-diff-title {
     min-inline-size: 0;
@@ -167,12 +181,41 @@
    Stage 3C: macOS 27 Agent Reading Rhythm, Calm Project Context & Composer
    ============================================================================ */
 
-/* Lightweight reading-column project strip (replaces heavy stacked full-width toolbar divider) */
+/* Lightweight reading-column project strip with calm macOS surface & solid a11y fallback */
 [data-agent-project-bar="true"] {
     max-width: 48rem;
     margin-inline: auto;
+    background-color: color-mix(
+        in oklab,
+        var(--color-background-surface) 88%,
+        transparent
+    );
+    -webkit-backdrop-filter: blur(12px) saturate(140%);
+    backdrop-filter: blur(12px) saturate(140%);
     border-block-end: var(--border-width, 1px) solid
         color-mix(in oklab, var(--color-border) 55%, transparent);
+}
+
+:where(:root[data-reduce-transparency="true"]) [data-agent-project-bar="true"] {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: var(--color-background-surface);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    [data-agent-project-bar="true"] {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+        background-color: var(--color-background-surface);
+    }
+}
+
+/* Astryx ChatComposerInput renders its placeholder as an absolute overlay without single-line clipping;
+   keep it single-line with ellipsis so narrow mobile viewports never collide with footerActions. */
+#agent-message > [aria-hidden="true"] {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 /* Generous macOS 27 floating composer silhouette with restrained Apple-blue focus feedback */
@@ -186,27 +229,131 @@
 
 .agent-composer > div:has(#agent-message) {
     box-shadow:
+        inset 0 0.5px 0
+            light-dark(
+                color-mix(in oklab, var(--color-on-dark) 50%, transparent),
+                color-mix(in oklab, var(--color-on-dark) 12%, transparent)
+            ),
         0 0 0 0.5px
             light-dark(
                 color-mix(in oklab, var(--color-on-light) 11%, transparent),
-                color-mix(in oklab, var(--color-on-dark) 16%, transparent)
+                color-mix(in oklab, var(--color-on-dark) 18%, transparent)
             ),
         var(--shadow-med);
 }
 
+.agent-composer[data-waiting-question="true"] > div:has(#agent-message) {
+    opacity: 0.78;
+}
+
 .agent-composer > div:has(#agent-message):focus-within {
+    opacity: 1;
     box-shadow:
         0 0 0 1px color-mix(in oklab, var(--color-info) 52%, transparent),
         0 0 0 3.5px color-mix(in oklab, var(--color-info) 13%, transparent),
         var(--shadow-med);
 }
 
+/* Stage 4D: Distinct needs-action QuestionCard, calm inset Steer/Reasoning & sidebar running filter */
+[data-agent-question-card="true"] {
+    border-radius: calc(var(--radius-container) + var(--spacing-1));
+    background-color: light-dark(
+        color-mix(
+            in oklab,
+            var(--color-info) 4%,
+            var(--color-background-surface)
+        ),
+        color-mix(
+            in oklab,
+            var(--color-info) 8%,
+            var(--color-background-surface)
+        )
+    );
+    border-color: color-mix(
+        in oklab,
+        var(--color-info) 42%,
+        var(--color-border)
+    );
+    box-shadow: var(--shadow-med);
+}
+
+[data-agent-steer-item="true"] {
+    border-radius: var(--radius-container);
+    border-inline-start: 3px solid
+        color-mix(in oklab, var(--color-info) 68%, transparent);
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-info) 6%, var(--color-background-body)),
+        color-mix(in oklab, var(--color-info) 12%, var(--color-background-body))
+    );
+}
+
+[data-agent-reasoning-body="true"] {
+    margin-block-start: var(--spacing-1);
+    border-radius: var(--radius-element);
+    border-inline-start: 2px solid
+        color-mix(in oklab, var(--color-border) 95%, transparent);
+    background-color: light-dark(
+        color-mix(
+            in oklab,
+            var(--color-background-body) 52%,
+            var(--color-background-surface)
+        ),
+        color-mix(
+            in oklab,
+            var(--color-background-body) 40%,
+            var(--color-background-surface)
+        )
+    );
+}
+
+[data-agent-running-filter="true"] {
+    border-radius: var(--radius-full);
+    border: var(--border-width, 1px) solid
+        color-mix(in oklab, var(--color-border) 80%, transparent);
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-on-light) 4%, transparent),
+        color-mix(in oklab, var(--color-on-dark) 7%, transparent)
+    );
+}
+
+[data-agent-running-filter="true"][aria-pressed="true"] {
+    border-color: color-mix(in oklab, var(--color-info) 48%, transparent);
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-info) 14%, transparent),
+        color-mix(in oklab, var(--color-info) 26%, transparent)
+    );
+    color: var(--color-on-info-muted);
+}
+
 @media (prefers-contrast: more) {
     [data-agent-project-bar="true"] {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+        background-color: var(--color-background-surface);
         border-block-end-color: var(
             --color-border-emphasized,
             var(--color-border)
         );
+    }
+
+    [data-agent-question-card="true"] {
+        border-color: var(--color-info);
+        background-color: var(--color-background-surface);
+    }
+
+    [data-agent-steer-item="true"] {
+        border-inline-start-color: var(--color-info);
+        border: var(--border-width, 1px) solid
+            var(--color-border-emphasized, var(--color-border));
+        border-inline-start-width: 3px;
+    }
+
+    [data-agent-running-filter="true"] {
+        border-color: var(--color-border-emphasized, var(--color-border));
+    }
+
+    .agent-composer[data-waiting-question="true"] > div:has(#agent-message) {
+        opacity: 1;
     }
 
     .agent-composer > div:has(#agent-message) {

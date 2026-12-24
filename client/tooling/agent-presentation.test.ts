@@ -1994,4 +1994,123 @@ describe("agent UI presentation helpers", () => {
         expect(stage3cCss).not.toContain("!important");
         expect(stage3cCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
     });
+
+    it("enforces Stage 4D Agent reading hierarchy, streaming memoization, IME guard, grouped settings/files, and CSS boundaries", () => {
+        // 1. MessageRow is wrapped in React.memo so historical rows skip re-renders during streaming deltas.
+        expect((MessageRow as unknown as { $$typeof?: symbol }).$$typeof).toBe(
+            Symbol.for("react.memo"),
+        );
+
+        // 2. Denied/failed tool calls visibly surface failure status on the collapsed row, and Steer/QuestionCard carry semantic surface attributes.
+        const deniedMsg = makeMessage({
+            tool_calls: [
+                makeToolCall({
+                    id: "tc-deny",
+                    name: "exec_command",
+                    arguments: JSON.stringify({ cmd: "cat /etc/secret" }),
+                    status: "denied",
+                    permission_allowed: false,
+                    permission_reason: "路径越界",
+                    position: 1,
+                }),
+            ],
+            steers: [
+                {
+                    id: "st-4d",
+                    text: "请核对连接释放",
+                    created_at: new Date(2026, 10, 26, 10, 5, 0).getTime(),
+                    position: 2,
+                },
+            ],
+            replies: [
+                {
+                    position: 3,
+                    text: "```lua\nctx.deadline_ms = math.min(ctx.deadline_ms or 15000, 15000)\n```",
+                },
+            ],
+        });
+        const msgHtml = renderToStaticMarkup(
+            createElement(MessageRow, { message: deniedMsg }),
+        );
+        expect(msgHtml).toContain("权限拒绝 · cat /etc/secret");
+        expect(msgHtml).toContain('data-agent-steer-item="true"');
+
+        const qHtml = renderToStaticMarkup(
+            createElement(QuestionCard, {
+                question: {
+                    run_id: "r1",
+                    call_id: "c1",
+                    questions: [
+                        {
+                            id: "q1",
+                            question: "确认发布策略？",
+                            multi_select: false,
+                            options: [{ label: "灰度 10%", description: "" }],
+                        },
+                    ],
+                },
+                disabled: false,
+                submitting: false,
+                onSubmit: () => {},
+            }),
+        );
+        expect(qHtml).toContain('data-agent-question-card="true"');
+
+        // 3. ModelProviderSettings uses unified macOS grouped sections instead of nested white Cards.
+        const modelHtml = renderToStaticMarkup(
+            createElement(ModelProviderSettings, {
+                settings: {
+                    revision: "r1",
+                    base_url: "https://api.example.test/v1",
+                    api_key_configured: true,
+                    models: [{ id: "m1", name: "Model 1", image_input: true }],
+                    default_model_id: "m1",
+                    permission_model_id: "",
+                },
+                busy: false,
+                send: async () => {},
+            }),
+        );
+        expect(modelHtml).toContain('data-macos-section-label="true"');
+        expect(modelHtml).toContain('data-macos-group="true"');
+        expect(modelHtml).toContain("连接与密钥");
+        expect(modelHtml).toContain("模型清单");
+        expect(modelHtml).toContain("默认策略");
+
+        // 4. Composer & QuestionCard guard Chinese IME (both standard isComposing/229 and WebKit post-compositionend turn).
+        const composerSource = readFileSync(
+            new URL("../builtins/agent/src/Composer.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(composerSource).toContain("onCompositionStartCapture");
+        expect(composerSource).toContain("onCompositionEndCapture");
+        expect(composerSource).toContain("event.nativeEvent.isComposing");
+        expect(composerSource).toContain("event.keyCode === 229");
+        expect(composerSource).toContain("data-waiting-question=");
+
+        // 5. ProjectFiles hides mtime below 560px so narrow action icons are never clipped, and wraps files in data-macos-group.
+        const filesSource = readFileSync(
+            new URL("../builtins/agent/src/ProjectFiles.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(filesSource).toContain("(min-width: 560px)");
+        expect(filesSource).toContain('data-agent-files-group="true"');
+        expect(filesSource).toContain("focusAfterModalClose");
+
+        // 6. Full Agent styles.css remains strictly semantic-token-only with zero hex, zero !important, zero StyleX hashes.
+        const fullCss = readFileSync(
+            new URL("../builtins/agent/src/styles.css", import.meta.url),
+            "utf8",
+        ).replace(/\/\*[\s\S]*?\*\//g, "");
+        expect(fullCss).toContain('[data-agent-question-card="true"]');
+        expect(fullCss).toContain('[data-agent-steer-item="true"]');
+        expect(fullCss).toContain('[data-agent-running-filter="true"]');
+        expect(fullCss).toContain('#agent-message > [aria-hidden="true"]');
+        expect(fullCss).toContain(
+            ':where(:root[data-reduce-transparency="true"]) [data-agent-project-bar="true"]',
+        );
+        expect(fullCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(fullCss).not.toContain("!important");
+        expect(fullCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+    });
 });

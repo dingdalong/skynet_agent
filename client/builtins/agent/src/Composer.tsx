@@ -122,6 +122,7 @@ export function Composer({
     });
     const editorRoot = useRef<HTMLDivElement>(null);
     const inputHandle = useRef<ChatComposerInputHandle>(null);
+    const compositionEndAtRef = useRef(0);
     const [draft, setDraft] = useState(saved);
     const [stoppingRun, setStoppingRun] = useState("");
     const [projectHint, setProjectHint] = useState(false);
@@ -859,6 +860,7 @@ export function Composer({
     return (
         <ChatComposer
             className="agent-composer"
+            data-waiting-question={currentQuestion ? "true" : undefined}
             density={wide && !shortViewport ? "balanced" : "compact"}
             drawer={
                 showDrawer ? (
@@ -979,28 +981,39 @@ export function Composer({
                     value={draft}
                     placeholder={
                         session?.read_only
-                            ? "当前会话为只读模式，请新建会话继续…"
+                            ? "当前会话只读，请新建会话继续…"
                             : session?.needs_workspace
                               ? "请重建原项目目录或新建会话…"
                               : active && cancelling
                                 ? "正在停止当前任务…"
                                 : active && currentQuestion
-                                  ? "请先在上方问题卡片回答，或点击右侧停止任务…"
+                                  ? "请先回答上方问题，或停止任务…"
                                   : active && steerLimitReached
-                                    ? "排队插话已达上限，请等待当前步骤消化…"
+                                    ? "插话队列已满，请稍候…"
                                     : active
-                                      ? "任务进行中，可直接输入中途插话，当前步骤完成后注入…"
-                                      : "描述你的任务，或粘贴/拖入图片与文件…"
+                                      ? "输入中途插话，当前步骤完成后注入…"
+                                      : "描述任务，或粘贴/拖入图片与文件…"
                     }
                     onChange={changeDraft}
                     onPaste={handlePaste}
                     onFiles={enqueueFiles}
+                    onCompositionStartCapture={() => {
+                        compositionEndAtRef.current = 0;
+                    }}
+                    onCompositionEndCapture={() => {
+                        compositionEndAtRef.current = performance.now();
+                    }}
                     onKeyDownCapture={(event) => {
                         if (event.key !== "Enter" || event.shiftKey) return;
                         event.stopPropagation();
+                        const justEndedComposition =
+                            compositionEndAtRef.current > 0 &&
+                            performance.now() - compositionEndAtRef.current <
+                                40;
                         if (
                             event.nativeEvent.isComposing ||
-                            event.keyCode === 229
+                            event.keyCode === 229 ||
+                            justEndedComposition
                         )
                             return;
                         if (coarsePointer && !event.metaKey && !event.ctrlKey)

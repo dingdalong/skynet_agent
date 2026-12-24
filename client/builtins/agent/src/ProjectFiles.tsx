@@ -27,6 +27,7 @@ import {
     type TableColumn,
 } from "@astryxdesign/core";
 import { pixel, proportional } from "@astryxdesign/core/Table";
+import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
     ArchiveBoxArrowDownIcon,
     ArrowDownTrayIcon,
@@ -41,6 +42,7 @@ import {
     XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { AppHttpError, http } from "@skynet/app-sdk";
+import { focusAfterModalClose } from "./AgentSurface";
 import { FilePreviewDialog } from "./FilePreviewDialog";
 import {
     buildFileArchiveUrl,
@@ -112,8 +114,15 @@ export function ProjectFiles({
 
     const requestSeqRef = useRef(0);
     const lastProjectRef = useRef<string | null>(null);
+    const backButtonRef = useRef<HTMLButtonElement>(null);
+    const showMtimeColumn = useMediaQuery("(min-width: 560px)");
     const scopeRef = useRef({ projectId, currentPath, online });
     scopeRef.current = { projectId, currentPath, online };
+
+    useEffect(() => {
+        if (mode !== "page") return;
+        return focusAfterModalClose(() => backButtonRef.current);
+    }, [mode]);
 
     const isSameScope = useCallback(
         (targetProjectId: string, targetPath: string) =>
@@ -524,7 +533,7 @@ export function ProjectFiles({
                 ),
             },
         ];
-        if (mode === "page") {
+        if (mode === "page" && showMtimeColumn) {
             list.push({
                 key: "mtime",
                 header: "修改时间",
@@ -616,7 +625,14 @@ export function ProjectFiles({
             },
         });
         return list;
-    }, [mode, navigateTo, online, triggerDownloadArchive, triggerDownloadFile]);
+    }, [
+        mode,
+        navigateTo,
+        online,
+        showMtimeColumn,
+        triggerDownloadArchive,
+        triggerDownloadFile,
+    ]);
 
     return (
         <>
@@ -625,6 +641,27 @@ export function ProjectFiles({
                 header={
                     <LayoutHeader hasDivider padding={mode === "panel" ? 3 : 4}>
                         <VStack gap={2} width="100%">
+                            {mode === "page" && (
+                                <HStack width="100%">
+                                    <Button
+                                        ref={backButtonRef}
+                                        label="返回对话"
+                                        variant="ghost"
+                                        size="sm"
+                                        icon={
+                                            <Icon
+                                                icon={ChevronLeftIcon}
+                                                size="sm"
+                                            />
+                                        }
+                                        style={{
+                                            marginInlineStart:
+                                                "calc(-1 * var(--spacing-2))",
+                                        }}
+                                        onClick={onClose}
+                                    />
+                                </HStack>
+                            )}
                             <HStack
                                 hAlign="between"
                                 vAlign="center"
@@ -632,40 +669,18 @@ export function ProjectFiles({
                                 wrap="wrap"
                                 width="100%"
                             >
-                                <HStack
-                                    gap={2}
-                                    vAlign="center"
-                                    style={{ minWidth: 0 }}
-                                >
-                                    {mode === "page" && (
-                                        <Button
-                                            label="返回对话"
-                                            variant="ghost"
-                                            size="sm"
-                                            icon={
-                                                <Icon
-                                                    icon={ChevronLeftIcon}
-                                                    size="sm"
-                                                />
-                                            }
-                                            onClick={onClose}
-                                        />
-                                    )}
-                                    <VStack gap={0} style={{ minWidth: 0 }}>
-                                        <Heading
-                                            level={mode === "page" ? 1 : 3}
-                                        >
-                                            项目文件
-                                        </Heading>
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                            maxLines={1}
-                                        >
-                                            {projectName || "云端项目"}
-                                        </Text>
-                                    </VStack>
-                                </HStack>
+                                <VStack gap={0} style={{ minWidth: 0 }}>
+                                    <Heading level={mode === "page" ? 1 : 3}>
+                                        项目文件
+                                    </Heading>
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        maxLines={1}
+                                    >
+                                        {projectName || "云端项目"}
+                                    </Text>
+                                </VStack>
                                 <HStack gap={1} vAlign="center">
                                     <IconButton
                                         label="刷新文件列表"
@@ -839,25 +854,50 @@ export function ProjectFiles({
                             )}
 
                             {loading && rows.length === 0 ? (
-                                <Center axis="both" padding={6}>
-                                    <Spinner label="正在读取项目文件…" />
-                                </Center>
+                                <VStack
+                                    data-macos-group="true"
+                                    data-agent-files-group="true"
+                                    width="100%"
+                                    padding={4}
+                                >
+                                    <Center axis="both" padding={4}>
+                                        <Spinner label="正在读取项目文件…" />
+                                    </Center>
+                                </VStack>
                             ) : rows.length === 0 ? (
-                                <EmptyState
-                                    isCompact
-                                    icon={<Icon icon={FolderIcon} size="lg" />}
-                                    title="当前目录为空"
-                                    description="可拖拽文件到上方区域上传，或点击新建目录。"
-                                />
+                                <VStack
+                                    data-macos-group="true"
+                                    data-agent-files-group="true"
+                                    width="100%"
+                                    padding={4}
+                                >
+                                    <EmptyState
+                                        isCompact
+                                        icon={
+                                            <Icon icon={FolderIcon} size="lg" />
+                                        }
+                                        title="当前目录为空"
+                                        description="可拖拽文件到上方区域上传，或点击新建目录。"
+                                    />
+                                </VStack>
                             ) : (
-                                <Table<FileTableRow>
-                                    data={rows}
-                                    columns={columns}
-                                    idKey="path"
-                                    density="compact"
-                                    hasHover
-                                    textOverflow="truncate"
-                                />
+                                <VStack
+                                    data-macos-group="true"
+                                    data-agent-files-group="true"
+                                    width="100%"
+                                    paddingInline={2}
+                                    paddingBlock={1}
+                                    style={{ overflow: "clip" }}
+                                >
+                                    <Table<FileTableRow>
+                                        data={rows}
+                                        columns={columns}
+                                        idKey="path"
+                                        density="compact"
+                                        hasHover
+                                        textOverflow="truncate"
+                                    />
+                                </VStack>
                             )}
                         </VStack>
                     </LayoutContent>

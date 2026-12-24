@@ -1964,6 +1964,257 @@ final class MobileHostTests: XCTestCase {
         )
     }
 
+    func testStage4DAgentMobileAcceptanceScenarios() async throws {
+        let core = HostServices.core
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
+        let snapDir = ProcessInfo.processInfo.environment["SKYNET_MOBILE_SNAP_DIR"]
+        let deviceTag = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+        let hostWindow = try XCTUnwrap(activeHostWindow())
+        let shell = try await view("workspace-shell") as! WKWebView
+        let hostView = try XCTUnwrap(shell.superview)
+        let originalBounds = hostView.bounds
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+
+        func saveSettledSnap(_ name: String, settleMs: UInt64 = 150) async {
+            guard let snapDir, !snapDir.isEmpty else { return }
+            await displayFrame()
+            await displayFrame()
+            if settleMs > 0 {
+                try? await Task.sleep(nanoseconds: settleMs * 1_000_000)
+                await displayFrame()
+            }
+            try? FileManager.default.createDirectory(atPath: snapDir, withIntermediateDirectories: true)
+            let renderer = UIGraphicsImageRenderer(bounds: hostWindow.bounds)
+            let image = renderer.image { _ in
+                hostWindow.drawHierarchy(in: hostWindow.bounds, afterScreenUpdates: true)
+            }
+            if let data = image.pngData() {
+                try? data.write(to: URL(fileURLWithPath: "\(snapDir)/\(deviceTag)-\(name).png"))
+            }
+        }
+
+        defer {
+            hostView.frame = originalBounds
+            hostView.setNeedsLayout()
+            hostView.layoutIfNeeded()
+            if let scene = hostWindow.windowScene {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            }
+            core.workspace("home")
+        }
+
+        _ = try? await workspace(core, "logout")
+        _ = try await workspace(
+            core, "login",
+            ["url": gateway, "username": "agent-mobile-4d", "password": "native-fixture-password"])
+        try await waitForWeb(shell, "document.querySelector('[data-drop-area=desktop]') !== null")
+
+        _ = try await workspace(core, "open", ["appId": "agent"])
+        let agentScene = try await view("app-scene-agent")
+        var agentWeb: WKWebView?
+        try await eventually("Agent WebView did not mount") {
+            agentWeb = self.descendant(agentScene) { $0 as? WKWebView }
+            return !agentScene.isHidden && agentWeb != nil
+        }
+        let web = try XCTUnwrap(agentWeb)
+        try await waitForWeb(
+            web,
+            "document.querySelector('[data-agent-landing]') !== null && document.querySelector('#agent-message [contenteditable]') !== null"
+        )
+        await saveSettledSnap("4d-01-welcome")
+
+        // 1. Select project via ProjectPicker if needed, verify Chinese IME & touch Enter multiline newline + focus retention!
+        let hasProject =
+            (try? await web.evaluateJavaScript(
+                "document.querySelector('.composer-drawer[data-project-selected=\"true\"]') !== null"))
+            as? Bool == true
+        if !hasProject {
+            _ = try await web.evaluateJavaScript(
+                "document.querySelector('.composer-drawer button')?.click()")
+            try await waitForWeb(
+                web,
+                "Array.from(document.querySelectorAll('[role=menuitem], dialog[open] button')).some(item => item.textContent.includes('原生验收项目') && item.getClientRects().length > 0)"
+            )
+            _ = try await web.evaluateJavaScript(
+                "Array.from(document.querySelectorAll('[role=menuitem], dialog[open] button')).find(item => item.textContent.includes('原生验收项目') && item.getClientRects().length > 0)?.click()"
+            )
+            try await waitForWeb(
+                web,
+                "document.querySelector('.composer-drawer[data-project-selected=\"true\"]') !== null && document.querySelector('dialog[open]') === null"
+            )
+        }
+
+        // Verify coarse-pointer Enter does NOT prematurely send (inserts newline), and Chinese IME composition Enter does NOT send.
+        let imeAndTouchCheck =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const input = document.querySelector('#agent-message [contenteditable]');
+                    input.focus();
+                    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+                    input.textContent = '第一行中文输入';
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+                    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '第一行中文输入' }));
+                    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, bubbles: true, cancelable: true }));
+                    // On touch (pointer: coarse), Enter must keep draft unsent for multiline editing!
+                    return {
+                        coarse: matchMedia('(pointer: coarse)').matches,
+                        focused: document.activeElement === input,
+                        draft: input.textContent,
+                        stillOnLanding: document.querySelector('[data-agent-landing]') !== null,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(imeAndTouchCheck?["coarse"] as? Bool, true)
+        XCTAssertEqual(imeAndTouchCheck?["focused"] as? Bool, true)
+        XCTAssertEqual(imeAndTouchCheck?["draft"] as? String, "第一行中文输入")
+        XCTAssertEqual(imeAndTouchCheck?["stillOnLanding"] as? Bool, true)
+
+        // Append multiline draft & send via Send button to enter active conversation!
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const input = document.querySelector('#agent-message [contenteditable]');
+                input.textContent = '第一行中文输入\\n第二行多行验收';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            })()
+            """
+        )
+        try await waitForWeb(
+            web, "!document.querySelector('button[aria-label=\"发送\"]')?.disabled")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('button[aria-label=\"发送\"]')?.click()")
+        try await waitForWeb(
+            web,
+            "document.querySelectorAll('[data-history-message]').length >= 1 && document.querySelector('[data-agent-project-bar=\"true\"]') !== null"
+        )
+        await saveSettledSnap("4d-02-conversation")
+
+        // 2. Model switch preserves focus/layout & zero overflow; verify portrait <-> landscape switch!
+        let portraitCheck =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const composer = document.querySelector('.agent-composer');
+                    const r = composer?.getBoundingClientRect();
+                    const ph = document.querySelector('#agent-message > [aria-hidden="true"]');
+                    const opts = document.querySelector('.composer-options');
+                    const phR = ph?.getBoundingClientRect();
+                    const optsR = opts?.getBoundingClientRect();
+                    return {
+                        overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                        composerVisible: Boolean(r && r.bottom <= innerHeight + 2 && r.height > 30),
+                        projectBar: document.querySelector('[data-agent-project-bar="true"]') !== null,
+                        placeholderNoOverlap: !phR || !optsR || phR.bottom <= optsR.top + 1,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(portraitCheck?["overflow"] as? Bool, false)
+        XCTAssertEqual(portraitCheck?["composerVisible"] as? Bool, true)
+        XCTAssertEqual(portraitCheck?["projectBar"] as? Bool, true)
+        XCTAssertEqual(
+            portraitCheck?["placeholderNoOverlap"] as? Bool, true,
+            "Composer placeholder must stay single-line and never collide with footerActions on narrow iOS screens"
+        )
+
+        if !isPad, let scene = hostWindow.windowScene {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+            try await waitForWeb(web, "innerWidth > innerHeight")
+            let landCheck =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const r = document.querySelector('.agent-composer')?.getBoundingClientRect();
+                        return {
+                            overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                            composerVisible: Boolean(r && r.bottom <= innerHeight + 2),
+                        };
+                    })()
+                    """) as? [String: Any]
+            XCTAssertEqual(landCheck?["overflow"] as? Bool, false)
+            XCTAssertEqual(landCheck?["composerVisible"] as? Bool, true)
+            await saveSettledSnap("4d-03-landscape")
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            try await waitForWeb(web, "innerHeight > innerWidth")
+        }
+
+        // 3. Narrow Drawer -> open AgentSettings -> verify two-row header, initial focus on 返回对话 & aligned data-macos-group!
+        let hasWideNav =
+            (try? await web.evaluateJavaScript(
+                "document.querySelector('nav[aria-label=\"会话列表\"]:not(dialog *)') !== null"))
+            as? Bool == true
+        if !hasWideNav {
+            _ = try await shell.evaluateJavaScript(
+                "document.querySelector('[role=toolbar][aria-label=\"Agent工具栏\"] button[aria-label=\"会话列表\"]')?.click()"
+            )
+            try await waitForWeb(web, "document.querySelector('dialog[open]') !== null")
+            await saveSettledSnap("4d-04-drawer", settleMs: 260)
+            _ = try await web.evaluateJavaScript(
+                "document.querySelector('dialog[open] button[aria-label=\"Agent 设置\"]')?.click()")
+        } else {
+            _ = try await web.evaluateJavaScript(
+                "document.querySelector('button[aria-label=\"Agent 设置\"]')?.click()")
+        }
+        try await waitForWeb(
+            web,
+            "document.querySelector('dialog[open]') === null && document.querySelector('[data-agent-settings=\"true\"]') !== null && document.activeElement?.textContent?.trim() === '返回对话'"
+        )
+        let settingsMobile =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const groups = Array.from(document.querySelectorAll('[data-agent-settings] [data-macos-group="true"]'));
+                    const lefts = groups.map(g => g.getBoundingClientRect().left);
+                    const rights = groups.map(g => g.getBoundingClientRect().right);
+                    return {
+                        groupCount: groups.length,
+                        leftSpread: lefts.length ? Math.max(...lefts) - Math.min(...lefts) : 999,
+                        rightSpread: rights.length ? Math.max(...rights) - Math.min(...rights) : 999,
+                        overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertGreaterThanOrEqual(settingsMobile?["groupCount"] as? Int ?? 0, 1)
+        XCTAssertLessThanOrEqual(settingsMobile?["leftSpread"] as? Double ?? 999, 1.5)
+        XCTAssertLessThanOrEqual(settingsMobile?["rightSpread"] as? Double ?? 999, 1.5)
+        XCTAssertEqual(settingsMobile?["overflow"] as? Bool, false)
+        await saveSettledSnap("4d-05-agent-settings")
+
+        // Close AgentSettings -> returns to conversation cleanly!
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '返回对话')?.click()"
+        )
+        try await waitForWeb(web, "document.querySelector('[data-agent-settings=\"true\"]') === null")
+
+        // 4. Open ProjectFiles -> verify grouped surface & zero overflow on iPhone/iPad!
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '项目文件')?.click()"
+        )
+        try await waitForWeb(web, "document.querySelector('[data-project-files-drawer=\"true\"]') !== null")
+        let filesMobile =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const hasGroup = document.querySelector('[data-agent-files-group="true"]') !== null;
+                    const hasMtime = Array.from(document.querySelectorAll('th')).some(th => th.textContent.includes('修改时间'));
+                    return {
+                        hasGroup,
+                        hasMtime,
+                        narrow: innerWidth < 560,
+                        overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(filesMobile?["hasGroup"] as? Bool, true)
+        if filesMobile?["narrow"] as? Bool == true {
+            XCTAssertEqual(
+                filesMobile?["hasMtime"] as? Bool, false, "iPhone narrow ProjectFiles must hide mtime column")
+        }
+        XCTAssertEqual(filesMobile?["overflow"] as? Bool, false)
+        await saveSettledSnap("4d-06-project-files")
+    }
+
     private func ready(_ core: HostCore, _ lease: UUID) async throws {
         try await waitUntil(
             timeout: TestTimeouts.standard,

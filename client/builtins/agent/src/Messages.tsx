@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { memo, useId, useState } from "react";
 import {
     Avatar,
     Badge,
@@ -72,6 +72,16 @@ const safeContent: Partial<MarkdownComponents> = {
         </Text>
     ),
     image: ({ alt }) => <Text>{alt || "图片"}</Text>,
+    code: ({ code, language }) => (
+        <CodeBlock
+            code={code}
+            language={language}
+            isDiff={language === "diff"}
+            isCollapsible
+            isWrapped={false}
+            width="100%"
+        />
+    ),
 };
 
 function CompactionDivider({ block }: { block: CompactionBlock }) {
@@ -99,32 +109,33 @@ function CompactionDivider({ block }: { block: CompactionBlock }) {
 function SteerTimelineItem({ steer }: { steer: SteerMessage }) {
     const hasValidTimestamp = isValidTimestampMs(steer.created_at);
     return (
-        <Card variant="muted" padding={3} width="100%">
-            <VStack gap={1.5}>
-                <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
-                    <HStack gap={1.5} vAlign="center">
-                        <Badge variant="info" label="中途插话" />
-                        <Text type="supporting" color="secondary">
-                            已注入当前任务
-                        </Text>
-                    </HStack>
-                    {hasValidTimestamp && (
-                        <Text type="supporting" color="secondary">
-                            <Timestamp
-                                value={steer.created_at / 1000}
-                                format="time"
-                            />
-                        </Text>
-                    )}
+        <VStack
+            data-agent-steer-item="true"
+            gap={1}
+            paddingInline={3}
+            paddingBlock={2}
+            width="100%"
+        >
+            <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                <HStack gap={1.5} vAlign="center">
+                    <Badge variant="info" label="中途插话" />
+                    <Text type="supporting" color="secondary">
+                        已注入当前任务
+                    </Text>
                 </HStack>
-                <ChatTokenizedText
-                    className="user-message"
-                    data-selectable="true"
-                >
-                    {steer.text}
-                </ChatTokenizedText>
-            </VStack>
-        </Card>
+                {hasValidTimestamp && (
+                    <Text type="supporting" color="secondary" hasTabularNumbers>
+                        <Timestamp
+                            value={steer.created_at / 1000}
+                            format="time"
+                        />
+                    </Text>
+                )}
+            </HStack>
+            <ChatTokenizedText className="user-message" data-selectable="true">
+                {steer.text}
+            </ChatTokenizedText>
+        </VStack>
     );
 }
 
@@ -152,7 +163,12 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
             }
         >
             {open && (
-                <Card variant="muted" padding={3}>
+                <VStack
+                    data-agent-reasoning-body="true"
+                    paddingInline={3}
+                    paddingBlock={2}
+                    width="100%"
+                >
                     <Markdown
                         density="compact"
                         headingLevelStart={4}
@@ -160,7 +176,7 @@ function Reasoning({ block }: { block: ReasoningBlock }) {
                     >
                         {block.text}
                     </Markdown>
-                </Card>
+                </VStack>
             )}
         </Collapsible>
     );
@@ -420,7 +436,15 @@ function ToolCalls({ tools }: { tools: ToolCall[] }) {
                         ? [presentation.statusLabel, presentation.target]
                               .filter(Boolean)
                               .join(" · ")
-                        : presentation.target;
+                        : presentation.status === "error"
+                          ? [
+                                presentation.failureReason ||
+                                    presentation.statusLabel,
+                                presentation.target,
+                            ]
+                                .filter(Boolean)
+                                .join(" · ")
+                          : presentation.target;
                 return {
                     key: tool.id,
                     name: tool.name,
@@ -738,7 +762,7 @@ function MessageAttachments({
     );
 }
 
-export function MessageRow({
+export const MessageRow = memo(function MessageRow({
     message,
     projectId,
     online = true,
@@ -948,4 +972,4 @@ export function MessageRow({
             )}
         </ChatMessage>
     );
-}
+});

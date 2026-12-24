@@ -2,14 +2,14 @@ import { useRef, useState, type SubmitEvent } from "react";
 import {
     Badge,
     Button,
-    Card,
-    Heading,
+    Divider,
     HStack,
     Text,
     TextInput,
     VStack,
 } from "@astryxdesign/core";
 import type { CloudStorageLimit } from "@skynet/agent-client/types";
+import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
 
 export function StorageLimitSettings({
@@ -47,13 +47,12 @@ export function StorageLimitSettings({
     };
 
     return (
-        <Card padding={4} width="100%">
-            <VStack as="form" onSubmit={submit} gap={3}>
-                <HStack gap={2} vAlign="center" wrap="wrap">
-                    <Heading level={2}>管理员上限</Heading>
-                    <Badge variant="info" label="管理员配置" />
-                </HStack>
-                <Text color="secondary">
+        <AgentSectionGroup
+            title="管理员上限"
+            badge={<Badge variant="info" label="管理员配置" />}
+        >
+            <VStack as="form" onSubmit={submit} gap={3} width="100%">
+                <Text type="supporting" color="secondary">
                     每个账号分别使用此上限，达到后只禁止新建云端项目。
                 </Text>
                 <TextInput
@@ -75,6 +74,7 @@ export function StorageLimitSettings({
                             : undefined
                     }
                 />
+                <Divider variant="subtle" />
                 <HStack gap={2} wrap="wrap">
                     <Button
                         type="submit"
@@ -92,6 +92,6 @@ export function StorageLimitSettings({
                     )}
                 </HStack>
             </VStack>
-        </Card>
+        </AgentSectionGroup>
     );
 }

@@ -57,7 +57,7 @@ export function PatchFileHeader({
     copyText,
     statusText,
     leading,
-    variant = "inline",
+    variant = "card",
 }: {
     title: string;
     additions?: number;
@@ -67,14 +67,14 @@ export function PatchFileHeader({
     leading?: ReactNode;
     variant?: "inline" | "card";
 }) {
-    const isCard = variant === "card";
+    const showBadges = variant === "card" || !statusText;
     const displayTitle = truncatePathMiddle(title);
     return (
         <HStack
             hAlign="between"
             vAlign="center"
             paddingInline={2}
-            paddingBlock={1}
+            paddingBlock={1.5}
             gap={2}
             className="agent-diff-header"
         >
@@ -92,41 +92,14 @@ export function PatchFileHeader({
                         hasHoverIndication={false}
                     >
                         <Text
-                            type={isCard ? "code" : "supporting"}
+                            type="code"
                             maxLines={1}
                             hasTruncateTooltip={displayTitle === title}
-                            wordBreak={isCard ? undefined : "break-all"}
                         >
                             {displayTitle}
                         </Text>
                     </Tooltip>
                 </StackItem>
-                {!isCard && !statusText && (
-                    <>
-                        <Text
-                            type="supporting"
-                            hasTabularNumbers
-                            style={{
-                                color: "var(--color-text-success)",
-                                flexShrink: 0,
-                                whiteSpace: "nowrap",
-                            }}
-                        >
-                            +{additions.toLocaleString("zh-CN")}
-                        </Text>
-                        <Text
-                            type="supporting"
-                            hasTabularNumbers
-                            style={{
-                                color: "var(--color-text-error)",
-                                flexShrink: 0,
-                                whiteSpace: "nowrap",
-                            }}
-                        >
-                            -{deletions.toLocaleString("zh-CN")}
-                        </Text>
-                    </>
-                )}
             </HStack>
             <HStack vAlign="center" gap={1.5} style={{ flexShrink: 0 }}>
                 {statusText && (
@@ -138,7 +111,7 @@ export function PatchFileHeader({
                         {statusText}
                     </Text>
                 )}
-                {isCard && additions > 0 && (
+                {showBadges && !statusText && additions > 0 && (
                     <Badge
                         variant="success"
                         label={`+${additions.toLocaleString("zh-CN")}`}
@@ -148,7 +121,7 @@ export function PatchFileHeader({
                         }}
                     />
                 )}
-                {isCard && deletions > 0 && (
+                {showBadges && !statusText && deletions > 0 && (
                     <Badge
                         variant="error"
                         label={`−${deletions.toLocaleString("zh-CN")}`}
