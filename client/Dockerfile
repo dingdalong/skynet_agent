@@ -31,7 +31,7 @@ COPY client/tooling/app-aliases.mjs client/tooling/build-apps.mjs client/tooling
     client/tooling/client-toolchain.mjs \
     client/tooling/create-app.mjs client/tooling/file-hashes.mjs client/tooling/generated-file.mjs \
     client/tooling/generate-protocol.mjs client/tooling/generate-tokens.mjs client/tooling/load-protocol.mjs \
-    client/tooling/static-web-protocol.mjs \
+    client/tooling/static-web-protocol.mjs client/tooling/store-assets.mjs \
     ./tooling/
 COPY client/tooling/fixtures/echo ./tooling/fixtures/echo
 COPY client/packages/contracts ./packages/contracts

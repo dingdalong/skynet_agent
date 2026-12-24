@@ -15,6 +15,11 @@ message AppCenterClientPackage {
   string description = 5;
   repeated string permissions = 6;
   repeated string network_origins = 7;
+  string category = 8;
+  string introduction = 9;
+  string release_notes = 10;
+  string icon = 11;
+  repeated string screenshots = 12;
 }
 message AppCenterSettingDef {
   string key = 1;
@@ -134,6 +139,7 @@ message AppCenterCatalogEntry {
   string version = 4;
   AppCenterClientPackage client = 5;
   bool is_test = 6;
+  string developer = 7;
 }
 message AppCenterListRes {
   int32 ret = 1;

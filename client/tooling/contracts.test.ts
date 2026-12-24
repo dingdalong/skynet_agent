@@ -3,7 +3,10 @@ import {
     appSourceLabel,
     formatPackageSize,
     formatReleaseVersion,
+    isStoreCategory,
     permissionLabel,
+    STORE_CATEGORIES,
+    storeCategoryLabel,
     validateUsername,
 } from "@skynet/contracts";
 
@@ -50,4 +53,14 @@ it("validates shared usernames consistently across login and user management", (
     expect(validateUsername("bad\u001fname")).toBe("用户名不能包含控制字符");
     expect(validateUsername("bad\u007fname")).toBe("用户名不能包含控制字符");
     expect(validateUsername("bad\nname")).toBe("用户名不能包含控制字符");
+});
+
+it("maps fixed store categories to readable Chinese labels", () => {
+    expect(STORE_CATEGORIES).toHaveLength(7);
+    expect(isStoreCategory("productivity")).toBe(true);
+    expect(isStoreCategory("developer")).toBe(true);
+    expect(isStoreCategory("unknown")).toBe(false);
+    expect(storeCategoryLabel("productivity")).toBe("效率工具");
+    expect(storeCategoryLabel("lifestyle")).toBe("生活与娱乐");
+    expect(storeCategoryLabel(undefined)).toBe("未分类");
 });

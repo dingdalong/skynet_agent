@@ -11,6 +11,7 @@
 | 业务应用启动、`.app_endpoint` 端点与默认应用库子类 | `require("platform.app_host").start()` · `app_main` · `database.app` | [app_main.lua](src/app_main.lua) · [app_host.lua](src/lualib/platform/app_host.lua) · [app_endpoint/init.lua](src/service/app_endpoint/init.lua) · [database/app.lua](src/service/database/app.lua) |
 | 平台集群密钥与动态应用代理（继承 `network.nodes`） | `require("platform.nodes")` | [nodes.lua](src/lualib/platform/nodes.lua) |
 | 独立构建器流式上传帧协议（`app_builder` 与平台应用共用） | `require("platform.builder_wire")` | [builder_wire.lua](src/lualib/platform/builder_wire.lua) |
+| 子应用上架展示资料与图片魔数/像素校验（`app_builder`、`app_center` 与 `skynet-app` 共用） | `require("platform.store_meta")` | [store_meta.lua](src/lualib/platform/store_meta.lua) |
 | 公共二进制帧、透明分片与协议命名校验 | `network.frame`、`network.fragments`、`network.protocol` | [frame.lua](src/lualib/network/frame.lua) · [fragments.lua](src/lualib/network/fragments.lua) · [protocol.lua](src/lualib/network/protocol.lua) |
 | 控制面 K8s 命名、`kubectl` 与 `crane` | `k8s.names`、`k8s.kubectl`、`k8s.crane` | [names.lua](src/lualib/k8s/names.lua) · [kubectl.lua](src/lualib/k8s/kubectl.lua) · [crane.lua](src/lualib/k8s/crane.lua) |
 | 非阻塞子进程执行器（基于跨端 `agent_runtime`） | `require("helper.process_runner")` | [process_runner.lua](src/lualib/helper/process_runner.lua) |

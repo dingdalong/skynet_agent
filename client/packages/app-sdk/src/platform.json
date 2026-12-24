@@ -43,6 +43,7 @@
                   "fields": {
                     "app_id": { "id": 1, "type": "string" },
                     "client": { "id": 5, "type": "AppCenterClientPackage" },
+                    "developer": { "id": 7, "type": "string" },
                     "is_test": { "id": 6, "type": "bool" },
                     "name": { "id": 2, "type": "string" },
                     "online": { "id": 3, "type": "bool" },
@@ -58,8 +59,11 @@
                 "AppCenterClientPackage": {
                   "fields": {
                     "build": { "id": 2, "type": "string" },
+                    "category": { "id": 8, "type": "string" },
                     "description": { "id": 5, "type": "string" },
                     "digest": { "id": 3, "type": "string" },
+                    "icon": { "id": 11, "type": "string" },
+                    "introduction": { "id": 9, "type": "string" },
                     "network_origins": {
                       "id": 7,
                       "rule": "repeated",
@@ -67,6 +71,12 @@
                     },
                     "permissions": {
                       "id": 6,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "release_notes": { "id": 10, "type": "string" },
+                    "screenshots": {
+                      "id": 12,
                       "rule": "repeated",
                       "type": "string"
                     },

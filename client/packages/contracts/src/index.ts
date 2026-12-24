@@ -33,6 +33,49 @@ export interface Preferences {
     glassIntensity?: number;
 }
 
+export const STORE_CATEGORIES = [
+    "productivity",
+    "developer",
+    "utilities",
+    "media",
+    "collaboration",
+    "information",
+    "lifestyle",
+] as const;
+
+export type StoreCategory = (typeof STORE_CATEGORIES)[number];
+
+export const STORE_CATEGORY_LABELS: Record<StoreCategory, string> = {
+    productivity: "效率工具",
+    developer: "开发调试",
+    utilities: "实用工具",
+    media: "创作与媒体",
+    collaboration: "沟通协作",
+    information: "信息与阅读",
+    lifestyle: "生活与娱乐",
+};
+
+export function isStoreCategory(value: unknown): value is StoreCategory {
+    return (
+        typeof value === "string" && Object.hasOwn(STORE_CATEGORY_LABELS, value)
+    );
+}
+
+export function storeCategoryLabel(category?: string): string {
+    if (!category) return "未分类";
+    return isStoreCategory(category)
+        ? STORE_CATEGORY_LABELS[category]
+        : category;
+}
+
+export interface StoreMetadata {
+    category?: StoreCategory;
+    introduction?: string;
+    releaseNotes?: string;
+    icon?: string;
+    screenshots?: string[];
+}
+
 export interface AppSummary {
     id: string;
     name: string;
@@ -40,6 +83,11 @@ export interface AppSummary {
     build?: string;
     digest?: string;
     description?: string;
+    category?: StoreCategory;
+    introduction?: string;
+    releaseNotes?: string;
+    icon?: string;
+    screenshots?: string[];
     source: "builtin" | "catalog";
     distributor?: string;
     size: number;
@@ -313,6 +361,7 @@ export interface Manifest {
     name: string;
     version: string;
     description?: string;
+    store?: StoreMetadata;
     permissions: string[];
     networkOrigins: string[];
     actions: Record<string, { title: string; input: Json; output: Json }>;
