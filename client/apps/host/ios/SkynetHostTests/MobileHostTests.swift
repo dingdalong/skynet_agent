@@ -856,9 +856,12 @@ final class MobileHostTests: XCTestCase {
             return (hitW, hitH, detail)
         }
 
-        // Clean slate: logout to unauthenticated Login screen.
+        // Clean slate: logout and clear any persisted retry state from earlier simulator runs.
         _ = try? await workspace(core, "logout")
-        try await waitForWeb(shell, "document.querySelector('[data-macos-login-card]') !== null")
+        _ = try? await workspace(core, "auth.forget")
+        try await waitForWeb(
+            shell,
+            "document.querySelector('[data-macos-login-card] button[type=\"submit\"]') !== null")
 
         // 1. Unauthenticated defaults, safe area, light/dark first frame, rotation & keyboard reachability.
         let unauthCheck =
