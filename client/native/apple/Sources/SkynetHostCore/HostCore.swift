@@ -70,6 +70,11 @@ public final class HostCore {
         var waiters: [(start: () -> Void, cancel: () -> Void)] = []
     }
     private var httpQueues: [String: AppHttpQueue] = [:]
+    private var catalogAssetCache: [String: (Data, String)] = [:]
+    private var catalogAssetOrder: [String] = []
+    private var catalogAssetInflight: [String: [(Result<(Data, String), Error>) -> Void]] = [:]
+    private var catalogAssetActive = 0
+    private var catalogAssetWaiters: [() -> Void] = []
     private var stagedUploads: [String: StagedUpload] = [:]
     private var suspended = false
     private var suspendedApps: [String] = []
@@ -327,6 +332,17 @@ public final class HostCore {
                 waiter.cancel()
             }
         }
+        catalogAssetCache.removeAll()
+        catalogAssetOrder.removeAll()
+        let droppedAssets = catalogAssetInflight
+        catalogAssetInflight.removeAll()
+        catalogAssetWaiters.removeAll()
+        catalogAssetActive = 0
+        for listeners in droppedAssets.values {
+            for done in listeners {
+                done(.failure(failure("lease", "账号会话已结束")))
+            }
+        }
         leases.removeAll()
         suspendedUser = nil
         suspendedApps.removeAll()
@@ -485,6 +501,194 @@ public final class HostCore {
         }
     }
 
+    public func fetchInstalledAppIcon(
+        appId: String, digest: String,
+        completion: @escaping (Result<(Data, String), Error>) -> Void
+    ) {
+        queue.async {
+            guard self.gateway.user != nil else {
+                completion(.failure(failure("login", "请先登录")))
+                return
+            }
+            guard AppCatalog.validID(appId), AppCatalog.validDigest(digest),
+                let entry = self.appCatalog.entries[appId],
+                entry.manifest.digest == digest,
+                let iconPath = entry.manifest.store?.icon,
+                AppCatalog.safeStoreAssetPath(iconPath),
+                entry.manifest.files[iconPath] != nil
+            else {
+                completion(.failure(failure("asset", "应用图标不可用")))
+                return
+            }
+            let fileURL = entry.root.appendingPathComponent(iconPath)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let data = try Data(contentsOf: fileURL)
+                    guard data.count <= AppCatalog.maxStoreIconBytes,
+                        let mime = AppCatalog.detectSafeRasterMime(data),
+                        mime == "image/png" || mime == "image/webp"
+                    else {
+                        throw failure("asset", "应用图标格式或大小无效")
+                    }
+                    completion(.success((data, mime)))
+                } catch {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
+    public func fetchCatalogAsset(
+        appId: String, digest: String, path: String,
+        completion: @escaping (Result<(Data, String), Error>) -> Void
+    ) {
+        queue.async {
+            guard self.gateway.user != nil, let currentAccount = self.account else {
+                completion(.failure(failure("login", "请先登录")))
+                return
+            }
+            guard AppCatalog.validID(appId), AppCatalog.validDigest(digest),
+                AppCatalog.safeStoreAssetPath(path)
+            else {
+                completion(.failure(failure("asset", "展示素材参数无效")))
+                return
+            }
+            if let entry = self.appCatalog.entries[appId], entry.manifest.digest == digest {
+                if entry.manifest.files[path] != nil {
+                    let fileURL = entry.root.appendingPathComponent(path)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        do {
+                            let data = try Data(contentsOf: fileURL)
+                            guard data.count <= AppCatalog.maxStoreScreenshotBytes,
+                                let mime = AppCatalog.detectSafeRasterMime(data)
+                            else {
+                                throw failure("asset", "展示素材图片格式无效")
+                            }
+                            completion(.success((data, mime)))
+                        } catch {
+                            completion(.failure(error))
+                        }
+                    }
+                    return
+                }
+                if entry.builtin {
+                    completion(.failure(failure("asset", "内置应用展示素材不存在")))
+                    return
+                }
+            }
+            let cacheKey = "\(appId):\(digest):\(path)"
+            if let cached = self.catalogAssetCache[cacheKey] {
+                if let idx = self.catalogAssetOrder.firstIndex(of: cacheKey) {
+                    self.catalogAssetOrder.remove(at: idx)
+                    self.catalogAssetOrder.append(cacheKey)
+                }
+                completion(.success(cached))
+                return
+            }
+            if var waiters = self.catalogAssetInflight[cacheKey] {
+                waiters.append(completion)
+                self.catalogAssetInflight[cacheKey] = waiters
+                return
+            }
+            self.catalogAssetInflight[cacheKey] = [completion]
+            let startGeneration = self.gateway.generation
+            let startDownload = { [weak self] in
+                guard let self else { return }
+                var buffer = Data()
+                var expectedSize: Int?
+                let chunkSize = ClientPackageDownload.chunkSize
+                let maxBase64Len = ((chunkSize + 2) / 3) * 4
+
+                func finishDownload(_ result: Result<(Data, String), Error>) {
+                    if self.catalogAssetActive > 0 {
+                        self.catalogAssetActive -= 1
+                    }
+                    if !self.catalogAssetWaiters.isEmpty {
+                        let next = self.catalogAssetWaiters.removeFirst()
+                        self.catalogAssetActive += 1
+                        next()
+                    }
+                    if case .success(let value) = result,
+                        self.account === currentAccount,
+                        self.gateway.generation == startGeneration
+                    {
+                        self.catalogAssetCache[cacheKey] = value
+                        self.catalogAssetOrder.removeAll { $0 == cacheKey }
+                        self.catalogAssetOrder.append(cacheKey)
+                        if self.catalogAssetOrder.count > 64 {
+                            let oldest = self.catalogAssetOrder.removeFirst()
+                            self.catalogAssetCache.removeValue(forKey: oldest)
+                        }
+                    }
+                    let listeners = self.catalogAssetInflight.removeValue(forKey: cacheKey) ?? []
+                    for done in listeners { done(result) }
+                }
+
+                func readChunk(offset: Int) {
+                    guard self.account === currentAccount, self.gateway.generation == startGeneration else {
+                        finishDownload(.failure(failure("lease", "账号会话已结束")))
+                        return
+                    }
+                    self.gateway.request(
+                        "AppCenterClientPackageFileReq",
+                        input: [
+                            "app_id": appId,
+                            "digest": digest,
+                            "path": path,
+                            "offset": offset,
+                            "max_bytes": chunkSize,
+                        ]
+                    ) { result in
+                        guard self.account === currentAccount,
+                            self.gateway.generation == startGeneration
+                        else {
+                            finishDownload(.failure(failure("lease", "账号会话已结束")))
+                            return
+                        }
+                        switch result {
+                        case .failure(let error):
+                            finishDownload(.failure(error))
+                        case .success(let reply):
+                            guard let length = reply["size"] as? Int,
+                                length >= offset,
+                                length <= AppCatalog.maxStoreScreenshotBytes,
+                                expectedSize == nil || length == expectedSize,
+                                let encoded = reply["data"] as? String,
+                                encoded.utf8.count <= maxBase64Len,
+                                let chunk = Data(base64Encoded: encoded),
+                                chunk.count <= chunkSize,
+                                chunk.count <= length - offset,
+                                chunk.count > 0 || length == offset
+                            else {
+                                finishDownload(.failure(failure("asset", "展示素材分块长度无效")))
+                                return
+                            }
+                            expectedSize = length
+                            buffer.append(chunk)
+                            let nextOffset = offset + chunk.count
+                            if nextOffset == length {
+                                guard let mime = AppCatalog.detectSafeRasterMime(buffer) else {
+                                    finishDownload(.failure(failure("asset", "展示素材图片格式无效")))
+                                    return
+                                }
+                                finishDownload(.success((buffer, mime)))
+                            } else {
+                                readChunk(offset: nextOffset)
+                            }
+                        }
+                    }
+                }
+                readChunk(offset: 0)
+            }
+            if self.catalogAssetActive < 4 {
+                self.catalogAssetActive += 1
+                startDownload()
+            } else {
+                self.catalogAssetWaiters.append(startDownload)
+            }
+        }
+    }
+
     public func package(appId: String, completion: @escaping (AppCatalog.Entry?) -> Void) {
         queue.async { completion(self.appCatalog.entries[appId]) }
     }
@@ -548,6 +752,42 @@ public final class HostCore {
                         "user-management.setRegistration": "UserManagementSetRegistrationReq",
                     ]
                     self.gateway.request(messages[kind]!, input: input, completion: reply)
+                case "app-center.asset":
+                    guard appId == "app-center", self.appCatalog.entries[appId]?.builtin == true,
+                        self.gateway.user != nil
+                    else { throw failure("permission", "需要登录应用中心") }
+                    guard let targetId = input["appId"] as? String, AppCatalog.validID(targetId),
+                        let targetDigest = input["digest"] as? String, AppCatalog.validDigest(targetDigest),
+                        let assetPath = input["path"] as? String, AppCatalog.safeStoreAssetPath(assetPath)
+                    else {
+                        throw failure("asset", "展示素材参数无效")
+                    }
+                    reply(
+                        .success([
+                            "url": "skynet-app://app-center/_catalog/\(targetId)/\(targetDigest)/\(assetPath)"
+                        ]))
+                case "host.appIcon":
+                    guard ["settings", "app-center"].contains(appId),
+                        self.appCatalog.entries[appId]?.builtin == true,
+                        self.gateway.user != nil
+                    else { throw failure("permission", "应用没有该宿主权限") }
+                    guard let targetId = input["appId"] as? String, AppCatalog.validID(targetId) else {
+                        throw failure("package", "应用图标参数无效")
+                    }
+                    let requestedDigest = input["digest"] as? String
+                    if let requestedDigest, !requestedDigest.isEmpty, !AppCatalog.validDigest(requestedDigest)
+                    {
+                        throw failure("package", "应用图标参数无效")
+                    }
+                    if let targetEntry = self.appCatalog.entries[targetId],
+                        let iconPath = targetEntry.manifest.store?.icon, !iconPath.isEmpty,
+                        let entryDigest = targetEntry.manifest.digest,
+                        requestedDigest == nil || requestedDigest == "" || requestedDigest == entryDigest
+                    {
+                        reply(.success(["url": "skynet-app://\(appId)/_app-icon/\(targetId)/\(entryDigest)"]))
+                    } else {
+                        reply(.success([:]))
+                    }
                 case "app-center.list", "app-center.createApp", "app-center.reviewCreate",
                     "app-center.reviewTestQuota", "app-center.removeTest", "app-center.set",
                     "app-center.review", "app-center.remove", "app-center.settingsSet",

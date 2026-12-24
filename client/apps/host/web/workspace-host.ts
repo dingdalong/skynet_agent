@@ -14,6 +14,9 @@ export class WorkspaceHost {
     #toolbars = new Map<string, PaneToolbar>();
     #errors = new Map<string, string>();
     #previews = new Map<string, string>();
+    #icons = new Map<string, { digest: string; url: string }>();
+    #loadingIcons = new Set<string>();
+    #disposed = false;
     #snapshot?: HostSnapshot;
     #revision = 0;
 
@@ -41,6 +44,92 @@ export class WorkspaceHost {
         );
     }
 
+    emitCurrentIcons() {
+        this.emitIcons();
+    }
+
+    private emitIcons() {
+        window.dispatchEvent(
+            new CustomEvent("workspace:icons", {
+                detail: Object.fromEntries(
+                    Array.from(this.#icons, ([id, entry]) => [id, entry.url]),
+                ),
+            }),
+        );
+    }
+
+    private clearIcons() {
+        if (this.#icons.size === 0 && this.#loadingIcons.size === 0) return;
+        for (const entry of this.#icons.values()) {
+            URL.revokeObjectURL(entry.url);
+        }
+        this.#icons.clear();
+        this.#loadingIcons.clear();
+        this.emitIcons();
+    }
+
+    private syncAppIcons(value: HostSnapshot) {
+        if (!value.user) {
+            this.clearIcons();
+            return;
+        }
+        const wanted = new Map<string, string>();
+        for (const app of value.apps) {
+            if (app.source === "catalog" && app.icon && app.digest) {
+                wanted.set(app.id, app.digest);
+            }
+        }
+        let changed = false;
+        for (const [id, entry] of [...this.#icons.entries()]) {
+            if (!wanted.has(id)) {
+                URL.revokeObjectURL(entry.url);
+                this.#icons.delete(id);
+                changed = true;
+            }
+        }
+        if (changed) this.emitIcons();
+        for (const [appId, pkgDigest] of wanted.entries()) {
+            if (this.#icons.get(appId)?.digest === pkgDigest) continue;
+            const inflightKey = `${appId}:${pkgDigest}`;
+            if (this.#loadingIcons.has(inflightKey)) continue;
+            this.#loadingIcons.add(inflightKey);
+            void this.channel
+                .call<{ blob?: Blob } | null>("appIcon", {
+                    appId,
+                    digest: pkgDigest,
+                })
+                .then(
+                    (res) => {
+                        this.#loadingIcons.delete(inflightKey);
+                        if (this.#disposed || !this.#snapshot?.user) return;
+                        const current = this.#snapshot.apps.find(
+                            (item) => item.id === appId,
+                        );
+                        if (
+                            !current ||
+                            current.source !== "catalog" ||
+                            !current.icon ||
+                            current.digest !== pkgDigest
+                        ) {
+                            return;
+                        }
+                        if (!(res?.blob instanceof Blob)) return;
+                        const previous = this.#icons.get(appId);
+                        const nextUrl = URL.createObjectURL(res.blob);
+                        this.#icons.set(appId, {
+                            digest: pkgDigest,
+                            url: nextUrl,
+                        });
+                        if (previous) URL.revokeObjectURL(previous.url);
+                        this.emitIcons();
+                    },
+                    () => {
+                        this.#loadingIcons.delete(inflightKey);
+                    },
+                );
+        }
+    }
+
     captureVisiblePreviews(): Promise<void> {
         return Promise.all(
             Array.from(this.#surfaces.values(), (surface) =>
@@ -63,6 +152,7 @@ export class WorkspaceHost {
             if (!value.user || !app || app.status === "stopped")
                 this.remove(id);
         }
+        this.syncAppIcons(value);
         window.dispatchEvent(
             new CustomEvent("workspace:snapshot", { detail: value }),
         );
@@ -163,7 +253,9 @@ export class WorkspaceHost {
     }
 
     dispose() {
+        this.#disposed = true;
         window.removeEventListener("message", this.onMessage);
+        this.clearIcons();
         for (const id of this.#surfaces.keys()) this.remove(id);
         this.#layer.remove();
     }

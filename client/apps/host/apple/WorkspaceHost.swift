@@ -260,7 +260,16 @@ final class WorkspaceHost: PlatformView, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.setURLSchemeHandler(
-            AppAssets(bundledWorkspace: Bundle.main.resourceURL!.appendingPathComponent("workspace")),
+            AppAssets(
+                bundledWorkspace: Bundle.main.resourceURL!.appendingPathComponent("workspace"),
+                iconResolver: { [weak core] targetId, digest, completion in
+                    guard let core else {
+                        completion(.failure(HostError("host", "宿主不可用")))
+                        return
+                    }
+                    core.fetchInstalledAppIcon(appId: targetId, digest: digest, completion: completion)
+                }
+            ),
             forURLScheme: "skynet-host")
         config.userContentController.addScriptMessageHandler(messages, contentWorld: .page, name: "workspace")
         web = AppWebView(frame: .zero, configuration: config)

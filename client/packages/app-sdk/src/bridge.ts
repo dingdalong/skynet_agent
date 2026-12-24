@@ -52,6 +52,7 @@ const hostTransaction = new Set([
 // 页面等待略长于宿主上限（目录 45s、审批 120s），避免宿主尚未返回前页面抢先报超时。
 const longRequests = new Map([
     ["app-center.list", 60_000],
+    ["app-center.asset", 30_000],
     ["settings.onlineVersions", 60_000],
     ["app-center.review", 135_000],
 ]);

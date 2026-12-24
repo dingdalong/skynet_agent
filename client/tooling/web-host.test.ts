@@ -1306,4 +1306,385 @@ describe("Web host dynamic catalog .skapp installation", () => {
             DEFAULT_GLASS_INTENSITY,
         );
     });
+
+    it("verifies store metadata without inlining store images into ui assets and serves host.appIcon & app-center.asset with caching and auth boundaries", async () => {
+        const makePng = (w: number, h: number) => {
+            const buf = new Uint8Array(29);
+            buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+            const view = new DataView(buf.buffer);
+            view.setUint32(8, 13, false);
+            buf.set([0x49, 0x48, 0x44, 0x52], 12);
+            view.setUint32(16, w, false);
+            view.setUint32(20, h, false);
+            buf.set([8, 6, 0, 0, 0], 24);
+            return buf;
+        };
+        const sha256 = (data: Uint8Array) =>
+            createHash("sha256").update(data).digest("hex");
+
+        const iconBytes = makePng(512, 512);
+        const shotBytes = makePng(1280, 800);
+        const htmlBytes = new TextEncoder().encode(
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        );
+        const runtimeBytes = new TextEncoder().encode(
+            "globalThis.SkynetApp = { initialState: () => ({}), reduce: (s) => ({ state: s, result: null }) };",
+        );
+        const buildStored = (
+            manifestExtra: Record<string, unknown>,
+            extraFiles: Record<string, Uint8Array> = {},
+        ): StoredPackage => {
+            const files: Record<string, Uint8Array> = {
+                "ui/index.html": htmlBytes,
+                "runtime.js": runtimeBytes,
+                ...extraFiles,
+            };
+            const hashes: Record<string, string> = {};
+            for (const [k, v] of Object.entries(files)) hashes[k] = sha256(v);
+            const manifest = new TextEncoder().encode(
+                JSON.stringify({
+                    schemaVersion: 1,
+                    minimumHostVersion: 1,
+                    stateVersion: 1,
+                    id: "notes",
+                    name: "云笔记",
+                    version: "1.0.0",
+                    description: "随手记下灵感与待办",
+                    permissions: ["storage"],
+                    networkOrigins: [],
+                    actions: {},
+                    files: hashes,
+                    ...manifestExtra,
+                }),
+            );
+            return { manifest, files };
+        };
+
+        // 1. 合法 store 元数据通过校验，且 store/* 绝不塞进 uiAssets（entry.assets）。
+        const validPkg = buildStored(
+            {
+                store: {
+                    category: "productivity",
+                    introduction: "轻量多端同步笔记应用，支持快速检索与分组。",
+                    releaseNotes: "首个版本发布，支持基础笔记管理。",
+                    icon: "store/icon.png",
+                    screenshots: ["store/screenshots/01.png"],
+                },
+            },
+            {
+                "store/icon.png": iconBytes,
+                "store/screenshots/01.png": shotBytes,
+            },
+        );
+        const verified = await verifyPackage(validPkg, {
+            builtin: false,
+            expectedId: "notes",
+            distributor: "http://skynet-18788.localhost:18788",
+        });
+        expect(verified.category).toBe("productivity");
+        expect(verified.icon).toBe("store/icon.png");
+        expect(verified.screenshots).toEqual(["store/screenshots/01.png"]);
+        expect(verified.storeFiles?.["store/icon.png"]?.type).toBe("image/png");
+        expect(verified.assets).toEqual({});
+
+        // 2. 伪装 SVG 图标、动态 WebP、非法分类与未知 store 字段均被拒绝。
+        const svgBytes = new TextEncoder().encode(
+            "<svg xmlns='http://www.w3.org/2000/svg'/>",
+        );
+        await expect(
+            verifyPackage(
+                buildStored(
+                    { store: { icon: "store/icon.png" } },
+                    { "store/icon.png": svgBytes },
+                ),
+                {
+                    builtin: false,
+                    distributor: "http://skynet-18788.localhost:18788",
+                },
+            ),
+        ).rejects.toThrow("PNG 或 WebP");
+
+        const animWebp = new Uint8Array(30);
+        animWebp.set(new TextEncoder().encode("RIFF"), 0);
+        animWebp.set(new TextEncoder().encode("WEBP"), 8);
+        animWebp.set(new TextEncoder().encode("VP8X"), 12);
+        animWebp[20] = 0x02; // animation flag
+        await expect(
+            verifyPackage(
+                buildStored(
+                    { store: { screenshots: ["store/screenshots/01.webp"] } },
+                    { "store/screenshots/01.webp": animWebp },
+                ),
+                {
+                    builtin: false,
+                    distributor: "http://skynet-18788.localhost:18788",
+                },
+            ),
+        ).rejects.toThrow("PNG、WebP 或 JPEG");
+
+        await expect(
+            verifyPackage(buildStored({ store: { category: "games" } }), {
+                builtin: false,
+                distributor: "http://skynet-18788.localhost:18788",
+            }),
+        ).rejects.toThrow("应用分类");
+
+        await expect(
+            verifyPackage(buildStored({ store: { unknownField: "x" } }), {
+                builtin: false,
+                distributor: "http://skynet-18788.localhost:18788",
+            }),
+        ).rejects.toThrow("不支持的字段");
+
+        // 3. HostCore: host.appIcon + app-center.asset 本地命中、远端分块拉取缓存、权限隔离与退出清理。
+        const wasmPath = process.env.SKYNET_WORKSPACE_WASM;
+        if (!wasmPath) throw Error("SKYNET_WORKSPACE_WASM is required");
+        const wasm = await WebAssembly.compile(await readFile(wasmPath));
+        const engine = new WorkspaceEngine(wasm);
+        const records = new Map<string, unknown>();
+        const store: DocumentStore = {
+            read: async <T>(key: string) => records.get(key) as T | undefined,
+            write: async (key: string, value: unknown) => {
+                records.set(key, structuredClone(value));
+            },
+            remove: async (key: string) => {
+                records.delete(key);
+            },
+            close() {},
+        };
+        const remoteDigest = "b".repeat(64);
+        const remoteShot = makePng(1024, 640);
+        let remoteFetches = 0;
+        let respondSvg = false;
+        const makeSocket = () => {
+            const socket = {
+                readyState: WebSocket.OPEN as number,
+                bufferedAmount: 0,
+                binaryType: "arraybuffer",
+                onopen: null as (() => void) | null,
+                onmessage: null as
+                    ((event: { data: ArrayBuffer }) => void) | null,
+                onclose: null as ((event: { code: number }) => void) | null,
+                onerror: null as (() => void) | null,
+                send(raw: ArrayBuffer | Uint8Array) {
+                    const bytes =
+                        raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+                    const frame = readFrame(toBase64(bytes));
+                    const reply = (encoded: string) =>
+                        queueMicrotask(() => {
+                            const buf = fromBase64(encoded);
+                            socket.onmessage?.({
+                                data: buf.buffer.slice(
+                                    buf.byteOffset,
+                                    buf.byteOffset + buf.byteLength,
+                                ) as ArrayBuffer,
+                            });
+                        });
+                    if (frame.app === "user-management") {
+                        reply(
+                            encodePacket("UserManagementSelfRes", frame.id, {
+                                ret: 1,
+                                system_role: "user",
+                            }),
+                        );
+                        return;
+                    }
+                    if (frame.app !== "app-center") return;
+                    remoteFetches += 1;
+                    const payload = respondSvg ? svgBytes : remoteShot;
+                    reply(
+                        encodePacket(
+                            "AppCenterClientPackageFileRes",
+                            frame.id,
+                            {
+                                ret: 1,
+                                data: toBase64(payload),
+                                size: payload.byteLength,
+                            },
+                        ),
+                    );
+                },
+                close() {
+                    socket.readyState = WebSocket.CLOSED;
+                },
+            };
+            queueMicrotask(() => socket.onopen?.());
+            return socket as unknown as WebSocket;
+        };
+        const makeBuiltinEntry = (id: string): AppEntry => ({
+            id,
+            name: id,
+            version: "1.0.0",
+            build: "111111111111",
+            digest: "a".repeat(64),
+            size: 100,
+            networkOrigins: [],
+            permissions:
+                id === "app-center"
+                    ? ["host.apps", "user.identity"]
+                    : ["user.identity"],
+            defaults: {},
+            actions: {},
+            html: "<!doctype html><html><head></head><body></body></html>",
+            runtime: "",
+            source: "builtin",
+            stateKey: id,
+            icon: "store/icon.png",
+            screenshots: ["store/screenshots/01.png"],
+            storeFiles: {
+                "store/icon.png": { type: "image/png", bytes: iconBytes },
+                "store/screenshots/01.png": {
+                    type: "image/png",
+                    bytes: shotBytes,
+                },
+            },
+        });
+        const entries = new Map<string, AppEntry>([
+            ["agent", makeBuiltinEntry("agent")],
+            ["settings", makeBuiltinEntry("settings")],
+            ["app-center", makeBuiltinEntry("app-center")],
+            ["notes", verified],
+        ]);
+        const origin = "http://skynet-18788.localhost:18788";
+        const auth: AuthClient = {
+            status: async () => ({ status: "open" }),
+            login: async (username) => ({
+                ok: true,
+                username,
+                userId: "u-1",
+                gatewayVersion: "1.7.0",
+            }),
+            register: async (username) => ({
+                ok: true,
+                username,
+                userId: "u-1",
+                gatewayVersion: "1.7.0",
+            }),
+            resume: async () => ({ ok: false, state: "none" }),
+            logout: async () => {},
+        };
+        const core = new HostCore(
+            origin,
+            entries,
+            store,
+            engine,
+            () => ({
+                async request(input): Promise<Transition> {
+                    return { state: input.state ?? {}, result: null };
+                },
+                stop() {},
+            }),
+            makeSocket,
+            () => {},
+            { version: "0.19.6", build: "test" },
+            auth,
+        );
+        await core.command("login", {
+            url: origin,
+            username: "alice",
+            password: "pw",
+        });
+        await core.command("open", { appId: "settings" });
+        await core.command("open", { appId: "app-center" });
+        await core.command("open", { appId: "agent" });
+
+        // Snapshot exposes metadata strings only (no raw bytes).
+        const notesSummary = core
+            .snapshot()
+            .apps.find((item) => item.id === "notes");
+        expect(notesSummary?.category).toBe("productivity");
+        expect(notesSummary?.icon).toBe("store/icon.png");
+        expect(notesSummary?.screenshots).toEqual(["store/screenshots/01.png"]);
+        expect("storeFiles" in (notesSummary ?? {})).toBe(false);
+
+        // settings & app-center can fetch installed app icons; agent cannot.
+        const iconRes = (await core.appRequest("settings", "host.appIcon", {
+            appId: "notes",
+            digest: verified.digest,
+        })) as { blob?: Blob };
+        expect(iconRes.blob).toBeInstanceOf(Blob);
+        expect(iconRes.blob?.type).toBe("image/png");
+        expect(
+            await core.appRequest("settings", "host.appIcon", {
+                appId: "notes",
+                digest: "f".repeat(64),
+            }),
+        ).toEqual({});
+        await expect(
+            core.appRequest("agent", "host.appIcon", { appId: "notes" }),
+        ).rejects.toThrow("权限");
+
+        // app-center.asset: local hit avoids gateway; remote fetch caches by digest:path; non-app-center denied.
+        await expect(
+            core.appRequest("settings", "app-center.asset", {
+                appId: "notes",
+                digest: verified.digest,
+                path: "store/screenshots/01.png",
+            }),
+        ).rejects.toThrow("权限");
+
+        const localShot = (await core.appRequest(
+            "app-center",
+            "app-center.asset",
+            {
+                appId: "notes",
+                digest: verified.digest,
+                path: "store/screenshots/01.png",
+            },
+        )) as { blob?: Blob };
+        expect(localShot.blob).toBeInstanceOf(Blob);
+        expect(remoteFetches).toBe(0);
+
+        const remote1 = (await core.appRequest(
+            "app-center",
+            "app-center.asset",
+            {
+                appId: "remote-app",
+                digest: remoteDigest,
+                path: "store/screenshots/01.png",
+            },
+        )) as { blob?: Blob };
+        expect(remote1.blob).toBeInstanceOf(Blob);
+        expect(remote1.blob?.type).toBe("image/png");
+        expect(remoteFetches).toBe(1);
+
+        // Second fetch hits in-memory digest cache without calling gateway again.
+        const remote2 = (await core.appRequest(
+            "app-center",
+            "app-center.asset",
+            {
+                appId: "remote-app",
+                digest: remoteDigest,
+                path: "store/screenshots/01.png",
+            },
+        )) as { blob?: Blob };
+        expect(remote2.blob).toBeInstanceOf(Blob);
+        expect(remoteFetches).toBe(1);
+
+        // Non-raster SVG returned from gateway is rejected (fail-closed).
+        respondSvg = true;
+        await expect(
+            core.appRequest("app-center", "app-center.asset", {
+                appId: "remote-app",
+                digest: remoteDigest,
+                path: "store/screenshots/02.png",
+            }),
+        ).rejects.toThrow("图片格式无效");
+
+        // Logout clears catalog asset cache so re-login re-verifies with server.
+        respondSvg = false;
+        await core.command("logout", {});
+        await core.command("login", {
+            url: origin,
+            username: "alice",
+            password: "pw",
+        });
+        await core.command("open", { appId: "app-center" });
+        await core.appRequest("app-center", "app-center.asset", {
+            appId: "remote-app",
+            digest: remoteDigest,
+            path: "store/screenshots/01.png",
+        });
+        expect(remoteFetches).toBe(3);
+    });
 });

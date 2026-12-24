@@ -134,6 +134,7 @@ export function WorkspaceShell({
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [toolbars, setToolbars] = useState<Record<string, PaneToolbar>>({});
     const [previews, setPreviews] = useState<Record<string, string>>({});
+    const [webIcons, setWebIcons] = useState<Record<string, string>>({});
 
     useEffect(() => installAutoHideScrollbars(), []);
     useEffect(() => installNativeInteraction(), []);
@@ -147,6 +148,10 @@ export function WorkspaceShell({
             );
         const previewUpdate = (event: Event) =>
             setPreviews(
+                (event as CustomEvent<Record<string, string>>).detail ?? {},
+            );
+        const iconUpdate = (event: Event) =>
+            setWebIcons(
                 (event as CustomEvent<Record<string, string>>).detail ?? {},
             );
         const windowControls = (event: Event) => {
@@ -201,6 +206,7 @@ export function WorkspaceShell({
         window.addEventListener("workspace:errors", surfaces);
         window.addEventListener("workspace:toolbars", controls);
         window.addEventListener("workspace:previews", previewUpdate);
+        window.addEventListener("workspace:icons", iconUpdate);
         window.addEventListener("workspace:windowControls", windowControls);
         window.addEventListener("workspace:safeArea", safeArea);
         window.addEventListener("workspace:accessibility", accessibility);
@@ -208,6 +214,7 @@ export function WorkspaceShell({
             window.removeEventListener("workspace:errors", surfaces);
             window.removeEventListener("workspace:toolbars", controls);
             window.removeEventListener("workspace:previews", previewUpdate);
+            window.removeEventListener("workspace:icons", iconUpdate);
             window.removeEventListener(
                 "workspace:windowControls",
                 windowControls,
@@ -228,8 +235,24 @@ export function WorkspaceShell({
             setErrors({});
             setToolbars({});
             setPreviews({});
+            setWebIcons({});
         }
     }, [activeUserId]);
+    const appIcons = useMemo<Record<string, string>>(() => {
+        if (!snapshot) return {};
+        const platform = snapshot.capabilities?.platform;
+        if (platform === "macos" || platform === "ios") {
+            const next: Record<string, string> = {};
+            for (const item of snapshot.apps) {
+                if (item.source === "catalog" && item.icon && item.digest) {
+                    next[item.id] =
+                        `skynet-host://workspace/_app-icon/${encodeURIComponent(item.id)}/${encodeURIComponent(item.digest)}`;
+                }
+            }
+            return next;
+        }
+        return webIcons;
+    }, [snapshot, webIcons]);
     const effectiveGlassIntensity = snapshot?.user
         ? snapshot.preferences.glassIntensity
         : DEFAULT_GLASS_INTENSITY;
@@ -527,6 +550,7 @@ export function WorkspaceShell({
                             errors={errors}
                             toolbars={toolbars}
                             previews={previews}
+                            appIcons={appIcons}
                             activate={(appId, presentationId, action) => {
                                 void post({
                                     kind: "toolbarAction",

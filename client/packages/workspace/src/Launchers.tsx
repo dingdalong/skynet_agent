@@ -116,12 +116,17 @@ function tryReleasePointerCapture(
 
 export function AppArtwork({
     app,
+    iconUrl,
     size = DOCK_ICON_SIZE,
 }: {
     app: AppSummary;
+    iconUrl?: string;
     size?: 24 | 32 | 48 | 60;
 }) {
-    const artworkSrc = builtinAppArtworkSrc(app);
+    const resolvedSrc = builtinAppArtworkSrc(app) ?? iconUrl;
+    const [failedSrc, setFailedSrc] = useState<string | null>(null);
+    const artworkSrc =
+        resolvedSrc && failedSrc !== resolvedSrc ? resolvedSrc : undefined;
     if (artworkSrc) {
         return (
             <HStack
@@ -133,6 +138,7 @@ export function AppArtwork({
                 aria-hidden="true"
                 data-app-artwork="tile"
                 data-app-artwork-id={app.id}
+                onErrorCapture={() => setFailedSrc(artworkSrc)}
             >
                 <Avatar
                     src={artworkSrc}
@@ -183,6 +189,7 @@ type Gesture = {
 export function Launchers({
     snapshot,
     execute,
+    appIcons,
     embedded = false,
     compact = false,
     layoutTier = "wide",
@@ -195,6 +202,7 @@ export function Launchers({
         name: WorkspaceCommandName,
         input?: Record<string, Json>,
     ) => Promise<boolean>;
+    appIcons?: Record<string, string>;
     embedded?: boolean;
     compact?: boolean;
     layoutTier?: LayoutTier;
@@ -898,7 +906,11 @@ export function Launchers({
                             void execute("open", { appId: id });
                         }}
                     >
-                        <AppArtwork app={app} size={size} />
+                        <AppArtwork
+                            app={app}
+                            iconUrl={appIcons?.[app.id]}
+                            size={size}
+                        />
                     </Button>
                     {docked ? (
                         <HStack
@@ -1316,7 +1328,10 @@ export function Launchers({
                             zIndex: 3,
                         }}
                     >
-                        <AppArtwork app={activeLiftedApp} />
+                        <AppArtwork
+                            app={activeLiftedApp}
+                            iconUrl={appIcons?.[activeLiftedApp.id]}
+                        />
                     </HStack>
                 )}
                 <HStack

@@ -15,14 +15,17 @@ import {
 } from "@skynet/contracts";
 import { fromBase64, gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
 import {
+    detectSafeRasterMime,
     digest,
     INSTALLED_APPS_KEY,
     MAX_FILE_BYTES,
     MAX_MANIFEST_BYTES,
     MAX_PACKAGE_BYTES,
     MAX_PACKAGE_FILES,
+    MAX_STORE_SCREENSHOT_BYTES,
     PACKAGE_KEY_PREFIX,
     safePackagePath,
+    safeStoreAssetPath,
     validAppId,
     validDigest,
     verifyPackage,
@@ -171,6 +174,18 @@ export class HostCore {
         string,
         { active: number; waiters: Array<() => void> }
     >();
+    #catalogAssets = new Map<
+        string,
+        { type: "image/png" | "image/webp" | "image/jpeg"; bytes: Uint8Array }
+    >();
+    #catalogAssetInflight = new Map<
+        string,
+        Promise<{
+            type: "image/png" | "image/webp" | "image/jpeg";
+            bytes: Uint8Array;
+        }>
+    >();
+    #catalogAssetQueue = { active: 0, waiters: [] as Array<() => void> };
     #installTimeouts = defaultInstallTimeouts;
     #revision = 0;
     #account?: { key: string; generation: number };
@@ -378,6 +393,11 @@ export class HostCore {
             digest: entry.digest,
             size: entry.size,
             description: entry.description,
+            ...(entry.category ? { category: entry.category } : {}),
+            ...(entry.introduction ? { introduction: entry.introduction } : {}),
+            ...(entry.releaseNotes ? { releaseNotes: entry.releaseNotes } : {}),
+            ...(entry.icon ? { icon: entry.icon } : {}),
+            ...(entry.screenshots ? { screenshots: entry.screenshots } : {}),
             networkOrigins: entry.networkOrigins,
             permissions: entry.permissions,
             actions: entry.actions,
@@ -672,6 +692,8 @@ export class HostCore {
         // Invalidate callbacks synchronously, then wait for already-started transactions.
         this.#account = undefined;
         this.#testScope = undefined;
+        this.#catalogAssets.clear();
+        this.#catalogAssetInflight.clear();
         for (const op of [...this.#operations.values()])
             op.abort(new HostError("lease", "安装请求已过期"));
         const previous = this.#accountClosing;
@@ -1284,6 +1306,43 @@ export class HostCore {
                     input,
                 );
             }
+            case "app-center.asset": {
+                this.requireApp(actor, "app-center");
+                const targetId =
+                    typeof input.appId === "string" ? input.appId : "";
+                const targetDigest =
+                    typeof input.digest === "string" ? input.digest : "";
+                const assetPath =
+                    typeof input.path === "string" ? input.path : "";
+                return this.fetchCatalogAsset(
+                    targetId,
+                    targetDigest,
+                    assetPath,
+                );
+            }
+            case "host.appIcon": {
+                this.requireCurrent(actor);
+                if (
+                    (actor.entry.source ?? "builtin") !== "builtin" ||
+                    (actor.entry.id !== "settings" &&
+                        actor.entry.id !== "app-center")
+                ) {
+                    throw new HostError("permission", "应用没有该宿主权限");
+                }
+                const targetId =
+                    typeof input.appId === "string" ? input.appId : "";
+                const targetDigest =
+                    typeof input.digest === "string" && input.digest
+                        ? input.digest
+                        : undefined;
+                if (
+                    !validAppId(targetId) ||
+                    (targetDigest && !validDigest(targetDigest))
+                ) {
+                    throw new HostError("package", "应用图标参数无效");
+                }
+                return this.installedAppIcon(targetId, targetDigest) ?? {};
+            }
             case "app-center.list":
             case "app-center.createApp":
             case "app-center.reviewCreate":
@@ -1410,6 +1469,178 @@ export class HostCore {
             default:
                 throw new HostError("capability", "Web 不支持此应用请求");
         }
+    }
+
+    installedAppIcon(
+        appId: string,
+        expectedDigest?: string,
+    ): { blob: Blob } | null {
+        if (!this.#account || !validAppId(appId)) return null;
+        if (expectedDigest && !validDigest(expectedDigest)) return null;
+        const entry = this.entries.get(appId);
+        if (
+            !entry ||
+            !entry.icon ||
+            (expectedDigest && entry.digest !== expectedDigest)
+        ) {
+            return null;
+        }
+        const file = entry.storeFiles?.[entry.icon];
+        if (!file) return null;
+        return {
+            blob: new Blob([file.bytes as Uint8Array<ArrayBuffer>], {
+                type: file.type,
+            }),
+        };
+    }
+
+    private async withCatalogAssetSlot<T>(task: () => Promise<T>): Promise<T> {
+        const queue = this.#catalogAssetQueue;
+        if (queue.active < 4) {
+            queue.active += 1;
+        } else {
+            await new Promise<void>((resolve) => {
+                queue.waiters.push(resolve);
+            });
+        }
+        try {
+            return await task();
+        } finally {
+            const next = queue.waiters.shift();
+            if (next) next();
+            else queue.active = Math.max(0, queue.active - 1);
+        }
+    }
+
+    private async fetchCatalogAsset(
+        appId: string,
+        pkgDigest: string,
+        path: string,
+    ): Promise<{ blob: Blob }> {
+        const account = this.#account;
+        if (!account) throw new HostError("login", "请先登录");
+        if (
+            !validAppId(appId) ||
+            !validDigest(pkgDigest) ||
+            !safeStoreAssetPath(path)
+        ) {
+            throw new HostError("asset", "展示素材参数无效");
+        }
+        const local = this.entries.get(appId);
+        if (local && local.digest === pkgDigest) {
+            const stored = local.storeFiles?.[path];
+            if (stored) {
+                return {
+                    blob: new Blob([stored.bytes as Uint8Array<ArrayBuffer>], {
+                        type: stored.type,
+                    }),
+                };
+            }
+            if ((local.source ?? "builtin") === "builtin") {
+                throw new HostError("asset", "内置应用展示素材不存在");
+            }
+        }
+        const cacheKey = `${appId}:${pkgDigest}:${path}`;
+        const cached = this.#catalogAssets.get(cacheKey);
+        if (cached) {
+            this.#catalogAssets.delete(cacheKey);
+            this.#catalogAssets.set(cacheKey, cached);
+            return {
+                blob: new Blob([cached.bytes as Uint8Array<ArrayBuffer>], {
+                    type: cached.type,
+                }),
+            };
+        }
+        let inflight = this.#catalogAssetInflight.get(cacheKey);
+        if (!inflight) {
+            inflight = this.withCatalogAssetSlot(async () => {
+                const chunks: Uint8Array[] = [];
+                let expectedSize: number | undefined;
+                let offset = 0;
+                const maxBase64Len = Math.ceil(downloadChunkBytes / 3) * 4;
+                const deadline = Date.now() + 25_000;
+                for (;;) {
+                    if (
+                        this.#account !== account ||
+                        this.gateway.generation !== account.generation
+                    ) {
+                        throw new HostError("lease", "账号会话已结束");
+                    }
+                    if (Date.now() >= deadline) {
+                        throw new HostError("timeout", "加载展示素材超时");
+                    }
+                    const reply = await this.gateway.request(
+                        "AppCenterClientPackageFileReq",
+                        {
+                            app_id: appId,
+                            digest: pkgDigest,
+                            path,
+                            offset,
+                            max_bytes: downloadChunkBytes,
+                        },
+                    );
+                    const length = reply.size;
+                    const encoded = reply.data;
+                    if (
+                        typeof length !== "number" ||
+                        !Number.isInteger(length) ||
+                        length < offset ||
+                        length > MAX_STORE_SCREENSHOT_BYTES ||
+                        (expectedSize !== undefined &&
+                            length !== expectedSize) ||
+                        typeof encoded !== "string" ||
+                        encoded.length > maxBase64Len
+                    ) {
+                        throw new HostError("asset", "展示素材分块长度无效");
+                    }
+                    const bytes = fromBase64(encoded, downloadChunkBytes);
+                    if (
+                        bytes.byteLength > downloadChunkBytes ||
+                        bytes.byteLength > length - offset ||
+                        (bytes.byteLength === 0 && length !== offset)
+                    ) {
+                        throw new HostError("asset", "展示素材分块长度无效");
+                    }
+                    expectedSize = length;
+                    if (bytes.byteLength > 0) {
+                        chunks.push(bytes);
+                        offset += bytes.byteLength;
+                    }
+                    if (offset === length) break;
+                }
+                const merged = new Uint8Array(offset);
+                let cursor = 0;
+                for (const chunk of chunks) {
+                    merged.set(chunk, cursor);
+                    cursor += chunk.byteLength;
+                }
+                const mime = detectSafeRasterMime(merged);
+                if (!mime) {
+                    throw new HostError("asset", "展示素材图片格式无效");
+                }
+                const assetValue = { type: mime, bytes: merged };
+                if (this.#account === account) {
+                    this.#catalogAssets.set(cacheKey, assetValue);
+                    if (this.#catalogAssets.size > 64) {
+                        const oldest = this.#catalogAssets.keys().next().value;
+                        if (oldest !== undefined)
+                            this.#catalogAssets.delete(oldest);
+                    }
+                }
+                return assetValue;
+            }).finally(() => {
+                if (this.#catalogAssetInflight.get(cacheKey) === inflight) {
+                    this.#catalogAssetInflight.delete(cacheKey);
+                }
+            });
+            this.#catalogAssetInflight.set(cacheKey, inflight);
+        }
+        const resolved = await inflight;
+        return {
+            blob: new Blob([resolved.bytes as Uint8Array<ArrayBuffer>], {
+                type: resolved.type,
+            }),
+        };
     }
 
     private async catalog() {

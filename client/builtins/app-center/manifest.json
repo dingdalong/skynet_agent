@@ -6,6 +6,13 @@
   "name": "应用中心",
   "version": "2.6.7",
   "description": "发现、获取和管理应用。",
+  "store": {
+    "category": "utilities",
+    "introduction": "应用中心用于发现、获取、更新与管理平台内的业务子应用。支持按分类浏览应用、查看界面截图与权限说明，并为应用管理员与平台管理员提供隔离测试槽、参数配置与上架审批入口。",
+    "releaseNotes": "支持标准化应用展示资料与截图画廊浏览，升级服务管理与审批预览体验。",
+    "icon": "store/icon.webp",
+    "screenshots": ["store/screenshots/01.webp"]
+  },
   "permissions": ["user.identity", "host.apps"],
   "networkOrigins": [],
   "actions": {}

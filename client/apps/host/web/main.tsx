@@ -120,6 +120,13 @@ function run() {
                                         message.action,
                                     );
                                     return Promise.resolve();
+                                case "initial":
+                                    return channel
+                                        .call(message.kind, message)
+                                        .then((result) => {
+                                            workspace.emitCurrentIcons();
+                                            return result;
+                                        });
                                 case "retry":
                                     return workspace.retry(message.id);
                                 case "command":
@@ -136,8 +143,6 @@ function run() {
                                                 ),
                                             );
                                     }
-                                    return channel.call(message.kind, message);
-                                default:
                                     return channel.call(message.kind, message);
                             }
                         };

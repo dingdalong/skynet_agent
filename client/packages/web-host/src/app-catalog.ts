@@ -1,4 +1,8 @@
-import type { AppSummary } from "@skynet/contracts";
+import {
+    isStoreCategory,
+    type AppSummary,
+    type StoreCategory,
+} from "@skynet/contracts";
 import { toBase64 } from "@skynet/app-sdk/protocol";
 import type { DocumentStore } from "./indexed-db-store";
 import { checkSchema } from "./schema";
@@ -10,6 +14,16 @@ export const MAX_MANIFEST_BYTES = 65_536;
 export const MAX_PACKAGE_FILES = 256;
 export const MAX_FILE_BYTES = 16_777_216;
 export const MAX_PACKAGE_BYTES = 67_108_864;
+export const MAX_STORE_ICON_BYTES = 512 * 1024;
+export const MAX_STORE_SCREENSHOT_BYTES = 2 * 1024 * 1024;
+const STORE_ALLOWED_KEYS = new Set([
+    "category",
+    "introduction",
+    "releaseNotes",
+    "icon",
+    "screenshots",
+]);
+const ILLEGAL_MULTILINE_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
 export type InstalledAppRecord = {
     digest: string;
@@ -29,6 +43,11 @@ export type PackagedAsset = {
     base64: string;
 };
 
+export type StoreAssetFile = {
+    type: "image/png" | "image/webp" | "image/jpeg";
+    bytes: Uint8Array;
+};
+
 export type AppEntry = {
     id: string;
     name: string;
@@ -36,6 +55,11 @@ export type AppEntry = {
     build: string;
     digest?: string;
     description?: string;
+    category?: StoreCategory;
+    introduction?: string;
+    releaseNotes?: string;
+    icon?: string;
+    screenshots?: string[];
     size: number;
     networkOrigins: string[];
     permissions: string[];
@@ -48,6 +72,7 @@ export type AppEntry = {
     distributor?: string;
     stateKey?: string;
     assets?: Record<string, PackagedAsset>;
+    storeFiles?: Record<string, StoreAssetFile>;
 };
 
 export async function digest(data: BufferSource) {
@@ -83,6 +108,73 @@ export function safePackagePath(path: string): boolean {
     return path
         .split("/")
         .every((part) => Boolean(part) && part !== "." && part !== "..");
+}
+
+export function safeStoreAssetPath(path: string): boolean {
+    if (
+        !path ||
+        !path.startsWith("store/") ||
+        path.length <= 6 ||
+        path.length > 256 ||
+        path.endsWith("/") ||
+        path.includes("//") ||
+        /[\\?#\x00-\x1f\x7f]/.test(path)
+    ) {
+        return false;
+    }
+    return path
+        .split("/")
+        .every(
+            (part) =>
+                Boolean(part) &&
+                part !== "." &&
+                part !== ".." &&
+                /^[A-Za-z0-9._@+~-]+$/.test(part),
+        );
+}
+
+export function detectSafeRasterMime(
+    bytes: Uint8Array,
+): "image/png" | "image/webp" | "image/jpeg" | null {
+    if (bytes.byteLength < 12) return null;
+    if (
+        bytes[0] === 0x89 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x4e &&
+        bytes[3] === 0x47 &&
+        bytes[4] === 0x0d &&
+        bytes[5] === 0x0a &&
+        bytes[6] === 0x1a &&
+        bytes[7] === 0x0a
+    ) {
+        return "image/png";
+    }
+    if (
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46 &&
+        bytes[8] === 0x57 &&
+        bytes[9] === 0x45 &&
+        bytes[10] === 0x42 &&
+        bytes[11] === 0x50
+    ) {
+        if (
+            bytes.byteLength >= 21 &&
+            bytes[12] === 0x56 &&
+            bytes[13] === 0x50 &&
+            bytes[14] === 0x38 &&
+            bytes[15] === 0x58 &&
+            (bytes[20] & 0x02) !== 0
+        ) {
+            return null;
+        }
+        return "image/webp";
+    }
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+        return "image/jpeg";
+    }
+    return null;
 }
 
 export function validNetworkOrigin(origin: string): boolean {
@@ -372,6 +464,114 @@ export async function verifyPackage(
     const html = decoder.decode(verifiedBytes.get("ui/index.html")!);
     const runtime = decoder.decode(verifiedBytes.get("runtime.js")!);
 
+    let category: StoreCategory | undefined;
+    let introduction: string | undefined;
+    let releaseNotes: string | undefined;
+    let icon: string | undefined;
+    let screenshots: string[] | undefined;
+    let storeFiles: Record<string, StoreAssetFile> | undefined;
+    if (manifest.store !== undefined) {
+        if (!isRecord(manifest.store)) {
+            throw new HostError("manifest", "应用商店资料字段必须是对象");
+        }
+        for (const key of Object.keys(manifest.store)) {
+            if (!STORE_ALLOWED_KEYS.has(key)) {
+                throw new HostError(
+                    "manifest",
+                    "应用商店资料包含不支持的字段：" + key,
+                );
+            }
+        }
+        const rawCategory = manifest.store.category;
+        if (rawCategory !== undefined && rawCategory !== "") {
+            if (!isStoreCategory(rawCategory)) {
+                throw new HostError("manifest", "应用分类不在允许范围内");
+            }
+            category = rawCategory;
+        }
+        const rawIntro = manifest.store.introduction;
+        if (rawIntro !== undefined && rawIntro !== "") {
+            if (
+                typeof rawIntro !== "string" ||
+                [...rawIntro].length > 2000 ||
+                ILLEGAL_MULTILINE_CTRL_RE.test(rawIntro)
+            ) {
+                throw new HostError("manifest", "应用详细介绍格式无效");
+            }
+            introduction = rawIntro;
+        }
+        const rawNotes = manifest.store.releaseNotes;
+        if (rawNotes !== undefined && rawNotes !== "") {
+            if (
+                typeof rawNotes !== "string" ||
+                [...rawNotes].length > 500 ||
+                ILLEGAL_MULTILINE_CTRL_RE.test(rawNotes)
+            ) {
+                throw new HostError("manifest", "版本更新说明格式无效");
+            }
+            releaseNotes = rawNotes;
+        }
+        const rawIcon = manifest.store.icon;
+        if (rawIcon !== undefined && rawIcon !== "") {
+            if (typeof rawIcon !== "string" || !safeStoreAssetPath(rawIcon)) {
+                throw new HostError("manifest", "应用图标路径无效");
+            }
+            const bytes = verifiedBytes.get(rawIcon);
+            if (!bytes || bytes.byteLength > MAX_STORE_ICON_BYTES) {
+                throw new HostError(
+                    "manifest",
+                    "应用图标文件缺失或超过大小上限",
+                );
+            }
+            const mime = detectSafeRasterMime(bytes);
+            if (mime !== "image/png" && mime !== "image/webp") {
+                throw new HostError(
+                    "manifest",
+                    "应用图标仅支持 PNG 或 WebP 格式",
+                );
+            }
+            icon = rawIcon;
+            storeFiles ??= {};
+            storeFiles[rawIcon] = { type: mime, bytes };
+        }
+        const rawScreenshots = manifest.store.screenshots;
+        if (rawScreenshots !== undefined) {
+            if (!Array.isArray(rawScreenshots) || rawScreenshots.length > 5) {
+                throw new HostError("manifest", "应用展示图列表无效");
+            }
+            const seen = new Set<string>();
+            const list: string[] = [];
+            for (const item of rawScreenshots) {
+                if (
+                    typeof item !== "string" ||
+                    !safeStoreAssetPath(item) ||
+                    seen.has(item)
+                ) {
+                    throw new HostError("manifest", "应用展示图路径无效或重复");
+                }
+                seen.add(item);
+                const bytes = verifiedBytes.get(item);
+                if (!bytes || bytes.byteLength > MAX_STORE_SCREENSHOT_BYTES) {
+                    throw new HostError(
+                        "manifest",
+                        "应用展示图缺失或超过大小上限",
+                    );
+                }
+                const mime = detectSafeRasterMime(bytes);
+                if (!mime) {
+                    throw new HostError(
+                        "manifest",
+                        "应用展示图仅支持 PNG、WebP 或 JPEG 格式",
+                    );
+                }
+                list.push(item);
+                storeFiles ??= {};
+                storeFiles[item] = { type: mime, bytes };
+            }
+            if (list.length > 0) screenshots = list;
+        }
+    }
+
     let assets: Record<string, PackagedAsset> | undefined;
     let styles = "";
     if (!builtin) {
@@ -416,6 +616,11 @@ export async function verifyPackage(
         digest: sha,
         size: totalSize,
         description: description as string | undefined,
+        ...(category ? { category } : {}),
+        ...(introduction ? { introduction } : {}),
+        ...(releaseNotes ? { releaseNotes } : {}),
+        ...(icon ? { icon } : {}),
+        ...(screenshots ? { screenshots } : {}),
         networkOrigins,
         permissions,
         defaults: object(manifest.sessionDefaults),
@@ -427,6 +632,7 @@ export async function verifyPackage(
         distributor,
         stateKey,
         assets,
+        ...(storeFiles ? { storeFiles } : {}),
     };
 }
 

@@ -100,6 +100,13 @@ function runHostWorker() {
                 case "detach":
                     leases.delete(String(body.leaseId));
                     return null;
+                case "appIcon":
+                    return core.installedAppIcon(
+                        String(body.appId),
+                        typeof body.digest === "string" && body.digest
+                            ? body.digest
+                            : undefined,
+                    );
                 case "app": {
                     const leaseId = String(body.leaseId);
                     const lease = leases.get(leaseId);

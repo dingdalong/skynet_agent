@@ -40,19 +40,34 @@ public final class AppAssets: NSObject, WKURLSchemeHandler {
         "image/png", "image/jpeg", "image/webp", "image/gif",
     ]
     public typealias HttpProxy = (String, @escaping (Result<(Data, String), Error>) -> Void) -> Void
+    public typealias IconResolver = (
+        String, String, @escaping (Result<(Data, String), Error>) -> Void
+    ) -> Void
+    public typealias CatalogAssetResolver = (
+        String, String, String, @escaping (Result<(Data, String), Error>) -> Void
+    ) -> Void
 
     private let root: URL
     private let host: String
     private let files: Set<String>
     private let httpProxy: HttpProxy?
+    private let iconResolver: IconResolver?
+    private let catalogAssetResolver: CatalogAssetResolver?
     private var active = Set<ObjectIdentifier>()
-    public init(entry: AppCatalog.Entry, httpProxy: HttpProxy? = nil) {
+    public init(
+        entry: AppCatalog.Entry,
+        httpProxy: HttpProxy? = nil,
+        iconResolver: IconResolver? = nil,
+        catalogAssetResolver: CatalogAssetResolver? = nil
+    ) {
         root = entry.root
         host = entry.manifest.id
         files = Set(entry.manifest.files.keys)
         self.httpProxy = httpProxy
+        self.iconResolver = iconResolver
+        self.catalogAssetResolver = catalogAssetResolver
     }
-    public init(bundledWorkspace: URL) {
+    public init(bundledWorkspace: URL, iconResolver: IconResolver? = nil) {
         root = bundledWorkspace
         host = "workspace"
         let assets =
@@ -60,6 +75,8 @@ public final class AppAssets: NSObject, WKURLSchemeHandler {
                 atPath: bundledWorkspace.appendingPathComponent("assets").path)) ?? []
         files = Set(["index.html"] + assets.map { "assets/\($0)" })
         self.httpProxy = nil
+        self.iconResolver = iconResolver
+        self.catalogAssetResolver = nil
     }
     public func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url, url.host == host else {
@@ -104,6 +121,98 @@ public final class AppAssets: NSObject, WKURLSchemeHandler {
             }
             return
         }
+        if encodedPath.hasPrefix("/_app-icon/") {
+            guard let iconResolver else {
+                urlSchemeTask.didFailWithError(HostError("permission", "未启用应用图标资源通道"))
+                return
+            }
+            let rest = String(encodedPath.dropFirst("/_app-icon/".count))
+            let parts = rest.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                let targetId = String(parts[0]).removingPercentEncoding,
+                let targetDigest = String(parts[1]).removingPercentEncoding,
+                AppCatalog.validID(targetId),
+                AppCatalog.validDigest(targetDigest)
+            else {
+                urlSchemeTask.didFailWithError(HostError("path", "应用图标路径无效"))
+                return
+            }
+            let key = ObjectIdentifier(urlSchemeTask)
+            active.insert(key)
+            iconResolver(targetId, targetDigest) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, self.active.remove(key) != nil else { return }
+                    switch result {
+                    case .success(let (data, _)):
+                        guard let detectedMime = AppCatalog.detectSafeRasterMime(data),
+                            detectedMime == "image/png" || detectedMime == "image/webp"
+                        else {
+                            urlSchemeTask.didFailWithError(HostError("asset", "应用图标图片格式无效"))
+                            return
+                        }
+                        let response = HTTPURLResponse(
+                            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                            headerFields: [
+                                "Content-Type": detectedMime,
+                                "X-Content-Type-Options": "nosniff",
+                                "Cache-Control": "private, max-age=31536000, immutable",
+                            ])!
+                        urlSchemeTask.didReceive(response)
+                        urlSchemeTask.didReceive(data)
+                        urlSchemeTask.didFinish()
+                    case .failure(let error):
+                        urlSchemeTask.didFailWithError(error)
+                    }
+                }
+            }
+            return
+        }
+        if encodedPath.hasPrefix("/_catalog/") {
+            guard let catalogAssetResolver else {
+                urlSchemeTask.didFailWithError(HostError("permission", "未启用应用展示素材通道"))
+                return
+            }
+            let rest = String(encodedPath.dropFirst("/_catalog/".count))
+            let parts = rest.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3,
+                let targetId = String(parts[0]).removingPercentEncoding,
+                let targetDigest = String(parts[1]).removingPercentEncoding,
+                let assetPath = String(parts[2]).removingPercentEncoding,
+                AppCatalog.validID(targetId),
+                AppCatalog.validDigest(targetDigest),
+                AppCatalog.safeStoreAssetPath(assetPath)
+            else {
+                urlSchemeTask.didFailWithError(HostError("path", "应用展示素材路径无效"))
+                return
+            }
+            let key = ObjectIdentifier(urlSchemeTask)
+            active.insert(key)
+            catalogAssetResolver(targetId, targetDigest, assetPath) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, self.active.remove(key) != nil else { return }
+                    switch result {
+                    case .success(let (data, _)):
+                        guard let detectedMime = AppCatalog.detectSafeRasterMime(data) else {
+                            urlSchemeTask.didFailWithError(HostError("asset", "展示素材图片格式无效"))
+                            return
+                        }
+                        let response = HTTPURLResponse(
+                            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                            headerFields: [
+                                "Content-Type": detectedMime,
+                                "X-Content-Type-Options": "nosniff",
+                                "Cache-Control": "private, max-age=31536000, immutable",
+                            ])!
+                        urlSchemeTask.didReceive(response)
+                        urlSchemeTask.didReceive(data)
+                        urlSchemeTask.didFinish()
+                    case .failure(let error):
+                        urlSchemeTask.didFailWithError(error)
+                    }
+                }
+            }
+            return
+        }
         guard let decoded = encodedPath.removingPercentEncoding, decoded.hasPrefix("/"),
             AppCatalog.safePath(String(decoded.dropFirst())),
             files.contains(String(decoded.dropFirst()))
@@ -135,8 +244,9 @@ public final class AppAssets: NSObject, WKURLSchemeHandler {
                         [
                             "html": "text/html", "js": "application/javascript", "css": "text/css",
                             "svg": "image/svg+xml", "png": "image/png", "webp": "image/webp",
+                            "jpg": "image/jpeg", "jpeg": "image/jpeg",
                             "woff2": "font/woff2",
-                        ][url.pathExtension] ?? "application/octet-stream"
+                        ][url.pathExtension.lowercased()] ?? "application/octet-stream"
                     let response = HTTPURLResponse(
                         url: url, statusCode: 200, httpVersion: "HTTP/1.1",
                         headerFields: [

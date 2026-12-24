@@ -56,6 +56,7 @@ export function CommandPaletteModal({
     isOpen,
     onOpenChange,
     snapshot,
+    appIcons,
     wide,
     activePane,
     onSelectAction,
@@ -63,6 +64,7 @@ export function CommandPaletteModal({
     isOpen: boolean;
     onOpenChange: (open: boolean) => void;
     snapshot: HostSnapshot;
+    appIcons?: Record<string, string>;
     wide: boolean;
     activePane: string | null;
     onSelectAction: (action: PaletteAction) => void;
@@ -122,7 +124,11 @@ export function CommandPaletteModal({
                             style={{ flex: 1, minWidth: 0 }}
                         >
                             {meta?.app ? (
-                                <AppArtwork app={meta.app} size={24} />
+                                <AppArtwork
+                                    app={meta.app}
+                                    iconUrl={appIcons?.[meta.app.id]}
+                                    size={24}
+                                />
                             ) : (
                                 <HStack
                                     as="span"

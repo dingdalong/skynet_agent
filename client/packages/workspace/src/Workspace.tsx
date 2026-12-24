@@ -113,6 +113,7 @@ type ShellProps = {
     retry: (id: string) => void;
     toolbars: Record<string, PaneToolbar>;
     previews?: Record<string, string>;
+    appIcons?: Record<string, string>;
     activate: (appId: string, document: string, action: string) => void;
 };
 
@@ -161,6 +162,7 @@ function projectMomentum(velocityPxPerSec: number, decelerationRate = 0.99) {
 
 function OverviewCard({
     app,
+    iconUrl,
     execute,
     compact,
     mode,
@@ -171,6 +173,7 @@ function OverviewCard({
     reduceMotion,
 }: {
     app: AppSummary;
+    iconUrl?: string;
     execute: Execute;
     compact: boolean;
     mode: OverviewViewMode;
@@ -406,7 +409,11 @@ function OverviewCard({
                                     gap={2}
                                     style={{ flex: 1, minWidth: 0 }}
                                 >
-                                    <AppArtwork app={app} size={24} />
+                                    <AppArtwork
+                                        app={app}
+                                        iconUrl={iconUrl}
+                                        size={24}
+                                    />
                                     <Text
                                         weight="semibold"
                                         size="sm"
@@ -457,6 +464,7 @@ function OverviewCard({
                                             <VStack align="center" gap={2}>
                                                 <AppArtwork
                                                     app={app}
+                                                    iconUrl={iconUrl}
                                                     size={60}
                                                 />
                                                 <Text
@@ -863,7 +871,7 @@ function PanelToolbar({
 }
 
 export function Workspace(props: ShellProps) {
-    const { snapshot, execute, previews = {} } = props;
+    const { snapshot, execute, previews = {}, appIcons = {} } = props;
     const container = useRef<HTMLElement>(null);
     const overviewGridRef = useRef<HTMLDivElement>(null);
     const [width, setWidth] = useState(window.innerWidth);
@@ -1120,6 +1128,7 @@ export function Workspace(props: ShellProps) {
                 <Launchers
                     snapshot={snapshot}
                     execute={execute}
+                    appIcons={appIcons}
                     compact={compact}
                     layoutTier={layoutTier}
                     animateEnter={animateDesktopEnter}
@@ -1444,6 +1453,9 @@ export function Workspace(props: ShellProps) {
                                                     startContent={
                                                         <AppArtwork
                                                             app={app}
+                                                            iconUrl={
+                                                                appIcons[app.id]
+                                                            }
                                                             size={24}
                                                         />
                                                     }
@@ -1532,6 +1544,7 @@ export function Workspace(props: ShellProps) {
                                                 <OverviewCard
                                                     key={app.id}
                                                     app={app}
+                                                    iconUrl={appIcons[app.id]}
                                                     execute={execute}
                                                     compact={compact}
                                                     mode="carousel"
@@ -1567,6 +1580,7 @@ export function Workspace(props: ShellProps) {
                                                 <OverviewCard
                                                     key={app.id}
                                                     app={app}
+                                                    iconUrl={appIcons[app.id]}
                                                     execute={execute}
                                                     compact={compact}
                                                     mode={effectiveOverviewMode}
@@ -1604,6 +1618,7 @@ export function Workspace(props: ShellProps) {
                                                 <OverviewCard
                                                     key={app.id}
                                                     app={app}
+                                                    iconUrl={appIcons[app.id]}
                                                     execute={execute}
                                                     compact={compact}
                                                     mode={effectiveOverviewMode}
@@ -1652,6 +1667,7 @@ export function Workspace(props: ShellProps) {
                 isOpen={paletteOpen}
                 onOpenChange={setPaletteOpen}
                 snapshot={snapshot}
+                appIcons={appIcons}
                 wide={wide}
                 activePane={activePane}
                 onSelectAction={handlePaletteAction}
@@ -1704,6 +1720,7 @@ function Panes({
     errors,
     retry,
     toolbars,
+    appIcons,
     activate,
     width,
     wide,
@@ -2022,6 +2039,7 @@ function Panes({
                                         <Launchers
                                             snapshot={snapshot}
                                             execute={execute}
+                                            appIcons={appIcons}
                                             layoutTier={layoutTierForWidth(
                                                 width,
                                             )}

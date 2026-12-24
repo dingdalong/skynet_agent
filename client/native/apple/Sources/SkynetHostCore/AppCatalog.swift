@@ -23,6 +23,13 @@ struct InstalledApp: Codable, Equatable {
 }
 
 public struct AppManifest: Codable {
+    public struct StoreMetadata: Codable, Equatable {
+        public let category: String?
+        public let introduction: String?
+        public let releaseNotes: String?
+        public let icon: String?
+        public let screenshots: [String]?
+    }
     public struct Action: Codable {
         public let title: String
         public let input: JSONSchema
@@ -33,6 +40,7 @@ public struct AppManifest: Codable {
     public let name: String
     public let version: String
     public let description: String?
+    public let store: StoreMetadata?
     public private(set) var build: String?
     public private(set) var digest: String?
     public internal(set) var size = 0
@@ -45,8 +53,8 @@ public struct AppManifest: Codable {
     public let files: [String: String]
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, id, name, version, description, sessionDefaults, stateVersion, minimumHostVersion
-        case permissions, networkOrigins, actions, files
+        case schemaVersion, id, name, version, description, store, sessionDefaults, stateVersion
+        case minimumHostVersion, permissions, networkOrigins, actions, files
     }
 
     static func sha256(_ bytes: Data) -> String {
@@ -60,7 +68,7 @@ public struct AppManifest: Codable {
     }
 
     public var summary: [String: Any] {
-        [
+        var result: [String: Any] = [
             "id": id, "name": name, "version": version, "build": build as Any? ?? NSNull(),
             "digest": digest as Any? ?? NSNull(), "description": description as Any? ?? NSNull(),
             "permissions": permissions, "networkOrigins": networkOrigins, "size": size,
@@ -68,6 +76,18 @@ public struct AppManifest: Codable {
                 ["title": $0.title, "input": $0.input.value, "output": $0.output.value]
             },
         ]
+        if let category = store?.category, !category.isEmpty { result["category"] = category }
+        if let introduction = store?.introduction, !introduction.isEmpty {
+            result["introduction"] = introduction
+        }
+        if let releaseNotes = store?.releaseNotes, !releaseNotes.isEmpty {
+            result["releaseNotes"] = releaseNotes
+        }
+        if let icon = store?.icon, !icon.isEmpty { result["icon"] = icon }
+        if let screenshots = store?.screenshots, !screenshots.isEmpty {
+            result["screenshots"] = screenshots
+        }
+        return result
     }
 }
 
@@ -211,6 +231,12 @@ public final class AppCatalog {
         return loaded
     }
 
+    static let storeCategories: Set<String> = [
+        "productivity", "developer", "utilities", "media", "collaboration", "information", "lifestyle",
+    ]
+    static let maxStoreIconBytes = 512 * 1024
+    static let maxStoreScreenshotBytes = 2 * 1024 * 1024
+
     static func validID(_ id: String) -> Bool {
         id.utf8.count <= 63
             && id.range(of: #"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\z"#, options: .regularExpression) != nil
@@ -227,6 +253,49 @@ public final class AppCatalog {
             && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
                 !$0.isEmpty && $0 != "." && $0 != ".."
             }
+    }
+
+    static func safeStoreAssetPath(_ path: String) -> Bool {
+        guard path.hasPrefix("store/"), path.utf8.count > 6, path.utf8.count <= 256,
+            !path.hasSuffix("/"), !path.contains("//"), !path.contains("\\"),
+            !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        else { return false }
+        return path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { part in
+            !part.isEmpty && part != "." && part != ".."
+                && part.range(of: #"^[A-Za-z0-9._@+~-]+\z"#, options: .regularExpression) != nil
+        }
+    }
+
+    public static func detectSafeRasterMime(_ data: Data) -> String? {
+        guard data.count >= 12 else { return nil }
+        let bytes = [UInt8](data.prefix(24))
+        if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+            && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+        {
+            return "image/png"
+        }
+        if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+            && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50
+        {
+            if bytes.count >= 21 && bytes[12] == 0x56 && bytes[13] == 0x50 && bytes[14] == 0x38
+                && bytes[15] == 0x58 && (bytes[20] & 0x02) != 0
+            {
+                return nil
+            }
+            return "image/webp"
+        }
+        if bytes[0] == 0xFF && bytes[1] == 0xD8 {
+            return "image/jpeg"
+        }
+        return nil
+    }
+
+    private static func validMultiLine(_ value: String, maxChars: Int) -> Bool {
+        guard value.unicodeScalars.count <= maxChars else { return false }
+        return !value.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (v <= 8) || v == 11 || v == 12 || (v >= 14 && v <= 31) || v == 127
+        }
     }
 
     public func verify(_ folder: URL, builtin: Bool = false) throws -> AppManifest {
@@ -321,6 +390,65 @@ public final class AppCatalog {
             actual.insert(path)
         }
         guard actual == Set(manifest.files.keys) else { throw failure("integrity", "Missing app files") }
+        if let rawObj = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+            let rawStore = rawObj["store"]
+        {
+            guard let storeDict = rawStore as? [String: Any],
+                Set(storeDict.keys).isSubset(of: [
+                    "category", "introduction", "releaseNotes", "icon", "screenshots",
+                ])
+            else {
+                throw failure("manifest", "应用商店资料字段无效")
+            }
+        }
+        if let storeMeta = manifest.store {
+            if let category = storeMeta.category, !category.isEmpty {
+                guard Self.storeCategories.contains(category) else {
+                    throw failure("manifest", "应用分类不在允许范围内")
+                }
+            }
+            if let introduction = storeMeta.introduction, !introduction.isEmpty {
+                guard Self.validMultiLine(introduction, maxChars: 2000) else {
+                    throw failure("manifest", "应用详细介绍格式无效")
+                }
+            }
+            if let releaseNotes = storeMeta.releaseNotes, !releaseNotes.isEmpty {
+                guard Self.validMultiLine(releaseNotes, maxChars: 500) else {
+                    throw failure("manifest", "版本更新说明格式无效")
+                }
+            }
+            if let icon = storeMeta.icon, !icon.isEmpty {
+                guard Self.safeStoreAssetPath(icon), manifest.files[icon] != nil else {
+                    throw failure("manifest", "应用图标路径无效或缺失")
+                }
+                let iconData = try Data(contentsOf: folder.appendingPathComponent(icon))
+                guard iconData.count <= Self.maxStoreIconBytes,
+                    let mime = Self.detectSafeRasterMime(iconData),
+                    mime == "image/png" || mime == "image/webp"
+                else {
+                    throw failure("manifest", "应用图标格式或大小无效")
+                }
+            }
+            if let screenshots = storeMeta.screenshots {
+                guard screenshots.count <= 5 else {
+                    throw failure("manifest", "应用展示图数量超过上限")
+                }
+                var seen = Set<String>()
+                for shot in screenshots {
+                    guard Self.safeStoreAssetPath(shot), seen.insert(shot).inserted,
+                        manifest.files[shot] != nil
+                    else {
+                        throw failure("manifest", "应用展示图路径无效或重复")
+                    }
+                    let shotData = try Data(contentsOf: folder.appendingPathComponent(shot))
+                    guard shotData.count <= Self.maxStoreScreenshotBytes,
+                        Self.detectSafeRasterMime(shotData) != nil
+                    else {
+                        throw failure("manifest", "应用展示图格式或大小无效")
+                    }
+                }
+            }
+        }
         manifest.size = total
         return manifest
     }

@@ -154,13 +154,34 @@ final class AppSurface: NSView, WKNavigationDelegate {
         config.userContentController = controller
         config.websiteDataStore = .nonPersistent()
         let currentAppId = appId
-        let assets = AppAssets(entry: entry) { [weak core] path, completion in
-            guard let core else {
-                completion(.failure(HostError("host", "宿主不可用")))
-                return
-            }
-            core.fetchAsset(appId: currentAppId, path: path, completion: completion)
-        }
+        let allowIcons = entry.builtin && (currentAppId == "settings" || currentAppId == "app-center")
+        let allowCatalog = entry.builtin && currentAppId == "app-center"
+        let assets = AppAssets(
+            entry: entry,
+            httpProxy: { [weak core] path, completion in
+                guard let core else {
+                    completion(.failure(HostError("host", "宿主不可用")))
+                    return
+                }
+                core.fetchAsset(appId: currentAppId, path: path, completion: completion)
+            },
+            iconResolver: allowIcons
+                ? { [weak core] targetId, digest, completion in
+                    guard let core else {
+                        completion(.failure(HostError("host", "宿主不可用")))
+                        return
+                    }
+                    core.fetchInstalledAppIcon(appId: targetId, digest: digest, completion: completion)
+                } : nil,
+            catalogAssetResolver: allowCatalog
+                ? { [weak core] targetId, digest, assetPath, completion in
+                    guard let core else {
+                        completion(.failure(HostError("host", "宿主不可用")))
+                        return
+                    }
+                    core.fetchCatalogAsset(
+                        appId: targetId, digest: digest, path: assetPath, completion: completion)
+                } : nil)
         config.setURLSchemeHandler(assets, forURLScheme: "skynet-app")
         config.suppressesIncrementalRendering = true
         let web = AppWebView(frame: bounds, configuration: config)
