@@ -2091,7 +2091,7 @@ final class MobileHostTests: XCTestCase {
         )
         await saveSettledSnap("4d-02-conversation")
 
-        // 2. Model switch preserves focus/layout & zero overflow; verify portrait <-> landscape switch!
+        // 2. Touch model menu, safe area & portrait <-> landscape switch with zero overflow!
         let portraitCheck =
             try await web.evaluateJavaScript(
                 """
@@ -2102,10 +2102,15 @@ final class MobileHostTests: XCTestCase {
                     const opts = document.querySelector('.composer-options');
                     const phR = ph?.getBoundingClientRect();
                     const optsR = opts?.getBoundingClientRect();
+                    const bar = document.querySelector('[data-agent-project-bar="true"]');
+                    const barR = bar?.getBoundingClientRect();
+                    const filesBtn = document.querySelector('[data-agent-project-files-full="true"]');
+                    const filesR = filesBtn?.getBoundingClientRect();
                     return {
                         overflow: document.documentElement.scrollWidth > innerWidth + 1,
                         composerVisible: Boolean(r && r.bottom <= innerHeight + 2 && r.height > 30),
-                        projectBar: document.querySelector('[data-agent-project-bar="true"]') !== null,
+                        projectBar: Boolean(bar),
+                        filesBtnInside: Boolean(filesR && barR && filesR.right <= barR.right + 1 && filesBtn.scrollWidth <= filesBtn.clientWidth + 1),
                         placeholderNoOverlap: !phR || !optsR || phR.bottom <= optsR.top + 1,
                     };
                 })()
@@ -2113,10 +2118,38 @@ final class MobileHostTests: XCTestCase {
         XCTAssertEqual(portraitCheck?["overflow"] as? Bool, false)
         XCTAssertEqual(portraitCheck?["composerVisible"] as? Bool, true)
         XCTAssertEqual(portraitCheck?["projectBar"] as? Bool, true)
+        XCTAssertEqual(portraitCheck?["filesBtnInside"] as? Bool, true)
         XCTAssertEqual(
             portraitCheck?["placeholderNoOverlap"] as? Bool, true,
             "Composer placeholder must stay single-line and never collide with footerActions on narrow iOS screens"
         )
+
+        // Open touch model menu (adaptive sheet/popover) -> verify clean open/close without overflow
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('button[aria-label=\"选择模型\"]')?.click()")
+        try await waitForWeb(
+            web,
+            "document.querySelector('dialog[open]') !== null || Array.from(document.querySelectorAll('[role=menuitem]')).some(i => i.getClientRects().length > 0)"
+        )
+        let menuOverflow =
+            try await web.evaluateJavaScript(
+                "document.documentElement.scrollWidth > innerWidth + 1") as? Bool
+        XCTAssertEqual(menuOverflow, false, "Touch model menu must not horizontally overflow")
+        _ = try await web.evaluateJavaScript(
+            "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.querySelector('dialog[open] button[aria-label*=\"关闭\"]')?.click(); document.querySelector('#agent-message [contenteditable]')?.click()"
+        )
+        try await waitForWeb(web, "document.querySelector('dialog[open]') === null")
+
+        // Type draft before rotation & auxiliary panel round-trips to verify draft + focus retention!
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const input = document.querySelector('#agent-message [contenteditable]');
+                input.focus();
+                input.textContent = '往返保留草稿';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            })()
+            """)
 
         if !isPad, let scene = hostWindow.windowScene {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
@@ -2129,11 +2162,13 @@ final class MobileHostTests: XCTestCase {
                         return {
                             overflow: document.documentElement.scrollWidth > innerWidth + 1,
                             composerVisible: Boolean(r && r.bottom <= innerHeight + 2),
+                            draft: document.querySelector('#agent-message [contenteditable]')?.textContent ?? '',
                         };
                     })()
                     """) as? [String: Any]
             XCTAssertEqual(landCheck?["overflow"] as? Bool, false)
             XCTAssertEqual(landCheck?["composerVisible"] as? Bool, true)
+            XCTAssertEqual(landCheck?["draft"] as? String, "往返保留草稿")
             await saveSettledSnap("4d-03-landscape")
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
             try await waitForWeb(web, "innerHeight > innerWidth")
@@ -2181,38 +2216,129 @@ final class MobileHostTests: XCTestCase {
         XCTAssertEqual(settingsMobile?["overflow"] as? Bool, false)
         await saveSettledSnap("4d-05-agent-settings")
 
-        // Close AgentSettings -> returns to conversation cleanly!
+        // Close AgentSettings -> returns to conversation cleanly with draft preserved!
         _ = try await web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '返回对话')?.click()"
         )
         try await waitForWeb(web, "document.querySelector('[data-agent-settings=\"true\"]') === null")
+        let afterSettingsDraft =
+            try await web.evaluateJavaScript(
+                "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
+        XCTAssertEqual(afterSettingsDraft, "往返保留草稿", "Draft must survive AgentSettings round-trip")
 
-        // 4. Open ProjectFiles -> verify grouped surface & zero overflow on iPhone/iPad!
+        // 4. Open ProjectFiles -> verify container-width columns, zero clipping & zero overflow on iPhone/iPad!
         _ = try await web.evaluateJavaScript(
-            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '项目文件')?.click()"
+            "document.querySelector('[data-agent-project-files-full=\"true\"], [data-agent-project-files-compact=\"true\"]')?.click()"
         )
         try await waitForWeb(web, "document.querySelector('[data-project-files-drawer=\"true\"]') !== null")
         let filesMobile =
             try await web.evaluateJavaScript(
                 """
                 (() => {
+                    const drawer = document.querySelector('[data-project-files-drawer="true"]');
+                    const dr = drawer?.getBoundingClientRect();
                     const hasGroup = document.querySelector('[data-agent-files-group="true"]') !== null;
                     const hasMtime = Array.from(document.querySelectorAll('th')).some(th => th.textContent.includes('修改时间'));
+                    const thOps = Array.from(drawer?.querySelectorAll('th') || []).find(th => th.textContent.trim() === '操作');
+                    const opsInside = !thOps || (dr && thOps.getBoundingClientRect().right <= dr.right + 1);
                     return {
                         hasGroup,
                         hasMtime,
-                        narrow: innerWidth < 560,
+                        drawerW: Math.round(dr?.width ?? 0),
+                        opsInside,
                         overflow: document.documentElement.scrollWidth > innerWidth + 1,
                     };
                 })()
                 """) as? [String: Any]
         XCTAssertEqual(filesMobile?["hasGroup"] as? Bool, true)
-        if filesMobile?["narrow"] as? Bool == true {
+        if (filesMobile?["drawerW"] as? Int ?? 999) < 500 {
             XCTAssertEqual(
-                filesMobile?["hasMtime"] as? Bool, false, "iPhone narrow ProjectFiles must hide mtime column")
+                filesMobile?["hasMtime"] as? Bool, false,
+                "Narrow ProjectFiles container (<500pt) must hide mtime column")
         }
+        XCTAssertEqual(filesMobile?["opsInside"] as? Bool, true)
         XCTAssertEqual(filesMobile?["overflow"] as? Bool, false)
         await saveSettledSnap("4d-06-project-files")
+
+        // Close ProjectFiles (wide panel uses "收起项目文件", narrow page uses "返回对话") -> draft stays intact!
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const closePanel = document.querySelector('button[aria-label="收起项目文件"]');
+                if (closePanel) { closePanel.click(); return; }
+                Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '返回对话')?.click();
+            })()
+            """
+        )
+        try await waitForWeb(web, "document.querySelector('[data-project-files-drawer=\"true\"]') === null")
+        let afterFilesDraft =
+            try await web.evaluateJavaScript(
+                "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
+        XCTAssertEqual(afterFilesDraft, "往返保留草稿", "Draft must survive ProjectFiles round-trip")
+
+        // 5. iPad Split-Screen (Agent + Settings side-by-side): verify pane width adaptation, draft retention, ProjectFiles in split & zero overflow!
+        if isPad {
+            _ = try await workspace(core, "split", ["appId": "agent", "edge": "left"])
+            _ = try await workspace(core, "open", ["appId": "settings"])
+            let settingsScene = try await view("app-scene-settings")
+            var splitSettingsWeb: WKWebView?
+            try await eventually("iPad split view did not display both Agent and Settings") {
+                splitSettingsWeb = self.descendant(settingsScene) { $0 as? WKWebView }
+                return !agentScene.isHidden && !settingsScene.isHidden && splitSettingsWeb != nil
+            }
+            if let sWeb = splitSettingsWeb {
+                try await waitForWeb(sWeb, "document.body.innerText.includes('外观与显示')")
+            }
+            try await waitForWeb(
+                web,
+                "innerWidth < 700 && document.querySelector('[data-agent-project-bar=\"true\"]') !== null"
+            )
+            let splitAgent =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const bar = document.querySelector('[data-agent-project-bar="true"]')?.getBoundingClientRect();
+                        const full = document.querySelector('[data-agent-project-files-full="true"]');
+                        const compact = document.querySelector('[data-agent-project-files-compact="true"]');
+                        const active = full && getComputedStyle(full).display !== 'none' ? full : compact;
+                        const btnR = active?.getBoundingClientRect();
+                        return {
+                            paneW: innerWidth,
+                            overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                            btnInside: Boolean(bar && btnR && btnR.right <= bar.right + 1),
+                            draft: document.querySelector('#agent-message [contenteditable]')?.textContent ?? '',
+                        };
+                    })()
+                    """) as? [String: Any]
+            XCTAssertEqual(splitAgent?["overflow"] as? Bool, false)
+            XCTAssertEqual(splitAgent?["btnInside"] as? Bool, true)
+            XCTAssertEqual(splitAgent?["draft"] as? String, "往返保留草稿")
+            await saveSettledSnap("4d-07-ipad-split-chat")
+
+            // Open ProjectFiles inside iPad split pane -> container width drives columns cleanly without clipping!
+            _ = try await web.evaluateJavaScript(
+                "document.querySelector('[data-agent-project-files-full=\"true\"], [data-agent-project-files-compact=\"true\"]')?.click()"
+            )
+            try await waitForWeb(
+                web, "document.querySelector('[data-project-files-drawer=\"true\"]') !== null")
+            let splitFiles =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const drawer = document.querySelector('[data-project-files-drawer="true"]');
+                        const dr = drawer?.getBoundingClientRect();
+                        const thOps = Array.from(drawer?.querySelectorAll('th') || []).find(th => th.textContent.trim() === '操作');
+                        return {
+                            drawerW: Math.round(dr?.width ?? 0),
+                            opsInside: !thOps || (dr && thOps.getBoundingClientRect().right <= dr.right + 1),
+                            overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                        };
+                    })()
+                    """) as? [String: Any]
+            XCTAssertEqual(splitFiles?["opsInside"] as? Bool, true)
+            XCTAssertEqual(splitFiles?["overflow"] as? Bool, false)
+            await saveSettledSnap("4d-08-ipad-split-files")
+        }
     }
 
     private func ready(_ core: HostCore, _ lease: UUID) async throws {

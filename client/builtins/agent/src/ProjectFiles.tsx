@@ -27,7 +27,6 @@ import {
     type TableColumn,
 } from "@astryxdesign/core";
 import { pixel, proportional } from "@astryxdesign/core/Table";
-import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
     ArchiveBoxArrowDownIcon,
     ArrowDownTrayIcon,
@@ -42,7 +41,7 @@ import {
     XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { AppHttpError, http } from "@skynet/app-sdk";
-import { focusAfterModalClose } from "./AgentSurface";
+import { focusAfterModalClose, useImeCompositionGuard } from "./AgentSurface";
 import { FilePreviewDialog } from "./FilePreviewDialog";
 import {
     buildFileArchiveUrl,
@@ -115,9 +114,37 @@ export function ProjectFiles({
     const requestSeqRef = useRef(0);
     const lastProjectRef = useRef<string | null>(null);
     const backButtonRef = useRef<HTMLButtonElement>(null);
-    const showMtimeColumn = useMediaQuery("(min-width: 560px)");
+    const filesAreaRef = useRef<HTMLDivElement>(null);
+    const [filesAreaWidth, setFilesAreaWidth] = useState(0);
+    const imeGuard = useImeCompositionGuard();
+    // Drive column visibility from the file area's own inline width rather than viewport breakpoints
+    // so sidebars, split panes, and auxiliary panels never clip action controls.
+    const showMtimeColumn = filesAreaWidth >= 500;
     const scopeRef = useRef({ projectId, currentPath, online });
     scopeRef.current = { projectId, currentPath, online };
+
+    useEffect(() => {
+        const node = filesAreaRef.current;
+        if (!node) return;
+        const update = (nextWidth: number) => {
+            const rounded = Math.round(nextWidth);
+            setFilesAreaWidth((current) =>
+                current === rounded ? current : rounded,
+            );
+        };
+        update(node.getBoundingClientRect().width);
+        if (typeof ResizeObserver === "undefined") return;
+        const observer = new ResizeObserver((list) => {
+            for (const entry of list) {
+                const inlineSize =
+                    entry.contentBoxSize?.[0]?.inlineSize ??
+                    entry.contentRect.width;
+                update(inlineSize);
+            }
+        });
+        observer.observe(node);
+        return () => observer.disconnect();
+    }, []);
 
     useEffect(() => {
         if (mode !== "page") return;
@@ -479,7 +506,7 @@ export function ProjectFiles({
                 key: "name",
                 header: "名称",
                 width: proportional(3, {
-                    minWidth: mode === "panel" ? 120 : 140,
+                    minWidth: 108,
                 }),
                 renderCell: (row) => {
                     if (row.kind === "dir") {
@@ -522,7 +549,7 @@ export function ProjectFiles({
             {
                 key: "size_bytes",
                 header: "大小",
-                width: pixel(mode === "panel" ? 72 : 84),
+                width: pixel(76),
                 align: "end",
                 renderCell: (row) => (
                     <Text type="supporting" color="secondary" hasTabularNumbers>
@@ -533,7 +560,7 @@ export function ProjectFiles({
                 ),
             },
         ];
-        if (mode === "page" && showMtimeColumn) {
+        if (showMtimeColumn) {
             list.push({
                 key: "mtime",
                 header: "修改时间",
@@ -548,7 +575,7 @@ export function ProjectFiles({
         list.push({
             key: "path",
             header: "操作",
-            width: pixel(mode === "panel" ? 104 : 112),
+            width: pixel(116),
             align: "end",
             renderCell: (row) => {
                 if (row.kind === "dir") {
@@ -626,7 +653,6 @@ export function ProjectFiles({
         });
         return list;
     }, [
-        mode,
         navigateTo,
         online,
         showMtimeColumn,
@@ -666,10 +692,12 @@ export function ProjectFiles({
                                 hAlign="between"
                                 vAlign="center"
                                 gap={2}
-                                wrap="wrap"
                                 width="100%"
                             >
-                                <VStack gap={0} style={{ minWidth: 0 }}>
+                                <VStack
+                                    gap={0}
+                                    style={{ flex: "1 1 0", minWidth: 0 }}
+                                >
                                     <Heading level={mode === "page" ? 1 : 3}>
                                         项目文件
                                     </Heading>
@@ -681,7 +709,11 @@ export function ProjectFiles({
                                         {projectName || "云端项目"}
                                     </Text>
                                 </VStack>
-                                <HStack gap={1} vAlign="center">
+                                <HStack
+                                    gap={1}
+                                    vAlign="center"
+                                    style={{ flexShrink: 0 }}
+                                >
                                     <IconButton
                                         label="刷新文件列表"
                                         tooltip="刷新"
@@ -772,6 +804,7 @@ export function ProjectFiles({
                         style={{ overscrollBehavior: "contain" }}
                     >
                         <VStack
+                            ref={filesAreaRef}
                             gap={3}
                             width="100%"
                             data-project-files-drawer="true"
@@ -885,9 +918,7 @@ export function ProjectFiles({
                                     data-macos-group="true"
                                     data-agent-files-group="true"
                                     width="100%"
-                                    paddingInline={2}
-                                    paddingBlock={1}
-                                    style={{ overflow: "clip" }}
+                                    padding={0}
                                 >
                                     <Table<FileTableRow>
                                         data={rows}
@@ -948,10 +979,16 @@ export function ProjectFiles({
                                         ? { type: "error", message: mkdirError }
                                         : undefined
                                 }
+                                onCompositionStartCapture={
+                                    imeGuard.onCompositionStartCapture
+                                }
+                                onCompositionEndCapture={
+                                    imeGuard.onCompositionEndCapture
+                                }
                                 onKeyDown={(e) => {
                                     if (
                                         e.key === "Enter" &&
-                                        !e.nativeEvent.isComposing
+                                        !imeGuard.isImeComposingEvent(e)
                                     ) {
                                         void handleCreateDirectory();
                                     }

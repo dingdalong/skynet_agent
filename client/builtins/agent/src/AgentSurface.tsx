@@ -1,5 +1,34 @@
-import type { ReactNode } from "react";
+import { useCallback, useRef, type ReactNode } from "react";
 import { HStack, Text, VStack } from "@astryxdesign/core";
+
+/**
+ * Shared IME composition guard for WebKit/Safari and Chromium text inputs.
+ * Prevents Chinese/CJK candidate confirmation `Enter` from submitting,
+ * including WebKit's same-tick `keydown(Enter, isComposing: false)` fired
+ * immediately after `compositionend`.
+ */
+export function useImeCompositionGuard() {
+    const compositionEndAtRef = useRef(0);
+    const onCompositionStartCapture = useCallback(() => {
+        compositionEndAtRef.current = 0;
+    }, []);
+    const onCompositionEndCapture = useCallback(() => {
+        compositionEndAtRef.current = performance.now();
+    }, []);
+    const isImeComposingEvent = useCallback(
+        (event: { nativeEvent: { isComposing: boolean }; keyCode: number }) =>
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229 ||
+            (compositionEndAtRef.current > 0 &&
+                performance.now() - compositionEndAtRef.current < 40),
+        [],
+    );
+    return {
+        onCompositionStartCapture,
+        onCompositionEndCapture,
+        isImeComposingEvent,
+    };
+}
 
 /**
  * Waits for any open modal `<dialog>` (e.g. narrow SessionDrawer) to finish

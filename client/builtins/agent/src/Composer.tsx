@@ -38,6 +38,7 @@ import {
     XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { http } from "@skynet/app-sdk";
+import { useImeCompositionGuard } from "./AgentSurface";
 import { ProjectPicker } from "./ProjectPicker";
 import {
     MAX_ATTACHMENT_IMAGE_BYTES,
@@ -122,7 +123,7 @@ export function Composer({
     });
     const editorRoot = useRef<HTMLDivElement>(null);
     const inputHandle = useRef<ChatComposerInputHandle>(null);
-    const compositionEndAtRef = useRef(0);
+    const imeGuard = useImeCompositionGuard();
     const [draft, setDraft] = useState(saved);
     const [stoppingRun, setStoppingRun] = useState("");
     const [projectHint, setProjectHint] = useState(false);
@@ -861,6 +862,7 @@ export function Composer({
         <ChatComposer
             className="agent-composer"
             data-waiting-question={currentQuestion ? "true" : undefined}
+            data-draft-empty={draft.trim() ? "false" : "true"}
             density={wide && !shortViewport ? "balanced" : "compact"}
             drawer={
                 showDrawer ? (
@@ -997,25 +999,14 @@ export function Composer({
                     onChange={changeDraft}
                     onPaste={handlePaste}
                     onFiles={enqueueFiles}
-                    onCompositionStartCapture={() => {
-                        compositionEndAtRef.current = 0;
-                    }}
-                    onCompositionEndCapture={() => {
-                        compositionEndAtRef.current = performance.now();
-                    }}
+                    onCompositionStartCapture={
+                        imeGuard.onCompositionStartCapture
+                    }
+                    onCompositionEndCapture={imeGuard.onCompositionEndCapture}
                     onKeyDownCapture={(event) => {
                         if (event.key !== "Enter" || event.shiftKey) return;
                         event.stopPropagation();
-                        const justEndedComposition =
-                            compositionEndAtRef.current > 0 &&
-                            performance.now() - compositionEndAtRef.current <
-                                40;
-                        if (
-                            event.nativeEvent.isComposing ||
-                            event.keyCode === 229 ||
-                            justEndedComposition
-                        )
-                            return;
+                        if (imeGuard.isImeComposingEvent(event)) return;
                         if (coarsePointer && !event.metaKey && !event.ctrlKey)
                             return;
                         event.preventDefault();

@@ -1415,12 +1415,14 @@ final class WebViewTests: XCTestCase {
                 const thought = (\(thoughtButton))('思考');
                 return thought?.getAttribute('aria-expanded') === 'false' &&
                     thought.querySelector('[role="progressbar"][aria-label="思考进行中"]') !== null &&
-                    document.body.innerText.includes('检查权限 · pwd');
+                    document.body.innerText.includes('检查权限') &&
+                    document.body.innerText.includes('pwd');
             })()
             """
         )
         try await advanceFixture()
-        try await harness.until("document.body.innerText.includes('执行中 · pwd')")
+        try await harness.until(
+            "document.body.innerText.includes('执行中') && document.body.innerText.includes('pwd')")
         try await advanceFixture()
         try await harness.until("document.body.textContent.includes('binary✓')")
         try await harness.until("!document.body.textContent.includes('正在生成')")
@@ -4022,7 +4024,23 @@ final class WebViewTests: XCTestCase {
             WKUserScript(
                 source: """
                     window.__skynetPresentationId = 'p-agent-4d';
-                    window.__skynetInitialSnapshot = \(snapJSON);
+                    const initSnap = \(snapJSON);
+                    window.__countingHistExecs = false;
+                    window.__histMessageRowExecs = 0;
+                    for (const m of initSnap.state.sessions['sess-4d'].session.messages) {
+                        if (m.id !== 'live-a') {
+                            const orig = m.attachments;
+                            Object.defineProperty(m, 'attachments', {
+                                configurable: true,
+                                enumerable: true,
+                                get() {
+                                    if (window.__countingHistExecs) window.__histMessageRowExecs += 1;
+                                    return orig;
+                                }
+                            });
+                        }
+                    }
+                    window.__skynetInitialSnapshot = initSnap;
                     window.__skynetTransport = {
                         postMessage(payload) { window.webkit.messageHandlers.skynet.postMessage(payload); }
                     };
@@ -4079,12 +4097,15 @@ final class WebViewTests: XCTestCase {
             description: "Agent 4D long conversation rendered with live status indicator"
         )
 
-        // 1. Denied tool row visibly shows "权限拒绝" without expanding, and project bar respects reduce-transparency fallback.
+        // 1. Denied tool row visibly shows non-shrinking "权限拒绝" badge + command without expanding, and project bar respects reduce-transparency fallback.
         let readingChecks =
             try await web.evaluateJavaScript(
                 """
                 (() => {
-                    const deniedVisible = document.querySelector('[data-history-message="hist-a-2"]')?.innerText.includes('权限拒绝 · cat /etc/skynet-prod/secret.env') === true;
+                    const row = document.querySelector('[data-history-message="hist-a-2"] [role=button]');
+                    const txt = row?.innerText ?? '';
+                    const deniedBadge = Array.from(row?.querySelectorAll('*') || []).find(el => el.textContent?.trim() === '权限拒绝' && el.children.length === 0);
+                    const deniedVisible = Boolean(deniedBadge && deniedBadge.scrollWidth <= deniedBadge.clientWidth + 1 && txt.includes('cat /etc/skynet-prod/secret.env'));
                     const bar = document.querySelector('[data-agent-project-bar="true"]');
                     const beforeFilter = bar ? (getComputedStyle(bar).backdropFilter || getComputedStyle(bar).webkitBackdropFilter || 'none') : 'none';
                     document.documentElement.dataset.reduceTransparency = 'true';
@@ -4097,7 +4118,7 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(readingChecks?["beforeBlur"] as? Bool, true)
         XCTAssertEqual(readingChecks?["afterSolid"] as? Bool, true)
 
-        // 2. Streaming deltas MUST NOT remount historical messages or hijack user scroll-up position!
+        // 2. Streaming deltas MUST NOT remount historical DOM, re-execute historical MessageRow components, or hijack user scroll-up position!
         let pinnedTop =
             try await web.evaluateJavaScript(
                 """
@@ -4108,6 +4129,8 @@ final class WebViewTests: XCTestCase {
                     scroller.dispatchEvent(new Event('scroll'));
                     window.__histRefs = Array.from(document.querySelectorAll('[data-history-message]'))
                         .filter(el => el.dataset.historyMessage !== 'live-a');
+                    window.__histMessageRowExecs = 0;
+                    window.__countingHistExecs = true;
                     return scroller.scrollTop;
                 })()
                 """) as? Double ?? 0
@@ -4125,14 +4148,23 @@ final class WebViewTests: XCTestCase {
             try await web.evaluateJavaScript(
                 """
                 (() => {
+                    window.__countingHistExecs = false;
                     const current = Array.from(document.querySelectorAll('[data-history-message]'))
                         .filter(el => el.dataset.historyMessage !== 'live-a');
                     const sameRefs = current.length === window.__histRefs.length && current.every((el, idx) => el === window.__histRefs[idx]);
-                    return { sameRefs, scrollTop: document.querySelector('.agent-chat').scrollTop };
+                    return {
+                        sameRefs,
+                        histExecs: window.__histMessageRowExecs,
+                        scrollTop: document.querySelector('.agent-chat').scrollTop
+                    };
                 })()
                 """) as? [String: Any]
         XCTAssertEqual(
             streamStability?["sameRefs"] as? Bool, true, "Streaming must never remount historical messages")
+        XCTAssertEqual(
+            streamStability?["histExecs"] as? Int, 0,
+            "Reference stabilization + React.memo must skip historical MessageRow re-execution during streaming"
+        )
         XCTAssertEqual(
             streamStability?["scrollTop"] as? Double ?? -1, pinnedTop, accuracy: 2.0,
             "Streaming must never hijack user scroll-up reading position")
@@ -4257,40 +4289,70 @@ final class WebViewTests: XCTestCase {
             "Narrow composer placeholder must remain single-line and never collide with footerActions")
 
         _ = try await web.evaluateJavaScript(
-            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '项目文件')?.click()"
+            "(document.querySelector('[data-agent-project-files-full=\"true\"]')?.offsetParent ? document.querySelector('[data-agent-project-files-full=\"true\"]') : document.querySelector('[data-agent-project-files-compact=\"true\"]'))?.click()"
         )
         try await waitJS(
             "document.querySelector('[data-project-files-mode=\"page\"]') !== null && document.body.innerText.includes('router.lua') && document.activeElement?.textContent?.trim() === '返回对话'",
             description: "Narrow ProjectFiles page opened with initial focus on 返回对话"
         )
-        let narrowFilesCheck =
-            try await web.evaluateJavaScript(
-                """
-                (() => {
-                    const group = document.querySelector('[data-agent-files-group="true"]');
-                    const hasMtimeHeader = Array.from(document.querySelectorAll('th')).some(th => th.textContent.includes('修改时间'));
-                    const actions = Array.from(document.querySelectorAll('button[aria-label*="router.lua"]'));
-                    const gRect = group?.getBoundingClientRect();
-                    const allInside = Boolean(gRect && actions.length === 3 && actions.every(b => {
-                        const r = b.getBoundingClientRect();
-                        return r.left >= gRect.left - 1 && r.right <= Math.min(gRect.right, innerWidth) + 1;
-                    }));
-                    return {
-                        hasMtimeHeader,
-                        actionCount: actions.length,
-                        allInside,
-                        overflow: document.documentElement.scrollWidth > innerWidth + 1,
-                    };
-                })()
-                """) as? [String: Any]
-        XCTAssertEqual(
-            narrowFilesCheck?["hasMtimeHeader"] as? Bool, false, "mtime column must hide below 560px")
-        XCTAssertEqual(narrowFilesCheck?["actionCount"] as? Int, 3)
-        XCTAssertEqual(
-            narrowFilesCheck?["allInside"] as? Bool, true,
-            "All 3 file action icons must stay unclipped at 420px")
-        XCTAssertEqual(narrowFilesCheck?["overflow"] as? Bool, false)
+        // Verify container-driven ProjectFiles columns & unclipped clickable action buttons across ALL responsive widths!
+        let filesMatrix: [(Int, Int, Bool)] = [
+            (375, 650, false),
+            (390, 844, false),
+            (420, 700, false),
+            (559, 650, true),
+            (560, 650, true),
+            (719, 650, true),
+            (720, 650, false),
+            (1280, 800, false),
+        ]
+        for (w, h, expectMtime) in filesMatrix {
+            window.setContentSize(NSSize(width: w, height: h))
+            web.setFrameSize(NSSize(width: w, height: h))
+            try await waitJS("innerWidth === \(w)", description: "Resized ProjectFiles to \(w)x\(h)")
+            try await waitJS(
+                "Array.from(document.querySelectorAll('th')).some(th => th.textContent.includes('修改时间')) === \(expectMtime ? "true" : "false")",
+                description: "ProjectFiles mtime visibility settled at \(w)x\(h)"
+            )
+            let filesCheck =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const group = document.querySelector('[data-agent-files-group="true"]');
+                        const gRect = group?.getBoundingClientRect();
+                        const opsTh = Array.from(document.querySelectorAll('th')).find(th => th.textContent.includes('操作'));
+                        const opsR = opsTh?.getBoundingClientRect();
+                        const actions = Array.from(document.querySelectorAll('button[aria-label*="router.lua"]'));
+                        const allInside = Boolean(gRect && actions.length === 3 && actions.every(b => {
+                            const r = b.getBoundingClientRect();
+                            return r.left >= gRect.left - 1 && r.right <= Math.min(gRect.right, innerWidth) + 1;
+                        }));
+                        const allClickable = Boolean(actions.length === 3 && actions.every(b => {
+                            const r = b.getBoundingClientRect();
+                            const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                            return hit && (hit === b || b.contains(hit));
+                        }));
+                        return {
+                            opsHeaderInside: Boolean(opsR && gRect && opsR.right <= Math.min(gRect.right, innerWidth) + 1),
+                            actionCount: actions.length,
+                            allInside,
+                            allClickable,
+                            overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                        };
+                    })()
+                    """) as? [String: Any]
+            XCTAssertEqual(filesCheck?["opsHeaderInside"] as? Bool, true, "操作 header clipped at \(w)px")
+            XCTAssertEqual(filesCheck?["actionCount"] as? Int, 3, "Expected 3 action buttons at \(w)px")
+            XCTAssertEqual(filesCheck?["allInside"] as? Bool, true, "Action buttons clipped at \(w)px")
+            XCTAssertEqual(filesCheck?["allClickable"] as? Bool, true, "Action buttons occluded at \(w)px")
+            XCTAssertEqual(filesCheck?["overflow"] as? Bool, false, "Page overflowed at \(w)px")
+        }
 
+        window.setContentSize(NSSize(width: 420, height: 700))
+        web.setFrameSize(NSSize(width: 420, height: 700))
+        try await waitJS(
+            "innerWidth === 420 && document.querySelector('[data-project-files-mode=\"page\"]') !== null",
+            description: "Returned to narrow 420 ProjectFiles page")
         _ = try await web.evaluateJavaScript(
             "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '返回对话')?.click()"
         )
@@ -4298,6 +4360,707 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('[data-project-files-mode]') === null && document.activeElement === document.querySelector('#agent-message [contenteditable]')",
             description: "Closing narrow ProjectFiles restored focus to Composer"
         )
+    }
+
+    func testAgentStage4DClosedLoopFlowsAndQuestionCardHeights() async throws {
+        _ = NSApplication.shared
+        let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let client = native.deletingLastPathComponent()
+        let dataRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "skynet-agent-4d-closedloop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dataRoot) }
+        let catalog = try AppCatalog(
+            root: dataRoot, builtins: client.appendingPathComponent("dist/builtins"))
+        let agentEntry = try XCTUnwrap(catalog.entries["agent"])
+
+        final class ClosedLoopBridge: NSObject, WKScriptMessageHandler {
+            weak var web: WKWebView?
+            var revision = 2
+            var selectedId = ""
+            var selectedProject = ""
+            var selectedModel = "gemini-3-pro"
+            var drafts: [String: String] = [:]
+            var historyLoaded = false
+            var longRunActive = true
+            var longFailed = false
+            var commands: [(String, [String: Any])] = []
+
+            func makeSnapshot() -> [String: Any] {
+                let nowMs: Int64 = 1_766_560_000_000
+                let appliedDiff1 = """
+                    @@ -14,7 +14,9 @@
+                     local function dispatch(req, ctx)
+                         local route = routes[req.path]
+                    -    if not route then
+                    -        return 404, "not found"
+                    -    end
+                    +    if not route then
+                    +        metrics.inc("gateway_route_miss_total", { path = req.path })
+                    +        return 404, "route not found"
+                    +    end
+                    +    ctx.deadline_ms = math.min(ctx.deadline_ms or 15000, 15000)
+                         return route.handle(req, ctx)
+                     end
+                    """
+                let appliedDiff2 = """
+                    @@ -42,3 +42,5 @@
+                     local function release(conn)
+                    -    conn:close()
+                    +    if conn:in_flight() > 0 then
+                    +        conn:drain_and_close(3000)
+                    +    end
+                     end
+                    """
+                var longMessages: [[String: Any]] = []
+                if historyLoaded {
+                    longMessages.append([
+                        "id": "older-u1", "role": 1, "content": "更早历史消息：检查网关初始配置。",
+                        "created_at": nowMs - 600_000, "status": 2, "run_id": "", "error": NSNull(), "ret": 0,
+                        "tool_calls": [], "reasoning": [], "replies": [], "attachments": [],
+                    ])
+                }
+                longMessages.append([
+                    "id": "m-u1", "role": 1, "content": "检查连接池与路由分发超时。",
+                    "created_at": nowMs - 300_000, "status": 2, "run_id": "", "error": NSNull(), "ret": 0,
+                    "tool_calls": [], "reasoning": [], "replies": [], "attachments": [],
+                ])
+                longMessages.append([
+                    "id": "m-a1", "role": 2,
+                    "content": "完成双文件修复与校验。",
+                    "created_at": nowMs - 200_000,
+                    "status": longFailed ? 4 : (longRunActive ? 1 : 2),
+                    "run_id": "run-long",
+                    "error": longFailed ? ["message": "上游临时超时", "retryable": true] : NSNull(),
+                    "ret": longFailed ? 1 : 0,
+                    "tool_calls": [
+                        [
+                            "position": 1, "id": "tc-patch", "name": "apply_patch",
+                            "arguments": "{\"patch\":\"...\"}", "status": "completed",
+                            "permission_reason": "修改路由与连接池源码", "permission_allowed": true,
+                            "output": "Applied 2 files", "exit_code": 0, "truncated": false,
+                            "changed_files": [
+                                "server/gateway/src/core/dispatch/router_v2_handler.lua",
+                                "server/gateway/src/core/pool/connection_drain_pool.lua",
+                            ],
+                            "patch_diffs": [
+                                [
+                                    "path": "server/gateway/src/core/dispatch/router_v2_handler.lua",
+                                    "operation": "update", "unified_diff": appliedDiff1,
+                                ],
+                                [
+                                    "path": "server/gateway/src/core/pool/connection_drain_pool.lua",
+                                    "operation": "update", "unified_diff": appliedDiff2,
+                                ],
+                            ],
+                            "error": "", "process_id": "", "run_id": "run-long",
+                            "working_directory": "/workspace",
+                        ],
+                        [
+                            "position": 2, "id": "tc-denied", "name": "exec_command",
+                            "arguments": "{\"cmd\":\"cat /etc/skynet-prod/secret.env\"}", "status": "denied",
+                            "permission_reason": "越权访问", "permission_allowed": false,
+                            "output": "", "truncated": false, "changed_files": [], "error": "权限拒绝",
+                            "process_id": "", "run_id": "run-long", "working_directory": "/workspace",
+                        ],
+                    ],
+                    "reasoning": [],
+                    "replies": [["position": 3, "text": "完成双文件修复与校验。"]],
+                    "attachments": [],
+                ])
+                let longSession: [String: Any] = [
+                    "cloud_project": "proj-core",
+                    "model_id": selectedModel,
+                    "permission_model_id": "gemini-3-flash",
+                    "session": [
+                        "id": "sess-long",
+                        "title": "排查高并发连接池长尾延迟",
+                        "updated_at": nowMs,
+                        "revision": revision,
+                        "message_start": historyLoaded ? 0 : 2,
+                        "run_id": longRunActive ? "run-long" : "",
+                        "cancelling": false,
+                        "pending_steers": [],
+                        "messages": longMessages,
+                    ],
+                ]
+                let qSession: [String: Any] = [
+                    "cloud_project": "proj-core",
+                    "model_id": selectedModel,
+                    "permission_model_id": "gemini-3-flash",
+                    "session": [
+                        "id": "sess-question",
+                        "title": "灰度发布策略确认",
+                        "updated_at": nowMs - 10_000,
+                        "revision": revision,
+                        "message_start": 0,
+                        "run_id": "run-q",
+                        "cancelling": false,
+                        "pending_steers": [],
+                        "pending_question": [
+                            "run_id": "run-q", "call_id": "call-q1",
+                            "questions": [
+                                [
+                                    "id": "q1", "question": "确认这一组参数设置和部署方式吗？", "multi_select": false,
+                                    "options": [
+                                        ["label": "是", "description": "保留当前设置并按灰度推进"],
+                                        ["label": "否", "description": "我有其它考虑"],
+                                    ],
+                                ],
+                                [
+                                    "id": "q2", "question": "发布后需要自动执行哪些回归检查？", "multi_select": true,
+                                    "options": [
+                                        ["label": "WebKit 回归", "description": "验证桌面布局与焦点"],
+                                        ["label": "移动端检查", "description": "验证 iPhone 与 iPad"],
+                                    ],
+                                ],
+                            ],
+                        ],
+                        "messages": [
+                            [
+                                "id": "mq-1", "role": 2, "content": "请确认发布策略。",
+                                "created_at": nowMs - 15_000, "status": 1, "run_id": "run-q",
+                                "error": NSNull(), "ret": 0, "tool_calls": [], "reasoning": [],
+                                "replies": [["position": 1, "text": "请确认发布策略。"]], "attachments": [],
+                            ]
+                        ],
+                    ],
+                ]
+                var projPrefs: [String: String] = [:]
+                if !selectedProject.isEmpty {
+                    projPrefs["[\"http://127.0.0.1:18787\",\"u1\"]"] = selectedProject
+                }
+                return [
+                    "appId": "agent", "generation": 1, "revision": revision,
+                    "apps": [["id": "agent", "status": "ready"]],
+                    "preferences": ["appearance": "light", "reduceMotion": false, "glassIntensity": 35],
+                    "capabilities": ["platform": "macos"],
+                    "state": [
+                        "version": 1, "sequence": revision,
+                        "configuration": [
+                            "url": "http://127.0.0.1:18787", "username": "tester", "userId": "u1",
+                            "enabled": true,
+                        ],
+                        "connection": [
+                            "status": "online", "epoch": 1, "gatewayOnline": true, "pending": [:],
+                        ],
+                        "sessions": ["sess-long": longSession, "sess-question": qSession],
+                        "models": [
+                            [
+                                "id": "gemini-3-pro", "name": "Gemini 3 Pro", "image_input": true,
+                                "context_window": 1_000_000,
+                            ],
+                            [
+                                "id": "gemini-3-flash", "name": "Gemini 3 Flash", "image_input": true,
+                                "context_window": 1_000_000,
+                            ],
+                        ],
+                        "defaultModelId": selectedModel,
+                        "maxMessageLength": 20000,
+                        "selectedId": selectedId,
+                        "drafts": drafts,
+                        "draftVersion": 1,
+                        "buffered": [],
+                        "syncing": false, "error": "", "notice": "",
+                        "projects": [
+                            [
+                                "id": "proj-core",
+                                "display_name": "核心网关重构超长项目名称验收回归测试核心网关重构超长项目名称验收回归",
+                                "cloud_project": "proj-core",
+                            ]
+                        ],
+                        "projectPreferences": projPrefs,
+                        "cloudStorage": [
+                            "usage": NSNull(), "policy": NSNull(), "usageError": "", "adminError": "",
+                            "notice": "",
+                        ],
+                        "modelProvider": ["settings": NSNull(), "error": "", "notice": ""],
+                    ],
+                ]
+            }
+
+            func emit(_ payload: [String: Any]) {
+                guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                    let json = String(data: data, encoding: .utf8)
+                else { return }
+                web?.evaluateJavaScript(
+                    "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
+            }
+
+            func pushSnapshot() {
+                revision += 1
+                emit(["kind": "snapshot", "value": makeSnapshot()])
+            }
+
+            func userContentController(
+                _ controller: WKUserContentController, didReceive message: WKScriptMessage
+            ) {
+                guard let body = message.body as? [String: Any],
+                    let kind = body["kind"] as? String,
+                    let reqId = body["requestId"] as? String
+                else { return }
+                switch kind {
+                case "snapshot":
+                    emit(["kind": "reply", "requestId": reqId, "value": makeSnapshot()])
+                case "command":
+                    let input = body["input"] as? [String: Any]
+                    let name = input?["name"] as? String ?? ""
+                    let payload = input?["payload"] as? [String: Any] ?? [:]
+                    commands.append((name, payload))
+                    switch name {
+                    case "draft.set":
+                        drafts[payload["target"] as? String ?? ""] = payload["text"] as? String ?? ""
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                    case "project.select":
+                        selectedProject = payload["id"] as? String ?? ""
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                        pushSnapshot()
+                    case "model.select":
+                        selectedModel = payload["id"] as? String ?? selectedModel
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                        pushSnapshot()
+                    case "session.select":
+                        selectedId = payload["id"] as? String ?? ""
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                        pushSnapshot()
+                    case "history.load":
+                        historyLoaded = true
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                        pushSnapshot()
+                    case "chat.send":
+                        let t = payload["target"] as? String ?? ""
+                        drafts[t] = ""
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                        pushSnapshot()
+                    case "chat.cancel":
+                        longRunActive = false
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                        pushSnapshot()
+                    default:
+                        emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                    }
+                case "http.request":
+                    let input = body["input"] as? [String: Any]
+                    let path = input?["path"] as? String ?? ""
+                    if path.contains("preview") {
+                        emit([
+                            "kind": "reply", "requestId": reqId,
+                            "value": [
+                                "status": 200,
+                                "headers": ["content-type": "text/plain"],
+                                "body": "local function dispatch(req, ctx) return 200 end\n",
+                            ],
+                        ])
+                    } else {
+                        let filesResp: [String: Any] = [
+                            "project_id": "proj-core", "path": "", "truncated": false,
+                            "entries": [
+                                [
+                                    "name": "router_v2_handler.lua", "path": "router_v2_handler.lua",
+                                    "kind": "file", "size_bytes": 14_208, "mtime": 1_766_559_100,
+                                ]
+                            ],
+                        ]
+                        let bodyStr = String(
+                            data: try! JSONSerialization.data(withJSONObject: filesResp), encoding: .utf8)!
+                        emit([
+                            "kind": "reply", "requestId": reqId,
+                            "value": [
+                                "status": 200, "headers": ["content-type": "application/json"],
+                                "body": bodyStr,
+                            ],
+                        ])
+                    }
+                default:
+                    emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                }
+            }
+        }
+
+        let bridge = ClosedLoopBridge()
+        let snapData = try JSONSerialization.data(withJSONObject: bridge.makeSnapshot())
+        let snapJSON = try XCTUnwrap(String(data: snapData, encoding: .utf8))
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.setURLSchemeHandler(AppAssets(entry: agentEntry), forURLScheme: "skynet-app")
+        config.userContentController.add(bridge, name: "skynet")
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: """
+                    window.__skynetPresentationId = 'p-agent-4d-closed';
+                    window.__skynetInitialSnapshot = \(snapJSON);
+                    window.__skynetTransport = {
+                        postMessage(payload) { window.webkit.messageHandlers.skynet.postMessage(payload); }
+                    };
+                    document.documentElement.dataset.astryxTheme = 'neutral';
+                    document.documentElement.dataset.theme = 'light';
+                    """,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
+        let window = hostInVisibleWindow(web)
+        bridge.web = web
+        defer {
+            config.userContentController.removeScriptMessageHandler(forName: "skynet")
+            web.stopLoading()
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        web.load(URLRequest(url: URL(string: "skynet-app://agent/ui/index.html")!))
+
+        func waitJS(_ expr: String, description: String) async throws {
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                description: description,
+                diagnostics: {
+                    let dom =
+                        (try? await web.evaluateJavaScript(
+                            """
+                            JSON.stringify({
+                                drawer: document.querySelector('.composer-drawer')?.innerText ?? null,
+                                draft: document.querySelector('#agent-message [contenteditable]')?.textContent ?? null,
+                                sendAria: document.querySelector('button[aria-label="发送"]')?.getAttribute('aria-disabled') ?? null
+                            })
+                            """)) as? String ?? ""
+                    return
+                        "selectedProject=\(bridge.selectedProject) cmds=\(bridge.commands.map(\.0)) dom=\(dom)"
+                },
+                condition: { (try? await web.evaluateJavaScript(expr)) as? Bool == true }
+            )
+        }
+
+        try await waitJS(
+            "document.querySelector('[data-agent-landing]') !== null", description: "WelcomeView loaded")
+
+        // A. No project selected: editable, cannot send; selecting project, declining template overwrite, and switching model preserve draft!
+        let draftCheck1 =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const input = document.querySelector('#agent-message [contenteditable]');
+                    input.focus();
+                    input.textContent = '保留我的原始草稿';
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                    const sendBtn = document.querySelector('button[aria-label="发送"]');
+                    sendBtn?.click();
+                    return {
+                        sendDisabled: Boolean(sendBtn && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')),
+                        draft: input.textContent,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(draftCheck1?["sendDisabled"] as? Bool, true)
+        XCTAssertEqual(draftCheck1?["draft"] as? String, "保留我的原始草稿")
+        XCTAssertFalse(
+            bridge.commands.contains(where: { $0.0 == "chat.send" }),
+            "Send without selected project must not dispatch chat.send")
+
+        // Select project -> draft stays intact & send becomes enabled!
+        _ = try await web.evaluateJavaScript("document.querySelector('.composer-drawer button')?.click()")
+        try await waitJS(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).some(i => i.textContent.includes('核心网关重构') && i.getClientRects().length > 0)",
+            description: "ProjectPicker opened")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).find(i => i.textContent.includes('核心网关重构') && i.getClientRects().length > 0)?.click()"
+        )
+        try await waitJS(
+            "(() => { const b = document.querySelector('button[aria-label=\"发送\"]'); return Boolean(b && !b.disabled && b.getAttribute('aria-disabled') !== 'true'); })()",
+            description: "Project selected and send enabled")
+        let draftAfterProject =
+            try await web.evaluateJavaScript(
+                "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
+        XCTAssertEqual(draftAfterProject, "保留我的原始草稿")
+
+        // Pick starter template -> draft-protection dialog appears -> Keep original draft!
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '排查问题')?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('[data-draft-prompt-dialog=\"true\"]') !== null",
+            description: "Draft protection dialog opened")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '保留原文')?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('[data-draft-prompt-dialog=\"true\"]') === null",
+            description: "Draft protection dialog closed")
+        let draftAfterTemplate =
+            try await web.evaluateJavaScript(
+                "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
+        XCTAssertEqual(draftAfterTemplate, "保留我的原始草稿")
+
+        // Switch model -> draft stays intact!
+        _ = try await web.evaluateJavaScript("document.querySelector('button[aria-label=\"选择模型\"]')?.click()")
+        try await waitJS(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).some(i => i.textContent.includes('Gemini 3 Flash') && i.getClientRects().length > 0)",
+            description: "Model menu opened")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[role=menuitem]')).find(i => i.textContent.includes('Gemini 3 Flash') && i.getClientRects().length > 0)?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('button[aria-label=\"选择模型\"]')?.textContent?.includes('Gemini 3 Flash') === true",
+            description: "Model switched")
+        let draftAfterModel =
+            try await web.evaluateJavaScript(
+                "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
+        XCTAssertEqual(draftAfterModel, "保留我的原始草稿")
+
+        // B. Search sidebar -> open long session -> verify 32-char project top bar & denied badge at 375/720/300 -> expand 2-file Diff -> load older history!
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const search = document.querySelector('input[type="search"]');
+                const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                desc.set.call(search, '排查');
+                search.dispatchEvent(new Event('input', { bubbles: true }));
+            })()
+            """)
+        try await waitJS(
+            "document.body.innerText.includes('排查高并发连接池长尾延迟')", description: "Sidebar search matched session")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[data-agent-sessions-nav] button, [data-agent-sessions-nav] a, [data-agent-sessions-nav] [role=button]')).find(el => el.textContent.includes('排查高并发连接池长尾延迟'))?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"m-a1\"]') !== null",
+            description: "Long session opened")
+
+        // Verify 375, 720, and ultra-narrow 300 top bar & tool failure badge
+        for (w, h, expectCompact) in [(375, 380, false), (720, 650, false), (300, 650, true)] {
+            window.setContentSize(NSSize(width: w, height: h))
+            web.setFrameSize(NSSize(width: w, height: h))
+            try await waitJS(
+                "innerWidth === \(w) && (\(w) >= 720 ? document.querySelector('[data-agent-sessions-nav]:not(dialog *)') !== null : document.querySelector('[data-agent-sessions-nav]:not(dialog *)') === null)",
+                description: "Resized to \(w)x\(h)")
+            let barAndBadge =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const fullBtn = document.querySelector('[data-agent-project-files-full="true"]');
+                        const compactBtn = document.querySelector('[data-agent-project-files-compact="true"]');
+                        const activeBtn = fullBtn && getComputedStyle(fullBtn).display !== 'none' ? fullBtn : compactBtn;
+                        const barR = document.querySelector('[data-agent-project-bar="true"]')?.getBoundingClientRect();
+                        const btnR = activeBtn?.getBoundingClientRect();
+                        const statusR = document.querySelector('[data-agent-session-live-status="true"]')?.getBoundingClientRect();
+                        const toolRow = Array.from(document.querySelectorAll('[data-history-message="m-a1"] [role=button]')).find(el => el.innerText.includes('权限拒绝'));
+                        const badge = Array.from(toolRow?.querySelectorAll('*') || []).find(el => el.textContent?.trim() === '权限拒绝' && el.children.length === 0);
+                        return {
+                            isCompact: activeBtn === compactBtn,
+                            accessibleName: activeBtn?.getAttribute('aria-label') || activeBtn?.textContent?.trim(),
+                            btnInside: Boolean(btnR && barR && btnR.right <= barR.right + 1),
+                            btnNotTruncated: activeBtn === compactBtn || (fullBtn && fullBtn.scrollWidth <= fullBtn.clientWidth + 1),
+                            statusVisible: Boolean(statusR && statusR.width > 40),
+                            badgeNotTruncated: Boolean(badge && badge.scrollWidth <= badge.clientWidth + 1),
+                        };
+                    })()
+                    """) as? [String: Any]
+            XCTAssertEqual(
+                barAndBadge?["isCompact"] as? Bool, expectCompact, "Wrong files button mode at \(w)px")
+            XCTAssertEqual(barAndBadge?["accessibleName"] as? String, "项目文件")
+            XCTAssertEqual(barAndBadge?["btnInside"] as? Bool, true)
+            XCTAssertEqual(barAndBadge?["btnNotTruncated"] as? Bool, true)
+            XCTAssertEqual(barAndBadge?["statusVisible"] as? Bool, true)
+            XCTAssertEqual(barAndBadge?["badgeNotTruncated"] as? Bool, true)
+        }
+
+        // Back to 1280x800: expand 2-file apply_patch, load older history, test steer, stop (protecting draft), retry, and FilePreviewDialog!
+        window.setContentSize(NSSize(width: 1280, height: 800))
+        web.setFrameSize(NSSize(width: 1280, height: 800))
+        try await waitJS("innerWidth === 1280", description: "Restored 1280x800")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[data-history-message=\"m-a1\"] [role=button][aria-expanded]')).find(el => el.textContent.includes('apply_patch'))?.click()"
+        )
+        try await waitJS(
+            "document.querySelectorAll('.agent-applied-diff').length === 2",
+            description: "2-file AppliedPatchDiff expanded")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '加载更早消息')?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('[data-history-message=\"older-u1\"]') !== null",
+            description: "Older history loaded upward")
+        XCTAssertTrue(bridge.commands.contains(where: { $0.0 == "history.load" }))
+
+        // Steer send during active run
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const input = document.querySelector('#agent-message [contenteditable]');
+                input.focus();
+                input.textContent = '补充检查连接释放';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            })()
+            """)
+        try await waitJS(
+            "!Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '发送插话')?.disabled",
+            description: "Steer send enabled")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '发送插话')?.click()"
+        )
+        try await waitUntil(timeout: TestTimeouts.short, description: "Steer chat.send dispatched") {
+            bridge.commands.contains(where: { $0.0 == "chat.send" && ($0.1["text"] as? String) == "补充检查连接释放" }
+            )
+        }
+
+        // Unsent draft survives Stop (chat.cancel), then retry failed turn!
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const input = document.querySelector('#agent-message [contenteditable]');
+                input.focus();
+                input.textContent = '别丢我的草稿';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            })()
+            """)
+        _ = try await web.evaluateJavaScript("document.querySelector('button[aria-label*=\"停止\"]')?.click()")
+        try await waitUntil(timeout: TestTimeouts.short, description: "chat.cancel dispatched") {
+            bridge.commands.contains(where: { $0.0 == "chat.cancel" })
+        }
+        let draftAfterCancel =
+            try await web.evaluateJavaScript(
+                "document.querySelector('#agent-message [contenteditable]')?.textContent") as? String
+        XCTAssertEqual(draftAfterCancel, "别丢我的草稿")
+
+        bridge.longFailed = true
+        bridge.pushSnapshot()
+        try await waitJS(
+            "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '重试本轮任务')",
+            description: "Retry button visible on failed turn")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '重试本轮任务')?.click()"
+        )
+        try await waitUntil(timeout: TestTimeouts.short, description: "chat.retry dispatched") {
+            bridge.commands.contains(where: { $0.0 == "chat.retry" })
+        }
+
+        // Open ProjectFiles -> FilePreviewDialog -> close and confirm ProjectFiles context intact!
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-agent-project-files-full=\"true\"]')?.click()")
+        try await waitJS(
+            "document.body.innerText.includes('router_v2_handler.lua')",
+            description: "ProjectFiles panel opened")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('button[aria-label=\"预览文件 router_v2_handler.lua\"]')?.click()")
+        try await waitJS(
+            "document.querySelector('dialog[open] pre, dialog[open] code')?.textContent?.includes('dispatch(req, ctx)') === true",
+            description: "FilePreviewDialog rendered code")
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('dialog[open] button')).find(b => b.textContent.trim() === '关闭')?.click()"
+        )
+        try await waitJS(
+            "document.querySelector('dialog[open]') === null && document.body.innerText.includes('router_v2_handler.lua')",
+            description: "Closing FilePreviewDialog restored ProjectFiles context")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('button[aria-label=\"收起项目文件\"]')?.click()")
+        try await waitJS(
+            "document.querySelector('[data-project-files-drawer=\"true\"]') === null",
+            description: "Closed ProjectFiles side panel")
+
+        // C. Multi-question QuestionCard at 375x380 & 390x320: empty submit error clear of top bar, IME in 其他补充, resize preserves answers, valid submit!
+        bridge.selectedId = "sess-question"
+        bridge.pushSnapshot()
+        try await waitJS(
+            "document.querySelector('[data-agent-question-card=\"true\"]') !== null",
+            description: "QuestionCard rendered")
+        window.setContentSize(NSSize(width: 375, height: 380))
+        web.setFrameSize(NSSize(width: 375, height: 380))
+        try await waitJS("innerWidth === 375 && innerHeight === 380", description: "Resized to 375x380")
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-agent-question-card=\"true\"] button[type=\"submit\"]')?.click()")
+        try await waitJS(
+            "document.querySelector('[data-agent-question-error=\"true\"]') !== null",
+            description: "Validation error shown")
+
+        for (w, h) in [(375, 380), (390, 320)] {
+            window.setContentSize(NSSize(width: w, height: h))
+            web.setFrameSize(NSSize(width: w, height: h))
+            try await waitJS(
+                "innerWidth === \(w) && innerHeight === \(h)",
+                description: "Resized QuestionCard to \(w)x\(h)")
+            let qBounds =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const bar = document.querySelector('[data-agent-project-bar="true"]')?.getBoundingClientRect();
+                        const card = document.querySelector('[data-agent-question-card="true"]')?.getBoundingClientRect();
+                        const h4 = document.querySelector('[data-agent-question-card="true"] h4')?.getBoundingClientRect();
+                        const err = document.querySelector('[data-agent-question-error="true"]')?.getBoundingClientRect();
+                        const submit = document.querySelector('[data-agent-question-card="true"] button[type="submit"]');
+                        const subR = submit?.getBoundingClientRect();
+                        const hit = subR ? document.elementFromPoint((subR.left + subR.right)/2, (subR.top + subR.bottom)/2) : null;
+                        const minTop = bar ? bar.bottom : 0;
+                        return {
+                            cardClear: Boolean(card && card.top >= minTop - 1),
+                            headingClear: Boolean(h4 && h4.top >= minTop - 1 && h4.bottom <= innerHeight),
+                            errClear: Boolean(err && err.top >= minTop - 1 && err.bottom <= innerHeight),
+                            submitHit: Boolean(hit && submit && (hit === submit || submit.contains(hit))),
+                        };
+                    })()
+                    """) as? [String: Any]
+            XCTAssertEqual(
+                qBounds?["cardClear"] as? Bool, true, "QuestionCard overlapped top bar at \(w)x\(h)")
+            XCTAssertEqual(
+                qBounds?["headingClear"] as? Bool, true, "QuestionCard heading overlapped at \(w)x\(h)")
+            XCTAssertEqual(qBounds?["errClear"] as? Bool, true, "QuestionCard error overlapped at \(w)x\(h)")
+            XCTAssertEqual(
+                qBounds?["submitHit"] as? Bool, true, "QuestionCard submit unreachable at \(w)x\(h)")
+        }
+
+        // Fill Q1 radio, Q2 checkboxes, and test Chinese IME inside 其他补充 -> resize -> verify zero data loss -> submit!
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+                const card = document.querySelector('[data-agent-question-card="true"]');
+                card.querySelector('input[type="radio"]')?.click();
+                const cbs = Array.from(card.querySelectorAll('input[type="checkbox"]'));
+                cbs.forEach(cb => cb.click());
+                const other = card.querySelector('input[type="text"]');
+                if (other) {
+                    other.focus();
+                    other.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+                    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                    desc.set.call(other, '灰度期间关注错误率');
+                    other.dispatchEvent(new Event('input', { bubbles: true }));
+                    other.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+                    other.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '灰度期间关注错误率' }));
+                    // WebKit same-tick Enter immediately after compositionend must NOT submit the form!
+                    other.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, bubbles: true, cancelable: true }));
+                }
+            })()
+            """)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertFalse(
+            bridge.commands.contains(where: { $0.0 == "question.answer" }),
+            "IME confirmation Enter in QuestionCard 其他补充 must not submit form")
+
+        // Resize to 390x844 and confirm all answers & supplemental text stayed intact!
+        window.setContentSize(NSSize(width: 390, height: 844))
+        web.setFrameSize(NSSize(width: 390, height: 844))
+        try await waitJS(
+            "innerWidth === 390 && innerHeight === 844", description: "Resized QuestionCard to 390x844")
+        let kept =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const card = document.querySelector('[data-agent-question-card="true"]');
+                    return {
+                        radioChecked: Boolean(card.querySelector('input[type="radio"]:checked')),
+                        checkedBoxes: card.querySelectorAll('input[type="checkbox"]:checked').length,
+                        otherValue: card.querySelector('input[type="text"]')?.value ?? '',
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(kept?["radioChecked"] as? Bool, true)
+        XCTAssertEqual(kept?["checkedBoxes"] as? Int, 2)
+        XCTAssertEqual(kept?["otherValue"] as? String, "灰度期间关注错误率")
+
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-agent-question-card=\"true\"] button[type=\"submit\"]')?.click()")
+        try await waitUntil(timeout: TestTimeouts.short, description: "question.answer dispatched") {
+            bridge.commands.contains(where: { $0.0 == "question.answer" })
+        }
     }
 }
 

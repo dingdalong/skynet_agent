@@ -1,6 +1,7 @@
 .agent-chat {
     height: 100%;
     min-height: 0;
+    container: agent-chat / size;
     overflow-anchor: none;
     overscroll-behavior: contain;
 }
@@ -9,9 +10,49 @@
 }
 .agent-question-card {
     min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    max-block-size: min(calc(100cqh - 8.25rem), 26rem);
+}
+.agent-question-card > form {
+    min-block-size: 0;
+    max-block-size: 100%;
+    flex: 1 1 auto;
 }
 .agent-question-scroll {
-    max-block-size: min(34dvh, 18.5rem);
+    flex: 1 1 auto;
+    min-block-size: 0;
+    max-block-size: none;
+    scroll-padding-bottom: var(--spacing-3);
+}
+[data-agent-question-error="true"] {
+    border-radius: var(--radius-element);
+    color: var(--color-text-error);
+    background-color: color-mix(in oklab, var(--color-error) 12%, transparent);
+    border: var(--border-width, 1px) solid
+        color-mix(in oklab, var(--color-error) 35%, transparent);
+}
+@container agent-chat (max-height: 360px) {
+    .agent-question-card {
+        padding: var(--spacing-2);
+    }
+    .agent-question-card > form {
+        gap: var(--spacing-1-5);
+    }
+    .agent-question-card [data-question-footer-hint="true"] {
+        display: none;
+    }
+}
+@container agent-chat (max-height: 310px) {
+    .agent-question-card {
+        max-block-size: max(10.5rem, calc(100cqh - 4.75rem));
+    }
+    .agent-composer[data-waiting-question="true"][data-draft-empty="true"]:not(
+            :focus-within
+        )
+        #agent-message {
+        display: none;
+    }
 }
 .agent-applied-diff {
     min-inline-size: 0;
@@ -181,8 +222,15 @@
    Stage 3C: macOS 27 Agent Reading Rhythm, Calm Project Context & Composer
    ============================================================================ */
 
+[data-agent-files-group="true"] .astryx-table-scroll-wrapper {
+    margin-inline: 0;
+    inline-size: 100%;
+    max-inline-size: 100%;
+}
+
 /* Lightweight reading-column project strip with calm macOS surface & solid a11y fallback */
 [data-agent-project-bar="true"] {
+    container: agent-project-bar / inline-size;
     max-width: 48rem;
     margin-inline: auto;
     background-color: color-mix(
@@ -194,6 +242,19 @@
     backdrop-filter: blur(12px) saturate(140%);
     border-block-end: var(--border-width, 1px) solid
         color-mix(in oklab, var(--color-border) 55%, transparent);
+}
+
+[data-agent-project-files-compact="true"] {
+    display: none;
+}
+
+@container agent-project-bar (max-width: 319px) {
+    [data-agent-project-files-full="true"] {
+        display: none;
+    }
+    [data-agent-project-files-compact="true"] {
+        display: inline-flex;
+    }
 }
 
 :where(:root[data-reduce-transparency="true"]) [data-agent-project-bar="true"] {
@@ -339,6 +400,10 @@
     [data-agent-question-card="true"] {
         border-color: var(--color-info);
         background-color: var(--color-background-surface);
+    }
+
+    [data-agent-question-error="true"] {
+        border-color: var(--color-error);
     }
 
     [data-agent-steer-item="true"] {

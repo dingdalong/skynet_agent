@@ -2032,7 +2032,8 @@ describe("agent UI presentation helpers", () => {
         const msgHtml = renderToStaticMarkup(
             createElement(MessageRow, { message: deniedMsg }),
         );
-        expect(msgHtml).toContain("权限拒绝 · cat /etc/secret");
+        expect(msgHtml).toContain("权限拒绝");
+        expect(msgHtml).toContain("cat /etc/secret");
         expect(msgHtml).toContain('data-agent-steer-item="true"');
 
         const qHtml = renderToStaticMarkup(
@@ -2077,35 +2078,68 @@ describe("agent UI presentation helpers", () => {
         expect(modelHtml).toContain("模型清单");
         expect(modelHtml).toContain("默认策略");
 
-        // 4. Composer & QuestionCard guard Chinese IME (both standard isComposing/229 and WebKit post-compositionend turn).
+        // 4. Shared WebKit-safe Chinese IME guard lives in AgentSurface and is reused by Composer, QuestionCard, and ProjectFiles.
+        const surfaceSource = readFileSync(
+            new URL("../builtins/agent/src/AgentSurface.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(surfaceSource).toContain(
+            "export function useImeCompositionGuard",
+        );
+        expect(surfaceSource).toContain("event.nativeEvent.isComposing");
+        expect(surfaceSource).toContain("event.keyCode === 229");
+        expect(surfaceSource).toContain("performance.now()");
+
         const composerSource = readFileSync(
             new URL("../builtins/agent/src/Composer.tsx", import.meta.url),
             "utf8",
         );
-        expect(composerSource).toContain("onCompositionStartCapture");
-        expect(composerSource).toContain("onCompositionEndCapture");
-        expect(composerSource).toContain("event.nativeEvent.isComposing");
-        expect(composerSource).toContain("event.keyCode === 229");
+        expect(composerSource).toContain("useImeCompositionGuard");
         expect(composerSource).toContain("data-waiting-question=");
+        expect(composerSource).toContain("data-draft-empty=");
 
-        // 5. ProjectFiles hides mtime below 560px so narrow action icons are never clipped, and wraps files in data-macos-group.
+        const questionSource = readFileSync(
+            new URL("../builtins/agent/src/QuestionCard.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(questionSource).toContain("useImeCompositionGuard");
+        expect(questionSource).toContain('data-agent-question-error="true"');
+
+        // 5. ProjectFiles drives columns from its own ResizeObserver container width (no viewport breakpoint) and never clips Table controls.
         const filesSource = readFileSync(
             new URL("../builtins/agent/src/ProjectFiles.tsx", import.meta.url),
             "utf8",
         );
-        expect(filesSource).toContain("(min-width: 560px)");
+        expect(filesSource).not.toContain("useMediaQuery");
+        expect(filesSource).toContain("ResizeObserver");
         expect(filesSource).toContain('data-agent-files-group="true"');
         expect(filesSource).toContain("focusAfterModalClose");
+        expect(filesSource).toContain("useImeCompositionGuard");
 
-        // 6. Full Agent styles.css remains strictly semantic-token-only with zero hex, zero !important, zero StyleX hashes.
+        // 6. view.tsx stabilizes completed message references so React.memo(MessageRow) actually skips historical re-executions during streaming.
+        const viewSource = readFileSync(
+            new URL("../builtins/agent/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(viewSource).toContain("stableMessagesRef");
+        expect(viewSource).toContain('data-agent-project-files-full="true"');
+        expect(viewSource).toContain('data-agent-project-files-compact="true"');
+
+        // 7. Full Agent styles.css remains strictly semantic-token-only with container queries, zero hex, zero !important, zero StyleX hashes.
         const fullCss = readFileSync(
             new URL("../builtins/agent/src/styles.css", import.meta.url),
             "utf8",
         ).replace(/\/\*[\s\S]*?\*\//g, "");
+        expect(fullCss).toContain("container: agent-chat / size");
+        expect(fullCss).toContain("container: agent-project-bar / inline-size");
         expect(fullCss).toContain('[data-agent-question-card="true"]');
+        expect(fullCss).toContain('[data-agent-question-error="true"]');
         expect(fullCss).toContain('[data-agent-steer-item="true"]');
         expect(fullCss).toContain('[data-agent-running-filter="true"]');
         expect(fullCss).toContain('#agent-message > [aria-hidden="true"]');
+        expect(fullCss).toContain(
+            '[data-agent-files-group="true"] .astryx-table-scroll-wrapper',
+        );
         expect(fullCss).toContain(
             ':where(:root[data-reduce-transparency="true"]) [data-agent-project-bar="true"]',
         );

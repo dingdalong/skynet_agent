@@ -3,6 +3,7 @@ import {
     useCallback,
     useEffect,
     useLayoutEffect,
+    useMemo,
     useRef,
     useState,
 } from "react";
@@ -20,6 +21,7 @@ import {
     EmptyState,
     HStack,
     Icon,
+    IconButton,
     LayerProvider,
     Layout,
     LayoutContent,
@@ -53,7 +55,7 @@ import {
     latestAssistant,
     pendingQuestion,
 } from "@skynet/agent-client/selectors";
-import type { AgentState } from "@skynet/agent-client/types";
+import type { AgentState, ChatMessage } from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
 import { AgentSettings } from "./AgentSettings";
 import { focusAfterModalClose } from "./AgentSurface";
@@ -114,6 +116,51 @@ function Agent() {
     const state = snapshot?.state;
     const sessions = Object.values(state?.sessions ?? {});
     const session = state?.sessions?.[state.selectedId];
+    // Bridge snapshots deserialize fresh JSON objects on every streaming delta.
+    // Reuse unchanged completed message references per active session so React.memo(MessageRow)
+    // skips re-executing historical Markdown/CodeBlock/ToolCalls subtrees during streaming.
+    const stableMessagesRef = useRef<{
+        sessionId: string;
+        byId: Map<string, { signature: string; message: ChatMessage }>;
+    }>({ sessionId: "", byId: new Map() });
+    const rawMessages = session?.session.messages;
+    const selectedSessionId = state?.selectedId ?? "";
+    const messages = useMemo(() => {
+        if (!rawMessages?.length) {
+            stableMessagesRef.current = {
+                sessionId: selectedSessionId,
+                byId: new Map(),
+            };
+            return [];
+        }
+        const prev =
+            stableMessagesRef.current.sessionId === selectedSessionId
+                ? stableMessagesRef.current.byId
+                : new Map<
+                      string,
+                      { signature: string; message: ChatMessage }
+                  >();
+        const nextById = new Map<
+            string,
+            { signature: string; message: ChatMessage }
+        >();
+        const stabilized = rawMessages.map((item) => {
+            if (item.status === 1) return item;
+            const signature = JSON.stringify(item);
+            const cached = prev.get(item.id);
+            const resolved =
+                cached && cached.signature === signature
+                    ? cached.message
+                    : item;
+            nextById.set(item.id, { signature, message: resolved });
+            return resolved;
+        });
+        stableMessagesRef.current = {
+            sessionId: selectedSessionId,
+            byId: nextById,
+        };
+        return stabilized;
+    }, [rawMessages, selectedSessionId]);
     const scroll = useRef<HTMLDivElement>(null);
     const anchor = useRef<{
         element: HTMLElement;
@@ -425,7 +472,6 @@ function Agent() {
                 </Center>
             </VStack>
         );
-    const messages = session?.session.messages ?? [];
     const last = latestAssistant(session);
     const previousUser =
         messages.length >= 2 &&
@@ -551,13 +597,20 @@ function Agent() {
                                                     <HStack
                                                         gap={2}
                                                         vAlign="center"
-                                                        style={{ minWidth: 0 }}
+                                                        style={{
+                                                            flex: "1 1 0",
+                                                            minWidth: 0,
+                                                            overflow: "hidden",
+                                                        }}
                                                     >
                                                         <HStack
                                                             gap={1.5}
                                                             vAlign="center"
                                                             style={{
+                                                                flex: "0 1 auto",
                                                                 minWidth: 0,
+                                                                overflow:
+                                                                    "hidden",
                                                             }}
                                                         >
                                                             <Icon
@@ -566,12 +619,18 @@ function Agent() {
                                                                 }
                                                                 size="sm"
                                                                 color="secondary"
+                                                                style={{
+                                                                    flexShrink: 0,
+                                                                }}
                                                             />
                                                             <Text
                                                                 size="sm"
                                                                 weight="medium"
                                                                 color="secondary"
                                                                 maxLines={1}
+                                                                style={{
+                                                                    minWidth: 0,
+                                                                }}
                                                             >
                                                                 {
                                                                     currentProjectName
@@ -614,6 +673,7 @@ function Agent() {
                                                         )}
                                                     </HStack>
                                                     <Button
+                                                        data-agent-project-files-full="true"
                                                         label="项目文件"
                                                         size="sm"
                                                         variant={
@@ -636,6 +696,45 @@ function Agent() {
                                                             />
                                                         }
                                                         isDisabled={!online}
+                                                        style={{
+                                                            flexShrink: 0,
+                                                            whiteSpace:
+                                                                "nowrap",
+                                                        }}
+                                                        onClick={() =>
+                                                            toggleProjectFiles(
+                                                                currentProjectId,
+                                                            )
+                                                        }
+                                                    />
+                                                    <IconButton
+                                                        data-agent-project-files-compact="true"
+                                                        label="项目文件"
+                                                        tooltip="项目文件"
+                                                        size="sm"
+                                                        variant={
+                                                            filesOpen &&
+                                                            activeFilesProjectId ===
+                                                                currentProjectId
+                                                                ? "secondary"
+                                                                : "ghost"
+                                                        }
+                                                        icon={
+                                                            <Icon
+                                                                icon={
+                                                                    filesOpen &&
+                                                                    activeFilesProjectId ===
+                                                                        currentProjectId
+                                                                        ? FolderOpenIcon
+                                                                        : DocumentDuplicateIcon
+                                                                }
+                                                                size="sm"
+                                                            />
+                                                        }
+                                                        isDisabled={!online}
+                                                        style={{
+                                                            flexShrink: 0,
+                                                        }}
                                                         onClick={() =>
                                                             toggleProjectFiles(
                                                                 currentProjectId,

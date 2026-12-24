@@ -1,7 +1,6 @@
 import { Fragment, useId, useRef, useState, type SubmitEvent } from "react";
 import {
     Badge,
-    Banner,
     Button,
     Card,
     CheckboxList,
@@ -9,6 +8,7 @@ import {
     Divider,
     HStack,
     Heading,
+    Icon,
     RadioList,
     RadioListItem,
     ScrollableArea,
@@ -17,6 +17,7 @@ import {
     TextInput,
     VStack,
 } from "@astryxdesign/core";
+import { ExclamationCircleIcon } from "@heroicons/react/24/outline";
 import {
     MAX_QUESTION_OTHER_TEXT_BYTES,
     utf8ByteLength,
@@ -25,6 +26,7 @@ import type {
     PendingQuestion,
     QuestionAnswer,
 } from "@skynet/agent-client/types";
+import { useImeCompositionGuard } from "./AgentSurface";
 
 export function QuestionCard({
     question,
@@ -42,7 +44,8 @@ export function QuestionCard({
     const [otherTexts, setOtherTexts] = useState<Record<string, string>>({});
     const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
     const [formError, setFormError] = useState("");
-    const compositionEndAtRef = useRef(0);
+    const cardRef = useRef<HTMLDivElement>(null);
+    const imeGuard = useImeCompositionGuard();
     const busy = disabled || submitting;
 
     function clearError(questionId: string) {
@@ -105,6 +108,11 @@ export function QuestionCard({
         if (Object.keys(nextErrors).length > 0) {
             setFieldErrors(nextErrors);
             setFormError("请先完成所有待确认问题后再提交");
+            requestAnimationFrame(() => {
+                cardRef.current
+                    ?.querySelector<HTMLElement>('[data-question-error="true"]')
+                    ?.scrollIntoView({ block: "nearest" });
+            });
             return;
         }
         setFieldErrors({});
@@ -114,6 +122,7 @@ export function QuestionCard({
 
     return (
         <Card
+            ref={cardRef}
             padding={3}
             width="100%"
             className="agent-question-card"
@@ -125,15 +134,17 @@ export function QuestionCard({
                 gap={2}
                 width="100%"
                 onSubmit={handleSubmit}
-                onCompositionStartCapture={() => {
-                    compositionEndAtRef.current = 0;
-                }}
-                onCompositionEndCapture={() => {
-                    compositionEndAtRef.current = performance.now();
-                }}
+                onCompositionStartCapture={imeGuard.onCompositionStartCapture}
+                onCompositionEndCapture={imeGuard.onCompositionEndCapture}
             >
-                <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
-                    <HStack gap={2} vAlign="center">
+                <HStack
+                    gap={2}
+                    hAlign="between"
+                    vAlign="center"
+                    wrap="wrap"
+                    style={{ flexShrink: 0 }}
+                >
+                    <HStack gap={2} vAlign="center" style={{ minWidth: 0 }}>
                         <StatusDot
                             variant="accent"
                             isPulsing={!busy}
@@ -152,8 +163,29 @@ export function QuestionCard({
                         }
                     />
                 </HStack>
-                {formError && <Banner status="error" title={formError} />}
-                <Divider variant="subtle" />
+                {formError && (
+                    <HStack
+                        role="alert"
+                        data-agent-question-error="true"
+                        gap={1.5}
+                        vAlign="center"
+                        paddingInline={2}
+                        paddingBlock={1}
+                        width="100%"
+                        style={{ flexShrink: 0 }}
+                    >
+                        <Icon
+                            icon={ExclamationCircleIcon}
+                            size="sm"
+                            color="error"
+                            style={{ flexShrink: 0 }}
+                        />
+                        <Text type="supporting" weight="medium" color="inherit">
+                            {formError}
+                        </Text>
+                    </HStack>
+                )}
+                <Divider variant="subtle" style={{ flexShrink: 0 }} />
                 <ScrollableArea
                     label="待确认问题"
                     overscroll="contain"
@@ -171,7 +203,13 @@ export function QuestionCard({
                             return (
                                 <Fragment key={item.id}>
                                     {index > 0 && <Divider variant="subtle" />}
-                                    <VStack gap={2} width="100%">
+                                    <VStack
+                                        gap={2}
+                                        width="100%"
+                                        data-question-error={
+                                            error ? "true" : undefined
+                                        }
+                                    >
                                         {item.multi_select ? (
                                             <CheckboxList
                                                 label={questionLabel}
@@ -269,18 +307,11 @@ export function QuestionCard({
                                             }
                                             isDisabled={busy}
                                             onKeyDown={(event) => {
-                                                const justEndedComposition =
-                                                    compositionEndAtRef.current >
-                                                        0 &&
-                                                    performance.now() -
-                                                        compositionEndAtRef.current <
-                                                        40;
                                                 if (
                                                     event.key === "Enter" &&
-                                                    (event.nativeEvent
-                                                        .isComposing ||
-                                                        event.keyCode === 229 ||
-                                                        justEndedComposition)
+                                                    imeGuard.isImeComposingEvent(
+                                                        event,
+                                                    )
                                                 ) {
                                                     event.preventDefault();
                                                 }
@@ -292,9 +323,19 @@ export function QuestionCard({
                         })}
                     </VStack>
                 </ScrollableArea>
-                <Divider variant="subtle" />
-                <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
-                    <Text type="supporting" color="secondary">
+                <Divider variant="subtle" style={{ flexShrink: 0 }} />
+                <HStack
+                    gap={2}
+                    hAlign="between"
+                    vAlign="center"
+                    wrap="wrap"
+                    style={{ flexShrink: 0 }}
+                >
+                    <Text
+                        type="supporting"
+                        color="secondary"
+                        data-question-footer-hint="true"
+                    >
                         提交后 Agent 将按你的选择继续执行
                     </Text>
                     <Button
@@ -304,6 +345,7 @@ export function QuestionCard({
                         label="提交回答"
                         isLoading={submitting}
                         isDisabled={disabled}
+                        style={{ marginInlineStart: "auto", flexShrink: 0 }}
                     />
                 </HStack>
             </VStack>

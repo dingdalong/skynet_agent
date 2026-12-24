@@ -431,27 +431,29 @@ function ToolCalls({ tools }: { tools: ToolCall[] }) {
             }
             calls={tools.map((tool) => {
                 const presentation = presentToolCall(tool);
-                const target =
-                    presentation.status === "running"
-                        ? [presentation.statusLabel, presentation.target]
-                              .filter(Boolean)
-                              .join(" · ")
-                        : presentation.status === "error"
-                          ? [
+                const statusBadge =
+                    presentation.status === "error" ? (
+                        <Badge
+                            variant="error"
+                            label={
                                 presentation.failureReason ||
-                                    presentation.statusLabel,
-                                presentation.target,
-                            ]
-                                .filter(Boolean)
-                                .join(" · ")
-                          : presentation.target;
+                                presentation.statusLabel
+                            }
+                        />
+                    ) : presentation.status === "running" ? (
+                        <Badge
+                            variant="info"
+                            label={presentation.statusLabel}
+                        />
+                    ) : undefined;
                 return {
                     key: tool.id,
                     name: tool.name,
-                    target,
+                    target: presentation.target,
                     node: presentation.node,
                     additions: presentation.additions,
                     deletions: presentation.deletions,
+                    stats: statusBadge,
                     errorMessage: presentation.errorMessage,
                     status: presentation.status,
                     resultDetail: (
