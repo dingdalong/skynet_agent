@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import {
     Badge,
     Banner,
@@ -23,8 +24,57 @@ import {
     permissionLabel,
     type AppSummary,
 } from "@skynet/contracts";
-import { SettingsAppIcon } from "./AppsSection";
+import { SettingsAppIcon } from "./SettingsAppIcon";
 import { appStatusMeta } from "./presentation";
+
+function DetailGroup({
+    section,
+    title,
+    count,
+    emptyText,
+    paddingBlock,
+    children,
+}: {
+    section: string;
+    title: string;
+    count?: number;
+    emptyText?: string;
+    paddingBlock?: 1 | 2 | 3 | 4;
+    children?: ReactNode;
+}) {
+    const hasContent = count === undefined || count > 0;
+    return (
+        <VStack gap={1.5} width="100%" data-app-detail-section={section}>
+            <HStack data-macos-section-label="true" gap={2} vAlign="center">
+                <Heading level={3} accessibilityLevel={2}>
+                    {title}
+                </Heading>
+                {count !== undefined && count > 0 && (
+                    <Badge
+                        variant="neutral"
+                        label={count.toLocaleString("zh-CN")}
+                        style={{
+                            flexShrink: 0,
+                            fontVariantNumeric: "tabular-nums",
+                        }}
+                    />
+                )}
+            </HStack>
+            <VStack
+                data-macos-group="true"
+                paddingInline={4}
+                paddingBlock={paddingBlock ?? (hasContent ? 1 : 2)}
+                width="100%"
+            >
+                {hasContent ? (
+                    children
+                ) : (
+                    <Text color="secondary">{emptyText}</Text>
+                )}
+            </VStack>
+        </VStack>
+    );
+}
 
 export function AppDetail({
     entry,
@@ -41,10 +91,26 @@ export function AppDetail({
     onDismissShellError?: () => void;
     onBack: () => void;
 }) {
+    const backButtonRef = useRef<HTMLButtonElement>(null);
     const actions = Object.entries(entry.actions ?? {});
     const statusMeta = appStatusMeta(entry.status);
     const versionLabel = formatReleaseVersion(entry.version) || "未上报";
     const summaryLine = `版本 ${versionLabel} · ${appSourceLabel(entry.source)} · ${formatPackageSize(entry.size)}`;
+
+    useLayoutEffect(() => {
+        const focusBack = () => {
+            backButtonRef.current?.focus({ preventScroll: true });
+        };
+        const modalDialog =
+            document.querySelector<HTMLDialogElement>("dialog[open]");
+        if (modalDialog) {
+            modalDialog.addEventListener("close", focusBack, { once: true });
+            return () => {
+                modalDialog.removeEventListener("close", focusBack);
+            };
+        }
+        focusBack();
+    }, [entry.id]);
 
     return (
         <Layout
@@ -88,6 +154,7 @@ export function AppDetail({
                         <VStack gap={2} width="100%">
                             <HStack hAlign="start" vAlign="center" width="100%">
                                 <Button
+                                    ref={backButtonRef}
                                     label="返回应用"
                                     variant="ghost"
                                     size="sm"
@@ -175,285 +242,163 @@ export function AppDetail({
                             />
                         )}
 
-                        <VStack
-                            gap={1.5}
-                            width="100%"
-                            data-app-detail-section="permissions"
+                        <DetailGroup
+                            section="permissions"
+                            title="权限"
+                            count={entry.permissions.length}
+                            emptyText="没有声明权限"
                         >
-                            <HStack
-                                data-macos-section-label="true"
-                                gap={2}
-                                vAlign="center"
+                            <List
+                                aria-label="权限"
+                                density="compact"
+                                hasDividers
+                                edge="flush"
                             >
-                                <Heading level={3} accessibilityLevel={2}>
-                                    权限
-                                </Heading>
-                                {entry.permissions.length > 0 && (
-                                    <Badge
-                                        variant="neutral"
-                                        label={entry.permissions.length.toLocaleString(
-                                            "zh-CN",
-                                        )}
-                                        style={{
-                                            flexShrink: 0,
-                                            fontVariantNumeric: "tabular-nums",
-                                        }}
+                                {entry.permissions.map((permission) => (
+                                    <ListItem
+                                        key={permission}
+                                        label={permissionLabel(permission)}
+                                        description={
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                                data-selectable="true"
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
+                                                {permission}
+                                            </Text>
+                                        }
                                     />
-                                )}
-                            </HStack>
-                            <VStack
-                                data-macos-group="true"
-                                paddingInline={4}
-                                paddingBlock={
-                                    entry.permissions.length > 0 ? 1 : 2
-                                }
-                                width="100%"
-                            >
-                                {entry.permissions.length > 0 ? (
-                                    <List
-                                        aria-label="权限"
-                                        density="compact"
-                                        hasDividers
-                                        edge="flush"
-                                    >
-                                        {entry.permissions.map((permission) => (
-                                            <ListItem
-                                                key={permission}
-                                                label={permissionLabel(
-                                                    permission,
-                                                )}
-                                                description={
-                                                    <Text
-                                                        type="supporting"
-                                                        color="secondary"
-                                                        data-selectable="true"
-                                                        style={{
-                                                            overflowWrap:
-                                                                "anywhere",
-                                                        }}
-                                                    >
-                                                        {permission}
-                                                    </Text>
-                                                }
-                                            />
-                                        ))}
-                                    </List>
-                                ) : (
-                                    <Text color="secondary">没有声明权限</Text>
-                                )}
-                            </VStack>
-                        </VStack>
+                                ))}
+                            </List>
+                        </DetailGroup>
 
-                        <VStack
-                            gap={1.5}
-                            width="100%"
-                            data-app-detail-section="network"
+                        <DetailGroup
+                            section="network"
+                            title="网络访问"
+                            count={entry.networkOrigins.length}
+                            emptyText="没有声明网络来源"
                         >
-                            <HStack
-                                data-macos-section-label="true"
-                                gap={2}
-                                vAlign="center"
+                            <List
+                                aria-label="网络访问"
+                                density="compact"
+                                hasDividers
+                                edge="flush"
                             >
-                                <Heading level={3} accessibilityLevel={2}>
-                                    网络访问
-                                </Heading>
-                                {entry.networkOrigins.length > 0 && (
-                                    <Badge
-                                        variant="neutral"
-                                        label={entry.networkOrigins.length.toLocaleString(
-                                            "zh-CN",
-                                        )}
-                                        style={{
-                                            flexShrink: 0,
-                                            fontVariantNumeric: "tabular-nums",
-                                        }}
+                                {entry.networkOrigins.map((origin) => (
+                                    <ListItem
+                                        key={origin}
+                                        label={
+                                            <Text
+                                                type="code"
+                                                data-selectable="true"
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
+                                                {origin}
+                                            </Text>
+                                        }
                                     />
-                                )}
-                            </HStack>
-                            <VStack
-                                data-macos-group="true"
-                                paddingInline={4}
-                                paddingBlock={
-                                    entry.networkOrigins.length > 0 ? 1 : 2
-                                }
-                                width="100%"
+                                ))}
+                            </List>
+                        </DetailGroup>
+
+                        <DetailGroup
+                            section="actions"
+                            title="共享动作"
+                            count={actions.length}
+                            emptyText="没有共享动作"
+                        >
+                            <List
+                                aria-label="共享动作"
+                                density="compact"
+                                hasDividers
+                                edge="flush"
                             >
-                                {entry.networkOrigins.length > 0 ? (
-                                    <List
-                                        aria-label="网络访问"
-                                        density="compact"
-                                        hasDividers
-                                        edge="flush"
-                                    >
-                                        {entry.networkOrigins.map((origin) => (
-                                            <ListItem
-                                                key={origin}
-                                                label={
-                                                    <Text
-                                                        type="code"
-                                                        data-selectable="true"
-                                                        style={{
-                                                            overflowWrap:
-                                                                "anywhere",
-                                                        }}
-                                                    >
-                                                        {origin}
-                                                    </Text>
-                                                }
-                                            />
-                                        ))}
-                                    </List>
-                                ) : (
-                                    <Text color="secondary">
-                                        没有声明网络来源
+                                {actions.map(([name, action]) => (
+                                    <ListItem
+                                        key={name}
+                                        label={action.title}
+                                        description={
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                                data-selectable="true"
+                                                style={{
+                                                    overflowWrap: "anywhere",
+                                                }}
+                                            >
+                                                {name}
+                                            </Text>
+                                        }
+                                    />
+                                ))}
+                            </List>
+                        </DetailGroup>
+
+                        <DetailGroup
+                            section="info"
+                            title="信息"
+                            paddingBlock={3}
+                        >
+                            <MetadataList
+                                data-selectable="true"
+                                label={{
+                                    position: "start",
+                                    width: "6.5rem",
+                                }}
+                            >
+                                <MetadataListItem label="应用标识">
+                                    <Text style={{ overflowWrap: "anywhere" }}>
+                                        {entry.id}
                                     </Text>
-                                )}
-                            </VStack>
-                        </VStack>
-
-                        <VStack
-                            gap={1.5}
-                            width="100%"
-                            data-app-detail-section="actions"
-                        >
-                            <HStack
-                                data-macos-section-label="true"
-                                gap={2}
-                                vAlign="center"
-                            >
-                                <Heading level={3} accessibilityLevel={2}>
-                                    共享动作
-                                </Heading>
-                                {actions.length > 0 && (
-                                    <Badge
-                                        variant="neutral"
-                                        label={actions.length.toLocaleString(
-                                            "zh-CN",
-                                        )}
-                                        style={{
-                                            flexShrink: 0,
-                                            fontVariantNumeric: "tabular-nums",
-                                        }}
-                                    />
-                                )}
-                            </HStack>
-                            <VStack
-                                data-macos-group="true"
-                                paddingInline={4}
-                                paddingBlock={actions.length > 0 ? 1 : 2}
-                                width="100%"
-                            >
-                                {actions.length > 0 ? (
-                                    <List
-                                        aria-label="共享动作"
-                                        density="compact"
-                                        hasDividers
-                                        edge="flush"
-                                    >
-                                        {actions.map(([name, action]) => (
-                                            <ListItem
-                                                key={name}
-                                                label={action.title}
-                                                description={
-                                                    <Text
-                                                        type="supporting"
-                                                        color="secondary"
-                                                        data-selectable="true"
-                                                        style={{
-                                                            overflowWrap:
-                                                                "anywhere",
-                                                        }}
-                                                    >
-                                                        {name}
-                                                    </Text>
-                                                }
-                                            />
-                                        ))}
-                                    </List>
-                                ) : (
-                                    <Text color="secondary">没有共享动作</Text>
-                                )}
-                            </VStack>
-                        </VStack>
-
-                        <VStack
-                            gap={1.5}
-                            width="100%"
-                            data-app-detail-section="info"
-                        >
-                            <Heading
-                                data-macos-section-label="true"
-                                level={3}
-                                accessibilityLevel={2}
-                            >
-                                信息
-                            </Heading>
-                            <VStack
-                                data-macos-group="true"
-                                paddingInline={4}
-                                paddingBlock={3}
-                                width="100%"
-                            >
-                                <MetadataList
-                                    data-selectable="true"
-                                    label={{
-                                        position: "start",
-                                        width: "6.5rem",
-                                    }}
-                                >
-                                    <MetadataListItem label="应用标识">
+                                </MetadataListItem>
+                                <MetadataListItem label="版本">
+                                    <Text hasTabularNumbers>
+                                        {versionLabel}
+                                    </Text>
+                                </MetadataListItem>
+                                <MetadataListItem label="来源">
+                                    {appSourceLabel(entry.source)}
+                                </MetadataListItem>
+                                {entry.distributor && (
+                                    <MetadataListItem label="分发服务器">
                                         <Text
                                             style={{
                                                 overflowWrap: "anywhere",
                                             }}
                                         >
-                                            {entry.id}
+                                            {entry.distributor}
                                         </Text>
                                     </MetadataListItem>
-                                    <MetadataListItem label="版本">
+                                )}
+                                <MetadataListItem label="应用包大小">
+                                    <Text hasTabularNumbers>
+                                        {formatPackageSize(entry.size)}
+                                    </Text>
+                                </MetadataListItem>
+                                <MetadataListItem label="运行状态">
+                                    <HStack gap={1.5} vAlign="center">
+                                        <StatusDot
+                                            variant={statusMeta.dotVariant}
+                                            isPulsing={statusMeta.pulsing}
+                                            label={statusMeta.label}
+                                        />
+                                        <Text>{statusMeta.label}</Text>
+                                    </HStack>
+                                </MetadataListItem>
+                                {entry.pid > 0 && (
+                                    <MetadataListItem label="进程编号">
                                         <Text hasTabularNumbers>
-                                            {versionLabel}
+                                            {entry.pid}
                                         </Text>
                                     </MetadataListItem>
-                                    <MetadataListItem label="来源">
-                                        {appSourceLabel(entry.source)}
-                                    </MetadataListItem>
-                                    {entry.distributor && (
-                                        <MetadataListItem label="分发服务器">
-                                            <Text
-                                                style={{
-                                                    overflowWrap: "anywhere",
-                                                }}
-                                            >
-                                                {entry.distributor}
-                                            </Text>
-                                        </MetadataListItem>
-                                    )}
-                                    <MetadataListItem label="应用包大小">
-                                        <Text hasTabularNumbers>
-                                            {formatPackageSize(entry.size)}
-                                        </Text>
-                                    </MetadataListItem>
-                                    <MetadataListItem label="运行状态">
-                                        <HStack gap={1.5} vAlign="center">
-                                            <StatusDot
-                                                variant={statusMeta.dotVariant}
-                                                isPulsing={statusMeta.pulsing}
-                                                label={statusMeta.label}
-                                            />
-                                            <Text>{statusMeta.label}</Text>
-                                        </HStack>
-                                    </MetadataListItem>
-                                    {entry.pid > 0 && (
-                                        <MetadataListItem label="进程编号">
-                                            <Text hasTabularNumbers>
-                                                {entry.pid}
-                                            </Text>
-                                        </MetadataListItem>
-                                    )}
-                                </MetadataList>
-                            </VStack>
-                        </VStack>
+                                )}
+                            </MetadataList>
+                        </DetailGroup>
                     </VStack>
                 </LayoutContent>
             }

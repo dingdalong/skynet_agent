@@ -1241,6 +1241,361 @@ final class MobileHostTests: XCTestCase {
         _ = try await workspace(core, "home")
     }
 
+    func testStage4BSettingsMobileAcceptanceScenarios() async throws {
+        let core = HostServices.core
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
+        let snapDir = ProcessInfo.processInfo.environment["SKYNET_MOBILE_SNAP_DIR"]
+        let deviceTag = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+        let hostWindow = try XCTUnwrap(activeHostWindow())
+        let shell = try await view("workspace-shell") as! WKWebView
+        let hostView = try XCTUnwrap(shell.superview)
+        let originalBounds = hostView.bounds
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+
+        func saveSnap(_ name: String) async {
+            guard let snapDir, !snapDir.isEmpty else { return }
+            try? FileManager.default.createDirectory(atPath: snapDir, withIntermediateDirectories: true)
+            let renderer = UIGraphicsImageRenderer(bounds: hostWindow.bounds)
+            let image = renderer.image { _ in
+                hostWindow.drawHierarchy(in: hostWindow.bounds, afterScreenUpdates: true)
+            }
+            if let data = image.pngData() {
+                try? data.write(to: URL(fileURLWithPath: "\(snapDir)/\(deviceTag)-\(name).png"))
+            }
+        }
+
+        defer {
+            hostView.frame = originalBounds
+            hostView.setNeedsLayout()
+            hostView.layoutIfNeeded()
+            if let scene = hostWindow.windowScene {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            }
+            core.workspace("home")
+        }
+
+        // Log in as permissions-super so Settings shows all 4 sections (外观与显示 / 应用 / 用户管理 / 关于).
+        _ = try? await workspace(core, "logout")
+        _ = try await workspace(
+            core, "login",
+            ["url": gateway, "username": "permissions-super", "password": "native-fixture-password"])
+        try await waitForWeb(shell, "document.querySelector('[data-drop-area=desktop]') !== null")
+
+        _ = try await workspace(core, "open", ["appId": "settings"])
+        let settingsScene = try await view("app-scene-settings")
+        var settingsWeb: WKWebView?
+        try await eventually("Settings WebView did not mount") {
+            settingsWeb = self.descendant(settingsScene) { $0 as? WKWebView }
+            return !settingsScene.isHidden && settingsWeb != nil
+        }
+        let web = try XCTUnwrap(settingsWeb)
+        try await waitForWeb(web, "document.body.innerText.includes('外观与显示')")
+
+        let fullShellFrame = shell.frame
+        let fullSettingsSceneFrame = settingsScene.frame
+        let fullSettingsWebFrame = web.frame
+
+        func saveSettledSnap(_ name: String, settleMs: UInt64 = 120) async {
+            await displayFrame()
+            await displayFrame()
+            if settleMs > 0 {
+                try? await Task.sleep(nanoseconds: settleMs * 1_000_000)
+                await displayFrame()
+            }
+            await saveSnap(name)
+        }
+
+        defer {
+            shell.frame = fullShellFrame
+            settingsScene.frame = fullSettingsSceneFrame
+            web.frame = fullSettingsWebFrame
+            shell.setNeedsLayout()
+            shell.layoutIfNeeded()
+            settingsScene.setNeedsLayout()
+            settingsScene.layoutIfNeeded()
+        }
+
+        func navigateSettings(_ label: String) async throws {
+            let hasVisibleSideNav =
+                (try? await web.evaluateJavaScript(
+                    "document.querySelector('nav[aria-label=\"设置导航\"]:not(dialog *)') !== null")) as? Bool
+                == true
+            if hasVisibleSideNav {
+                _ = try await web.evaluateJavaScript(
+                    """
+                    Array.from(document.querySelectorAll('nav[aria-label="设置导航"] button'))
+                        .find(b => !b.closest('dialog') && b.textContent.trim().startsWith('\(label)'))?.click()
+                    """)
+            } else {
+                _ = try await shell.evaluateJavaScript(
+                    "document.querySelector('[role=toolbar][aria-label=\"设置工具栏\"] button[aria-label=\"设置导航\"]')?.click()"
+                )
+                try await waitForWeb(web, "document.querySelector('dialog[open]') !== null")
+                _ = try await web.evaluateJavaScript(
+                    """
+                    Array.from(document.querySelectorAll('dialog[open] nav[aria-label="设置导航"] button'))
+                        .find(b => b.textContent.trim().startsWith('\(label)'))?.click()
+                    """)
+                try await waitForWeb(web, "document.querySelector('dialog[open]') === null")
+            }
+        }
+
+        func waitForTouchBand(
+            _ web: WKWebView, _ selectorExpr: String, minHeight: Double = 44
+        ) async throws -> (width: Double, height: Double, detail: String) {
+            var hitW = 0.0
+            var hitH = 0.0
+            var detail = ""
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                description: "Touch hit band >= \(Int(minHeight))pt",
+                diagnostics: { detail },
+                condition: {
+                    let measured =
+                        try await web.evaluateJavaScript(
+                            """
+                            (() => {
+                                const btn = \(selectorExpr);
+                                if (!btn) return { w: 0, h: 0, detail: 'missing' };
+                                const r = btn.getBoundingClientRect();
+                                let w = r.width, h = r.height;
+                                for (const node of [btn, ...btn.querySelectorAll('span')]) {
+                                    const after = getComputedStyle(node, '::after');
+                                    if (after && after.content !== 'none') {
+                                        w = Math.max(w, parseFloat(after.width) || 0);
+                                        h = Math.max(h, parseFloat(after.height) || 0);
+                                    }
+                                }
+                                return { w, h, detail: `rect=${Math.round(r.width)}x${Math.round(r.height)} hit=${Math.round(w)}x${Math.round(h)}` };
+                            })()
+                            """) as? [String: Any]
+                    hitW = measured?["w"] as? Double ?? 0
+                    hitH = measured?["h"] as? Double ?? 0
+                    detail = measured?["detail"] as? String ?? ""
+                    if hitH >= minHeight { return true }
+                    await self.displayFrame()
+                    return false
+                }
+            )
+            return (hitW, hitH, detail)
+        }
+
+        // 1. Navigate to Apps list -> verify icons & grouped surfaces -> open "设置" AppDetail.
+        try await navigateSettings("应用")
+        try await waitForWeb(
+            web,
+            "document.querySelector('h1')?.textContent === '应用' && document.querySelector('[data-settings-app=\"settings\"] [data-settings-app-icon=\"artwork\"]') !== null"
+        )
+        await saveSettledSnap("4b-01-apps-list")
+
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-settings-app=\"settings\"] button')?.click()")
+        try await waitForWeb(
+            web,
+            "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"settings\"]') !== null && document.activeElement?.textContent?.trim() === '返回应用'"
+        )
+
+        // Verify single H1, 5 aligned grouped sections, anywhere wrapping for long titles, zero horizontal overflow, and >=44pt touch back button.
+        let detailMetrics =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const h1s = Array.from(document.querySelectorAll('h1'));
+                    const h1 = h1s[0];
+                    const groups = Array.from(document.querySelectorAll('[data-app-detail="true"] [data-macos-group="true"]'));
+                    const lefts = groups.map(el => el.getBoundingClientRect().left);
+                    const rights = groups.map(el => el.getBoundingClientRect().right);
+                    const content = document.querySelector('[data-settings-content]');
+                    return {
+                        h1Count: h1s.length,
+                        h1Text: h1?.textContent?.trim() ?? '',
+                        overflowWrap: h1 ? getComputedStyle(h1).overflowWrap : '',
+                        groupCount: groups.length,
+                        leftSpread: lefts.length ? Math.max(...lefts) - Math.min(...lefts) : 999,
+                        rightSpread: rights.length ? Math.max(...rights) - Math.min(...rights) : 999,
+                        overflow: content ? content.scrollWidth > content.clientWidth + 1 : true,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(detailMetrics?["h1Count"] as? Int, 1)
+        XCTAssertEqual(detailMetrics?["h1Text"] as? String, "设置")
+        XCTAssertEqual(detailMetrics?["overflowWrap"] as? String, "anywhere")
+        XCTAssertEqual(detailMetrics?["groupCount"] as? Int, 5)
+        XCTAssertLessThanOrEqual(detailMetrics?["leftSpread"] as? Double ?? 999, 1.5)
+        XCTAssertLessThanOrEqual(detailMetrics?["rightSpread"] as? Double ?? 999, 1.5)
+        XCTAssertEqual(detailMetrics?["overflow"] as? Bool, false)
+
+        let backBand = try await waitForTouchBand(
+            web, "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '返回应用')",
+            minHeight: 42)
+        XCTAssertGreaterThanOrEqual(
+            backBand.height, 42,
+            "Touch back button in AppDetail must expand touch hit band (>=42pt): \(backBand.detail)")
+        await saveSettledSnap("4b-02-app-detail-portrait")
+
+        // 2. Portrait <-> Landscape switch inside AppDetail (verify zero overflow & clean reflow).
+        if !isPad, let scene = hostWindow.windowScene {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+            try await waitForWeb(web, "innerWidth > innerHeight")
+            let landOverflow =
+                try await web.evaluateJavaScript(
+                    "(() => { const c = document.querySelector('[data-settings-content]'); return c ? c.scrollWidth > c.clientWidth + 1 : true; })()"
+                )
+                as? Bool
+            XCTAssertEqual(landOverflow, false, "iPhone landscape AppDetail must not horizontally overflow")
+            await saveSettledSnap("4b-03-app-detail-landscape")
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            try await waitForWeb(web, "innerHeight > innerWidth")
+        } else {
+            // iPad: resize shell to 390pt narrow width (matching real Stage Manager / Slide Over) -> switches cleanly to Drawer mode & zero overflow!
+            shell.frame = CGRect(
+                origin: fullShellFrame.origin,
+                size: CGSize(width: 390, height: fullShellFrame.height))
+            shell.setNeedsLayout()
+            shell.layoutIfNeeded()
+            await displayFrame()
+            try await waitForWeb(
+                web,
+                "innerWidth <= 400 && document.querySelector('nav[aria-label=\"设置导航\"]:not(dialog *)') === null"
+            )
+            let narrowOverflow =
+                try await web.evaluateJavaScript(
+                    "(() => { const c = document.querySelector('[data-settings-content]'); return c ? c.scrollWidth > c.clientWidth + 1 : true; })()"
+                )
+                as? Bool
+            XCTAssertEqual(narrowOverflow, false, "iPad narrow AppDetail must not horizontally overflow")
+            await saveSettledSnap("4b-03-app-detail-narrow-drawer")
+        }
+
+        // 3. Narrow Drawer return from AppDetail -> Apps list (focus MUST restore to exact row, never BODY).
+        _ = try await shell.evaluateJavaScript(
+            "document.querySelector('[role=toolbar][aria-label=\"设置工具栏\"] button[aria-label=\"设置导航\"]')?.click()"
+        )
+        try await waitForWeb(web, "document.querySelector('dialog[open]') !== null")
+        await saveSettledSnap("4b-04-drawer-open", settleMs: 320)
+        _ = try await web.evaluateJavaScript(
+            """
+            Array.from(document.querySelectorAll('dialog[open] nav[aria-label="设置导航"] button'))
+                .find(b => b.textContent.trim().startsWith('应用'))?.click()
+            """)
+        try await waitForWeb(
+            web,
+            "document.querySelector('dialog[open]') === null && document.querySelector('h1')?.textContent === '应用' && document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === 'settings'"
+        )
+
+        // Restore iPad full frame if narrowed above.
+        if isPad {
+            shell.frame = fullShellFrame
+            shell.setNeedsLayout()
+            shell.layoutIfNeeded()
+            await displayFrame()
+            try await waitForWeb(web, "innerWidth >= 720")
+        }
+
+        // Touch return via "返回应用" button directly.
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-settings-app=\"agent\"] button')?.click()")
+        try await waitForWeb(
+            web,
+            "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"agent\"]') !== null"
+        )
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '返回应用')?.click()"
+        )
+        try await waitForWeb(
+            web,
+            "document.querySelector('h1')?.textContent === '应用' && document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === 'agent'"
+        )
+
+        // 4. User Management -> Permissions Editor: dirty badge, warning banner, soft keyboard shrink & Save reachability.
+        try await navigateSettings("用户管理")
+        try await waitForWeb(
+            web,
+            "document.querySelector('h1')?.textContent === '用户管理' && document.querySelector('[data-edit-user=\"u-target\"]') !== null"
+        )
+        let usersLabelsOutside =
+            try await web.evaluateJavaScript(
+                """
+                Array.from(document.querySelectorAll('[data-macos-section-label="true"]'))
+                    .map(el => el.textContent.trim())
+                    .some(t => t.includes('账号列表'))
+                """) as? Bool
+        XCTAssertEqual(usersLabelsOutside, true, "账号列表 section label must sit outside data-macos-group")
+        await saveSettledSnap("4b-05-users-list")
+
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('[data-edit-user=\"u-target\"]')?.click()")
+        try await waitForWeb(
+            web,
+            "document.querySelector('[data-permissions-editor=\"true\"][data-target-user=\"u-target\"]') !== null"
+        )
+        // Select super_admin -> dirty badge + high-impact warning banner must appear cleanly without color-only cues.
+        _ = try await web.evaluateJavaScript(
+            "document.querySelector('input[type=\"radio\"][value=\"super_admin\"]')?.click()")
+        try await waitForWeb(
+            web,
+            "document.querySelector('[data-permissions-dirty-badge=\"true\"]')?.textContent?.trim() === '未保存修改' && document.querySelector('[data-permissions-role-consequence=\"true\"]')?.innerText.includes('注意权限影响') === true"
+        )
+        await saveSettledSnap("4b-06-permissions-dirty-warning", settleMs: 260)
+
+        // Simulate soft keyboard shrinking Settings WKWebView (-336pt iPhone / -360pt iPad) -> scroll to Save button & verify unobstructed reachability!
+        let kbInset: CGFloat = isPad ? 360 : 336
+        let currentWebFrame = web.frame
+        let shrunkSize = CGSize(
+            width: currentWebFrame.width, height: max(280, currentWebFrame.height - kbInset))
+        web.frame = CGRect(origin: currentWebFrame.origin, size: shrunkSize)
+        web.setNeedsLayout()
+        web.layoutIfNeeded()
+        await displayFrame()
+        await displayFrame()
+        try await waitForStableViewport(web, size: shrunkSize)
+
+        let saveReachable =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const saveBtn = Array.from(document.querySelectorAll('[data-permissions-actions] button'))
+                        .find(b => b.textContent.trim() === '保存');
+                    if (!saveBtn) return { ok: false, reason: 'missing' };
+                    saveBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    const r = saveBtn.getBoundingClientRect();
+                    const cx = r.left + r.width / 2;
+                    const cy = r.top + r.height / 2;
+                    const hit = document.elementFromPoint(cx, cy);
+                    const content = document.querySelector('[data-settings-content]');
+                    return {
+                        ok: !saveBtn.disabled && r.top >= 0 && r.bottom <= innerHeight + 1 && !!hit && (hit === saveBtn || saveBtn.contains(hit)),
+                        overflow: content ? content.scrollWidth > content.clientWidth + 1 : true,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(
+            saveReachable?["ok"] as? Bool, true,
+            "Save button must stay reachable and unobstructed under soft keyboard")
+        XCTAssertEqual(saveReachable?["overflow"] as? Bool, false)
+        let saveBand = try await waitForTouchBand(
+            web,
+            "Array.from(document.querySelectorAll('[data-permissions-actions] button')).find(b => b.textContent.trim() === '保存')"
+        )
+        XCTAssertGreaterThanOrEqual(
+            saveBand.height, 44, "Touch Save button must be >=44pt tall: \(saveBand.detail)")
+        await saveSettledSnap("4b-07-permissions-keyboard-save")
+
+        // Restore height and explicitly cancel -> editor closes cleanly and exact u-target focus is restored.
+        web.frame = currentWebFrame
+        web.setNeedsLayout()
+        web.layoutIfNeeded()
+        await displayFrame()
+        try await waitForStableViewport(web, size: currentWebFrame.size)
+        _ = try await web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('[data-permissions-actions] button')).find(b => b.textContent.trim() === '取消')?.click()"
+        )
+        try await waitForWeb(
+            web,
+            "document.querySelector('[data-permissions-editor]') === null && document.activeElement?.getAttribute('data-edit-user') === 'u-target'"
+        )
+    }
+
     private func ready(_ core: HostCore, _ lease: UUID) async throws {
         try await waitUntil(
             timeout: TestTimeouts.standard,

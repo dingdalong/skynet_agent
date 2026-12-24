@@ -2989,6 +2989,307 @@ final class WebViewTests: XCTestCase {
         XCTAssertEqual(preThresholdResult?["afterKeyboardCmd"] as? String, "open")
         XCTAssertEqual(preThresholdResult?["afterReleaseOutsideThenClickCmd"] as? String, "open")
     }
+
+    func testSettingsAppDetailLongListFocusAndDrawerReturn() async throws {
+        _ = NSApplication.shared
+        let native = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let client = native.deletingLastPathComponent()
+        let dataRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "skynet-settings-longlist-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dataRoot) }
+        let catalog = try AppCatalog(
+            root: dataRoot, builtins: client.appendingPathComponent("dist/builtins"))
+        let settingsEntry = try XCTUnwrap(catalog.entries["settings"])
+
+        final class LongListSettingsBridge: NSObject, WKScriptMessageHandler {
+            weak var web: WKWebView?
+            var reduceMotion = false
+            func makeSnapshot() -> [String: Any] {
+                var apps: [[String: Any]] = [
+                    [
+                        "id": "agent", "name": "Agent", "version": "1.13.10", "source": "builtin",
+                        "size": 2_516_582, "permissions": ["gateway", "user.identity"],
+                        "networkOrigins": [], "status": "running", "pid": 1001, "actions": [:],
+                    ],
+                    [
+                        "id": "app-center", "name": "应用中心", "version": "2.6.6", "source": "builtin",
+                        "size": 1_684_275, "permissions": ["gateway"],
+                        "networkOrigins": [], "status": "running", "pid": 1002, "actions": [:],
+                    ],
+                    [
+                        "id": "settings", "name": "设置", "version": "1.5.5", "source": "builtin",
+                        "size": 1_245_184, "permissions": ["host.preferences", "user.identity"],
+                        "networkOrigins": [], "status": "running", "pid": 1003,
+                        "actions": ["navigation.open": ["title": "打开设置分类"]],
+                    ],
+                ]
+                for idx in 1...37 {
+                    let padded = String(format: "%02d", idx)
+                    apps.append([
+                        "id": "ext-app-\(padded)",
+                        "name": "扩展工作流应用 \(padded)",
+                        "version": "1.0.\(idx)",
+                        "description": "用于验证长列表滚动位置、返回按钮与抽屉返回焦点的扩展应用 \(padded)。",
+                        "source": "catalog",
+                        "distributor": "apps.internal.skynet.dev",
+                        "size": 1_048_576 + idx * 4096,
+                        "permissions": ["gateway", "user.identity"],
+                        "networkOrigins": ["https://ext-\(padded).internal.skynet.dev"],
+                        "status": idx == 28 ? "failed" : "stopped",
+                        "error": idx == 28 ? "模拟连接中断" : "",
+                        "pid": 0,
+                        "actions": ["run.check": ["title": "执行检查"]],
+                    ])
+                }
+                return [
+                    "appId": "settings",
+                    "generation": 1,
+                    "revision": 2,
+                    "systemRole": "user",
+                    "user": [
+                        "userId": "u-long", "username": "long-list-user", "url": "http://127.0.0.1:18787",
+                    ],
+                    "preferences": [
+                        "appearance": "light",
+                        "wallpaper": "forest",
+                        "reduceMotion": reduceMotion,
+                        "glassIntensity": 35,
+                    ],
+                    "capabilities": [
+                        "platform": "macos",
+                        "splitView": true,
+                        "installApplications": true,
+                        "runtimeIsolation": "process",
+                    ],
+                    "state": ["section": "apps"],
+                    "apps": apps,
+                ]
+            }
+            func emit(_ payload: [String: Any]) {
+                guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                    let json = String(data: data, encoding: .utf8)
+                else { return }
+                web?.evaluateJavaScript(
+                    "window.dispatchEvent(new CustomEvent('skynet:message',{detail:\(json)}))")
+            }
+            func pushSnapshot() {
+                emit(["kind": "snapshot", "value": makeSnapshot()])
+            }
+            func userContentController(
+                _ controller: WKUserContentController, didReceive message: WKScriptMessage
+            ) {
+                guard let body = message.body as? [String: Any],
+                    let kind = body["kind"] as? String,
+                    let reqId = body["requestId"] as? String
+                else { return }
+                switch kind {
+                case "snapshot":
+                    emit(["kind": "reply", "requestId": reqId, "value": makeSnapshot()])
+                default:
+                    emit(["kind": "reply", "requestId": reqId, "value": [:]])
+                }
+            }
+        }
+
+        let bridge = LongListSettingsBridge()
+        let snapData = try JSONSerialization.data(withJSONObject: bridge.makeSnapshot())
+        let snapJSON = try XCTUnwrap(String(data: snapData, encoding: .utf8))
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.setURLSchemeHandler(AppAssets(entry: settingsEntry), forURLScheme: "skynet-app")
+        config.userContentController.add(bridge, name: "skynet")
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: """
+                    window.__skynetPresentationId = 'p-long-list';
+                    window.__skynetInitialSnapshot = \(snapJSON);
+                    window.__skynetTransport = {
+                        postMessage(payload) { window.webkit.messageHandlers.skynet.postMessage(payload); }
+                    };
+                    (() => {
+                        const root = document.documentElement;
+                        root.dataset.astryxTheme = 'neutral';
+                        root.dataset.theme = 'light';
+                        root.dataset.reduceMotion = 'false';
+                        root.dataset.reduceTransparency = 'false';
+                    })();
+                    """,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 756), configuration: config)
+        bridge.web = web
+        defer {
+            config.userContentController.removeScriptMessageHandler(forName: "skynet")
+            web.stopLoading()
+        }
+        web.load(URLRequest(url: URL(string: "skynet-app://settings/ui/index.html")!))
+
+        func waitJS(_ expr: String, description: String) async throws {
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                description: description,
+                diagnostics: {
+                    (try? await web.evaluateJavaScript(
+                        """
+                        JSON.stringify({
+                            h1: document.querySelector('h1')?.textContent ?? null,
+                            detail: document.querySelector('[data-app-detail]')?.getAttribute('data-app-detail-id') ?? null,
+                            dialogOpen: document.querySelector('dialog[open]') !== null,
+                            activeTag: document.activeElement?.tagName ?? null,
+                            activeText: document.activeElement?.textContent?.trim()?.slice(0, 40) ?? null,
+                            activeApp: document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp ?? null,
+                            scrollTop: document.querySelector('[data-settings-content]')?.parentElement?.scrollTop ?? -1
+                        })
+                        """
+                    )) as? String ?? ""
+                },
+                condition: {
+                    (try? await web.evaluateJavaScript(expr)) as? Bool == true
+                }
+            )
+        }
+
+        let targetAppId = "ext-app-28"
+        try await waitJS(
+            "document.querySelector('[data-settings-app=\"\(targetAppId)\"] button') !== null",
+            description: "40 apps list rendered"
+        )
+
+        // Scroll far down so scrollTop is meaningfully non-zero, then focus & activate target row via keyboard semantics.
+        let initialScroll =
+            try await web.evaluateJavaScript(
+                """
+                (() => {
+                    const row = document.querySelector('[data-settings-app="\(targetAppId)"]');
+                    const scroller = document.querySelector('[data-settings-content]')?.parentElement;
+                    row.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    const saved = scroller.scrollTop;
+                    const btn = row.querySelector('button');
+                    btn.focus({ preventScroll: true });
+                    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }));
+                    return saved;
+                })()
+                """) as? Double ?? 0
+        XCTAssertGreaterThan(
+            initialScroll, 500, "Expected non-zero long-list scrollTop before opening detail")
+
+        // Verify initial focus inside AppDetail lands on "返回应用" (not BODY).
+        try await waitJS(
+            "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"\(targetAppId)\"]') !== null && document.activeElement?.tagName === 'BUTTON' && document.activeElement?.textContent?.trim() === '返回应用'",
+            description: "AppDetail mounted with initial focus on 返回应用"
+        )
+
+        // Path 1: Return via focused "返回应用" button (keyboard activation) -> restores scrollTop + row focus.
+        _ = try await web.evaluateJavaScript(
+            "document.activeElement.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }))"
+        )
+        try await waitJS(
+            "document.querySelector('h1')?.textContent === '应用' && document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === '\(targetAppId)'",
+            description: "Path 1 (back button) restored exact row focus"
+        )
+        let scrollAfterBack =
+            try await web.evaluateJavaScript(
+                "document.querySelector('[data-settings-content]')?.parentElement?.scrollTop ?? -1")
+            as? Double ?? -1
+        XCTAssertEqual(scrollAfterBack, initialScroll, accuracy: 2.0)
+
+        // Subsequent keyboard action on focused row immediately re-opens exact same AppDetail!
+        _ = try await web.evaluateJavaScript(
+            "document.activeElement.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }))"
+        )
+        try await waitJS(
+            "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"\(targetAppId)\"]') !== null && document.activeElement?.textContent?.trim() === '返回应用'",
+            description: "Keyboard reactivation re-opened AppDetail"
+        )
+
+        // Path 2: Return via wide sidebar "应用" button -> restores scrollTop + row focus.
+        _ = try await web.evaluateJavaScript(
+            """
+            Array.from(document.querySelectorAll('nav[aria-label="设置导航"] button'))
+                .find(b => !b.closest('dialog') && b.textContent.includes('应用'))?.click()
+            """)
+        try await waitJS(
+            "document.querySelector('h1')?.textContent === '应用' && document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === '\(targetAppId)'",
+            description: "Path 2 (wide sidebar) restored exact row focus"
+        )
+        let scrollAfterSidebar =
+            try await web.evaluateJavaScript(
+                "document.querySelector('[data-settings-content]')?.parentElement?.scrollTop ?? -1")
+            as? Double ?? -1
+        XCTAssertEqual(scrollAfterSidebar, initialScroll, accuracy: 2.0)
+
+        // Path 3A & 3B: Narrow Drawer return at 375px (normal motion) and 420px (reduceMotion: true).
+        for (width, reduced) in [(CGFloat(375), false), (CGFloat(420), true)] {
+            bridge.reduceMotion = reduced
+            bridge.pushSnapshot()
+            web.setFrameSize(NSSize(width: width, height: 700))
+            try await waitJS(
+                "innerWidth === \(Int(width)) && document.documentElement.dataset.reduceMotion === '\(reduced ? "true" : "false")' && document.querySelector('nav[aria-label=\"设置导航\"]:not(dialog *)') === null",
+                description: "Resized to narrow \(Int(width))px (reduceMotion=\(reduced))"
+            )
+            let narrowScroll =
+                try await web.evaluateJavaScript(
+                    """
+                    (() => {
+                        const row = document.querySelector('[data-settings-app="\(targetAppId)"]');
+                        const scroller = document.querySelector('[data-settings-content]')?.parentElement;
+                        row.scrollIntoView({ block: 'center', behavior: 'instant' });
+                        const saved = scroller.scrollTop;
+                        row.querySelector('button').click();
+                        return saved;
+                    })()
+                    """) as? Double ?? 0
+            XCTAssertGreaterThan(narrowScroll, 500, "Expected non-zero narrow scrollTop at \(Int(width))px")
+            try await waitJS(
+                "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"\(targetAppId)\"]') !== null && document.activeElement?.textContent?.trim() === '返回应用'",
+                description: "Narrow AppDetail focused 返回应用 at \(Int(width))px"
+            )
+            // Open narrow SettingsDrawer via host toolbar event, then click "应用" inside the modal drawer.
+            _ = try await web.evaluateJavaScript(
+                "window.dispatchEvent(new CustomEvent('skynet:toolbar', {detail: {id: 'sidebar', presentationId: 'p-long-list'}}));"
+            )
+            try await waitJS(
+                "document.querySelector('dialog[open]') !== null",
+                description: "Narrow SettingsDrawer opened at \(Int(width))px"
+            )
+            _ = try await web.evaluateJavaScript(
+                """
+                Array.from(document.querySelectorAll('dialog[open] nav[aria-label="设置导航"] button'))
+                    .find(b => b.textContent.includes('应用'))?.click()
+                """)
+            // Wait for Drawer native modal close + focus restoration to exact list row (never BODY).
+            try await waitJS(
+                "document.querySelector('dialog[open]') === null && document.querySelector('h1')?.textContent === '应用' && document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === '\(targetAppId)'",
+                description:
+                    "Path 3 (narrow Drawer \(Int(width))px reduceMotion=\(reduced)) restored exact row focus after modal close"
+            )
+            let restoredNarrowScroll =
+                try await web.evaluateJavaScript(
+                    "document.querySelector('[data-settings-content]')?.parentElement?.scrollTop ?? -1")
+                as? Double
+                ?? -1
+            XCTAssertEqual(restoredNarrowScroll, narrowScroll, accuracy: 2.0)
+
+            // Verify immediate keyboard follow-up works on the restored row button.
+            _ = try await web.evaluateJavaScript(
+                "document.activeElement.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }))"
+            )
+            try await waitJS(
+                "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"\(targetAppId)\"]') !== null && document.activeElement?.textContent?.trim() === '返回应用'",
+                description: "Subsequent keyboard activation worked after Drawer return at \(Int(width))px"
+            )
+            // Return cleanly to list for next iteration.
+            _ = try await web.evaluateJavaScript("document.activeElement.click()")
+            try await waitJS(
+                "document.querySelector('h1')?.textContent === '应用'",
+                description: "Returned to list after keyboard verification at \(Int(width))px"
+            )
+        }
+    }
 }
 
 @MainActor

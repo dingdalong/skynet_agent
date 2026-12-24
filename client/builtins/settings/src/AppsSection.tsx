@@ -1,10 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-    Avatar,
     Badge,
     Banner,
     Button,
-    Center,
     EmptyState,
     Heading,
     HStack,
@@ -19,75 +17,19 @@ import {
     ToggleButtonGroup,
     VStack,
 } from "@astryxdesign/core";
-import { ChevronRightIcon, CubeIcon } from "@heroicons/react/24/outline";
+import { ChevronRightIcon } from "@heroicons/react/24/outline";
 import {
     appSourceLabel,
     formatReleaseVersion,
     type AppSummary,
 } from "@skynet/contracts";
-import { builtinAppArtworkSrc } from "../../../packages/tokens/artwork";
 import { AppDetail } from "./AppDetail";
+import { SettingsAppIcon } from "./SettingsAppIcon";
 import {
     filterSettingsApps,
     groupApps,
     type SettingsAppFilter,
 } from "./presentation";
-
-export function SettingsAppIcon({
-    app,
-    size = 32,
-}: {
-    app: Pick<AppSummary, "id" | "name" | "source">;
-    size?: 32 | 48;
-}) {
-    const artworkSrc = builtinAppArtworkSrc({
-        id: app.id,
-        source: app.source,
-    });
-    if (artworkSrc) {
-        return (
-            <HStack
-                as="span"
-                width={size}
-                height={size}
-                align="center"
-                justify="center"
-                aria-hidden="true"
-                data-settings-app-icon="artwork"
-                data-settings-app-icon-id={app.id}
-            >
-                <Avatar
-                    src={artworkSrc}
-                    name={app.name}
-                    alt=""
-                    size={size}
-                    shape="square"
-                    tooltip={false}
-                />
-            </HStack>
-        );
-    }
-    return (
-        <HStack
-            as="span"
-            width={size}
-            height={size}
-            align="center"
-            justify="center"
-            aria-hidden="true"
-            data-settings-app-icon="fallback"
-            data-settings-app-icon-id={app.id}
-        >
-            <Center axis="both" width="100%" height="100%">
-                <Icon
-                    icon={CubeIcon}
-                    size={size >= 48 ? "md" : "sm"}
-                    color="secondary"
-                />
-            </Center>
-        </HStack>
-    );
-}
 
 export function AppsSection({
     apps,
@@ -132,16 +74,31 @@ export function AppsSection({
     useLayoutEffect(() => {
         if (entry || !pendingReturnIdRef.current) return;
         const returnId = pendingReturnIdRef.current;
-        pendingReturnIdRef.current = null;
         if (listScrollRef.current) {
             listScrollRef.current.scrollTop = savedScrollRef.current;
         }
-        const scope = listScrollRef.current ?? document;
-        const row = Array.from(
-            scope.querySelectorAll<HTMLElement>("[data-settings-app]"),
-        ).find((el) => el.dataset.settingsApp === returnId);
-        const button = row?.querySelector<HTMLElement>("button");
-        button?.focus({ preventScroll: true });
+        const focusReturnRow = () => {
+            if (pendingReturnIdRef.current !== returnId) return;
+            pendingReturnIdRef.current = null;
+            const scope = listScrollRef.current ?? document;
+            const row = Array.from(
+                scope.querySelectorAll<HTMLElement>("[data-settings-app]"),
+            ).find((el) => el.dataset.settingsApp === returnId);
+            row?.querySelector<HTMLElement>("button")?.focus({
+                preventScroll: true,
+            });
+        };
+        const modalDialog =
+            document.querySelector<HTMLDialogElement>("dialog[open]");
+        if (modalDialog) {
+            modalDialog.addEventListener("close", focusReturnRow, {
+                once: true,
+            });
+            return () => {
+                modalDialog.removeEventListener("close", focusReturnRow);
+            };
+        }
+        focusReturnRow();
     }, [entry]);
 
     const visibleApps = useMemo(

@@ -540,6 +540,13 @@ describe("settings presentation helpers", () => {
             ),
             "utf8",
         );
+        const settingsAppIcon = readFileSync(
+            new URL(
+                "../builtins/settings/src/SettingsAppIcon.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
         const appsSection = readFileSync(
             new URL(
                 "../builtins/settings/src/AppsSection.tsx",
@@ -565,8 +572,12 @@ describe("settings presentation helpers", () => {
         expect(appearanceSection).toContain('from "@skynet/ui/s1"');
         expect(appearanceSection).toContain("<LiquidGlassRegion");
         expect(appearanceSection).toContain("<LiquidGlass");
-        expect(appsSection).toContain("builtinAppArtworkSrc");
+        expect(settingsAppIcon).toContain("builtinAppArtworkSrc");
+        expect(appsSection).toContain('from "./SettingsAppIcon"');
         expect(appsSection).toContain('label="运行异常"');
+        expect(appsSection).toContain('addEventListener("close"');
+        expect(appDetail).toContain('from "./SettingsAppIcon"');
+        expect(appDetail).not.toContain('from "./AppsSection"');
         expect(appDetail).toContain('data-app-detail="true"');
         expect(appDetail).toContain('data-macos-group="true"');
         expect(appDetail).toContain('data-macos-section-label="true"');

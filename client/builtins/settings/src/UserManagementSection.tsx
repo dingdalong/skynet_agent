@@ -167,8 +167,22 @@ export function UserManagementSection({
         }
         const targetId = pendingReturnUserIdRef.current;
         if (!targetId) return;
-        pendingReturnUserIdRef.current = null;
-        rowButtonRefs.current.get(targetId)?.focus({ preventScroll: true });
+        const focusReturnRow = () => {
+            if (pendingReturnUserIdRef.current !== targetId) return;
+            pendingReturnUserIdRef.current = null;
+            rowButtonRefs.current.get(targetId)?.focus({ preventScroll: true });
+        };
+        const modalDialog =
+            document.querySelector<HTMLDialogElement>("dialog[open]");
+        if (modalDialog) {
+            modalDialog.addEventListener("close", focusReturnRow, {
+                once: true,
+            });
+            return () => {
+                modalDialog.removeEventListener("close", focusReturnRow);
+            };
+        }
+        focusReturnRow();
     }, [editingAccount, page]);
 
     const applications = useMemo(
