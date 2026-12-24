@@ -2,13 +2,16 @@ import {
     useEffect,
     useLayoutEffect,
     useMemo,
+    useRef,
     useState,
     useSyncExternalStore,
+    type ReactNode,
 } from "react";
 import {
     Button,
     Center,
     EmptyState,
+    HStack,
     LayerProvider,
     Spinner,
     Theme,
@@ -21,15 +24,18 @@ import { neutralTheme } from "@astryxdesign/theme-neutral/built";
 import { createHostStore } from "../../../packages/host-bridge/src";
 import {
     collectShellOverlays,
+    collectShellToolbarGeometry,
     OVERLAY_SELECTOR,
+    SHELL_TITLEBAR_SELECTOR,
 } from "../../../packages/workspace/src/overlays";
 import { applyDocumentGlassIntensity } from "../../../packages/ui/src/glassMaterial";
 import { Workspace } from "../../../packages/workspace/src/Workspace";
 import { Login, type GatewayInput } from "./Login";
-import type {
-    HostSnapshot,
-    PaneToolbar,
-    WorkspaceHostMessage,
+import {
+    DEFAULT_GLASS_INTENSITY,
+    type HostSnapshot,
+    type PaneToolbar,
+    type WorkspaceHostMessage,
 } from "@skynet/contracts";
 import { tokens, hostTheme } from "@skynet/tokens";
 import { installNativeInteraction } from "../../../packages/tokens/native-interaction";
@@ -213,10 +219,23 @@ export function WorkspaceShell({
             );
         };
     }, []);
+    const activeUserId = snapshot?.user?.userId ?? null;
+    const prevUserIdRef = useRef<string | null>(null);
     useLayoutEffect(() => {
-        if (!snapshot) return;
-        applyDocumentGlassIntensity(snapshot.preferences.glassIntensity, true);
-    }, [snapshot?.preferences.glassIntensity]);
+        const previous = prevUserIdRef.current;
+        prevUserIdRef.current = activeUserId;
+        if (previous !== null && previous !== activeUserId) {
+            setErrors({});
+            setToolbars({});
+            setPreviews({});
+        }
+    }, [activeUserId]);
+    const effectiveGlassIntensity = snapshot?.user
+        ? snapshot.preferences.glassIntensity
+        : DEFAULT_GLASS_INTENSITY;
+    useLayoutEffect(() => {
+        applyDocumentGlassIntensity(effectiveGlassIntensity, true);
+    }, [effectiveGlassIntensity]);
     useLayoutEffect(() => {
         if (!snapshot) return;
         const preferences = snapshot.preferences;
@@ -251,13 +270,9 @@ export function WorkspaceShell({
                 ? tokens.wallpapers[preferences.wallpaper][mode]
                 : [background];
             syncThemeColorMeta(chrome[0]);
-            const rects = (selector: string) =>
-                Array.from(document.querySelectorAll(selector), (element) =>
-                    element.getBoundingClientRect(),
-                )
-                    .filter((rect) => rect.width > 0 && rect.height > 0)
-                    .map((rect) => rect.toJSON());
             const { overlays, modal } = collectShellOverlays(document);
+            const { titlebars, buttons } =
+                collectShellToolbarGeometry(document);
             void post({
                 kind: "layout",
                 frames,
@@ -267,13 +282,11 @@ export function WorkspaceShell({
                 lightStatus: dark,
                 overlays,
                 modal,
-                titlebars: rects('[role="toolbar"]:not([aria-label="Dock"])'),
-                buttons: rects(
-                    '[role="toolbar"] :is(button, a, input, [role="button"])',
-                ),
+                titlebars,
+                buttons,
             }).catch(report);
         };
-        const RELEVANT_TARGET_SELECTOR = `${OVERLAY_SELECTOR}, [data-app-slot], [data-toast-id], [role="toolbar"]`;
+        const RELEVANT_TARGET_SELECTOR = `${OVERLAY_SELECTOR}, [data-app-slot], [data-toast-id], ${SHELL_TITLEBAR_SELECTOR}`;
         const IGNORED_SUBTREE_SELECTOR =
             "[data-web-surfaces], [data-launcher], [data-overview-card], [data-drag-preview]";
         let syncFrame = 0;
@@ -440,7 +453,7 @@ export function WorkspaceShell({
                         />
                     ) : !snapshot.user &&
                       snapshot.auth?.status === "test_expired" ? (
-                        <Center height="100dvh" padding={6}>
+                        <ShellStatusContainer>
                             <EmptyState
                                 title="测试会话已失效"
                                 description={
@@ -448,11 +461,11 @@ export function WorkspaceShell({
                                     "请回应用中心重新打开测试版。"
                                 }
                             />
-                        </Center>
+                        </ShellStatusContainer>
                     ) : !snapshot.user &&
                       snapshot.auth?.status === "retry" &&
                       snapshot.auth.testSubdomain ? (
-                        <Center height="100dvh" padding={6}>
+                        <ShellStatusContainer>
                             <VStack gap={4} hAlign="center">
                                 <EmptyState
                                     title="暂时无法连接测试会话"
@@ -469,7 +482,7 @@ export function WorkspaceShell({
                                     }
                                 />
                             </VStack>
-                        </Center>
+                        </ShellStatusContainer>
                     ) : !snapshot.user ? (
                         <Login
                             gateway={gateway}
@@ -509,6 +522,7 @@ export function WorkspaceShell({
                         <ShellFrame label="正在载入测试版应用…" />
                     ) : (
                         <Workspace
+                            key={snapshot.user.userId}
                             snapshot={snapshot}
                             errors={errors}
                             toolbars={toolbars}
@@ -540,14 +554,57 @@ export function WorkspaceShell({
         </Theme>
     );
 }
+function ShellStatusContainer({ children }: { children: ReactNode }) {
+    return (
+        <VStack
+            as="main"
+            height="100dvh"
+            width="100%"
+            style={{
+                backgroundColor: "var(--color-background-body)",
+                minHeight: 0,
+            }}
+        >
+            <HStack data-window-drag-region="true" aria-hidden="true" />
+            <Center
+                axis="both"
+                width="100%"
+                padding={6}
+                style={{
+                    flex: 1,
+                    minHeight: 0,
+                    paddingTop: 0,
+                    paddingBottom:
+                        "max(var(--spacing-6), var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
+                    paddingInlineStart:
+                        "max(var(--spacing-6), var(--safe-area-left, env(safe-area-inset-left, 0px)))",
+                    paddingInlineEnd:
+                        "max(var(--spacing-6), var(--safe-area-right, env(safe-area-inset-right, 0px)))",
+                }}
+            >
+                {children}
+            </Center>
+        </VStack>
+    );
+}
+
 export function ShellFrame({
     label = "正在载入工作区",
+    standalone = false,
 }: {
     label?: string;
+    standalone?: boolean;
 } = {}) {
-    return (
-        <Center height="100dvh">
+    const content = (
+        <ShellStatusContainer>
             <Spinner label={label} />
-        </Center>
+        </ShellStatusContainer>
+    );
+    return standalone ? (
+        <Theme theme={neutralTheme} mode="system">
+            {content}
+        </Theme>
+    ) : (
+        content
     );
 }

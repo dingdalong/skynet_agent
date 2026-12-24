@@ -3,6 +3,57 @@ import type { OverlayInput, WorkspaceLayout } from "@skynet/contracts";
 export const OVERLAY_SELECTOR =
     'dialog[open], [role="menu"], [role="tooltip"], [role="dialog"][popover], [data-toast-id], [data-workspace-overlay]';
 
+export const SHELL_TITLEBAR_SELECTOR =
+    '[role="toolbar"]:not([aria-label="Dock"]), [data-window-drag-region="true"]';
+
+export const SHELL_TOOLBAR_BUTTON_SELECTOR =
+    '[role="toolbar"]:not([aria-label="Dock"]) :is(button, a, input, [role="button"])';
+
+function isVisibleToolbarElement(doc: Document, element: Element): boolean {
+    if (element.closest('[inert], [aria-hidden="true"]')) return false;
+    const style = doc.defaultView?.getComputedStyle(element);
+    if (
+        style &&
+        (style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.pointerEvents === "none")
+    ) {
+        return false;
+    }
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+}
+
+export function collectShellToolbarGeometry(doc: Document): {
+    titlebars: WorkspaceLayout["titlebars"];
+    buttons: WorkspaceLayout["buttons"];
+} {
+    const titlebars = Array.from(doc.querySelectorAll(SHELL_TITLEBAR_SELECTOR))
+        .filter((element) => {
+            if (element.matches('[data-window-drag-region="true"]')) {
+                const style = doc.defaultView?.getComputedStyle(element);
+                if (
+                    style &&
+                    (style.display === "none" || style.visibility === "hidden")
+                ) {
+                    return false;
+                }
+                const rect = element.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            }
+            return isVisibleToolbarElement(doc, element);
+        })
+        .map((element) => element.getBoundingClientRect().toJSON());
+
+    const buttons = Array.from(
+        doc.querySelectorAll(SHELL_TOOLBAR_BUTTON_SELECTOR),
+    )
+        .filter((element) => isVisibleToolbarElement(doc, element))
+        .map((element) => element.getBoundingClientRect().toJSON());
+
+    return { titlebars, buttons };
+}
+
 function isPopoverOpen(element: HTMLElement): boolean {
     if (!element.hasAttribute("popover")) return true;
     try {

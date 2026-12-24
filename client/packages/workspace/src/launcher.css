@@ -477,6 +477,7 @@ dialog[data-command-palette]::backdrop {
 }
 
 [data-toolbar-capsule="start"],
+[data-toolbar-capsule="end"],
 [data-pane-toolbar] .astryx-overflow-list {
     box-sizing: border-box;
     min-height: var(--size-element-md);
@@ -507,9 +508,89 @@ dialog[data-command-palette]::backdrop {
 
 [data-toolbar-capsule="start"] .astryx-icon-button,
 [data-toolbar-capsule="start"] .astryx-button,
+[data-toolbar-capsule="end"] .astryx-icon-button,
+[data-toolbar-capsule="end"] .astryx-button,
 [data-pane-toolbar] .astryx-overflow-list .astryx-icon-button,
 [data-pane-toolbar] .astryx-overflow-list .astryx-button {
     border-radius: var(--radius-full);
+}
+
+/* Stage 4A: macOS 27 Host Window Drag Region, Login Card, Overview & Split Overlays */
+[data-window-drag-region="true"] {
+    width: 100%;
+    flex-shrink: 0;
+    height: max(
+        var(--spacing-6),
+        var(--window-controls-height, 0px),
+        var(--safe-area-top, env(safe-area-inset-top, 0px))
+    );
+}
+
+:root[data-platform="macos"] [data-window-drag-region="true"] {
+    height: max(2.375rem, var(--window-controls-height, 0px));
+}
+
+[data-macos-login-card="true"] {
+    border-radius: calc(var(--radius-container) + var(--spacing-1-5));
+    box-shadow:
+        0 0 0 0.5px
+            light-dark(
+                color-mix(in oklab, var(--color-on-light) 10%, transparent),
+                color-mix(in oklab, var(--color-on-dark) 16%, transparent)
+            ),
+        var(--shadow-low);
+}
+
+[data-overview-card] .astryx-card {
+    border-radius: calc(var(--radius-container) + var(--spacing-1));
+    overflow: hidden;
+    box-shadow:
+        0 0 0 0.5px
+            light-dark(
+                color-mix(in oklab, var(--color-on-light) 10%, transparent),
+                color-mix(in oklab, var(--color-on-dark) 18%, transparent)
+            ),
+        var(--shadow-med);
+}
+
+[data-overview-header] {
+    box-shadow: inset 0 -1px 0 0
+        color-mix(in oklab, var(--color-border) 62%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    [data-overview-close] {
+        opacity: 0.56;
+        transition: opacity var(--duration-fast, 120ms) ease;
+    }
+
+    [data-overview-card]:hover [data-overview-close],
+    [data-overview-card]:focus-within [data-overview-close],
+    [data-overview-close]:hover,
+    [data-overview-close]:focus-visible {
+        opacity: 1;
+    }
+}
+
+[data-workspace-overlay="split-preview"] {
+    border-radius: var(--radius-full);
+    box-shadow:
+        0 0 0 0.5px
+            light-dark(
+                color-mix(in oklab, var(--color-on-light) 12%, transparent),
+                color-mix(in oklab, var(--color-on-dark) 18%, transparent)
+            ),
+        var(--shadow-med);
+}
+
+[data-workspace-overlay="placement-preview"] {
+    border-radius: calc(var(--radius-container) + var(--spacing-1));
+    background-color: light-dark(
+        color-mix(in oklab, var(--color-info) 14%, transparent),
+        color-mix(in oklab, var(--color-info) 22%, transparent)
+    );
+    border: 1.5px solid color-mix(in oklab, var(--color-info) 68%, transparent);
+    box-shadow: var(--shadow-med);
 }
 
 /* Spotlight-style CommandPalette: elevated rounded frosted modal, clean search input & pill highlight */
@@ -583,6 +664,31 @@ dialog[data-command-palette]
             saturate(1.5);
         backdrop-filter: blur(var(--skynet-menu-blur, 36px)) saturate(1.5);
     }
+
+    [data-workspace-overlay="split-preview"] {
+        background-color: light-dark(
+            color-mix(
+                in oklab,
+                var(--color-background-surface)
+                    var(--skynet-palette-alpha-light, 88%),
+                transparent
+            ),
+            color-mix(
+                in oklab,
+                var(--color-background-surface)
+                    var(--skynet-palette-alpha-dark, 84%),
+                transparent
+            )
+        );
+        -webkit-backdrop-filter: blur(var(--skynet-pill-blur, 28px))
+            saturate(1.4);
+        backdrop-filter: blur(var(--skynet-pill-blur, 28px)) saturate(1.4);
+    }
+
+    [data-workspace-overlay="placement-preview"] {
+        -webkit-backdrop-filter: blur(12px) saturate(1.25);
+        backdrop-filter: blur(12px) saturate(1.25);
+    }
 }
 
 :root[data-reduce-transparency="true"] .skynet-overview-scrim {
@@ -591,15 +697,39 @@ dialog[data-command-palette]
     backdrop-filter: none;
 }
 
-:root[data-reduce-transparency="true"] dialog[data-command-palette] {
+:root[data-reduce-transparency="true"] dialog[data-command-palette],
+:root[data-reduce-transparency="true"]
+    [data-workspace-overlay="split-preview"] {
     background-color: var(--color-background-popover);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
 }
 
+:root[data-reduce-transparency="true"]
+    [data-workspace-overlay="placement-preview"] {
+    background-color: color-mix(
+        in oklab,
+        var(--color-background-surface) 88%,
+        var(--color-info)
+    );
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
 @media (prefers-reduced-transparency: reduce) {
-    dialog[data-command-palette] {
+    dialog[data-command-palette],
+    [data-workspace-overlay="split-preview"] {
         background-color: var(--color-background-popover);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    [data-workspace-overlay="placement-preview"] {
+        background-color: color-mix(
+            in oklab,
+            var(--color-background-surface) 88%,
+            var(--color-info)
+        );
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
     }
@@ -612,17 +742,45 @@ dialog[data-command-palette]
     }
 
     [data-toolbar-capsule="start"],
+    [data-toolbar-capsule="end"],
     [data-pane-toolbar] .astryx-overflow-list {
         box-shadow: inset 0 0 0 1px
             var(--color-border-emphasized, var(--color-border));
     }
 
+    [data-macos-login-card="true"],
+    [data-overview-card] .astryx-card {
+        box-shadow:
+            0 0 0 1px var(--color-border-emphasized, var(--color-border)),
+            var(--shadow-med);
+    }
+
+    [data-overview-close] {
+        opacity: 1;
+    }
+
     dialog[data-command-palette],
-    :root[data-reduce-transparency="true"] dialog[data-command-palette] {
+    :root[data-reduce-transparency="true"] dialog[data-command-palette],
+    [data-workspace-overlay="split-preview"],
+    :root[data-reduce-transparency="true"]
+        [data-workspace-overlay="split-preview"] {
         background-color: var(--color-background-popover);
         box-shadow:
             0 0 0 1.5px var(--color-border-emphasized, var(--color-border)),
             var(--shadow-high);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    [data-workspace-overlay="placement-preview"],
+    :root[data-reduce-transparency="true"]
+        [data-workspace-overlay="placement-preview"] {
+        background-color: color-mix(
+            in oklab,
+            var(--color-background-surface) 82%,
+            var(--color-info)
+        );
+        border: 2px solid var(--color-info);
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
     }

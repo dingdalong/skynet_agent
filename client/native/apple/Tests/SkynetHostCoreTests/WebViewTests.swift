@@ -711,6 +711,7 @@ final class WebViewTests: XCTestCase {
                                 window.__snapshot = {
                                     ...window.__snapshot,
                                     user: {userId:'u1', username: message.input.username, url: message.input.url},
+                                    preferences: {...window.__snapshot.preferences, glassIntensity: 90},
                                 };
                             } else if (message.name === 'logout') {
                                 window.__snapshot = {...window.__snapshot, user: null};
@@ -789,8 +790,27 @@ final class WebViewTests: XCTestCase {
 
         // 1. First-run registration and the initialized Gateway login.
         try await until(
-            "document.documentElement.dataset.reduceMotion === 'true' && document.documentElement.hasAttribute('data-astryx-reduced-motion') && document.querySelectorAll('meta[name=\"theme-color\"]').length === 1",
-            message: "Reduced motion Astryx mark and dynamic theme-color synced on mount")
+            """
+            document.documentElement.dataset.reduceMotion === 'true'
+                && document.documentElement.hasAttribute('data-astryx-reduced-motion')
+                && document.documentElement.dataset.glassIntensity === '35'
+                && document.querySelectorAll('meta[name="theme-color"]').length === 1
+            """,
+            message:
+                "Reduced motion mark, default unauthenticated glassIntensity=35, and theme-color synced on mount"
+        )
+        try await until(
+            """
+            (() => {
+                const last = window.__layouts.at(-1);
+                return Boolean(
+                    last &&
+                    last.titlebars?.some(r => r.y <= 1 && r.height >= 37 && r.width >= 1000) &&
+                    (last.buttons?.length ?? 0) === 0
+                );
+            })()
+            """,
+            message: "Login screen exposes a draggable macOS top region with zero blocking buttons")
         try await until(
             """
             (() => {
@@ -881,8 +901,8 @@ final class WebViewTests: XCTestCase {
         _ = try await web.evaluateJavaScript("window.__fill('#gateway-password', 'native-fixture-password')")
         _ = try await web.evaluateJavaScript("document.querySelector('button[type=submit]').click()")
         try await until(
-            "document.querySelector('[data-drop-area=desktop]') !== null",
-            message: "Desktop rendered after login")
+            "document.querySelector('[data-drop-area=desktop]') !== null && document.documentElement.dataset.glassIntensity === '90'",
+            message: "Desktop rendered after login with account glassIntensity=90")
         func toolbarRect(_ selector: String = "[role=toolbar]") async throws -> [Double] {
             let values =
                 try await web.evaluateJavaScript(
@@ -969,6 +989,31 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('[data-pane-id=agent]').dataset.paneActive === 'true' && document.querySelector('[data-pane-id=settings]').dataset.paneActive === 'false'",
             message: "Clicking inactive split pane switched active indicator via restore")
 
+        // Hidden OverflowList measurement clones inside PanelToolbar must never leak into
+        // layout.buttons (eliminates the ~38px non-draggable strip).
+        try await until(
+            """
+            (() => {
+                const last = window.__layouts.at(-1);
+                const hiddenClones = Array.from(
+                    document.querySelectorAll('[role=toolbar]:not([aria-label="Dock"]) :is([inert], [aria-hidden="true"]) :is(button, a, input, [role="button"])')
+                ).map(el => el.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0);
+                const visibleBtns = Array.from(
+                    document.querySelectorAll('[role=toolbar]:not([aria-label="Dock"]) :is(button, a, input, [role="button"])')
+                ).filter(el => !el.closest('[inert], [aria-hidden="true"]') && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+                if (!last || hiddenClones.length === 0 || visibleBtns.length === 0) return false;
+                if (last.buttons.length !== visibleBtns.length) return false;
+                return hiddenClones.every(clone =>
+                    !last.buttons.some(btn =>
+                        Math.abs(btn.x - clone.x) < 1 && Math.abs(btn.y - clone.y) < 1 && Math.abs(btn.width - clone.width) < 1
+                    )
+                );
+            })()
+            """,
+            message:
+                "Hidden OverflowList measurement buttons are excluded from reported layout.buttons in WKWebView"
+        )
+
         // Hovering a toolbar icon reports a pass-through (`input: "none"`) tooltip overlay so native child WKWebViews never occlude it or lose clicks underneath.
         _ = try await web.evaluateJavaScript(
             """
@@ -1014,8 +1059,8 @@ final class WebViewTests: XCTestCase {
             window.dispatchEvent(new CustomEvent('workspace:snapshot', {detail: window.__snapshot}));
             """)
         try await until(
-            "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '取消分屏')",
-            message: "Empty split toolbar rendered cancel button")
+            "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '取消分屏') && document.querySelector('[role=toolbar][aria-label=\"分屏选择工具栏\"] [data-toolbar-capsule=\"end\"] button') !== null",
+            message: "Empty split toolbar rendered cancel button inside end capsule")
         let splitAppToolbar = try await toolbarRect("[role=toolbar][aria-label=\"Agent工具栏\"]")
         let splitEmptyToolbar = try await toolbarRect("[role=toolbar][aria-label=\"分屏选择工具栏\"]")
         XCTAssertEqual(
@@ -1181,9 +1226,15 @@ final class WebViewTests: XCTestCase {
             "Array.from(document.querySelectorAll('dialog[open] button')).find(b => b.textContent.trim() === '退出登录').click()"
         )
         try await until(
-            "document.querySelector('#gateway-url') !== null && document.body.innerText.includes('连续 7 天未使用，或登录满 30 天后，再次连接需重新登录') && document.documentElement.scrollWidth <= 390",
+            """
+            document.querySelector('#gateway-url') !== null
+                && document.documentElement.dataset.glassIntensity === '35'
+                && document.body.innerText.includes('连续 7 天未使用，或登录满 30 天后，再次连接需重新登录')
+                && document.documentElement.scrollWidth <= 390
+            """,
             message:
-                "Confirmed logout returned to login with updated remember-me copy and no overflow at 390px")
+                "Confirmed logout returned to login, reset glassIntensity to 35, and had no overflow at 390px"
+        )
     }
 
     func testPackagedAgentChatDraftReloadAndNarrowLayout() async throws {

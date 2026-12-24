@@ -48,7 +48,7 @@ function run() {
     function obtain() {
         if (active) return;
         active = true;
-        root.render(<ShellFrame />);
+        root.render(<ShellFrame standalone />);
         void navigator.locks
             .request(
                 "skynet-agent-host",

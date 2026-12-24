@@ -58,7 +58,13 @@ export function HostUnavailable({
                             "max(var(--spacing-4), env(safe-area-inset-right, 0px))",
                     }}
                 >
-                    <Card padding={5} width="100%" style={{ maxWidth: 420 }}>
+                    <Card
+                        data-macos-login-card="true"
+                        padding={5}
+                        width="100%"
+                        elevation="low"
+                        style={{ maxWidth: 420 }}
+                    >
                         <VStack gap={4}>
                             <Heading level={1}>{label.title}</Heading>
                             <Text>{label.body}</Text>

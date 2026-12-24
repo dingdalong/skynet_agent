@@ -65,7 +65,12 @@ import {
     validateLoginInput,
     validateUsername,
 } from "../packages/workspace/src/presentation";
-import { collectShellOverlays } from "../packages/workspace/src/overlays";
+import {
+    collectShellOverlays,
+    collectShellToolbarGeometry,
+    SHELL_TITLEBAR_SELECTOR,
+    SHELL_TOOLBAR_BUTTON_SELECTOR,
+} from "../packages/workspace/src/overlays";
 
 const split: Workspace = {
     mode: "apps",
@@ -754,6 +759,105 @@ describe("workspace presentation", () => {
             height: 40,
             input: "area",
         });
+    });
+
+    it("excludes hidden OverflowList measurement clones from toolbar button rects while keeping draggable titlebars and login drag strips", () => {
+        const makeEl = ({
+            rect,
+            matches = [],
+            closest = [],
+            style = {},
+        }: {
+            rect: { x: number; y: number; width: number; height: number };
+            matches?: string[];
+            closest?: string[];
+            style?: Partial<CSSStyleDeclaration>;
+        }) => {
+            const fullRect = {
+                ...rect,
+                left: rect.x,
+                top: rect.y,
+                right: rect.x + rect.width,
+                bottom: rect.y + rect.height,
+                toJSON: () => ({ ...rect }),
+            };
+            const el = {
+                matches: (selector: string) =>
+                    matches.some((m) => selector.includes(m)),
+                closest: (selector: string) =>
+                    closest.some((c) => selector.includes(c)) ? el : null,
+                getBoundingClientRect: () => fullRect,
+                __style: {
+                    display: "flex",
+                    visibility: "visible",
+                    pointerEvents: "auto",
+                    ...style,
+                },
+            };
+            return el as unknown as Element;
+        };
+
+        const visibleToolbar = makeEl({
+            rect: { x: 0, y: 0, width: 1280, height: 44 },
+        });
+        const loginDragStrip = makeEl({
+            rect: { x: 0, y: 0, width: 1280, height: 38 },
+            matches: ['[data-window-drag-region="true"]'],
+            closest: ['[aria-hidden="true"]'],
+        });
+        const hiddenDragStrip = makeEl({
+            rect: { x: 0, y: 0, width: 1280, height: 38 },
+            matches: ['[data-window-drag-region="true"]'],
+            style: { display: "none" },
+        });
+        const visibleBtn = makeEl({
+            rect: { x: 1180, y: 6, width: 32, height: 32 },
+        });
+        const inertMeasureClone = makeEl({
+            rect: { x: 1142, y: 6, width: 38, height: 32 },
+            closest: ["[inert]", '[aria-hidden="true"]'],
+            style: { visibility: "hidden" },
+        });
+        const invisibleClone = makeEl({
+            rect: { x: 1104, y: 6, width: 38, height: 32 },
+            style: { visibility: "hidden" },
+        });
+        const passThroughBtn = makeEl({
+            rect: { x: 1066, y: 6, width: 38, height: 32 },
+            style: { pointerEvents: "none" },
+        });
+        const zeroRectBtn = makeEl({
+            rect: { x: 1020, y: 6, width: 0, height: 32 },
+        });
+
+        const fakeDoc = {
+            querySelectorAll: (selector: string) => {
+                if (selector === SHELL_TITLEBAR_SELECTOR) {
+                    return [visibleToolbar, loginDragStrip, hiddenDragStrip];
+                }
+                if (selector === SHELL_TOOLBAR_BUTTON_SELECTOR) {
+                    return [
+                        visibleBtn,
+                        inertMeasureClone,
+                        invisibleClone,
+                        passThroughBtn,
+                        zeroRectBtn,
+                    ];
+                }
+                return [];
+            },
+            defaultView: {
+                getComputedStyle: (el: Element) =>
+                    (el as unknown as { __style: CSSStyleDeclaration }).__style,
+            },
+        } as unknown as Document;
+
+        const { titlebars, buttons } = collectShellToolbarGeometry(fakeDoc);
+        expect(titlebars).toEqual([
+            { x: 0, y: 0, width: 1280, height: 44 },
+            { x: 0, y: 0, width: 1280, height: 38 },
+        ]);
+        expect(buttons).toEqual([{ x: 1180, y: 6, width: 32, height: 32 }]);
     });
 
     it("validates usernames against server 1-32 code-point and control-char rules", () => {
@@ -1704,6 +1808,15 @@ describe("workspace presentation", () => {
         expect(stage3aCss).not.toContain('[role="toolbar"][aria-label="桌面"]');
         expect(stage3aCss).toContain(".skynet-pane-toolbar");
         expect(stage3aCss).toContain('[data-toolbar-capsule="start"]');
+        expect(stage3aCss).toContain('[data-toolbar-capsule="end"]');
+        expect(stage3aCss).toContain('[data-window-drag-region="true"]');
+        expect(stage3aCss).toContain('[data-macos-login-card="true"]');
+        expect(stage3aCss).toContain(
+            '[data-workspace-overlay="split-preview"]',
+        );
+        expect(stage3aCss).toContain(
+            '[data-workspace-overlay="placement-preview"]',
+        );
         expect(stage3aCss).toContain("dialog[data-command-palette]");
         expect(stage3aCss).toContain(':root[data-reduce-transparency="true"]');
         expect(stage3aCss).toContain(

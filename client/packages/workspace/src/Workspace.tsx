@@ -17,7 +17,6 @@ import {
     Carousel,
     Center,
     ClickableCard,
-    Divider,
     DropdownMenu,
     EmptyState,
     Grid,
@@ -437,7 +436,6 @@ function OverviewCard({
                                     }}
                                 />
                             </HStack>
-                            <Divider />
                             <AspectRatio
                                 ratio={tall ? 9 / 14 : 16 / 10}
                                 data-overview-preview={app.id}
@@ -815,7 +813,11 @@ function PanelToolbar({
                         style={{ minWidth: 0 }}
                     >
                         {isSplit && isActive && (
-                            <StatusDot variant="accent" label="当前活动面板" />
+                            <StatusDot
+                                variant="accent"
+                                label="当前活动面板"
+                                style={{ backgroundColor: "var(--color-info)" }}
+                            />
                         )}
                         <Text
                             maxLines={1}
@@ -1125,17 +1127,7 @@ export function Workspace(props: ShellProps) {
                     onRequestLogout={() => setLogoutOpen(true)}
                 />
             ) : workspace.mode === "overview" ? (
-                <VStack
-                    height="100%"
-                    gap={0}
-                    style={{
-                        minHeight: 0,
-                        ...wallpaperBackgroundStyle(
-                            preferences.wallpaper,
-                            effectiveDark,
-                        ),
-                    }}
-                >
+                <VStack height="100%" gap={0} style={{ minHeight: 0 }}>
                     <VStack
                         height="100%"
                         gap={0}
@@ -1428,7 +1420,12 @@ export function Workspace(props: ShellProps) {
                                     />
                                 </Center>
                             ) : effectiveOverviewMode === "list" ? (
-                                <Card padding={2} elevation="low" width="100%">
+                                <Card
+                                    data-macos-group="true"
+                                    padding={2}
+                                    elevation="low"
+                                    width="100%"
+                                >
                                     <List
                                         aria-label="后台应用列表"
                                         density="compact"
@@ -1996,19 +1993,29 @@ function Panes({
                                             </HStack>
                                         }
                                         endContent={
-                                            <Button
-                                                label="取消分屏"
-                                                variant="ghost"
-                                                icon={<Icon icon="close" />}
-                                                onClick={() =>
-                                                    void execute("collapse", {
-                                                        edge:
-                                                            index === 0
-                                                                ? "left"
-                                                                : "right",
-                                                    })
-                                                }
-                                            />
+                                            <HStack
+                                                data-toolbar-capsule="end"
+                                                align="center"
+                                                gap={0.5}
+                                                style={{ flexShrink: 0 }}
+                                            >
+                                                <Button
+                                                    label="取消分屏"
+                                                    variant="ghost"
+                                                    icon={<Icon icon="close" />}
+                                                    onClick={() =>
+                                                        void execute(
+                                                            "collapse",
+                                                            {
+                                                                edge:
+                                                                    index === 0
+                                                                        ? "left"
+                                                                        : "right",
+                                                            },
+                                                        )
+                                                    }
+                                                />
+                                            </HStack>
                                         }
                                     />
                                     <VStack style={{ flex: 1, minHeight: 0 }}>
@@ -2051,7 +2058,7 @@ function Panes({
                     }}
                 >
                     <Badge
-                        variant={feedback.collapsing ? "warning" : "neutral"}
+                        variant={feedback.collapsing ? "warning" : "info"}
                         label={feedback.label}
                         style={{ fontVariantNumeric: "tabular-nums" }}
                     />
@@ -2072,9 +2079,6 @@ function Panes({
                                 ? "var(--spacing-3)"
                                 : "calc(50% + var(--spacing-2))",
                         width: "calc(50% - var(--spacing-5))",
-                        backgroundColor:
-                            "color-mix(in oklab, var(--color-accent) 16%, transparent)",
-                        border: "2px solid var(--color-accent)",
                         pointerEvents: "none",
                         zIndex: 18,
                     }}
