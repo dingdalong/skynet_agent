@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
     Avatar,
+    Badge,
     Button,
     Drawer,
     DrawerHeader,
@@ -14,7 +15,6 @@ import {
     SideNav,
     SideNavItem,
     SideNavSection,
-    StatusDot,
     Text,
     TextInput,
     VStack,
@@ -180,9 +180,14 @@ function SettingsNavItems({
                 const icons = SECTION_ICONS[item.id];
                 const endContent =
                     item.id === "apps" && failedAppCount > 0 ? (
-                        <StatusDot
+                        <Badge
                             variant="error"
-                            label={`${failedAppCount} 个应用运行异常`}
+                            label={failedAppCount.toLocaleString("zh-CN")}
+                            aria-label={`${failedAppCount} 个应用运行异常`}
+                            style={{
+                                flexShrink: 0,
+                                fontVariantNumeric: "tabular-nums",
+                            }}
                         />
                     ) : undefined;
                 return (

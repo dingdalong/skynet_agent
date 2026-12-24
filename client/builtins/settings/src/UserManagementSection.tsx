@@ -8,6 +8,7 @@ import {
 } from "react";
 import {
     Avatar,
+    Badge,
     Banner,
     Button,
     Dialog,
@@ -442,86 +443,133 @@ export function UserManagementSection({
                             )}
 
                             {superAdmin && !loading && (
-                                <VStack
-                                    data-macos-group="true"
-                                    padding={4}
-                                    width="100%"
-                                >
-                                    <Switch
-                                        label="开放公开注册"
-                                        description={
-                                            registrationOpen
-                                                ? "允许新用户自行注册普通账号"
-                                                : "关闭后仅管理员可创建账号"
-                                        }
-                                        labelPosition="start"
-                                        labelSpacing="spread"
-                                        value={registrationOpen}
-                                        isDisabled={busy}
-                                        onChange={(enabled) =>
-                                            void change(
-                                                "setRegistration",
-                                                { enabled },
-                                                "公开注册设置已更新",
-                                            )
-                                        }
-                                    />
+                                <VStack gap={2} width="100%">
+                                    <Heading
+                                        data-macos-section-label="true"
+                                        level={3}
+                                        accessibilityLevel={2}
+                                    >
+                                        注册与访问
+                                    </Heading>
+                                    <VStack
+                                        data-macos-group="true"
+                                        padding={4}
+                                        width="100%"
+                                    >
+                                        <Switch
+                                            label="开放公开注册"
+                                            description={
+                                                registrationOpen
+                                                    ? "允许新用户自行注册普通账号"
+                                                    : "关闭后仅管理员可创建账号"
+                                            }
+                                            labelPosition="start"
+                                            labelSpacing="spread"
+                                            value={registrationOpen}
+                                            isDisabled={busy}
+                                            onChange={(enabled) =>
+                                                void change(
+                                                    "setRegistration",
+                                                    { enabled },
+                                                    "公开注册设置已更新",
+                                                )
+                                            }
+                                        />
+                                    </VStack>
                                 </VStack>
                             )}
 
-                            <VStack
-                                data-macos-group="true"
-                                padding={4}
-                                width="100%"
-                            >
-                                <VStack gap={3} width="100%">
+                            <VStack gap={2} width="100%">
+                                <HStack
+                                    wrap="wrap"
+                                    hAlign="between"
+                                    vAlign="center"
+                                    gap={2}
+                                    width="100%"
+                                >
                                     <HStack
-                                        wrap="wrap"
-                                        hAlign="between"
-                                        vAlign="center"
+                                        data-macos-section-label="true"
                                         gap={2}
+                                        vAlign="center"
                                     >
-                                        <Heading level={2}>账号列表</Heading>
-                                        <HStack gap={1.5} vAlign="center">
-                                            <IconButton
-                                                label="刷新账号"
-                                                tooltip="刷新账号"
-                                                variant="ghost"
-                                                size="sm"
-                                                icon={
-                                                    <Icon
-                                                        icon={ArrowPathIcon}
-                                                        size="sm"
-                                                        className={
-                                                            loading
-                                                                ? "skynet-spin"
-                                                                : undefined
-                                                        }
-                                                    />
+                                        <Heading
+                                            level={3}
+                                            accessibilityLevel={2}
+                                        >
+                                            账号列表
+                                        </Heading>
+                                        {!loading && page.length > 0 && (
+                                            <Badge
+                                                variant="neutral"
+                                                label={
+                                                    query.trim()
+                                                        ? `${visibleAccounts.length.toLocaleString("zh-CN")} / ${page.length.toLocaleString("zh-CN")}`
+                                                        : page.length.toLocaleString(
+                                                              "zh-CN",
+                                                          )
                                                 }
-                                                isDisabled={busy || loading}
-                                                onClick={() =>
-                                                    setRefresh(
-                                                        (value) => value + 1,
-                                                    )
-                                                }
+                                                style={{
+                                                    flexShrink: 0,
+                                                    fontVariantNumeric:
+                                                        "tabular-nums",
+                                                }}
                                             />
-                                            <Button
-                                                label="创建账号"
-                                                variant="secondary"
-                                                size="sm"
-                                                icon={
-                                                    <Icon
-                                                        icon={PlusIcon}
-                                                        size="sm"
-                                                    />
-                                                }
-                                                isDisabled={busy}
-                                                onClick={openCreate}
-                                            />
-                                        </HStack>
+                                        )}
                                     </HStack>
+                                    <HStack gap={1.5} vAlign="center">
+                                        <IconButton
+                                            label="刷新账号"
+                                            tooltip="刷新账号"
+                                            variant="ghost"
+                                            size="sm"
+                                            icon={
+                                                <Icon
+                                                    icon={ArrowPathIcon}
+                                                    size="sm"
+                                                    className={
+                                                        loading
+                                                            ? "skynet-spin"
+                                                            : undefined
+                                                    }
+                                                />
+                                            }
+                                            isDisabled={busy || loading}
+                                            onClick={() =>
+                                                setRefresh((value) => value + 1)
+                                            }
+                                        />
+                                        <Button
+                                            label="创建账号"
+                                            variant="secondary"
+                                            size="sm"
+                                            icon={
+                                                <Icon
+                                                    icon={PlusIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            isDisabled={busy}
+                                            onClick={openCreate}
+                                        />
+                                    </HStack>
+                                </HStack>
 
+                                <VStack
+                                    data-macos-group="true"
+                                    paddingInline={4}
+                                    paddingBlock={
+                                        visibleAccounts.length > 0 &&
+                                        !error &&
+                                        !feedback &&
+                                        !loading &&
+                                        !(page.length > 6 || Boolean(query)) &&
+                                        !(cursor || next)
+                                            ? 1
+                                            : 3
+                                    }
+                                    gap={3}
+                                    width="100%"
+                                >
                                     {(page.length > 6 || Boolean(query)) && (
                                         <TextInput
                                             type="search"

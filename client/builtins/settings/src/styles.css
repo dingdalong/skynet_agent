@@ -11,12 +11,49 @@
         color-mix(in oklab, var(--color-border) 80%, transparent);
 }
 
+/* Settings app icon tile: 23% single-layer squircle matching workspace & App Center */
+[data-settings-app-icon] {
+    border-radius: 23%;
+    overflow: hidden;
+    flex-shrink: 0;
+    position: relative;
+}
+
+[data-settings-app-icon="artwork"] {
+    box-shadow:
+        inset 0 0 0 0.5px
+            color-mix(in oklab, var(--color-on-light) 12%, transparent),
+        inset 0 1px 0 color-mix(in oklab, var(--color-on-dark) 26%, transparent),
+        inset 0 -1px 1px
+            color-mix(in oklab, var(--color-on-light) 14%, transparent);
+}
+
+[data-settings-app-icon="artwork"] img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+[data-settings-app-icon="fallback"] {
+    background-color: var(--color-background-muted);
+    box-shadow: inset 0 0 0 0.5px
+        color-mix(in oklab, var(--color-border) 85%, transparent);
+    color: var(--color-icon-secondary);
+}
+
 @media (prefers-contrast: more) {
     .skynet-wallpaper-card[data-selected="true"] {
         --_card-ring: inset 0 0 0 2.5px var(--color-info);
     }
 
     .skynet-glass-preview-stage {
+        box-shadow: inset 0 0 0 1px
+            var(--color-border-emphasized, var(--color-border));
+    }
+
+    [data-settings-app-icon="artwork"],
+    [data-settings-app-icon="fallback"] {
         box-shadow: inset 0 0 0 1px
             var(--color-border-emphasized, var(--color-border));
     }

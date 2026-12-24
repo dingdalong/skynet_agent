@@ -9,6 +9,7 @@ import {
 import {
     AlertDialog,
     Avatar,
+    Badge,
     Banner,
     Button,
     CheckboxInput,
@@ -23,6 +24,7 @@ import {
     RadioList,
     RadioListItem,
     Text,
+    Token,
     VStack,
 } from "@astryxdesign/core";
 import { ChevronLeftIcon } from "@heroicons/react/24/outline";
@@ -257,6 +259,12 @@ export function UserPermissionsPage({
         }
         return "";
     }, [canEditRole, draftRole, baseline.system_role, isSelf]);
+
+    const isHighImpactRoleChange =
+        Boolean(roleConsequence) &&
+        (isSelf ||
+            draftRole === "super_admin" ||
+            baseline.system_role === "super_admin");
 
     const identitySubtitle = useMemo(() => {
         if (isSelf && duplicateUsername) {
@@ -533,13 +541,16 @@ export function UserPermissionsPage({
                 content={
                     <LayoutContent
                         isScrollable
-                        padding={wide ? 6 : 4}
-                        style={{ overscrollBehavior: "contain" }}
+                        padding={wide ? 5 : 4}
+                        style={{
+                            paddingBlockStart: "var(--spacing-3)",
+                            overscrollBehavior: "contain",
+                        }}
                     >
                         <VStack
                             as="section"
                             data-settings-content
-                            gap={6}
+                            gap={5}
                             width="100%"
                         >
                             <VStack gap={2} width="100%">
@@ -566,42 +577,68 @@ export function UserPermissionsPage({
                                         onClick={requestReturnToList}
                                     />
                                 </HStack>
-                                <Heading level={1}>编辑权限</Heading>
+                                <HStack
+                                    gap={2}
+                                    vAlign="center"
+                                    wrap="wrap"
+                                    width="100%"
+                                >
+                                    <Heading level={1}>编辑权限</Heading>
+                                    {isDirty && (
+                                        <Badge
+                                            variant="info"
+                                            label="未保存修改"
+                                            data-permissions-dirty-badge="true"
+                                            style={{ flexShrink: 0 }}
+                                        />
+                                    )}
+                                </HStack>
                             </VStack>
 
                             <HStack
                                 data-macos-group="true"
                                 padding={4}
                                 gap={3}
+                                hAlign="between"
                                 vAlign="center"
+                                wrap="wrap"
                                 width="100%"
                             >
-                                <Avatar
-                                    name={baseline.username}
-                                    size={40}
-                                    tooltip={false}
-                                />
-                                <VStack
-                                    gap={0.5}
+                                <HStack
+                                    gap={3}
+                                    vAlign="center"
                                     style={{ flex: 1, minWidth: 0 }}
                                 >
-                                    <Heading
-                                        level={3}
-                                        accessibilityLevel={2}
-                                        weight="semibold"
-                                        style={{ overflowWrap: "anywhere" }}
+                                    <Avatar
+                                        name={baseline.username}
+                                        size={40}
+                                        tooltip={false}
+                                    />
+                                    <VStack
+                                        gap={0.5}
+                                        style={{ flex: 1, minWidth: 0 }}
                                     >
-                                        {baseline.username}
-                                    </Heading>
-                                    {identitySubtitle && (
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
+                                        <Heading
+                                            level={3}
+                                            accessibilityLevel={2}
+                                            weight="semibold"
+                                            style={{ overflowWrap: "anywhere" }}
                                         >
-                                            {identitySubtitle}
-                                        </Text>
-                                    )}
-                                </VStack>
+                                            {baseline.username}
+                                        </Heading>
+                                        {identitySubtitle && (
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                            >
+                                                {identitySubtitle}
+                                            </Text>
+                                        )}
+                                    </VStack>
+                                </HStack>
+                                <Token
+                                    label={roleLabel(baseline.system_role)}
+                                />
                             </HStack>
 
                             {alertBanner}
@@ -665,9 +702,22 @@ export function UserPermissionsPage({
                                                     )}
                                                 </RadioList>
                                                 {roleConsequence && (
-                                                    <Text color="secondary">
-                                                        {roleConsequence}
-                                                    </Text>
+                                                    <Banner
+                                                        data-permissions-role-consequence="true"
+                                                        status={
+                                                            isHighImpactRoleChange
+                                                                ? "warning"
+                                                                : "info"
+                                                        }
+                                                        title={
+                                                            isHighImpactRoleChange
+                                                                ? "注意权限影响"
+                                                                : "权限变更说明"
+                                                        }
+                                                        description={
+                                                            roleConsequence
+                                                        }
+                                                    />
                                                 )}
                                             </VStack>
                                         ) : (

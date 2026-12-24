@@ -2151,9 +2151,44 @@ final class WebViewTests: XCTestCase {
         try await harness.until(
             "document.body.innerText.includes('共享动作') && document.body.innerText.includes('应用包大小') && !document.body.innerText.includes('构建')"
         )
+        let appDetailLayout =
+            try await harness.web.evaluateJavaScript(
+                """
+                (()=>{
+                    const headings = Array.from(document.querySelectorAll('h1'));
+                    const groups = Array.from(document.querySelectorAll('[data-app-detail=\"true\"] [data-macos-group=\"true\"]'));
+                    const lefts = groups.map(el => el.getBoundingClientRect().left);
+                    const rights = groups.map(el => el.getBoundingClientRect().right);
+                    const maxLeftSpread = lefts.length ? Math.max(...lefts) - Math.min(...lefts) : 999;
+                    const maxRightSpread = rights.length ? Math.max(...rights) - Math.min(...rights) : 999;
+                    return {
+                        h1Count: headings.length,
+                        h1Text: headings[0]?.textContent?.trim() ?? '',
+                        hasArtworkIcon: document.querySelector('[data-app-detail=\"true\"] [data-settings-app-icon=\"artwork\"]') !== null,
+                        groupCount: groups.length,
+                        maxLeftSpread,
+                        maxRightSpread
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(appDetailLayout?["h1Count"] as? Int, 1)
+        XCTAssertEqual(appDetailLayout?["h1Text"] as? String, "设置")
+        XCTAssertEqual(appDetailLayout?["hasArtworkIcon"] as? Bool, true)
+        XCTAssertEqual(appDetailLayout?["groupCount"] as? Int, 5)
+        XCTAssertLessThanOrEqual(appDetailLayout?["maxLeftSpread"] as? Double ?? 999, 1.0)
+        XCTAssertLessThanOrEqual(appDetailLayout?["maxRightSpread"] as? Double ?? 999, 1.0)
         try await harness.click("返回应用")
         try await harness.until(
-            "document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === 'settings'"
+            "document.querySelector('h1')?.textContent==='应用' && document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === 'settings'"
+        )
+        _ = try await harness.web.evaluateJavaScript(
+            "Array.from(document.querySelectorAll('ul[aria-label=\"内置\"] li')).find(row => row.textContent.includes('设置')).querySelector('button')?.click()"
+        )
+        try await harness.until(
+            "document.querySelector('[data-app-detail=\"true\"][data-app-detail-id=\"settings\"]') !== null")
+        try await harness.click("应用")
+        try await harness.until(
+            "document.querySelector('h1')?.textContent==='应用' && document.activeElement?.closest('[data-settings-app]')?.dataset.settingsApp === 'settings'"
         )
         try await harness.activateToolbar("sidebar")
         try await harness.until(
@@ -2312,7 +2347,7 @@ final class WebViewTests: XCTestCase {
         _ = try await harness.web.evaluateJavaScript(
             "document.querySelector('input[type=\"radio\"][value=\"super_admin\"]')?.click()")
         try await harness.until(
-            "document.querySelector('[data-super-admin-note=\"true\"]')?.textContent.includes('超级管理员拥有所有应用的管理权限') === true && document.querySelector('[data-app-permissions-group]') === null"
+            "document.querySelector('[data-super-admin-note=\"true\"]')?.textContent.includes('超级管理员拥有所有应用的管理权限') === true && document.querySelector('[data-app-permissions-group]') === null && document.querySelector('[data-permissions-dirty-badge=\"true\"]')?.textContent?.trim() === '未保存修改' && document.querySelector('[data-permissions-role-consequence=\"true\"]') !== null"
         )
         _ = try await harness.web.evaluateJavaScript(
             "document.querySelector('input[type=\"radio\"][value=\"admin\"]')?.click()")

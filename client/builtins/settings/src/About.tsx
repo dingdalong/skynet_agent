@@ -306,201 +306,215 @@ export function About({
                 </MetadataList>
             </VStack>
 
-            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                <HStack data-macos-section-label="true" gap={2} vAlign="center">
-                    <Heading level={2}>子应用</Heading>
-                    <Badge
-                        variant="neutral"
-                        label={
-                            query.trim()
-                                ? `${visibleRows.length.toLocaleString("zh-CN")} / ${rows.length.toLocaleString("zh-CN")}`
-                                : rows.length.toLocaleString("zh-CN")
-                        }
-                        style={{
-                            flexShrink: 0,
-                            fontVariantNumeric: "tabular-nums",
-                        }}
-                    />
-                </HStack>
-                {(rows.length > 8 || Boolean(query)) && (
-                    <TextInput
-                        type="search"
-                        enterKeyHint="search"
-                        label="搜索子应用版本"
-                        isLabelHidden
-                        size="sm"
-                        placeholder="搜索应用名或版本…"
-                        startIcon="search"
-                        hasClear
-                        width="min(220px, 100%)"
-                        value={query}
-                        onChange={setQuery}
-                    />
-                )}
-            </HStack>
-
-            {error && (
-                <Banner
-                    data-selectable="true"
-                    status="error"
-                    title="读取服务端版本失败"
-                    description={error}
-                    endContent={
-                        <Button
-                            label="重试"
-                            variant="secondary"
-                            size="sm"
-                            onClick={() =>
-                                setLocalRefresh((value) => value + 1)
-                            }
-                        />
-                    }
-                />
-            )}
-
-            {loading && online === undefined && rows.length === 0 ? (
-                <VStack data-macos-group="true" padding={4} width="100%">
-                    <VStack gap={2}>
-                        {[0, 1, 2].map((index) => (
-                            <Skeleton
-                                key={index}
-                                width="100%"
-                                height={24}
-                                radius={1}
-                                index={index}
-                            />
-                        ))}
-                    </VStack>
-                </VStack>
-            ) : visibleRows.length === 0 ? (
-                <VStack data-macos-group="true" padding={4} width="100%">
-                    <EmptyState
-                        isCompact
-                        title={
-                            query.trim()
-                                ? "没有匹配的子应用"
-                                : "暂无子应用版本信息"
-                        }
-                        actions={
-                            query.trim() ? (
-                                <Button
-                                    label="清除搜索"
-                                    size="sm"
-                                    variant="secondary"
-                                    onClick={() => setQuery("")}
-                                />
-                            ) : undefined
-                        }
-                    />
-                </VStack>
-            ) : wideTable ? (
-                <VStack gap={3} width="100%">
-                    <VStack
-                        data-macos-group="true"
-                        paddingInline={4}
-                        paddingBlock={2}
-                        width="100%"
-                        style={{ overflow: "hidden" }}
+            <VStack gap={2} width="100%">
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <HStack
+                        data-macos-section-label="true"
+                        gap={2}
+                        vAlign="center"
                     >
-                        <Table
-                            data={displayedRows}
-                            idKey="id"
-                            columns={columns}
-                            density="compact"
-                            textOverflow="truncate"
-                            hasHover
+                        <Heading level={3} accessibilityLevel={2}>
+                            子应用
+                        </Heading>
+                        <Badge
+                            variant="neutral"
+                            label={
+                                query.trim()
+                                    ? `${visibleRows.length.toLocaleString("zh-CN")} / ${rows.length.toLocaleString("zh-CN")}`
+                                    : rows.length.toLocaleString("zh-CN")
+                            }
+                            style={{
+                                flexShrink: 0,
+                                fontVariantNumeric: "tabular-nums",
+                            }}
                         />
-                    </VStack>
-                    {hasMoreRows && (
-                        <Center>
+                    </HStack>
+                    {(rows.length > 8 || Boolean(query)) && (
+                        <TextInput
+                            type="search"
+                            enterKeyHint="search"
+                            label="搜索子应用版本"
+                            isLabelHidden
+                            size="sm"
+                            placeholder="搜索应用名或版本…"
+                            startIcon="search"
+                            hasClear
+                            width="min(220px, 100%)"
+                            value={query}
+                            onChange={setQuery}
+                        />
+                    )}
+                </HStack>
+
+                {error && (
+                    <Banner
+                        data-selectable="true"
+                        status="error"
+                        title="读取服务端版本失败"
+                        description={error}
+                        endContent={
                             <Button
-                                size="sm"
+                                label="重试"
                                 variant="secondary"
-                                label={`显示更多（剩余 ${(visibleRows.length - displayedRows.length).toLocaleString("zh-CN")} 项）`}
+                                size="sm"
                                 onClick={() =>
-                                    setVisibleLimit((n) => n + ABOUT_PAGE_SIZE)
+                                    setLocalRefresh((value) => value + 1)
                                 }
                             />
-                        </Center>
-                    )}
-                </VStack>
-            ) : (
-                <VStack gap={3} width="100%">
-                    <VStack
-                        data-macos-group="true"
-                        paddingInline={3}
-                        paddingBlock={1}
-                        width="100%"
-                    >
-                        <List
-                            aria-label="子应用版本"
-                            density="compact"
-                            hasDividers
-                            edge="flush"
-                            data-selectable="true"
+                        }
+                    />
+                )}
+
+                {loading && online === undefined && rows.length === 0 ? (
+                    <VStack data-macos-group="true" padding={4} width="100%">
+                        <VStack gap={2}>
+                            {[0, 1, 2].map((index) => (
+                                <Skeleton
+                                    key={index}
+                                    width="100%"
+                                    height={24}
+                                    radius={1}
+                                    index={index}
+                                />
+                            ))}
+                        </VStack>
+                    </VStack>
+                ) : visibleRows.length === 0 ? (
+                    <VStack data-macos-group="true" padding={4} width="100%">
+                        <EmptyState
+                            isCompact
+                            title={
+                                query.trim()
+                                    ? "没有匹配的子应用"
+                                    : "暂无子应用版本信息"
+                            }
+                            actions={
+                                query.trim() ? (
+                                    <Button
+                                        label="清除搜索"
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={() => setQuery("")}
+                                    />
+                                ) : undefined
+                            }
+                        />
+                    </VStack>
+                ) : wideTable ? (
+                    <VStack gap={3} width="100%">
+                        <VStack
+                            data-macos-group="true"
+                            paddingInline={4}
+                            paddingBlock={2}
+                            width="100%"
+                            style={{ overflow: "hidden" }}
                         >
-                            {displayedRows.map((row) => {
-                                const showId = duplicateNames.has(
-                                    row.name.trim(),
-                                );
-                                return (
-                                    <ListItem
-                                        key={row.id}
-                                        label={row.name}
-                                        description={
-                                            <VStack gap={0.5}>
-                                                {showId && (
+                            <Table
+                                data={displayedRows}
+                                idKey="id"
+                                columns={columns}
+                                density="compact"
+                                textOverflow="truncate"
+                                hasHover
+                            />
+                        </VStack>
+                        {hasMoreRows && (
+                            <Center>
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    label={`显示更多（剩余 ${(visibleRows.length - displayedRows.length).toLocaleString("zh-CN")} 项）`}
+                                    onClick={() =>
+                                        setVisibleLimit(
+                                            (n) => n + ABOUT_PAGE_SIZE,
+                                        )
+                                    }
+                                />
+                            </Center>
+                        )}
+                    </VStack>
+                ) : (
+                    <VStack gap={3} width="100%">
+                        <VStack
+                            data-macos-group="true"
+                            paddingInline={3}
+                            paddingBlock={1}
+                            width="100%"
+                        >
+                            <List
+                                aria-label="子应用版本"
+                                density="compact"
+                                hasDividers
+                                edge="flush"
+                                data-selectable="true"
+                            >
+                                {displayedRows.map((row) => {
+                                    const showId = duplicateNames.has(
+                                        row.name.trim(),
+                                    );
+                                    return (
+                                        <ListItem
+                                            key={row.id}
+                                            label={row.name}
+                                            description={
+                                                <VStack gap={0.5}>
+                                                    {showId && (
+                                                        <Text
+                                                            type="supporting"
+                                                            color="secondary"
+                                                            style={{
+                                                                overflowWrap:
+                                                                    "anywhere",
+                                                            }}
+                                                        >
+                                                            {row.id}
+                                                        </Text>
+                                                    )}
                                                     <Text
                                                         type="supporting"
                                                         color="secondary"
+                                                        hasTabularNumbers
                                                         style={{
                                                             overflowWrap:
                                                                 "anywhere",
                                                         }}
                                                     >
-                                                        {row.id}
+                                                        客户端{" "}
+                                                        {row.localVersion} ·
+                                                        服务端{" "}
+                                                        {row.serverVersion}
                                                     </Text>
-                                                )}
-                                                <Text
-                                                    type="supporting"
-                                                    color="secondary"
-                                                    hasTabularNumbers
-                                                    style={{
-                                                        overflowWrap:
-                                                            "anywhere",
-                                                    }}
-                                                >
-                                                    客户端 {row.localVersion} ·
-                                                    服务端 {row.serverVersion}
-                                                </Text>
-                                            </VStack>
-                                        }
-                                        endContent={
-                                            <Badge
-                                                variant={row.statusVariant}
-                                                label={row.statusLabel}
-                                                style={{ flexShrink: 0 }}
-                                            />
-                                        }
-                                    />
-                                );
-                            })}
-                        </List>
+                                                </VStack>
+                                            }
+                                            endContent={
+                                                <Badge
+                                                    variant={row.statusVariant}
+                                                    label={row.statusLabel}
+                                                    style={{ flexShrink: 0 }}
+                                                />
+                                            }
+                                        />
+                                    );
+                                })}
+                            </List>
+                        </VStack>
+                        {hasMoreRows && (
+                            <Center>
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    label={`显示更多（剩余 ${(visibleRows.length - displayedRows.length).toLocaleString("zh-CN")} 项）`}
+                                    onClick={() =>
+                                        setVisibleLimit(
+                                            (n) => n + ABOUT_PAGE_SIZE,
+                                        )
+                                    }
+                                />
+                            </Center>
+                        )}
                     </VStack>
-                    {hasMoreRows && (
-                        <Center>
-                            <Button
-                                size="sm"
-                                variant="secondary"
-                                label={`显示更多（剩余 ${(visibleRows.length - displayedRows.length).toLocaleString("zh-CN")} 项）`}
-                                onClick={() =>
-                                    setVisibleLimit((n) => n + ABOUT_PAGE_SIZE)
-                                }
-                            />
-                        </Center>
-                    )}
-                </VStack>
-            )}
+                )}
+            </VStack>
         </VStack>
     );
 }

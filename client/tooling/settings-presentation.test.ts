@@ -540,6 +540,24 @@ describe("settings presentation helpers", () => {
             ),
             "utf8",
         );
+        const appsSection = readFileSync(
+            new URL(
+                "../builtins/settings/src/AppsSection.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        const appDetail = readFileSync(
+            new URL("../builtins/settings/src/AppDetail.tsx", import.meta.url),
+            "utf8",
+        );
+        const userPermissions = readFileSync(
+            new URL(
+                "../builtins/settings/src/UserPermissionsPage.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
 
         expect(settingsView).toContain('variant="elevated"');
         expect(appCenterView).toContain('variant="elevated"');
@@ -547,10 +565,24 @@ describe("settings presentation helpers", () => {
         expect(appearanceSection).toContain('from "@skynet/ui/s1"');
         expect(appearanceSection).toContain("<LiquidGlassRegion");
         expect(appearanceSection).toContain("<LiquidGlass");
+        expect(appsSection).toContain("builtinAppArtworkSrc");
+        expect(appsSection).toContain('label="运行异常"');
+        expect(appDetail).toContain('data-app-detail="true"');
+        expect(appDetail).toContain('data-macos-group="true"');
+        expect(appDetail).toContain('data-macos-section-label="true"');
+        expect(appDetail).toContain("ChevronLeftIcon");
+        expect(appDetail).toContain("SettingsAppIcon");
+        expect(userPermissions).toContain(
+            'data-permissions-dirty-badge="true"',
+        );
+        expect(userPermissions).toContain(
+            'data-permissions-role-consequence="true"',
+        );
         expect(settingsCss).toContain(
             '.skynet-wallpaper-card[data-selected="true"]',
         );
         expect(settingsCss).toContain(".skynet-glass-preview-stage");
+        expect(settingsCss).toContain("[data-settings-app-icon]");
         expect(settingsCss).not.toContain(".skynet-glass-preview-pill");
         expect(settingsCss).toContain("@media (prefers-contrast: more)");
         expect(settingsCss).toContain("var(--color-info)");

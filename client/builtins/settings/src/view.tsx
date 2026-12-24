@@ -69,6 +69,7 @@ function Settings() {
     const [permissionsDirty, setPermissionsDirty] = useState(false);
     const [pendingSection, setPendingSection] = useState<Section | null>(null);
     const [usersLeaveNonce, setUsersLeaveNonce] = useState(0);
+    const [appsLeaveNonce, setAppsLeaveNonce] = useState(0);
 
     const role = snapshot?.systemRole ?? "user";
     const canManageUsers = role === "admin" || role === "super_admin";
@@ -129,6 +130,8 @@ function Settings() {
             if (next === section) {
                 if (section === "users" && permissionsEditing) {
                     setUsersLeaveNonce((value) => value + 1);
+                } else if (section === "apps") {
+                    setAppsLeaveNonce((value) => value + 1);
                 }
                 return;
             }
@@ -222,6 +225,15 @@ function Settings() {
                         onEditingChange={setPermissionsEditing}
                         onDirtyChange={setPermissionsDirty}
                         onPermissionLost={handlePermissionLost}
+                    />
+                ) : section === "apps" && preferences && snapshot ? (
+                    <AppsSection
+                        apps={snapshot.apps}
+                        wide={wide}
+                        shellError={error}
+                        snapshotError={snapshot.error ?? undefined}
+                        leaveRequestNonce={appsLeaveNonce}
+                        onDismissShellError={() => setError("")}
                     />
                 ) : (
                     <Layout
@@ -336,11 +348,6 @@ function Settings() {
                                                             }),
                                                         )
                                                     }
-                                                />
-                                            )}
-                                            {section === "apps" && (
-                                                <AppsSection
-                                                    apps={snapshot.apps}
                                                 />
                                             )}
                                             {section === "about" && (
