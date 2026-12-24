@@ -120,13 +120,14 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
         pendingModelChange?.reasoningEffort ||
             (session ? session.reasoning_effort : state.defaultReasoningEffort),
     );
-    const isDisabled =
-        Boolean(session?.read_only) || Boolean(pendingModelChange) || !online;
+    const busy = Boolean(pendingModelChange);
+    const popoverDisabled = Boolean(session?.read_only) || !online;
+    const isDisabled = popoverDisabled || busy;
     const disabledMessage = session?.read_only
         ? "只读会话不可切换模型"
         : !online
           ? "未连接时无法切换模型"
-          : pendingModelChange
+          : busy
             ? "正在切换模型…"
             : undefined;
 
@@ -142,12 +143,12 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
     }, [committedEffort, currentModelId]);
 
     useLayoutEffect(() => {
-        if (isDisabled && open) {
+        if (popoverDisabled && open) {
             cancelledRef.current = true;
             setOpen(false);
             setDraftEffort(committedEffort);
         }
-    }, [committedEffort, isDisabled, open]);
+    }, [committedEffort, open, popoverDisabled]);
 
     useEffect(() => {
         return () => {
@@ -251,8 +252,8 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                 label="模型与思考深度"
                 width={276}
                 padding={3}
-                isEnabled={!isDisabled}
-                isOpen={open && !isDisabled}
+                isEnabled={!popoverDisabled}
+                isOpen={open && !popoverDisabled}
                 onOpenChange={handleOpenChange}
                 content={
                     showEffortView ? (
@@ -421,6 +422,7 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                                 isSelected={
                                                     model.id === currentModelId
                                                 }
+                                                isDisabled={busy}
                                                 endContent={
                                                     model.id ===
                                                     currentModelId ? (
@@ -462,8 +464,8 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                 : currentModel.name
                             : undefined)
                     }
-                    isLoading={Boolean(pendingModelChange)}
-                    isDisabled={isDisabled}
+                    isLoading={busy}
+                    isDisabled={popoverDisabled}
                 >
                     <HStack
                         gap={1.5}
