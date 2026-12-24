@@ -787,6 +787,460 @@ final class MobileHostTests: XCTestCase {
             "Overlapping tooltip + window menu must route to shell")
     }
 
+    func testStage4AMobileHostAcceptanceScenarios() async throws {
+        let core = HostServices.core
+        let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
+        let shell = try await view("workspace-shell") as! WKWebView
+        let hostWindow = try XCTUnwrap(activeHostWindow(), "Missing visible host window")
+        let hostView = try XCTUnwrap(shell.superview, "Missing WorkspaceHost container")
+        let snapDir = ProcessInfo.processInfo.environment["SKYNET_MOBILE_SNAP_DIR"]
+        let deviceTag = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+
+        func saveSnap(_ name: String) async {
+            guard let snapDir, !snapDir.isEmpty else { return }
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            await displayFrame()
+            await displayFrame()
+            let dir = URL(fileURLWithPath: snapDir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let renderer = UIGraphicsImageRenderer(bounds: hostWindow.bounds)
+            let image = renderer.image { _ in
+                hostWindow.drawHierarchy(in: hostWindow.bounds, afterScreenUpdates: true)
+            }
+            if let data = image.pngData() {
+                try? data.write(to: dir.appendingPathComponent("\(deviceTag)-\(name).png"))
+            }
+        }
+
+        func measureButtonTouchHitArea(_ selector: String, minWidth: Double = 44, minHeight: Double = 44)
+            async throws -> (width: Double, height: Double, detail: String)
+        {
+            var hitW: Double = 0
+            var hitH: Double = 0
+            var detail = ""
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                description: "Touch hit area >= \(Int(minWidth))x\(Int(minHeight)) for \(selector)",
+                diagnostics: { detail },
+                condition: {
+                    let measured =
+                        try await shell.evaluateJavaScript(
+                            """
+                            (() => {
+                                const btn = document.querySelector(\(String(data: try JSONSerialization.data(withJSONObject: selector, options: .fragmentsAllowed), encoding: .utf8)!));
+                                if (!btn) return { w: 0, h: 0, detail: 'missing element' };
+                                const r = btn.getBoundingClientRect();
+                                let w = r.width, h = r.height;
+                                for (const node of [btn, ...btn.querySelectorAll('span')]) {
+                                    const after = getComputedStyle(node, '::after');
+                                    if (after && after.content !== 'none') {
+                                        w = Math.max(w, parseFloat(after.width) || 0);
+                                        h = Math.max(h, parseFloat(after.height) || 0);
+                                    }
+                                }
+                                return {
+                                    w,
+                                    h,
+                                    detail: `rect=${Math.round(r.width)}x${Math.round(r.height)} hit=${Math.round(w)}x${Math.round(h)} insets=${btn.style.getPropertyValue('--astryx-hit-inset-top')}/${btn.style.getPropertyValue('--astryx-hit-inset-left')}`
+                                };
+                            })()
+                            """) as? [String: Any]
+                    hitW = measured?["w"] as? Double ?? 0
+                    hitH = measured?["h"] as? Double ?? 0
+                    detail = measured?["detail"] as? String ?? ""
+                    if hitW >= minWidth && hitH >= minHeight { return true }
+                    await self.displayFrame()
+                    return false
+                }
+            )
+            return (hitW, hitH, detail)
+        }
+
+        // Clean slate: logout to unauthenticated Login screen.
+        _ = try? await workspace(core, "logout")
+        try await waitForWeb(shell, "document.querySelector('[data-macos-login-card]') !== null")
+
+        // 1. Unauthenticated defaults, safe area, light/dark first frame, rotation & keyboard reachability.
+        let unauthCheck =
+            try await shell.evaluateJavaScript(
+                """
+                (() => {
+                    const root = document.documentElement;
+                    const card = document.querySelector('[data-macos-login-card]');
+                    const drag = document.querySelector('[data-window-drag-region="true"]');
+                    const cardRect = card?.getBoundingClientRect();
+                    const dragRect = drag?.getBoundingClientRect();
+                    const safeTop = parseFloat(getComputedStyle(root).getPropertyValue('--safe-area-top')) || 0;
+                    return {
+                        platform: root.dataset.platform,
+                        glassIntensity: root.dataset.glassIntensity,
+                        safeTop,
+                        dragHeight: dragRect?.height ?? 0,
+                        cardTop: cardRect?.top ?? 0,
+                        overflow: root.scrollWidth > innerWidth + 1,
+                        bgImage: getComputedStyle(document.querySelector('main')).backgroundImage,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(unauthCheck?["platform"] as? String, "ios")
+        XCTAssertEqual(unauthCheck?["glassIntensity"] as? String, "35")
+        XCTAssertEqual(unauthCheck?["overflow"] as? Bool, false)
+        XCTAssertEqual(unauthCheck?["bgImage"] as? String, "none")
+        let safeTop = unauthCheck?["safeTop"] as? Double ?? 0
+        XCTAssertGreaterThanOrEqual(
+            unauthCheck?["cardTop"] as? Double ?? 0, safeTop - 1,
+            "Login card must stay below top safe area")
+        XCTAssertEqual(hostWindow.overrideUserInterfaceStyle, .unspecified)
+        await saveSnap("01-login-light-portrait")
+
+        // Verify dark system appearance on Login without leaked account state.
+        hostWindow.overrideUserInterfaceStyle = .dark
+        try await waitForWeb(shell, "matchMedia('(prefers-color-scheme: dark)').matches === true")
+        let darkLoginBg =
+            try await shell.evaluateJavaScript(
+                """
+                (() => {
+                    const bg = getComputedStyle(document.querySelector('main')).backgroundColor;
+                    const nums = (bg.match(/[\\d.]+/g) || []).map(Number);
+                    return nums.length >= 3 ? (nums[0] + nums[1] + nums[2]) / 3 : 255;
+                })()
+                """) as? Double ?? 255
+        XCTAssertLessThan(
+            darkLoginBg, 80, "Dark mode Login body must render dark surface (got \(darkLoginBg))")
+        await saveSnap("02-login-dark-portrait")
+        hostWindow.overrideUserInterfaceStyle = .unspecified
+        try await waitForWeb(shell, "matchMedia('(prefers-color-scheme: dark)').matches === false")
+
+        // Rotate to landscape and back to portrait on iPhone; on multitasking iPad test swapped landscape bounds.
+        let scene = hostWindow.windowScene
+        let portraitBounds = hostWindow.bounds
+        let fullShellFrame = shell.frame
+        if UIDevice.current.userInterfaceIdiom == .phone, let scene {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+            try await eventually("Did not rotate to landscape", timeout: 8) {
+                hostWindow.bounds.width > hostWindow.bounds.height
+            }
+            await displayFrame()
+            await displayFrame()
+            try await waitForStableViewport(shell, size: hostView.bounds.size)
+        } else {
+            let landscapeSize = CGSize(
+                width: max(fullShellFrame.width, fullShellFrame.height),
+                height: min(fullShellFrame.width, fullShellFrame.height))
+            shell.frame = CGRect(origin: fullShellFrame.origin, size: landscapeSize)
+            shell.setNeedsLayout()
+            shell.layoutIfNeeded()
+            await displayFrame()
+            try await waitForStableViewport(shell, size: landscapeSize)
+        }
+        let landscapeCheck =
+            try await shell.evaluateJavaScript(
+                """
+                (() => {
+                    const root = document.documentElement;
+                    const main = document.querySelector('main');
+                    const scroller = Array.from(main.querySelectorAll('div')).find(
+                        el => getComputedStyle(el).overflowY === 'auto'
+                    );
+                    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+                    const submit = document.querySelector('button[type="submit"]');
+                    const submitRect = submit?.getBoundingClientRect();
+                    const cardRect = document.querySelector('[data-macos-login-card]')?.getBoundingClientRect();
+                    const safeLeft = parseFloat(getComputedStyle(root).getPropertyValue('--safe-area-left')) || 0;
+                    const safeRight = parseFloat(getComputedStyle(root).getPropertyValue('--safe-area-right')) || 0;
+                    return {
+                        overflow: root.scrollWidth > innerWidth + 1,
+                        cardInsideSafeX: Boolean(cardRect && cardRect.left >= safeLeft - 1 && cardRect.right <= innerWidth - safeRight + 1),
+                        submitReachable: Boolean(submitRect && submitRect.bottom <= innerHeight + 1 && submitRect.top >= 0),
+                        detail: `inner=${innerWidth}x${innerHeight} safeL=${safeLeft} safeR=${safeRight} submit=${Math.round(submitRect?.top ?? -1)}..${Math.round(submitRect?.bottom ?? -1)} scrollH=${scroller?.scrollHeight ?? 0} clientH=${scroller?.clientHeight ?? 0}`
+                    };
+                })()
+                """) as? [String: Any]
+        let lDetail = landscapeCheck?["detail"] as? String ?? ""
+        XCTAssertEqual(
+            landscapeCheck?["overflow"] as? Bool, false, "Landscape login overflow: \(lDetail)")
+        XCTAssertEqual(
+            landscapeCheck?["cardInsideSafeX"] as? Bool, true,
+            "Landscape login card overlapped horizontal safe area: \(lDetail)")
+        XCTAssertEqual(
+            landscapeCheck?["submitReachable"] as? Bool, true,
+            "Landscape login submit button unreachable after scroll: \(lDetail)")
+        await saveSnap("03-login-landscape")
+
+        if UIDevice.current.userInterfaceIdiom == .phone, let scene {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            try await eventually("Did not rotate back to portrait", timeout: 8) {
+                abs(hostWindow.bounds.width - portraitBounds.width) < 2
+            }
+            await displayFrame()
+            await displayFrame()
+            try await waitForStableViewport(shell, size: hostView.bounds.size)
+        } else {
+            shell.frame = fullShellFrame
+            shell.setNeedsLayout()
+            shell.layoutIfNeeded()
+            await displayFrame()
+            try await waitForStableViewport(shell, size: fullShellFrame.size)
+        }
+
+        // Simulate soft keyboard shrinking the WKWebView (just like keyboardLayoutGuide does).
+        let kbHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 360 : 336
+        let shrunkSize = CGSize(
+            width: fullShellFrame.width, height: max(280, fullShellFrame.height - kbHeight))
+        shell.frame = CGRect(origin: fullShellFrame.origin, size: shrunkSize)
+        shell.setNeedsLayout()
+        shell.layoutIfNeeded()
+        await displayFrame()
+        await displayFrame()
+        try await waitForStableViewport(shell, size: shrunkSize)
+        let kbCheck =
+            try await shell.evaluateJavaScript(
+                """
+                (() => {
+                    const main = document.querySelector('main');
+                    const scroller = Array.from(main.querySelectorAll('div')).find(
+                        el => getComputedStyle(el).overflowY === 'auto'
+                    );
+                    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+                    const submit = document.querySelector('button[type="submit"]');
+                    const submitRect = submit?.getBoundingClientRect();
+                    const mainRect = main.getBoundingClientRect();
+                    return {
+                        mainFitsViewport: mainRect.height <= innerHeight + 1,
+                        canScroll: Boolean(scroller && scroller.scrollHeight > scroller.clientHeight),
+                        submitReachable: Boolean(submitRect && submitRect.bottom <= innerHeight + 1 && submitRect.top >= 0),
+                        detail: `inner=${innerWidth}x${innerHeight} mainH=${Math.round(mainRect.height)} scroller=${scroller?.clientHeight ?? 0}/${scroller?.scrollHeight ?? 0} submit=${Math.round(submitRect?.top ?? -1)}..${Math.round(submitRect?.bottom ?? -1)}`
+                    };
+                })()
+                """) as? [String: Any]
+        let kbDetail = kbCheck?["detail"] as? String ?? ""
+        shell.frame = fullShellFrame
+        shell.setNeedsLayout()
+        shell.layoutIfNeeded()
+        await displayFrame()
+        try await waitForStableViewport(shell, size: fullShellFrame.size)
+        XCTAssertEqual(
+            kbCheck?["mainFitsViewport"] as? Bool, true,
+            "Login main must shrink with soft keyboard viewport: \(kbDetail)")
+        XCTAssertEqual(
+            kbCheck?["submitReachable"] as? Bool, true,
+            "Login submit button must be reachable after scrolling with soft keyboard open: \(kbDetail)")
+
+        // 2. Login Account A -> customize dark + forest + glassIntensity=95 -> verify single/split/narrow toolbars & touch hit areas.
+        _ = try await workspace(
+            core, "login",
+            ["url": gateway, "username": "mobile-stage4a-a", "password": "native-fixture-password"])
+        try await waitForWeb(shell, "document.querySelector('[data-drop-area=desktop]') !== null")
+        let settingsLease = core.attach(appId: "settings") { _ in }
+        try await ready(core, settingsLease)
+        _ = try await request(
+            core, settingsLease, "preferences.set",
+            ["appearance": "dark", "wallpaper": "forest", "glassIntensity": 95])
+        core.detach(settingsLease)
+        try await waitForWeb(
+            shell,
+            "document.documentElement.dataset.glassIntensity === '95' && document.documentElement.dataset.theme === 'dark'"
+        )
+        await saveSnap("04-desktop-account-a-dark")
+
+        // Open Agent + Settings (and split on iPad).
+        _ = try await workspace(core, "open", ["appId": "agent"])
+        let agentScene = try await view("app-scene-agent")
+        try await eventually("Agent did not appear") { !agentScene.isHidden }
+        try await waitForWeb(shell, "document.querySelector('[data-pane-toolbar=\"agent\"]') !== null")
+
+        let toolbarCheck =
+            try await shell.evaluateJavaScript(
+                """
+                (() => {
+                    const bar = document.querySelector('[data-pane-toolbar="agent"]');
+                    const home = bar?.querySelector('button[aria-label="返回桌面"]');
+                    const rect = home?.getBoundingClientRect();
+                    const safeTop = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-area-top')) || 0;
+                    return {
+                        coarse: matchMedia('(pointer:coarse)').matches,
+                        nowrap: getComputedStyle(bar).flexWrap === 'nowrap',
+                        belowSafeTop: Boolean(rect && rect.top >= safeTop - 1),
+                        overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(toolbarCheck?["coarse"] as? Bool, true)
+        XCTAssertEqual(toolbarCheck?["nowrap"] as? Bool, true)
+        XCTAssertEqual(toolbarCheck?["belowSafeTop"] as? Bool, true)
+        XCTAssertEqual(toolbarCheck?["overflow"] as? Bool, false)
+        let homeTouch = try await measureButtonTouchHitArea(
+            "[data-pane-toolbar=\"agent\"] button[aria-label=\"返回桌面\"]",
+            minWidth: 36, minHeight: 44)
+        XCTAssertGreaterThanOrEqual(homeTouch.height, 44, homeTouch.detail)
+        await saveSnap("05-single-agent-dark")
+
+        if fullShellFrame.width >= 720 {
+            _ = try await workspace(core, "split", ["appId": "agent", "edge": "left"])
+            try await waitForWeb(
+                shell,
+                "document.querySelector('[role=\"toolbar\"][aria-label=\"分屏选择工具栏\"] [data-toolbar-capsule=\"end\"] button') !== null"
+            )
+            await saveSnap("06-split-picker")
+            _ = try await workspace(core, "open", ["appId": "settings"])
+            let settingsScene = try await view("app-scene-settings")
+            try await eventually("Split view did not show both panes") {
+                !agentScene.isHidden && !settingsScene.isHidden
+            }
+            let splitVisual =
+                try await shell.evaluateJavaScript(
+                    """
+                    (() => {
+                        const activeDot = document.querySelector('[data-pane-toolbar="settings"] [role="img"][aria-label="当前活动面板"]');
+                        const agentBar = document.querySelector('[data-pane-toolbar="agent"]');
+                        const settingsBar = document.querySelector('[data-pane-toolbar="settings"]');
+                        return {
+                            hasActiveDot: Boolean(activeDot),
+                            activeRight: settingsBar?.dataset.activePane === 'true',
+                            inactiveLeft: agentBar?.dataset.activePane === 'false',
+                            alignedY: Math.abs(agentBar.getBoundingClientRect().height - settingsBar.getBoundingClientRect().height) < 1,
+                        };
+                    })()
+                    """) as? [String: Any]
+            XCTAssertEqual(splitVisual?["hasActiveDot"] as? Bool, true)
+            XCTAssertEqual(splitVisual?["activeRight"] as? Bool, true)
+            XCTAssertEqual(splitVisual?["inactiveLeft"] as? Bool, true)
+            XCTAssertEqual(splitVisual?["alignedY"] as? Bool, true)
+            await saveSnap("07-split-dark")
+        } else {
+            _ = try await workspace(core, "open", ["appId": "settings"])
+            let settingsScene = try await view("app-scene-settings")
+            try await eventually("Settings did not appear on iPhone") { !settingsScene.isHidden }
+        }
+
+        // 3. Overview cards & list/grid, touch close-button full opacity, swipe-up cancel, close fill-in & return to app.
+        if let workspaceHost = hostView as? WorkspaceHost {
+            await withCheckedContinuation { cont in
+                workspaceHost.captureVisiblePreviews { cont.resume() }
+            }
+        }
+        _ = try await workspace(core, "overview")
+        try await waitForWeb(
+            shell,
+            "document.querySelector('[data-overview-card=\"settings\"]') !== null && document.querySelector('[data-overview-card=\"agent\"]') !== null"
+        )
+        let overviewTouchCheck =
+            try await shell.evaluateJavaScript(
+                """
+                (() => {
+                    const closeBtn = document.querySelector('[data-overview-card="settings"] [data-overview-close]');
+                    const opacity = closeBtn ? parseFloat(getComputedStyle(closeBtn).opacity) : 0;
+                    return {
+                        opacity,
+                        overflow: document.documentElement.scrollWidth > innerWidth + 1,
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(
+            overviewTouchCheck?["opacity"] as? Double ?? 0, 1.0, accuracy: 0.01,
+            "Touch overview close button must stay fully visible (opacity 1)")
+        let closeTouch = try await measureButtonTouchHitArea(
+            "[data-overview-card=\"settings\"] [data-overview-close]",
+            minWidth: 30, minHeight: 44)
+        XCTAssertGreaterThanOrEqual(closeTouch.height, 44, closeTouch.detail)
+        XCTAssertEqual(overviewTouchCheck?["overflow"] as? Bool, false)
+        await saveSnap("08-overview-cards")
+
+        // Swipe up only -30px (below dismiss threshold) -> must cancel without closing settings.
+        _ = try await shell.evaluateJavaScript(
+            """
+            (() => {
+                const preview = document.querySelector('[data-overview-preview="settings"]');
+                const r = preview.getBoundingClientRect();
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                preview.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, pointerId:7, pointerType:'touch', isPrimary:true, button:0, buttons:1, clientX:cx, clientY:cy}));
+                preview.dispatchEvent(new PointerEvent('pointermove', {bubbles:true, pointerId:7, pointerType:'touch', isPrimary:true, button:0, buttons:1, clientX:cx, clientY:cy - 30}));
+                preview.dispatchEvent(new PointerEvent('pointerup', {bubbles:true, pointerId:7, pointerType:'touch', isPrimary:true, button:0, buttons:0, clientX:cx, clientY:cy - 30}));
+            })()
+            """)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let stillPresent =
+            try await shell.evaluateJavaScript(
+                "document.querySelector('[data-overview-card=\"settings\"]') !== null") as? Bool
+        XCTAssertEqual(stillPresent, true, "Small upward swipe must cancel without closing card")
+
+        // Toggle overview layout mode (iPad list with data-macos-group / iPhone grid), then back.
+        let toggleSelector =
+            fullShellFrame.width >= 720
+            ? "button[aria-label=\"切换为紧凑列表\"]"
+            : "button[aria-label=\"切换为双列网格\"]"
+        _ = try await shell.evaluateJavaScript("document.querySelector('\(toggleSelector)')?.click()")
+        if fullShellFrame.width >= 720 {
+            try await waitForWeb(shell, "document.querySelector('[data-macos-group=\"true\"]') !== null")
+            await saveSnap("09-overview-list")
+            _ = try await shell.evaluateJavaScript(
+                "document.querySelector('button[aria-label=\"切换为卡片预览\"]')?.click()")
+        } else {
+            try await waitForWeb(shell, "document.querySelector('button[aria-label=\"切换为横向卡片\"]') !== null")
+            await saveSnap("09-overview-grid")
+            _ = try await shell.evaluateJavaScript(
+                "document.querySelector('button[aria-label=\"切换为横向卡片\"]')?.click()")
+        }
+        try await waitForWeb(
+            shell, "document.querySelector('[data-overview-card=\"agent\"] [data-overview-close]') !== null")
+
+        // Close Agent via close button -> remaining Settings card stays cleanly settled -> tap to return to Settings.
+        _ = try await shell.evaluateJavaScript(
+            "document.querySelector('[data-overview-card=\"agent\"] [data-overview-close]').click()")
+        try await waitForWeb(
+            shell,
+            "document.querySelector('[data-overview-card=\"agent\"]') === null && document.querySelector('[data-overview-card=\"settings\"]') !== null"
+        )
+        _ = try await shell.evaluateJavaScript(
+            "document.querySelector('[data-overview-card=\"settings\"] .astryx-card').click()")
+        let settingsSceneAfterReturn = try await view("app-scene-settings")
+        try await eventually("Tapping Overview card did not return to Settings") {
+            !settingsSceneAfterReturn.isHidden
+        }
+
+        // 4. Logout Account A -> verify zero leakage on Login -> login Account B -> verify clean defaults & zero stale previews.
+        _ = try await workspace(core, "logout")
+        try await waitForWeb(shell, "document.querySelector('[data-macos-login-card]') !== null")
+        let afterLogout =
+            try await shell.evaluateJavaScript(
+                """
+                ({
+                    glassIntensity: document.documentElement.dataset.glassIntensity,
+                    theme: document.documentElement.dataset.theme ?? '',
+                    bgImage: getComputedStyle(document.querySelector('main')).backgroundImage,
+                })
+                """) as? [String: Any]
+        XCTAssertEqual(afterLogout?["glassIntensity"] as? String, "35")
+        XCTAssertEqual(afterLogout?["bgImage"] as? String, "none")
+        XCTAssertEqual(hostWindow.overrideUserInterfaceStyle, .unspecified)
+
+        _ = try await workspace(
+            core, "login",
+            ["url": gateway, "username": "mobile-stage4a-b", "password": "native-fixture-password"])
+        try await waitForWeb(shell, "document.querySelector('[data-drop-area=desktop]') !== null")
+        let accountBDesktop =
+            try await shell.evaluateJavaScript(
+                """
+                (() => {
+                    const root = document.documentElement;
+                    const wall = document.querySelector('#root > div > div')?.style.backgroundImage ?? '';
+                    return {
+                        glassIntensity: root.dataset.glassIntensity,
+                        hasForestWallpaper: wall.includes('forest'),
+                    };
+                })()
+                """) as? [String: Any]
+        XCTAssertEqual(accountBDesktop?["glassIntensity"] as? String, "35")
+        XCTAssertEqual(
+            accountBDesktop?["hasForestWallpaper"] as? Bool, false,
+            "Account B must not inherit Account A's forest wallpaper")
+        _ = try await workspace(core, "overview")
+        try await waitForWeb(shell, "document.body.innerText.includes('暂无后台应用')")
+        await saveSnap("10-account-b-clean-overview")
+        _ = try await workspace(core, "home")
+    }
+
     private func ready(_ core: HostCore, _ lease: UUID) async throws {
         try await waitUntil(
             timeout: TestTimeouts.standard,
