@@ -905,5 +905,52 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.are.equal("全新第一轮提问", s_after.messages[1].content)
             luassert.are.equal("答复#6：全新第一轮提问", s_after.messages[2].content)
         end)
+
+        it("父会话早期轮次为已下线旧模型且已切至新模型时，分叉与重启重放均继承当前可用模型且不报不可用", function()
+            local env = setup_service({ start_time = 1700000100 })
+            env.req("AgentSnapshotReq")
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "早期旧模型轮次" })
+            local parent_id = r1.chat_session.session.id
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            local parent = env.service.users.alice.sessions[parent_id]
+            local turn1_assistant_id = parent.messages[2].id
+
+            -- 模拟历史第 1 轮 ask 记录的是旧版本已下线模型名 "legacy-flash"，而父会话后续已切换为可用模型 "p1/m1"
+            for _, doc in ipairs(env.db_history) do
+                if doc.session_id == parent_id and doc.kind == "ask" then
+                    local d = cjson.decode(doc.payload)
+                    d.model_id = "legacy-flash"
+                    doc.payload = cjson.encode(d)
+                end
+            end
+
+            local fork1 = env.req("AgentSessionForkReq", {
+                session_id = parent_id,
+                anchor_message_id = turn1_assistant_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.succ, fork1.ret)
+            luassert.are.equal("p1/m1", fork1.chat_session.model_id)
+            luassert.is_nil(fork1.chat_session.recovery_notice)
+            local child1_id = fork1.chat_session.session.id
+
+            -- 重启并打开分支 1，仍保持 p1/m1 且不提示“原模型不可用”
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local hist1 = env.req("AgentSessionHistoryReq", { session_id = child1_id, before = 0 })
+            luassert.are.equal(error_code.succ, hist1.ret)
+            luassert.are.equal("p1/m1", hist1.chat_session.model_id)
+            luassert.is_nil(hist1.chat_session.recovery_notice)
+
+            -- 对分支 1 再次分叉，依然继承 p1/m1 且不提示“原模型不可用”
+            local fork2 = env.req("AgentSessionForkReq", {
+                session_id = child1_id,
+                anchor_message_id = turn1_assistant_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.succ, fork2.ret)
+            luassert.are.equal("p1/m1", fork2.chat_session.model_id)
+            luassert.is_nil(fork2.chat_session.recovery_notice)
+        end)
     end)
 end)

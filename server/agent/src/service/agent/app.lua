@@ -312,6 +312,9 @@ function App:fork_session(args)
     local skynet = require("skynet")
     local dst_session_id = string.format("session-%s-%s", crypt.hexencode(crypt.randomkey()), tostring(skynet.genid()))
     local fork_time_ms = os.time() * 1000
+    local inherit_model_id = (self.model_provider and Provider.contains(self.model_provider, parent.model_id))
+        and parent.model_id or nil
+    local inherit_effort = inherit_model_id and parent:effective_reasoning_effort() or nil
     local ok_fork, forked = pcall(Store.fork_session, self, parent.id, dst_session_id, cutoff_seq, {
         title = make_fork_title(parent.title),
         forked_from = {
@@ -320,6 +323,8 @@ function App:fork_session(args)
             message_id = anchor_message_id,
         },
         updated_at = fork_time_ms,
+        model_id = inherit_model_id,
+        reasoning_effort = inherit_effort,
     })
     if not ok_fork then
         log.failure("agent.app", "fork_session src=" .. parent.id .. " dst=" .. dst_session_id, forked)

@@ -881,7 +881,7 @@ end
 ---@param src_session_id string
 ---@param dst_session_id string
 ---@param cutoff_seq integer
----@param meta { title: string, forked_from: table, updated_at: integer }
+---@param meta { title: string, forked_from: table, updated_at: integer, model_id: string?, reasoning_effort: string? }
 ---@return agent.session.AgentSession
 function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, meta)
     local user = app.identity.user_id
@@ -913,6 +913,34 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
 
         local restored = restore_session(app, dst_session_id, valid)
         assert(not restored.read_only and restored.cloud_project, "分叉后的会话历史不完整")
+
+        -- 若父会话当前已切换至新的可用模型（例如早期轮次使用了已下线/改名的旧模型），
+        -- 向新分支末尾补记一条 model 事件，避免分叉后退回旧模型触发“原模型不可用”或重启回放回退。
+        local target_model = type(meta.model_id) == "string" and meta.model_id ~= "" and meta.model_id or nil
+        local target_effort = type(meta.reasoning_effort) == "string" and meta.reasoning_effort or nil
+        if target_model and (target_model ~= restored.model_id
+                or (target_effort ~= nil and target_effort ~= (restored.reasoning_effort or ""))) then
+            local model_seq = restored.sequence + 1
+            local model_payload = {
+                model_id = target_model,
+                reasoning_effort = target_effort or restored.reasoning_effort or "",
+            }
+            local doc = {
+                _id = user .. "/" .. dst_session_id .. "/" .. model_seq,
+                user_id = user,
+                session_id = dst_session_id,
+                seq = model_seq,
+                schema_version = 1,
+                kind = "model",
+                created_at = math.tointeger(meta.updated_at) or (os.time() * 1000),
+                payload = json.encode(model_payload),
+            }
+            assert(database("append_once", "history", doc) == 1, "写入分支模型事件未确认")
+            restored.sequence = model_seq
+            restored.revision = math.max(restored.revision, model_seq)
+            restored.model_id = target_model
+            restored.reasoning_effort = model_payload.reasoning_effort
+        end
 
         restored.title = meta.title
         restored.pinned = false
