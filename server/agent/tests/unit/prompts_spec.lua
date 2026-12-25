@@ -100,7 +100,16 @@ describe("Agent 提示词装配", function()
             scope:restore()
             assert.are.same(first, second)
             assert.are_not.equal(first, second)
-            assert.are.equal(14, opens)
+            assert.are.equal(16, opens)
+            local sub_msgs = Prompts.initial_messages(first, {
+                workspace = "/workspace",
+                tools = { { name = "read_file" }, { name = "grep_search" } },
+                prompt_mode = "subagent",
+            })
+            assert.are.equal(2, #sub_msgs)
+            assert.are.equal(first.subagent, sub_msgs[1].content)
+            assert.is_not_nil(sub_msgs[2].content:find("只读子智能体", 1, true))
+            assert.is_not_nil(sub_msgs[2].content:find("read_file, grep_search", 1, true))
             assert.is_string(Prompts.compaction_prompt(first))
             assert.is_not_nil(Prompts.compaction_prompt(first):find("用户目标与要求", 1, true))
             local review_msgs = Prompts.ai_review_messages(first, "evidence")

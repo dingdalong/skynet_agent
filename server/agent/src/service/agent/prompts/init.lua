@@ -8,6 +8,7 @@ local Prompts = {}
 ---@field compaction string?
 ---@field ai_review string?
 ---@field title_summary string?
+---@field subagent string?
 
 ---@class agent.PromptFacts
 ---@field workspace string
@@ -15,6 +16,7 @@ local Prompts = {}
 ---@field skills agent.SkillRegistry?
 ---@field permission agent.PermissionConfig?
 ---@field tool_config agent.ToolConfig?
+---@field prompt_mode "main"|"subagent"|nil
 
 ---@param templates agent.PromptTemplates
 ---@param name string
@@ -30,7 +32,7 @@ end
 function Prompts.load_templates()
     local templates = {}
     for _, name in ipairs({
-        "base", "tools", "permissions", "permission_judge", "compaction", "ai_review", "title_summary",
+        "base", "tools", "permissions", "permission_judge", "compaction", "ai_review", "title_summary", "subagent",
     }) do
         local path = "src/service/agent/prompts/templates/" .. name .. ".md"
         local file, open_error = io.open(path, "rb")
@@ -50,6 +52,28 @@ end
 ---@param facts agent.PromptFacts?
 ---@return llm.Message[]
 function Prompts.initial_messages(templates, facts)
+    if facts and facts.prompt_mode == "subagent" then
+        local messages = { { role = "system", source = "app", content = template(templates, "subagent") } }
+        if facts.skills then
+            local summary = require("agent.skills").format_summary(facts.skills)
+            if summary then
+                messages[#messages + 1] = { role = "developer", source = "app", content = summary }
+            end
+        end
+        local names = {}
+        for _, spec in ipairs(facts.tools or {}) do names[#names + 1] = spec.name end
+        local environment = {
+            "<environment_context>",
+            "工作目录: " .. tostring(facts.workspace or "/workspace"),
+            "操作系统: linux",
+            "模式: 只读子智能体（不可修改文件或运行命令）",
+            "可用工具: " .. (#names > 0 and table.concat(names, ", ") or "无"),
+            "</environment_context>",
+        }
+        messages[#messages + 1] = { role = "developer", source = "app", content = table.concat(environment, "\n") }
+        return messages
+    end
+
     local messages = { { role = "system", source = "app", content = template(templates, "base") } }
     if not facts then return messages end
 

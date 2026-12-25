@@ -1661,6 +1661,26 @@ end
 ---剥离用户多模态消息里的 Base64 图片与所有 `_` 开头运行期内部字段，仅落库纯文本与 ChatAttachment[] 元数据（数据库零 Base64）。
 ---@param item llm.Message
 ---@return table
+---深拷贝 JSON 兼容结构并保留 cjson.array_mt（防止空数组如 reasoning.summary=[] 退化为 {}）。
+---@param value any
+---@param seen table?
+---@return any
+local function deep_copy_json(value, seen)
+    if type(value) ~= "table" then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+    local result = {}
+    local mt = getmetatable(value)
+    if type(mt) == "table" and (mt == cjson.array_mt or mt.__jsontype == "array") then
+        setmetatable(result, mt)
+    end
+    seen[value] = result
+    for k, v in pairs(value) do
+        result[k] = deep_copy_json(v, seen)
+    end
+    return result
+end
+
 function FilesHttp.strip_for_persistence(item)
     if type(item) == "table" and item.role == "user" and item.source == "user"
         and type(item.attachments) == "table" and #item.attachments > 0 then
@@ -1675,7 +1695,7 @@ function FilesHttp.strip_for_persistence(item)
             images_compacted = (item._images_compacted == true or item.images_compacted == true) or nil,
         }
     end
-    local copy = table.deep_copy(item)
+    local copy = deep_copy_json(item)
     if type(copy) == "table" then
         for key in pairs(copy) do
             if type(key) == "string" and key:sub(1, 1) == "_" then
@@ -1700,7 +1720,7 @@ function FilesHttp.hydrate_context_item(project_root, item)
             keep_images = item.keep_images == true or item._keep_images == true,
         })
     end
-    return table.deep_copy(item)
+    return deep_copy_json(item)
 end
 
 ---为纯附件消息生成可读摘要文本（供权限裁判上下文与会话默认标题使用）。

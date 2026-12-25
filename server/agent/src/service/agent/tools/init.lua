@@ -21,12 +21,23 @@ local builtin_modules = {
     "agent.tools.buildin.get_test_logs",
     "agent.tools.buildin.grep_search",
     "agent.tools.buildin.inspect_video",
+    "agent.tools.buildin.message_subagent",
     "agent.tools.buildin.read_file",
     "agent.tools.buildin.read_skill",
+    "agent.tools.buildin.spawn_subagent",
     "agent.tools.buildin.submit_release",
     "agent.tools.buildin.update_plan",
     "agent.tools.buildin.wait_tasks",
     "agent.tools.buildin.web_fetch",
+}
+
+---只读子智能体允许使用的工具白名单（严禁写入、嵌套派发、串行过审 web_fetch 与 ffmpeg 视频抽帧）。
+local READONLY_SUBAGENT_TOOLS = {
+    "find_files",
+    "get_test_logs",
+    "grep_search",
+    "read_file",
+    "read_skill",
 }
 
 ---@class agent.ToolConfig
@@ -84,8 +95,11 @@ local builtin_modules = {
 ---@field owner agent.session.AgentSession?
 ---@field session_id string
 ---@field runtime agent.tools.Runtime
+---@field shared_runtime boolean
 ---@field judge agent.PermissionJudge
 local Tools = class()
+
+Tools.READONLY_SUBAGENT_TOOLS = READONLY_SUBAGENT_TOOLS
 
 ---@param options agent.Options
 ---@param llm_config llm.Config
@@ -93,6 +107,7 @@ function Tools:ctor(options, llm_config)
     self.registry = options.tool_registry
     self.root, self.config, self.permission = options.workspace, options.tools, options.permission
     self.owner, self.session_id = options.owner, options.session_id
+    self.shared_runtime = options.shared_runtime == true
     self.runtime = options.runtime or require("agent.tools.runtime"):new(options)
     self.judge = Judge:new(llm_config, self.permission, options.prompt_templates)
 end
@@ -274,6 +289,25 @@ function Tools.discover(modules)
     return registry
 end
 
+---按白名单构造受限子集工具注册表（供只读子智能体复用）。
+---@param registry agent.ToolRegistry
+---@param allowed_names string[]
+---@return agent.ToolRegistry
+function Tools.subset(registry, allowed_names)
+    local allow = {}
+    for _, name in ipairs(allowed_names or {}) do
+        allow[name] = true
+    end
+    local filtered = { specs = {}, by_name = {} }
+    for _, spec in ipairs(registry and registry.specs or {}) do
+        if allow[spec.name] and registry.by_name[spec.name] then
+            filtered.by_name[spec.name] = registry.by_name[spec.name]
+            filtered.specs[#filtered.specs + 1] = spec
+        end
+    end
+    return filtered
+end
+
 ---查询工具是否支持共享并发执行（未声明时默认独占串行）。
 ---@param name string?
 ---@return boolean
@@ -387,7 +421,9 @@ function Tools.format_model_output(result, project_root)
 end
 
 function Tools:close()
-    self.runtime:close()
+    if not self.shared_runtime and self.runtime then
+        self.runtime:close()
+    end
 end
 
 return Tools

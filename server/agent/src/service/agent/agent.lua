@@ -41,7 +41,13 @@ local CHECKPOINT_TOOLS = {
 ---@field project table?
 ---@field project_root string?
 ---@field runtime agent.tools.Runtime?
+---@field shared_runtime boolean? 复用宿主 Runtime 时关闭 Agent 绝不关闭底层 Runtime
 ---@field project_name string?
+---@field llm_purpose string? 默认 "main"，子智能体传 "subagent"
+---@field prompt_mode "main"|"subagent"|nil 提示词装配模式
+---@field max_steps integer? 可选最大工具步数上限（子智能体默认 20）
+---@field initial_history llm.Message[]? 追问时接在 source=="app" 前缀之后的还原历史
+---@field refresh_llm_for_retry (fun(target_agent: agent, purpose: string): llm.Config?, agent.Error?)?
 
 local Agent = class()
 
@@ -66,7 +72,9 @@ function Agent:ctor(llm_config, templates, options)
     self.options = options and table.copy(options) or nil
     if self.options then self.options.prompt_templates = templates end
     self.permission_llm_config = table.deep_copy(options and options.permission_llm or llm_config)
-    self.llm = Base:new(llm_config, "main")
+    local llm_purpose = (options and type(options.llm_purpose) == "string" and options.llm_purpose ~= "")
+        and options.llm_purpose or "main"
+    self.llm = Base:new(llm_config, llm_purpose)
     self.tools = nil
     self.running = false
     local facts = options and {
@@ -75,11 +83,20 @@ function Agent:ctor(llm_config, templates, options)
         skills = options.skill_registry,
         permission = options.permission,
         tool_config = options.tools,
+        prompt_mode = options.prompt_mode,
     } or nil
     self.messages = prompts.initial_messages(templates, facts)
     if options and options.project_name then
         self.project_label = { role = "user", source = "app", content = "当前云端项目: " .. options.project_name }
         self.messages[#self.messages + 1] = self.project_label
+    end
+    if options and type(options.initial_history) == "table" and #options.initial_history > 0 then
+        for _, item in ipairs(options.initial_history) do
+            if type(item) == "table" and item.source ~= "app" then
+                self.messages[#self.messages + 1] = item
+            end
+        end
+        self.project_loaded = true
     end
 end
 
@@ -279,7 +296,8 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
 
     local FilesHttp = require("agent.files_http")
     local Scheduler = require("agent.scheduler")
-    if not run.is_subagent and not run.scheduler then
+    local is_subagent = (self.options and self.options.prompt_mode == "subagent") or run.is_subagent == true
+    if not is_subagent and not run.scheduler then
         run.scheduler = Scheduler:new(run, self.options)
     end
     run.stage = "initialize_tools"
@@ -308,14 +326,18 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     end
     local tools_specs = self.tools and self.options.tool_registry.specs or nil
     local base_request_options = tools_specs and { tools = tools_specs, parallel_tool_calls = true } or nil
+    local max_steps = self.options and math.tointeger(self.options.max_steps) or nil
+    local llm_purpose = self.llm.purpose or "main"
+    local wrap_up_mode = false
     local function current_model_request_options()
         local effort = self.llm.config.reasoning_effort
         local has_effort = type(effort) == "string" and effort ~= ""
-        local web_search = self.llm.config.web_search == true
+        local web_search = (not wrap_up_mode) and self.llm.config.web_search == true
+        local active_base = (not wrap_up_mode) and base_request_options or nil
         if not has_effort and not web_search then
-            return base_request_options
+            return active_base
         end
-        local opts = base_request_options and table.copy(base_request_options) or {}
+        local opts = active_base and table.copy(active_base) or {}
         if has_effort then
             opts.reasoning_effort = effort
         end
@@ -475,8 +497,18 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         on_status = (run.owner and type(run.owner.set_status_notice) == "function")
             and function(notice) run.owner:set_status_notice(run, notice) end or nil,
         refresh_attempt = function()
+            local refresh_fn = self.options and type(self.options.refresh_llm_for_retry) == "function"
+                and self.options.refresh_llm_for_retry or nil
+            if refresh_fn then
+                local refreshed_cfg, fatal_err = refresh_fn(self, llm_purpose)
+                if fatal_err then
+                    return nil, nil, fatal_err
+                end
+                req_config = refreshed_cfg or self.llm.config
+                return refreshed_cfg, current_model_request_options(), nil
+            end
             if run.owner and type(run.owner.refresh_llm_for_retry) == "function" then
-                local refreshed_cfg, fatal_err = run.owner:refresh_llm_for_retry(self, "main")
+                local refreshed_cfg, fatal_err = run.owner:refresh_llm_for_retry(self, llm_purpose)
                 if fatal_err then
                     return nil, nil, fatal_err
                 end
@@ -487,11 +519,22 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             return self.llm.config, current_model_request_options(), nil
         end,
     }
+    local step_count = 0
     while true do
         -- 检查点 2（轮中）：工具结果写完后、下一次主模型请求之前检查阈值。
         if turn_has_response then
             step_compaction, cancel_err = check_proactive_compaction(nil)
             if cancel_err then return nil, cancel_err end
+        end
+
+        step_count = step_count + 1
+        if max_steps and step_count > max_steps and not wrap_up_mode then
+            wrap_up_mode = true
+            messages[#messages + 1] = {
+                role = "developer",
+                source = "environment",
+                content = "已达到最大调研步数上限，请立即基于目前掌握的事实输出最终结构化结论报告，不要再调用任何工具。",
+            }
         end
 
         local reply, response
@@ -579,7 +622,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             run.context_count = #messages
         end
         turn_has_response = true
-        if #response.calls == 0 then
+        if #response.calls == 0 or wrap_up_mode then
             if not run.cancelled and inject_pending_events_and_steers() then
                 -- 本轮未调工具但已有待处理任务事件或排队插话，注入后继续下一轮主模型请求。
             elseif not run.cancelled and run.scheduler and run.scheduler:has_active() then

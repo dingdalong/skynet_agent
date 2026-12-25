@@ -65,13 +65,16 @@ describe("Agent 工作区与内置工具", function()
             for _, spec in ipairs(registry.specs) do names[#names + 1] = spec.name end
             assert.are.same({
                 "ai_review_release", "apply_patch", "ask_user", "browser", "cancel_task", "deploy_test_app",
-                "exec_command", "find_files", "get_test_logs", "grep_search", "inspect_video", "read_file",
-                "read_skill", "submit_release", "update_plan", "wait_tasks", "web_fetch",
+                "exec_command", "find_files", "get_test_logs", "grep_search", "inspect_video", "message_subagent",
+                "read_file", "read_skill", "spawn_subagent", "submit_release", "update_plan", "wait_tasks",
+                "web_fetch",
             }, names)
             local instance = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
             assert.is_false(instance:supports_parallel("web_fetch"))
             assert.is_false(instance:supports_parallel("ai_review_release"))
             assert.is_true(instance:supports_parallel("cancel_task"))
+            assert.is_true(instance:supports_parallel("spawn_subagent"))
+            assert.is_true(instance:supports_parallel("message_subagent"))
             assert.is_true(instance:supports_parallel("inspect_video"))
             assert.is_true(instance:supports_parallel("read_file"))
             assert.is_true(instance:supports_parallel("read_skill"))
@@ -89,6 +92,11 @@ describe("Agent 工作区与内置工具", function()
             assert.is_false(instance:aborts_batch_on_error("update_plan"))
             assert.is_false(instance:aborts_batch_on_error("wait_tasks"))
             assert.is_true(instance:aborts_batch_on_error("apply_patch"))
+
+            local sub_registry = Tools.subset(registry, Tools.READONLY_SUBAGENT_TOOLS)
+            local sub_names = {}
+            for _, spec in ipairs(sub_registry.specs) do sub_names[#sub_names + 1] = spec.name end
+            assert.are.same({ "find_files", "get_test_logs", "grep_search", "read_file", "read_skill" }, sub_names)
 
             local probe = {
                 spec = {

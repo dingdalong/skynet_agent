@@ -340,6 +340,28 @@ function AgentSession:subagent_model_id(model_id)
     return model_id
 end
 
+---在当前会话的保留历史中查找指定 task_id 的最新有效记录（自动遵循回退与分叉截断）。
+---@param task_id string
+---@return table?
+function AgentSession:find_task_state(task_id)
+    if type(task_id) ~= "string" or task_id == "" then return nil end
+    if self.run and self.run.scheduler and self.run.scheduler.tasks[task_id] then
+        return require("agent.scheduler").snapshot_task(self.run.scheduler.tasks[task_id])
+    end
+    for msg_index = #self.messages, 1, -1 do
+        local msg = self.messages[msg_index]
+        if type(msg) == "table" and type(msg.tasks) == "table" then
+            for task_index = #msg.tasks, 1, -1 do
+                local card = msg.tasks[task_index]
+                if type(card) == "table" and card.id == task_id then
+                    return card
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function AgentSession:open_agent()
     local owner, model_id = self.owner, self.model_id
     local project_root, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)

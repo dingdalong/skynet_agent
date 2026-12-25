@@ -563,7 +563,13 @@ function Compaction.run(agent, messages, opts)
                     local refreshed_cfg, fatal_err = owner:refresh_llm_for_retry(agent, "compaction")
                     if fatal_err then return nil, nil, fatal_err end
                     return refreshed_cfg, effective_options, nil
-                end or nil,
+                end
+                or (agent.options and type(agent.options.refresh_llm_for_retry) == "function"
+                    and function()
+                        local refreshed_cfg, fatal_err = agent.options.refresh_llm_for_retry(agent, "compaction")
+                        if fatal_err then return nil, nil, fatal_err end
+                        return refreshed_cfg, effective_options, nil
+                    end or nil),
         }
         local reply, err, response = agent.llm:stream(req_input, callbacks, run, effective_options)
         if Run.is_error(err) and err.code == "llm_cancelled" then
