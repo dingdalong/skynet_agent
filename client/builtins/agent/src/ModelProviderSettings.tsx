@@ -400,7 +400,11 @@ export function ModelProviderSettings({
             const newComposite = value
                 ? composeModelId(targetProvider.id, value)
                 : "";
-            if (defaultId === oldComposite) setDefault(newComposite);
+            if (defaultId === oldComposite) {
+                setDefault(newComposite);
+            } else if (!defaultId && newComposite) {
+                setDefault(newComposite);
+            }
             if (permission && permission === oldComposite)
                 setPermission(newComposite);
         }
@@ -536,23 +540,38 @@ export function ModelProviderSettings({
         const compositeIds = new Set<string>();
         let totalModels = 0;
 
+        function failProvider(providerRow: number, message: string) {
+            updateProvider(providerRow, (item) =>
+                item.expanded ? item : { ...item, expanded: true },
+            );
+            setError(message);
+        }
+
         for (const [index, provider] of providers.entries()) {
             const label = provider.name.trim() || `供应商 ${index + 1}`;
             if (!validProviderId(provider.id) || providerIds.has(provider.id)) {
-                return setError("供应商标识无效或重复，请重新添加供应商");
+                return failProvider(
+                    provider.row,
+                    "供应商标识无效或重复，请重新添加供应商",
+                );
             }
             providerIds.add(provider.id);
             if (!validText(provider.name, 64)) {
-                return setError(
+                return failProvider(
+                    provider.row,
                     `请为第 ${index + 1} 个供应商填写有效名称（最多 64 字节，首尾不能有空格）`,
                 );
             }
             if (!modeById.has(provider.api_mode)) {
-                return setError(`请为「${label}」选择有效的 API 模式`);
+                return failProvider(
+                    provider.row,
+                    `请为「${label}」选择有效的 API 模式`,
+                );
             }
             const normalized = normalizedAddress(provider.base_url);
             if (!normalized) {
-                return setError(
+                return failProvider(
+                    provider.row,
                     `「${label}」的服务地址无效，请输入 HTTP 或 HTTPS 基础地址`,
                 );
             }
@@ -565,35 +584,45 @@ export function ModelProviderSettings({
                     (!validText(provider.api_key, 4096) ||
                         /\s/.test(provider.api_key)))
             ) {
-                return setError(`请为「${label}」输入有效的 API Key`);
+                return failProvider(
+                    provider.row,
+                    `请为「${label}」输入有效的 API Key`,
+                );
             }
             if (
                 provider.models.length < 1 ||
                 provider.models.length > MAX_MODELS_PER_PROVIDER
             ) {
-                return setError(
+                return failProvider(
+                    provider.row,
                     `请为「${label}」启用 1–${MAX_MODELS_PER_PROVIDER} 个模型`,
                 );
             }
             const localIds = new Set<string>();
             for (const model of provider.models) {
                 if (!validText(model.id, 256) || !validText(model.name, 128)) {
-                    return setError(
+                    return failProvider(
+                        provider.row,
                         `「${label}」的模型 ID 和显示名称最多为 256 和 128 字节，首尾不能有空格`,
                     );
                 }
                 if (parseContextWindow(model.context_window) === null) {
-                    return setError(
+                    return failProvider(
+                        provider.row,
                         `「${label}」的上下文窗口请留空（使用默认值）或输入 1–4000000 的整数`,
                     );
                 }
                 if (localIds.has(model.id)) {
-                    return setError(`「${label}」下存在重复的模型 ID`);
+                    return failProvider(
+                        provider.row,
+                        `「${label}」下存在重复的模型 ID`,
+                    );
                 }
                 localIds.add(model.id);
                 totalModels += 1;
                 if (totalModels > MAX_TOTAL_MODELS) {
-                    return setError(
+                    return failProvider(
+                        provider.row,
                         `所有供应商启用的模型总数不能超过 ${MAX_TOTAL_MODELS} 个`,
                     );
                 }
@@ -624,7 +653,10 @@ export function ModelProviderSettings({
             gap={5}
             width="100%"
             onSubmit={submit}
-            onChange={() => setError("")}
+            onChange={() => {
+                setError("");
+                setLocalFetchErrors({});
+            }}
         >
             <AgentSectionGroup
                 title="供应商清单"
